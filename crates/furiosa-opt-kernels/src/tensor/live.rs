@@ -8,10 +8,8 @@
 //!   with [`Live::groups`].
 //! - A leaf that computes whole blocks takes live rows in blocks of `B`, bounded and aligned where
 //!   they are made ([`Live::try_blocks`], [`Live::read_blocks`]).
-//! - A module that reads its live rows in tiles of its own sizes runs its work on each
-//!   (`Live::tiles`).
 
-use super::scalar::Value;
+use super::scalar::Index;
 use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -64,7 +62,7 @@ impl<X: fmt::Debug, R, B> fmt::Debug for Live<X, R, B> {
 impl<R: AxisName> Live<(), R> {
     /// The live rows a step's count names, at most `R`; leaves take these rows, never the count,
     /// so only the code that binds the step reads it.
-    pub fn read(count: &Value<impl M>) -> Self {
+    pub fn read(count: &Index<impl M>) -> Self {
         Self::first(count.extent::<m![{ Symbol<R> }]>())
     }
 
@@ -90,7 +88,7 @@ impl<R: AxisName, B: AxisName> Live<(), R, B> {
 
     /// The rows of the blocks a step's count names, at most those of `R`. The count is in blocks,
     /// so bounding it on the device keeps the rows whole blocks.
-    pub fn read_blocks(count: &Value<impl M>) -> Self {
+    pub fn read_blocks(count: &Index<impl M>) -> Self {
         const { assert!(B::SIZE > 0 && R::SIZE.is_multiple_of(B::SIZE)) };
         Self::first(count.extent::<m![R / B]>() * B::SIZE)
     }
@@ -215,69 +213,6 @@ impl<X, R: AxisName, B: AxisName> Live<X, R, B> {
         };
         (self.start / L::SIZE, count)
     }
-
-    /// Runs `every` when all `R` rows are live; otherwise `whole` on each tile of `T` rows whose
-    /// rows are all live, then `row` on each other live row, each row's effect issuing once.
-    pub fn cover<T: AxisName, D>(
-        &self,
-        context: &mut D,
-        (every, mut whole, mut row): (
-            impl FnOnce(&mut D),
-            impl FnMut(&mut D, usize),
-            impl FnMut(&mut D, usize),
-        ),
-    ) {
-        if self.rows == R::SIZE {
-            every(context);
-        } else {
-            let first = (T::SIZE - self.start % T::SIZE) % T::SIZE;
-            let first = first.min(self.rows);
-            for lane in 0..first {
-                row(context, self.start + lane);
-            }
-            let tiles = (self.rows - first) / T::SIZE;
-            for tile in 0..tiles {
-                whole(context, (self.start + first) / T::SIZE + tile);
-            }
-            for lane in 0..(self.rows - first) % T::SIZE {
-                row(context, self.start + first + tiles * T::SIZE + lane);
-            }
-        }
-    }
-
-    /// Covers these rows with tiles of `Large` rows while more than `Medium` remain, then one of
-    /// `Medium` rows if more than `Small` remain, else one of `Small` rows if any: a loop each.
-    /// Each closure takes its tile's index, counted in tiles of its own size.
-    pub(crate) fn tiles<D, Large: AxisName, Medium: AxisName, Small: AxisName>(
-        &self,
-        context: &mut D,
-        (mut large, mut medium, mut small): (
-            impl FnMut(&mut D, usize),
-            impl FnMut(&mut D, usize),
-            impl FnMut(&mut D, usize),
-        ),
-    ) {
-        const {
-            assert!(Large::SIZE == 2 * Medium::SIZE && Small::SIZE < Medium::SIZE);
-            assert!(Large::SIZE.is_multiple_of(Small::SIZE));
-        };
-        // Spelled without comparisons, as the rows are a runtime count; no step goes negative.
-        let count = (self.rows + const { Medium::SIZE - 1 }) / const { Large::SIZE };
-        let rest = (self.rows % const { Large::SIZE } + const { Large::SIZE - Small::SIZE - 1 })
-            % const { Large::SIZE };
-        for index in 0..count {
-            large(context, index);
-        }
-        for _ in 0..(rest + const { Large::SIZE - Medium::SIZE + Small::SIZE })
-            % const { Large::SIZE }
-            / const { Large::SIZE - Medium::SIZE + Small::SIZE }
-        {
-            medium(context, const { Large::SIZE / Medium::SIZE } * count);
-        }
-        for _ in 0..rest / const { Large::SIZE - Small::SIZE } {
-            small(context, const { Large::SIZE / Small::SIZE } * count);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -323,18 +258,8 @@ pub(crate) mod tests {
                     let restricted = Live::<(), Rows<64>>::over(live)
                         .with('x')
                         .subrange(start, rows);
-                    let mut covered = Vec::new();
-                    restricted.cover::<Eight, _>(
-                        &mut covered,
-                        (
-                            |out| out.extend(0..Rows::<64>::SIZE),
-                            |out, at| out.extend(at * Eight::SIZE..(at + 1) * Eight::SIZE),
-                            |out, at| out.push(at),
-                        ),
-                    );
                     let begin = start.min(live);
                     let end = begin + rows.min(live - begin);
-                    assert_eq!(covered, (begin..end).collect::<Vec<_>>());
                     assert_eq!(
                         (restricted.start(), restricted.rows()),
                         (begin, end - begin)

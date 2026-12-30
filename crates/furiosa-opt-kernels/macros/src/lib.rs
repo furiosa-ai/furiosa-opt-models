@@ -215,7 +215,7 @@ impl<'a> Tree<'a> {
                     '__a,
                     __Old: #memory::Memory,
                     __New: #memory::Memory,
-                    __V: #memory::Map<'__a, __Old, __New>,
+                    __V: #memory::Visit<'__a, __Old, __New>,
                 >(
                     from: &'__a Self::In<__Old>,
                     visitor: &mut __V,

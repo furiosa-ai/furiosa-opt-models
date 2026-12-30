@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::checkpoint::tree::{HostLeaf, Staged};
-use furiosa_opt_kernels::tensor::memory::{Map, Transfer};
+use furiosa_opt_kernels::tensor::memory::{Transfer, Visit};
 use furiosa_opt_std::prelude::*;
 use std::convert::Infallible;
 
@@ -39,7 +39,7 @@ struct Footprint {
     bytes: usize,
 }
 
-impl<'a> Map<'a, Staged, Staged> for Footprint {
+impl<'a> Visit<'a, Staged, Staged> for Footprint {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(

@@ -343,7 +343,7 @@ mod tests {
     use crate::tensor::Parameter;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::io;
@@ -513,7 +513,7 @@ mod tests {
         device: &mut Device,
         embedding: &Embedding<Vocabulary, Hidden, Two>,
         ids: &Ids<Capacity, Two>,
-        rows: &Value<Two>,
+        rows: &Index<Two>,
         output: &mut HbmTensor<bf16, Two, Blocked<Hidden, Capacity>>,
     ) {
         let count = Live::<(), Capacity>::read(rows);
@@ -630,7 +630,7 @@ mod tests {
     fn live<Vocabulary: AxisName, Hidden: AxisName>(
         device: &mut Device,
         embedding: &Embedding<Vocabulary, Hidden>,
-        rows: &Value,
+        rows: &Index,
         ids: &Ids<Sixteen>,
     ) -> HbmTensor<bf16, Chip, RowMajor<Hidden, Sixteen>> {
         let gathered = Module::forward(

@@ -31,7 +31,7 @@ use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Convert;
 use crate::modules::indexing::Scatter;
 use crate::modules::rotary::Rotary;
-use crate::primitives::hardware::layout::AxisFactor;
+use crate::primitives::layout::AxisFactor;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;

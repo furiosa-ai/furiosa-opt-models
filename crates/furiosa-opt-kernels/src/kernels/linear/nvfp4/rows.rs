@@ -360,7 +360,7 @@ mod tests {
     use crate::tensor::live::tests::count;
     use crate::tensor::quantization::InputScales;
     use crate::tensor::quantization::{Activations, Quantization};
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -370,7 +370,7 @@ mod tests {
     #[device(chip = 1)]
     fn projected<I: AxisName, O: AxisName, R: AxisName>(
         device: &mut Device,
-        rows: &Value,
+        rows: &Index,
         linear: &Scaled<
             HbmTensor<f4e2m1, Chip, m![O, I]>,
             HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
@@ -385,7 +385,7 @@ mod tests {
     #[device(chip = 1)]
     fn resident<I: AxisName, O: AxisName, R: AxisName>(
         device: &mut Device,
-        rows: &Value,
+        rows: &Index,
         linear: &Scaled<
             HbmTensor<f4e2m1, Chip, m![O, I]>,
             HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
@@ -404,7 +404,7 @@ mod tests {
         device: &mut Device,
         input: &[bf16],
         live: usize,
-    ) -> (Rows<R, I>, Value) {
+    ) -> (Rows<R, I>, Index) {
         let rows: Vec<bf16> = input
             .iter()
             .enumerate()

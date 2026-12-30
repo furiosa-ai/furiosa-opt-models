@@ -3,7 +3,7 @@
 use super::Affine;
 use crate::Module;
 use crate::functional::linear::{Matrix, Projected, kernel, rows};
-use crate::primitives::hardware::layout;
+use crate::primitives::layout;
 use crate::tensor::Parameter;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
@@ -29,7 +29,7 @@ impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
     /// Retain the BF16 [Out, In] coefficients in their storage form without copying them.
     pub fn new(weight: Parameter<m![Out, In], Chips, T>) -> Self {
         Self {
-            affine: Affine::new(weight.into_tensor(), ()),
+            affine: Affine::new(weight.tensor, ()),
             shape: PhantomData,
         }
     }

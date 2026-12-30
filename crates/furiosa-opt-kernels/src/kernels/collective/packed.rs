@@ -119,7 +119,7 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use furiosa_opt_std::runtime::launch;
 
     axes![Capacity = 96, Width = 5120];
@@ -132,7 +132,7 @@ mod tests {
         device: &mut Device,
         residual: &Operand,
         partial: &Operand,
-        count: &Value<m![4]>,
+        count: &Index<m![4]>,
     ) -> Operand {
         let work = Live::<(), Capacity, Tile>::read_blocks(count);
         add_packed(device, &work.with((residual, partial)))
@@ -170,7 +170,7 @@ mod tests {
                 .await
                 .unwrap();
             // One count for all chips: they must take the same passes to exchange in pairs.
-            let count: Value<m![4]> = HostTensor::<i32, m![1]>::from_vec([tiles as i32])
+            let count: Index<m![4]> = HostTensor::<i32, m![1]>::from_vec([tiles as i32])
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();

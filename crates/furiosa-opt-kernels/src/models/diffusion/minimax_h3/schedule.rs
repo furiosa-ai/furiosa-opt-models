@@ -13,8 +13,8 @@ use crate::kernels::linear::register::linear_rows;
 use crate::kernels::shape::packed::Timestep;
 use crate::modules::activation::Silu;
 use crate::primitives::contramap::AllGather;
-use crate::primitives::hardware::layout::SizeOf;
 use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::layout::SizeOf;
 use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{

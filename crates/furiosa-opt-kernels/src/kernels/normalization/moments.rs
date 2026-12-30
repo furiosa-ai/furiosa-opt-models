@@ -101,7 +101,7 @@ pub fn inv_norm<
                 { ReduceOp::Sum },
                 DmTensor<f32, X, C, DstS, FlatE<E>>,
                 reduce::Slices<Eights<E>>,
-            >::on(|x| {
+            >::before(|x| {
                 x.narrow()
                     .mul(inv_div)
                     .add(epsilon)

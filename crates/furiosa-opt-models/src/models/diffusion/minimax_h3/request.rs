@@ -16,7 +16,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::Denoiser,
     embeddings::{Chips, Width},
 };
-use furiosa_opt_kernels::tensor::{memory::Dram, scalar::Value};
+use furiosa_opt_kernels::tensor::{memory::Dram, scalar::Index};
 use furiosa_opt_std::prelude::*;
 use std::sync::{Mutex, PoisonError};
 use tokio::sync::OnceCell;
@@ -130,7 +130,7 @@ impl Request {
             mapping::Keep::size(),
             block::TimeHbm::size(),
         ];
-        let counts = [Value::<Chips>::size(); COUNTS];
+        let counts = [Index::<Chips>::size(); COUNTS];
         occupied(device, tables.into_iter().chain(counts))
     }
 }

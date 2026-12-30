@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::functional::rotary::{Phases, Qkv};
-use crate::primitives::hardware::layout;
+use crate::primitives::layout;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

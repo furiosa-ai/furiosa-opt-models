@@ -5,7 +5,7 @@ use crate::primitives::layout::BroadcastClusters as Cluster;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue};
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 use furiosa_opt_std::prelude::*;
 
 type Slices<Heads> = m![Heads, 1 # (16 / Heads), Cache / 32];
@@ -45,7 +45,7 @@ pub struct Pages<Rows: AxisName, Windows: AxisName, Chips: M = Chip> {
     /// Additive mask of each token: 0 for the visible prefix, padding past it.
     pub bias: HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
     /// Windows after the first, which every row attends over at least.
-    pub rest: Value<Chips>,
+    pub rest: Index<Chips>,
 }
 
 type Partition<Heads, Groups, Head, const SCALE: usize, Chips> = partition::Shards<

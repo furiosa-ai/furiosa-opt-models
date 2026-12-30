@@ -32,9 +32,9 @@ pub(super) const SINKS: usize = 2 * Column::SIZE * Pack::SIZE;
 /// the tables the packed body reads. [`packing::Packing`] makes the arrays.
 #[derive(DeviceSend)]
 pub(super) struct Packed<KvHeads: AxisName, Head: AxisName, Chips: M = Chip> {
-    waves: Value<Chips>,
-    depth: Value<Chips>,
-    units: Value<Chips>,
+    waves: Index<Chips>,
+    depth: Index<Chips>,
+    units: Index<Chips>,
     tables: Tables<Waves, Chips>,
     /// Each lane's key position of every slot of each token slice, which each layer writes for its
     /// waves: a lane sees a slot whose position is below its column's limit.

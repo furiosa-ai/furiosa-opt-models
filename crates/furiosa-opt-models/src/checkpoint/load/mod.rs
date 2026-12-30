@@ -321,9 +321,10 @@ mod tests {
     use furiosa_opt_kernels::modules::lora::{GateUp, RANK, Term};
     use furiosa_opt_kernels::modules::normalization::head::HeadNorm;
     use furiosa_opt_kernels::modules::vision::Registers;
-    use furiosa_opt_kernels::tensor::memory::Map;
+    use furiosa_opt_kernels::tensor::memory::Visit;
     use furiosa_opt_kernels::tensor::quantization::{
-        Activations, BlockScales, Cancelled, InputScales, Quantization, ScalePoint, Scaled, Shape,
+        Activations, BlockScales, Cancelled, InputScales, Quantization, ScalePoint, Scaled,
+        WeightShape,
     };
     use furiosa_opt_kernels::tensor::{Chip, Parameter, scalar::F32};
     use furiosa_opt_std::prelude::*;
@@ -385,7 +386,7 @@ mod tests {
     /// FNV-1a 64 of every leaf's bytes on every chip, in tree order.
     struct Digest(u64);
 
-    impl<'a> Map<'a, Staged, Staged> for Digest {
+    impl<'a> Visit<'a, Staged, Staged> for Digest {
         type Error = Infallible;
 
         fn leaf<D: MaterializableScalar, C: M + 'static, E: M + 'static>(
@@ -598,7 +599,7 @@ mod tests {
                         Codes256<m![Inner, Blocks]>,
                         Rows<Inner>,
                         { Quantization::FP8_BLOCK },
-                        Shape<m![Blocks], m![Inner]>,
+                        WeightShape<m![Blocks], m![Inner]>,
                     >,
                 >(plain(), folded),
                 0x08fa_81ba_958d_5eb2,
@@ -610,7 +611,7 @@ mod tests {
                         Codes256<m![Heads, Head, Hidden]>,
                         Cancelled,
                         { Quantization::FP8_BLOCK },
-                        Shape<m![Hidden], m![Heads, Head]>,
+                        WeightShape<m![Hidden], m![Heads, Head]>,
                     >,
                 >(plain(), shared),
                 0x0e7c_a8e3_a976_35fd,
@@ -622,7 +623,7 @@ mod tests {
                         Codes256<m![Inner, Hidden]>,
                         Leaf<bf16, m![Inner]>,
                         { Quantization::Fp8Channel },
-                        Shape<m![Hidden], m![Inner]>,
+                        WeightShape<m![Hidden], m![Inner]>,
                     >,
                 >(plain(), channel),
                 0x5826_9f59_aa99_531b,
@@ -634,7 +635,7 @@ mod tests {
                         Codes256<m![Inner, Blocks]>,
                         Rows<Inner>,
                         { Quantization::Fp8Channel },
-                        Shape<m![Blocks], m![Inner]>,
+                        WeightShape<m![Blocks], m![Inner]>,
                     >,
                 >(plain(), fp8),
                 0x08fa_81ba_958d_5eb2,
@@ -682,7 +683,7 @@ mod tests {
                         Leaf<f4e2m1, m![Inner, Hidden]>,
                         Leaf<f8e4m3, m![Inner, Hidden / 16]>,
                         { NVFP4 },
-                        (Leaf<f32, m![1 # 8]>, Shape<Hidden, Inner>),
+                        (Leaf<f32, m![1 # 8]>, WeightShape<Hidden, Inner>),
                     >,
                 >(plain(), &nvfp4("weight", "weight_scale_2")),
                 0x679c_55f1_1859_6add,

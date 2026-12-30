@@ -47,7 +47,7 @@ pub const MULTI_SPAN_MIN_KEYS: usize = 2 * Span::SIZE + 1;
 /// The extent bounds the work. The visibility mask still selects which keys contribute.
 #[derive(DeviceSend)]
 pub struct KeyCount<Spans, Chips: M = Chip, const MIN: usize = MULTI_SPAN_MIN_KEYS> {
-    count: scalar::Value<Chips>,
+    count: scalar::Index<Chips>,
     shape: PhantomData<Spans>,
 }
 
@@ -1020,7 +1020,7 @@ fn decay<const SLICE: usize, Chips: M, G: M, R: AxisName, const GROUP: usize>(
             { ReduceOp::Max },
             DecayOperand<Chips, G, R, GROUP, SLICE>,
             reduce::Slices<Packets<m![R % { GROUP } / 8], m![R % 8]>, m![R % { SLICE } / 8]>,
-        >::on(|x| x.narrow().sub(raised).exp().widen()),
+        >::before(|x| x.narrow().sub(raised).exp().widen()),
         held,
     )
 }
@@ -1333,7 +1333,7 @@ mod tests {
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::F32;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -1382,9 +1382,9 @@ mod tests {
         value: &Tokens<Three, Seven>,
         visible: &Visible<Three>,
         keys: &KeyCount<Three>,
-        queries: &Value,
-        start: &Value,
-        scattered: &Value,
+        queries: &Index,
+        start: &Index,
+        scattered: &Index,
     ) -> Queries<R, Seven> {
         let rows = Live::<(), R>::all()
             .subrange(start.extent::<m![R]>(), Live::<(), R>::read(queries).rows());
@@ -1524,8 +1524,8 @@ mod tests {
         value: &Tokens<Twenty, Seven>,
         visible: &Visible<Twenty>,
         keys: &KeyCount<Twenty>,
-        queries: &Value,
-        start: &Value,
+        queries: &Index,
+        start: &Index,
     ) -> Queries<R, Seven> {
         let rows = Live::<(), R>::all()
             .subrange(start.extent::<m![R]>(), Live::<(), R>::read(queries).rows());

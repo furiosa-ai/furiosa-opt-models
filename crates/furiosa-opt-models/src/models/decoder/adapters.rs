@@ -423,7 +423,7 @@ pub(super) fn selected<R: AxisName, K: AxisName>(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use furiosa_opt_kernels::tensor::memory::{Map, Memory, Patch};
+    use furiosa_opt_kernels::tensor::memory::{Memory, Patch, Visit};
 
     /// An adapter tree of no weights, told apart by its value.
     #[derive(Debug, PartialEq)]
@@ -438,7 +438,7 @@ pub(super) mod tests {
     impl Transfer for MockTree {
         type In<X: Memory> = Self;
 
-        fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
             from: &'a Self,
             _: &mut V,
         ) -> Result<Self, V::Error> {

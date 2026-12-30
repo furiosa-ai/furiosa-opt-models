@@ -9,7 +9,7 @@ use crate::functional::normalization::rms_norm::rows::{Parts, Wholes, rms_norm};
 use crate::functional::normalization::rms_norm::{EPSILON, Learned, SliceReduce, spread};
 use crate::functional::normalization::{Chunk, Spread, gain};
 use crate::modules::normalization::head::DeferredHeadNorm;
-use crate::primitives::hardware::layout::Single;
+use crate::primitives::layout::Single;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Parameter;
 use crate::tensor::live::Live;

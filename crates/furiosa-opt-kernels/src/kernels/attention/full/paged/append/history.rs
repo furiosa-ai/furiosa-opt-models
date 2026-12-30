@@ -144,7 +144,7 @@ pub(crate) fn last_panel<KvHeads: AxisName, Head: AxisName>(
     input: (
         Layer<&Blocks<KvHeads, Head>>,
         &HbmTensor<i32, Chip, m![Cache / Block]>,
-        &Value,
+        &Index,
     ),
     at: usize,
 ) -> (Tokens<KvHeads, Head>, Tokens<KvHeads, Head>) {
@@ -213,7 +213,7 @@ pub(crate) fn gathered<P: Panel, KvHeads: AxisName, Head: AxisName, W: AxisName>
 /// History block `at` of width `P` up to the history's `length`: the rows past it are unspecified.
 pub(crate) fn gathered_prefix<P: Panel, KvHeads: AxisName, Head: AxisName, W: AxisName>(
     context: &mut Device,
-    (table, pool, length): (&Table<W>, Layer<&Blocks<KvHeads, Head>>, &Value),
+    (table, pool, length): (&Table<W>, Layer<&Blocks<KvHeads, Head>>, &Index),
     at: usize,
 ) -> InDm<KvHeads, Head, P> {
     // The prefix reads committed history only; the table stays readable past it.

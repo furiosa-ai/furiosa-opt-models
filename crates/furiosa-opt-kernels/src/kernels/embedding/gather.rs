@@ -8,7 +8,7 @@ use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::live;
 use crate::tensor::live::Live;
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 use furiosa_opt_std::prelude::*;
 use std::io;
 use std::marker::PhantomData;
@@ -27,7 +27,7 @@ type Write<W, R> = Layout<R>::GroupMut<m![W]>;
 pub struct Rows<'a, D: Scalar, W: AxisName, R: AxisName, Chips: M + 'static = Chip> {
     source: &'a RowStorage<W, D, Chips>,
     /// The source's row count, which the device reads at the launch's start.
-    count: Value<Chips>,
+    count: Index<Chips>,
     shape: PhantomData<R>,
 }
 

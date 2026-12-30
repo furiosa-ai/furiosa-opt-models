@@ -13,7 +13,7 @@ use crate::modules::language::{self, Readout, SelectRow};
 use crate::modules::normalization::Normalize;
 use crate::modules::residual::Residual;
 use crate::modules::vision::{self, Patch};
-use crate::primitives::hardware::layout::Single;
+use crate::primitives::layout::Single;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;

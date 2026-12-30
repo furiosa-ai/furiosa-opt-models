@@ -9,7 +9,7 @@ use crate::Error;
 use crate::primitives::contramap::upload;
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 pub(crate) use append::Causal;
 
 axes![Query = 1024];
@@ -185,7 +185,7 @@ impl<S: AxisName, W: AxisName> AxisName for Words<S, W> {
 #[derive(DeviceSend)]
 pub struct Invocation<Sequences: AxisName, W: AxisName> {
     /// The number of live sequences, which come first.
-    pub live: Value,
+    pub live: Index,
     pub h: HbmTensor<i32, Chip, m![Sequences]>,
     pub lanes: HbmTensor<i32, Chip, m![Sequences, Cache]>,
     pub start: HbmTensor<i32, Chip, m![Sequences]>,
@@ -451,7 +451,7 @@ impl<'a, Sequences: AxisName, W: AxisName> Epoch<'a, Sequences, W> {
         at: usize,
     ) -> usize {
         // SAFETY: one word of a table nothing writes.
-        let word: Value = unsafe {
+        let word: Index = unsafe {
             work.view()
                 .tile::<m![{ Symbol<Words<Sequences, W>> }], 1,
                     m![{ Symbol<Words<Sequences, W>> } = 1 # ({ Symbol<Words<Sequences, W>> })]>(at)
@@ -642,7 +642,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     {
         for sequence in 0..live {
             // SAFETY: each alias reads one immutable metadata element; the host bounds all counts.
-            let (h, start): (Value, Value) = unsafe {
+            let (h, start): (Index, Index) = unsafe {
                 (
                     invocation
                         .h

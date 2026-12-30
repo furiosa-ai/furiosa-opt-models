@@ -365,7 +365,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             );
             let peak = reduce(
                 device,
-                Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
+                Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::before(
                     |score| score.mul(SCALE),
                     |peak| peak.pad().max(&previous),
                 ),
@@ -406,7 +406,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             let sums: Sums = zero(device);
             let peak = reduce(
                 device,
-                Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
+                Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::before(
                     |score| score.mul(SCALE),
                     |peak| peak.pad().max(&previous),
                 ),

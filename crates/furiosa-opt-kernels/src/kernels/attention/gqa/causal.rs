@@ -245,7 +245,7 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::models::diffusion::minimax_h3::text::causal::Causal;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use furiosa_opt_std::runtime::launch;
 
     axes![Capacity = 256, KvHeads = 2, Groups = 8, Head = 128];
@@ -262,7 +262,7 @@ mod tests {
         queries: &Queries,
         keys: &Keys,
         values: &Keys,
-        count: &Value<Chip>,
+        count: &Index<Chip>,
     ) -> Queries {
         let work = Live::<(), Capacity, Panel>::read_blocks(count);
         // SAFETY: read-only aliases pass the three operands under the same runtime prefix.

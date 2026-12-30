@@ -15,7 +15,7 @@
 
 use super::*;
 use crate::kernels::attention::full::paged::LayerPool;
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 pub(crate) use attend::ItemKvScalar;
 use furiosa_opt_std::runtime::HbmBuffer;
 pub use packing::{Packing, Tiling};
@@ -89,7 +89,7 @@ pub struct Items<
     Time: AxisName = WideTime64,
     D: Records = bf16,
 > {
-    rows: Value<Chips>,
+    rows: Index<Chips>,
     packed: packed::Packed<KvHeads, Head, Chips>,
     wide: wide::Wide<KvHeads, Head, Waves, Chips, Time>,
     slots: D::Slots<KvHeads, Head, Waves, Chips>,
@@ -133,7 +133,7 @@ impl<
         wide::Wide::<KvHeads, Head, Waves, Chips, Time>::scratch::<GroupTile<G>>();
 
     /// The rows the items attend, from row 0.
-    pub fn rows(&self) -> &Value<Chips> {
+    pub fn rows(&self) -> &Index<Chips> {
         &self.rows
     }
 
@@ -396,7 +396,7 @@ pub(crate) mod tests {
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::live::Rows;
     use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::{HostBufferSlice, launch};
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -444,7 +444,7 @@ pub(crate) mod tests {
         device: &mut Device,
         query: &Queries<H, G>,
         items: &Items<H, G, Head, Waves<WAVES>>,
-        layers: &Value,
+        layers: &Index,
         pool: &mut Pool<H>,
         attended: &mut Queries<H, G>,
     ) {

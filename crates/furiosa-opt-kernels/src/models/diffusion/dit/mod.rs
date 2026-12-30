@@ -12,7 +12,7 @@ use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language};
-pub use crate::primitives::hardware::layout::Single;
+pub use crate::primitives::layout::Single;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

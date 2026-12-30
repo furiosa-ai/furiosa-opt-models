@@ -68,10 +68,15 @@ pub(crate) trait Window: AxisName + Sized {
     ) -> HbmTensorViewMut<'_, D, X, Written<C, Self>>;
 }
 
-/// A span with a counterpart of twice the rows, block and samples: the up-sampled rows of an
-/// activation. The model that computes the span names the counterpart.
-pub(crate) trait Doubled: Window {
-    type Twice: Window;
+/// Transposed convolution stride factor from one span to another.
+pub struct Factor<const N: usize>;
+
+/// Anti-aliased doubling that keeps each slice's block count.
+pub struct Doubled;
+
+/// A span that scales by `By` into another [`Window`].
+pub(crate) trait Scaled<By>: Window {
+    type Output: Window;
 }
 
 /// Every row of a frame.

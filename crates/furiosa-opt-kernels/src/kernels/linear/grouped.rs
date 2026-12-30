@@ -41,7 +41,7 @@ impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Grouped<In, Out
         weight: Parameter<Layout<In, Out>, Chips, X::Tensor<bf16, Chips, Layout<In, Out>>>,
     ) -> Self {
         Self {
-            weight: weight.into_tensor(),
+            weight: weight.tensor,
             shape: PhantomData,
         }
     }
@@ -202,7 +202,7 @@ mod prefix_tests {
     use crate::tensor::Parameter;
     use crate::tensor::live::{Live, Rows};
     use crate::tensor::memory::Dram;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
@@ -232,7 +232,7 @@ mod prefix_tests {
         device: &mut Device,
         module: &Borrowed<'_>,
         input: &Input,
-        blocks: &Value<m![1]>,
+        blocks: &Index<m![1]>,
         output: &mut Output,
     ) {
         let prefix = Live::<(), R, B>::read_blocks(blocks).with(input);
@@ -240,7 +240,7 @@ mod prefix_tests {
     }
 
     #[device(chip = 1)]
-    fn owned(device: &mut Device, module: &Owned, input: &Input, blocks: &Value<m![1]>) -> Output {
+    fn owned(device: &mut Device, module: &Owned, input: &Input, blocks: &Index<m![1]>) -> Output {
         let prefix = Live::<(), R, B>::read_blocks(blocks).with(input);
         let result: Live<Output, R> = module.forward(device, &prefix);
         result.into_value()
@@ -251,7 +251,7 @@ mod prefix_tests {
         device: &mut Device,
         module: &FullProjection,
         input: &FullInput,
-        blocks: &Value<m![1]>,
+        blocks: &Index<m![1]>,
         output: &mut FullOutput,
     ) {
         let prefix = Live::<(), FullRows, B>::read_blocks(blocks).with(input);
@@ -316,7 +316,7 @@ mod prefix_tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-            let count: Value<m![1]> = HostTensor::<i32, m![1]>::from_vec([rows as i32 / 256])
+            let count: Index<m![1]> = HostTensor::<i32, m![1]>::from_vec([rows as i32 / 256])
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();

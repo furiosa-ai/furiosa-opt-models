@@ -2,7 +2,7 @@
 //! the sine argument reduced to one period exactly in fixed point.
 use crate::Module;
 use crate::functional::convolution::frames::{
-    Blocked, Blocks, Doubled, Frames, Pads, Phase, Row, Stereo, Upsampled, Window,
+    Blocked, Blocks, Doubled, Frames, Pads, Phase, Row, Scaled, Stereo, Upsampled, Window,
 };
 use crate::functional::convolution::transpose::{INTEGER, UpBand};
 use crate::functional::convolution::{DownBand, frames};
@@ -108,8 +108,17 @@ pub struct AntiAliased<
     pub down: Convolution<D, (), 2>,
 }
 
-impl<'x, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Doubled, X: M, U, B, I, F>
-    Module<&'x Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
+impl<
+    'x,
+    D: MaterializableScalar + FetchCast<bf16>,
+    C: AxisName,
+    S: Scaled<Doubled>,
+    X: M,
+    U,
+    B,
+    I,
+    F,
+> Module<&'x Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
 where
     U: Borrow<UpBand<X>>,
     B: Borrow<DownBand<X>>,
@@ -121,17 +130,17 @@ where
     fn forward(&self, device: &mut Device, input: &'x Frames<D, C, S, X>) -> Self::Output {
         const {
             assert!(
-                S::Twice::SIZE == 2 * S::SIZE
-                    && S::Twice::BLOCK == 2 * S::BLOCK
-                    && S::Twice::SAMPLES == 2 * S::SAMPLES
+                S::Output::SIZE == 2 * S::SIZE
+                    && S::Output::BLOCK == 2 * S::BLOCK
+                    && S::Output::SAMPLES == 2 * S::SAMPLES
             )
         };
         let fixed = self.up.forward(&mut *device, input);
         let activated = self.snake.forward(&mut *device, &fixed);
         // SAFETY: two phases of a block's rows are the doubled span's rows of that block.
-        let activated: Blocked<bf16, C, S::Twice, X> = unsafe { activated.reshape() };
-        let mut upsampled = Frames::<bf16, C, S::Twice, X>::new();
-        frames::store::<_, _, S::Twice, _>(&mut *device, &activated, &mut upsampled);
+        let activated: Blocked<bf16, C, S::Output, X> = unsafe { activated.reshape() };
+        let mut upsampled = Frames::<bf16, C, S::Output, X>::new();
+        frames::store::<_, _, S::Output, _>(&mut *device, &activated, &mut upsampled);
         frames::Edge::fill(&mut *device, &mut upsampled, 2 * S::SAMPLES);
         let filtered = self
             .down
@@ -144,8 +153,18 @@ where
 }
 
 /// Residual branches receive a reference to their input, which may already borrow its frame.
-impl<'x, 'a, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Doubled, X: M, U, B, I, F>
-    Module<&'x &'a Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
+impl<
+    'x,
+    'a,
+    D: MaterializableScalar + FetchCast<bf16>,
+    C: AxisName,
+    S: Scaled<Doubled>,
+    X: M,
+    U,
+    B,
+    I,
+    F,
+> Module<&'x &'a Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
 where
     U: Borrow<UpBand<X>>,
     B: Borrow<DownBand<X>>,

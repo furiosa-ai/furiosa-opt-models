@@ -13,8 +13,10 @@
 use super::embeddings::Chips;
 use crate::Module;
 use crate::functional::convolution;
-use crate::functional::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
-use crate::functional::convolution::transpose::{Half, Phased, Quad, Three, Upsampled};
+use crate::functional::convolution::frames::{
+    Doubled, Edge, Factor, Phase, Scaled, Span, Stereo, Zero,
+};
+use crate::functional::convolution::transpose::{Half, Phased, Quad, Three};
 use crate::functional::convolution::{Produced, Reach, Split, transpose};
 use crate::models::diffusion::minimax_h3::audio::latent::Lift;
 use crate::models::diffusion::minimax_h3::audio::snake::AntiAliased;
@@ -272,48 +274,48 @@ pub type TwoHundredth = Span<41600, 200, 41400>;
 pub type FourHundredth = Span<83200, 400, 82800>;
 pub type Samples = Span<166400, 800, 165600>;
 
-impl Upsampled<5> for Latent {
+impl Scaled<Factor<5>> for Latent {
     type Output = Fifth;
 }
-impl Upsampled<5> for Fifth {
+impl Scaled<Factor<5>> for Fifth {
     type Output = TwentyFifth;
 }
-impl Upsampled<2> for TwentyFifth {
+impl Scaled<Factor<2>> for TwentyFifth {
     type Output = Fiftieth;
 }
-impl Upsampled<2> for Fiftieth {
+impl Scaled<Factor<2>> for Fiftieth {
     type Output = Hundredth;
 }
-impl Upsampled<2> for Hundredth {
+impl Scaled<Factor<2>> for Hundredth {
     type Output = TwoHundredth;
 }
-impl Upsampled<2> for TwoHundredth {
+impl Scaled<Factor<2>> for TwoHundredth {
     type Output = FourHundredth;
 }
-impl Upsampled<2> for FourHundredth {
+impl Scaled<Factor<2>> for FourHundredth {
     type Output = Samples;
 }
 
-impl Doubled for Fifth {
-    type Twice = Span<2080, 16, 2070>;
+impl Scaled<Doubled> for Fifth {
+    type Output = Span<2080, 16, 2070>;
 }
-impl Doubled for TwentyFifth {
-    type Twice = Span<10400, 80, 10350>;
+impl Scaled<Doubled> for TwentyFifth {
+    type Output = Span<10400, 80, 10350>;
 }
-impl Doubled for Fiftieth {
-    type Twice = Span<20800, 160, 20700>;
+impl Scaled<Doubled> for Fiftieth {
+    type Output = Span<20800, 160, 20700>;
 }
-impl Doubled for Hundredth {
-    type Twice = Span<41600, 208, 41400>;
+impl Scaled<Doubled> for Hundredth {
+    type Output = Span<41600, 208, 41400>;
 }
-impl Doubled for TwoHundredth {
-    type Twice = Span<83200, 400, 82800>;
+impl Scaled<Doubled> for TwoHundredth {
+    type Output = Span<83200, 400, 82800>;
 }
-impl Doubled for FourHundredth {
-    type Twice = Span<166400, 800, 165600>;
+impl Scaled<Doubled> for FourHundredth {
+    type Output = Span<166400, 800, 165600>;
 }
-impl Doubled for Samples {
-    type Twice = Span<332800, 1600, 331200>;
+impl Scaled<Doubled> for Samples {
+    type Output = Span<332800, 1600, 331200>;
 }
 
 axes![

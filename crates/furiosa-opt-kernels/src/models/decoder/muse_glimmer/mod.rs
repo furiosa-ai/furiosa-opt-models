@@ -24,7 +24,7 @@ use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::transformer::SandwichNorm;
 use crate::modules::{attention, language};
-use crate::primitives::hardware::layout::Sixteen;
+use crate::primitives::layout::Sixteen;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;

@@ -70,10 +70,6 @@ impl<Head: AxisName> Rotation<Head> {
 pub(crate) type HeadTile<Heads, Head, D = bf16, Chips = Chip> =
     DmTensor<D, Chips, Cluster, m![{Heads} # 256], m![Head]>;
 
-pub(crate) struct Rotate<'r, Head: AxisName, R: AxisName, Chips: M> {
-    rotation: &'r Rotation<Head, Chips, R>,
-}
-
 type Lines<Width, Head> = m![{ tiles::T<Width, Head> } % ({ tiles::D<Width, Head> })];
 type TileCoefficients<Width, Head, Chips> = VrfTensor<
     f32,
@@ -82,43 +78,6 @@ type TileCoefficients<Width, Head, Chips> = VrfTensor<
     tiles::Slices<Width, Head>,
     m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
 >;
-
-impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M, Q: M>
-    tiles::Pass<Width, Head, Chips, Q> for Rotate<'_, Head, R, Chips>
-{
-    fn apply(
-        &self,
-        device: &mut Device,
-        rows: &tiles::Tile<bf16, Width, Head, Chips, Q>,
-        at: usize,
-        output: &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
-    ) {
-        let coefficients = fetch_tiles::<Width, Head, R, Chips>(device, self.rotation, at);
-        rotate_tile(device, rows, &coefficients, output);
-    }
-}
-
-impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M, Q: M>
-    tiles::Both<Width, Head, Chips, Q> for Rotate<'_, Head, R, Chips>
-{
-    fn apply(
-        &self,
-        device: &mut Device,
-        (first, second): (
-            &tiles::Tile<bf16, Width, Head, Chips, Q>,
-            &tiles::Tile<bf16, Width, Head, Chips, Q>,
-        ),
-        at: usize,
-        (first_out, second_out): (
-            &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
-            &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
-        ),
-    ) {
-        let coefficients = fetch_tiles::<Width, Head, R, Chips>(device, self.rotation, at);
-        rotate_tile(device, first, &coefficients, first_out);
-        rotate_tile(device, second, &coefficients, second_out);
-    }
-}
 
 /// Each of `Rows` rows' rotation over the rotated dimensions: `[cos | sin]` for the first input
 /// half and `[-sin | cos]` for the second.
@@ -875,7 +834,10 @@ where
     let mut output = L::new();
     tiles::sweep(
         device,
-        &Rotate { rotation },
+        |device, rows, at, output| {
+            let coefficients = fetch_tiles::<Width, Head, R, Chips>(device, rotation, at);
+            rotate_tile(device, rows, &coefficients, output);
+        },
         Live::<(), R>::all().with(input),
         &mut output,
     );
@@ -894,7 +856,11 @@ where
     let (mut rotated_query, mut rotated_key) = (L::new(), L::new());
     tiles::sweep_both(
         device,
-        &Rotate { rotation },
+        |device, (first, second), at, (first_out, second_out)| {
+            let coefficients = fetch_tiles::<Width, Head, R, Chips>(device, rotation, at);
+            rotate_tile(device, first, &coefficients, first_out);
+            rotate_tile(device, second, &coefficients, second_out);
+        },
         Live::<(), R>::all().with((query, key)),
         (&mut rotated_query, &mut rotated_key),
     );
@@ -1273,7 +1239,7 @@ mod tests {
         use crate::modules::normalization::head::HeadNorm;
         use crate::modules::rotary::Rotary;
         use crate::tensor::live::{Live, Rows};
-        use crate::tensor::scalar::Value;
+        use crate::tensor::scalar::Index;
         use crate::tests::DEVICE;
         use furiosa_opt_std::prelude::*;
         use furiosa_opt_std::runtime::{HbmBuffer, launch};
@@ -1292,8 +1258,8 @@ mod tests {
             &'a Data,
             &'a Data,
             &'a Positions,
-            &'a Value<Chips>,
-            &'a Value<Chips>,
+            &'a Index<Chips>,
+            &'a Index<Chips>,
         );
         const EPSILON: usize = 1e-5_f32.to_bits() as usize;
         const POISON: u16 = 0x7fc1;
@@ -1467,7 +1433,7 @@ mod tests {
             start / tile * tile..(start + count).div_ceil(tile) * tile
         }
 
-        async fn scalar(device: &mut Device, n: usize) -> Value<Chips> {
+        async fn scalar(device: &mut Device, n: usize) -> Index<Chips> {
             HostTensor::<i32, m![{ Chips }, 1]>::from_vec([n as i32; 4])
                 .to_hbm(&mut device.pdma)
                 .await

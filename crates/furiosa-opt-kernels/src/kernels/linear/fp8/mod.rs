@@ -189,7 +189,7 @@ mod tests {
     use crate::primitives::layout::Sixteen;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use std::iter;
     use std::marker::PhantomData;
 
@@ -333,7 +333,7 @@ mod tests {
             HbmTensor<f32, Chip, m![O, 1 # 8]>,
             { Quantization::Fp8Channel },
         >,
-        live: &Value,
+        live: &Index,
         input: &HbmTensor<bf16, Chip, RowMajor<I, Sixteen>>,
     ) -> HbmTensor<bf16, Chip, RowMajor<O, Sixteen>> {
         let value = contramap::<Spread<I, Sixteen>, { Transport::Tdma }, (), _>(device, input);

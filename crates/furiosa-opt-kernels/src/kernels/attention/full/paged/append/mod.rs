@@ -4,7 +4,7 @@ use crate::primitives::contramap::Fill;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 use causal::causal_block;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -580,7 +580,7 @@ pub(crate) struct Input<
     pub causal: &'a Causal,
     pub table: &'a Table<W>,
     /// The history key count as the history gathers read it.
-    pub history: &'a Value,
+    pub history: &'a Index,
     /// The committed history length in every lane: the partial last history panel keeps only the
     /// keys the history gather defines, since the fresh rows are attended from `key` and `value`.
     pub lanes: &'a HbmTensor<i32, Chip, m![Cache]>,
@@ -1355,7 +1355,7 @@ mod tests {
         value: Fresh,
         causal: Causal,
         table: Table<Windows>,
-        h: Value,
+        h: Index,
         work: HbmTensor<i32, Chip, m![{ Symbol<Words<Sequences, Windows>> }]>,
         lanes: HbmTensor<i32, Chip, m![Cache]>,
         slots: SlotTable<Windows>,

@@ -251,7 +251,6 @@ fn model(path: &str) -> Option<&str> {
 /// Whether `code` names a primitive that computes. A layout computes nothing, nor does a move.
 fn computes(code: &str) -> bool {
     code.replace("primitives::{Transport,contramap}", "")
-        .replace("primitives::hardware::layout", "")
         .replace("primitives::layout", "")
         .contains("primitives")
 }

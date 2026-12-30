@@ -319,7 +319,7 @@ mod tests {
     use crate::tensor::live::Rows;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::F32;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use gqa::items::tests as items;
@@ -377,7 +377,7 @@ mod tests {
         device: &mut Device,
         query: &Queries<R, KvHeads, G>,
         pages: &Pages<R, Windows>,
-        live: &Value,
+        live: &Index,
         pool: &mut items::Pool,
         attended: &mut Queries<R, KvHeads, G>,
     ) {

@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::memory::Depth;
 use furiosa_opt_kernels::tensor::quantization::{
-    BlockScales, Cancelled, ProjectionPart, Quantization, Scaled, Shape,
+    BlockScales, Cancelled, ProjectionPart, Quantization, Scaled, WeightShape,
 };
 use furiosa_opt_std::prelude::*;
 
@@ -223,7 +223,7 @@ fn folded_pair_reader<In: M + 'static, Out: M + 'static>(
 }
 
 impl<In: M + 'static, Out: M + 'static, W> Load
-    for Scaled<W, (), { Quantization::FP8_BLOCK }, Shape<In, Out>>
+    for Scaled<W, (), { Quantization::FP8_BLOCK }, WeightShape<In, Out>>
 where
     W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>>,
 {
@@ -237,7 +237,7 @@ where
 }
 
 impl<In: M + 'static, Heads: AxisName, Head: AxisName, W> Load
-    for Scaled<W, Cancelled, { Quantization::FP8_BLOCK }, Shape<In, m![Heads, Head]>>
+    for Scaled<W, Cancelled, { Quantization::FP8_BLOCK }, WeightShape<In, m![Heads, Head]>>
 where
     W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ m![Heads, Head] }, { In }] }]>>,
 {
@@ -252,7 +252,7 @@ where
 
 /// Block scales folded under each output row's largest, the one scale a row keeps.
 impl<In: M + 'static, Out: M + 'static, W, S: Leaf<Scalar = f32>> Load
-    for Scaled<W, S, { Quantization::FP8_BLOCK }, Shape<In, Out>>
+    for Scaled<W, S, { Quantization::FP8_BLOCK }, WeightShape<In, Out>>
 where
     (W, S): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
@@ -302,7 +302,7 @@ impl ChannelScale for bf16 {
 }
 
 impl<In: M + 'static, Out: M + 'static, W, S: Leaf<Scalar: ChannelScale>> Load
-    for Scaled<W, S, { Quantization::Fp8Channel }, Shape<In, Out>>
+    for Scaled<W, S, { Quantization::Fp8Channel }, WeightShape<In, Out>>
 where
     (W, S): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,

@@ -56,9 +56,9 @@ pub(crate) struct Slots<
     J: AxisName,
     Chips: M + 'static = Chip,
 > {
-    groups: Value<Chips>,
-    waves: Value<Chips>,
-    depth: Value<Chips>,
+    groups: Index<Chips>,
+    waves: Index<Chips>,
+    depth: Index<Chips>,
     entries: HbmTensor<i32, Chips, m![Waves, T, Half, J, Column]>,
     lengths: HbmTensor<i32, Chips, m![Waves, Half, J, Column]>,
     queries: HbmTensor<i32, Chips, m![SlotGroups, Half, Column, J]>,

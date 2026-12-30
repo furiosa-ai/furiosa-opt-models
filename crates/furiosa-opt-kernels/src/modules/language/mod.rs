@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 pub use backbone::Backbone;
 pub use embedding::{ConditionedEmbedding, Embedding, Embeddings, Lookup};
 use furiosa_opt_std::prelude::*;
@@ -24,13 +24,13 @@ mod layers;
 #[derive(DeviceSend)]
 pub struct Input<R, Tokens, Cache, Chips: M = Chip> {
     pub(crate) tokens: Tokens,
-    pub(crate) count: Value<Chips>,
+    pub(crate) count: Index<Chips>,
     pub(crate) cache: Cache,
     pub(crate) rows: PhantomData<R>,
 }
 
 impl<R, Tokens, Cache, Chips: M> Input<R, Tokens, Cache, Chips> {
-    pub const fn new(tokens: Tokens, count: Value<Chips>, cache: Cache) -> Self {
+    pub const fn new(tokens: Tokens, count: Index<Chips>, cache: Cache) -> Self {
         Self {
             tokens,
             count,

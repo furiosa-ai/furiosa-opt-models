@@ -4,7 +4,7 @@ use crate::primitives::contramap::upload;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::Block;
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 use std::io;
@@ -28,8 +28,8 @@ pub type PositionTable<W, Chips> = HbmTensor<i32, Chips, m![{ Symbol<Reach<W>> }
 /// What the host stages for one causal prompt chunk over at most `W` windows of 512 keys.
 #[derive(DeviceSend)]
 pub struct CausalChunkPages<W: AxisName, Chips: M + 'static = Chip> {
-    pub rows: Value<Chips>,
-    pub history: Value<Chips>,
+    pub rows: Index<Chips>,
+    pub history: Index<Chips>,
     pub blocks: BlockTable<W, Chips>,
     pub positions: PositionTable<W, Chips>,
 }

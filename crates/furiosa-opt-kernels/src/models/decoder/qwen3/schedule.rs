@@ -22,7 +22,7 @@ use crate::models::decoder::{
     self, Config, Head, Hidden, Intermediate, KvHeads, channel_scaled, dense,
 };
 use crate::modules::attention::NormalizedQkv;
-use crate::primitives::hardware::layout::AxisFactor;
+use crate::primitives::layout::AxisFactor;
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Transfer};

@@ -28,7 +28,7 @@ use crate::primitives::order::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::{Chip, Parameter};
 use core::marker::PhantomData;
-use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Stereo, Window};
+use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Scaled, Stereo, Window};
 use furiosa_opt_std::prelude::*;
 use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 
@@ -166,9 +166,9 @@ type Lanes<D, In, Out, Tap, S> = m![{ Within<D, In, Out, Tap, S> } / 8];
 
 /// `y[c, t] = sum_k f[k] x[c, clamp(2t + k - 5)]` for every row of each block, the result in the
 /// output span `S`; `input` repeats its edge samples over its padding rows.
-pub(crate) fn interpolate_down<C: AxisName, S: Doubled, X: M>(
+pub(crate) fn interpolate_down<C: AxisName, S: Scaled<Doubled>, X: M>(
     device: &mut Device,
-    input: &Frames<bf16, C, S::Twice, X>,
+    input: &Frames<bf16, C, S::Output, X>,
     weight: &DownBand<X>,
 ) -> Blocked<bf16, C, S, X> {
     const {
@@ -182,9 +182,9 @@ pub(crate) fn interpolate_down<C: AxisName, S: Doubled, X: M>(
         DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![{ Symbol<Groups<S>> }, Reach, C]>;
     // SAFETY: each window's sixteen-row groups are relabeled as the output's eight-row groups.
     let near: Rows<C, S, X> =
-        unsafe { frames::rows::<_, _, S::Twice, _>(&mut *device, input, LEAD - 5).reshape() };
+        unsafe { frames::rows::<_, _, S::Output, _>(&mut *device, input, LEAD - 5).reshape() };
     let far: Rows<C, S, X> =
-        unsafe { frames::rows::<_, _, S::Twice, _>(&mut *device, input, LEAD - 5 + 16).reshape() };
+        unsafe { frames::rows::<_, _, S::Output, _>(&mut *device, input, LEAD - 5 + 16).reshape() };
     let band = contramap::<
         DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![Lane, Split, Term, Reach]>,
         { Transport::Tdma },

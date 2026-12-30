@@ -5,7 +5,7 @@ use crate::Module;
 use crate::modules::diffusion::GatedAdd;
 use crate::modules::linear::{Affine, Unrounded};
 use crate::modules::normalization::LayerNorm;
-use crate::primitives::hardware::layout::Single;
+use crate::primitives::layout::Single;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use core::borrow::Borrow;
 use core::fmt;

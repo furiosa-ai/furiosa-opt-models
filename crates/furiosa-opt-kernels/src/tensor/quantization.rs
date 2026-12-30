@@ -108,7 +108,7 @@ pub enum ScalePoint {
 }
 
 /// A weight quantized as `Q`: its codes, their scales, and `Extra`, what else restoring them
-/// takes. A form whose codes are rearranged for the device names the weight's [`Shape`] there.
+/// takes. A form whose codes are rearranged for the device names the weight's [`WeightShape`] there.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Scaled<Codes, Scales, const Q: Quantization, Extra = ()> {
@@ -154,7 +154,7 @@ impl<
 }
 
 /// The `[Out, In]` weight that codes in a device layout hold.
-pub type Shape<In, Out> = PhantomData<fn() -> (In, Out)>;
+pub type WeightShape<In, Out> = PhantomData<fn() -> (In, Out)>;
 
 /// The scales of a projection whose rows of one head share one scale: none kept, as a head norm of
 /// the rows its codes give cancels each head's scale but in epsilon.

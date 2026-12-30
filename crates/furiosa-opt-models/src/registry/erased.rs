@@ -88,7 +88,7 @@ mod tests {
     use crate::checkpoint::Checkpoint;
     use crate::models::Scoped;
     use crate::tensor::{Dtype, Tensor, host};
-    use furiosa_opt_kernels::tensor::quantization::{Quantization, Scaled, Shape};
+    use furiosa_opt_kernels::tensor::quantization::{Quantization, Scaled, WeightShape};
     use furiosa_opt_std::prelude::*;
     use std::collections::BTreeMap;
 
@@ -162,7 +162,7 @@ mod tests {
             HbmTensor<f8e4m3, m![1], m![Height, Width]>,
             HbmTensor<f32, m![1], m![Height]>,
             { Quantization::Fp8Channel },
-            Shape<m![Width], m![Height]>,
+            WeightShape<m![Width], m![Height]>,
         >;
         let stored = |bytes: Vec<u8>, shape: [usize; 2], dtype| {
             Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), dtype)

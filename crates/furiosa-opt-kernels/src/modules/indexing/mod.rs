@@ -6,7 +6,7 @@ pub use store::Store;
 
 use crate::Module;
 use crate::functional::attention::table;
-use crate::primitives::hardware::layout::{Packets, Single};
+use crate::primitives::layout::{Packets, Single};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

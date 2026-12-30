@@ -17,14 +17,14 @@ use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Argmax, Embedding, Greedy};
 use crate::modules::linear::{Affine, Linear};
 use crate::modules::rotary::Rotary;
-use crate::primitives::hardware::layout::{Eight, Single};
+use crate::primitives::layout::{Eight, Single};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{Quantization, Scaled};
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -63,7 +63,7 @@ pub struct Each<Leaf>(pub Leaf);
 pub struct Input<Rotations, Sliding: AxisName, Full: AxisName, R: AxisName = Capacity> {
     pub tokens: Ids<R>,
     /// The live rows.
-    pub live: Value,
+    pub live: Index,
     pub rotation: Rotations,
     pub sliding: Reads<Sliding, R>,
     pub full: Reads<Full, R>,

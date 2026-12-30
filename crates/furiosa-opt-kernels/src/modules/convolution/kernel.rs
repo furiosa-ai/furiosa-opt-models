@@ -1,11 +1,9 @@
 //! Convolutions over audio frames, sequences and images, and the reshapes around them.
 
-#![allow(private_interfaces, reason = "only this crate implements `Doubled`")]
-
 use crate::Module;
 use crate::functional::convolution;
 use crate::functional::convolution::frames::{
-    Blocked, Doubled, Frames, LEAD, Pads, Stereo, Window,
+    Blocked, Doubled, Frames, LEAD, Pads, Scaled, Stereo, Window,
 };
 use crate::functional::convolution::image::Image;
 use crate::functional::convolution::tiling::Strategy;
@@ -67,9 +65,11 @@ where
     }
 }
 
-impl<'x, C: AxisName, S: Doubled, X: M, W>
-    Module<(&'x Frames<bf16, C, S::Twice, X>, PhantomData<S>)> for Convolution<W, (), 2>
+impl<'x, C: AxisName, S, T, X: M, W> Module<(&'x Frames<bf16, C, T, X>, PhantomData<S>)>
+    for Convolution<W, (), 2>
 where
+    S: Scaled<Doubled, Output = T>,
+    T: Window,
     W: Borrow<DownBand<X>>,
 {
     type Output = Blocked<bf16, C, S, X>;
@@ -77,7 +77,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, _): (&'x Frames<bf16, C, S::Twice, X>, PhantomData<S>),
+        (input, _): (&'x Frames<bf16, C, T, X>, PhantomData<S>),
     ) -> Self::Output {
         convolution::interpolate_down(device, input, self.weight.borrow())
     }

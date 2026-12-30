@@ -303,7 +303,7 @@ mod tests {
     use crate::primitives::layout::Sixteen;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use furiosa_opt_std::runtime::launch;
     use std::iter;
 
@@ -321,7 +321,7 @@ mod tests {
     fn early_rows<I: AxisName, O: AxisName>(
         device: &mut Device,
         affine: &Coded<I, O>,
-        live: &Value,
+        live: &Index,
         input: &HbmTensor<bf16, Chip, RowMajor<I, Sixteen>>,
     ) -> HbmTensor<bf16, Chip, RowMajor<O, Sixteen>> {
         let value = contramap::<Spread<I, Sixteen>, { Transport::Tdma }, (), _>(device, input);

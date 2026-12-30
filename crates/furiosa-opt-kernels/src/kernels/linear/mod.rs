@@ -45,7 +45,7 @@ pub(crate) mod tests {
     use crate::primitives::{Transport, contramap};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tensor::{Parameter, live};
     use crate::tests::DEVICE;
     use crate::{Module, modules};
@@ -208,7 +208,7 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn project_rows<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
-        rows: &Value,
+        rows: &Index,
         dense: &modules::linear::Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()>,
         input: &Rows<In, Out, R>,
     ) -> Projected<Out, R> {

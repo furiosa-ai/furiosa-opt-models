@@ -29,7 +29,7 @@ use crate::modules::collective;
 use crate::modules::indexing::{Scatter, Store};
 use crate::modules::language::Embedding;
 use crate::primitives::contramap::{AllGather, Fill, Permute};
-use crate::primitives::hardware::layout::Tile;
+use crate::primitives::layout::Tile;
 use crate::primitives::{Command, Contract, Contramap, Transport, contract, contramap};
 use crate::tensor::cache::Layer;
 use crate::tensor::live::Live;

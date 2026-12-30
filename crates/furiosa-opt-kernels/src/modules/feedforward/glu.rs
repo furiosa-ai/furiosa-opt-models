@@ -110,7 +110,7 @@ mod tests {
     use crate::tensor::Chip;
     use crate::tensor::live::tests::count;
     use crate::tensor::live::{Live, Rows};
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -140,7 +140,7 @@ mod tests {
     fn projected<H: AxisName, I: AxisName, R: AxisName>(
         device: &mut Device,
         mlp: &Bf16<H, I>,
-        rows: &Value,
+        rows: &Index,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
     ) -> HbmTensor<bf16, Chip, m![R, H]>
     where

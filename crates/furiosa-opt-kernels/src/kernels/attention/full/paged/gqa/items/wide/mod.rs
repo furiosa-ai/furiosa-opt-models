@@ -65,10 +65,10 @@ pub(super) struct Wide<
     Chips: M = Chip,
     Time: AxisName = WideTime64,
 > {
-    waves: Value<Chips>,
-    depth: Value<Chips>,
-    units: Value<Chips>,
-    merges: Value<Chips>,
+    waves: Index<Chips>,
+    depth: Index<Chips>,
+    units: Index<Chips>,
+    merges: Index<Chips>,
     tables: Tables<Waves, Chips, Time>,
     jobs: Jobs<Decodes, Input, Chips>,
     /// Each token slice's key positions, which each layer writes for its waves.

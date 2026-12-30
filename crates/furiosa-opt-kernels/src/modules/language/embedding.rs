@@ -6,7 +6,7 @@ use crate::functional::embedding;
 use crate::functional::embedding::{Ids, Launch, Vectors, reorder};
 use crate::functional::normalization::Spread;
 use crate::modules::indexing::ByteOffset;
-use crate::primitives::hardware::layout::Packets;
+use crate::primitives::layout::Packets;
 use crate::tensor::Parameter;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;

@@ -8,7 +8,7 @@ use crate::functional::linear::projection::Vector;
 use crate::functional::linear::stream::Columns;
 use crate::functional::linear::{Matrix, affine, kernel, projection, stream};
 use crate::functional::normalization::Spread;
-use crate::primitives::hardware::layout;
+use crate::primitives::layout;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;

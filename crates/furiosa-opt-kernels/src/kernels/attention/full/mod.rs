@@ -412,152 +412,16 @@ pub(crate) mod heads {
             }
         }
 
-        /// One pass over a tile of head rows.
-        pub(crate) trait Pass<Width: AxisName, Head: AxisName, Chips: M, Q: M> {
-            /// Tile `at`, written, through the pass into `output`.
-            fn apply(
-                &self,
-                device: &mut Device,
-                tile: &Tile<bf16, Width, Head, Chips, Q>,
-                at: usize,
-                output: &mut Tile<bf16, Width, Head, Chips, Q>,
-            );
-        }
-
-        /// One pass over the same tile of two row sequences, so what the tile's rows share writes
-        /// once for both.
-        pub(crate) trait Both<Width: AxisName, Head: AxisName, Chips: M, Q: M> {
-            /// Tile `at` of both sequences, written, through the pass into the outputs.
-            fn apply(
-                &self,
-                device: &mut Device,
-                tiles: (
-                    &Tile<bf16, Width, Head, Chips, Q>,
-                    &Tile<bf16, Width, Head, Chips, Q>,
-                ),
-                at: usize,
-                outputs: (
-                    &mut Tile<bf16, Width, Head, Chips, Q>,
-                    &mut Tile<bf16, Width, Head, Chips, Q>,
-                ),
-            );
-        }
-
-        /// The head norm's operands.
-        struct Normalize<Width: AxisName, Head: AxisName, Chips: M> {
-            weight: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]>,
-            epsilon: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
-        }
-
-        impl<Width: AxisName, Head: AxisName, Chips: M, Q: M> Pass<Width, Head, Chips, Q>
-            for Normalize<Width, Head, Chips>
-        {
-            fn apply(
-                &self,
-                device: &mut Device,
-                rows: &Tile<bf16, Width, Head, Chips, Q>,
-                _: usize,
-                normalized: &mut Tile<bf16, Width, Head, Chips, Q>,
-            ) {
-                let mean: Statistic<Width, Head, Chips, Q> = reduce(
-                    device,
-                    Reduce::<
-                        { ReduceOp::Sum },
-                        Statistic<Width, Head, Chips, Q>,
-                        Along<Head, super::Norm<Q, Head>, m![{ Q }]>,
-                    >::on(
-                        |x| x.narrow().square(),
-                        |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
-                    ),
-                    rows.view(),
-                );
-                let inverse: RowOperand<Width, Head, Chips, Q> = map(&mut *device, Map::<
-                    VrfTensor<f32, _, _, _, _>,
-                    Packets<m![{ Q }], m![1 # 8]>,
-                    { Tu::Sub },
-                >::on(|x| {
-                    x.first().add(&self.epsilon).rsqrt().pad()
-                }), mean.view());
-                map(
-                    device,
-                    Map::<Tile<bf16, Width, Head, Chips, Q>, super::Norm<Q, Head>>::on(|x| {
-                        x.narrow().mul(&inverse).mul1(&self.weight).widen()
-                    }),
-                    (rows.view(), normalized.view_mut()),
-                );
-            }
-        }
-
-        /// Gain-then-divide normalization for head-major rows.
-        struct Divide<Gain, Epsilon> {
-            weight: Gain,
-            epsilon: Epsilon,
-        }
-
-        impl<Width: AxisName, Head: AxisName, Chips: M, Q: M, Gain, Epsilon>
-            Pass<Width, Head, Chips, Q> for Divide<Gain, Epsilon>
-        where
-            Gain: Copy
-                + IntoBranchedOperand<
-                    f32,
-                    VeTensorShape<
-                        Chips,
-                        Half<Width, Head>,
-                        Slices<Width, Head>,
-                        m![{ m![{ Q }, Head / 8] }, { m![Head % 8] } / 4],
-                        m![{ m![Head % 8] } % 4],
-                    >,
-                > + StashTransition<Fresh, f32, { stage::Way::Way4 }, Next = Fresh>,
-            Epsilon: Copy
-                + IntoBranchedOperand<
-                    f32,
-                    VeTensorShape<
-                        Chips,
-                        Half<Width, Head>,
-                        Slices<Width, Head>,
-                        m![{ Q }],
-                        m![{ m![1 # 8] } % 4],
-                    >,
-                > + StashTransition<Fresh, f32, { stage::Way::Way4 }, Next = Fresh>,
-        {
-            fn apply(
-                &self,
-                device: &mut Device,
-                rows: &Tile<bf16, Width, Head, Chips, Q>,
-                _: usize,
-                normalized: &mut Tile<bf16, Width, Head, Chips, Q>,
-            ) {
-                let mean: Statistic<Width, Head, Chips, Q> = reduce(
-                    device,
-                    Reduce::<
-                        { ReduceOp::Sum },
-                        Statistic<Width, Head, Chips, Q>,
-                        Along<Head, super::Norm<Q, Head>, m![{ Q }]>,
-                    >::on(
-                        |x| x.narrow().square(),
-                        |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
-                    ),
-                    rows.view(),
-                );
-                let rms: RowOperand<Width, Head, Chips, Q> = map(&mut *device, Map::<
-                    VrfTensor<f32, _, _, _, _>,
-                    Packets<m![{ Q }], m![1 # 8]>,
-                    { Tu::Sub },
-                >::on(|x| {
-                    x.first().add(self.epsilon).sqrt().pad()
-                }), mean.view());
-                map(&mut *device, Map::<
-                    DmTensor<bf16, _, _, _, m![1]>,
-                    Packets<m![{ Q }, Head / 8], m![Head % 8]>,
-                >::on(|x| x.narrow().mul(self.weight).div(&rms).widen()), (rows.view(), normalized.view_mut()));
-            }
-        }
-
         /// Every tile of `input` through `pass` into `output`, the next tile arriving while one
         /// computes and the tile before it storing.
         pub(crate) fn sweep<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M, Q: M, L>(
             device: &mut Device,
-            pass: &impl Pass<Width, Head, Chips, Q>,
+            pass: impl Fn(
+                &mut Device,
+                &Tile<bf16, Width, Head, Chips, Q>,
+                usize,
+                &mut Tile<bf16, Width, Head, Chips, Q>,
+            ),
             input: Live<&L, Count>,
             output: &mut L,
         ) where
@@ -581,19 +445,19 @@ pub(crate) mod heads {
             }
             for pair in 0..tiles / 2 {
                 let at = 2 * pair;
-                pass.apply(device, &first, first_tile + at, &mut kept);
+                pass(device, &first, first_tile + at, &mut kept);
                 input
                     .value()
                     .to_dm(device, first_tile + (at + 2).min(tiles - 1), &mut first);
                 output.store(device, &kept, first_tile + at);
-                pass.apply(device, &second, first_tile + at + 1, &mut held);
+                pass(device, &second, first_tile + at + 1, &mut held);
                 input
                     .value()
                     .to_dm(device, first_tile + (at + 3).min(tiles - 1), &mut second);
                 output.store(device, &held, first_tile + at + 1);
             }
             if tiles % 2 == 1 {
-                pass.apply(device, &first, first_tile + tiles - 1, &mut kept);
+                pass(device, &first, first_tile + tiles - 1, &mut kept);
                 output.store(device, &kept, first_tile + tiles - 1);
             }
         }
@@ -608,7 +472,18 @@ pub(crate) mod heads {
             L,
         >(
             device: &mut Device,
-            pass: &impl Both<Width, Head, Chips, Q>,
+            pass: impl Fn(
+                &mut Device,
+                (
+                    &Tile<bf16, Width, Head, Chips, Q>,
+                    &Tile<bf16, Width, Head, Chips, Q>,
+                ),
+                usize,
+                (
+                    &mut Tile<bf16, Width, Head, Chips, Q>,
+                    &mut Tile<bf16, Width, Head, Chips, Q>,
+                ),
+            ),
             inputs: Live<(&L, &L), Count>,
             outputs: (&mut L, &mut L),
         ) where
@@ -643,7 +518,7 @@ pub(crate) mod heads {
             }
             for pair in 0..tiles / 2 {
                 let at = 2 * pair;
-                pass.apply(
+                pass(
                     device,
                     (&first.0, &first.1),
                     first_tile + at,
@@ -651,7 +526,7 @@ pub(crate) mod heads {
                 );
                 both_to_dm(device, (at + 2).min(tiles - 1), &mut first);
                 store_both(device, &kept, at);
-                pass.apply(
+                pass(
                     device,
                     (&second.0, &second.1),
                     first_tile + at + 1,
@@ -661,7 +536,7 @@ pub(crate) mod heads {
                 store_both(device, &held, at + 1);
             }
             if tiles % 2 == 1 {
-                pass.apply(
+                pass(
                     device,
                     (&first.0, &first.1),
                     first_tile + tiles - 1,
@@ -671,7 +546,6 @@ pub(crate) mod heads {
             }
         }
 
-        /// Every head row of `input` normalized by its RMS and the shared head weight.
         /// Every head row of `input` by its RMS and the shared gain `weight`.
         pub(crate) fn rms_norm<
             Head: AxisName,
@@ -700,17 +574,18 @@ pub(crate) mod heads {
                 (),
                 _,
             >(device, weight);
-            let weight = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device,
-                weight.view(),
-            );
+            let weight: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]> =
+                contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                    device,
+                    weight.view(),
+                );
             let epsilon = contramap::<
                 DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
                 { Transport::Tdma },
                 (),
                 _,
             >(device, epsilon.view().pad::<m![1 # 8]>());
-            let epsilon =
+            let epsilon: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]> =
                 contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device,
                     epsilon.view(),
@@ -718,7 +593,43 @@ pub(crate) mod heads {
             let mut output = HbmTensor::new();
             sweep(
                 device,
-                &Normalize { weight, epsilon },
+                |device, rows, _, normalized| {
+                    type Q<Width, Head> = m![
+                        { T<Width, Head> } % ({ D<Width, Head> }),
+                        Width / Head % ({ H<Width, Head> })
+                    ];
+                    let mean: Statistic<Width, Head, Chips, Q<Width, Head>> = reduce(
+                        device,
+                        Reduce::<
+                            { ReduceOp::Sum },
+                            Statistic<Width, Head, Chips, Q<Width, Head>>,
+                            Along<Head, super::Norm<Q<Width, Head>, Head>, m![{ Q<Width, Head> }]>,
+                        >::on(
+                            |x| x.narrow().square(),
+                            |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
+                        ),
+                        rows.view(),
+                    );
+                    let inverse: RowOperand<Width, Head, Chips, Q<Width, Head>> = map(
+                        &mut *device,
+                        Map::<
+                            VrfTensor<f32, _, _, _, _>,
+                            Packets<m![{ Q<Width, Head> }], m![1 # 8]>,
+                            { Tu::Sub },
+                        >::on(|x| x.first().add(&epsilon).rsqrt().pad()),
+                        mean.view(),
+                    );
+                    map(
+                        device,
+                        Map::<
+                            Tile<bf16, Width, Head, Chips, Q<Width, Head>>,
+                            super::Norm<Q<Width, Head>, Head>,
+                        >::on(|x| {
+                            x.narrow().mul(&inverse).mul1(&weight).widen()
+                        }),
+                        (rows.view(), normalized.view_mut()),
+                    );
+                },
                 Live::<(), Count>::all().with(input),
                 &mut output,
             );
@@ -737,11 +648,45 @@ pub(crate) mod heads {
             input: &Major<Count, Width, Head, Chips>,
         ) -> Major<Count, Width, Head, Chips> {
             let mut output = HbmTensor::new();
+            let epsilon = f32::from(crate::tensor::scalar::F32::<EPSILON>);
             sweep(
                 device,
-                &Divide {
-                    weight: 1.0_f32,
-                    epsilon: f32::from(crate::tensor::scalar::F32::<EPSILON>),
+                |device, rows, _, normalized| {
+                    type Q<Width, Head> = m![
+                        { T<Width, Head> } % ({ D<Width, Head> }),
+                        Width / Head % ({ H<Width, Head> })
+                    ];
+                    let mean: Statistic<Width, Head, Chips, Q<Width, Head>> = reduce(
+                        device,
+                        Reduce::<
+                            { ReduceOp::Sum },
+                            Statistic<Width, Head, Chips, Q<Width, Head>>,
+                            Along<Head, super::Norm<Q<Width, Head>, Head>, m![{ Q<Width, Head> }]>,
+                        >::on(
+                            |x| x.narrow().square(),
+                            |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
+                        ),
+                        rows.view(),
+                    );
+                    let rms: RowOperand<Width, Head, Chips, Q<Width, Head>> = map(
+                        &mut *device,
+                        Map::<
+                            VrfTensor<f32, _, _, _, _>,
+                            Packets<m![{ Q<Width, Head> }], m![1 # 8]>,
+                            { Tu::Sub },
+                        >::on(|x| x.first().add(epsilon).sqrt().pad()),
+                        mean.view(),
+                    );
+                    map(
+                        &mut *device,
+                        Map::<
+                            DmTensor<bf16, _, _, _, m![1]>,
+                            Packets<m![{ Q<Width, Head> }, Head / 8], m![Head % 8]>,
+                        >::on(|x| {
+                            x.narrow().mul(1.0_f32).div(&rms).widen()
+                        }),
+                        (rows.view(), normalized.view_mut()),
+                    );
                 },
                 Live::<(), Count>::all().with(input),
                 &mut output,

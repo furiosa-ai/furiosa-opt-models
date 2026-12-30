@@ -5,8 +5,8 @@
 //! - [`Dram`] owns every leaf in device memory, and `&X` borrows the leaves of a tree in `X`.
 //! - `(Depth<N>, X)` holds `N` layers of a tree as one: each leaf is one tensor of `X` with
 //!   [`Depth`] as its outermost axis, and [`Depth::layer`] is one layer of it.
-//! - [`Transfer`] visits the leaves of a tree in order: a [`Map`] makes the tree in another memory,
-//!   and a [`Patch`] updates it in place.
+//! - [`Transfer`] visits the leaves of a tree in order: a [`Visit`] makes the tree in another
+//!   memory, and a [`Patch`] updates it in place.
 
 use std::convert::Infallible;
 use std::marker::PhantomData;
@@ -77,7 +77,7 @@ impl<const N: usize, X: Memory> Memory for (Depth<N>, X) {
 }
 
 /// Makes the leaves of a tree in `New` from those in `Old`.
-pub trait Map<'a, Old: Memory, New: Memory> {
+pub trait Visit<'a, Old: Memory, New: Memory> {
     type Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -117,7 +117,7 @@ pub trait AutoLoad<V>: Sized {
 pub trait Transfer {
     type In<X: Memory>;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error>;
@@ -134,7 +134,7 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Transfer
 {
     type In<X: Memory> = X::Tensor<D, Chip, Element>;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
@@ -153,7 +153,7 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Transfer
 impl<T: ?Sized> Transfer for PhantomData<T> {
     type In<X: Memory> = Self;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         _: &'a Self,
         _: &mut V,
     ) -> Result<Self, V::Error> {
@@ -172,7 +172,7 @@ impl<T: ?Sized> Transfer for PhantomData<T> {
 impl<T: Transfer, const N: usize> Transfer for [T; N] {
     type In<X: Memory> = [T::In<X>; N];
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
@@ -195,7 +195,7 @@ impl<T: Transfer, const N: usize> Transfer for [T; N] {
 impl<T: Transfer> Transfer for Slice<T> {
     type In<X: Memory> = Slice<T::In<X>>;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
@@ -222,7 +222,7 @@ impl<T: Transfer> Transfer for Slice<T> {
 impl<T: Transfer> Transfer for Option<T> {
     type In<X: Memory> = Option<T::In<X>>;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
@@ -247,7 +247,7 @@ impl<T: Transfer> Transfer for Option<T> {
 /// Takes one layer, by its index, of every leaf of a stack, sharing the stack's storage.
 pub(crate) struct SliceLayer(pub(crate) usize);
 
-impl<'a, const N: usize> Map<'a, (Depth<N>, Dram), Dram> for SliceLayer {
+impl<'a, const N: usize> Visit<'a, (Depth<N>, Dram), Dram> for SliceLayer {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -265,7 +265,7 @@ macro_rules! tuples {
             type In<X: Memory> = ($($T::In<X>,)*);
 
             #[allow(unused_variables, clippy::unused_unit)]
-            fn map<'a, Old: Memory, New: Memory, Via: Map<'a, Old, New>>(
+            fn map<'a, Old: Memory, New: Memory, Via: Visit<'a, Old, New>>(
                 from: &'a Self::In<Old>,
                 visitor: &mut Via,
             ) -> Result<Self::In<New>, Via::Error> {

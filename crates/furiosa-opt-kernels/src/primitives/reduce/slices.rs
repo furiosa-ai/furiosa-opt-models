@@ -54,7 +54,7 @@ impl<const BY: ReduceOp, const T: Tu, Dst, Time: M, Packet: M, Kept, Wide, Fetch
     }
 
     /// Combines `f` of the slices' values.
-    pub const fn on<X: M, C: M, S: M, F, Stage, Stashed>(
+    pub const fn before<X: M, C: M, S: M, F, Stage, Stashed>(
         f: F,
     ) -> Reduce<
         BY,
@@ -290,7 +290,7 @@ impl<const BY: ReduceOp, const T: Tu, X: M, C: M, S: M, Row: M, Owner: M, Over: 
     Reduce<BY, DmTensor<f32, X, C, S, Row>, Across<Owner, Over>, T>
 {
     /// Reduces `f` of what the slices combined to, and maps each row's value by `g`.
-    pub const fn on<F, G, First, Last, Stashed>(
+    pub const fn before<F, G, First, Last, Stashed>(
         f: F,
         g: G,
     ) -> Reduce<BY, DmTensor<f32, X, C, S, Row>, Across<Owner, Over>, T, Combine<BY, F, G>>

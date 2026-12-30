@@ -5,7 +5,7 @@ use crate::primitives::layout::{Lanes, RowGroups as Layout};
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::live::Live;
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 use furiosa_opt_std::prelude::*;
 pub use paged::{Pages, Read};
 use std::marker::PhantomData;
@@ -309,7 +309,7 @@ pub type History<'a, Rows, KvHeads, Groups, Head, Windows, Source> = (
     &'a Heads<Rows, KvHeads, Groups, Head>,
     &'a Source,
     &'a HbmTensor<f32, Chip, m![Rows, Windows, Cache]>,
-    &'a Value,
+    &'a Index,
     Live<(), Rows>,
 );
 
@@ -553,7 +553,7 @@ mod tests {
     use crate::tensor::cache::Block;
     use crate::tensor::live::Rows;
     use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -585,7 +585,7 @@ mod tests {
         query: &Query<Eight>,
         source: &Source<Eight>,
         bias: &Bias<Eight>,
-        rest: &Value,
+        rest: &Index,
         output: &mut Output<Eight>,
     ) {
         let query =
@@ -602,7 +602,7 @@ mod tests {
         query: &Query<Single>,
         source: &Source<Single>,
         bias: &Bias<Single>,
-        rest: &Value,
+        rest: &Index,
         output: &mut Output<Single>,
     ) {
         let query =
@@ -970,7 +970,7 @@ mod tests {
         table: &HbmTensor<i32, Chip, m![Count, Chunks, BlockIndex]>,
         lengths: &BlockCounts<Count, Chunks>,
         bias: &Bias<Count>,
-        (rest, live): (&Value, &Value),
+        (rest, live): (&Index, &Index),
         output: &mut PrefixOutput<Count>,
     ) {
         let query = contramap::<

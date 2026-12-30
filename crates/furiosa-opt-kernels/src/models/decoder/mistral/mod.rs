@@ -158,7 +158,7 @@ pub mod nemo {
     use crate::tensor::Parameter;
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use furiosa_opt_std::prelude::*;
 
     axes![MaxRows = 2048, Wide = 256, QkvHeads = 24, AttnWindows = 16];
@@ -285,9 +285,9 @@ pub mod nemo {
         /// Each row's token.
         pub tokens: HbmTensor<i32, Chips, m![MaxRows]>,
         /// The live rows.
-        pub live: Value<Chips>,
+        pub live: Index<Chips>,
         /// The count of rows whose next token the launch returns, and those rows.
-        pub selected: (Value<Chips>, HbmTensor<i32, Chips, m![MaxRows]>),
+        pub selected: (Index<Chips>, HbmTensor<i32, Chips, m![MaxRows]>),
         /// The cosines and sines of each row's position, as the rotation multiplies them.
         pub rotation: (RotRows, RotRows),
         /// Each row's cache slot, a byte offset in a layer.

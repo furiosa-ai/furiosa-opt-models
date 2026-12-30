@@ -9,14 +9,14 @@ use crate::modules::indexing::Store;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 
 /// The rows a launch returns tokens of: their count and each one's blocked hidden-row offset.
 #[derive(DeviceSend)]
 pub struct Selected<Capacity: AxisName> {
-    pub live: Value,
+    pub live: Index,
     pub rows: HbmTensor<i32, Chip, m![Capacity]>,
 }
 
@@ -86,7 +86,8 @@ where
                 head: &head,
                 tile,
             };
-            tile.tiles::<_, Held<Width>, Held<Width, 2>, Rows<8>>(
+            tiles::<_, Capacity, Held<Width>, Held<Width, 2>, Rows<8>>(
+                tile,
                 &mut (&mut *context, &mut *tokens),
                 (
                     |(device, tokens), index| read.tile::<Held<Width>>(device, tokens, index),
@@ -122,6 +123,36 @@ impl<Width: AxisName, V: AxisName, Capacity: AxisName> Reader<'_, Width, V, Capa
             device,
             (&selected, (tokens, self.tile.start() / R::SIZE + index)),
         );
+    }
+}
+
+fn tiles<D, R: AxisName, Large: AxisName, Medium: AxisName, Small: AxisName>(
+    live: Live<(), R>,
+    context: &mut D,
+    (mut large, mut medium, mut small): (
+        impl FnMut(&mut D, usize),
+        impl FnMut(&mut D, usize),
+        impl FnMut(&mut D, usize),
+    ),
+) {
+    const {
+        assert!(Large::SIZE == 2 * Medium::SIZE && Small::SIZE < Medium::SIZE);
+        assert!(Large::SIZE.is_multiple_of(Small::SIZE));
+    };
+    let rows = live.rows();
+    let count = (rows + const { Medium::SIZE - 1 }) / const { Large::SIZE };
+    let rest = (rows % const { Large::SIZE } + const { Large::SIZE - Small::SIZE - 1 })
+        % const { Large::SIZE };
+    for index in 0..count {
+        large(context, index);
+    }
+    for _ in 0..(rest + const { Large::SIZE - Medium::SIZE + Small::SIZE }) % const { Large::SIZE }
+        / const { Large::SIZE - Medium::SIZE + Small::SIZE }
+    {
+        medium(context, const { Large::SIZE / Medium::SIZE } * count);
+    }
+    for _ in 0..rest / const { Large::SIZE - Small::SIZE } {
+        small(context, const { Large::SIZE / Small::SIZE } * count);
     }
 }
 

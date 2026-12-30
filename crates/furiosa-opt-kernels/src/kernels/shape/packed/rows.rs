@@ -6,7 +6,7 @@ use crate::kernels::shape::packed::Rows;
 use crate::primitives::contramap::{Fill, upload};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
-use crate::tensor::scalar::Value;
+use crate::tensor::scalar::Index;
 use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -183,7 +183,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowLayout<R, T, A, V> {
 /// pass that local layout to the join or extraction. Counts are rows.
 #[derive(DeviceSend)]
 pub struct RowInputs<R, First, Second, Third, Chips: M = m![1]> {
-    counts: [Value<Chips>; 10],
+    counts: [Index<Chips>; 10],
     shape: PhantomData<(R, First, Second, Third)>,
 }
 

@@ -29,7 +29,7 @@ impl<C: AxisName, X: M, T> Waveform<C, X, T> {
     /// Retain a prepared band, owned or borrowed, without copying its storage.
     pub fn new(band: Band<C, X, T>) -> Self {
         Self {
-            band: band.into_tensor(),
+            band: band.tensor,
             shape: PhantomData,
         }
     }

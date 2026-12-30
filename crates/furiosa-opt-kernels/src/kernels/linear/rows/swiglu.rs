@@ -60,7 +60,7 @@ mod tests {
     use crate::kernels::normalization::panels::apply_norm;
     use crate::modules::normalization::UnitRmsNorm;
     use crate::tensor::Parameter;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use furiosa_opt_std::runtime::launch;
 
     axes![Capacity = 512, Tile = 128, Width = 4096, Expansion = 5120];
@@ -78,7 +78,7 @@ mod tests {
         gate: &GateOrUp,
         up: &GateOrUp,
         down: &Down,
-        count: &Value<Chip>,
+        count: &Index<Chip>,
     ) -> Prompt {
         const {
             assert!(Passes::<Width, Expansion, Tile>::SIZE > 1);

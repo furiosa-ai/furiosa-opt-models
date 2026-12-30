@@ -5,7 +5,7 @@ use crate::functional::embedding::scatter;
 use crate::functional::embedding::scatter::HiddenRows;
 use crate::functional::linear::argmax::Selected;
 use crate::functional::normalization::Spread;
-use crate::primitives::hardware::layout::Tile;
+use crate::primitives::layout::Tile;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 

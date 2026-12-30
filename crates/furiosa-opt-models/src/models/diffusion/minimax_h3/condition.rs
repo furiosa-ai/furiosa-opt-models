@@ -16,7 +16,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     transformer,
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
-use furiosa_opt_kernels::tensor::{live::Rows, scalar::Value};
+use furiosa_opt_kernels::tensor::{live::Rows, scalar::Index};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -47,7 +47,7 @@ pub(super) fn prime(device: &Device) -> Result<(), Error> {
 /// Bytes a chip gives up for the longest prompt, counting the encoder rows it reads.
 pub(super) fn workspace_bytes(device: &Device, weights: &Denoiser<Dram>) -> usize {
     let rows = [EncodedRow::size(); DEFAULT_MAX_TEXT + 1];
-    let metadata = [Offsets::size(), Visible::size(), Value::<Chips>::size()];
+    let metadata = [Offsets::size(), Visible::size(), Index::<Chips>::size()];
     // The projection and every refiner layer write a tensor each, as does the final norm.
     let hidden = vec![Hidden::size(); weights.refiner.blocks.len() + 2];
     occupied(device, rows.into_iter().chain(metadata).chain(hidden))

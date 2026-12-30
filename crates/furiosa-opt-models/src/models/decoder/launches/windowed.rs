@@ -15,7 +15,7 @@ use furiosa_opt_kernels::kernels::rotary::{PairFrequencies, Rotation};
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Gemma4ForCausalLM, Layers};
 use furiosa_opt_kernels::models::decoder::rows::{self, Reads};
 use furiosa_opt_kernels::models::decoder::{BlockIndex, muse_glimmer};
-use furiosa_opt_kernels::primitives::hardware::layout::Sixteen;
+use furiosa_opt_kernels::primitives::layout::Sixteen;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;

@@ -1,10 +1,10 @@
 //! Transposed convolutions over audio frames.
 
 use crate::Module;
-use crate::functional::convolution::frames::{Frames, Pads, Window};
+use crate::functional::convolution::frames::{Factor, Frames, Pads, Scaled, Window};
 use crate::functional::convolution::tiling::Strategy;
 use crate::functional::convolution::transpose::{
-    Bias, Coefficients, Phased, Three, UpBand, Upsampled, unfold,
+    Bias, Coefficients, Phased, Three, UpBand, unfold,
 };
 use crate::functional::convolution::{conv1d, frames, transpose};
 use crate::tensor::memory::Transfer;
@@ -30,7 +30,7 @@ impl<'x, In, Out, const STRIDE: usize, S, U, P, X, T, B> Module<&'x Frames<f32, 
 where
     In: AxisName,
     Out: AxisName,
-    S: Upsampled<STRIDE, Output = U>,
+    S: Scaled<Factor<STRIDE>, Output = U>,
     U: Window,
     P: Pads,
     X: M,

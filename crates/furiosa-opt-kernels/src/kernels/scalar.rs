@@ -5,13 +5,13 @@ use furiosa_opt_std::prelude::*;
 use crate::primitives::layout::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::primitives::order::Packets;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::{Chip, scalar::Value};
+use crate::tensor::{Chip, scalar::Index};
 
 /// Scalar repeated over the eight cells of a vector packet in both clusters and 256 slices.
 pub(crate) type Packet<D = i32, Chips = Chip> = DmTensor<D, Chips, Cluster, Slices, m![1 # 8]>;
 
 /// Stage a scalar as an eight-cell DM packet for vector arithmetic.
-pub(crate) fn packet<Chips: M>(device: &mut Device, input: &Value<Chips>) -> Packet<i32, Chips> {
+pub(crate) fn packet<Chips: M>(device: &mut Device, input: &Index<Chips>) -> Packet<i32, Chips> {
     let packed =
         contramap::<HbmTensor<i32, Chips, m![1 # 8]>, { Transport::Tdma }, (), _>(device, input);
     contramap::<Packet<i32, Chips>, { Transport::Tdma }, (), _>(device, &packed)

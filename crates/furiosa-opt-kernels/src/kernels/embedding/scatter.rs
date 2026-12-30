@@ -392,6 +392,33 @@ pub fn scatter_spread<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
     output
 }
 
+fn cover<T: AxisName, R: AxisName, D>(
+    live: Live<(), R>,
+    context: &mut D,
+    (every, mut whole, mut row): (
+        impl FnOnce(&mut D),
+        impl FnMut(&mut D, usize),
+        impl FnMut(&mut D, usize),
+    ),
+) {
+    if live.rows() == R::SIZE {
+        every(context);
+    } else {
+        let first = (T::SIZE - live.start() % T::SIZE) % T::SIZE;
+        let first = first.min(live.rows());
+        for lane in 0..first {
+            row(context, live.start() + lane);
+        }
+        let tiles = (live.rows() - first) / T::SIZE;
+        for tile in 0..tiles {
+            whole(context, (live.start() + first) / T::SIZE + tile);
+        }
+        for lane in 0..(live.rows() - first) % T::SIZE {
+            row(context, live.start() + first + tiles * T::SIZE + lane);
+        }
+    }
+}
+
 /// Only the live rows: every row in one transfer when all are live, else each whole packet in
 /// one, then each row of a partial last packet alone; a later row of the output is left unwritten.
 pub fn scatter_live<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
@@ -400,7 +427,8 @@ pub fn scatter_live<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
     output: &mut HiddenRows<Chips, Width, Rows>,
 ) {
     let rows = span_rows(device, input);
-    live.cover::<Lanes<Rows>, _>(
+    cover::<Lanes<Rows>, _, _>(
+        live,
         &mut (device, output),
         (
             |(device, output)| {
@@ -563,7 +591,8 @@ pub fn scatter_live_pairs<
     token: &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![R, KeyValue, Head]>,
 ) {
     type Payload<Heads, Spread, Head> = m![Heads, { Spread }, KeyValue, Head];
-    rows.cover::<Lanes<R>, _>(
+    cover::<Lanes<R>, _, _>(
+        rows,
         &mut (device, layer),
         (
             |(device, layer)| {
@@ -873,7 +902,7 @@ mod tests {
     use crate::primitives::layout::{Eight, Single, Sixteen};
     use crate::tensor::live;
     use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -889,7 +918,7 @@ mod tests {
     #[device(chip = 1)]
     fn store_live<R: AxisName>(
         device: &mut Device,
-        rows: &Value,
+        rows: &Index,
         input: &HbmTensor<bf16, Chip, m![R, Width]>,
     ) -> HiddenRows<Chip, Width, R> {
         let input = contramap::<Spread<Width, R>, { Transport::Tdma }, (), _>(device, input);
@@ -953,7 +982,7 @@ mod tests {
         device: &mut Device,
         blocks: &mut Blocks,
         slot: &HbmTensor<i32, Chip, m![R]>,
-        rows: &Value,
+        rows: &Index,
         token: &HbmTensor<bf16, Chip, m![KvHeads, R, KeyValue, Head]>,
     ) {
         let token = contramap::<
@@ -970,7 +999,7 @@ mod tests {
         device: &mut Device,
         blocks: &mut Blocks,
         slot: &HbmTensor<i32, Chip, m![R]>,
-        rows: &Value,
+        rows: &Index,
         key: &HbmTensor<bf16, Chip, m![R, KvHeads, Head]>,
         value: &HbmTensor<bf16, Chip, m![R, KvHeads, Head]>,
     ) {
@@ -1122,7 +1151,7 @@ mod tests {
         device: &mut Device,
         blocks: &mut Blocks,
         slot: &HbmTensor<i32, Chip, m![Reach]>,
-        (live, first): (&Value, &Value),
+        (live, first): (&Index, &Index),
         (key, value): (&Projected, &Projected),
     ) {
         let live = Live::<(), Capacity>::read(live);

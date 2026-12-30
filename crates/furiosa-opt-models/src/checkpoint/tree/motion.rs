@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::future::IntoFuture;
 use std::ops::Range;
 
-use furiosa_opt_kernels::tensor::memory::{Dram, Map, Patch, Transfer};
+use furiosa_opt_kernels::tensor::memory::{Dram, Patch, Transfer, Visit};
 use furiosa_opt_std::prelude::{
     Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, MaterializableScalar, Pair, m,
 };
@@ -219,7 +219,7 @@ fn images<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
     Ok(HostLeaf::new(images, source.tie()))
 }
 
-impl<'a> Map<'a, Stored, Staged> for TieCache {
+impl<'a> Visit<'a, Stored, Staged> for TieCache {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -245,7 +245,7 @@ impl<'d> Moving<'d> {
     }
 }
 
-impl<'a> Map<'a, Stored, Dram> for Moving<'_> {
+impl<'a> Visit<'a, Stored, Dram> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -257,7 +257,7 @@ impl<'a> Map<'a, Stored, Dram> for Moving<'_> {
     }
 }
 
-impl<'a> Map<'a, Staged, Dram> for Moving<'_> {
+impl<'a> Visit<'a, Staged, Dram> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -278,7 +278,7 @@ impl<'a> Map<'a, Staged, Dram> for Moving<'_> {
     }
 }
 
-impl<'a> Map<'a, Dram, Staged> for Moving<'_> {
+impl<'a> Visit<'a, Dram, Staged> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -307,7 +307,7 @@ impl<'a> Map<'a, Dram, Staged> for Moving<'_> {
 
 struct Borrow;
 
-impl<'a> Map<'a, Dram, &'a Dram> for Borrow {
+impl<'a> Visit<'a, Dram, &'a Dram> for Borrow {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -320,7 +320,7 @@ impl<'a> Map<'a, Dram, &'a Dram> for Borrow {
 
 struct Share;
 
-impl<'a> Map<'a, Dram, Dram> for Share {
+impl<'a> Visit<'a, Dram, Dram> for Share {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -331,7 +331,7 @@ impl<'a> Map<'a, Dram, Dram> for Share {
     }
 }
 
-impl<'a> Map<'a, Staged, Staged> for Share {
+impl<'a> Visit<'a, Staged, Staged> for Share {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(

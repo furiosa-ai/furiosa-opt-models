@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::quantization::{
     Activations, CodePanels, InputScales, PANEL, Quantization, ScalePanels, ScalePoint, Scaled,
-    Shape,
+    WeightShape,
 };
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
@@ -226,7 +226,12 @@ fn tiled_scale_reader(loader: &mut Loader<'_>) -> Result<HostReader<f32, m![1 # 
 
 /// A ModelOpt projection of BF16 inputs that the kernel reads tile by tile.
 impl<I: AxisName, O: AxisName, W, B, T> Load
-    for Scaled<W, B, { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) }, (T, Shape<I, O>)>
+    for Scaled<
+        W,
+        B,
+        { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) },
+        (T, WeightShape<I, O>),
+    >
 where
     W: Target<HostReader<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
     B: Target<HostReader<f8e4m3, m![O, I / 16]>>,

@@ -37,8 +37,8 @@ use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::primitives::contract::Operand;
 use crate::primitives::contramap::ClusterSwap;
-use crate::primitives::hardware::layout::reduces_only_axis;
 use crate::primitives::hardware::ve::Packets;
+use crate::primitives::layout::reduces_only_axis;
 use crate::primitives::reduce::Slices;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
@@ -47,7 +47,7 @@ use crate::primitives::{
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
 use crate::tensor::memory::{Depth, Dram, Memory};
-use crate::tensor::quantization::{Quantization, Scaled, Shape};
+use crate::tensor::quantization::{Quantization, Scaled, WeightShape};
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -92,35 +92,35 @@ type QWeight<const C: Config, X = Dram> = Scaled<
     <X as Memory>::Tensor<f8e4m3, Chip, QCodes<C>>,
     <X as Memory>::Tensor<f32, Chip, m![KvHeads, { Symbol<Groups<C>> }, Head]>,
     { Quantization::Fp8Channel },
-    Shape<m![{ Symbol<Hidden<C>> }], m![KvHeads, { Symbol<Groups<C>> }, Head]>,
+    WeightShape<m![{ Symbol<Hidden<C>> }], m![KvHeads, { Symbol<Groups<C>> }, Head]>,
 >;
 
 type KvWeight<const C: Config, X = Dram> = Scaled<
     <X as Memory>::Tensor<f8e4m3, Chip, KvCodes<C>>,
     <X as Memory>::Tensor<f32, Chip, m![KvHeads, Head]>,
     { Quantization::Fp8Channel },
-    Shape<m![{ Symbol<Hidden<C>> }], m![KvHeads, Head]>,
+    WeightShape<m![{ Symbol<Hidden<C>> }], m![KvHeads, Head]>,
 >;
 
 type OWeight<const C: Config, X = Dram> = Scaled<
     <X as Memory>::Tensor<f8e4m3, Chip, OCodes<C>>,
     <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Hidden<C>> }]>,
     { Quantization::Fp8Channel },
-    Shape<m![{ Symbol<QueryWidth<C>> }], m![{ Symbol<Hidden<C>> }]>,
+    WeightShape<m![{ Symbol<QueryWidth<C>> }], m![{ Symbol<Hidden<C>> }]>,
 >;
 
 type MlpWeight<const C: Config, X = Dram> = Scaled<
     <X as Memory>::Tensor<f8e4m3, Chip, MlpCodes<C>>,
     <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Intermediate<C>> }]>,
     { Quantization::Fp8Channel },
-    Shape<m![{ Symbol<Hidden<C>> }], m![{ Symbol<Intermediate<C>> }]>,
+    WeightShape<m![{ Symbol<Hidden<C>> }], m![{ Symbol<Intermediate<C>> }]>,
 >;
 
 type DownWeight<const C: Config, X = Dram> = Scaled<
     <X as Memory>::Tensor<f8e4m3, Chip, DownCodes<C>>,
     <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Hidden<C>> }]>,
     { Quantization::Fp8Channel },
-    Shape<m![{ Symbol<Intermediate<C>> }], m![{ Symbol<Hidden<C>> }]>,
+    WeightShape<m![{ Symbol<Intermediate<C>> }], m![{ Symbol<Hidden<C>> }]>,
 >;
 
 /// The query, key and value projections of a layer.

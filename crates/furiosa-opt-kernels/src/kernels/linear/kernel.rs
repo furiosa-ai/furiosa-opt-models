@@ -6,8 +6,8 @@ use crate::kernels::normalization;
 use crate::kernels::normalization::Part;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::SLICES;
-use crate::primitives::hardware::layout;
 use crate::primitives::hardware::ve::{self, Packets, Routed, Sink, Turned};
+use crate::primitives::layout;
 use crate::primitives::layout::RowGroups as Layout;
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
 use crate::tensor::live::Live;
@@ -1348,7 +1348,7 @@ mod tests {
     use crate::kernels::normalization::tests::random;
     use crate::modules::linear::Affine;
     use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -1367,8 +1367,8 @@ mod tests {
     fn grouped(
         device: &mut Device,
         weight: &Weight<Hidden, Narrow>,
-        first: &Value,
-        rows: &Value,
+        first: &Index,
+        rows: &Index,
         input: &Grouped<Hidden>,
         before: &RowMajor<Narrow>,
     ) -> RowMajor<Narrow> {
@@ -1387,8 +1387,8 @@ mod tests {
     fn row_major(
         device: &mut Device,
         weight: &Weight<Narrow, Wide>,
-        first: &Value,
-        rows: &Value,
+        first: &Index,
+        rows: &Index,
         input: &RowMajor<Narrow>,
         before: &Grouped<Wide>,
     ) -> Grouped<Wide> {

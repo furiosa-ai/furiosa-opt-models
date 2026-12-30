@@ -142,7 +142,7 @@ fn floats(device: &mut Device, left: &Table<bf16>, right: &Table<bf16>) -> Float
     >(device, floor.view());
     let peaks = reduce(
         device,
-        Reduce::<{ ReduceOp::Max }, Peaks, Across<m![Owner], Key>>::on(
+        Reduce::<{ ReduceOp::Max }, Peaks, Across<m![Owner], Key>>::before(
             |x| x.mul(0.5),
             |peak| peak.pad().max(&floor),
         ),

@@ -213,7 +213,7 @@ mod tests {
     use crate::primitives::{Transport, contramap};
     use crate::tensor::live::tests::origins;
     use crate::tensor::live::{Live, Rows};
-    use crate::tensor::scalar::Value;
+    use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use crate::{Module, tensor};
     use furiosa_opt_std::prelude::*;
@@ -230,7 +230,7 @@ mod tests {
             &HbmTensor<bf16, m![1], m![Envelope, Features]>,
             &HbmTensor<bf16, m![1], m![Envelope, Features]>,
         ),
-        live: &Value,
+        live: &Index,
     ) -> HbmTensor<bf16, m![1], m![Envelope, Features]> {
         let tiles = Live::<(), Envelope>::read(live);
         let gate = tiles.with(contramap::<
@@ -308,7 +308,7 @@ mod tests {
             &HbmTensor<bf16, m![1], m![Sixteen, Features]>,
             &HbmTensor<bf16, m![1], m![Sixteen, Features]>,
         ),
-        (start, rows): (&Value, &Value),
+        (start, rows): (&Index, &Index),
     ) -> HbmTensor<bf16, m![1], m![Sixteen, Features]> {
         let live = Live::<(), Sixteen>::all()
             .subrange(start.extent::<m![Sixteen]>(), rows.extent::<m![Sixteen]>());

@@ -55,12 +55,6 @@ pub type Bias<Out, const STRIDE: usize, X = Chip> =
 /// A frame's rows counted in up-sampled rows.
 type Scaled<S, const STRIDE: usize> = Symbol<Phased<FrameAxis<S>, STRIDE>>;
 
-/// A span whose `STRIDE`-fold up-sampling a model computes, and the span the model names to hold
-/// it.
-pub(crate) trait Upsampled<const STRIDE: usize>: Window {
-    type Output: Window;
-}
-
 /// Integer bits of the fixed-point copy of the up-sampled signal: `|u| < 2^9`.
 pub(crate) const INTEGER: u32 = 10;
 
