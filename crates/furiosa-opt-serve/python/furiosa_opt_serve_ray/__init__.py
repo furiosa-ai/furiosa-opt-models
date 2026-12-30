@@ -1,4 +1,4 @@
-"""Optional Ray Serve routing adapter for opt-serve's native KV prefix state."""
+"""Ray Serve routing adapter for opt-serve's native KV prefix state."""
 
 from .lifecycle import mark_prefill_completed_on_first_output
 from .registry import (

@@ -66,12 +66,8 @@ CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./
 <!-- --8<-- [end:sglang] -->
 
 Installation registers the platform and worker through SGLang's plugin entry points.
-SGLang 0.5.22 requires `torch==2.14.1`. The plugin pins that version with compatible
-`torchvision==0.29.2` for multimodal imports, plus `compressed-tensors==0.18.0` for quantization
-imports. `--torch-backend cpu` selects the CPU wheels. furiosa-opt-models owns RNGD execution and
-memory.
-The `diffusion` extra installs SGLang's native [diffusion serving](../serving/diffusion.md) APIs.
-It pins `cloudpickle==3.1.2`, which the SGLang diffusion model registry imports but its `srt_empty` profile omits:
+The plugin requires CPU torch for framework operations; furiosa-opt-models owns RNGD execution and memory.
+The `diffusion` extra installs SGLang's native [diffusion serving](../serving/diffusion.md) APIs:
 
 ```bash
 CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu './integrations/furiosa-opt-sglang[diffusion]'

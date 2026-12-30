@@ -6,8 +6,6 @@ use furiosa_opt_serve::{
     ServingEngineConfig,
 };
 
-mod third_party;
-
 #[derive(Debug, Parser)]
 #[command(
     name = "furiosa-opt-serve",
@@ -51,8 +49,6 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Print the third-party license notices embedded in this executable.
-    Licenses,
 }
 
 #[tokio::main]
@@ -117,10 +113,6 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
             let (config, _) = load_config(&config)?;
             let report = ServingEngine::inspect_config(&config, model.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(())
-        }
-        Some(Command::Licenses) => {
-            print!("{}", third_party::NOTICES);
             Ok(())
         }
     }
@@ -200,9 +192,6 @@ mod tests {
                         assert_eq!(command, "inspect");
                         assert_eq!(model.as_deref(), Some("qwen3"));
                     }
-                    Some(Command::Licenses) => {
-                        assert_eq!(command, "licenses");
-                    }
                     None => panic!("explicit command must not select default serving"),
                 }
             }
@@ -253,9 +242,4 @@ mod tests {
         assert!(parse_config("unknown_http_setting = 1").is_err());
     }
 
-    #[test]
-    fn licenses_command_parses_without_loading_a_configuration() {
-        let cli = Cli::try_parse_from(["furiosa-opt-serve", "licenses"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Licenses)));
-    }
 }

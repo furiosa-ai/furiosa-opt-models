@@ -12,7 +12,7 @@ Install the optional extra in the Ray ingress and opt-serve proxy environment:
 pip install 'furiosa-opt-serve-ray[serve]'
 ```
 
-The supported profile pins `ray[serve]==2.61.0` and `ai-dynamo==1.8.0`. AI-Dynamo is Apache-2.0, and its base runtime adds a substantial dependency set including `aiohttp`, `aisim`, Kubernetes clients, `msgspec`, `pyzmq`, Redis, Transformers, and `zstandard`. The optional extra does not install `ray[llm]`, vLLM, SGLang, or Ray's vLLM 0.34 stack. Dependency and license closure is part of the repository license audit.
+The supported profile pins `ray[serve]==2.61.0` and `ai-dynamo==1.8.0`. Its base runtime adds a substantial dependency set including `aiohttp`, `aisim`, Kubernetes clients, `msgspec`, `pyzmq`, Redis, Transformers, and `zstandard`. The optional extra does not install `ray[llm]`, vLLM, SGLang, or Ray's vLLM 0.34 stack.
 
 The adapter currently supports one text Chat Completions profile per routing group: one checkpoint revision, default tenant or authenticated `user`, no LoRA/adapters, no tools, no multimodal messages, and opt-serve data parallel size one. Stream responses so the first output token can mark the upstream reservation's prefill-to-decode transition. Tensor parallelism inside one opt-serve process is compatible. Device placement stays with Ray/Kubernetes scheduling.
 

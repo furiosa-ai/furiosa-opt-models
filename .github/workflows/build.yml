@@ -126,8 +126,6 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: integrations/furiosa-opt-serve-llmd/go.mod
-          cache: true
-          cache-dependency-path: integrations/furiosa-opt-serve-llmd/go.sum
 
       - name: Test opt-serve metrics with llm-d EPP plugins
         working-directory: integrations/furiosa-opt-serve-llmd
