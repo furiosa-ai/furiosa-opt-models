@@ -60,6 +60,8 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
         inspection.models[0].model.revision,
         config.models[0].revision
     );
+    // The device fixture resolves placements in its owned config, leaving this clone unresolved.
+    config.models[0].chips = inspection.models[0].configured_topology.chips.clone();
     let offline = furiosa_opt_serve::ServeEngine::inspect_config(&config, Some("qwen3")).unwrap();
     assert!(!offline.models[0].loaded);
     assert_eq!(
