@@ -44,7 +44,8 @@ class Contraction:
         ):
             return
         filled = [p for p in self.inputs if p.memory == work.MemorySpace.TRF]
-        if len(filled) > 1 or op.methods and Method(unit.value) not in op.methods and not filled:
+        allowed = {Method(unit.value), Method.STREAM_MAIN}
+        if len(filled) > 1 or op.methods and not allowed.intersection(op.methods) and not filled:
             return
         (turn,) = turns if len(turns) == 1 else (None,)
         for reg in filled or self.inputs:
@@ -68,8 +69,46 @@ class Contraction:
             if issued := self.issue(count, fetch, reg, rows, parts):
                 method = Method.SWITCH_MAIN if fetch else Method(unit.value)
                 yield method, issued if fetch else (*turns, *issued)
+                if streamed := self.stream(reg, parts):
+                    yield Method.STREAM_MAIN, (*turns, *streamed)
                 if not turns:
                     return
+
+    def stream(self, reg: Placement, parts: int) -> tuple[work.Item, ...]:
+        """Streamed block-scaled sub-byte contraction on Main without upfront tile restore."""
+        if len(self.outputs) != 1:
+            return ()
+        sub = [p for p in self.inputs if p.tensor.dtype.stream_stages() > 0.0]
+        if len(sub) != 1 or sub[0].memory == work.MemorySpace.TRF:
+            return ()
+        packed = sub[0]
+        (act,) = (p for p in self.inputs if p is not packed)
+        act_free = self.outputs[0].tensor.axes.keys() - packed.tensor.axes.keys()
+        act_rows = act.space.local_size(act.tensor.axes, set(act_free))
+        if reg is act:
+            part_rows, sub_parts = act_rows // parts, 1
+        else:
+            part_rows, sub_parts = act_rows, parts
+        dpe = self.chip.cluster.pe.tu.dpe
+        groups = max(1, ceil(part_rows / dpe.mac_rows))
+        elems = packed.per_slice * 8 // packed.tensor.dtype.bits
+        scale_b = max(8, packed.tensor.dtype.scale_bytes(elems))
+        dtype = max((p.tensor.dtype for p in self.inputs), key=lambda d: d.bits)
+        ve_dt = dtype if dtype.bits >= 8 else Scalar.BF16
+        # Two linear stages avoid the single-stage BF16 2-cycle/packet floor in duration pricing.
+        half_ops = ceil((elems // sub_parts) * groups * packed.tensor.dtype.stream_stages() / 2)
+        item = work.Ve(
+            self.op.id,
+            half_ops * self.slices,
+            0,
+            work.ComputeUnit.MAIN,
+            dtype=ve_dt,
+            slice_ops=half_ops,
+            linear_stages=2,
+            fetch_bytes=(packed.per_slice + scale_b) // sub_parts,
+            commit_bytes=self.outputs[0].per_slice // parts,
+        )
+        return (item,) * parts
 
     def issue(
         self, count: int, fetch: work.Switch | None, reg: Placement, rows: int, parts: int

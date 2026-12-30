@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+from furiosa_opt_scheduler.cost.duration import duration
 from furiosa_opt_scheduler.ir.graph import Graph
 from furiosa_opt_scheduler.ir.mapping import Scalar
 from furiosa_opt_scheduler.ir.plan import (
@@ -15,7 +16,7 @@ from furiosa_opt_scheduler.ir.plan import (
     Undecided,
 )
 from furiosa_opt_scheduler.ir.work import Engine, Link, LinkKind, MemorySpace
-from furiosa_opt_scheduler.machine import Machine
+from furiosa_opt_scheduler.machine import Machine, MemoryContention
 from furiosa_opt_scheduler.search.certificate import Certificate
 from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.choices import Choices
@@ -101,3 +102,83 @@ def test_hbm_resident_all_to_all_pdma() -> None:
     cert.verify(plan)
     assert cert.plan.ops[0].method in (Method.PDMA, Method.TDMA)
     assert cert.proof.us > 0.0
+
+
+def test_f4e2m1_streamed_vs_restored_crossover() -> None:
+    """Streamed f4e2m1 beats restored at R<=8, loses at R>8, and solve() tracks both."""
+
+    def build(rows: int) -> Graph:
+        spec = {
+            "chips": 1,
+            "axes": {"R": rows, "H": 1024, "I": 16384},
+            "tensors": [
+                {"id": "x", "axes": ["R", "H"], "dtype": "bf16", "memory": "Hbm"},
+                {"id": "w", "axes": ["I", "H"], "dtype": "f4e2m1", "memory": "Hbm"},
+                {"id": "y", "axes": ["R", "I"], "dtype": "bf16", "memory": "Hbm"},
+            ],
+            "ops": [
+                {
+                    "id": "proj",
+                    "kind": "Fold",
+                    "monoid": {"op": "+", "identity": 0},
+                    "product": "mul",
+                    "inputs": ["x", "w"],
+                    "outputs": ["y"],
+                    "reduce_axes": ["H"],
+                    "dtype": "bf16",
+                }
+            ],
+        }
+        return Graph.model_validate_json(json.dumps(spec))
+
+    limits = Limits(Machine(chips=1))
+    for rows, want in ((8, Method.STREAM_MAIN), (64, Method.MAIN)):
+        graph = build(rows)
+        cert = solve(graph)
+        assert isinstance(cert, Certificate)
+        cert.verify(graph)
+        proj = next(o for o in cert.plan.ops if o.id == "proj")
+        assert proj.method == want
+
+        local = {t.id: t for t in cert.plan.tensors}
+        tile = cert.plan.loops[0].tile
+        op = Op[Undecided](
+            id="proj",
+            kind=Kind.CONTRACT,
+            inputs=proj.inputs,
+            outputs=proj.outputs,
+            dtype=proj.dtype,
+            reduce_axes=proj.reduce_axes,
+            method=None,
+            sequence=None,
+        )
+        places = {
+            n: limits.places(
+                Tensor[Undecided](
+                    id=n,
+                    axes={
+                        a: (ext if (ext := tile.get(a)) is not None else sz)
+                        for a, sz in local[n].axes.items()
+                    },
+                    dtype=local[n].dtype,
+                    memory=local[n].memory,
+                    space=local[n].space,
+                )
+            )
+            for n in (*proj.inputs, *proj.outputs)
+        }
+        cands = list(Choices(limits, op, 0).generate(places))
+        by_method: dict[Method, float] = {}
+        for c in cands:
+            assert c.op.method is not None
+            us = sum(
+                duration(it, MemoryContention.UNCONTENDED, limits.machine).midpoint.microseconds
+                for it in c.items
+            )
+            if c.op.method not in by_method or us < by_method[c.op.method]:
+                by_method[c.op.method] = us
+        assert Method.STREAM_MAIN in by_method and Method.MAIN in by_method
+        if rows <= 8:
+            assert by_method[Method.STREAM_MAIN] < by_method[Method.MAIN]
+        else:
+            assert by_method[Method.MAIN] < by_method[Method.STREAM_MAIN]

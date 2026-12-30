@@ -256,3 +256,28 @@ def test_link_overlap() -> None:
     rem_bytes = long_rd.bytes_count - bytes_during_overlap
     want_lo = t_ln + t_lk + (rem_bytes / seq_hi) * 1e6
     assert abs(total.lower.microseconds - want_lo) < 0.05
+
+
+def test_large_flat_gather_overlaps_main_while_prefix_list_holds() -> None:
+    """A 33.5 MB flat gather overlaps with concurrent Main; multi-list prefix gathers hold issue."""
+    mach = Machine()
+    main = work.Ve("main_8us", 512 * 16_384, 0, ComputeUnit.MAIN, dtype=BF16, linear_stages=2)
+    flat_a = work.Hbm("g_flat0", 33_554_432, 16384, HbmDirection.GATHER, Engine.TDMA, lists=0)
+    flat_b = work.Hbm(
+        "g_flat1", 33_554_432, 16384, HbmDirection.GATHER, Engine.TDMA, requests=1, lists=1
+    )
+    multi = work.Hbm(
+        "g_list", 8_388_608, 16384, HbmDirection.GATHER, Engine.TDMA, requests=512, lists=16
+    )
+
+    for flat in (flat_a, flat_b):
+        res = simulate_fluid(make_graph((flat, main)), mach)
+        assert isinstance(res, Ok)
+        (g_span, m_span), _ = res.value
+        assert m_span.start.midpoint.microseconds < 1.5
+        assert m_span.end.midpoint < g_span.end.midpoint
+
+    res_multi = simulate_fluid(make_graph((multi, main)), mach)
+    assert isinstance(res_multi, Ok)
+    _, m_held = res_multi.value[0]
+    assert 24.5 <= m_held.start.midpoint.microseconds <= 27.0

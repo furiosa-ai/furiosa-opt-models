@@ -41,6 +41,10 @@ class Scalar(StrEnum):
         """Linear VE stages on Main required to decode packed sub-byte operands before DPE."""
         return 2 if self is Scalar.F4E2M1 else 0
 
+    def stream_stages(self) -> float:
+        """VE-equivalent stages per `mac_rows` group when contracting packed sub-byte weights."""
+        return 1.75 if self is Scalar.F4E2M1 else 0.0
+
     @classmethod
     def parse(cls, text: str) -> Result[Scalar, str]:
         """Parses canonical scalar names and compiler dtype aliases case-insensitively."""

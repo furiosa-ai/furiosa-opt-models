@@ -223,8 +223,27 @@ class Composer:
                     self.bind(phis, side)
                 case FoldCtrl(trips=n, body=b, phis=phis) | ProgFor(trips=n, body=b, phis=phis):
                     self.bind(phis, 1)
+                    prior_reads: dict[int, tuple[int, ...]] = {}
                     for _ in range(n):
                         self.walk(b)
+                        for lhs, _, back in phis:
+                            if lhs == back:
+                                continue
+                            cur = tuple(
+                                dict.fromkeys(
+                                    e for s in self.bound.get(lhs, ()) for e in self.readers[s]
+                                )
+                            )
+                            writers = tuple(
+                                dict.fromkeys(
+                                    e for s in self.slots((back,)) for e in self.writers[s]
+                                )
+                            )
+                            for r in (*prior_reads.get(lhs, ()), *cur):
+                                for w in writers:
+                                    if r < w:
+                                        self.edges[(r, w)] = None
+                            prior_reads[lhs] = cur
                         self.bind(phis, 2)
 
     def resolved_reads(

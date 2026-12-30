@@ -20,13 +20,15 @@ from ..mapping import (
     Shift,
     Stride,
     Symbol,
+    to_factors,
 )
 from .broadcast import RawTableLookup
-from .schema import RawTensorOp, VisaAxisLevel, VisaOpKind, VisaRegion
+from .schema import RawTensorOp, RawVisaShape, VisaAxisLevel, VisaOpKind, VisaRegion
 
 __all__ = [
     "OpCheck",
     "OpCheckKind",
+    "bank_saturated",
     "has_padded_pair",
     "inspect_op",
     "mapping_leaves",
@@ -49,6 +51,32 @@ class OpCheck:
     kind: OpCheckKind
     buffer: str
     detail: str
+
+
+def bank_saturated(
+    src: RawVisaShape | None,
+    order: RawVisaShape | None,
+    dtype: Scalar,
+    bank_cycle: int = 128,
+) -> bool:
+    """Returns True iff innermost DM read order hits one SRAM bank >=16 consecutive times."""
+    if src is None or order is None or src.region not in DM_REGIONS:
+        return False
+    sm = src.mappings.get(VisaAxisLevel.IN_SLICE)
+    om = order.mappings.get(VisaAxisLevel.IN_SLICE)
+    sf = to_factors(sm, sm.axis_sizes()) if sm else None
+    of = to_factors(om, om.axis_sizes()) if om else None
+    if not sf or not of or of[-1].extent < 16:
+        return False
+    inner = of[-1]
+    for exact in (True, False):
+        stride_el = 1
+        for f in reversed(sf):
+            if f.axis == inner.axis and (not exact or f.stride == inner.stride):
+                stride_b = dtype.byte_size(stride_el)
+                return stride_b > 0 and stride_b % bank_cycle == 0
+            stride_el *= f.extent
+    return False
 
 
 def has_padded_pair(node: Mapping) -> bool:

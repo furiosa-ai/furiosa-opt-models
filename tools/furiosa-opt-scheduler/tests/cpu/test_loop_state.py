@@ -202,3 +202,40 @@ def test_folded_hbm_rw_ceiling() -> None:
     rw_floor = (2.0 * vol) / (MACHINE.chip.hbm.read_write.nominal * 1e-6)
     assert tot.midpoint.microseconds >= rw_floor * 0.95
     assert tot.midpoint.microseconds > solo * 2.5
+
+
+def test_loop_carried_single_place_war() -> None:
+    """Loop-carried SRAM slots enforce WAR edges; moving reads ahead cuts loop period."""
+    init = (ProgCmd(0, "init", (), (read(32 * MIB),), defs=(10,), dm_bytes=32 * MIB),)
+    late_body = (
+        ProgCmd(1, "read_a", (), (ve(ComputeUnit.MAIN, 10_000_000),), uses=(20,), defs=(21,)),
+        ProgCmd(2, "work", (), (dpe(2_000_000_000),), uses=(21,), defs=(22,)),
+        ProgCmd(3, "read_b", (), (ve(ComputeUnit.MAIN, 10_000_000),), uses=(20, 22), defs=(23,)),
+        ProgCmd(4, "next", (), (read(32 * MIB),), defs=(30,), dm_bytes=32 * MIB),
+    )
+    early_body = (
+        ProgCmd(1, "read_a", (), (ve(ComputeUnit.MAIN, 10_000_000),), uses=(20,), defs=(21,)),
+        ProgCmd(3, "read_b", (), (ve(ComputeUnit.MAIN, 10_000_000),), uses=(20, 21), defs=(23,)),
+        ProgCmd(4, "next", (), (read(32 * MIB),), defs=(30,), dm_bytes=32 * MIB),
+        ProgCmd(2, "work", (), (dpe(2_000_000_000),), uses=(23,), defs=(22,)),
+    )
+    late_stmts: tuple[ProgStmt, ...] = (*init, ProgFor(0, 8, late_body, ((20, 10, 30),)))
+    early_stmts: tuple[ProgStmt, ...] = (*init, ProgFor(0, 8, early_body, ((20, 10, 30),)))
+
+    built = build_event_graph(VisaProgram("war", 1, (), late_stmts), {})
+    assert isinstance(built, Ok), built
+    assert (3, 4) in built.value.edges
+
+    late_ref, early_ref = reference_cost(late_stmts), reference_cost(early_stmts)
+    late_fold, early_fold = (
+        price_resolved_stmts(late_stmts, MACHINE),
+        price_resolved_stmts(early_stmts, MACHINE),
+    )
+    assert isinstance(late_fold, Ok) and isinstance(early_fold, Ok)
+    assert_cost_matches(late_fold.value, late_ref, rel=1e-3)
+    assert_cost_matches(early_fold.value, early_ref, rel=1e-3)
+    assert early_ref.total.midpoint.microseconds < late_ref.total.midpoint.microseconds - 100.0
+    assert (
+        early_fold.value.total.midpoint.microseconds
+        < late_fold.value.total.midpoint.microseconds - 100.0
+    )

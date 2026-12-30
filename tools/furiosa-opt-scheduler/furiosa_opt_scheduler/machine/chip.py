@@ -271,6 +271,7 @@ class Hbm:
     read_write: Rate = field(default_factory=lambda: Rate(0.67e12, 0.05))
     gather_write: Rate = field(default_factory=lambda: Rate(0.42e12, 0.05))
     multicast_rate: Rate = field(default_factory=lambda: Rate(0.84e12, 0.10))
+    unaligned_read_rate: Rate = field(default_factory=lambda: Rate(1.07e12, 0.05))
     sub256_read_rate: Rate = field(default_factory=lambda: Rate(450e9, 0.05))
     sub256_write_rate: Rate = field(default_factory=lambda: Rate(19e9, 0.05))
     double_padded_read_rate: Rate = field(default_factory=lambda: Rate(9.0e9, 0.05))

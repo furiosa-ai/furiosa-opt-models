@@ -106,11 +106,13 @@ class ItemProfile:
                     dpe_sl = min(chip.slices, max(1, item.active_slices or chip.slices))
             case work.Ve():
                 mask |= BIT_VE | (BIT_VRF_WRITE if item.run else 0)
+                if item.bank_saturated:
+                    mask |= ENG_BIT[Engine.TDMA]
                 ln_iv = hd_iv = tu.dpe.launch.interval
                 if item.fetch_bytes or item.commit_bytes:
                     reader_pes = all_pe
             case work.Te():
-                mask |= BIT_TE
+                mask |= BIT_TE | (ENG_BIT[Engine.TDMA] if item.bank_saturated else 0)
                 hd_iv = tu.dpe.launch.interval
                 ln_iv = hd_iv if item.slice_bytes is not None else Interval.ZERO
                 raw = item.slice_bytes * chip.slices if item.slice_bytes else item.bytes_count
@@ -164,7 +166,9 @@ class ItemProfile:
                     hbm_b, is_rd, is_wr = float(item.bytes_count), True, True
                     dm_b = float(item.bytes_count) if item.channel is Engine.TDMA else 0.0
         if mask & ENG_BIT[Engine.TDMA]:
-            owners = item.pe_mask if isinstance(item, work.Hbm | work.Sram) else 0
+            owners = (
+                item.pe_mask if isinstance(item, work.Hbm | work.Sram | work.Te | work.Ve) else 0
+            )
             if owners:
                 mask &= ~ENG_BIT[Engine.TDMA]
             mask |= (owners or all_pe) << PE_SHIFT

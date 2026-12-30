@@ -236,3 +236,16 @@ def test_short_run_read_write_asymmetry() -> None:
     assert (
         10.5 <= duration(wr_med, MemoryContention.UNCONTENDED, mach).midpoint.microseconds <= 12.5
     )
+
+
+def test_read_run_length_monotonicity() -> None:
+    """Straddling HBM reads scale monotonically with run length toward 256-byte aligned peak."""
+    mach, vol = Machine(), 32 * 1024 * 1024
+    eff: dict[int, float] = {}
+    for burst in (48, 384, 1344, 5376):
+        item = Hbm(f"r{burst}", vol, burst, HbmDirection.READ, Engine.TDMA)
+        us = duration(item, MemoryContention.UNCONTENDED, mach).midpoint.microseconds
+        eff[burst] = vol / (us * 1e-6) / 1e9
+    assert eff[48] < eff[384] < eff[1344] < eff[5376]
+    assert 870.0 <= eff[1344] <= 960.0
+    assert 1180.0 <= eff[5376] <= 1280.0

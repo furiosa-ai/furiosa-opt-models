@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from math import prod
+from math import ceil, prod
 
 from ..ir.plan import Kind, Op, Plan, Tensor, Undecided
 from ..ir.schema import StrictModel
@@ -74,11 +74,18 @@ class Floor(StrictModel):
                     dpe = tu.dpe
                     bits = max(tensors[n].dtype.bits for n in op.inputs)
                     cols = dpe.fp8_cols if bits <= 8 else dpe.bf16_cols
-                    array += count / (dpe.mac_rows * cols)
-                    for name in op.inputs:
-                        src = tensors[name]
-                        if stages := src.dtype.dequant_stages():
-                            vector += src.elements * stages / tu.ve.ways
+                    dpe_cy = count / (dpe.mac_rows * cols)
+                    sub = [t for n in op.inputs if (t := tensors[n]).dtype.dequant_stages()]
+                    deq_cy = sum(t.elements * t.dtype.dequant_stages() / tu.ve.ways for t in sub)
+                    if len(sub) == 1 and (rate := sub[0].dtype.stream_stages()):
+                        rows = prod(n for a, n in shape.items() if a not in sub[0].axes)
+                        groups = ceil(rows / dpe.mac_rows)
+                        stream_cy = sub[0].elements * groups * rate / tu.ve.ways
+                        if stream_cy < dpe_cy + deq_cy:
+                            vector += stream_cy
+                            continue
+                    array += dpe_cy
+                    vector += deq_cy
                 case Kind.POINTWISE | Kind.REDUCE | Kind.ROUTE | Kind.SCATTER | Kind.TRANSPOSE:
                     if op.kind == Kind.ROUTE:
                         count = tensors[op.outputs[0]].elements

@@ -26,13 +26,9 @@ from ..structures.interval import DemandSpan, peak_load
 from .events import Coord, Event, EventGraph
 
 __all__ = [
-    "bind_control",
-    "build_event_graph",
-    "check_acyclic",
-    "takes_then",
-    "replay_size",
-    "needs_replay",
-]
+    "bind_control", "build_event_graph", "check_acyclic",
+    "needs_replay", "replay_size", "takes_then",
+]  # fmt: skip
 
 
 def takes_then(st: ProgBranch) -> bool:
@@ -242,8 +238,24 @@ class Unroller:
                     self.emit(st, coord)
                 case ProgFor(axis_var=axis, trips=trips, body=body, phis=phis):
                     self.bind(phis, 1)
+                    prior_reads: dict[int, tuple[int, ...]] = {}
                     for trip in range(st.begin, st.begin + trips):
                         self.walk(body, (*coord, (f"v{axis}", trip)))
+                        for lhs, _, back in phis:
+                            if lhs == back:
+                                continue
+                            cur = tuple(
+                                e for s in self.bound.get(lhs, ()) for e in self.storage[s].readers
+                            )
+                            ws = tuple(
+                                e for s in self.slots((back,)) for e in self.storage[s].writers
+                            )
+                            for r in (*prior_reads.get(lhs, ()), *cur):
+                                for w in ws:
+                                    if r < w:
+                                        self.edges[(r, w)] = None
+                                        self.sinks.discard(r)
+                            prior_reads[lhs] = cur
                         self.bind(phis, 2)
                 case ProgBranch(then_body=yes, else_body=no, phis=phis):
                     taken = takes_then(st)

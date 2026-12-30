@@ -8,7 +8,10 @@ from test_fluid_contention import BF16, FP8, assert_interval_close, fast_link_ma
 from furiosa_opt_scheduler.cost import CycleError, duration, simulate_fluid
 from furiosa_opt_scheduler.cost.fabric_profile import Banks
 from furiosa_opt_scheduler.ir import work
-from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection, LinkKind, MemorySpace
+from furiosa_opt_scheduler.ir.mapping import Modulo, Pair, Stride, Symbol
+from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp, RawVisaShape
+from furiosa_opt_scheduler.ir.visa.tu import lower_tu
+from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection, LinkKind
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
 from furiosa_opt_scheduler.result import Err, Ok
 
@@ -219,74 +222,63 @@ def test_event_scaling() -> None:
     assert dt_mixed < 0.5, f"mixed-pipeline 2048 took {dt_mixed:.4f}s"
 
 
-def test_vrf_write_serialization() -> None:
-    """A two-stream DM Ve pass holds the register write path and serializes Sub register fills."""
+def test_bank_saturated_dm_pass_serializes_with_tdma() -> None:
+    """Single-bank-saturated DM passes serialize with TDMA; interleaved passes overlap."""
     mach = Machine()
-    ve = work.Ve("acc", 262_144, 2, ComputeUnit.MAIN, run=7, slice_ops=512, packets=64)
-    fills: tuple[work.Item, ...] = (
-        work.Sram("sram_fill", 1_048_576, 8, False, slice_bytes=2048, unit=ComputeUnit.SUB),
-        work.Switch("sw_fill", 32_768, 32, "Broadcast01", 1, 64, ComputeUnit.SUB, slice1=32),
+    tdma = work.Hbm("dma", 33_554_432, 256, HbmDirection.READ, Engine.TDMA)
+    sat_te = work.Te("te_sat", 16_777_216, 8, BF16, slice_bytes=32_768, bank_saturated=True)
+    ok_te = work.Te("te_ok", 16_777_216, 8, BF16, slice_bytes=32_768, bank_saturated=False)
+    sat_ve = work.Ve("ve_sat", 50_000_000, 0, ComputeUnit.MAIN, dtype=BF16, bank_saturated=True)
+    ok_ve = work.Ve("ve_ok", 50_000_000, 0, ComputeUnit.MAIN, dtype=BF16, bank_saturated=False)
+
+    for sat, ok in ((sat_te, ok_te), (sat_ve, ok_ve)):
+        res_sat = simulate_fluid(make_graph((tdma, sat)), mach)
+        res_ok = simulate_fluid(make_graph((tdma, ok)), mach)
+        assert isinstance(res_sat, Ok) and isinstance(res_ok, Ok)
+        (d_sat, p_sat), tot_sat = res_sat.value
+        (d_ok, p_ok), tot_ok = res_ok.value
+        assert p_sat.start.lower >= d_sat.end.lower
+        assert p_ok.start.lower < d_ok.end.lower
+        assert tot_ok.midpoint < tot_sat.midpoint
+
+    cache, head = Symbol(symbol="Cache", size=64), Symbol(symbol="Head", size=256)
+    dm_in = RawVisaShape(region="Sram", mappings={"InSlice": Pair(left=cache, right=head)})
+    sat_ord = RawVisaShape(
+        region="Sram",
+        mappings={"InSlice": Pair(left=Stride(inner=head, stride=8), right=cache)},
     )
-    for fill in fills:
-        res = simulate_fluid(make_graph((ve, fill)), mach)
-        assert isinstance(res, Ok)
-        s0, s1 = res.value[0]
-        assert s1.start.lower >= s0.end.lower and s1.start.upper >= s0.end.upper
-
-
-def test_same_slice_landing_stall() -> None:
-    """DM-reading Main/Sub ops cannot complete ahead of an overlapping page-sized HBM landing."""
-    mach = Machine()
-    landing = work.Hbm(
-        "wt", 44_040_192, 5376, HbmDirection.READ, Engine.TDMA, 2, 8, 512, pe_mask=0xFF
+    ok_ord = RawVisaShape(
+        region="Sram",
+        mappings={
+            "InSlice": Pair(
+                left=Stride(inner=head, stride=32),
+                right=Pair(
+                    left=Stride(inner=cache, stride=4),
+                    right=Pair(
+                        left=Stride(inner=Modulo(inner=head, modulo=32), stride=8),
+                        right=Modulo(inner=cache, modulo=4),
+                    ),
+                ),
+            )
+        },
     )
-    fill = work.Sram("fill", 5_505_024, 8, False, slice_bytes=10_752, unit=ComputeUnit.SUB)
-    gelu = work.Ve("gelu", 4_194_304, 1, ComputeUnit.MAIN, fetch_bytes=16_128, commit_bytes=64_512)
-    for op in (fill, gelu):
-        res = simulate_fluid(make_graph((landing, op)), mach)
-        assert isinstance(res, Ok)
-        assert res.value[0][1].end.upper >= res.value[0][0].end.upper
-    d_land = work.Hbm(
-        "lo", 22_020_096, 5376, HbmDirection.READ, Engine.TDMA, 1, 4, 256, pe_mask=0x0F
+    op_sat = RawTensorOp.model_validate(
+        {
+            "args": {
+                "fetch_args": {"sram_input_shape": dm_in, "sram_input_element_type": "Bfloat16"},
+                "transpose_args": {"te_input_shape": sat_ord, "element_type": "Bfloat16"},
+            }
+        }
     )
-    d_fill = work.Sram(
-        "hi", 2_752_512, 4, False, slice_bytes=10_752, unit=ComputeUnit.SUB, pe_mask=0xF0
+    op_ok = RawTensorOp.model_validate(
+        {
+            "args": {
+                "fetch_args": {"sram_input_shape": dm_in, "sram_input_element_type": "Bfloat16"},
+                "transpose_args": {"te_input_shape": ok_ord, "element_type": "Bfloat16"},
+            }
+        }
     )
-    res_d = simulate_fluid(make_graph((d_land, d_fill)), mach)
-    assert isinstance(res_d, Ok) and res_d.value[0][1].end.upper < res_d.value[0][0].end.upper
-
-
-def test_trf_bank_conflict_stall() -> None:
-    """Main 64-B TRF reads across >4 rows/bank stall Sub to_trf; <=4 rows or 32 B do not."""
-    mach = Machine()
-
-    def fill(mask: int = 0) -> work.Sram:
-        return work.Sram(
-            "f", 16_777_216, 8, False, slice_bytes=32_768, unit=ComputeUnit.SUB,
-            pe_mask=mask, target=MemorySpace.TRF,
-        )  # fmt: skip
-
-    def dpe(rows: int, width: int, mask: int = 0) -> work.Dpe:
-        return work.Dpe(
-            "d", 1_073_741_824, FP8, ComputeUnit.MAIN, uses_ve=False,
-            trf_rows_per_bank=rows, trf_read_bytes=width, pe_mask=mask,
-        )  # fmt: skip
-
-    solo = duration(fill(), MemoryContention.UNCONTENDED, mach)
-    bad = dpe(16, 64)
-    res_bad = simulate_fluid(make_graph((fill(), bad)), mach)
-    assert isinstance(res_bad, Ok)
-    s0 = res_bad.value[0][0]
-    stall = s0.end.lower.microseconds - s0.start.lower.microseconds - solo.lower.microseconds
-    assert stall == pytest.approx(
-        duration(bad, MemoryContention.UNCONTENDED, mach).lower.microseconds - 0.2, rel=0.1
-    )
-    for ok_dpe in (dpe(4, 64), dpe(16, 32), dpe(16, 64, 0x0F)):
-        res_ok = simulate_fluid(make_graph((ok_dpe, fill(0xF0 if ok_dpe.pe_mask else 0))), mach)
-        assert isinstance(res_ok, Ok)
-        s1 = res_ok.value[0][1]
-        assert s1.end.lower.microseconds - s1.start.lower.microseconds == pytest.approx(
-            solo.lower.microseconds
-        ) and s1.end.upper.microseconds - s1.start.upper.microseconds == pytest.approx(
-            solo.upper.microseconds
-        )
+    (te_sat_item,) = lower_tu(op_sat, "sat")
+    (te_ok_item,) = lower_tu(op_ok, "ok")
+    assert isinstance(te_sat_item, work.Te) and te_sat_item.bank_saturated
+    assert isinstance(te_ok_item, work.Te) and not te_ok_item.bank_saturated

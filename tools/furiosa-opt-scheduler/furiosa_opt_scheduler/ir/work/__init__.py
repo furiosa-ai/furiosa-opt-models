@@ -119,6 +119,8 @@ class Ve:
     route_first: bool = True
     dwell: int = 1
     owners: int = 1
+    bank_saturated: bool = False
+    pe_mask: int = 0
 
     def allocate(self, sizes: Iterable[int]) -> Ve:
         registers: list[range] = []
@@ -143,6 +145,8 @@ class Te:
     slice_bytes: int | None = None
     axes: tuple[str, ...] = field(default=(), compare=False)
     unit: ComputeUnit = ComputeUnit.MAIN
+    bank_saturated: bool = False
+    pe_mask: int = 0
 
     @property
     def engine(self) -> Engine:

@@ -10,6 +10,7 @@ from ...machine.chip import Drain
 from .. import work as wk
 from ..mapping import Scalar, to_factors
 from .broadcast import Placement, parse_broadcast
+from .checks import bank_saturated
 from .program_tree import Roots
 from .schema import RawTensorOp, RawVisaShape, VisaAxisLevel, VisaBroadcast, VisaRegion
 
@@ -240,6 +241,8 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                     and args.output_shape.region in (VisaRegion.SRAM, VisaRegion.DM)
                     else 0
                 ),
+                bank_saturated=bank_saturated(shape, fsrc.fs_output_shape if fsrc else None, ve_dt),
+                pe_mask=Placement.of(shape).pe_mask if shape else 0,
             ),
         )
     else:
@@ -252,12 +255,10 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
         if ve and va is not None and va.vau is not None and v_tot >= te_tot:
             te: tuple[wk.Item, ...] = ()
         else:
-            te = (
-                wk.Te(
-                    origin, te_tot, 1, sc, slice_bytes=sl_b,
-                    axes=shape_axes(te_sh, args.output_shape), unit=unit,
-                ),
-            )  # fmt: skip
+            dm_src = (fsrc.sram_input_shape if fsrc else None) or args.sram_input_shape
+            sat, pm = bank_saturated(dm_src, te_sh, sc), Placement.of(te_sh).pe_mask if te_sh else 0
+            ax = shape_axes(te_sh, args.output_shape)
+            te = (wk.Te(origin, te_tot, 1, sc, sl_b, ax, unit, sat, pm),)
     else:
         te = ()
     return (*sw, *ve, *te)

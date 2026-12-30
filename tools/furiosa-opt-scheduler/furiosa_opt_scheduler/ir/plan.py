@@ -20,42 +20,21 @@ from .schema import StrictModel
 from .work import MemorySpace
 
 __all__ = [
-    "Plan",
-    "Undecided",
-    "Decided",
-    "Tensor",
-    "Op",
-    "Layout",
-    "Partition",
-    "Loop",
-    "Kind",
-    "Method",
-    "PlanError",
-    "Slot",
-    "require_decision",
-]
+    "Decided", "Factors", "Kind", "Layout", "Loop", "Method", "Op",
+    "Partition", "Plan", "PlanError", "Slot", "Tensor", "Undecided", "require_decision",
+]  # fmt: skip
 
 
 class Kind(StrEnum):
-    CONTRACT = "Contract"
-    REDUCE = "Reduce"
-    POINTWISE = "Pointwise"
-    TRANSFER = "Transfer"
-    GATHER = "Gather"
-    SCATTER = "ScatterAdd"
-    ROUTE = "Route"
-    TRANSPOSE = "Transpose"
-    VIEW = "View"
+    CONTRACT, REDUCE, POINTWISE = "Contract", "Reduce", "Pointwise"
+    TRANSFER, GATHER, SCATTER = "Transfer", "Gather", "ScatterAdd"
+    ROUTE, TRANSPOSE, VIEW = "Route", "Transpose", "View"
 
 
 class Method(StrEnum):
-    MAIN = "Main"
-    SUB = "Sub"
-    TDMA = "Tdma"
-    PDMA = "Pdma"
-    SWITCH_MAIN = "Switch<Main>"
-    SWITCH_SUB = "Switch<Sub>"
-    IDENTITY = "Identity"
+    MAIN, SUB, TDMA, PDMA = "Main", "Sub", "Tdma", "Pdma"
+    SWITCH_MAIN, SWITCH_SUB = "Switch<Main>", "Switch<Sub>"
+    STREAM_MAIN, IDENTITY = "Stream<Main>", "Identity"
 
 
 class Collective(StrEnum):

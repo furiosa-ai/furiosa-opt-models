@@ -27,6 +27,9 @@ def traffic(item: Hbm, machine: Machine) -> float:
 
         count, last = divmod(size, burst)
         return count * volume(burst) + volume(last)
+    if not item.direction.is_write and burst % hbm.read_sector and hbm.read_sector % burst:
+        sector = hbm.read_sector
+        return size * ((burst + sector - math.gcd(burst, sector)) / burst)
     quantum = hbm.write_sector if item.direction.is_write else max(1, hbm.read_sector // 2)
     return size * (((burst + quantum - 1) // quantum) * quantum / burst)
 
@@ -64,7 +67,6 @@ def duration(item: Hbm, machine: Machine, contention: MemoryContention) -> Inter
 
     burst = item.burst
     hbm, dma = chip.hbm, chip.dma
-    read_quantum = max(1, hbm.read_sector // 2)
     short_write = item.direction.is_write and burst < hbm.write_sector
     partial_read = not item.direction.is_write and burst % hbm.write_sector != 0
     unaligned_stride = item.stride is not None and item.stride % chip.cluster.pe.sram.page != 0
@@ -74,8 +76,10 @@ def duration(item: Hbm, machine: Machine, contention: MemoryContention) -> Inter
     elif item.direction is HbmDirection.GATHER or partial_read or short_write or unaligned_stride:
         raw_rate = hbm.gather
     cap = min(raw_rate.nominal, hbm.peak, hbm.sequential.nominal)
-    if partial_read and (burst < hbm.bus_width // 8 or read_quantum < burst < 2 * hbm.read_sector):
+    if partial_read and burst < hbm.bus_width // 8:
         cap = min(cap, hbm.sub256_read_rate.nominal)
+    elif partial_read and hbm.read_sector % burst != 0:
+        cap = min(cap, hbm.unaligned_read_rate.nominal)
     match item.cliff:
         case HbmCliff.DOUBLE_PADDED:
             cap = min(cap, hbm.double_padded_read_rate.nominal)
