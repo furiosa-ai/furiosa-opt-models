@@ -95,6 +95,24 @@ evidence-url = "https://raw.githubusercontent.com/vllm-project/compressed-tensor
 evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
 
 [[clarification]]
+name = "xgrammar"
+version = "0.2.7"
+expression = "Apache-2.0"
+evidence-url = "https://pypi.org/project/xgrammar/0.2.7/#files"
+evidence-file = "xgrammar-0.2.7/LICENSE"
+evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+artifact-url = "https://files.pythonhosted.org/packages/81/e8/21a1661542d541c3c11e56062a213f6405824845a7fc8d3874447d5c6775/xgrammar-0.2.7.tar.gz"
+artifact-sha256 = "7674afeee5e6eff9672627b62d5ab0aa2347ea51674f4d78a5c160029f92bc3e"
+
+[[clarification]]
+name = "sglang"
+version = "0.5.22"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/sgl-project/sglang/v0.5.22/LICENSE"
+evidence-sha256 = "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747"
+
+[[clarification]]
 name = "transformers"
 version = "5.17.0"
 expression = "Apache-2.0"

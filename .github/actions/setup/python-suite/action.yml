@@ -35,6 +35,7 @@ runs:
 
         run_framework() {
           local fw=$1 workers=$2
+          local profile="test,diffusion"
           export UV_PRERELEASE=if-necessary-or-explicit
 
           local venv=".venv-$fw" target packages=()
@@ -70,7 +71,11 @@ runs:
               uv pip install --python "$venv/bin/python" --torch-backend cpu \
                 -e "$sglang_source/python[srt_empty]"
             fi
-            uv pip install --python "$venv/bin/python" products/furiosa_opt_models-*.whl "${wheel}[test]"
+            uv pip install --python "$venv/bin/python" \
+              products/furiosa_opt_models-*.whl "$wheel"
+            "$venv/bin/python" scripts/check_framework_install_profile.py \
+              --environment "$fw"
+            uv pip install --python "$venv/bin/python" "${wheel}[$profile]"
             target="integrations/furiosa-opt-${fw}/tests/$SUITE"
             packages=(furiosa_opt_models "furiosa_opt_${fw}")
           fi
@@ -137,4 +142,10 @@ runs:
           done
           (( failed == 0 )) || exit 1
         fi
+
+        for fw in "${frameworks[@]}"; do
+          uv run --locked --only-group dev \
+            python scripts/audit_python_environment.py \
+              --environment "$PWD/.venv-$fw" --label "$fw-test-profile"
+        done
         echo "completed=true" >> "$GITHUB_OUTPUT"

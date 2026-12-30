@@ -179,6 +179,8 @@ def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
         key = normalized(item["name"]), item["version"]
         if key in clarifications:
             raise ValueError(f"duplicate Python license clarification for {key[0]}=={key[1]}")
+        if item.get("scope", "direct") not in {"direct", "environment"}:
+            raise ValueError(f"invalid Python license clarification scope for {key[0]}=={key[1]}")
         if not re.fullmatch(r"[0-9a-f]{64}", item["evidence-sha256"]):
             raise ValueError(f"invalid license evidence SHA-256 for {key[0]}=={key[1]}")
         if "artifact-sha256" in item and not re.fullmatch(r"[0-9a-f]{64}", item["artifact-sha256"]):
@@ -313,7 +315,9 @@ def main() -> int:
                 )
             )
 
-    stale_clarifications = set(clarifications) - used_clarifications
+    stale_clarifications = {
+        key for key, item in clarifications.items() if item.get("scope", "direct") == "direct"
+    } - used_clarifications
     if stale_clarifications:
         unresolved = True
 

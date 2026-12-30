@@ -295,6 +295,11 @@ jobs:
           export PATH="$RUNNER_TEMP/cargo-about/bin:$PATH"
           scripts/update-third-party-licenses.sh --check
 
+      - name: Audit Python wheel build dependency closure
+        run: >-
+          uv run --locked --only-group build python scripts/audit_python_environment.py
+          --label python-wheel-build
+
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Build engine wheel
         timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 35 || 25 }}
@@ -307,12 +312,15 @@ jobs:
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
-          uv build crates/furiosa-opt-python --wheel --out-dir products
+          uv run --locked --only-group build uv build --no-build-isolation \
+            crates/furiosa-opt-python --wheel --out-dir products
 
       - name: Build and verify framework wheels
         run: |
-          uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
-          uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
+          uv run --locked --only-group build uv build --no-build-isolation \
+            integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
+          uv run --locked --only-group build uv build --no-build-isolation \
+            integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
 
           for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang; do
             test -s products/"$pkg"-*.whl

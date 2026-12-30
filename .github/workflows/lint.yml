@@ -37,7 +37,12 @@ jobs:
         uses: astral-sh/setup-uv@v7
 
       - name: Audit direct Python license metadata
-        run: uv run --only-group dev --with license-expression==30.4.4 python scripts/audit_python_license_metadata.py
+        run: uv run --locked --only-group dev python scripts/audit_python_license_metadata.py
+
+      - name: Audit Python development dependency closure
+        run: >-
+          uv run --locked --only-group dev python scripts/audit_python_environment.py
+          --label development
 
       - name: Discover Go modules for license audit
         id: go-modules

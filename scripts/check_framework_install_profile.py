@@ -84,6 +84,13 @@ def check_wheels(products: Path) -> None:
                 raise SystemExit(
                     f"{wheel_files[0]} must require compressed-tensors==0.18.0"
                 )
+            xgrammar = names.get("xgrammar")
+            if (
+                xgrammar is None
+                or str(xgrammar.specifier) != "==0.2.7"
+                or xgrammar.marker is not None
+            ):
+                raise SystemExit(f"{wheel_files[0]} must require xgrammar==0.2.7 by default")
         print(
             f"{wheel_files[0]} leaves {framework} to the documented {profile['profile']} profile"
         )
@@ -133,13 +140,13 @@ def check_environment(framework: str) -> None:
             f"expected {framework} {config['version']} from its {config['profile']} profile; "
             f"found {found}"
         )
-    if framework == "sglang" and "xgrammar" in installed:
-        # This script runs one framework per venv; the srt_empty profile intentionally omits it.
-        raise SystemExit("SGLang srt_empty environment unexpectedly installed xgrammar")
-    print(
-        "framework environment uses CPU PyTorch with its BSL license file and no "
-        "CUDA/NVIDIA/Intel runtime"
-    )
+    xgrammar = installed.get("xgrammar")
+    if framework == "sglang" and (xgrammar is None or xgrammar.version != "0.2.7"):
+        raise SystemExit("SGLang plugin environment must include xgrammar==0.2.7")
+    plugin_name = canonicalize_name(project_data[framework]["project"]["name"])
+    if plugin_name not in installed:
+        raise SystemExit(f"{plugin_name} is missing in the {framework} environment")
+    print(f"{framework} environment uses CPU PyTorch and no CUDA/NVIDIA/Intel runtime")
 
 
 def main() -> int:

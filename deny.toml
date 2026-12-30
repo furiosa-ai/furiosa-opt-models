@@ -5,6 +5,7 @@ all-features = true
 [licenses]
 confidence-threshold = 0.8
 unused-allowed-license = "allow"
+include-dev = true
 allow = [
     "0BSD",
     "Apache-2.0",
