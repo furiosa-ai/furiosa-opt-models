@@ -21,6 +21,8 @@ TORCH_LICENSE_EXPRESSION = (
     "BSD-3-Clause AND BSL-1.0 AND MIT"
 )
 SLEEF_BSL_SHA256 = "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+TORCH_VERSIONS = {"vllm": "2.13.0", "sglang": "2.14.1"}
+TORCHVISION_VERSIONS = {"sglang": "0.29.2"}
 
 
 def manifests() -> dict[str, dict]:
@@ -73,16 +75,22 @@ def check_wheels(products: Path) -> None:
         if vendor_dependencies:
             raise SystemExit(f"{wheel_files[0]} declares vendor runtimes: {vendor_dependencies}")
 
+        expected_torch = TORCH_VERSIONS[framework]
         torch = names.get("torch")
-        if torch is None or str(torch.specifier) != "==2.13.0":
-            raise SystemExit(f"{wheel_files[0]} must require torch==2.13.0 for host operations")
+        if torch is None or str(torch.specifier) != f"=={expected_torch}":
+            raise SystemExit(
+                f"{wheel_files[0]} must require torch=={expected_torch} for host operations"
+            )
         if framework == "sglang":
             compressed = names.get("compressed-tensors")
             if compressed is None or str(compressed.specifier) != "==0.18.0":
                 raise SystemExit(f"{wheel_files[0]} must require compressed-tensors==0.18.0")
             torchvision = names.get("torchvision")
-            if torchvision is None or str(torchvision.specifier) != "==0.28.0":
-                raise SystemExit(f"{wheel_files[0]} must require torchvision==0.28.0")
+            expected_torchvision = TORCHVISION_VERSIONS[framework]
+            if torchvision is None or str(torchvision.specifier) != f"=={expected_torchvision}":
+                raise SystemExit(
+                    f"{wheel_files[0]} must require torchvision=={expected_torchvision}"
+                )
             xgrammar = names.get("xgrammar")
             if (
                 xgrammar is None
@@ -111,8 +119,9 @@ def check_environment(framework: str, *, product_profile: bool) -> None:
     if torch is None:
         raise SystemExit("profile has no PyTorch installation")
     torch_version = Version(torch.version)
-    if torch_version.public != "2.13.0" or torch_version.local != "cpu":
-        raise SystemExit(f"expected CPU PyTorch 2.13.0+cpu, found {torch.version}")
+    expected_torch = TORCH_VERSIONS[framework]
+    if torch_version.public != expected_torch or torch_version.local != "cpu":
+        raise SystemExit(f"expected CPU PyTorch {expected_torch}+cpu, found {torch.version}")
     if torch.metadata.get("License-Expression") != TORCH_LICENSE_EXPRESSION:
         raise SystemExit(
             "CPU PyTorch license expression changed; review it against deny.toml before updating"
@@ -145,12 +154,13 @@ def check_environment(framework: str, *, product_profile: bool) -> None:
     torchvision = installed.get("torchvision")
     if framework == "sglang" and (
         torchvision is None
-        or Version(torchvision.version).public != "0.28.0"
+        or Version(torchvision.version).public != TORCHVISION_VERSIONS[framework]
         or Version(torchvision.version).local != "cpu"
     ):
         found = None if torchvision is None else torchvision.version
         raise SystemExit(
-            f"SGLang plugin environment must use CPU torchvision==0.28.0; found {found}"
+            "SGLang plugin environment must use CPU "
+            f"torchvision=={TORCHVISION_VERSIONS[framework]}; found {found}"
         )
     plugin_name = canonicalize_name(project_data[framework]["project"]["name"])
     if plugin_name not in installed:
