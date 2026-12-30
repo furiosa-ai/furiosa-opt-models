@@ -62,11 +62,10 @@ pub struct TiedHeads<T>(pub T);
 /// Callers borrow the children for separately launched embeddings, blocks and heads from this one
 /// weight tree.
 #[derive(Debug, DeviceSend, Transfer)]
-#[transfer(manual)]
 pub struct Model<Embeddings, Refiner, Blocks, Heads> {
     #[transfer(flatten)]
     pub embeddings: Embeddings,
-    pub refiner: Refiner,
+    pub token_refiner: Refiner,
     pub blocks: Blocks,
     #[transfer(flatten)]
     pub heads: Heads,

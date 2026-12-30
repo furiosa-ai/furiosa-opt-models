@@ -4,13 +4,12 @@ use crate::Module;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
-/// Embeds the input, then passes the hidden values to the body; the body is its checkpoint's
-/// `layers`, and the embedding names itself.
+/// Embeds the input, then passes the hidden values to the layers, which may be a stack.
 #[derive(Clone, DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Backbone<Embedding, Body> {
-    pub embedding: Embedding,
-    pub body: Body,
+    pub embed_tokens: Embedding,
+    pub layers: Body,
 }
 
 /// A borrowed input embeds by reference before entering the body.
@@ -23,8 +22,8 @@ where
     type Output = Y;
 
     fn forward(&self, device: &mut Device, (input, env, body): (&'x I, Env, BodyState)) -> Y {
-        let hidden = self.embedding.forward(&mut *device, input);
-        self.body.forward(device, (hidden, env, body))
+        let hidden = self.embed_tokens.forward(&mut *device, input);
+        self.layers.forward(device, (hidden, env, body))
     }
 }
 
@@ -38,8 +37,8 @@ where
     type Output = Y;
 
     fn forward(&self, device: &mut Device, (input, env, body): ((K, I), Env, BodyState)) -> Y {
-        let hidden = self.embedding.forward(&mut *device, input);
-        self.body.forward(device, (hidden, env, body))
+        let hidden = self.embed_tokens.forward(&mut *device, input);
+        self.layers.forward(device, (hidden, env, body))
     }
 }
 
@@ -109,8 +108,8 @@ mod tests {
             &mut crate::tests::open(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 });
         let model = Normalized::new(
             Backbone {
-                embedding: ScaledEmbedding(Embedding([7, 13]), Scale(3)),
-                body: [Layer(5), Layer(11)],
+                embed_tokens: ScaledEmbedding(Embedding([7, 13]), Scale(3)),
+                layers: [Layer(5), Layer(11)],
             },
             Norm(2),
         );

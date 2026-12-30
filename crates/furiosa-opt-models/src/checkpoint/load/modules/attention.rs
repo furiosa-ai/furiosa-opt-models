@@ -1,7 +1,6 @@
-//! [`Load`] implementations for attention and its projections.
+//! [`Load`] implementation for a joint query, key and value projection.
 
 use furiosa_opt_kernels::kernels::attention::full::Joint;
-use furiosa_opt_kernels::modules::attention::{Attention, Full, NormalizedQkv, Projection};
 use furiosa_opt_kernels::modules::linear::{Linear, joint};
 use furiosa_opt_kernels::modules::rotary::Rotary;
 use furiosa_opt_std::prelude::*;
@@ -11,41 +10,6 @@ use crate::Error;
 use crate::checkpoint::load::{HostReader, Target};
 use crate::checkpoint::{Load, Loader, Reader};
 use crate::tensor::TensorView;
-
-impl<Qkv: Load, Cache: Load, Attend: Load, Project: Load> Load
-    for Attention<Qkv, Cache, Attend, Project>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(&[("output", "o_proj")], Self::build)
-    }
-}
-
-impl<Proj: Load, QueryNorm: Load, KeyNorm: Load> Load for NormalizedQkv<Proj, QueryNorm, KeyNorm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
-            &[("query_norm", "q_norm"), ("key_norm", "k_norm")],
-            Self::build,
-        )
-    }
-}
-
-impl<Query: Load, Key: Load, Value: Load> Load for Projection<Query, Key, Value> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
-            &[("query", "q_proj"), ("key", "k_proj"), ("value", "v_proj")],
-            Self::build,
-        )
-    }
-}
-
-impl<Qkv: Load, Attend: Load, Project: Load> Load for Full<Qkv, Attend, Project> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
-            &[("qkv", ""), ("attend", ""), ("output", "out_proj")],
-            Self::build,
-        )
-    }
-}
 
 fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisName>(
     loader: &mut Loader<'_>,

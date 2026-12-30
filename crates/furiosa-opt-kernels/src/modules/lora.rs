@@ -154,10 +154,10 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
 #[derive(Clone, Copy, DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Layer<Q, K, V, O, G, D> {
-    pub query: Q,
-    pub key: K,
-    pub value: V,
-    pub output: O,
+    pub q_proj: Q,
+    pub k_proj: K,
+    pub v_proj: V,
+    pub o_proj: O,
     pub gate_up: G,
-    pub down: D,
+    pub down_proj: D,
 }

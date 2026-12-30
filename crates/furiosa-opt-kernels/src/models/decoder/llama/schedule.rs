@@ -568,7 +568,7 @@ fn forward(
                     &history,
                     work,
                     &mut |device: &mut Device| {
-                        land_output(device, &this.self_attn.output, &mut w_o)
+                        land_output(device, &this.self_attn.o_proj, &mut w_o)
                     },
                     &mut attended,
                 ),
@@ -754,7 +754,7 @@ fn forward(
                     &history,
                     work,
                     &mut |device: &mut Device| {
-                        land_output(device, &this.self_attn.output, &mut w_o)
+                        land_output(device, &this.self_attn.o_proj, &mut w_o)
                     },
                     &mut attended,
                 ),
@@ -904,7 +904,7 @@ fn forward(
 
             // # Query, key and value heads
             let (w_q, w_k, w_v) = ahead;
-            let w_o: OutputWeight = stage(device, &this.self_attn.output, 0);
+            let w_o: OutputWeight = stage(device, &this.self_attn.o_proj, 0);
             let (w_q, w_k, w_v) = (
                 restore(device, &factors, entry(Kind::Query), w_q),
                 restore(device, &factors, entry(Kind::Key), w_k),
@@ -1336,10 +1336,10 @@ fn land_factors(device: &mut Device, stack: &BlockScaled<(Depth<DEPTH>, Dram)>) 
             ]>(kind as usize);
             contramap::<_, { Transport::Tdma }, (), _>(device, (factors.view(), place));
         };
-    land(Kind::Query, &heads.query.extra.0);
-    land(Kind::Key, &heads.key.extra.0);
-    land(Kind::Value, &heads.value.extra.0);
-    land(Kind::Output, &stack.self_attn.output.extra.0);
+    land(Kind::Query, &heads.q_proj.extra.0);
+    land(Kind::Key, &heads.k_proj.extra.0);
+    land(Kind::Value, &heads.v_proj.extra.0);
+    land(Kind::Output, &stack.self_attn.o_proj.extra.0);
     land(Kind::Gate, &stack.mlp.gate_proj.extra.0);
     land(Kind::Up, &stack.mlp.up_proj.extra.0);
     land(Kind::Down, &stack.mlp.down_proj.extra.0);
@@ -1351,9 +1351,9 @@ fn land_factors(device: &mut Device, stack: &BlockScaled<(Depth<DEPTH>, Dram)>) 
 fn stage_heads(device: &mut Device, layer: &BlockScaled) -> (QueryWeight, KeyWeight, KeyWeight) {
     let heads = &layer.self_attn.qkv.projection;
     (
-        stage(device, &heads.query, 0),
-        stage(device, &heads.key, 0),
-        stage(device, &heads.value, 0),
+        stage(device, &heads.q_proj, 0),
+        stage(device, &heads.k_proj, 0),
+        stage(device, &heads.v_proj, 0),
     )
 }
 

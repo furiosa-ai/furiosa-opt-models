@@ -64,8 +64,8 @@ impl<Q: AxisName> Module<&mut Input<Q>> for Body {
         let mut text = histories
             .each_mut()
             .map(|(cache, write, read)| (&mut **cache, *write, &*read));
-        let layers = &self.body.body;
-        let mut hidden = self.body.embedding.forward(&mut *device, &*tokens);
+        let layers = &self.body.layers;
+        let mut hidden = self.body.embed_tokens.forward(&mut *device, &*tokens);
         for (period, slot) in cross.iter_mut().enumerate() {
             let first = period * (PERIOD - 1);
             #[unroll]
@@ -102,9 +102,9 @@ impl<Q: AxisName> Module<&mut Input<Q, ()>> for Body {
         let mut text = histories
             .each_mut()
             .map(|(cache, write, read)| (&mut **cache, *write, &*read));
-        let mut hidden = self.body.embedding.forward(&mut *device, &*tokens);
+        let mut hidden = self.body.embed_tokens.forward(&mut *device, &*tokens);
         for (layer, slot) in text.iter_mut().enumerate() {
-            hidden = self.body.body.text[layer]
+            hidden = self.body.layers.text[layer]
                 .forward(&mut *device, (hidden, (&step.positions, ()), slot));
         }
         self.norm.forward(device, &hidden)
@@ -159,8 +159,8 @@ pub type CrossAttention =
 /// Projects image features into normalized cross-attention keys and values.
 #[derive(DeviceSend)]
 pub struct CrossKeyValue {
-    pub key: Key,
-    pub value: Linear<Hidden, KvWidth>,
+    pub k_proj: Key,
+    pub v_proj: Linear<Hidden, KvWidth>,
 }
 
 impl<'x, X, K, V> Module<&'x X> for CrossKeyValue
@@ -171,8 +171,8 @@ where
     type Output = (K, V);
 
     fn forward(&self, device: &mut Device, input: &'x X) -> (K, V) {
-        let key = self.key.forward(&mut *device, input);
-        let value = self.value.forward(device, input);
+        let key = self.k_proj.forward(&mut *device, input);
+        let value = self.v_proj.forward(device, input);
         (key, value)
     }
 }

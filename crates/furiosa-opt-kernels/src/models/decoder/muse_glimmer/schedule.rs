@@ -75,8 +75,8 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
             Normalized {
                 body:
                     Backbone {
-                        embedding: NormalizedEmbedding(Together(table), first),
-                        body: layers,
+                        embed_tokens: NormalizedEmbedding(Together(table), first),
+                        layers,
                     },
                 norm: last,
             },
@@ -147,9 +147,15 @@ fn history<'i, Windows: AxisName>(
 #[inline]
 fn land_heads<Position>(device: &mut Device, layer: &Layer<Position>) -> HeadWeights {
     let GatedAttention {
-        attention, gate, ..
+        attention,
+        gate_proj: gate,
+        ..
     } = &layer.self_attn;
-    let Projection { query, key, value } = &attention.qkv.projection.projection;
+    let Projection {
+        q_proj: query,
+        k_proj: key,
+        v_proj: value,
+    } = &attention.qkv.projection.projection;
     HeadWeights {
         keys: projection::land(device, &key.projection.0),
         values: projection::land(device, &value.projection.0),
@@ -172,12 +178,16 @@ fn layer<Position, Windows: AxisName>(
 ) -> (Spread<Hidden>, Projected<Intermediate, Hidden, Batch>) {
     let GatedAttention {
         attention,
-        gate: ActivatedGate(gate, _),
-        project: output,
+        gate_proj: ActivatedGate(gate, _),
+        o_proj: output,
         ..
     } = &layer.self_attn;
     let qkv = &attention.qkv.projection;
-    let Projection { query, key, value } = &qkv.projection;
+    let Projection {
+        q_proj: query,
+        k_proj: key,
+        v_proj: value,
+    } = &qkv.projection;
 
     let rows = normed(device, live, &layer.input_layernorm, &hidden);
     let rows = Quantized::new(&mut *device, live, &rows);
@@ -188,9 +198,9 @@ fn layer<Position, Windows: AxisName>(
     let landed = projection::land(device, &output.0);
 
     let keys = whole::<KvHeads, KvWidth>(device, &keys);
-    let keys = normalize(device, &keys, &qkv.key_norm.epsilon, None);
+    let keys = normalize(device, &keys, &qkv.k_norm.epsilon, None);
     let queries = whole::<Queries, Width>(device, &queries);
-    let ScaledQueryNorm(norm, scale) = &qkv.query_norm;
+    let ScaledQueryNorm(norm, scale) = &qkv.q_norm;
     let queries = normalize(device, &queries, &norm.epsilon, Some(&scale.0));
     let (queries, keys) = match rotation {
         Some(rotation) => (

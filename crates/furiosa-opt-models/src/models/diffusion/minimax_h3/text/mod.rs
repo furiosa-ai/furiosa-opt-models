@@ -57,9 +57,9 @@ impl Encoder {
             load_device(&replicate(high), device)?,
         );
         let host = weights.0;
-        let embedding = upload::<text::Embedding>(&host.embedding, device)?;
-        drop(host.embedding);
-        let mut layers = Vec::from(host.body);
+        let embedding = upload::<text::Embedding>(&host.embed_tokens, device)?;
+        drop(host.embed_tokens);
+        let mut layers = Vec::from(host.layers);
         let layer = budget::footprint::<text::Layer>(&layers[0], device);
         let prompt = [
             HostPrompt::IMAGE_BYTES * Chips::SIZE,
@@ -119,19 +119,19 @@ impl Encoder {
     }
 
     pub(crate) fn replace(&self, delta: &Delta, device: &mut Device) -> Result<Self, Error> {
-        let embedding = replace::<text::Embedding>(&self.embedding, &delta.embedding, device)?;
+        let embedding = replace::<text::Embedding>(&self.embedding, &delta.embed_tokens, device)?;
         let resident = self
             .resident
             .iter()
             .enumerate()
-            .map(|(at, layer)| replace::<text::Layer>(layer, &delta.body[at], device))
+            .map(|(at, layer)| replace::<text::Layer>(layer, &delta.layers[at], device))
             .collect::<Result<Vec<_>, _>>()?;
         let streamed = self
             .streamed
             .iter()
             .enumerate()
             .map(|(offset, layer)| {
-                replace_host::<text::Layer>(layer, &delta.body[self.resident.len() + offset])
+                replace_host::<text::Layer>(layer, &delta.layers[self.resident.len() + offset])
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
@@ -144,13 +144,13 @@ impl Encoder {
     }
 
     pub(crate) fn overwrite(&mut self, delta: &Delta, device: &mut Device) -> Result<(), Error> {
-        overwrite::<text::Embedding>(&mut self.embedding, &delta.embedding, device)?;
+        overwrite::<text::Embedding>(&mut self.embedding, &delta.embed_tokens, device)?;
         for (at, layer) in self.resident.iter_mut().enumerate() {
-            overwrite::<text::Layer>(layer, &delta.body[at], device)?;
+            overwrite::<text::Layer>(layer, &delta.layers[at], device)?;
         }
         let resident = self.resident.len();
         for (offset, layer) in self.streamed.iter_mut().enumerate() {
-            overwrite_host::<text::Layer>(layer, &delta.body[resident + offset])?;
+            overwrite_host::<text::Layer>(layer, &delta.layers[resident + offset])?;
         }
         Ok(())
     }
@@ -164,8 +164,8 @@ impl Encoder {
         }
         layers.extend(self.streamed.iter().map(share_host::<text::Layer>));
         Ok(Parameters(Backbone {
-            embedding,
-            body: layers
+            embed_tokens: embedding,
+            layers: layers
                 .try_into()
                 .ok()
                 .expect("resident and streamed layers make up the encoder"),

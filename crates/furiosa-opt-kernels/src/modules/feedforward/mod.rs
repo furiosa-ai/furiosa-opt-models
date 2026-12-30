@@ -11,13 +11,15 @@ pub mod experts;
 pub mod glu;
 pub mod moe;
 
-/// Projects hidden values up, applies an activation and projects back down.
+/// Projects hidden values up, applies an activation and projects back down; a gated unit's gate and
+/// up values are both `fc1`'s.
 #[derive(Clone, DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Mlp<Up, Activation, Down> {
-    pub up: Up,
+    pub fc1: Up,
+    #[transfer(flatten)]
     pub activation: Activation,
-    pub down: Down,
+    pub fc2: Down,
 }
 
 impl<I, Y, Z, O, Up, Activation, Down> Module<I> for Mlp<Up, Activation, Down>
@@ -29,9 +31,9 @@ where
     type Output = O;
 
     fn forward(&self, device: &mut Device, input: I) -> O {
-        let hidden = self.up.forward(&mut *device, input);
+        let hidden = self.fc1.forward(&mut *device, input);
         let hidden = self.activation.forward(&mut *device, &hidden);
-        self.down.forward(device, &hidden)
+        self.fc2.forward(device, &hidden)
     }
 }
 

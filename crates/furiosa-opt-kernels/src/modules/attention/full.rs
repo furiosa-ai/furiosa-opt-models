@@ -5,14 +5,15 @@ use crate::Module;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
-/// Attends to Q/K/V from this call only, without a cache, then projects the attended rows; each
-/// child reads under the names its family gives it.
+/// Attends to Q/K/V from this call only, without a cache, then projects the attended rows; a
+/// checkpoint's family may store `out_proj` under a name of its own.
 #[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
 pub struct Full<Qkv, Attend, Project> {
+    #[transfer(flatten)]
     pub qkv: Qkv,
+    #[transfer(flatten)]
     pub attend: Attend,
-    pub output: Project,
+    pub out_proj: Project,
 }
 
 impl<'e, X, P: Copy, R: Copy, Q, K, V, Y, Z, Qkv, Attend, Project>
@@ -29,7 +30,7 @@ where
         let hidden = self
             .attend
             .forward(&mut *device, (&query, &keys, &values, context.read));
-        self.output.forward(device, &hidden)
+        self.out_proj.forward(device, &hidden)
     }
 }
 
@@ -45,7 +46,7 @@ where
     fn forward(&self, device: &mut Device, input: &X) -> Z {
         let (query, keys, values) = self.qkv.forward(&mut *device, input);
         let hidden = self.attend.forward(&mut *device, (&query, &keys, &values));
-        self.output.forward(device, &hidden)
+        self.out_proj.forward(device, &hidden)
     }
 }
 

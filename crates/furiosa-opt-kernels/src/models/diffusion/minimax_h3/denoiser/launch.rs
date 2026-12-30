@@ -93,10 +93,10 @@ impl<'i, 'e, R: AxisName, T: AxisName, A: AxisName, V: AxisName>
             &'e RowInputs<R, T, A, V, Chips>,
         ),
     ) -> Self::Output {
-        let embedded = self.time.forward(device, times);
+        let embedded = self.time_embedder.forward(device, times);
         let time = trim(device, &embedded);
-        let video = self.video.forward(device, video);
-        let audio = self.audio.forward(device, audio);
+        let video = self.video_patch_proj.forward(device, video);
+        let audio = self.audio_patch_proj.forward(device, audio);
         let hidden = cat_rows(device, (text, &audio, &video), &rows.read()).into_value();
         (hidden, time)
     }

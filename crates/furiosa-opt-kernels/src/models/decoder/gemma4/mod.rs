@@ -253,12 +253,13 @@ where
     }
 }
 
-/// A layer whose rows its `layer_scalar` scales.
+/// A layer whose rows `layer_scalar` scales.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct ScaledLayer<Layer, Scale> {
+    #[transfer(flatten)]
     pub layer: Layer,
-    pub scale: Scale,
+    pub layer_scalar: Scale,
 }
 
 impl<Args, Hidden, O, Layer, Scale> Module<Args> for ScaledLayer<Layer, Scale>
@@ -270,7 +271,7 @@ where
 
     fn forward(&self, device: &mut Device, args: Args) -> O {
         let hidden = self.layer.forward(&mut *device, args);
-        self.scale.forward(device, &hidden)
+        self.layer_scalar.forward(device, &hidden)
     }
 }
 

@@ -325,9 +325,9 @@ pub(crate) mod tests {
                     .unwrap(),
             ));
             let mlp: RowsMlp<H, I> = Mlp {
-                up,
+                fc1: up,
                 activation: SwiGlu,
-                down,
+                fc2: down,
             };
             let input = HostTensor::<bf16, m![R, H]>::from_vec(inputs)
                 .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
@@ -387,9 +387,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let mlp: RowsMlp<H, I> = Mlp {
-                up: Linear::new(Parameter::new(up)),
+                fc1: Linear::new(Parameter::new(up)),
                 activation: SwiGlu,
-                down: Linear::new(Parameter::new(down)),
+                fc2: Linear::new(Parameter::new(down)),
             };
             let inputs = inputs(R::SIZE, H::SIZE);
             let expected = oracle(&inputs, H::SIZE, I::SIZE);

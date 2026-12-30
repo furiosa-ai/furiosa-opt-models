@@ -69,7 +69,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
             (input, embedded, blocks),
             |device, stack, hidden, launch| {
                 let heads = &stack.self_attn.qkv.projection;
-                let norms = Some([&heads.query_norm, &heads.key_norm]);
+                let norms = Some([&heads.q_norm, &heads.k_norm]);
                 dense::forward::<C, Dense<C>, DEPTH, EPSILON>(device, stack, norms, hidden, launch)
             },
         );
@@ -102,7 +102,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
             (input, embedded, blocks),
             |device, stack, hidden, launch| {
                 let heads = &stack.self_attn.qkv.projection;
-                let norms = Some([&heads.query_norm, &heads.key_norm]);
+                let norms = Some([&heads.q_norm, &heads.k_norm]);
                 dense::forward::<C, Dense<C>, DEPTH, EPSILON>(device, stack, norms, hidden, launch)
             },
         );
@@ -135,7 +135,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
             (input, embedded, blocks),
             |device, stack, hidden, launch| {
                 let heads = &stack.self_attn.qkv.projection;
-                let norms = Some([&heads.query_norm, &heads.key_norm]);
+                let norms = Some([&heads.q_norm, &heads.k_norm]);
                 dense::forward::<C, Dense<C>, DEPTH, EPSILON>(device, stack, norms, hidden, launch)
             },
         );
@@ -169,7 +169,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
                 (input, embedded, blocks),
                 |device, stack, hidden, launch| {
                     let heads = &stack.self_attn.qkv.projection;
-                    let norms = Some([&heads.query_norm, &heads.key_norm]);
+                    let norms = Some([&heads.q_norm, &heads.k_norm]);
                     dense::forward::<C, ChannelScaled<C>, DEPTH, EPSILON>(
                         device, stack, norms, hidden, launch,
                     )
@@ -204,7 +204,7 @@ impl<'i, 'a, 's, 'b>
             (input, embedded, blocks),
             |device, stack, hidden, launch| {
                 let heads = &stack.self_attn.qkv.projection;
-                let norms = Some([&heads.query_norm, &heads.key_norm]);
+                let norms = Some([&heads.q_norm, &heads.k_norm]);
                 let heads = (&heads.projection, norms);
                 channel_scaled::forward::<
                     QWEN3_8B,
@@ -239,17 +239,17 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
         device: &mut Device,
     ) -> (QueryWeight<C, Self>, KeyWeight<C, Self>, KeyWeight<C, Self>) {
         let heads = &self.self_attn.qkv.projection.projection;
-        let query = heads.query.weight.view();
+        let query = heads.q_proj.weight.view();
         let query = query.relabel::<Chip, QuerySource<C, m![{ Symbol<Hidden<C>> }]>>();
         (
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, query),
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
-                &heads.key.weight,
+                &heads.k_proj.weight,
             ),
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
-                &heads.value.weight,
+                &heads.v_proj.weight,
             ),
         )
     }
@@ -261,7 +261,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
 
     #[inline]
     fn land_output(&self, device: &mut Device, place: &mut OutputWeight<C, Self>) {
-        let output = self.self_attn.output.weight.view();
+        let output = self.self_attn.o_proj.weight.view();
         contramap::<_, { Transport::Tdma }, (), _>(device, (output, place.view_mut()));
     }
 
@@ -272,7 +272,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
         tile: usize,
     ) -> (GateWeight<C, Self>, GateWeight<C, Self>) {
         let mut term = |term: usize| -> GateWeight<C, Self> {
-            let rows = self.mlp.up.affine.weight.view();
+            let rows = self.mlp.fc1.affine.weight.view();
             let rows = rows.relabel::<Chip, GateUpSource<C, m![{ Symbol<Hidden<C>> }]>>();
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
@@ -284,7 +284,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
 
     #[inline]
     fn down(&self, device: &mut Device, tile: usize) -> DownWeight<C, Self> {
-        let rows = self.mlp.down.affine.weight.view();
+        let rows = self.mlp.fc2.affine.weight.view();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
             device,
             rows.tile::<DownTiles<C>, 1, DownRowsTile<C, m![{ Symbol<Intermediate<C>> }]>>(tile),
@@ -337,7 +337,11 @@ impl<const C: Config> Stored<C> for ChannelScaled<C> {
         type KeySource<Row> = m![KvHeads, Head, { Row }];
         type Inputs<const C: Config> = m![{ Symbol<Hidden<C>> }];
         let heads = &self.self_attn.qkv.projection.projection;
-        let (query, key, value) = (&heads.query.tensor, &heads.key.tensor, &heads.value.tensor);
+        let (query, key, value) = (
+            &heads.q_proj.tensor,
+            &heads.k_proj.tensor,
+            &heads.v_proj.tensor,
+        );
         let query = (
             query
                 .codes
@@ -368,7 +372,7 @@ impl<const C: Config> Stored<C> for ChannelScaled<C> {
 
     #[inline]
     fn land_output(&self, device: &mut Device, place: &mut OutputWeight<C, Self>) {
-        let output = &self.self_attn.output.tensor;
+        let output = &self.self_attn.o_proj.tensor;
         let codes = (output.codes.view(), place.codes.view_mut());
         contramap::<_, { Transport::Tdma }, (), _>(device, codes);
         let scales = (output.scales.view(), place.scales.view_mut());
@@ -382,7 +386,7 @@ impl<const C: Config> Stored<C> for ChannelScaled<C> {
         tile: usize,
     ) -> (GateWeight<C, Self>, GateWeight<C, Self>) {
         let mut term = |term: usize| -> GateWeight<C, Self> {
-            let weight = &self.mlp.up.affine.weight;
+            let weight = &self.mlp.fc1.affine.weight;
             let (codes, scales) = (
                 weight
                     .codes
@@ -404,7 +408,7 @@ impl<const C: Config> Stored<C> for ChannelScaled<C> {
 
     #[inline]
     fn down(&self, device: &mut Device, tile: usize) -> DownWeight<C, Self> {
-        let weight = &self.mlp.down.affine.weight;
+        let weight = &self.mlp.fc2.affine.weight;
         let tiles = (
             weight
                 .codes

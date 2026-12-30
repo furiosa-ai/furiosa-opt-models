@@ -133,14 +133,13 @@ where
 
 /// An attention whose heads multiply by a gate of its input before they project.
 #[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
 pub struct GatedAttention<Attention, Gate, Multiply, Project> {
     #[transfer(flatten)]
     pub attention: Attention,
-    pub gate: Gate,
+    pub gate_proj: Gate,
     #[transfer(flatten)]
     pub multiply: Multiply,
-    pub project: Project,
+    pub o_proj: Project,
 }
 
 impl<'x, 's, X, Heads, GateOut, Gated, O, AttentionState, Attention, Gate, Multiply, Project, Env>
@@ -162,9 +161,9 @@ where
         let heads = self
             .attention
             .forward(&mut *device, (input, env, attention));
-        let gate = self.gate.forward(&mut *device, input);
+        let gate = self.gate_proj.forward(&mut *device, input);
         let gated = self.multiply.forward(&mut *device, (&heads, &gate));
-        self.project.forward(device, &gated)
+        self.o_proj.forward(device, &gated)
     }
 }
 

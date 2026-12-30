@@ -121,8 +121,8 @@ mod tests {
             encoder: Pass,
             decoder: Composed(
                 Backbone {
-                    embedding: Token,
-                    body: [CrossLayer, CrossLayer],
+                    embed_tokens: Token,
+                    layers: [CrossLayer, CrossLayer],
                 },
                 Score,
             ),

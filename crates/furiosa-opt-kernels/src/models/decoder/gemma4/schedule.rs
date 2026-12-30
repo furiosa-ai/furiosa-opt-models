@@ -99,12 +99,12 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<Gemma4ForCausalLM> {
             Normalized {
                 body:
                     Backbone {
-                        embedding:
+                        embed_tokens:
                             ScaledEmbedding {
                                 table: Together(table),
                                 scale,
                             },
-                        body: layers,
+                        layers,
                     },
                 norm,
             },
@@ -229,7 +229,11 @@ fn sliding_layer(
     context: &Context<'_, SlidingPass, sliding::Head, sliding::Windows>,
     cache: &mut Blocks<sliding::Heads, sliding::Head>,
 ) -> Spread<Hidden> {
-    let Projection { query, key, value } = &layer.layer.self_attn.qkv.projection;
+    let Projection {
+        q_proj: query,
+        k_proj: key,
+        v_proj: value,
+    } = &layer.layer.self_attn.qkv.projection;
     let (Together(q), Together(k), Together(v)) = (
         &query.heads.projection,
         &key.heads.projection,
@@ -281,9 +285,9 @@ fn full_layer(
     cache: &mut Blocks<full::Heads, full::Head>,
 ) -> Spread<Hidden> {
     let Projection {
-        query,
-        key,
-        value: ByKey(_),
+        q_proj: query,
+        k_proj: key,
+        v_proj: ByKey(_),
     } = &layer.layer.self_attn.qkv.projection;
     let (Together(q), Together(k)) = (&query.heads.projection, &key.heads.projection);
     let first = dense::land(device, &q.affine.weight);
@@ -323,7 +327,10 @@ fn full_layer(
 fn attend_and_feed<Qkv, Position, Attend, Width, KvHeads, Groups, Head, P, Rotated, Windows>(
     device: &mut Device,
     live: Live<(), Batch>,
-    ScaledLayer { layer, scale }: &Layer<Qkv, Position, Attend, Project<Width, Hidden>>,
+    ScaledLayer {
+        layer,
+        layer_scalar: scale,
+    }: &Layer<Qkv, Position, Attend, Project<Width, Hidden>>,
     hidden: Spread<Hidden>,
     (queries, (keys, values)): (
         Stored<Queries, Head>,
@@ -345,7 +352,7 @@ where
         assert!(KvHeads::SIZE * Groups::SIZE == Queries::SIZE);
         assert!(Queries::SIZE * Head::SIZE == Width::SIZE)
     };
-    let Together(output) = &layer.self_attn.output;
+    let Together(output) = &layer.self_attn.o_proj;
     let landed = dense::land(device, &output.affine.weight);
     write(device, live, cache, context.slots, (&keys, &values));
     let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> = queries.relabel();

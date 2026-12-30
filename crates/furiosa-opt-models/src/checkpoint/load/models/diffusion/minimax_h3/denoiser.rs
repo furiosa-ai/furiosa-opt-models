@@ -1,12 +1,11 @@
-//! [`Load`] implementations for the denoiser, its embeddings, and its tied heads.
+//! [`Load`] implementations for the denoiser's joint blocks and its tied heads.
 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::block::mapping::{
     AdalnLayout, Chip, DownLayout, FullMod, Head as HeadWidth, HeadNormLayout, NormLayout,
     OutLayout, QkvLayout, TimeFeatures, UpLayout, Width,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::block::{BlockWeights, bounds_scores};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, PairedHead, TiedHeads};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{PairedHead, TiedHeads};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Attended, Expanded};
 use furiosa_opt_kernels::modules::diffusion::Head;
 use furiosa_opt_kernels::tensor::live::Rows;
@@ -18,12 +17,6 @@ use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::loader::Reader;
 use crate::checkpoint::{Children, Load, Loader};
-
-impl<E: Load, R: Load, B: Load, H: Load> Load for Model<E, R, B, H> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(&[("refiner", "token_refiner")], Self::build)
-    }
-}
 
 // TiedHeads
 
@@ -211,22 +204,6 @@ where
                 },
             )
         })
-    }
-}
-
-impl<Text: Load, Video: Load, Audio: Load, Time: Load> Load
-    for Embeddings<Text, Video, Audio, Time>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
-            &[
-                ("text", "condition_proj"),
-                ("video", "video_patch_proj"),
-                ("audio", "audio_patch_proj"),
-                ("time", "time_embedder"),
-            ],
-            Self::build,
-        )
     }
 }
 

@@ -1056,7 +1056,7 @@ pub(in crate::models::decoder) fn forward<
         use narrow::*;
         let t = 0;
         let mut ahead =
-            contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.query, 0));
+            contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.q_proj, 0));
         for l in 0..DEPTH {
             let w_q = ahead;
 
@@ -1079,10 +1079,14 @@ pub(in crate::models::decoder) fn forward<
             );
             // Not with the query's, behind the last layer's down projection: its rows would
             // wait for them.
-            let w_k =
-                contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.key, l));
-            let w_v =
-                contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.value, l));
+            let w_k = contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(
+                device,
+                (&weights.k_proj, l),
+            );
+            let w_v = contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(
+                device,
+                (&weights.v_proj, l),
+            );
 
             let x =
                 rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
@@ -1157,7 +1161,7 @@ pub(in crate::models::decoder) fn forward<
                     &history,
                     work,
                     &mut |device: &mut Device| {
-                        land_output(device, &stack.self_attn.output, l, &mut w_o)
+                        land_output(device, &stack.self_attn.o_proj, l, &mut w_o)
                     },
                     &mut attended,
                 ),
@@ -1273,7 +1277,7 @@ pub(in crate::models::decoder) fn forward<
             ahead = if l + 1 < DEPTH {
                 contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(
                     device,
-                    (&weights.query, l + 1),
+                    (&weights.q_proj, l + 1),
                 )
             } else {
                 QWeightDm::<C>::unwritten()
@@ -1307,7 +1311,7 @@ pub(in crate::models::decoder) fn forward<
         use narrow::*;
         let t = 0;
         let mut ahead =
-            contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.query, 0));
+            contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.q_proj, 0));
         for l in 0..DEPTH {
             let w_q = ahead;
 
@@ -1330,10 +1334,14 @@ pub(in crate::models::decoder) fn forward<
             );
             // Not with the query's, behind the last layer's down projection: its rows would
             // wait for them.
-            let w_k =
-                contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.key, l));
-            let w_v =
-                contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.value, l));
+            let w_k = contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(
+                device,
+                (&weights.k_proj, l),
+            );
+            let w_v = contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(
+                device,
+                (&weights.v_proj, l),
+            );
 
             let x =
                 rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
@@ -1407,7 +1415,7 @@ pub(in crate::models::decoder) fn forward<
                     &history,
                     work,
                     &mut |device: &mut Device| {
-                        land_output(device, &stack.self_attn.output, l, &mut w_o)
+                        land_output(device, &stack.self_attn.o_proj, l, &mut w_o)
                     },
                     &mut attended,
                 ),
@@ -1523,7 +1531,7 @@ pub(in crate::models::decoder) fn forward<
             ahead = if l + 1 < DEPTH {
                 contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(
                     device,
-                    (&weights.query, l + 1),
+                    (&weights.q_proj, l + 1),
                 )
             } else {
                 QWeightDm::<C>::unwritten()
@@ -1557,7 +1565,7 @@ pub(in crate::models::decoder) fn forward<
         use narrow::*;
         let t = 0;
         let mut ahead =
-            contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.query, 0));
+            contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.q_proj, 0));
         for l in 0..DEPTH {
             let w_q = ahead;
 
@@ -1580,10 +1588,14 @@ pub(in crate::models::decoder) fn forward<
             );
             // Not with the query's, behind the last layer's down projection: its rows would
             // wait for them.
-            let w_k =
-                contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.key, l));
-            let w_v =
-                contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.value, l));
+            let w_k = contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(
+                device,
+                (&weights.k_proj, l),
+            );
+            let w_v = contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(
+                device,
+                (&weights.v_proj, l),
+            );
 
             let x =
                 rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
@@ -1657,7 +1669,7 @@ pub(in crate::models::decoder) fn forward<
                     &history,
                     work,
                     &mut |device: &mut Device| {
-                        land_output(device, &stack.self_attn.output, l, &mut w_o)
+                        land_output(device, &stack.self_attn.o_proj, l, &mut w_o)
                     },
                     &mut attended,
                 ),
@@ -1773,7 +1785,7 @@ pub(in crate::models::decoder) fn forward<
             ahead = if l + 1 < DEPTH {
                 contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(
                     device,
-                    (&weights.query, l + 1),
+                    (&weights.q_proj, l + 1),
                 )
             } else {
                 QWeightDm::<C>::unwritten()
@@ -1807,9 +1819,9 @@ pub(in crate::models::decoder) fn forward<
 
         let t = 0;
         let mut ahead = (
-            contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.query, 0)),
-            contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.key, 0)),
-            contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.value, 0)),
+            contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.q_proj, 0)),
+            contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.k_proj, 0)),
+            contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.v_proj, 0)),
         );
         for l in 0..DEPTH {
             let (w_q, w_k, w_v) = ahead;
@@ -1834,7 +1846,7 @@ pub(in crate::models::decoder) fn forward<
             let codes = contramap::<HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &x.codes);
             let w_o = contramap::<OWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
-                (&stack.self_attn.output, l),
+                (&stack.self_attn.o_proj, l),
             );
             let gain = contramap::<NormGain<C>, { Transport::Tdma }, (), _>(
                 device,
@@ -2009,15 +2021,15 @@ pub(in crate::models::decoder) fn forward<
                 (
                     contramap::<QWeightDm<C>, { Transport::Tdma }, (), _>(
                         device,
-                        (&weights.query, l + 1),
+                        (&weights.q_proj, l + 1),
                     ),
                     contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(
                         device,
-                        (&weights.key, l + 1),
+                        (&weights.k_proj, l + 1),
                     ),
                     contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(
                         device,
-                        (&weights.value, l + 1),
+                        (&weights.v_proj, l + 1),
                     ),
                 )
             } else {
@@ -2086,12 +2098,15 @@ pub(in crate::models::decoder) fn forward<
         let mut ahead = (
             contramap::<pair::QWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
-                (&weights.query, 0),
+                (&weights.q_proj, 0),
             ),
-            contramap::<pair::KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.key, 0)),
             contramap::<pair::KvWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
-                (&weights.value, 0),
+                (&weights.k_proj, 0),
+            ),
+            contramap::<pair::KvWeightDm<C>, { Transport::Tdma }, (), _>(
+                device,
+                (&weights.v_proj, 0),
             ),
         );
         for l in 0..DEPTH {
@@ -2248,7 +2263,7 @@ pub(in crate::models::decoder) fn forward<
 
             let w_o = contramap::<pair::OWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
-                (&stack.self_attn.output, l),
+                (&stack.self_attn.o_proj, l),
             );
             let gain = contramap::<NormGain<C>, { Transport::Tdma }, (), _>(
                 device,
@@ -2627,15 +2642,15 @@ pub(in crate::models::decoder) fn forward<
                 (
                     contramap::<pair::QWeightDm<C>, { Transport::Tdma }, (), _>(
                         device,
-                        (&weights.query, l + 1),
+                        (&weights.q_proj, l + 1),
                     ),
                     contramap::<pair::KvWeightDm<C>, { Transport::Tdma }, (), _>(
                         device,
-                        (&weights.key, l + 1),
+                        (&weights.k_proj, l + 1),
                     ),
                     contramap::<pair::KvWeightDm<C>, { Transport::Tdma }, (), _>(
                         device,
-                        (&weights.value, l + 1),
+                        (&weights.v_proj, l + 1),
                     ),
                 )
             } else {
@@ -2692,7 +2707,7 @@ pub(in crate::models::decoder) fn forward<
         const BEFORE: usize = LAST - 1;
         // Half `half` of a layer's query weights.
         let query_half = |device: &mut Device, layer: usize, half: usize| -> QWeightHalf<C> {
-            let codes = Depth::layer(&weights.query.codes, layer);
+            let codes = Depth::layer(&weights.q_proj.codes, layer);
             let halves = (codes.view()).relabel::<Chip, QWeightPairs<C>>();
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
@@ -2795,15 +2810,15 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let q_scales = contramap::<QScales<C>, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.query.scales, l),
+                    &Depth::layer(&weights.q_proj.scales, l),
                 );
                 let k_scales = contramap::<KvScales, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.key.scales, l),
+                    &Depth::layer(&weights.k_proj.scales, l),
                 );
                 let v_scales = contramap::<KvScales, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.value.scales, l),
+                    &Depth::layer(&weights.v_proj.scales, l),
                 );
 
                 let query = |device: &mut Device, (sums, by): (&QSums<C>, &ByRow), half: usize| {
@@ -2874,11 +2889,11 @@ pub(in crate::models::decoder) fn forward<
                 let w_high = query_half(device, l, 1);
                 let w_k = contramap::<KvWeightHalves<C>, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.key.codes, l),
+                    &Depth::layer(&weights.k_proj.codes, l),
                 );
                 let w_v = contramap::<KvWeightHalves<C>, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.value.codes, l),
+                    &Depth::layer(&weights.v_proj.codes, l),
                 );
                 let ((low_q, high_q), (low_k, high_k)) = turns(device, 0);
 
@@ -2932,7 +2947,7 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let w_o = contramap::<pair::OWeightDm<C>, { Transport::Tdma }, (), _>(
                     device,
-                    (&stack.self_attn.output, l),
+                    (&stack.self_attn.o_proj, l),
                 );
                 let q_low = contract(
                     device,

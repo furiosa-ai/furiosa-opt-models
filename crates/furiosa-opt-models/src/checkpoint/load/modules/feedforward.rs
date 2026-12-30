@@ -15,10 +15,7 @@ use std::marker::PhantomData;
 
 impl<Up: Load, Activation: Load, Down: Load> Load for Mlp<Up, Activation, Down> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
-            &[("up", "fc1"), ("activation", ""), ("down", "fc2")],
-            Self::build,
-        )
+        loader.tree(Self::build)
     }
 }
 
@@ -86,9 +83,9 @@ fn load_swiglu<F, D>(
         let down = children.ask(l.field("down", "", down))?;
         let (gate_up, down) = children.node(gate_up.zip(down))?;
         Ok(Mlp {
-            up: gate_up,
+            fc1: gate_up,
             activation: SwiGlu,
-            down,
+            fc2: down,
         })
     })
 }

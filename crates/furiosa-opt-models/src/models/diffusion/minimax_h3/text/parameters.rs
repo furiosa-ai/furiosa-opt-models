@@ -11,7 +11,7 @@ pub(crate) type Delta = text::Body<crate::checkpoint::Delta>;
 pub(crate) struct Parameters(pub(super) text::Body<Staged>);
 
 /// What the language model names the output projection of its attention.
-const NAMES: &[(&str, &str)] = &[("output", "o_proj")];
+const NAMES: &[(&str, &str)] = &[("out_proj", "o_proj")];
 
 /// Shares every host leaf.
 impl Clone for Parameters {

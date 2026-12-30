@@ -344,8 +344,8 @@ impl<'a> Loader<'a> {
         })
     }
 
-    /// Runs `visit` where a field of `family` that its module renames loads under the name beside it
-    /// instead.
+    /// Runs `visit` where each field of `family` loads under the name beside it, whatever its module
+    /// calls it.
     pub(crate) fn family<R>(&mut self, family: Renames, visit: impl FnOnce(&mut Self) -> R) -> R {
         let outer = mem::replace(&mut self.family, family);
         let result = visit(self);
@@ -634,14 +634,10 @@ impl<T: Load> Build<T> for Loader<'_> {
         if self.children.failed.is_some() {
             return None;
         }
-        let own = self.renames.iter().find(|(field, _)| *field == name);
-        let rename = own.map(|own| {
-            self.family
-                .iter()
-                .find(|(field, _)| *field == name)
-                .unwrap_or(own)
-        });
-        let stored = rename.map_or(name, |(_, stored)| *stored);
+        let mut renames = self.family.iter().chain(self.renames);
+        let stored = renames
+            .find(|(field, _)| *field == name)
+            .map_or(name, |(_, stored)| *stored);
         let read = self.field(name, stored, T::load);
         self.children.ask(read).unwrap_or_else(|error| {
             self.children.failed = Some(error);

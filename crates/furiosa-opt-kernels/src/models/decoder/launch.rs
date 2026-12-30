@@ -415,28 +415,28 @@ pub fn adapted<'t, const C: Config, const LAYERS: usize, const N: usize>(
 ) -> Adapted<'t, C, N> {
     let terms = held.map(|adapter| &adapter[layer]);
     Projections {
-        query: lora::Adapters {
-            terms: terms.map(|t| &t.query),
+        q_proj: lora::Adapters {
+            terms: terms.map(|t| &t.q_proj),
             selections: one,
         },
-        key: lora::Adapters {
-            terms: terms.map(|t| &t.key),
+        k_proj: lora::Adapters {
+            terms: terms.map(|t| &t.k_proj),
             selections: one,
         },
-        value: lora::Adapters {
-            terms: terms.map(|t| &t.value),
+        v_proj: lora::Adapters {
+            terms: terms.map(|t| &t.v_proj),
             selections: one,
         },
-        output: lora::Adapters {
-            terms: terms.map(|t| &t.output),
+        o_proj: lora::Adapters {
+            terms: terms.map(|t| &t.o_proj),
             selections: one,
         },
         gate_up: lora::Adapters {
             terms: terms.map(|t| t.gate_up.term()),
             selections: two,
         },
-        down: lora::Adapters {
-            terms: terms.map(|t| &t.down),
+        down_proj: lora::Adapters {
+            terms: terms.map(|t| &t.down_proj),
             selections: one,
         },
     }
@@ -496,8 +496,8 @@ pub(crate) fn run_body<
     };
     let Normalized {
         body: Backbone {
-            embedding,
-            body: stack,
+            embed_tokens: embedding,
+            layers: stack,
         },
         norm,
     } = body;

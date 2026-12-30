@@ -148,12 +148,12 @@ impl<Query: Load, Key: Load, Value: Load, Output: Load, GateUp: Load, Down: Load
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.rename(
             &[
-                ("query", "self_attn.q_proj"),
-                ("key", "self_attn.k_proj"),
-                ("value", "self_attn.v_proj"),
-                ("output", "self_attn.o_proj"),
+                ("q_proj", "self_attn.q_proj"),
+                ("k_proj", "self_attn.k_proj"),
+                ("v_proj", "self_attn.v_proj"),
+                ("o_proj", "self_attn.o_proj"),
                 ("gate_up", "mlp"),
-                ("down", "mlp.down_proj"),
+                ("down_proj", "mlp.down_proj"),
             ],
             Self::build,
         )

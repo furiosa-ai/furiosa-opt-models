@@ -1,22 +1,12 @@
-//! Muse Glimmer's tree: gated attention, norms whose epsilon and query scale the config gives, and
-//! the language model beside the vision tower its checkpoint stores.
+//! Muse Glimmer's tree: norms whose epsilon and query scale the config gives, and the language model
+//! beside the vision tower its checkpoint stores.
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
-use furiosa_opt_kernels::models::decoder::muse_glimmer::{
-    ForCausalLM, GatedAttention, ScaledQueryNorm,
-};
+use furiosa_opt_kernels::models::decoder::muse_glimmer::{ForCausalLM, ScaledQueryNorm};
 use furiosa_opt_kernels::modules::elementwise::Scale;
 use furiosa_opt_kernels::modules::language::Readout;
 use furiosa_opt_kernels::modules::normalization::Rms;
-
-impl<Attention: Load, Gate: Load, Multiply: Load, Project: Load> Load
-    for GatedAttention<Attention, Gate, Multiply, Project>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(&[("gate", "gate_proj"), ("project", "o_proj")], Self::build)
-    }
-}
 
 impl<Norm: Load, Factor: Load> Load for ScaledQueryNorm<Norm, Scale<Factor>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -171,7 +161,7 @@ mod tests {
             tensors: stored(),
         };
         let model: Tree = load_at(checkpoint.view(), "").unwrap();
-        let Layers { sliding, full } = &model.0.0.body.body;
+        let Layers { sliding, full } = &model.0.0.body.layers;
         // A padded scalar holds its value in the first cell.
         let value = |scalar: &Source<f32, Chip, m![1 # 8]>| values(scalar)[0];
         for layer in [
@@ -186,7 +176,7 @@ mod tests {
         ] {
             assert_eq!(value(&layer.epsilon), 1e-8);
         }
-        let query = &sliding[0].self_attn.attention.qkv.projection.query_norm;
+        let query = &sliding[0].self_attn.attention.qkv.projection.q_norm;
         assert_eq!(value(&query.1.0), 3.87);
         let name = "model.language_model.layers.3.self_attn.gate_proj.weight";
         checkpoint.tensors.remove(name).unwrap();

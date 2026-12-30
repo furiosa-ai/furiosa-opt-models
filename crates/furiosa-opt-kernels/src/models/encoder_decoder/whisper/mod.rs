@@ -149,8 +149,8 @@ type CrossAttention<W, H> =
 /// Projects encoded spectrogram frames into cross-attention keys and values.
 #[derive(DeviceSend)]
 pub struct SourceKeyValue<W: AxisName> {
-    pub key: Linear<W, W, 0>,
-    pub value: Linear<W, W>,
+    pub k_proj: Linear<W, W, 0>,
+    pub v_proj: Linear<W, W>,
 }
 
 impl<'x, X, K, V, W: AxisName> Module<&'x X> for SourceKeyValue<W>
@@ -161,8 +161,8 @@ where
     type Output = (K, V);
 
     fn forward(&self, device: &mut Device, input: &'x X) -> (K, V) {
-        let key = self.key.forward(&mut *device, input);
-        let value = self.value.forward(device, input);
+        let key = self.k_proj.forward(&mut *device, input);
+        let value = self.v_proj.forward(device, input);
         (key, value)
     }
 }

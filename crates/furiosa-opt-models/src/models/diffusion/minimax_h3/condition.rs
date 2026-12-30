@@ -49,7 +49,7 @@ pub(super) fn workspace_bytes(device: &Device, weights: &Denoiser<Dram>) -> usiz
     let rows = [EncodedRow::size(); DEFAULT_MAX_TEXT + 1];
     let metadata = [Offsets::size(), Visible::size(), Index::<Chips>::size()];
     // The projection and every refiner layer write a tensor each, as does the final norm.
-    let hidden = vec![Hidden::size(); weights.refiner.blocks.len() + 2];
+    let hidden = vec![Hidden::size(); weights.token_refiner.blocks.len() + 2];
     occupied(device, rows.into_iter().chain(metadata).chain(hidden))
 }
 
@@ -64,7 +64,7 @@ pub(super) async fn refine(
     condition.ready().await?;
     let inputs = TextInputs::upload(device, packing.text_tokens(), condition).await?;
     let mut hidden = Hidden::alloc(device)?;
-    let model = borrow::<Projection>(&weights.embeddings.text);
+    let model = borrow::<Projection>(&weights.embeddings.condition_proj);
     let mut works = vec![
         launch(
             forward,
@@ -74,7 +74,7 @@ pub(super) async fn refine(
         .submit()
         .accepted()?,
     ];
-    for layer in &weights.refiner.blocks {
+    for layer in &weights.token_refiner.blocks {
         let model = borrow::<Layer>(layer);
         let mut output = Hidden::alloc(device)?;
         let args = (hidden, &inputs.visible, &inputs.bound);
@@ -86,7 +86,7 @@ pub(super) async fn refine(
         );
         hidden = output;
     }
-    let model = borrow::<Norm>(&weights.refiner.final_norm);
+    let model = borrow::<Norm>(&weights.token_refiner.final_norm);
     let mut refined = Hidden::alloc(device)?;
     works.push(
         launch(forward, (&mut *device, &model, &hidden))

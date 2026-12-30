@@ -9,11 +9,15 @@ impl<Embedding: Load, Body: Load> Load for Backbone<Embedding, Body> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let embedding = children.ask(l.field("embedding", "embed_tokens", Embedding::load))?;
-            let body = children.ask(l.layered("body", "layers", Body::load))?;
+            let embed_tokens =
+                children.ask(l.field("embed_tokens", "embed_tokens", Embedding::load))?;
+            let layers = children.ask(l.layered("layers", "layers", Body::load))?;
             children
-                .node(embedding.zip(body))
-                .map(|(embedding, body)| Self { embedding, body })
+                .node(embed_tokens.zip(layers))
+                .map(|(embed_tokens, layers)| Self {
+                    embed_tokens,
+                    layers,
+                })
         })
     }
 }

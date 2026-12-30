@@ -60,14 +60,12 @@ pub struct Context<Positions, Write, Read> {
     pub read: Read,
 }
 
-/// Projects the same input independently into query, key and value rows; each reads under the
-/// name its family gives it.
+/// Projects the same input independently into query, key and value rows.
 #[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
 pub struct Projection<Query, Key = Query, Value = Key> {
-    pub query: Query,
-    pub key: Key,
-    pub value: Value,
+    pub q_proj: Query,
+    pub k_proj: Key,
+    pub v_proj: Value,
 }
 
 impl<X, Q, K, V, Query, Key, Value> Module<&X> for Projection<Query, Key, Value>
@@ -79,21 +77,20 @@ where
     type Output = (Q, K, V);
 
     fn forward(&self, device: &mut Device, input: &X) -> Self::Output {
-        let query = self.query.forward(&mut *device, input);
-        let key = self.key.forward(&mut *device, input);
-        let value = self.value.forward(device, input);
+        let query = self.q_proj.forward(&mut *device, input);
+        let key = self.k_proj.forward(&mut *device, input);
+        let value = self.v_proj.forward(device, input);
         (query, key, value)
     }
 }
 
 /// Projects QKV, normalizes Q and K independently and leaves V unchanged.
 #[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
 pub struct NormalizedQkv<Projection, QueryNorm, KeyNorm> {
     #[transfer(flatten)]
     pub projection: Projection,
-    pub query_norm: QueryNorm,
-    pub key_norm: KeyNorm,
+    pub q_norm: QueryNorm,
+    pub k_norm: KeyNorm,
 }
 
 impl<X, Q, K, V, NormalizedQuery, NormalizedKey, Projection, QueryNorm, KeyNorm> Module<&X>
@@ -107,8 +104,8 @@ where
 
     fn forward(&self, device: &mut Device, hidden: &X) -> Self::Output {
         let (query, key, value) = self.projection.forward(&mut *device, hidden);
-        let query = self.query_norm.forward(&mut *device, &query);
-        let key = self.key_norm.forward(device, &key);
+        let query = self.q_norm.forward(&mut *device, &query);
+        let key = self.k_norm.forward(device, &key);
         (query, key, value)
     }
 }
@@ -125,15 +122,14 @@ where
 
     fn forward(&self, device: &mut Device, (hidden,): (&X,)) -> Self::Output {
         let (query, key, value) = self.projection.forward(&mut *device, hidden);
-        let query = self.query_norm.forward(&mut *device, query);
-        let key = self.key_norm.forward(device, key);
+        let query = self.q_norm.forward(&mut *device, query);
+        let key = self.k_norm.forward(device, key);
         (query, key, value)
     }
 }
 
 /// Projects Q/K/V, stores them in the cache, attends over the history and projects the result.
 #[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
 pub struct Attention<Qkv, Cache, Attend, Project> {
     #[transfer(flatten)]
     pub qkv: Qkv,
@@ -141,7 +137,7 @@ pub struct Attention<Qkv, Cache, Attend, Project> {
     pub cache: Cache,
     #[transfer(flatten)]
     pub attend: Attend,
-    pub output: Project,
+    pub o_proj: Project,
 }
 
 /// Projects `input`, takes the queries and history from the cache stage given `context`, attends
@@ -162,7 +158,7 @@ where
             .cache
             .forward(&mut *device, ((projected, context), cache));
         let hidden = history.forward(&mut *device, (&query, &self.attend));
-        self.output.forward(device, &hidden)
+        self.o_proj.forward(device, &hidden)
     }
 }
 
@@ -240,9 +236,9 @@ mod tests {
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let (q, k, v) = (Cell::new(0), Cell::new(100), Cell::new(1000));
         let projection = Projection {
-            query: Accumulate(1, &q),
-            key: Accumulate(2, &k),
-            value: Accumulate(3, &v),
+            q_proj: Accumulate(1, &q),
+            k_proj: Accumulate(2, &k),
+            v_proj: Accumulate(3, &v),
         };
         let output = projection.forward(device, &7);
         assert_eq!(
@@ -259,16 +255,16 @@ mod tests {
         let (q, k, v, out) = (Cell::new(0), Cell::new(100), Cell::new(1000), Cell::new(5));
         let attention = Attention {
             qkv: Projection {
-                query: Accumulate(1, &q),
-                key: Accumulate(2, &k),
-                value: Accumulate(3, &v),
+                q_proj: Accumulate(1, &q),
+                k_proj: Accumulate(2, &k),
+                v_proj: Accumulate(3, &v),
             },
             cache: KeyValue {
                 write: Store,
                 read: (),
             },
             attend: Score,
-            output: Accumulate(10, &out),
+            o_proj: Accumulate(10, &out),
         };
         let mut cache = 0;
         let output = attention.forward(device, ((&7, (&(), &())), &mut &mut cache));
@@ -287,9 +283,9 @@ mod tests {
         let attention = Attention {
             qkv: Positioned {
                 projection: Projection {
-                    query: Accumulate(1, &q),
-                    key: Accumulate(2, &k),
-                    value: Accumulate(3, &v),
+                    q_proj: Accumulate(1, &q),
+                    k_proj: Accumulate(2, &k),
+                    v_proj: Accumulate(3, &v),
                 },
                 positions: First,
             },
@@ -298,7 +294,7 @@ mod tests {
                 read: (),
             },
             attend: Score,
-            output: Accumulate(10, &out),
+            o_proj: Accumulate(10, &out),
         };
         let (mut cache, write, read) = (0, 2, 5);
         let mut state = (&mut cache, &write, &read);

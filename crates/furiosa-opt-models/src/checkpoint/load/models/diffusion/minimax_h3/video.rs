@@ -66,12 +66,12 @@ where
     Dense<Product, Out, C, X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(&[("up", "fc1"), ("down", "fc2")], |loader| {
-            let (up, down) = (loader.child("up"), loader.child("down"));
+        loader.tree(|loader| {
+            let (fc1, fc2) = (loader.child("fc1"), loader.child("fc2"));
             Some(Self {
-                up: up?,
+                fc1: fc1?,
                 activation: SwiGlu,
-                down: down?,
+                fc2: fc2?,
             })
         })
     }
@@ -81,7 +81,7 @@ impl<Attention: Load, FeedForward: Load, Norm: Load, Scale: Load> Load
     for VideoLayer<Attention, FeedForward, Norm, Scale>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let names = &[("output", "to_out"), ("up", "w1"), ("down", "w2")];
+        let names = &[("out_proj", "to_out"), ("fc1", "w1"), ("fc2", "w2")];
         loader.family(names, |l| l.tree(Self::build))
     }
 }
@@ -281,9 +281,9 @@ where
             let ((qw, kw, vw), (qb, kb, vb)) = children.node(weights.zip(biases))?;
             Ok(Self {
                 projection: attention::Projection {
-                    query: PerHead(Affine::new(qw, qb), PhantomData),
-                    key: PerHead(Affine::new(kw, kb), PhantomData),
-                    value: PerHead(Affine::new(vw, vb), PhantomData),
+                    q_proj: PerHead(Affine::new(qw, qb), PhantomData),
+                    k_proj: PerHead(Affine::new(kw, kb), PhantomData),
+                    v_proj: PerHead(Affine::new(vw, vb), PhantomData),
                 },
             })
         })

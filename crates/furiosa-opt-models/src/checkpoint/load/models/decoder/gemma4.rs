@@ -43,7 +43,7 @@ where
 /// The gate and its factor quantize their input once, so a layer whose two scales differ is refused.
 impl<Layer: Load, Scale: Load> Load for ScaledLayer<Layer, Scale> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let layer = loader.rename(&[("layer", ""), ("scale", "layer_scalar")], Self::build)?;
+        let layer = loader.tree(Self::build)?;
         let mut scale = |projection: &str| {
             let name = format!("mlp.{projection}");
             loader.field(&name, &name, |l| nvfp4::scales(l, ["input_scale"]))
@@ -240,7 +240,7 @@ mod tests {
             tensors: stored(),
         };
         let model: Tree = load_at(checkpoint.view(), "").unwrap();
-        let factor: &Source<f32, Chip, m![1 # 8]> = &model.0.0.body.embedding.scale.0;
+        let factor: &Source<f32, Chip, m![1 # 8]> = &model.0.0.body.embed_tokens.scale.0;
         let factor = values(factor)[0];
         // The square root of 5376 is 73.32, whose nearest BF16 is 73.5.
         assert_eq!(factor, 73.5);

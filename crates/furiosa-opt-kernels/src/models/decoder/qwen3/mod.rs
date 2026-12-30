@@ -384,12 +384,19 @@ where
             ..
         } = self;
         let NormalizedQkv {
-            projection: attention::Projection { query, key, value },
-            query_norm,
-            key_norm,
+            projection:
+                attention::Projection {
+                    q_proj: query,
+                    k_proj: key,
+                    v_proj: value,
+                },
+            q_norm: query_norm,
+            k_norm: key_norm,
         } = &attention.qkv.projection;
         let Mlp {
-            up: gate_up, down, ..
+            fc1: gate_up,
+            fc2: down,
+            ..
         } = mlp;
         let mut normalized: HiddenHbm<C> = HbmTensor::new();
         let mut queries = HbmTensor::<
@@ -415,7 +422,7 @@ where
             let mut heads = HbmTensor::new();
             query.forward(&mut *device, (tile, &normalized, &mut heads));
             let heads = adapters
-                .query
+                .q_proj
                 .add(device, tile, &normalized, tile.start(), heads);
             // SAFETY: a row's features are its KV heads' query groups in order.
             let heads = unsafe {
@@ -432,7 +439,7 @@ where
             let mut heads = HbmTensor::new();
             key.forward(&mut *device, (tile, &normalized, &mut heads));
             let heads = adapters
-                .key
+                .k_proj
                 .add(device, tile, &normalized, tile.start(), heads);
             // SAFETY: a row's features are its KV heads in order.
             let heads = unsafe { heads.view().reshape::<Chip, m![RowTile, KvHeads, Head]>() };
@@ -445,7 +452,7 @@ where
             let mut heads = HbmTensor::new();
             value.forward(&mut *device, (tile, &normalized, &mut heads));
             let heads = adapters
-                .value
+                .v_proj
                 .add(device, tile, &normalized, tile.start(), heads);
             // SAFETY: as for the keys.
             let heads = unsafe { heads.view().reshape::<Chip, m![RowTile, KvHeads, Head]>() };
@@ -470,9 +477,9 @@ where
             let own = Live::<(), RowTile>::all().subrange(0, tile.rows());
             let reach = Live::<(), Reach>::all().subrange(tile.start(), tile.rows());
             let mut projected = HbmTensor::new();
-            (attention.output).forward(&mut *device, (reach, &attended, &mut projected));
+            (attention.o_proj).forward(&mut *device, (reach, &attended, &mut projected));
             let projected = adapters
-                .output
+                .o_proj
                 .add(device, reach, &attended, tile.start(), projected);
             let projected = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, &projected);
             let rows = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, (&hidden, at));
@@ -494,7 +501,9 @@ where
             SwiGlu.forward(&mut *device, (&projected, &mut product, tile));
             let mut fed = HbmTensor::new();
             Affine::new(&down.affine.weight, ()).forward(&mut *device, (own, &product, &mut fed));
-            let fed = adapters.down.add(device, own, &product, tile.start(), fed);
+            let fed = adapters
+                .down_proj
+                .add(device, own, &product, tile.start(), fed);
             let fed = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, &fed);
             let rows = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), fed.view());
             hidden =
