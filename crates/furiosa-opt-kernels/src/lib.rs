@@ -5,7 +5,7 @@
 #![feature(proc_macro_hygiene, stmt_expr_attributes)]
 #![feature(inherent_associated_types)]
 #![feature(adt_const_params, unsized_const_params)]
-#![feature(const_trait_impl)]
+#![feature(const_cmp, const_trait_impl)]
 #![cfg_attr(test, feature(float_erf))]
 #![register_tool(furiosa_opt)]
 #![deny(rustdoc::broken_intra_doc_links)]

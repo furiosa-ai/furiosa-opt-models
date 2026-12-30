@@ -9,7 +9,7 @@ use crate::primitives::contract::layout::{
     self, DstOutCol, DstOutRow, DstTrfCol, DstTrfRow, Packet,
 };
 use crate::primitives::contract::sums::{reorder, store, store_turned, turn};
-use crate::primitives::hardware::layout::SizeOf;
+use crate::primitives::hardware::layout::{SizeOf, same_mapping};
 
 pub(super) fn commit_packed<
     DstD,
@@ -232,7 +232,7 @@ pub(super) fn commit_scaled<
     WeightScale: M,
     ActScale: M,
 {
-    if const { Slice::CONST.eq(DstSlice::CONST) } {
+    if const { same_mapping::<Slice, DstSlice>() } {
         let mut raw: DmTensor<f32, Chips, Cluster, DstSlice, m![{ Time }, { Lane }]> =
             DmTensor::new();
         store(operands.lane::<Time>(&mut device.main), raw.view_mut());
@@ -284,7 +284,7 @@ pub(super) fn commit_scaled_transposed<
     WeightScale: M,
     ActScale: M,
 {
-    if const { Slice::CONST.eq(DstSlice::CONST) } {
+    if const { same_mapping::<Slice, DstSlice>() } {
         let mut raw: DmTensor<f32, Chips, Cluster, DstSlice, m![{ Time }, { Lane }]> =
             DmTensor::new();
         store(operands.lane::<Time>(&mut device.main), raw.view_mut());

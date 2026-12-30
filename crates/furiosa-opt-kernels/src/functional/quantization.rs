@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::functional::activation::elementwise::Flat;
 use crate::functional::activation::elementwise::cast::Finite;
-use crate::primitives::hardware::layout::AxisFactor;
+use crate::primitives::hardware::layout::{AxisFactor, same_mapping};
 use crate::primitives::hardware::ve::{Dense, Packets};
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{
@@ -149,7 +149,7 @@ where
         m![{ Lead }, { K } / ({ Symbol<FetchWidth<K>> })],
         m![{ K } % ({ Symbol<FetchWidth<K>> })],
     >;
-    if const { SrcS::CONST.eq(DstS::CONST) } {
+    if const { same_mapping::<SrcS, DstS>() } {
         let scales = reduce(
             device,
             Reduce::<

@@ -3,6 +3,7 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::functional::activation::elementwise::Flat;
+use crate::primitives::hardware::layout::same_mapping;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Map, Reduce, map, reduce};
@@ -27,7 +28,7 @@ pub fn square_sum<
     const { assert!(P::SIZE > 0 && P::SIZE.is_multiple_of(8)) };
     type Sums<X, C, S, Lead> = DmTensor<f32, X, C, S, m![{ Lead }, 1 # 8]>;
     type Order<Lead, A, P> = Parts<Lead, Modulo<Symbol<A>, P>>;
-    if const { SrcS::CONST.eq(DstS::CONST) } {
+    if const { same_mapping::<SrcS, DstS>() } {
         let sums =
             reduce(
                 device,
@@ -78,7 +79,7 @@ pub fn inv_norm<
     // SAFETY: flattening preserves slice ownership and removes tail padding.
     let flat = unsafe { sums.view().reshape::<X, C, SrcS, FlatE<E>>() };
     let inv_div = const { 1.0_f32 / (DIVISOR as f32) };
-    let out: DmTensor<f32, X, C, DstS, FlatE<E>> = if const { SrcS::CONST.eq(DstS::CONST) } {
+    let out: DmTensor<f32, X, C, DstS, FlatE<E>> = if const { same_mapping::<SrcS, DstS>() } {
         let same = map(
             device,
             Map::<DmTensor<f32, X, C, SrcS, FlatE<E>>, Eights<E>>::on(|x| {

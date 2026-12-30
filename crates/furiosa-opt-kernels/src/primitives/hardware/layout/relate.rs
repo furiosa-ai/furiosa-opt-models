@@ -1,6 +1,14 @@
 //! What a pass asks of two mappings beyond what [`ConstMapping`] answers.
 
+use core::any::TypeId;
+
 use furiosa_opt_std::prelude::*;
+
+/// Whether `A` and `B` are one mapping. [`Factor::Opaque`] cells equal nothing, themselves
+/// included, so a mapping that holds them is known by its type.
+pub(crate) const fn same_mapping<A: M + 'static, B: M + 'static>() -> bool {
+    TypeId::of::<A>() == TypeId::of::<B>() || A::CONST.eq(B::CONST)
+}
 
 /// Whether `dst` is `src` with its copies under names that neither the slices nor the packets of
 /// the source hold.
@@ -108,7 +116,16 @@ pub(crate) const fn has_axis(map: ConstMapping, factor: Factor) -> bool {
 mod tests {
     use super::*;
 
-    axes![Rows = 64, Width = 128];
+    axes![Rows = 64, Width = 128, Odd = 3];
+
+    /// A mapping padded to no multiple of its size is still itself, and no other.
+    #[test]
+    fn a_mapping_with_opaque_cells_is_itself() {
+        type Padded = m![Odd # 4, Rows];
+        assert!(same_mapping::<Padded, Padded>());
+        assert!(!same_mapping::<Padded, m![Rows, Odd # 4]>());
+        assert!(same_mapping::<m![Rows / 8, Rows % 8], m![Rows]>());
+    }
 
     /// A reduction shrinks the digits of its own axis and no other.
     #[test]
