@@ -1,3 +1,4 @@
+mod events;
 mod lease;
 mod pool;
 mod prefix;
@@ -8,6 +9,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+pub(crate) use events::{
+    PrefixCacheEvent, PrefixEventBlock, PrefixEventJournal, PrefixEventReplay, PrefixEventSnapshot,
+};
 pub use lease::{PrefixReuse, RequestPages, SequenceCacheLease};
 use pool::{BlockPool, PageRef, PoolId};
 use prefix::{PrefixHit, PrefixIndex};
@@ -112,11 +116,19 @@ struct PagedCacheInner {
     pools: BTreeMap<PoolId, BlockPool>,
     block_tokens: Vec<usize>,
     prefix_index: Option<PrefixIndex>,
+    prefix_events: Arc<PrefixEventJournal>,
 }
 
 impl PagedCache {
     /// Create logical pools and enable prefix reuse when one aligned quantum fits every pool.
     pub fn new(pool_configs: Vec<PagedPoolConfig>) -> Result<Self, ServeError> {
+        Self::new_with_event_journal(pool_configs, PrefixEventJournal::new(0))
+    }
+
+    pub(crate) fn new_with_event_journal(
+        pool_configs: Vec<PagedPoolConfig>,
+        prefix_events: Arc<PrefixEventJournal>,
+    ) -> Result<Self, ServeError> {
         if pool_configs.is_empty() {
             return Err(ServeError::Config(
                 "paged cache must contain at least one pool".into(),
@@ -153,8 +165,30 @@ impl PagedCache {
                 pools,
                 block_tokens,
                 prefix_index,
+                prefix_events,
             })),
         })
+    }
+
+    /// Snapshot live PrefixIndex blocks and the event cut atomically.
+    pub(crate) fn prefix_event_snapshot(&self) -> Result<PrefixEventSnapshot, ServeError> {
+        let cache = self
+            .inner
+            .lock()
+            .map_err(|_| ServeError::Internal("paged-cache lock is poisoned".into()))?;
+        Ok(cache.prefix_events.snapshot(cache.prefix_index.as_ref()))
+    }
+
+    /// Replay retained prefix mutations after `after_sequence`, or require a full snapshot.
+    pub(crate) fn prefix_events_after(
+        &self,
+        after_sequence: Option<u64>,
+    ) -> Result<PrefixEventReplay, ServeError> {
+        let cache = self
+            .inner
+            .lock()
+            .map_err(|_| ServeError::Internal("paged-cache lock is poisoned".into()))?;
+        Ok(cache.prefix_events.replay_after(after_sequence))
     }
 
     /// Cache identity used by the loaded-decoder adapter to reject pages from another cache.
@@ -569,7 +603,8 @@ impl PagedCache {
         let Some(index) = prefix_index.as_mut() else {
             return Ok(false);
         };
-        index.insert(namespace.clone(), tokens, &pages_by_quantum, pools)?;
+        let events = index.insert(namespace.clone(), tokens, &pages_by_quantum, pools)?;
+        cache.prefix_events.record(events)?;
         Ok(true)
     }
 
@@ -578,6 +613,12 @@ impl PagedCache {
         let Ok(mut cache) = self.inner.lock() else {
             return;
         };
+        if let Some(index) = cache.prefix_index.take() {
+            let _ = cache
+                .prefix_events
+                .record(vec![PrefixCacheEvent::AllBlocksCleared]);
+            drop(index);
+        }
         for pool in cache.pools.values_mut() {
             pool.retire();
         }
@@ -643,12 +684,15 @@ impl PagedCacheInner {
     fn evict_lru_prefix(&mut self) -> Result<bool, ServeError> {
         let evicted = match &mut self.prefix_index {
             Some(index) => index.evict_lru_leaf(&mut self.pools)?,
-            None => false,
+            None => None,
         };
-        if evicted {
+        if let Some(block_id) = evicted {
             metrics::counter!("opt_serve_kv_cache_prefix_evictions_total").increment(1);
+            self.prefix_events
+                .record(vec![PrefixCacheEvent::BlockRemoved { block_id }])?;
+            return Ok(true);
         }
-        Ok(evicted)
+        Ok(false)
     }
 
     fn allocate_with_eviction(
@@ -767,6 +811,58 @@ mod tests {
             .commit_append(0, tokens.len())
             .expect("index completed prompt");
         sequence
+    }
+
+    #[test]
+    fn prefix_event_source_snapshots_and_replays_exact_cache_mutations() {
+        let events = PrefixEventJournal::new(3);
+        let cache =
+            PagedCache::new_with_event_journal(vec![PagedPoolConfig::new(2, 4).unwrap()], events)
+                .unwrap();
+        let namespace = CacheNamespace::new("event-source");
+        let indexed = index_prompt(&cache, namespace.clone(), &[1, 2, 3, 4]);
+
+        let initial = cache.prefix_event_snapshot().unwrap();
+        assert_eq!(initial.data_parallel_rank, 3);
+        assert_eq!(initial.block_size, Some(2));
+        assert_eq!(initial.sequence_cut, Some(0));
+        assert_eq!(initial.blocks.len(), 2);
+        assert_eq!(
+            initial.blocks[1].parent_block_id,
+            Some(initial.blocks[0].block_id)
+        );
+        assert!(matches!(
+            cache.prefix_events_after(None).unwrap(),
+            PrefixEventReplay::Available(batches)
+                if batches.len() == 1 && batches[0].events.len() == 2
+        ));
+
+        drop(indexed);
+        assert!(cache.evict_unused_prefix().unwrap());
+        let after_leaf_eviction = cache.prefix_event_snapshot().unwrap();
+        assert_eq!(after_leaf_eviction.sequence_cut, Some(1));
+        assert_eq!(after_leaf_eviction.blocks.len(), 1);
+        assert!(matches!(
+            cache.prefix_events_after(Some(0)).unwrap(),
+            PrefixEventReplay::Available(batches)
+                if batches.len() == 1
+                    && batches[0].sequence == 1
+                    && batches[0].events == vec![PrefixCacheEvent::BlockRemoved {
+                        block_id: initial.blocks[1].block_id,
+                    }]
+        ));
+
+        cache.retire();
+        let after_clear = cache.prefix_event_snapshot().unwrap();
+        assert!(after_clear.blocks.is_empty());
+        assert_eq!(after_clear.block_size, None);
+        assert_eq!(after_clear.sequence_cut, Some(2));
+        assert!(matches!(
+            cache.prefix_events_after(Some(1)).unwrap(),
+            PrefixEventReplay::Available(batches)
+                if batches.len() == 1
+                    && batches[0].events == vec![PrefixCacheEvent::AllBlocksCleared]
+        ));
     }
 
     #[test]

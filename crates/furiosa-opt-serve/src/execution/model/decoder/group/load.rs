@@ -1,3 +1,4 @@
+use crate::execution::cache::PrefixEventJournal;
 use crate::topology::ModelTopology;
 use crate::{ServeError, checkpoint::CheckpointSnapshot};
 use furiosa_opt_std::prelude::Placement;
@@ -36,6 +37,7 @@ pub struct DecoderGroupLoadPlan {
     cache_budget: CacheBudget,
     keep_host: bool,
     host_kv_bytes: usize,
+    data_parallel_rank: u32,
 }
 
 impl DecoderGroupLoadPlan {
@@ -45,6 +47,7 @@ impl DecoderGroupLoadPlan {
         topology: ModelTopology,
         placement: ModelGroupPlacement,
         cache_budget: CacheBudget,
+        data_parallel_rank: u32,
         model: &crate::ModelConfig,
     ) -> Result<Self, ServeError> {
         if topology.pipeline_parallel() != 1 {
@@ -71,6 +74,7 @@ impl DecoderGroupLoadPlan {
             cache_budget,
             keep_host: model.enable_sleep_mode,
             host_kv_bytes: model.host_kv_cache_bytes,
+            data_parallel_rank,
         })
     }
 
@@ -96,13 +100,19 @@ impl DecoderGroupLoadPlan {
             topology: self.topology,
             decoder: decoder.profile(),
         };
-        let layout = CacheLayout::new(decoder.cache_spec(), self.cache_budget.blocks.get())?;
+        let prefix_events = PrefixEventJournal::new(self.data_parallel_rank);
+        let layout = CacheLayout::new_with_events(
+            decoder.cache_spec(),
+            self.cache_budget.blocks.get(),
+            prefix_events.clone(),
+        )?;
         layout.attach_decoder(&mut decoder)?;
         Ok(DecoderGroupInstance {
             decoder,
             draft: None,
             device,
             cache: layout.cache,
+            prefix_events,
             profile,
             poisoned: false,
             host_prefixes: super::offload::HostPrefixes::new(self.host_kv_bytes),
@@ -149,6 +159,7 @@ mod tests {
             placement.decoder_topology().unwrap(),
             placement.decoder_group(0).unwrap().clone(),
             CacheBudget::new(1, 1).unwrap(),
+            0,
             &model,
         );
         assert!(matches!(result, Err(ServeError::Unsupported(message))

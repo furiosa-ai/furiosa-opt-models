@@ -427,6 +427,8 @@ async fn initialize_worker(
             topology,
             placement,
             cache_budget,
+            u32::try_from(group_index)
+                .map_err(|_| ServeError::Config("data-parallel rank exceeds u32".into()))?,
             &plan_model,
         )
     })

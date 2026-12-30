@@ -1,8 +1,9 @@
 use crate::{
     ServeError,
-    execution::cache::{PagedCache, PagedPoolConfig},
+    execution::cache::{PagedCache, PagedPoolConfig, PrefixEventJournal},
 };
 use furiosa_opt_models::decoder;
+use std::sync::Arc;
 
 use super::DecoderInstance;
 
@@ -18,6 +19,22 @@ impl CacheLayout {
     /// A token sequence owns one block table per distinct token geometry; native caches retain
     /// their own physical pages and byte strides.
     pub(super) fn new(spec: &[decoder::cache::Spec], blocks: usize) -> Result<Self, ServeError> {
+        Self::new_inner(spec, blocks, None)
+    }
+
+    pub(super) fn new_with_events(
+        spec: &[decoder::cache::Spec],
+        blocks: usize,
+        events: Arc<PrefixEventJournal>,
+    ) -> Result<Self, ServeError> {
+        Self::new_inner(spec, blocks, Some(events))
+    }
+
+    fn new_inner(
+        spec: &[decoder::cache::Spec],
+        blocks: usize,
+        events: Option<Arc<PrefixEventJournal>>,
+    ) -> Result<Self, ServeError> {
         let mut block_tokens = Vec::new();
         let mut pools = Vec::new();
         if spec.is_empty() {
@@ -44,7 +61,10 @@ impl CacheLayout {
             };
             pool_indexes.push(index);
         }
-        let cache = PagedCache::new(pools)?;
+        let cache = match events {
+            Some(events) => PagedCache::new_with_event_journal(pools, events)?,
+            None => PagedCache::new(pools)?,
+        };
         Ok(Self {
             cache,
             pool_indexes,

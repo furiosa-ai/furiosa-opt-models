@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::{
-    CacheNamespace, PagedPoolConfig, ServeError,
+    CacheNamespace, PagedPoolConfig, PrefixCacheEvent, PrefixEventBlock, ServeError,
     pool::{BlockPool, PageRef, PoolId},
 };
 
@@ -91,6 +91,48 @@ impl PrefixIndex {
         self.pages_per_quantum
     }
 
+    pub(super) const fn event_block_size(&self) -> usize {
+        self.quantum
+    }
+
+    /// Project the authoritative resident tree into opaque event blocks.
+    pub(super) fn snapshot_blocks(&self) -> Vec<PrefixEventBlock> {
+        let block_size = self.event_block_size();
+        let mut stack = self
+            .namespaces
+            .iter()
+            .flat_map(|(namespace, roots)| {
+                roots.values().map(|node_id| (namespace.clone(), *node_id))
+            })
+            .collect::<Vec<_>>();
+        let mut blocks = Vec::new();
+        while let Some((namespace, node_id)) = stack.pop() {
+            let Some(node) = self.nodes.get(&node_id) else {
+                continue;
+            };
+            if node.pages.is_some() {
+                blocks.push(PrefixEventBlock {
+                    block_id: node.id,
+                    parent_block_id: node.parent,
+                    namespace: namespace.clone(),
+                    token_ids: node.edge.to_vec(),
+                    block_size,
+                });
+            }
+            stack.extend(
+                node.children
+                    .values()
+                    .map(|child_id| (namespace.clone(), *child_id)),
+            );
+        }
+        blocks.sort_by(|left, right| {
+            left.namespace
+                .cmp(&right.namespace)
+                .then_with(|| left.block_id.cmp(&right.block_id))
+        });
+        blocks
+    }
+
     /// Return only fully computed common pages below `max_tokens` and leave one prompt token.
     pub(super) fn longest_prefix_up_to(
         &mut self,
@@ -172,7 +214,7 @@ impl PrefixIndex {
         tokens: &[u32],
         pages_by_quantum: &[Vec<PageRef>],
         pools: &mut BTreeMap<PoolId, BlockPool>,
-    ) -> Result<(), ServeError> {
+    ) -> Result<Vec<PrefixCacheEvent>, ServeError> {
         let full_quanta = tokens.len() / self.quantum;
         if pages_by_quantum.len() < full_quanta {
             return Err(ServeError::InvalidRequest(
@@ -239,6 +281,8 @@ impl PrefixIndex {
         self.clock = self.clock.wrapping_add(1);
         let access = self.clock;
         self.namespaces.entry(namespace.clone()).or_default();
+        let block_size = self.event_block_size();
+        let mut events = Vec::new();
         let mut parent = None;
         for (index, chunk) in tokens[..full_quanta * self.quantum]
             .chunks_exact(self.quantum)
@@ -300,12 +344,19 @@ impl PrefixIndex {
                         .retain_prefix(*page)?;
                 }
                 child.pages = Some(pages);
+                events.push(PrefixCacheEvent::BlockStored(PrefixEventBlock {
+                    block_id: child.id,
+                    parent_block_id: child.parent,
+                    namespace: namespace.clone(),
+                    token_ids: child.edge.to_vec(),
+                    block_size,
+                }));
             }
             child.last_access = access;
             refresh_leaf_candidate(&mut self.lru, &mut self.candidates, &namespace, child);
             parent = Some(id);
         }
-        Ok(())
+        Ok(events)
     }
 
     fn eviction_candidate(&self, pools: &BTreeMap<PoolId, BlockPool>) -> Option<PrefixCandidate> {
@@ -353,10 +404,10 @@ impl PrefixIndex {
     pub(super) fn evict_lru_leaf(
         &mut self,
         pools: &mut BTreeMap<PoolId, BlockPool>,
-    ) -> Result<bool, ServeError> {
+    ) -> Result<Option<u64>, ServeError> {
         let candidate = self.eviction_candidate(pools);
         let Some(candidate) = candidate else {
-            return Ok(false);
+            return Ok(None);
         };
         remove_leaf_candidate(&mut self.lru, &mut self.candidates, candidate.node_id);
         let namespace = candidate.namespace.as_ref();
@@ -396,7 +447,7 @@ impl PrefixIndex {
             }
             current = node.parent;
         }
-        Ok(true)
+        Ok(Some(candidate.node_id))
     }
 }
 

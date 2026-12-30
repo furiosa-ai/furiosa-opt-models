@@ -214,6 +214,7 @@ impl DecoderExecutor {
                 topology,
                 first_group,
                 cache_budget,
+                0,
                 &plan_model,
             )
         })
