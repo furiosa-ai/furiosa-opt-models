@@ -15,8 +15,8 @@ use prefix::{PrefixHit, PrefixIndex};
 use crate::ServeError;
 use crate::request::MediaDigest;
 use furiosa_opt_models::telemetry::replica_load::{
-    OPT_SERVE_KV_CACHE_BLOCKS_CAPACITY_METRIC, OPT_SERVE_KV_CACHE_BLOCKS_RESIDENT_METRIC,
-    OPT_SERVE_KV_CACHE_USAGE_RATIO_METRIC, kv_cache_usage_ratio,
+    KV_CACHE_BLOCKS_CAPACITY_METRIC, KV_CACHE_BLOCKS_RESIDENT_METRIC, KV_CACHE_USAGE_RATIO_METRIC,
+    kv_cache_usage_ratio,
 };
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
@@ -42,9 +42,9 @@ fn subtract_metric_blocks(total: &AtomicU64, count: usize) {
 pub fn record_kv_cache_occupancy() {
     let capacity = KV_CACHE_CAPACITY_BLOCKS.load(Ordering::Relaxed);
     let resident = KV_CACHE_RESIDENT_BLOCKS.load(Ordering::Relaxed);
-    metrics::gauge!(OPT_SERVE_KV_CACHE_BLOCKS_CAPACITY_METRIC).set(capacity as f64);
-    metrics::gauge!(OPT_SERVE_KV_CACHE_BLOCKS_RESIDENT_METRIC).set(resident as f64);
-    metrics::gauge!(OPT_SERVE_KV_CACHE_USAGE_RATIO_METRIC)
+    metrics::gauge!(KV_CACHE_BLOCKS_CAPACITY_METRIC).set(capacity as f64);
+    metrics::gauge!(KV_CACHE_BLOCKS_RESIDENT_METRIC).set(resident as f64);
+    metrics::gauge!(KV_CACHE_USAGE_RATIO_METRIC)
         .set(kv_cache_usage_ratio(resident, capacity).unwrap_or(0.0));
 }
 

@@ -4,14 +4,19 @@
 
 ## Shared signals
 
-`furiosa_opt_models::telemetry::replica_load` owns the shared load meanings and the `opt-serve` metric-name constants. Those constants describe series emitted under `opt_serve_*`; vLLM and SGLang keep their own framework metric names. Prometheus naming guidance uses the producing application's prefix and underscore-separated components, so exported `opt-serve` metrics are not named after the Rust contract crate. Router adapters map each frontend's series to the shared load concepts ([Prometheus naming guidance](https://prometheus.io/docs/practices/naming/)).
+`furiosa_opt_models::telemetry::replica_load` owns the shared load meanings and canonical metric names. The opt-serve exporter emits these contract series; vLLM and SGLang retain their native metric names, which adapters map to the same load concepts.
+
+The canonical series follow Prometheus naming guidance ([metric names and labels](https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels), [naming practices](https://prometheus.io/docs/practices/naming/)):
+
+- The shared names use the `furiosa_opt_models` contract prefix and underscore-separated components.
+- Colons are reserved for recording rules, so vLLM's native colon names stay at the adapter boundary instead of becoming names for this contract.
 
 | Signal | `opt-serve` | vLLM | SGLang |
 | --- | --- | --- | --- |
-| Queued requests | `opt_serve_replica_queued_requests` | `vllm:num_requests_waiting` | `sglang:num_queue_reqs` on `/metrics`; `sglang_num_waiting_reqs` on `/v1/loads` |
-| Running requests | `opt_serve_replica_running_requests` | `vllm:num_requests_running` | `sglang:num_running_reqs` on `/metrics`; `sglang_num_running_reqs` on `/v1/loads` |
-| Reserved tokens | `opt_serve_replica_reserved_tokens` | No gauge; KV events are a separate signal | No native reserved-token gauge |
-| KV-cache utilization | `opt_serve_kv_cache_usage_ratio` | `vllm:kv_cache_usage_perc` | `sglang:token_usage` on `/metrics`; `sglang_token_usage` on `/v1/loads` |
+| Queued requests | `furiosa_opt_models_replica_queued_requests` | `vllm:num_requests_waiting` | `sglang:num_queue_reqs` on `/metrics`; `sglang_num_waiting_reqs` on `/v1/loads` |
+| Running requests | `furiosa_opt_models_replica_running_requests` | `vllm:num_requests_running` | `sglang:num_running_reqs` on `/metrics`; `sglang_num_running_reqs` on `/v1/loads` |
+| Reserved tokens | `furiosa_opt_models_replica_reserved_tokens` | No gauge; KV events are a separate signal | No native reserved-token gauge |
+| KV-cache utilization | `furiosa_opt_models_kv_cache_usage_ratio` | `vllm:kv_cache_usage_perc` | `sglang:token_usage` on `/metrics`; `sglang_token_usage` on `/v1/loads` |
 
 The `opt-serve` gauges aggregate as follows:
 
@@ -44,12 +49,12 @@ plugins:
     parameters:
       engineConfigs:
         - name: furiosa-opt-serve
-          queuedRequestsSpec: opt_serve_replica_queued_requests
-          runningRequestsSpec: opt_serve_replica_running_requests
-          kvUsageSpec: opt_serve_kv_cache_usage_ratio
+          queuedRequestsSpec: furiosa_opt_models_replica_queued_requests
+          runningRequestsSpec: furiosa_opt_models_replica_running_requests
+          kvUsageSpec: furiosa_opt_models_kv_cache_usage_ratio
           customMetrics:
             - attributeKey: optserve.reserved_tokens
-              metricSpec: opt_serve_replica_reserved_tokens
+              metricSpec: furiosa_opt_models_replica_reserved_tokens
               aggregation: sum
   - type: inflight-load-producer
     name: backend-token-load
@@ -63,7 +68,7 @@ llm-d EPP integrates with Envoy using ext-proc and owns endpoint scoring. Use it
 
 ## Ray Serve
 
-Ray Serve already balances requests using Ray's per-replica queue state. Ray Serve LLM also exposes the public `PrefixCacheAffinityRouter` (alpha in Ray 2.49), which combines queue length with prompt-text prefix history and works independently of whether the LLM engine is vLLM or SGLang. It does not scrape backend Prometheus metrics or KV events. Current Ray upstream source also contains `KVAwareRouter`, which consumes vLLM KV events for block-aware routing.
+Ray Serve already balances requests using Ray's per-replica queue state. Ray Serve LLM also exposes the public `PrefixCacheAffinityRouter` (alpha in Ray 2.49), which combines queue length with prompt-text prefix history and works independently of whether the LLM engine is vLLM or SGLang. It does not scrape backend Prometheus metrics or KV events. Ray Serve LLM has a separate SGLang engine integration through `SGLangServer`; current Ray docs mark community SGLang support as early development. Current Ray upstream source also contains `KVAwareRouter`, which consumes vLLM KV events for block-aware routing.
 
 `furiosa-opt-ray` is optional when a deployment wants an explicit weighted policy over backend metrics, especially for `opt-serve` signals that Ray does not collect itself. Its public `RequestRouter` ranks by queued requests, running requests, reserved tokens when exported, and KV-cache utilization. It can apply the same metrics score to opt-serve, vLLM, and SGLang, but is not required for basic Ray balancing or the built-in LLM prefix/KV-aware policies. It does not wrap a model server, consume KV events, or assign NPUs. Ray's router API does not define how to find a replica's metrics URL, so the deployment must provide an endpoint resolver:
 
@@ -96,7 +101,7 @@ The included static resolver is suitable for fixed replica sets. Autoscaled depl
 
 Choose the profile that matches each frontend:
 
-- `optserve` reads the shared `opt_serve_*` metrics, including the reserved-token gauge.
+- `optserve` reads the shared `furiosa_opt_models_*` metrics, including the reserved-token gauge.
 - `vllm` reads vLLM's native `/metrics` queue, running-request, and cache-utilization metrics. This profile has no reserved-token gauge.
 - `sglang-loads` reads queue and cache-utilization values per data-parallel rank. This profile has no reserved-token gauge.
 
@@ -107,6 +112,10 @@ The adapter aggregates and scores metrics as follows:
 - Its lower-is-better score is a configurable weighted sum of queued requests, running requests, reserved tokens divided by a token unit, and cache utilization. Weights default to 1 and the token unit defaults to 1024.
 - A frontend without a reserved-token gauge contributes no reserved-token load. The vLLM and SGLang profiles do not read KV events, so they do not provide exact prefix locality.
 
-Ray LLM's built-in `KVAwareRouter` is a separate, vLLM-specific path. It requires request token IDs, `KVTokenTracker`'s replica and request-lifecycle state, and vLLM's ZeroMQ KV-event publisher with a replay endpoint. It has no SGLang or opt-serve event adapter; `furiosa-opt-ray` does not implement that protocol.
+Ray LLM's built-in `KVAwareRouter` is a separate, vLLM-specific event path:
 
-References: [Ray Serve custom request routers](https://docs.ray.io/en/latest/serve/advanced-guides/custom-request-router.html), [Ray Serve LLM's `PrefixCacheAffinityRouter`](https://docs.ray.io/en/latest/serve/api/doc/ray.serve.llm.request_router.PrefixCacheAffinityRouter.html), [Ray's `KVAwareRouter`](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/kv_aware_router.py), [Ray's vLLM KV-event adapter](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/vllm/kv_events.py), [llm-d metrics extractor](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md), and [llm-d KV-event adapters](https://github.com/llm-d/llm-d-router/blob/main/pkg/kvevents/engineadapter/README.md).
+- Requests need token IDs so `KVTokenTracker` can track request and replica state through the request lifecycle.
+- The vLLM deployment must publish ZeroMQ KV events and provide a replay endpoint.
+- Ray's SGLang engine integration does not supply this vLLM event protocol, and there is no opt-serve event adapter. `furiosa-opt-ray` does not implement KV-event routing.
+
+References: [Ray Serve custom request routers](https://docs.ray.io/en/latest/serve/advanced-guides/custom-request-router.html), [Ray Serve LLM's `PrefixCacheAffinityRouter`](https://docs.ray.io/en/latest/serve/api/doc/ray.serve.llm.request_router.PrefixCacheAffinityRouter.html), [Ray Serve LLM's SGLang integration](https://docs.ray.io/en/latest/serve/llm/user-guides/sglang.html), [Ray's `KVAwareRouter`](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/kv_aware_router.py), [Ray's vLLM KV-event adapter](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/vllm/kv_events.py), [llm-d metrics extractor](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md), and [llm-d KV-event adapters](https://github.com/llm-d/llm-d-router/blob/main/pkg/kvevents/engineadapter/README.md).

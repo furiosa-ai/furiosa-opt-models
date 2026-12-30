@@ -1,28 +1,28 @@
-//! Shared queue, token, and KV-capacity semantics with canonical opt-serve metric names.
+//! Shared queue, token, and KV-capacity semantics with canonical metric names.
 
-/// `opt-serve` Prometheus metric names owned by the shared serving contract.
-pub const OPT_SERVE_REPLICA_QUEUED_REQUESTS_METRIC: &str = "opt_serve_replica_queued_requests";
-pub const OPT_SERVE_REPLICA_RUNNING_REQUESTS_METRIC: &str = "opt_serve_replica_running_requests";
-pub const OPT_SERVE_REPLICA_RESERVED_TOKENS_METRIC: &str = "opt_serve_replica_reserved_tokens";
-pub const OPT_SERVE_KV_CACHE_BLOCKS_CAPACITY_METRIC: &str = "opt_serve_kv_cache_blocks_capacity";
-pub const OPT_SERVE_KV_CACHE_BLOCKS_RESIDENT_METRIC: &str = "opt_serve_kv_cache_blocks_resident";
-pub const OPT_SERVE_KV_CACHE_USAGE_RATIO_METRIC: &str = "opt_serve_kv_cache_usage_ratio";
+/// Canonical Prometheus metric names for the shared replica-load contract.
+pub const REPLICA_QUEUED_REQUESTS_METRIC: &str = "furiosa_opt_models_replica_queued_requests";
+pub const REPLICA_RUNNING_REQUESTS_METRIC: &str = "furiosa_opt_models_replica_running_requests";
+pub const REPLICA_RESERVED_TOKENS_METRIC: &str = "furiosa_opt_models_replica_reserved_tokens";
+pub const KV_CACHE_BLOCKS_CAPACITY_METRIC: &str = "furiosa_opt_models_kv_cache_blocks_capacity";
+pub const KV_CACHE_BLOCKS_RESIDENT_METRIC: &str = "furiosa_opt_models_kv_cache_blocks_resident";
+pub const KV_CACHE_USAGE_RATIO_METRIC: &str = "furiosa_opt_models_kv_cache_usage_ratio";
 
-/// Prometheus HELP text for [`OPT_SERVE_REPLICA_QUEUED_REQUESTS_METRIC`].
-pub const OPT_SERVE_REPLICA_QUEUED_REQUESTS_HELP: &str =
+/// Prometheus HELP text for [`REPLICA_QUEUED_REQUESTS_METRIC`].
+pub const REPLICA_QUEUED_REQUESTS_HELP: &str =
     "Generation requests waiting for admission to the continuous-batching scheduler.";
-/// Prometheus HELP text for [`OPT_SERVE_REPLICA_RUNNING_REQUESTS_METRIC`].
-pub const OPT_SERVE_REPLICA_RUNNING_REQUESTS_HELP: &str =
+/// Prometheus HELP text for [`REPLICA_RUNNING_REQUESTS_METRIC`].
+pub const REPLICA_RUNNING_REQUESTS_HELP: &str =
     "Generation requests admitted to the continuous-batching scheduler.";
-/// Prometheus HELP text for [`OPT_SERVE_REPLICA_RESERVED_TOKENS_METRIC`].
-pub const OPT_SERVE_REPLICA_RESERVED_TOKENS_HELP: &str =
+/// Prometheus HELP text for [`REPLICA_RESERVED_TOKENS_METRIC`].
+pub const REPLICA_RESERVED_TOKENS_HELP: &str =
     "Prompt and generated tokens currently held by live replica load leases.";
-/// Prometheus HELP text for [`OPT_SERVE_KV_CACHE_BLOCKS_CAPACITY_METRIC`].
-pub const OPT_SERVE_KV_CACHE_BLOCKS_CAPACITY_HELP: &str = "Total KV-cache block capacity.";
-/// Prometheus HELP text for [`OPT_SERVE_KV_CACHE_BLOCKS_RESIDENT_METRIC`].
-pub const OPT_SERVE_KV_CACHE_BLOCKS_RESIDENT_HELP: &str = "Resident KV-cache blocks.";
-/// Prometheus HELP text for [`OPT_SERVE_KV_CACHE_USAGE_RATIO_METRIC`].
-pub const OPT_SERVE_KV_CACHE_USAGE_RATIO_HELP: &str =
+/// Prometheus HELP text for [`KV_CACHE_BLOCKS_CAPACITY_METRIC`].
+pub const KV_CACHE_BLOCKS_CAPACITY_HELP: &str = "Total KV-cache block capacity.";
+/// Prometheus HELP text for [`KV_CACHE_BLOCKS_RESIDENT_METRIC`].
+pub const KV_CACHE_BLOCKS_RESIDENT_HELP: &str = "Resident KV-cache blocks.";
+/// Prometheus HELP text for [`KV_CACHE_USAGE_RATIO_METRIC`].
+pub const KV_CACHE_USAGE_RATIO_HELP: &str =
     "Resident KV-cache blocks divided by total block capacity, in the range 0 to 1.";
 
 /// Queue and token pressure for one model and data-parallel group.

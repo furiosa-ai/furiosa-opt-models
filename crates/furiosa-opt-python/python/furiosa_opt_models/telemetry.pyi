@@ -4,12 +4,12 @@
 import builtins
 
 __all__ = [
-    "opt_serve_replica_load_metric_names",
+    "replica_load_metric_names",
 ]
 
-def opt_serve_replica_load_metric_names() -> tuple[
+def replica_load_metric_names() -> tuple[
     builtins.str, builtins.str, builtins.str, builtins.str
 ]:
     r"""
-    The canonical opt-serve queued, running, reserved-token, and cache-ratio metric names.
+    The canonical queued, running, reserved-token, and cache-ratio metric names.
     """

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from prometheus_client.parser import text_string_to_metric_families
 
-from furiosa_opt_models.telemetry import opt_serve_replica_load_metric_names
+from furiosa_opt_models.telemetry import replica_load_metric_names
 
 
 @dataclass(frozen=True)
@@ -37,18 +37,18 @@ class ReplicaMetrics:
 
 
 (
-    _OPT_SERVE_QUEUED_REQUESTS_METRIC,
-    _OPT_SERVE_RUNNING_REQUESTS_METRIC,
-    _OPT_SERVE_RESERVED_TOKENS_METRIC,
-    _OPT_SERVE_KV_CACHE_USAGE_RATIO_METRIC,
-) = opt_serve_replica_load_metric_names()
+    _REPLICA_QUEUED_REQUESTS_METRIC,
+    _REPLICA_RUNNING_REQUESTS_METRIC,
+    _REPLICA_RESERVED_TOKENS_METRIC,
+    _KV_CACHE_USAGE_RATIO_METRIC,
+) = replica_load_metric_names()
 
 
 OPT_SERVE_PROFILE = MetricProfile(
-    queued_requests=_OPT_SERVE_QUEUED_REQUESTS_METRIC,
-    running_requests=_OPT_SERVE_RUNNING_REQUESTS_METRIC,
-    reserved_tokens=_OPT_SERVE_RESERVED_TOKENS_METRIC,
-    kv_cache_usage_ratio=_OPT_SERVE_KV_CACHE_USAGE_RATIO_METRIC,
+    queued_requests=_REPLICA_QUEUED_REQUESTS_METRIC,
+    running_requests=_REPLICA_RUNNING_REQUESTS_METRIC,
+    reserved_tokens=_REPLICA_RESERVED_TOKENS_METRIC,
+    kv_cache_usage_ratio=_KV_CACHE_USAGE_RATIO_METRIC,
     model_label="model",
 )
 

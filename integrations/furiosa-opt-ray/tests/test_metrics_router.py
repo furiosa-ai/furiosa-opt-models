@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from furiosa_opt_models import serving
+from furiosa_opt_models import telemetry
 from furiosa_opt_ray import request_router
 from furiosa_opt_ray.metrics import (
     OPT_SERVE_PROFILE,
@@ -13,20 +13,20 @@ from furiosa_opt_ray.metrics import (
 )
 from furiosa_opt_ray.request_router import ReplicaMetricsRequestRouter
 
-OPT_SERVE_METRICS = """# TYPE opt_serve_replica_queued_requests gauge
-opt_serve_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="0"} 2
-opt_serve_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="1"} 1
-opt_serve_replica_queued_requests{model="other",dp_group="0"} 8
-# TYPE opt_serve_replica_running_requests gauge
-opt_serve_replica_running_requests{model="Qwen/Qwen3-8B",dp_group="0"} 3
-opt_serve_replica_running_requests{model="Qwen/Qwen3-8B",dp_group="1"} 4
-opt_serve_replica_running_requests{model="other",dp_group="0"} 9
-# TYPE opt_serve_replica_reserved_tokens gauge
-opt_serve_replica_reserved_tokens{model="Qwen/Qwen3-8B",dp_group="0"} 1024
-opt_serve_replica_reserved_tokens{model="Qwen/Qwen3-8B",dp_group="1"} 2048
-opt_serve_replica_reserved_tokens{model="other",dp_group="0"} 4096
-# TYPE opt_serve_kv_cache_usage_ratio gauge
-opt_serve_kv_cache_usage_ratio 0.75
+OPT_SERVE_METRICS = """# TYPE furiosa_opt_models_replica_queued_requests gauge
+furiosa_opt_models_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="0"} 2
+furiosa_opt_models_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="1"} 1
+furiosa_opt_models_replica_queued_requests{model="other",dp_group="0"} 8
+# TYPE furiosa_opt_models_replica_running_requests gauge
+furiosa_opt_models_replica_running_requests{model="Qwen/Qwen3-8B",dp_group="0"} 3
+furiosa_opt_models_replica_running_requests{model="Qwen/Qwen3-8B",dp_group="1"} 4
+furiosa_opt_models_replica_running_requests{model="other",dp_group="0"} 9
+# TYPE furiosa_opt_models_replica_reserved_tokens gauge
+furiosa_opt_models_replica_reserved_tokens{model="Qwen/Qwen3-8B",dp_group="0"} 1024
+furiosa_opt_models_replica_reserved_tokens{model="Qwen/Qwen3-8B",dp_group="1"} 2048
+furiosa_opt_models_replica_reserved_tokens{model="other",dp_group="0"} 4096
+# TYPE furiosa_opt_models_kv_cache_usage_ratio gauge
+furiosa_opt_models_kv_cache_usage_ratio 0.75
 """
 
 VLLM_METRICS = """# TYPE vllm:num_requests_waiting gauge
@@ -57,7 +57,7 @@ def test_optserve_profile_aggregates_groups_and_filters_model() -> None:
     got = parse_replica_metrics(OPT_SERVE_METRICS, OPT_SERVE_PROFILE, model="Qwen/Qwen3-8B")
 
     assert got is not None
-    assert OPT_SERVE_PROFILE.queued_requests == serving.opt_serve_replica_load_metric_names()[0]
+    assert OPT_SERVE_PROFILE.queued_requests == telemetry.replica_load_metric_names()[0]
     assert got.queued_requests == 3
     assert got.running_requests == 7
     assert got.reserved_tokens == 3072
@@ -108,11 +108,11 @@ def test_ray_router_ranks_all_frontend_profiles(monkeypatch: pytest.MonkeyPatch)
     exposition_by_url = {
         "http://replica-a/metrics": OPT_SERVE_METRICS,
         "http://replica-b/metrics": OPT_SERVE_METRICS.replace(
-            'opt_serve_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="0"} 2',
-            'opt_serve_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="0"} 0',
+            'furiosa_opt_models_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="0"} 2',
+            'furiosa_opt_models_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="0"} 0',
         ).replace(
-            'opt_serve_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="1"} 1',
-            'opt_serve_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="1"} 0',
+            'furiosa_opt_models_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="1"} 1',
+            'furiosa_opt_models_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="1"} 0',
         ),
         "http://replica-c/metrics": VLLM_METRICS,
         "http://replica-d/loads": SGLANG_LOADS_METRICS,
