@@ -595,20 +595,14 @@ pub(in crate::models::decoder) mod dense {
 
     /// The output projection's weights, which the attention before it loads into their place once its
     /// last history read is in flight: the scores that follow need no transfer.
-    struct LandOutput<'l, const C: Config, H: Transfer, const EPSILON: usize>(
-        &'l Dense<C, H, EPSILON>,
-    );
-
-    impl<const C: Config, H: Transfer, const EPSILON: usize> Module<&mut OutputWeight<C>>
-        for LandOutput<'_, C, H, EPSILON>
-    {
-        type Output = ();
-
-        #[inline]
-        fn forward(&self, device: &mut Device, place: &mut OutputWeight<C>) {
-            let output = self.0.self_attn.output.weight.view();
-            contramap::<_, { Transport::Tdma }, (), _>(device, (output, place.view_mut()));
-        }
+    #[inline]
+    fn land_output<const C: Config, H: Transfer, const EPSILON: usize>(
+        device: &mut Device,
+        layer: &Dense<C, H, EPSILON>,
+        place: &mut OutputWeight<C>,
+    ) {
+        let output = layer.self_attn.output.weight.view();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (output, place.view_mut()));
     }
 
     /// How a size's projections divide over the slices of a cluster.
@@ -758,10 +752,15 @@ pub(in crate::models::decoder) mod dense {
                 };
                 let mut w_o = OutputWeight::<C>::new();
                 let mut attended = QRowsHbm::<C>::new();
-                let landing = LandOutput(&this);
                 PagedAttn::<C>::default().forward(
                     device,
-                    (&q_hbm, &history, work, (&landing, &mut w_o), &mut attended),
+                    (
+                        &q_hbm,
+                        &history,
+                        work,
+                        &mut |device: &mut Device| land_output(device, &this, &mut w_o),
+                        &mut attended,
+                    ),
                 );
                 // SAFETY: a row's query heads in turn are its features.
                 let attended = unsafe {
@@ -988,10 +987,15 @@ pub(in crate::models::decoder) mod dense {
                 };
                 let mut w_o = OutputWeight::<C>::new();
                 let mut attended = QRowsHbm::<C>::new();
-                let landing = LandOutput(&this);
                 PagedAttn::<C>::default().forward(
                     device,
-                    (&q_hbm, &history, work, (&landing, &mut w_o), &mut attended),
+                    (
+                        &q_hbm,
+                        &history,
+                        work,
+                        &mut |device: &mut Device| land_output(device, &this, &mut w_o),
+                        &mut attended,
+                    ),
                 );
                 // SAFETY: a row's query heads in turn are its features.
                 let attended = unsafe {
@@ -2124,27 +2128,20 @@ pub(in crate::models::decoder) mod channel {
 
     /// The output projection's weights, which a layer's attention loads once its last history read is
     /// in flight: the scores that follow need no transfer.
-    struct LandOutput<'w, const C: Config, const DEPTH: usize> {
-        weight: &'w OWeight<C, (Depth<DEPTH>, Dram)>,
+    #[inline]
+    fn land_output<const C: Config, const DEPTH: usize>(
+        device: &mut Device,
+        weight: &OWeight<C, (Depth<DEPTH>, Dram)>,
         layer: usize,
-    }
-
-    impl<const C: Config, const DEPTH: usize> Module<&mut OWeightDm<C>> for LandOutput<'_, C, DEPTH> {
-        type Output = ();
-
-        #[inline]
-        fn forward(&self, device: &mut Device, place: &mut OWeightDm<C>) {
-            let codes = Depth::layer(&self.weight.codes, self.layer);
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                ((codes.view()), place.codes.view_mut()),
-            );
-            let scales = Depth::layer(&self.weight.scales, self.layer);
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                ((scales.view()), place.scales.view_mut()),
-            );
-        }
+        place: &mut OWeightDm<C>,
+    ) {
+        let codes = Depth::layer(&weight.codes, layer);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (codes.view(), place.codes.view_mut()));
+        let scales = Depth::layer(&weight.scales, layer);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (scales.view(), place.scales.view_mut()),
+        );
     }
 
     mod narrow {
@@ -2966,15 +2963,19 @@ pub(in crate::models::decoder) mod channel {
                     key: &k_hbm,
                     value: &v_hbm,
                 };
-                let landing = LandOutput::<C, DEPTH> {
-                    weight: &stack.self_attn.output,
-                    layer: l,
-                };
                 let mut w_o = OWeightDm::<C>::unwritten();
                 let mut attended = QRowsHbm::<C>::new();
                 PagedAttn::<C>::default().forward(
                     device,
-                    (&q_hbm, &history, work, (&landing, &mut w_o), &mut attended),
+                    (
+                        &q_hbm,
+                        &history,
+                        work,
+                        &mut |device: &mut Device| {
+                            land_output(device, &stack.self_attn.output, l, &mut w_o)
+                        },
+                        &mut attended,
+                    ),
                 );
 
                 // # Output projection
@@ -3232,15 +3233,19 @@ pub(in crate::models::decoder) mod channel {
                     key: &k_hbm,
                     value: &v_hbm,
                 };
-                let landing = LandOutput::<C, DEPTH> {
-                    weight: &stack.self_attn.output,
-                    layer: l,
-                };
                 let mut w_o = OWeightDm::<C>::unwritten();
                 let mut attended = QRowsHbm::<C>::new();
                 PagedAttn::<C>::default().forward(
                     device,
-                    (&q_hbm, &history, work, (&landing, &mut w_o), &mut attended),
+                    (
+                        &q_hbm,
+                        &history,
+                        work,
+                        &mut |device: &mut Device| {
+                            land_output(device, &stack.self_attn.output, l, &mut w_o)
+                        },
+                        &mut attended,
+                    ),
                 );
 
                 // # Output projection
@@ -3498,15 +3503,19 @@ pub(in crate::models::decoder) mod channel {
                     key: &k_hbm,
                     value: &v_hbm,
                 };
-                let landing = LandOutput::<C, DEPTH> {
-                    weight: &stack.self_attn.output,
-                    layer: l,
-                };
                 let mut w_o = OWeightDm::<C>::unwritten();
                 let mut attended = QRowsHbm::<C>::new();
                 PagedAttn::<C>::default().forward(
                     device,
-                    (&q_hbm, &history, work, (&landing, &mut w_o), &mut attended),
+                    (
+                        &q_hbm,
+                        &history,
+                        work,
+                        &mut |device: &mut Device| {
+                            land_output(device, &stack.self_attn.output, l, &mut w_o)
+                        },
+                        &mut attended,
+                    ),
                 );
 
                 // # Output projection

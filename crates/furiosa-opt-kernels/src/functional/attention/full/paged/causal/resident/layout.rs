@@ -114,8 +114,6 @@ pub type Weights<Chips, KvHeads, Groups> = DmTensor<
         Keys % { SLICE_KEYS }
     ],
 >;
-pub type Operand<Chips, KvHeads, Groups> =
-    VrfTensor<f32, Chips, Cluster<KvHeads>, QuerySlices<Groups>, m![KvHeads % 2, { Row }, 1 # 8]>;
 pub type Output<Chips, KvHeads, Groups, Head> = DmTensor<
     f32,
     Chips,
@@ -136,22 +134,6 @@ pub type Bases<Chips, All, KvHeads, Groups> = DmTensor<
     Cluster<KvHeads>,
     Slices,
     m![{ QB<All> }, KvHeads % 2, Groups, Queries % { TILE_ROWS }, 1 # 2],
->;
-
-pub type Masked<'l, Chips, KvHeads> = VectorTensor<
-    'l,
-    { Tu::Main },
-    stage::Narrow,
-    f32,
-    Chips,
-    Cluster<KvHeads>,
-    Slices,
-    m![Queries % { TILE_ROWS }, Keys % { SLICE_KEYS } / 4],
-    m![Keys % 4],
-    Fresh,
-    { stage::VeOrder::IntraFirst },
-    stage::Standalone,
-    { stage::Way::Way4 },
 >;
 
 /// Attended rows as the next projection's codes.

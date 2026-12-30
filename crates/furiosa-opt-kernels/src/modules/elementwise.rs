@@ -1,14 +1,11 @@
 //! Elementwise layers: sums, products, scales, casts and ranges.
 
 use crate::Module;
+use crate::functional::F32;
 use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::activation::elementwise::multiply::scale_elements;
 use crate::functional::activation::elementwise::{Rows, add, cast, clamp, multiply, rescale};
 use crate::functional::normalization::Spread;
-use crate::functional::rotary::HeadRows;
-use crate::functional::{F32, rotary};
-use crate::primitives::hardware::layout::Single;
-use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -227,11 +224,6 @@ impl<S: M> Module<&HbmTensor<f32, m![1], S>> for Rescale {
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Multiply;
 
-/// Multiply the queries of a positioned query/key pair by the step's FP32 scalar; the keys,
-/// and so the cache, keep their values.
-#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
-pub struct QueryScale;
-
 /// Multiply each contiguous row by its corresponding scalar.
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct RowScale;
@@ -261,26 +253,6 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
         multiply::multiply(device, left, right)
-    }
-}
-
-impl<'s, D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, K, Chips: M + 'static>
-    Module<(
-        (HbmTensor<D, Chips, S>, K),
-        &'s HbmTensor<f32, Chips, m![Single, 1 # 8]>,
-    )> for QueryScale
-{
-    type Output = (HbmTensor<D, Chips, S>, K);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (heads, factor): (
-            (HbmTensor<D, Chips, S>, K),
-            &'s HbmTensor<f32, Chips, m![Single, 1 # 8]>,
-        ),
-    ) -> Self::Output {
-        multiply::scale_queries(device, heads, factor)
     }
 }
 
@@ -331,25 +303,5 @@ impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
         ),
     ) -> Self::Output {
         multiply::multiply_rows(device, left, right)
-    }
-}
-
-impl<'s, Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>
-    crate::Module<(
-        (HeadRows<Rows, Slice, Query, Head>, K),
-        &'s HbmTensor<f32, Chip, m![Rows, 1 # 8]>,
-    )> for QueryScale
-{
-    type Output = (HeadRows<Rows, Slice, Query, Head>, K);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (heads, factors): (
-            (HeadRows<Rows, Slice, Query, Head>, K),
-            &'s HbmTensor<f32, Chip, m![Rows, 1 # 8]>,
-        ),
-    ) -> Self::Output {
-        rotary::scale_live_queries(device, heads, factors)
     }
 }

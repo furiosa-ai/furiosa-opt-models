@@ -9,18 +9,12 @@ use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Attended, Copies, Groups, Head, Key, Landed, LoadScore, Query, Ready, Score, Seen, Softmax,
-    Span, Sweep, Transposed, Trip, Unit, Visibility, absorb, accumulate, average, calculate, clear,
-    decay, maximum, multiply, raise, register, visible_values, weigh,
+    Attended, Copies, Groups, Head, Key, Landed, Query, Ready, Score, Seen, Softmax, Span, Sweep,
+    Transposed, Trip, Unit, Visibility, absorb, accumulate, average, calculate, clear, decay,
+    load_score, maximum, multiply, raise, register, visible_values, weigh,
 };
-use crate::Module;
-use core::marker::PhantomData;
 
 axes![HalfSpan = 1024];
-
-/// A unit's last trips when its last span holds no live key past its first half: the trip of the
-/// span before it, landing the half; then the half while `following` lands the next unit.
-pub(super) struct Finish<'a, U, S>(pub(super) PhantomData<U>, pub(super) &'a S);
 
 impl<
     Spans: AxisName,
@@ -29,28 +23,18 @@ impl<
     Chips: M,
     const SCALE: usize,
     const HALF: bool,
-    U: Unit<Pairs>,
-    F: FnOnce(&mut Device) -> Landed<Chips>,
-    S: FnOnce(&mut Device, &Attended<Chips>),
->
-    Module<(
-        (Trip<Chips>, Query<Chips>, &mut Transposed<Chips>),
-        (usize, F),
-        S,
-    )> for Finish<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
+> Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
 {
-    type Output = Ready<Chips>;
-
-    fn forward(
+    /// A unit's last trips when its last span holds no live key past its first half: the trip of the
+    /// span before it, landing the half; then the half while `following` lands the next unit.
+    pub(super) fn half<U: Unit<Pairs>>(
         &self,
         device: &mut Device,
-        ((trip, rows, transposed), (unit, following), store): (
-            (Trip<Chips>, Query<Chips>, &mut Transposed<Chips>),
-            (usize, F),
-            S,
-        ),
+        (trip, rows, transposed): (Trip<Chips>, Query<Chips>, &mut Transposed<Chips>),
+        (unit, following): (usize, impl FnOnce(&mut Device) -> Landed<Chips>),
+        store: impl FnOnce(&mut Device, &Attended<Chips>),
     ) -> Ready<Chips> {
-        let (key, value, visible, live) = (self.1.key, self.1.value, self.1.visible, self.1.live);
+        let (key, value, visible, live) = (self.key, self.value, self.visible, self.live);
         let scale = const { f32::from_bits(SCALE as u32) };
         let half = (
             U::tokens::<_, _, HalfSpan, 32, { HalfSpan::SIZE }>(device, key, unit, live - 1),
@@ -104,7 +88,7 @@ impl<
         let (weights, softmax) = weigh(device, softmax, (scored, top), scale);
         let vreg = register(device, &*transposed);
         let product = multiply(device, weights, vreg);
-        let score = LoadScore.forward::<{ Tu::Sub }, _>(device, keys);
+        let score = load_score::<{ Tu::Sub }, _>(device, keys);
         let cleared = {
             let kept = clear(device, &values, &seen);
             let mut half_transposed = Transposed::<Chips, HalfSpan, 32>::new();

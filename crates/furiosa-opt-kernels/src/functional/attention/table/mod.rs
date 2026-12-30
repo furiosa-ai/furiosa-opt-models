@@ -12,7 +12,6 @@ use crate::primitives::hardware::layout::{
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::cache::Block;
-use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
 const _: () = assert!(Cache::SIZE.is_power_of_two());
@@ -65,20 +64,6 @@ pub type BlockCounts<Rows, Windows, Chips = Chip> = HbmTensor<i32, Chips, m![Win
 /// Marks a token outside the visible history; masked attention assigns it zero mass.
 /// Kernels compare a staged bias with zero, so it masks as the device's own `-inf` masks do.
 pub const PADDING_BIAS: f32 = -1e30;
-
-/// Caller-owned block IDs and visibility for one logical history.
-/// `ALIGNED` means each full block-ID row starts at an eight-byte-aligned address.
-#[derive(DeviceSend)]
-pub struct History<'a, const ALIGNED: bool = true, Chips: M = Chip> {
-    /// Full windows of block IDs in logical token order.
-    pub blocks: &'a Slice<HbmTensor<i32, Chips, m![BlockIndex]>>,
-    /// Individually addressed block IDs of the partial final window.
-    pub tail: &'a Slice<Value<Chips>>,
-    /// Number of history tokens, including the current token.
-    pub length: &'a Value<Chips>,
-    /// Additive mask per history token; an empty slice supplies no extra mask.
-    pub bias: &'a Slice<HbmTensor<f32, Chips, m![1]>>,
-}
 
 /// The segment words: first row, rows, cached tokens, first block ID and block IDs.
 pub(crate) const START: usize = 0;

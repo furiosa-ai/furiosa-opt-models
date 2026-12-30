@@ -104,9 +104,6 @@ where
 
 type Gate = HbmTensor<f32, m![1], m![1]>;
 
-/// Single-chip image features indexed by tile, row and feature.
-pub type Features<D, T, R, W> = HbmTensor<D, m![1], m![T, R, W]>;
-
 /// Flattened tile and row coordinates.
 #[derive(Clone, Debug)]
 pub struct PatchRows<T, R>(PhantomData<(T, R)>);

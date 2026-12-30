@@ -105,9 +105,11 @@ pub mod geometry {
     }
 
     /// Total feature width of the packed query/key/value projection.
+    #[cfg(test)]
     #[derive(Clone, Debug)]
     pub struct ProjectionWidth<const N: usize>;
 
+    #[cfg(test)]
     impl<const N: usize> AxisName for ProjectionWidth<N> {
         const NAME: Ident = Ident::new("QkvWidth");
         const SIZE: usize = N;
@@ -128,15 +130,6 @@ pub mod geometry {
 
     impl<const N: usize> AxisName for QueryGroups<N> {
         const NAME: Ident = Ident::new("Groups");
-        const SIZE: usize = N;
-    }
-
-    /// Projection rows per key/value head, including the key and value rows.
-    #[derive(Clone, Debug)]
-    pub struct HeadRows<const N: usize>;
-
-    impl<const N: usize> AxisName for HeadRows<N> {
-        const NAME: Ident = Ident::new("QkvRows");
         const SIZE: usize = N;
     }
 

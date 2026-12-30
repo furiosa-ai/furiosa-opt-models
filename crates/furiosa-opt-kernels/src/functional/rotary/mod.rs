@@ -1,17 +1,12 @@
 //! Rotary position embedding: each head's channel pairs rotated by the angles of its row's
 //! position.
 
-use crate::Module;
 use crate::functional::activation::elementwise::Flat;
 use crate::functional::activation::elementwise::cast::ConvertTo;
-use crate::functional::attention::RowGroups;
 use crate::functional::attention::full::heads::tiles;
-use crate::functional::linear::Groups;
 use crate::primitives::contramap::direct;
 use crate::primitives::hardware::layout;
-use crate::primitives::hardware::layout::{
-    BroadcastClusters as Cluster, Lanes, RowGroups as Layout,
-};
+use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::{Between, Interleave, Unzip};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
@@ -150,10 +145,6 @@ impl<Rotated: AxisName, Chips: M, Rows: AxisName> fmt::Debug for Rotation<Rotate
             .finish()
     }
 }
-
-/// Query and key head rows as attention projects them, for `Group` heads per key/value head.
-pub(crate) type HeadRows<Rows, Slice, Group, Head> =
-    Live<DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Group> }, Head]>, Rows>;
 
 /// Cosine and sine for adjacent feature pairs, in token order.
 pub type Phases<Rows, Head> = (
@@ -748,59 +739,6 @@ where
     )
 }
 
-/// Each live row's queries times the FP32 temperature of its own position, rounded to BF16 once;
-/// the keys, and so the cache, keep their values.
-pub fn scale_live_queries<Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>(
-    device: &mut Device,
-    (query, key): (HeadRows<Rows, Slice, Query, Head>, K),
-    factors: &HbmTensor<f32, Chip, m![Rows, 1 # 8]>,
-) -> (HeadRows<Rows, Slice, Query, Head>, K) {
-    type Grouped<Rows, Query, Head> = m![{ Groups<Rows> }, Query, Head];
-    let factors = contramap::<
-        DmTensor<f32, Chip, Cluster, Slice, m![{ Groups<Rows> }, 1 # 8]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, factors);
-    let rows = query
-        .value()
-        .view()
-        .relabel::<Chip, Cluster, Slice, Grouped<Rows, Query, Head>>();
-    let mut scaled: DmTensor<bf16, Chip, Cluster, Slice, Grouped<Rows, Query, Head>> =
-        DmTensor::new();
-    for group in 0..query.count::<Lanes<Rows>>() {
-        type Place<Rows, Query, Head> = m![{ Layout<Rows>::SelectedMut }, Query, Head];
-        let factor = contramap::<
-            VrfTensor<f32, Chip, Cluster, Slice, m![1 # 8]>,
-            { Transport::Direct(Tu::Sub) },
-            Packets<m![1], m![1 # 8]>,
-            _,
-        >(
-            &mut *device,
-            factors.view().tile::<Groups<Rows>, 1, m![
-                { Layout<Rows>::Selected }, 1 # 8
-            ]>(group),
-        );
-        map(
-            &mut *device,
-            Map::<
-                DmTensor<bf16, Chip, Cluster, Slice, Place<Rows, Query, Head>>,
-                Packets<m![Query, Head / 8], m![Head % 8]>,
-            >::on(|x| x.narrow().mul(&factor).widen()),
-            (
-                rows.clone().tile::<Groups<Rows>, 1, m![
-                    { Layout<Rows>::Selected }, Query, Head
-                ]>(group),
-                scaled
-                    .view_mut()
-                    .tile::<Groups<Rows>, 1, Place<Rows, Query, Head>>(group),
-            ),
-        );
-    }
-    let value = scaled.relabel();
-    (query.with(value), key)
-}
-
 /// Rows whose heads are split over slices, `Part` features each, turned by one rotation a row.
 pub(crate) fn rotate_parts<
     Head: AxisName,
@@ -950,8 +888,12 @@ where
     L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
 {
     let mut output = L::new();
-    tiles::Strips::<R, Width, Head, _, Chips, Q>(PhantomData, Rotate { rotation })
-        .forward(device, (input, &mut output));
+    tiles::sweep(
+        device,
+        &Rotate { rotation },
+        Live::<(), R>::all().with(input),
+        &mut output,
+    );
     output
 }
 
@@ -965,9 +907,11 @@ where
     L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
 {
     let (mut rotated_query, mut rotated_key) = (L::new(), L::new());
-    tiles::Strips::<R, Width, Head, _, Chips, Q>(PhantomData, Rotate { rotation }).forward(
+    tiles::sweep_both(
         device,
-        ((query, key), (&mut rotated_query, &mut rotated_key)),
+        &Rotate { rotation },
+        Live::<(), R>::all().with((query, key)),
+        (&mut rotated_query, &mut rotated_key),
     );
     (rotated_query, rotated_key)
 }

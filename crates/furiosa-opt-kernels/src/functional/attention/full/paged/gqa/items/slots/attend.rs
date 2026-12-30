@@ -1,5 +1,4 @@
 use super::*;
-use crate::Module;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Along;
@@ -20,11 +19,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         J: AxisName,
         Chips: M + 'static,
         H,
-        S,
     >(
         &self,
         context: &mut Device,
-        ((query, attended), (items, shape, pool), ((boundary, state), guests)): (
+        ((query, attended), (items, shape, pool), (boundary, guests)): (
             (
                 &HeadRows<QRows, KvHeads, Groups, Head, Chips>,
                 &mut HeadRows<ORows, KvHeads, Groups, Head, Chips>,
@@ -34,10 +32,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Shape,
                 Layer<&Blocks<KvHeads, Head, Block, D, Chips>>,
             ),
-            ((&H, &mut S), usize),
+            (&mut H, usize),
         ),
     ) where
-        H: for<'s> Module<&'s mut S, Output = ()>,
+        H: FnMut(&mut Device),
     {
         const {
             assert!(
@@ -158,7 +156,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         }
                     }
                     for _ in 0..is_last_grp {
-                        boundary.forward(&mut *context, &mut *state);
+                        boundary(&mut *context);
                     }
                     let wave = (base, (&odd, &mut even, &mut scale));
                     let rounded = if grp % 2 == 0 {
@@ -216,7 +214,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         history_into(context, base + shape.waves, &mut buf_a);
                     }
                     for _ in 0..is_last_grp {
-                        boundary.forward(&mut *context, &mut *state);
+                        boundary(&mut *context);
                     }
                     let wave = (base + rest, (&even, &mut odd, &mut scale));
                     let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
@@ -275,7 +273,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         history_into(context, base + shape.waves, &mut buf_a);
                     }
                     for _ in 0..is_last_grp {
-                        boundary.forward(&mut *context, &mut *state);
+                        boundary(&mut *context);
                     }
                     let wave = (base + rest, (&odd, &mut even, &mut scale));
                     let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
@@ -302,7 +300,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         (&mut even, &mut odd, &mut scale),
                     );
                     for _ in 0..guests {
-                        boundary.forward(&mut *context, &mut *state);
+                        boundary(&mut *context);
                     }
                     let wave = (base + rest, (&odd, &mut even, &mut scale));
                     let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(

@@ -20,7 +20,6 @@ use super::{
     Scattered, Score, Scores, Seen, Slices, Span, Tail, TailRows, Tokens, Top, Unit, Visible,
     Weights, Whole, absorb, accumulate, average, calculate, clear, decay, keep, maximum, transpose,
 };
-use crate::Module;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::direct;
 use crate::primitives::hardware::ve::{Packets, Turned};
@@ -109,32 +108,22 @@ impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Scattered<'_, Spans
 }
 
 impl<
-    R: AxisName,
     Spans: AxisName,
     Pairs: AxisName,
     V: Visibility<Spans, Chips>,
     Chips: M,
     const SCALE: usize,
     const HALF: bool,
->
-    Module<(
-        &Queries<R, Pairs, Chips>,
-        &mut Queries<R, Pairs, Chips>,
-        Live<(), R>,
-    )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
+> Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
 {
     /// softmax(scale * QKᵀ)V of every row of `query` over the visible keys of the first `spans` spans,
     /// a 4,096-row tile at a time; a tile's first unit lands and scores under the previous tile's last.
-    type Output = ();
-
-    fn forward(
+    fn run<R: AxisName>(
         &self,
         device: &mut Device,
-        (query, output, interval): (
-            &Queries<R, Pairs, Chips>,
-            &mut Queries<R, Pairs, Chips>,
-            Live<(), R>,
-        ),
+        query: &Queries<R, Pairs, Chips>,
+        output: &mut Queries<R, Pairs, Chips>,
+        interval: Live<(), R>,
     ) {
         let (key, value, visible) = (self.key, self.value, self.visible);
         const {
@@ -163,8 +152,7 @@ impl<
             .view_mut()
             .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, Span % 64]>(Head::SIZE)
             .memset(const { bf16::from_f32(1.0) }, &mut device.sub);
-        let landed = Landing::<Whole>(core::marker::PhantomData)
-            .forward(device, ((query, key, value), start, 0));
+        let landed = land::<Whole, _, _, _, _>(device, (query, key, value), start, 0);
         let mut ready = {
             let Landed {
                 rows,
@@ -174,7 +162,7 @@ impl<
                 values,
             } = landed;
             let scored = {
-                let score = LoadScore.forward::<{ Tu::Main }, _>(device, keys);
+                let score = load_score::<{ Tu::Main }, _>(device, keys);
                 calculate(device, score, &rows)
             };
             {
@@ -194,42 +182,35 @@ impl<
             #[unroll]
             for pair in 0..pairs {
                 let wraps = (pair + 1) / pairs;
-                ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+                ready = self.unit::<Whole>(
                     device,
-                    (
-                        (ready, &mut transposed),
-                        (pair, |device: &mut Device| {
-                            Landing::<Whole>(core::marker::PhantomData).forward(
-                                device,
-                                (
-                                    (query, key, value),
-                                    from + (next - from) * wraps,
-                                    (pair + 1) % pairs,
-                                ),
-                            )
-                        }),
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            Whole::store(device, attended, (&mut *output, from), pair)
-                        },
-                    ),
+                    (ready, &mut transposed),
+                    (pair, |device: &mut Device| {
+                        land::<Whole, _, _, _, _>(
+                            device,
+                            (query, key, value),
+                            from + (next - from) * wraps,
+                            (pair + 1) % pairs,
+                        )
+                    }),
+                    |device: &mut Device, attended: &Attended<Chips>| {
+                        Whole::store(device, attended, (&mut *output, from), pair)
+                    },
                 );
             }
         }
         let from = first_row(tiles - 1);
         #[unroll]
         for pair in 0..pairs - 1 {
-            ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+            ready = self.unit::<Whole>(
                 device,
-                (
-                    (ready, &mut transposed),
-                    (pair, |device: &mut Device| {
-                        Landing::<Whole>(core::marker::PhantomData)
-                            .forward(device, ((query, key, value), from, pair + 1))
-                    }),
-                    |device: &mut Device, attended: &Attended<Chips>| {
-                        Whole::store(device, attended, (&mut *output, from), pair)
-                    },
-                ),
+                (ready, &mut transposed),
+                (pair, |device: &mut Device| {
+                    land::<Whole, _, _, _, _>(device, (query, key, value), from, pair + 1)
+                }),
+                |device: &mut Device, attended: &Attended<Chips>| {
+                    Whole::store(device, attended, (&mut *output, from), pair)
+                },
             );
         }
         let last = pairs - 1;
@@ -238,46 +219,37 @@ impl<
         };
         if tail {
             let at = start + rows - TailRows::SIZE;
-            ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+            ready = self.unit::<Whole>(
                 device,
-                (
-                    (ready, &mut transposed),
-                    (last, |device: &mut Device| {
-                        Landing::<Tail>(core::marker::PhantomData)
-                            .forward(device, ((query, key, value), at, 0))
-                    }),
-                    store_last,
-                ),
+                (ready, &mut transposed),
+                (last, |device: &mut Device| {
+                    land::<Tail, _, _, _, _>(device, (query, key, value), at, 0)
+                }),
+                store_last,
             );
             let units = const { Pairs::SIZE.div_ceil(<Tail as Unit<Pairs>>::PAIRS) };
             #[unroll]
             for unit in 0..units {
                 let next = (unit + 1).min(units - 1);
-                ready = UnitSweep::<Tail, _>(core::marker::PhantomData, self).forward(
+                ready = self.unit::<Tail>(
                     device,
-                    (
-                        (ready, &mut transposed),
-                        (unit, |device: &mut Device| {
-                            Landing::<Tail>(core::marker::PhantomData)
-                                .forward(device, ((query, key, value), at, next))
-                        }),
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            Tail::store(device, attended, (&mut *output, at), unit)
-                        },
-                    ),
+                    (ready, &mut transposed),
+                    (unit, |device: &mut Device| {
+                        land::<Tail, _, _, _, _>(device, (query, key, value), at, next)
+                    }),
+                    |device: &mut Device, attended: &Attended<Chips>| {
+                        Tail::store(device, attended, (&mut *output, at), unit)
+                    },
                 );
             }
         } else {
-            ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+            ready = self.unit::<Whole>(
                 device,
-                (
-                    (ready, &mut transposed),
-                    (last, |device: &mut Device| {
-                        Landing::<Whole>(core::marker::PhantomData)
-                            .forward(device, ((query, key, value), from, last))
-                    }),
-                    store_last,
-                ),
+                (ready, &mut transposed),
+                (last, |device: &mut Device| {
+                    land::<Whole, _, _, _, _>(device, (query, key, value), from, last)
+                }),
+                store_last,
             );
         }
         drop(ready);
@@ -302,8 +274,6 @@ struct Sweep<
     live: usize,
 }
 
-struct UnitSweep<'a, U, S>(core::marker::PhantomData<U>, &'a S);
-
 impl<
     Spans: AxisName,
     Pairs: AxisName,
@@ -311,26 +281,18 @@ impl<
     Chips: M,
     const SCALE: usize,
     const HALF: bool,
-    U: Unit<Pairs>,
-    F: FnOnce(&mut Device) -> Landed<Chips>,
-    S: FnOnce(&mut Device, &Attended<Chips>),
-> Module<((Ready<Chips>, &mut Transposed<Chips>), (usize, F), S)>
-    for UnitSweep<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
+> Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
 {
-    type Output = Ready<Chips>;
-
     /// Unit `unit` of kind `U` from `ready`: its last span runs while `following` lands the next
     /// unit and Main scores that unit's first span; `store` takes the rows, the next unit returns.
-    fn forward(
+    fn unit<U: Unit<Pairs>>(
         &self,
         device: &mut Device,
-        ((ready, transposed), (unit, following), store): (
-            (Ready<Chips>, &mut Transposed<Chips>),
-            (usize, F),
-            S,
-        ),
+        (ready, transposed): (Ready<Chips>, &mut Transposed<Chips>),
+        (unit, following): (usize, impl FnOnce(&mut Device) -> Landed<Chips>),
+        store: impl FnOnce(&mut Device, &Attended<Chips>),
     ) -> Ready<Chips> {
-        let (key, value, visible, live) = (self.1.key, self.1.value, self.1.visible, self.1.live);
+        let (key, value, visible, live) = (self.key, self.value, self.visible, self.live);
         let scale = const { f32::from_bits(SCALE as u32) };
         let Ready {
             rows,
@@ -338,7 +300,7 @@ impl<
             later,
             values,
         } = ready;
-        let score = LoadScore.forward::<{ Tu::Main }, _>(device, later);
+        let score = load_score::<{ Tu::Main }, _>(device, later);
         let mut held = Peak::<Chips>::new();
         held.view_mut().memset(START, &mut device.sub);
         let previous = maximum(device, &held);
@@ -362,8 +324,7 @@ impl<
             let keys = U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, span);
             U::to_dm::<_, _, Span, 64, { Span::SIZE }>(device, value, (unit, span), &mut values);
             let staged = (visible, step + 1, &mut *transposed);
-            self.1
-                .forward(device, (trip, (&rows, staged), (keys, values)))
+            self.trip(device, trip, (&rows, staged), (keys, values))
         };
         for pair in 0..trips / 2 {
             let (first, read) = run(device, trip, Key::new(), 2 * pair);
@@ -374,8 +335,7 @@ impl<
             trip = last.copied(device);
         }
         if const { HALF } {
-            return half::Finish::<U, _>(core::marker::PhantomData, self.1)
-                .forward(device, ((trip, rows, transposed), (unit, following), store));
+            return self.half::<U>(device, (trip, rows, transposed), (unit, following), store);
         }
         let landed = (
             U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, live - 1),
@@ -390,9 +350,11 @@ impl<
                 softmax,
             },
             _,
-        ) = self.1.forward(
+        ) = self.trip(
             &mut *device,
-            (trip, (&rows, (visible, live - 2, &mut *transposed)), landed),
+            trip,
+            (&rows, (visible, live - 2, &mut *transposed)),
+            landed,
         );
         let following = following(device);
         let top = raise(device, &scored, previous, scale);
@@ -420,7 +382,7 @@ impl<
         } = following;
         let top = raise(device, &scored, previous, scale);
         let next = {
-            let score = LoadScore.forward::<{ Tu::Main }, _>(device, keys);
+            let score = load_score::<{ Tu::Main }, _>(device, keys);
             calculate(device, score, &rows)
         };
         let (weights, softmax) = weigh(device, softmax, (scored, top), scale);
@@ -468,51 +430,33 @@ struct Landed<Chips: M> {
     values: Key<Chips>,
 }
 
-struct Landing<U>(core::marker::PhantomData<U>);
-
-impl<Chips: M, U: Unit<Pairs>, Q: AxisName, Spans: AxisName, Pairs: AxisName>
-    Module<(
-        (
-            &Queries<Q, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
+/// Unit `unit` of the query rows from row `from`, its queries and its first two spans in flight.
+fn land<U: Unit<Pairs>, Chips: M, Q: AxisName, Spans: AxisName, Pairs: AxisName>(
+    device: &mut Device,
+    (query, key, value): (
+        &Queries<Q, Pairs, Chips>,
+        &Tokens<Spans, Pairs, Chips>,
+        &Tokens<Spans, Pairs, Chips>,
+    ),
+    from: usize,
+    unit: usize,
+) -> Landed<Chips> {
+    Landed {
+        rows: U::queries(device, query, from, unit),
+        keys: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, 0),
+        first: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, 0),
+        later: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+            device,
+            key,
+            unit,
+            1.min(Spans::SIZE - 1),
         ),
-        usize,
-        usize,
-    )> for Landing<U>
-{
-    type Output = Landed<Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((query, key, value), from, unit): (
-            (
-                &Queries<Q, Pairs, Chips>,
-                &Tokens<Spans, Pairs, Chips>,
-                &Tokens<Spans, Pairs, Chips>,
-            ),
-            usize,
-            usize,
+        values: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+            device,
+            value,
+            unit,
+            1.min(Spans::SIZE - 1),
         ),
-    ) -> Landed<Chips> {
-        Landed {
-            rows: U::queries(device, query, from, unit),
-            keys: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, 0),
-            first: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, 0),
-            later: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                device,
-                key,
-                unit,
-                1.min(Spans::SIZE - 1),
-            ),
-            values: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                device,
-                value,
-                unit,
-                1.min(Spans::SIZE - 1),
-            ),
-        }
     }
 }
 
@@ -557,8 +501,6 @@ impl<Chips: M> Trip<Chips> {
     }
 }
 
-/// Trip `c`: span c + 1's scores, span c's values weighed into the sum and handed back; `landed`
-/// holds span c + 2's keys and values, `staged` the buffers span c + 1 transposes into.
 impl<
     Spans: AxisName,
     Pairs: AxisName,
@@ -566,24 +508,17 @@ impl<
     Chips: M,
     const SCALE: usize,
     const HALF: bool,
->
-    Module<(
-        Trip<Chips>,
-        (&Query<Chips>, (&V, usize, &mut Transposed<Chips>)),
-        (Key<Chips>, Key<Chips>),
-    )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
+> Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
 {
-    type Output = (Trip<Chips>, Key<Chips>);
-
-    fn forward(
+    /// Trip `c`: span c + 1's scores, span c's values weighed into the sum and handed back; the last
+    /// operand holds span c + 2's keys and values, `staged` the buffers span c + 1 transposes into.
+    fn trip(
         &self,
         device: &mut Device,
-        (trip, (rows, staged), (next_keys, next_values)): (
-            Trip<Chips>,
-            (&Query<Chips>, (&V, usize, &mut Transposed<Chips>)),
-            (Key<Chips>, Key<Chips>),
-        ),
-    ) -> Self::Output {
+        trip: Trip<Chips>,
+        (rows, staged): (&Query<Chips>, (&V, usize, &mut Transposed<Chips>)),
+        (next_keys, next_values): (Key<Chips>, Key<Chips>),
+    ) -> (Trip<Chips>, Key<Chips>) {
         let Trip {
             score,
             scored,
@@ -602,7 +537,7 @@ impl<
         visible.stage(device, &values, span, transposed);
         let (softmax, previous, _sum) = absorb(device, softmax, product);
         let results = Trip {
-            score: LoadScore.forward::<{ Tu::Main }, _>(device, next_keys),
+            score: load_score::<{ Tu::Main }, _>(device, next_keys),
             scored: next,
             previous,
             values: next_values,
@@ -612,20 +547,16 @@ impl<
     }
 }
 
-struct LoadScore;
-
-impl LoadScore {
-    /// `key` into the register file by `T`: a load by Main holds Sub too, while Sub can load under a
-    /// running product.
-    fn forward<const T: Tu, Chips: M>(&self, device: &mut Device, key: Key<Chips>) -> Score<Chips> {
-        Score(direct::<
-            T,
-            KeyRegister<Chips>,
-            Packets<m![Span % 8, Span % 64 / 16, Head / 16, Span % 16 / 8], m![Head % 16]>,
-            _,
-            _,
-        >(device, key.view()))
-    }
+/// `key` into the register file by `T`: a load by Main holds Sub too, while Sub can load under a
+/// running product.
+fn load_score<const T: Tu, Chips: M>(device: &mut Device, key: Key<Chips>) -> Score<Chips> {
+    Score(direct::<
+        T,
+        KeyRegister<Chips>,
+        Packets<m![Span % 8, Span % 64 / 16, Head / 16, Span % 16 / 8], m![Head % 16]>,
+        _,
+        _,
+    >(device, key.view()))
 }
 
 /// Bidirectional attention of the live query rows in one pass over the keys `visible` admits.
@@ -667,7 +598,7 @@ pub(crate) fn single_pass<
             visible,
             live,
         }
-        .forward(device, (query, &mut output, interval));
+        .run(device, query, &mut output, interval);
     } else {
         Sweep::<_, _, _, _, BITS, false> {
             key,
@@ -675,7 +606,7 @@ pub(crate) fn single_pass<
             visible,
             live,
         }
-        .forward(device, (query, &mut output, interval));
+        .run(device, query, &mut output, interval);
     }
     interval.with(output)
 }

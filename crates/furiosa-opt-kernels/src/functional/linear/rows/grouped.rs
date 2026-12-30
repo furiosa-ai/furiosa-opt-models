@@ -9,13 +9,12 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::live::{Projection, Slab};
+use super::live::Slab;
 use super::{
     B, Blocked, Bs, Chunked, Cluster, Hr, KeptOutputs, Ks, Np, PassOutputs, Result, Rows, Sink,
     Weight,
 };
-use super::{InDm, Offset, Parts, Pass, Passes, Register, Rounding, Source};
-use crate::Module;
+use super::{InDm, Offset, Passes, Register, Rounding, Source};
 use crate::functional::linear::grouped::Layout;
 use crate::primitives::{Transport, contramap};
 
@@ -100,184 +99,44 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     }
 }
 
-impl<'s, 't, 'w, I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T> Module<(&'s S, &'t mut T)>
-    for Projection<'_, I, O, R, Chips, Bias, Out, Packed<'w, I, O, Chips>>
-where
+/// `rows` projected by the packed `weight`, block by block, into the rows of `output`.
+pub(crate) fn project<I, O, R, Chips, Out, SourceOrder, SinkOrder, S, T>(
+    device: &mut Device,
+    weight: &Packed<'_, I, O, Chips>,
+    rows: &S,
+    output: &mut T,
+) where
     I: AxisName,
     O: AxisName,
     R: AxisName,
     Chips: M,
-    Bias: Offset<I, O, R, Chips>,
     Out: Rounding,
     SourceOrder: M,
     SinkOrder: M,
     S: Source<I, O, R, Chips, Order = SourceOrder>,
     T: Sink<Out, I, O, R, Chips, Order = SinkOrder>,
 {
-    type Output = ();
-
-    fn forward(&self, device: &mut Device, (rows, output): (&'s S, &'t mut T)) {
-        for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-            Pass::<_, Out, SinkOrder>(self, PhantomData).forward(
-                device,
-                (
-                    pass,
-                    rows,
-                    |device: &mut Device, kept: &Result<Out, I, O, R, Chips, SinkOrder>, block| {
-                        output.store(device, kept, (block, pass))
-                    },
-                ),
-            );
-        }
-    }
-}
-
-impl<'i, 'o, 'w, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
-    Module<(
-        &'i HbmTensor<bf16, Chips, m![R, I]>,
-        (
-            &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-            &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-            &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-        ),
-    )> for Projection<'_, I, O, R, Chips, (), bf16, Packed<'w, I, O, Chips>>
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, (first, second, third)): (
-            &'i HbmTensor<bf16, Chips, m![R, I]>,
-            (
-                &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-                &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-                &'o mut HbmTensor<bf16, Chips, m![R, W]>,
-            ),
-        ),
-    ) {
-        const { assert!(O::SIZE == 3 * W::SIZE) };
-        if const {
-            <Passes<I, O, R> as AxisName>::SIZE == 3
-                && <PassOutputs<I, O, R> as AxisName>::SIZE == W::SIZE
-        } {
-            let store_part = |device: &mut Device,
-                              kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                              output: &mut HbmTensor<bf16, Chips, m![R, W]>,
-                              block: usize| {
-                let blocked = output
-                    .view_mut()
-                    .relabel::<Chips, m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })]>();
-                let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
-                    { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
-                ]>(block);
-                contramap::<_, { Transport::Tdma }, (), _>(device, (kept.view(), tile));
+    for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
+        let mut store =
+            |device: &mut Device, kept: &Result<Out, I, O, R, Chips, SinkOrder>, block: usize| {
+                output.store(device, kept, (block, pass))
             };
-            Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
-                device,
-                (
-                    0,
-                    input,
-                    |device: &mut Device,
-                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                     block| store_part(device, kept, first, block),
-                ),
-            );
-            Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
-                device,
-                (
-                    1,
-                    input,
-                    |device: &mut Device,
-                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                     block| store_part(device, kept, second, block),
-                ),
-            );
-            Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
-                device,
-                (
-                    2,
-                    input,
-                    |device: &mut Device,
-                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-                     block| store_part(device, kept, third, block),
-                ),
-            );
-        } else {
-            let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
-            self.forward(&mut *device, (input, &mut joint));
-            let parts = joint.view().relabel::<Chips, m![R, Parts, W]>();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(0),
-                    first.view_mut(),
-                ),
-            );
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(1),
-                    second.view_mut(),
-                ),
-            );
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(2),
-                    third.view_mut(),
-                ),
-            );
-        }
-    }
-}
-
-impl<
-    's,
-    'w,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    Bias: Offset<I, O, R, Chips>,
-    Scalar,
-    D,
-    SourceOrder,
-    SinkOrder,
-    S,
-    Store,
-> Module<(usize, &'s S, Store)>
-    for Pass<
-        '_,
-        Projection<'_, I, O, R, Chips, Bias, Scalar, Packed<'w, I, O, Chips>>,
-        D,
-        SinkOrder,
-    >
-where
-    D: Rounding,
-    SourceOrder: M,
-    SinkOrder: M,
-    S: Source<I, O, R, Chips, Order = SourceOrder>,
-    Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
-{
-    type Output = ();
-
-    fn forward(&self, device: &mut Device, (pass, rows, mut store): (usize, &'s S, Store)) {
         let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
         let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
         rows.to_dm(device, 0, &mut first);
-        let slab = self.0.weight.slab(device, pass);
+        let slab = weight.slab(device, pass);
         if const { <Bs<R> as M>::SIZE > 1 } {
             rows.to_dm(device, 1, &mut second);
         }
-        let offsets = self.0.bias.pass(device, pass);
         let (_, (last, block)) = trips(
             device,
             (rows, |block| block, PhantomData::<Bs<R>>),
             (first, second),
             (),
             |_: &mut Device, _, _: &mut InDm<I, O, R, Chips, SourceOrder>| {},
-            |device, register, kept| Bias::contract(device, (&slab, &offsets), register, kept),
+            |device, register, kept| {
+                <() as Offset<I, O, R, Chips>>::contract(device, (&slab, &()), register, kept)
+            },
             &mut store,
         );
         store(device, &last, block);

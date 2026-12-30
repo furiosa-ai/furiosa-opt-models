@@ -1,6 +1,5 @@
 use super::Scoring;
 use super::chunks::{Cache, Chunks, Epoch, Query, Record, Run, Runs, SlotTable};
-use crate::Module;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
@@ -903,7 +902,6 @@ pub(super) fn attend<
     Sequences: AxisName,
     W: AxisName,
     H,
-    S,
 >(
     context: &mut Device,
     (input, epoch): (
@@ -912,9 +910,9 @@ pub(super) fn attend<
     ),
     pool: Layer<&Blocks<KvHeads, Head>>,
     output: &mut Output<KvHeads, Groups, Head, All>,
-    ((boundary, state), keeps): ((&H, &mut S), usize),
+    (boundary, keeps): (&mut H, usize),
 ) where
-    H: for<'s> Module<&'s mut S, Output = ()>,
+    H: FnMut(&mut Device),
 {
     let runs = epoch.runs();
     let mut last_key = CachePanel::<KvHeads, Head>::new();
@@ -945,7 +943,7 @@ pub(super) fn attend<
             &input,
             (pool, &mut *output),
             (committed, epoch.record::<TilePair>(r)),
-            ((boundary, &mut *state), keeps),
+            (&mut *boundary, keeps),
         );
     }
     // A chunk holds two groups, or one and its remainder tiles, so the block before any of them
@@ -953,24 +951,24 @@ pub(super) fn attend<
     const _: () = assert!(Query::SIZE <= 2 * TileGroup::SIZE * Rows::SIZE);
     let mut kept: Kept<KvHeads, Head> = (DmTensor::new(), DmTensor::new());
     for r in 0..runs.records::<TileGroup>() {
-        grouped::<TileGroup, _, _, _, _, _, _, _>(
+        grouped::<TileGroup, _, _, _, _, _, _>(
             context,
             &input,
             (pool, &mut *output),
             committed,
             epoch.record::<TileGroup>(r),
-            ((boundary, &mut *state), keeps),
+            (&mut *boundary, keeps),
             (&mut kept, r * TileGroup::SIZE),
         );
     }
     for r in 0..runs.records::<SingleTile>() {
-        grouped::<SingleTile, _, _, _, _, _, _, _>(
+        grouped::<SingleTile, _, _, _, _, _, _>(
             context,
             &input,
             (pool, &mut *output),
             committed,
             epoch.record::<SingleTile>(r),
-            ((boundary, &mut *state), keeps),
+            (&mut *boundary, keeps),
             (&mut kept, TileGroup::SIZE + r),
         );
     }
@@ -986,7 +984,6 @@ fn grouped<
     All: AxisName,
     W: AxisName,
     H,
-    S,
 >(
     context: &mut Device,
     input: &Input<'_, KvHeads, Groups, Head, All, W>,
@@ -996,10 +993,10 @@ fn grouped<
     ),
     (runs, last): Committed<'_, KvHeads, Head, W>,
     record: Record,
-    boundary: ((&H, &mut S), usize),
+    boundary: (&mut H, usize),
     (kept, slot): (&mut Kept<KvHeads, Head>, usize),
 ) where
-    H: for<'s> Module<&'s mut S, Output = ()>,
+    H: FnMut(&mut Device),
 {
     let first = record.first();
     let mut source = Load::<_, _, _, _, _, T::Fresh> {
@@ -1016,7 +1013,7 @@ fn grouped<
     let mut carry = state::Carry::<KvHeads, Groups, Head, T>::new();
     let mut running = state::Running::<KvHeads, Groups, T>::new();
     let (boundary, keeps) = boundary;
-    causal_block::<_, _, _, T, _, _, _, _>(
+    causal_block::<_, _, _, T, _, _, _>(
         context,
         input,
         (key, &mut source),
@@ -1105,7 +1102,6 @@ fn attend_pairs<
     All: AxisName,
     W: AxisName,
     H,
-    S,
 >(
     context: &mut Device,
     input: &Input<'_, KvHeads, Groups, Head, All, W>,
@@ -1114,16 +1110,16 @@ fn attend_pairs<
         &mut Output<KvHeads, Groups, Head, All>,
     ),
     ((runs, last), record): (Committed<'_, KvHeads, Head, W>, Record),
-    (boundary, keeps): ((&H, &mut S), usize),
+    (boundary, keeps): (&mut H, usize),
 ) where
-    H: for<'s> Module<&'s mut S, Output = ()>,
+    H: FnMut(&mut Device),
 {
     let row = input.start + record.first() * 128;
     let (queries, mut carry, mut running) =
         wide_causal::attend_pair_fresh(&mut *context, input, row, record);
     for _ in 0..keeps {
         for _ in 0..record.guest() {
-            Module::forward(boundary.0, &mut *context, &mut *boundary.1);
+            boundary(&mut *context);
         }
     }
     for _ in 0..runs.early().count() {
@@ -1467,7 +1463,7 @@ mod tests {
                 entry: 0,
             },
             output,
-            ((&super::super::Idle, &mut ()), 0),
+            (&mut |_: &mut Device| {}, 0),
         );
     }
 

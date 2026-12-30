@@ -5,10 +5,10 @@ use std::{fmt, io};
 
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
 use super::{Arrays, Scoring};
+use crate::Error;
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::scalar::Value;
-use crate::{Error, Module};
 pub(crate) use append::Causal;
 
 axes![Query = 1024];
@@ -622,11 +622,11 @@ impl Run {
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     /// Attends the `live` sequences of `invocation`, each from its start row of the batch `All`; with
-    /// `keeps` 1 the first record of the first runs `boundary` on its state under its causal block.
-    pub(crate) fn chunks<All: AxisName, Sequences: AxisName, W: AxisName, H, S>(
+    /// `keeps` 1 the first record of the first runs `boundary` under its causal block.
+    pub(crate) fn chunks<All: AxisName, Sequences: AxisName, W: AxisName, H>(
         &self,
         context: &mut Device,
-        ((query, key, value), (invocation, live), pool, attended, ((boundary, state), keeps)): (
+        ((query, key, value), (invocation, live), pool, attended, (boundary, keeps)): (
             (
                 &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
                 &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
@@ -635,10 +635,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             (&Invocation<Sequences, W>, usize),
             Layer<&Blocks<KvHeads, Head>>,
             &mut append::Output<KvHeads, Groups, Head, All>,
-            ((&H, &mut S), usize),
+            (&mut H, usize),
         ),
     ) where
-        H: for<'s> Module<&'s mut S, Output = ()>,
+        H: FnMut(&mut Device),
     {
         for sequence in 0..live {
             // SAFETY: each alias reads one immutable metadata element; the host bounds all counts.
@@ -690,7 +690,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 ),
                 pool,
                 &mut *attended,
-                ((boundary, &mut *state), keeps),
+                (&mut *boundary, keeps),
             );
         }
     }

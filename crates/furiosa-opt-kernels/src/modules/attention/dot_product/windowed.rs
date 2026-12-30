@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::attention::gqa::paged::{Pages, Query, Read};
-use crate::functional::attention::gqa::{Attended, Chunk, History, Paged, Pass, TileRows, paged};
+use crate::functional::attention::gqa::{Attended, History, Paged, Source, paged};
 use crate::functional::attention::{Strategy, gqa};
 use crate::functional::{F32, attention};
 use crate::modules::attention::dot_product::Attention;
@@ -25,24 +25,21 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     Windows: AxisName,
-    Source,
+    S,
     const SCALE: usize,
-> Module<History<'a, Rows, KvHeads, Groups, Head, Windows, Source>>
+> Module<History<'a, Rows, KvHeads, Groups, Head, Windows, S>>
     for Windowed<KvHeads, Groups, Head, SCALE>
 where
-    Source: Module<usize, Output = Chunk<Rows, KvHeads, Head>>
-        + Module<(usize, Pass<32>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 32>>>
-        + Module<(usize, Pass<16>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 16>>>
-        + Module<(usize, Pass<8>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 8>>>,
+    S: Source<Rows, KvHeads, Head>,
 {
     type Output = Attended<Rows, KvHeads, Groups, Head>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: History<'a, Rows, KvHeads, Groups, Head, Windows, Source>,
+        input: History<'a, Rows, KvHeads, Groups, Head, Windows, S>,
     ) -> Self::Output {
-        gqa::attend_history::<Rows, KvHeads, Groups, Head, Windows, Source, SCALE>(device, input)
+        gqa::attend_history::<Rows, KvHeads, Groups, Head, Windows, S, SCALE>(device, input)
     }
 }
 

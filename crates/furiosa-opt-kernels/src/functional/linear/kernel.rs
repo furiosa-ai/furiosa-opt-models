@@ -1,6 +1,5 @@
 use super::tiling;
 use super::tiling::{BAND, Routing};
-use crate::Module;
 use crate::functional::linear::{Groups, Matrix};
 use crate::functional::normalization;
 use crate::functional::normalization::Part;
@@ -382,12 +381,9 @@ impl<'v, X: M, ViewElements: M> Source for HbmTensorView<'v, bf16, X, ViewElemen
     }
 }
 
-impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M, B: AxisName> Module<(usize, PhantomData<B>)>
-    for Staged<In, Out, Rows, X>
-{
-    type Output = Lanes<In, Out, Rows, B, X>;
-
-    fn forward(&self, device: &mut Device, (at, _): (usize, PhantomData<B>)) -> Self::Output {
+impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X> {
+    /// Batch `at` of `B` rows in the register file.
+    fn lanes<B: AxisName>(&self, device: &mut Device, at: usize) -> Lanes<In, Out, Rows, B, X> {
         match self {
             Self::Replicated(input) => contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(device, input
                     .view()
@@ -798,7 +794,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     ) {
         #[unroll]
         for at in 0..<m![Rows / ({ Symbol<B> })] as M>::SIZE {
-            let lanes = rows.forward(&mut *device, (at, PhantomData::<B>));
+            let lanes = rows.lanes::<B>(&mut *device, at);
             epilogue.store(device, (weight, &lanes), result, (slab, at));
         }
     }
@@ -1152,7 +1148,7 @@ where
     for slab in 0..<Passes<In, Out> as M>::SIZE {
         let weight = weight.tile::<Contraction<In, Out>>(device, slab);
         for group in 0..live.count::<layout::Lanes<Rows>>() {
-            let lanes = rows.forward(&mut *device, (group, PhantomData::<layout::Lanes<Rows>>));
+            let lanes = rows.lanes::<layout::Lanes<Rows>>(&mut *device, group);
             Rounded.store(&mut *device, (&weight, &lanes), &mut result, (slab, group));
         }
     }
@@ -1354,6 +1350,7 @@ const fn transposes<In: AxisName, Out: AxisName, Rows: AxisName>() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::normalization::tests::random;
     use crate::modules::linear::Affine;
     use crate::tensor::live::tests::count;

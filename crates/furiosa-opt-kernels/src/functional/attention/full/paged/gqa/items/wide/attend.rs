@@ -1,5 +1,4 @@
 use super::*;
-use crate::Module;
 use crate::functional::embedding::gather::gather_prefix;
 use crate::primitives::{Keyed, Transport, ZipWith, contramap, flat_map, zip_with};
 use crate::tensor::cache::Block;
@@ -15,11 +14,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         Kv: attend::ItemKvScalar,
         Time: AxisName,
         H,
-        S,
     >(
         &self,
         context: &mut Device,
-        ((query, attended), (items, shape, pool), ((boundary, state), guests)): (
+        ((query, attended), (items, shape, pool), (boundary, guests)): (
             (
                 &HeadRows<QRows, KvHeads, Groups, Head, Chips>,
                 &mut HeadRows<ORows, KvHeads, Groups, Head, Chips>,
@@ -29,10 +27,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Shape,
                 Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
             ),
-            ((&H, &mut S), usize),
+            (&mut H, usize),
         ),
     ) where
-        H: for<'s> Module<&'s mut S, Output = ()>,
+        H: FnMut(&mut Device),
     {
         // Wave `wave`'s history, in flight.
         let history = |context: &mut Device, wave: usize| -> Self::WideInDm<Kv, Chips, Time> {
@@ -250,14 +248,14 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     let other = history(context, rest);
                     let _ = chain(context, &queries, &in_dm, (rest - 1, &mut rounded));
                     for _ in 0..guests {
-                        boundary.forward(&mut *context, &mut *state);
+                        boundary(&mut *context);
                     }
                     let _ = chain(context, &queries, &other, (rest, &mut rounded));
                     store(context, rest / 2, &rounded, attended.view_mut());
                 }
                 for _ in 0..1 - rest % 2 {
                     for _ in 0..guests {
-                        boundary.forward(&mut *context, &mut *state);
+                        boundary(&mut *context);
                     }
                     let _ = chain(context, &queries, &in_dm, (rest, &mut rounded));
                     store(context, rest / 2, &rounded, attended.view_mut());
@@ -280,7 +278,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     let first = chain(context, &queries, &in_dm, (rest - 1, &mut rounded));
                     keep(context, rest - 1, first, &mut kept);
                     for _ in 0..guests {
-                        boundary.forward(&mut *context, &mut *state);
+                        boundary(&mut *context);
                     }
                     let second = chain(context, &queries, &other, (rest, &mut rounded));
                     store(context, rest / 2, &rounded, attended.view_mut());
@@ -290,7 +288,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 // sinks.
                 for _ in 0..1 - rest % 2 {
                     for _ in 0..guests {
-                        boundary.forward(&mut *context, &mut *state);
+                        boundary(&mut *context);
                     }
                     let only = chain(context, &queries, &in_dm, (rest, &mut rounded));
                     store(context, rest / 2, &rounded, attended.view_mut());

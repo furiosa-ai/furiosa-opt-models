@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::attention;
 use crate::functional::attention::full::paged;
-use crate::functional::attention::full::paged::{Cache, Context, Idle, Retained, Rows};
+use crate::functional::attention::full::paged::{Cache, Context, Retained, Rows};
 use crate::functional::attention::gqa::Attended;
 use crate::modules::attention::dot_product::Attention;
 use crate::tensor::Chip;
@@ -23,17 +23,16 @@ impl<
     W: AxisName,
     L: AxisName,
     H,
-    G,
 >
     Module<(
         &Rows<Reach, Heads, Groups, Head>,
         &Retained<'_, Reach, Heads, Head>,
         &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-        (&H, &mut G),
+        &mut H,
         &mut Rows<Reach, Heads, Groups, Head>,
     )> for Attention<PhantomData<(Heads, Groups, Head)>, Scale>
 where
-    H: for<'g> Module<&'g mut G, Output = ()>,
+    H: FnMut(&mut Device),
 {
     type Output = ();
 
@@ -44,7 +43,7 @@ where
             &Rows<Reach, Heads, Groups, Head>,
             &Retained<'_, Reach, Heads, Head>,
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-            (&H, &mut G),
+            &mut H,
             &mut Rows<Reach, Heads, Groups, Head>,
         ),
     ) {
@@ -94,7 +93,13 @@ impl<
         let mut attended = Rows::new();
         self.forward(
             context,
-            (query, &history, work, (&Idle, &mut ()), &mut attended),
+            (
+                query,
+                &history,
+                work,
+                &mut |_: &mut Device| {},
+                &mut attended,
+            ),
         );
         attended
     }

@@ -11,7 +11,6 @@
 
 pub(super) use super::wide::{Column, ColumnSlices};
 use super::*;
-use crate::Module;
 use crate::functional::attention::table::FIELDS;
 use crate::tensor::cache::Block;
 use std::{io, iter};
@@ -157,7 +156,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     );
 }
 
-pub(crate) type Input<'a, KvHeads, Groups, Head, Waves, QRows, ORows, D, H, S, Chips> = (
+pub(crate) type Input<'a, KvHeads, Groups, Head, Waves, QRows, ORows, D, H, Chips> = (
     (
         &'a HeadRows<QRows, KvHeads, Groups, Head, Chips>,
         &'a mut HeadRows<ORows, KvHeads, Groups, Head, Chips>,
@@ -167,7 +166,7 @@ pub(crate) type Input<'a, KvHeads, Groups, Head, Waves, QRows, ORows, D, H, S, C
         <D as Records>::Shape,
         Layer<&'a Blocks<KvHeads, Head, Block, D, Chips>>,
     ),
-    ((&'a H, &'a mut S), usize),
+    (&'a mut H, usize),
 );
 
 /// Cache record scalar selecting whether launches may use the slot domain (8-bit records) or
@@ -196,10 +195,10 @@ pub(crate) trait Records: ItemKvScalar {
 
     fn last(wide: usize, slots: Self::Shape) -> [usize; 2];
 
-    fn attend<KvHeads, Groups, Head, Waves, QRows, ORows, H, S, Chips>(
+    fn attend<KvHeads, Groups, Head, Waves, QRows, ORows, H, Chips>(
         attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
-        input: Input<'_, KvHeads, Groups, Head, Waves, QRows, ORows, Self, H, S, Chips>,
+        input: Input<'_, KvHeads, Groups, Head, Waves, QRows, ORows, Self, H, Chips>,
     ) where
         KvHeads: AxisName,
         Groups: AxisName,
@@ -208,7 +207,7 @@ pub(crate) trait Records: ItemKvScalar {
         QRows: AxisName,
         ORows: AxisName,
         Chips: M + 'static,
-        H: for<'s> Module<&'s mut S, Output = ()>;
+        H: FnMut(&mut Device);
 }
 
 impl Records for bf16 {
@@ -242,10 +241,10 @@ impl Records for bf16 {
         [1 - wide.min(1), 1]
     }
 
-    fn attend<KvHeads, Groups, Head, Waves, QRows, ORows, H, S, Chips>(
+    fn attend<KvHeads, Groups, Head, Waves, QRows, ORows, H, Chips>(
         _: &Scoring<KvHeads, Groups, Head>,
         _: &mut Device,
-        _: Input<'_, KvHeads, Groups, Head, Waves, QRows, ORows, Self, H, S, Chips>,
+        _: Input<'_, KvHeads, Groups, Head, Waves, QRows, ORows, Self, H, Chips>,
     ) where
         KvHeads: AxisName,
         Groups: AxisName,
@@ -254,7 +253,7 @@ impl Records for bf16 {
         QRows: AxisName,
         ORows: AxisName,
         Chips: M + 'static,
-        H: for<'s> Module<&'s mut S, Output = ()>,
+        H: FnMut(&mut Device),
     {
     }
 }
@@ -307,10 +306,10 @@ impl Records for f8e4m3 {
         [1 - (wide + slots.waves).min(1), last]
     }
 
-    fn attend<KvHeads, Groups, Head, Waves, QRows, ORows, H, S, Chips>(
+    fn attend<KvHeads, Groups, Head, Waves, QRows, ORows, H, Chips>(
         attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
-        input: Input<'_, KvHeads, Groups, Head, Waves, QRows, ORows, Self, H, S, Chips>,
+        input: Input<'_, KvHeads, Groups, Head, Waves, QRows, ORows, Self, H, Chips>,
     ) where
         KvHeads: AxisName,
         Groups: AxisName,
@@ -319,7 +318,7 @@ impl Records for f8e4m3 {
         QRows: AxisName,
         ORows: AxisName,
         Chips: M + 'static,
-        H: for<'s> Module<&'s mut S, Output = ()>,
+        H: FnMut(&mut Device),
     {
         attention.slots(context, input);
     }

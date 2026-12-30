@@ -3,8 +3,8 @@
 pub use block::{Adaptive, Single};
 pub use denoiser::{DualStream, Head, Time, Transformer};
 pub use modulation::{
-    AdaptiveNorm, Gates, HeadModulation, Modulated, Modulation, ScaleFirst, ShiftFirst, SplitGate,
-    SplitGates, SplitModulation,
+    AdaptiveNorm, HeadModulation, Modulated, ScaleFirst, ShiftFirst, SplitGate, SplitGates,
+    SplitModulation,
 };
 pub use pipeline::Pipeline;
 pub use stream::{DropExtra, Dual, Stream};

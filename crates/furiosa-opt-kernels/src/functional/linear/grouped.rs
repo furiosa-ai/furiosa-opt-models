@@ -1,6 +1,5 @@
 //! K-grouped BF16 coefficients and row projections whose Linear retains them.
 
-use crate::Module;
 use crate::tensor::Parameter;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
@@ -68,8 +67,12 @@ pub fn project<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: 
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     let weight = super::rows::grouped::Packed(weight.tensor());
-    super::rows::LiveProjection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
-        .forward(device, (input, &mut super::rows::grouped::Output(output)));
+    super::rows::grouped::project(
+        device,
+        &weight,
+        input,
+        &mut super::rows::grouped::Output(output),
+    );
 }
 
 /// Project a checked prefix into caller-owned storage. The grouped coefficient layout always
@@ -109,6 +112,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::attention::geometry::{Hidden, ProjectionWidth};
     use crate::modules::linear::Linear;
     use crate::tensor::Parameter;

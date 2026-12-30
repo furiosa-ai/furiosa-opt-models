@@ -452,18 +452,12 @@ type WidePlaces = m![Places];
 
 /// The output projection's weights, which the attention before it loads into their place once its
 /// last history read is in flight: the scores that follow need no transfer.
-struct LandOutput<'l>(&'l Output);
-
-impl Module<&mut OutputWeight> for LandOutput<'_> {
-    type Output = ();
-
-    #[inline]
-    fn forward(&self, device: &mut Device, place: &mut OutputWeight) {
-        let codes = self.0.codes.view();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (codes, place.codes.view_mut()));
-        let scales = self.0.scales.view();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (scales, place.scales.view_mut()));
-    }
+#[inline]
+fn land_output(device: &mut Device, weight: &Output, place: &mut OutputWeight) {
+    let codes = weight.codes.view();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (codes, place.codes.view_mut()));
+    let scales = weight.scales.view();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (scales, place.scales.view_mut()));
 }
 
 impl<C: M, S: M, E: M, B: M> Staged<C, S, E, B> {
@@ -560,10 +554,17 @@ fn forward(
             };
             let mut w_o = OutputWeight::unwritten();
             let mut attended = QRowsHbm::new();
-            let landing = LandOutput(&this.self_attn.output);
             PagedAttn::default().forward(
                 device,
-                (&q_hbm, &history, work, (&landing, &mut w_o), &mut attended),
+                (
+                    &q_hbm,
+                    &history,
+                    work,
+                    &mut |device: &mut Device| {
+                        land_output(device, &this.self_attn.output, &mut w_o)
+                    },
+                    &mut attended,
+                ),
             );
             // SAFETY: a row's query heads in turn are its features.
             let attended = unsafe { attended.reshape::<Chip, m![{ Symbol<Reach> }, QWidth]>() };
@@ -739,10 +740,17 @@ fn forward(
             };
             let mut w_o = OutputWeight::unwritten();
             let mut attended = QRowsHbm::new();
-            let landing = LandOutput(&this.self_attn.output);
             PagedAttn::default().forward(
                 device,
-                (&q_hbm, &history, work, (&landing, &mut w_o), &mut attended),
+                (
+                    &q_hbm,
+                    &history,
+                    work,
+                    &mut |device: &mut Device| {
+                        land_output(device, &this.self_attn.output, &mut w_o)
+                    },
+                    &mut attended,
+                ),
             );
             // SAFETY: a row's query heads in turn are its features.
             let attended = unsafe { attended.reshape::<Chip, m![{ Symbol<Reach> }, QWidth]>() };

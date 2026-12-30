@@ -12,21 +12,6 @@ pub mod elementwise;
 pub mod softplus;
 pub mod swiglu;
 
-/// Elementwise activation selected by a model's configuration.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Activation {
-    /// max(x, 0).
-    Relu,
-    /// x * Phi(x), using the normal cumulative distribution.
-    Gelu,
-    /// 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))).
-    NewGelu,
-    /// x * sigmoid(x).
-    Silu,
-    /// x * sigmoid(1.702 * x).
-    QuickGelu,
-}
-
 type FlatE<E> = m![{ Symbol<Flat<E>> }];
 
 /// `x * sigmoid(1.702 * x)`.

@@ -155,8 +155,6 @@ pub type Products<Chips, QAxis, KvHeads, Groups, Head> = DmTensor<
 pub type BlockProduct<QAxis, KvHeads, Groups, Head> = m![{ B<QAxis, KvHeads> } = 1 # ({ B<QAxis, KvHeads> }), { Q<KvHeads> } % 4, Groups, { C<Head> }];
 pub type Share<Chips, KvHeads, Groups> =
     VrfTensor<f32, Chips, Cluster<KvHeads>, Slices<KvHeads>, m![{ Q<KvHeads> } % 4, Groups, 1 # 8]>;
-pub type Normalized<Chips, KvHeads, Groups, Head> =
-    DmTensor<bf16, Chips, Cluster<KvHeads>, Slices<KvHeads>, m![{ Q<KvHeads> } % 4, Groups, Head]>;
 
 /// Attended rows as the next projection's codes.
 pub type Coded<Chips, KvHeads, Groups, Head> = DmTensor<

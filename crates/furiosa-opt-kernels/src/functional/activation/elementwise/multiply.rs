@@ -3,7 +3,6 @@
 use super::{Batch, BatchMut, Extent, Rows, Slices, Width, Window};
 use crate::functional::normalization::{Chunk, Spread};
 use crate::functional::scalar;
-use crate::primitives::hardware::layout::Single;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::live::Live;
@@ -36,20 +35,6 @@ pub fn multiply<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Ch
     right: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
     Window::<S>::combine::<_, true, Chips>(device, left, right)
-}
-
-/// The queries multiplied by `factor`; the keys pass through.
-pub fn scale_queries<
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    S: M + 'static,
-    K,
-    Chips: M + 'static,
->(
-    device: &mut Device,
-    (query, key): (HbmTensor<D, Chips, S>, K),
-    factor: &HbmTensor<f32, Chips, m![Single, 1 # 8]>,
-) -> (HbmTensor<D, Chips, S>, K) {
-    (scale_elements(device, &query, factor), key)
 }
 
 /// Every element multiplied by the one factor.

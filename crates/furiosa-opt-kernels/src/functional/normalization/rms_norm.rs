@@ -1,7 +1,6 @@
 //! `x * w / sqrt(mean(x²) + epsilon)` per row, with FP32 statistics and one rounding.
 
 pub(crate) use crate::primitives::reduce::SliceReduce;
-pub use gain::InDm;
 pub(crate) use gain::Learned;
 pub(crate) use rows::{norm_parts, norm_rows};
 pub(super) use spread::{Features, normalize};
@@ -13,21 +12,6 @@ pub(crate) mod spread;
 
 /// FP32 bits of the epsilon an [`RmsNorm`] adds when its type names none.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
-
-/// Rows `u` whose true values are `c s u`, `c` a positive factor of each row and `s` of each head,
-/// which only a head norm takes: its norm of `u` is the true rows' with epsilon `epsilon (c s)²`.
-pub struct Scaled<X>(X);
-
-impl<X> Scaled<X> {
-    pub fn new(value: X) -> Self {
-        Self(value)
-    }
-
-    /// The rows `u`, for a norm that cancels their factors.
-    pub fn cancel(self) -> X {
-        self.0
-    }
-}
 
 /// The epsilon of `EPSILON`'s FP32 bits, split over the `slices` whose mean squares then add up.
 pub(super) const fn share<const EPSILON: usize>(slices: usize) -> f32 {

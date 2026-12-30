@@ -1,5 +1,4 @@
 use super::*;
-use crate::Module;
 
 /// Seeds a group's state from its own fresh keys under the block's causal mask. The guest runs
 /// behind the block's key and mask loads, where the group's queue idles through its softmax.
@@ -11,7 +10,6 @@ pub(super) fn causal_block<
     All: AxisName,
     W: AxisName,
     H,
-    S,
 >(
     context: &mut Device,
     input: &Input<'_, KvHeads, Groups, Head, All, W>,
@@ -24,16 +22,16 @@ pub(super) fn causal_block<
         &mut impl state::Tiles<KvHeads, Groups, Head>,
         &mut impl state::Tiles<KvHeads, Groups, Head>,
     ),
-    (guest, (boundary, place), keeps): (impl Fn() -> usize, (&H, &mut S), usize),
+    (guest, boundary, keeps): (impl Fn() -> usize, &mut H, usize),
 ) where
-    H: for<'s> Module<&'s mut S, Output = ()>,
+    H: FnMut(&mut Device),
 {
     let scores = T::scores(input.attention, context, (&mut *source, key), queries);
     // Behind the key loads, so it arrives during the contractions.
     let mask = T::mask::<All, W>(context, input);
     for _ in 0..keeps {
         for _ in 0..guest() {
-            boundary.forward(&mut *context, &mut *place);
+            boundary(&mut *context);
         }
     }
     T::seed(context, (&scores, &mask), source, state);

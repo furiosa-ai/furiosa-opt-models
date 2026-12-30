@@ -14,7 +14,6 @@
 #![allow(private_bounds, private_interfaces)]
 
 use super::*;
-use crate::Module;
 use crate::functional::attention::full::paged::LayerPool;
 use crate::tensor::scalar::Value;
 pub(crate) use attend::ItemKvScalar;
@@ -185,11 +184,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         Kv: Records,
         Time: AxisName,
         H,
-        S,
     >(
         &self,
         context: &mut Device,
-        (query, (items, shape, pool), attended, (boundary, state)): (
+        (query, (items, shape, pool), attended, boundary): (
             &HeadRows<QRows, KvHeads, Q, Head, Chips>,
             (
                 &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
@@ -197,10 +195,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
             ),
             &mut HeadRows<ORows, KvHeads, Q, Head, Chips>,
-            (&H, &mut S),
+            &mut H,
         ),
     ) where
-        H: for<'s> Module<&'s mut S, Output = ()>,
+        H: FnMut(&mut Device),
     {
         const {
             assert!(
@@ -227,17 +225,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             (
                 (query, &mut *attended),
                 packed,
-                ((boundary, &mut *state), packed_guests),
+                (&mut *boundary, packed_guests),
             ),
         );
         let wide = (&items.wide, shape.wide, pool);
         tile.wide(
             &mut *context,
-            (
-                (query, &mut *attended),
-                wide,
-                ((boundary, &mut *state), wide_guests),
-            ),
+            ((query, &mut *attended), wide, (&mut *boundary, wide_guests)),
         );
         Kv::attend(
             &tile,
@@ -245,7 +239,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             (
                 (query, attended),
                 (&items.slots, shape.slots, pool),
-                ((boundary, state), 1),
+                (boundary, 1),
             ),
         );
     }
@@ -294,15 +288,13 @@ pub(crate) fn run_items<
         heads: PhantomData,
         scale: f32::from_bits(SCALE as u32),
     };
-    let boundary = Idle;
-    let mut bstate = ();
     att.items(
         device,
         (
             &q_heads,
             (items, shape, pool),
             &mut out_reach,
-            (&boundary, &mut bstate),
+            &mut |_: &mut Device| {},
         ),
     );
     // SAFETY: the leading `Rows` of `ReachRows<Rows>` hold the contiguous attended rows.
@@ -355,8 +347,6 @@ pub(crate) fn attend_heads<
         scale: f32::from_bits(SCALE as u32),
     };
     let entry = layer * pool.stride;
-    let boundary = Idle;
-    let mut bstate = ();
     att.items(
         device,
         (
@@ -370,7 +360,7 @@ pub(crate) fn attend_heads<
                 },
             ),
             &mut out_reach,
-            (&boundary, &mut bstate),
+            &mut |_: &mut Device| {},
         ),
     );
     // SAFETY: the leading `Rows` of `ReachRows<Rows>` hold the contiguous attended rows.
@@ -509,7 +499,7 @@ pub(crate) mod tests {
             let input = (items, shape, layer);
             attention.items(
                 &mut *device,
-                (query, input, &mut *attended, (&Idle, &mut ())),
+                (query, input, &mut *attended, &mut |_: &mut Device| {}),
             );
         }
     }

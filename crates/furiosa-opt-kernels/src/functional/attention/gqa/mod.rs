@@ -1,5 +1,4 @@
 use super::{Chip, KeyValue, TileGroups};
-use crate::Module;
 use crate::functional::attention::table::{BlockCounts, BlockIndex};
 use crate::functional::linear;
 use crate::primitives::hardware::layout::{Lanes, RowGroups as Layout};
@@ -136,26 +135,36 @@ impl<'l, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> C
 {
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Module<usize>
-    for Envelope<Rows, KvHeads, Head, Windows>
-{
-    type Output = Chunk<Rows, KvHeads, Head>;
+/// The history rows attend, on chip a window at a time.
+pub(crate) trait Source<Rows: AxisName, KvHeads: AxisName, Head: AxisName> {
+    /// Window `at` of every row.
+    fn window(&self, device: &mut Device, at: usize) -> Chunk<Rows, KvHeads, Head>;
 
-    fn forward(&self, device: &mut Device, at: usize) -> Self::Output {
+    /// Window `at` of the row groups of `pass` alone.
+    fn window_of<const N: usize>(
+        &self,
+        device: &mut Device,
+        at: usize,
+        pass: Pass<N>,
+    ) -> Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>;
+}
+
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
+    Source<Rows, KvHeads, Head> for Envelope<Rows, KvHeads, Head, Windows>
+{
+    fn window(&self, device: &mut Device, at: usize) -> Chunk<Rows, KvHeads, Head> {
         let mut chunk = Chunk::<Rows, KvHeads, Head>::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (self.view()
             .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head]>(at), chunk.view_mut()));
         chunk
     }
-}
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize>
-    Module<(usize, Pass<N>)> for Envelope<Rows, KvHeads, Head, Windows>
-{
-    type Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>;
-
-    /// Window `at` of the row groups of `pass` alone.
-    fn forward(&self, device: &mut Device, (at, pass): (usize, Pass<N>)) -> Self::Output {
+    fn window_of<const N: usize>(
+        &self,
+        device: &mut Device,
+        at: usize,
+        pass: Pass<N>,
+    ) -> Chunk<Rows, KvHeads, Head, TileRows<Rows, N>> {
         let mut chunk = Chunk::<Rows, KvHeads, Head, TileRows<Rows, N>>::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (self.view()
             .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head]>(at)
@@ -167,14 +176,12 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const
     }
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Module<usize>
-    for Paged<'_, Rows, KvHeads, Head, Windows>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
+    Source<Rows, KvHeads, Head> for Paged<'_, Rows, KvHeads, Head, Windows>
 {
-    type Output = Chunk<Rows, KvHeads, Head>;
-
     /// A gather takes its index as a whole tensor, so one chunk's entries are copied out of the
     /// table before they address the pool.
-    fn forward(&self, device: &mut Device, at: usize) -> Self::Output {
+    fn window(&self, device: &mut Device, at: usize) -> Chunk<Rows, KvHeads, Head> {
         let mut entries = Entries::<Rows>::new();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -208,15 +215,14 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Modul
         // cells in the same order.
         unsafe { in_dm.reshape() }
     }
-}
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize>
-    Module<(usize, Pass<N>)> for Paged<'_, Rows, KvHeads, Head, Windows>
-{
-    type Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>;
-
-    /// Window `at` of the row groups of `pass` alone: only their entries address the pool.
-    fn forward(&self, device: &mut Device, (at, pass): (usize, Pass<N>)) -> Self::Output {
+    /// Only the entries of the row groups of `pass` address the pool.
+    fn window_of<const N: usize>(
+        &self,
+        device: &mut Device,
+        at: usize,
+        pass: Pass<N>,
+    ) -> Chunk<Rows, KvHeads, Head, TileRows<Rows, N>> {
         let mut entries = TileEntries::<Rows, N>::new();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -318,17 +324,14 @@ pub(crate) fn attend_history<
     Groups: AxisName,
     Head: AxisName,
     Windows: AxisName,
-    Source,
+    S,
     const SCALE: usize,
 >(
     device: &mut Device,
-    (query, history, bias, rest, live): History<'_, Rows, KvHeads, Groups, Head, Windows, Source>,
+    (query, history, bias, rest, live): History<'_, Rows, KvHeads, Groups, Head, Windows, S>,
 ) -> Attended<Rows, KvHeads, Groups, Head>
 where
-    Source: Module<usize, Output = Chunk<Rows, KvHeads, Head>>
-        + Module<(usize, Pass<32>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 32>>>
-        + Module<(usize, Pass<16>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 16>>>
-        + Module<(usize, Pass<8>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 8>>>,
+    S: Source<Rows, KvHeads, Head>,
 {
     const {
         assert!(
@@ -350,7 +353,7 @@ where
             |device, at| {
                 // Staged per window, not before the loop, a slice holds one window's bias
                 // however many a history spans, and a skipped window moves nothing.
-                let chunk = history.forward(&mut *device, at);
+                let chunk = history.window(&mut *device, at);
                 let mut admitted = Bias::<Rows, KvHeads, Groups>::new();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
@@ -403,21 +406,21 @@ fn pass<
     Groups: AxisName,
     Head: AxisName,
     Windows: AxisName,
-    Source,
+    S,
     const SCALE: usize,
     const N: usize,
 >(
     device: &mut Device,
     (query, history, bias, rest): (
         &Heads<Rows, KvHeads, Groups, Head>,
-        &Source,
+        &S,
         &HbmTensor<f32, Chip, m![Rows, Windows, Cache]>,
         usize,
     ),
     pass: Pass<N>,
     attended: &mut Attended<Rows, KvHeads, Groups, Head>,
 ) where
-    Source: Module<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>>,
+    S: Source<Rows, KvHeads, Head>,
 {
     let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>> = contramap::<
         DmTensor<_, _, _, _, _>,
@@ -438,7 +441,7 @@ fn pass<
             device,
             rest,
             |device, at| {
-                let chunk = history.forward(&mut *device, (at, pass));
+                let chunk = history.window_of(&mut *device, at, pass);
                 let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>>::new();
                 contramap::<_, { Transport::Tdma }, (), _>(device, (bias.view()
                     .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -624,12 +627,14 @@ mod tests {
             lengths,
         };
         for w in 0..Chunks::SIZE {
-            history.forward(&mut *device, w).view().to_hbm_view(
-                &mut device.tdma,
-                output.view_mut().tile::<m![Chunks], 1, m![
-                    Chunks = 1 #{!} Chunks, Count, Cache, KeyValue, KvHeads, Head
-                ]>(w),
-            );
+            super::Source::window(&history, &mut *device, w)
+                .view()
+                .to_hbm_view(
+                    &mut device.tdma,
+                    output.view_mut().tile::<m![Chunks], 1, m![
+                        Chunks = 1 #{!} Chunks, Count, Cache, KeyValue, KvHeads, Head
+                    ]>(w),
+                );
         }
     }
 

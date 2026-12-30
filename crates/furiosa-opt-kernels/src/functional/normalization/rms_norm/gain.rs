@@ -22,10 +22,6 @@ pub(crate) trait Learned<
     fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width % ({ Part })]>;
 }
 
-/// A norm gain written in the feature slices of the rows it scales.
-pub type InDm<Width, Chips = m![1]> =
-    DmTensor<bf16, Chips, Cluster, FeatureSlices<Width>, m![Width % ({ Symbol<Chunk<Width>> })]>;
-
 impl<Width: AxisName, Chips: M, C: M, S: M, Part: Count> Learned<Width, Chips, C, S, Part>
     for DmTensor<bf16, Chips, C, S, m![Width % ({ Part })]>
 {

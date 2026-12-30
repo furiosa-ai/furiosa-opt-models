@@ -2,7 +2,6 @@
 //! and the norm and the splits of the condition it reads.
 
 use crate::Module;
-use crate::functional::convolution::image::Vector;
 use crate::functional::linear::modulation;
 use crate::functional::linear::modulation::ShiftScale;
 use crate::functional::normalization::Shift;
@@ -76,15 +75,6 @@ where
         self.2.forward(device, (hidden, &branch, gate))
     }
 }
-
-/// Adaptive normalization shift followed by scale.
-pub type Modulation<Width> = (Vector<Width>, Vector<Width>);
-
-/// Attention and feed-forward modulation, each paired with its residual gate.
-pub type Gates<Width> = (
-    (Modulation<Width>, Vector<Width>),
-    (Modulation<Width>, Vector<Width>),
-);
 
 /// Apply affine-free layer norm, then multiply by `1 + scale` and add shift.
 #[derive(DeviceSend)]

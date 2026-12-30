@@ -917,7 +917,7 @@ where
 mod tests {
     use super::*;
     use crate::functional::normalization::tests::random;
-    use crate::functional::shape::packed::Packed;
+    use crate::functional::shape::Sum;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use std::iter;
@@ -926,7 +926,7 @@ mod tests {
 
     axes![Text = 64, Audio = 64, Video = 128, Hidden = 5376];
 
-    type Sequence = Packed<Text, Audio, Video>;
+    type Sequence = Sum<Text, Sum<Audio, Video>>;
 
     axes![Encoded = 5120, Envelope = 128];
 

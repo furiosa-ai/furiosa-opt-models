@@ -10,7 +10,6 @@
 //!   its host packs every row as an item; a step whose history retains the launch's own keys and
 //!   values also attends prompt chunks.
 
-use crate::Module;
 use crate::functional::attention;
 use crate::functional::attention::gqa::Attended;
 use crate::functional::attention::table::FIELDS;
@@ -176,15 +175,6 @@ pub(crate) type Rows<Reach, Heads, Groups, Head> =
 
 axes![Physical = 256, Slot = 2];
 
-/// Nothing to run once the last history is in flight.
-pub(crate) struct Idle;
-
-impl Module<&mut ()> for Idle {
-    type Output = ();
-
-    fn forward(&self, _: &mut Device, _: &mut ()) {}
-}
-
 /// The rows of `R` with the items' sinks after them, as the items address them in HBM.
 #[derive(Clone, Debug)]
 struct Sinked<R>(PhantomData<R>);
@@ -233,17 +223,16 @@ pub(crate) fn attend_retained<
     W: AxisName,
     L: AxisName,
     H,
-    G,
 >(
     context: &mut Device,
     query: &Rows<Reach, Heads, Groups, Head>,
     history: &Retained<'_, Reach, Heads, Head>,
     work: &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-    (boundary, state): (&H, &mut G),
+    boundary: &mut H,
     attended: &mut Rows<Reach, Heads, Groups, Head>,
     scale: f32,
 ) where
-    H: for<'g> Module<&'g mut G, Output = ()>,
+    H: FnMut(&mut Device),
 {
     let attention = Scoring {
         heads: PhantomData,
@@ -255,7 +244,7 @@ pub(crate) fn attend_retained<
             query,
             (&work.work.items, work.shape, history.pool),
             &mut *attended,
-            (boundary, &mut *state),
+            &mut *boundary,
         ),
     );
     // The chunks run `boundary` only when no item did.
@@ -267,7 +256,7 @@ pub(crate) fn attend_retained<
             (&work.work.chunks, work.chunks),
             history.pool,
             attended,
-            ((boundary, state), idle),
+            (boundary, idle),
         ),
     );
 }
@@ -306,7 +295,7 @@ pub(crate) fn attend_items<
             &rows,
             (&work.work.items, work.shape, pool),
             &mut attended,
-            (&Idle, &mut ()),
+            &mut |_: &mut Device| {},
         ),
     );
     // SAFETY: the same rows, the sinks after them as padding.
@@ -322,6 +311,7 @@ pub(crate) fn attend_items<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::F32;
     use crate::functional::attention::gqa::{Cache, Pages};
     use crate::functional::attention::table::{BlockIndex, PADDING_BIAS};

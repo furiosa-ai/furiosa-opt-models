@@ -7,7 +7,6 @@
 //!   (video 0, text 1, audio 2). Text and video rows take the video timestep 0, audio rows the
 //!   audio timestep 1, so a span's table row is a constant.
 
-use crate::functional::shape::Sum;
 use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
 pub use rows::{RowInputs, RowLayout, join_into, join_rows};
@@ -15,9 +14,6 @@ pub use rows::{RowInputs, RowLayout, join_into, join_rows};
 mod rows;
 
 axes![Group = 6, Timestep = 2, Modality = 3];
-
-/// Text, audio and video spans, in that order.
-pub type Packed<Text, Audio, Video> = Sum<Text, Sum<Audio, Video>>;
 
 /// A modality's span: `LIVE` rows of tokens, then pad rows up to `ROWS`, a whole number of 16-row
 /// tiles.
@@ -35,9 +31,6 @@ impl<const LIVE: usize, const ROWS: usize> AxisName for Span<LIVE, ROWS> {
 
 /// BF16 rows in HBM, a copy or a part on each chip of `Chips`.
 pub type Rows<R, W, Chips = m![1]> = HbmTensor<bf16, Chips, m![R, W]>;
-
-/// One modulation row per timestep and modality.
-pub type Table<W, Chips = m![1]> = HbmTensor<bf16, Chips, m![Group, W]>;
 
 type SpanRows<const LIVE: usize, const ROWS: usize> = Symbol<Span<LIVE, ROWS>>;
 

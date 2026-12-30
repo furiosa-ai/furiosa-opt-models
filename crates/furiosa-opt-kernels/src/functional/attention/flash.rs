@@ -625,7 +625,7 @@ pub(crate) mod one {
         Cluster, Duo, Following, OnlineSoftmax, Seen, Span, SpanStep, clear, finish_trip, register,
         visible_values,
     };
-    use crate::Module;
+
     use crate::primitives::{Transport, contramap};
     use furiosa_opt_std::prelude::*;
 
@@ -669,25 +669,15 @@ pub(crate) mod one {
                 transposed,
             );
         }
-    }
 
-    /// A trip of one span from `ready`, its values staged: weighed from the softmax's start, so
-    /// its empty sum's decay is a no-op, while the trip it hands on is scored; `store` takes rows.
-    impl<Chips: M, N: Following<Chips, Groups, Head, Channel>, S>
-        Module<((Ready<Chips>, N, &mut ChannelMajor<Chips>), S)> for Sweep<Chips>
-    where
-        S: FnOnce(&mut Device, &Attended<Chips>),
-    {
-        type Output = N::Ready;
-
-        fn forward(
+        /// A trip of one span from `ready`, its values staged: weighed from the softmax's start, so
+        /// its empty sum's decay is a no-op, while the trip it hands on is scored; `store` takes rows.
+        fn trip<N: Following<Chips, Groups, Head, Channel>>(
             &self,
             device: &mut Device,
-            ((ready, following, transposed), store): (
-                (Ready<Chips>, N, &mut ChannelMajor<Chips>),
-                S,
-            ),
-        ) -> Self::Output {
+            (ready, following, transposed): (Ready<Chips>, N, &mut ChannelMajor<Chips>),
+            store: impl FnOnce(&mut Device, &Attended<Chips>),
+        ) -> N::Ready {
             let super::Ready {
                 rows,
                 scored,
@@ -789,34 +779,27 @@ pub(crate) mod one {
         #[unroll]
         for trip in 0..Trips::SIZE - 1 {
             let following = to_dm(device, trip + 1);
-            ready = sweep.forward(
+            ready = sweep.trip(
                 device,
-                (
-                    (ready, following, &mut transposed),
-                    |device: &mut Device, attended: &Attended<Chips>| {
-                        let heads = output.view_mut().tile::<m![Trips], 1, m![
-                            Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
-                        ]>(trip);
-                        contramap::<_, { Transport::Tdma }, (), _>(
-                            device,
-                            (attended.view(), heads),
-                        );
-                    },
-                ),
-            );
-        }
-        let last = Trips::SIZE - 1;
-        sweep.forward(
-            device,
-            (
-                (ready, (), &mut transposed),
+                (ready, following, &mut transposed),
                 |device: &mut Device, attended: &Attended<Chips>| {
                     let heads = output.view_mut().tile::<m![Trips], 1, m![
                         Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
-                    ]>(last);
+                    ]>(trip);
                     contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
                 },
-            ),
+            );
+        }
+        let last = Trips::SIZE - 1;
+        sweep.trip(
+            device,
+            (ready, (), &mut transposed),
+            |device: &mut Device, attended: &Attended<Chips>| {
+                let heads = output.view_mut().tile::<m![Trips], 1, m![
+                    Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
+                ]>(last);
+                contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
+            },
         );
         output
     }
