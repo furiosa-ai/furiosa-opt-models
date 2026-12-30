@@ -4,7 +4,6 @@
 
 use super::gemma4::Layers;
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::attention::geometry::{QueryGroups, QueryWidth};
 use crate::functional::attention::{Strategy, geometry};
 use crate::functional::normalization::Centered;
@@ -30,6 +29,7 @@ use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{BlockScales, Quantization, Scaled};
+use crate::tensor::scalar::F32;
 use crate::tensor::{Chip, Parameter};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

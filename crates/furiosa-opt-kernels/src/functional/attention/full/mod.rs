@@ -754,7 +754,7 @@ pub(crate) mod heads {
                 device,
                 &Divide {
                     weight: 1.0_f32,
-                    epsilon: f32::from(crate::functional::F32::<EPSILON>),
+                    epsilon: f32::from(crate::tensor::scalar::F32::<EPSILON>),
                 },
                 Live::<(), Count>::all().with(input),
                 &mut output,
@@ -1042,7 +1042,6 @@ pub(crate) fn copy_tokens<Spans: AxisName, const N: usize, R: AxisName, W: AxisN
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::functional::F32;
     use crate::functional::attention::flash::{KeyCount, Span as KeySpan, Visible};
     use crate::functional::attention::{Flash, Rows, Strategy};
     use crate::functional::normalization::tests::random;
@@ -1051,6 +1050,7 @@ mod tests {
     use crate::modules::linear::joint::Projection;
     use crate::modules::normalization::head::HeadNorm;
     use crate::tensor::Parameter;
+    use crate::tensor::scalar::F32;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -1384,12 +1384,12 @@ mod envelope_tests {
     //! softmax values. This is an attention boundary contract, not an owning-refiner execution test.
 
     use crate::Module;
-    use crate::functional::F32;
     use crate::functional::attention::flash::{Head, KeyCount, Span, Visible};
     use crate::functional::attention::{Flash, Strategy};
     use crate::functional::collective::Shard;
     use crate::functional::shape::packed;
     use crate::modules::attention::dot_product::Attention;
+    use crate::tensor::scalar::F32;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::marker::PhantomData;

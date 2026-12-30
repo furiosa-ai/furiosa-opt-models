@@ -1,9 +1,9 @@
 //! torch's `clamp`: every element held between two bounds fixed when the kernel compiles.
 
 use super::{Elements, Rows, Window};
-use crate::functional::F32;
 use crate::primitives::hardware::ve::Own;
 use crate::primitives::{Map, map};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
 /// `min(max(x, LOWER), UPPER)`, the bounds given as FP32 bits.
@@ -31,8 +31,8 @@ pub fn clamp<
 #[cfg(test)]
 mod tests {
     use crate::Module;
-    use crate::functional::F32;
     use crate::modules::elementwise::Clamp;
+    use crate::tensor::scalar::F32;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

@@ -9,11 +9,11 @@ use super::{Load, Loader, Reader};
 use crate::Error;
 use crate::checkpoint::transfer::{Source, depth, layer};
 use decode::lay_out;
-use furiosa_opt_kernels::functional::F32;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16Rounded;
 use furiosa_opt_kernels::modules::linear::{Affine, Linear};
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::{AutoLoad, Memory};
+use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 use std::marker::PhantomData;
 

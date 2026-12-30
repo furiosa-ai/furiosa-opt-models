@@ -6,7 +6,6 @@
 
 use super::mamba::{Body, CastEmbedding, Head, ResidualBranch};
 use crate::Module;
-use crate::functional::F32;
 use crate::modules::activation::Softplus;
 use crate::modules::elementwise::{Add, Clamp};
 use crate::modules::language::Lookup;
@@ -17,6 +16,7 @@ use crate::modules::recurrent::{
     SelectiveScan,
 };
 use crate::modules::{language, recurrent, residual};
+use crate::tensor::scalar::F32;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 

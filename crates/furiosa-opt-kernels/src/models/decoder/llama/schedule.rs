@@ -14,7 +14,6 @@
 use super::{
     CONFIG, DEPTH, Dense, EPSILON, Groups, Hidden, Intermediate, LlamaForCausalLM, QWidth,
 };
-use crate::functional::F32;
 use crate::functional::activation::elementwise::add::add_held;
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::paged;
@@ -38,6 +37,7 @@ use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
+use crate::tensor::scalar::F32;
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

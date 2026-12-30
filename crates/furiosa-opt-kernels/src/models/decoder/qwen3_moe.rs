@@ -4,7 +4,6 @@
 //!   SwiGLU experts, its top eight router probabilities renormalized.
 //! - Queries and keys are normalized head by head, over 128-feature heads.
 
-use crate::functional::F32;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::{Strategy, geometry};
 use crate::models::decoder::ProjectedHeads;
@@ -21,6 +20,7 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

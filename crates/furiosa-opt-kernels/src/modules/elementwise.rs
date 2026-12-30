@@ -1,13 +1,13 @@
 //! Elementwise layers: sums, products, scales, casts and ranges.
 
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::activation::elementwise::multiply::scale_elements;
 use crate::functional::activation::elementwise::{Rows, add, cast, clamp, multiply, rescale};
 use crate::functional::normalization::Spread;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

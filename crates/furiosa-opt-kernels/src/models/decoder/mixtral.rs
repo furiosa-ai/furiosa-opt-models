@@ -3,7 +3,6 @@
 //! - Each row goes to 2 of 8 SwiGLU experts, its top two router probabilities renormalized.
 
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::{Strategy, geometry};
 use crate::models::decoder::ProjectedHeads;
@@ -21,6 +20,7 @@ use crate::modules::shape::Reshape;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::primitives::hardware::layout::Single;
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

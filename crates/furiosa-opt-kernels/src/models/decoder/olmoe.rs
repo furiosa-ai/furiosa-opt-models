@@ -4,7 +4,6 @@
 //!   64 SwiGLU experts, weighed by their router probabilities as they are.
 
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::{Strategy, geometry};
 use crate::models::decoder::ProjectedHeads;
@@ -22,6 +21,7 @@ use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

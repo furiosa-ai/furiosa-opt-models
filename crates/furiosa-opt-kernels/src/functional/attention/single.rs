@@ -61,9 +61,9 @@ pub type Rotation<Chips = m![1]> = rotary::Rotation<Head, Chips, Rows>;
 #[cfg(test)]
 mod tests {
     use super::{Duo, Head, Quad, Rows, Span, Tokens, Visible};
-    use crate::functional::F32;
     use crate::functional::normalization::tests::random;
     use crate::modules::attention::dot_product::Attention;
+    use crate::tensor::scalar::F32;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

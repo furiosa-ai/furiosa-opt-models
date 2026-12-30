@@ -1,13 +1,13 @@
 //! Scaled dot-product attention as one layer; a submodule for each kind of history it attends.
 
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::attention::full::{Text, copy_tokens};
 use crate::functional::attention::table::{KeyValue, Read};
 use crate::functional::attention::{Flash, Rows, Scale, Strategy, flash};
 use crate::functional::embedding::gather::RowStorage;
 use crate::functional::shape::packed;
 use crate::tensor::memory::Transfer;
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

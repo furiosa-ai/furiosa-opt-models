@@ -5,7 +5,6 @@
 
 use super::embeddings::{EPSILON, Width};
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::{Flash, Strategy, flash, full, geometry};
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
@@ -18,6 +17,7 @@ use crate::modules::normalization::{RmsNorm, head};
 use crate::modules::{attention, feedforward};
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

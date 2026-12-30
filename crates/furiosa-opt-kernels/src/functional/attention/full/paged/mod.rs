@@ -312,7 +312,6 @@ pub(crate) fn attend_items<
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::functional::F32;
     use crate::functional::attention::gqa::{Cache, Pages};
     use crate::functional::attention::table::{BlockIndex, PADDING_BIAS};
     use crate::functional::attention::{HISTORY_WAVES, Heads, Strategy, WAVES};
@@ -320,6 +319,7 @@ mod tests {
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::live::Rows;
     use crate::tensor::live::tests::count;
+    use crate::tensor::scalar::F32;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

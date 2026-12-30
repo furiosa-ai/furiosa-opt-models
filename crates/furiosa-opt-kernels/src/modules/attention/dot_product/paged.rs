@@ -163,7 +163,7 @@ impl<
         ),
         &'c Context<'w, Sequences, Heads, Groups, Head, Waves, W, Cap>,
         usize,
-    )> for Attention<PhantomData<(Heads, Groups, Head)>, crate::functional::F32<SCALE>>
+    )> for Attention<PhantomData<(Heads, Groups, Head)>, crate::tensor::scalar::F32<SCALE>>
 {
     type Output = Rows<Reach, Heads, Groups, Head>;
 

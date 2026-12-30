@@ -10,7 +10,6 @@ use super::{
     ChannelScaled, Dense, EPSILON, HeadNorm, QWEN3_8B, Qwen3ForCausalLM,
     Qwen3ForSequenceClassification, Qwen3Model,
 };
-use crate::functional::F32;
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::paged;
 use crate::functional::normalization::norm_parts;
@@ -27,6 +26,7 @@ use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
+use crate::tensor::scalar::F32;
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

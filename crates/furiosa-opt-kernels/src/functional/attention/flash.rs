@@ -1369,7 +1369,6 @@ fn accumulate<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, cons
 mod tests {
     use super::{Duo, Head, KeyCount, Queries, Rows, Span, Tokens, Visible};
     use crate::Module;
-    use crate::functional::F32;
     use crate::functional::attention::{Flash, Strategy};
     use crate::functional::normalization::tests::random;
     use crate::modules::attention::dot_product::Attention;
@@ -1377,6 +1376,7 @@ mod tests {
     use crate::primitives::{Transport, contramap};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
+    use crate::tensor::scalar::F32;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;

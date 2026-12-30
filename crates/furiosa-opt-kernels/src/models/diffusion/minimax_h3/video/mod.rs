@@ -11,7 +11,6 @@
 use super::embeddings::Chips;
 use super::transformer::Unpositioned;
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::single;
 use crate::functional::embedding::scatter::{RegisterShape, Run};
@@ -23,6 +22,7 @@ use crate::modules::vision::Registers;
 use crate::modules::{attention, feedforward};
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 pub use input::{Hidden, Parts};

@@ -1,13 +1,13 @@
 //! Bidirectional attention of tiles whose keys fit one span.
 
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::attention::flash::{Duo, one};
 use crate::functional::attention::single::{
     Head, Major, Quad, Rotation, Rows, Tokens, TokensView, Trips, Visible,
 };
 use crate::functional::rotary::rotate_heads;
 use crate::modules::attention::dot_product::Attention;
+use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

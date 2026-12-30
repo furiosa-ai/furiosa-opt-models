@@ -9,7 +9,6 @@
 //!   152064 rows.
 
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::activation::elementwise::add::add;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::full::head::{Replicated, Scale};
@@ -38,6 +37,7 @@ use crate::modules::{attention, language, linear};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram, Transfer};
+use crate::tensor::scalar::F32;
 use crate::tensor::{Chip, Parameter};
 use furiosa_opt_std::prelude::*;
 pub use schedule::RowScaled;

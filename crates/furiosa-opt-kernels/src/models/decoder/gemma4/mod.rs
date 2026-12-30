@@ -6,7 +6,6 @@
 //!   are the served checkpoint's.
 
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::attention::{Strategy, geometry};
 use crate::functional::rotary::Rotation;
 use crate::models::decoder;
@@ -31,6 +30,7 @@ use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{
     Activations, CodePanels, InputScales, Quantization, ScalePanels, ScalePoint, TensorScale,
 };
+use crate::tensor::scalar::F32;
 use crate::tensor::{Chip, quantization};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
