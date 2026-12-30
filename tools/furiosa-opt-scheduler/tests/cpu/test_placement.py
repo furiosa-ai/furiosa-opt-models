@@ -197,3 +197,63 @@ def test_chip_padding_rejected_and_broadcast_accepted() -> None:
     assert sharded and sharded.chip == mp.Stride(inner=mp.Symbol(symbol="a", size=128), stride=32)
     assert mp.to_factors(sharded.element, axes) == (mp.Factor("a", 1, 32), mp.Factor("b", 1, 64))
     assert limits.is_legal(Placement(tensor, MemorySpace.HBM, sharded))
+
+
+def test_trf_half_pe_packet_boundary_rejected() -> None:
+    limits = Limits(Machine())
+    one = mp.Broadcast(size=1)
+    bad_tensor = Tensor[Undecided](
+        id="y",
+        axes={"hf": 2, "cols": 112},
+        dtype=mp.Scalar.BF16,
+        memory=MemorySpace.TRF,
+        space=None,
+    )
+    bad_elem = mp.Pair(
+        left=mp.Symbol(symbol="hf", size=2), right=mp.Symbol(symbol="cols", size=112)
+    )
+    bad_layout = Layout(chip=one, cluster=one, slice=one, lane=one, element=bad_elem)
+    assert not limits.legal_contraction(
+        Placement(bad_tensor, MemorySpace.TRF, bad_layout), ("hf", "cols")
+    )
+
+    ok_tensor = Tensor[Undecided](
+        id="y_flat", axes={"sm": 224}, dtype=mp.Scalar.BF16, memory=MemorySpace.TRF, space=None
+    )
+    ok_layout = Layout(
+        chip=one, cluster=one, slice=one, lane=one, element=mp.Symbol(symbol="sm", size=224)
+    )
+    assert limits.legal_contraction(Placement(ok_tensor, MemorySpace.TRF, ok_layout), ("sm",))
+
+
+def test_dm_padded_slice_pair_rejected() -> None:
+    limits = Limits(Machine())
+    one = mp.Broadcast(size=1)
+    bad_tensor = Tensor[Undecided](
+        id="x",
+        axes={"fold": 2, "four": 4, "w": 32},
+        dtype=mp.Scalar.BF16,
+        memory=MemorySpace.DM,
+        space=None,
+    )
+    bad_pair = mp.Pair(
+        left=mp.Symbol(symbol="fold", size=2), right=mp.Symbol(symbol="four", size=4)
+    )
+    bad_slice = mp.Padding(inner=bad_pair, padding=64)
+    bad_layout = Layout(
+        chip=one, cluster=one, slice=bad_slice, lane=one, element=mp.Symbol(symbol="w", size=32)
+    )
+    assert not limits.is_legal(Placement(bad_tensor, MemorySpace.DM, bad_layout))
+
+    ok_tensor = Tensor[Undecided](
+        id="x_single",
+        axes={"eight": 8, "w": 32},
+        dtype=mp.Scalar.BF16,
+        memory=MemorySpace.DM,
+        space=None,
+    )
+    ok_slice = mp.Padding(inner=mp.Symbol(symbol="eight", size=8), padding=64)
+    ok_layout = Layout(
+        chip=one, cluster=one, slice=ok_slice, lane=one, element=mp.Symbol(symbol="w", size=32)
+    )
+    assert limits.is_legal(Placement(ok_tensor, MemorySpace.DM, ok_layout))

@@ -40,11 +40,14 @@ __all__ = [
     "RawVauArgs",
     "RawVauAxisMeta",
     "RawVauAxisWrap",
+    "RawVauLabel",
+    "RawVauLabelStride",
     "RawVauNode",
     "RawVauOp",
     "RawVauPackWrap",
     "RawVauShape",
     "RawVauSubShape",
+    "RawVauTag",
     "RawWriteView",
     "SFU_OPS",
     "crosses_chip",
@@ -95,10 +98,28 @@ def crosses_cluster(sources: tuple[RawRedistSource, ...], chips: int) -> bool:
     )
 
 
+class RawVauLabel(InputModel):
+    inner: str = ""
+
+
+class RawVauLabelStride(InputModel):
+    label: RawVauLabel | None = None
+
+
+class RawVauTag(InputModel):
+    label_stride: RawVauLabelStride | None = Field(default=None, alias="LabelStride")
+
+
 class RawVauAxisMeta(InputModel):
     """Axis extent inside a `VAU` packed shape node."""
 
     size: int = 1
+    tag: RawVauTag | str | None = None
+
+    def label(self) -> str:
+        if isinstance(self.tag, RawVauTag) and (ls := self.tag.label_stride) and ls.label:
+            return ls.label.inner
+        return self.tag if isinstance(self.tag, str) else ""
 
 
 class RawVauAxisWrap(InputModel):
@@ -132,6 +153,13 @@ class RawVauNode(InputModel):
             return math.prod(ax.size() for ax in self.pack.sub_shape.axes)
         return 1
 
+    def labeled_axes(self) -> tuple[tuple[str, int], ...]:
+        if self.axis is not None and self.axis.axis is not None:
+            return ((self.axis.axis.label(), max(1, self.axis.axis.size)),)
+        if self.pack is not None and self.pack.sub_shape is not None:
+            return tuple(pair for ax in self.pack.sub_shape.axes for pair in ax.labeled_axes())
+        return ()
+
 
 class RawVauShape(InputModel):
     """Level-grouped `VAU` input shape encoding per-slice and active-slice extents."""
@@ -150,11 +178,22 @@ class RawVauShape(InputModel):
                 slices *= prod
         return (slices * in_slice, in_slice)
 
+    def in_slice_axes(self) -> tuple[tuple[str, int], ...]:
+        levels = VAU_IN_SLICE_LEVELS | {"Access"}
+        return tuple(
+            pair
+            for level, nodes in self.shape
+            if level in levels
+            for node in nodes
+            for pair in node.labeled_axes()
+        )
+
 
 class RawVauOp(InputModel):
     """One scalar/vector ALU or SFU node inside `ve_args.vau`."""
 
     op: str | InputModel | None = None
+    reduce_axes: tuple[RawVauLabel, ...] = ()
 
     def op_name(self) -> str:
         if isinstance(self.op, str):
@@ -162,6 +201,9 @@ class RawVauOp(InputModel):
         if isinstance(self.op, InputModel) and self.op.model_extra:
             return next(iter(self.op.model_extra))
         return ""
+
+    def reduce_labels(self) -> frozenset[str]:
+        return frozenset(ax.inner for ax in self.reduce_axes if ax.inner)
 
 
 class RawVauArgs(InputModel):

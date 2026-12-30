@@ -17,8 +17,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ParsedBroadcast", "Placement", "RawBroadcastBody", "RawBroadcastSpec",
-    "RawContractionArgs", "RawTransposeArgs", "RawVeArgs", "RawVeSignature",
-    "RawVruArgs", "RawVruNode", "RawVruOperand", "RemapLayout", "parse_broadcast",
+    "RawContractionArgs", "RawSpecialFetchOption", "RawTableLookup", "RawTableLookupEntry",
+    "RawTransposeArgs", "RawVeArgs", "RawVeSignature", "RawVruArgs", "RawVruNode",
+    "RawVruOperand", "RemapLayout", "parse_broadcast",
 ]  # fmt: skip
 
 SLICES_PER_PE = 64
@@ -248,11 +249,35 @@ class RawVruArgs(InputModel):
         )
 
 
+class RawTableLookupEntry(InputModel):
+    value_type: str = ""
+
+
+class RawTableLookup(InputModel):
+    value_type: str = ""
+    paired_nibble: RawTableLookupEntry | None = Field(default=None, alias="PairedNibble")
+    single_nibble: RawTableLookupEntry | None = Field(default=None, alias="SingleNibble")
+
+    def output_dtype(self) -> str:
+        if self.value_type:
+            return self.value_type
+        for entry in (self.paired_nibble, self.single_nibble):
+            if entry is not None and entry.value_type:
+                return entry.value_type
+        return ""
+
+
+class RawSpecialFetchOption(InputModel):
+    table_lookup: RawTableLookup | str | None = None
+
+
 class RawContractionArgs(InputModel):
     input_shape: RawVisaShape | None = None
     computation_shape: RawVisaShape | None = None
     output_shape: RawVisaShape | None = None
+    trf_shape: RawVisaShape | None = None
     input_element_type: str = "Int8"
+    trf_element_type: str = ""
 
 
 class RawTransposeArgs(InputModel):

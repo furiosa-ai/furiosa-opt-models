@@ -258,3 +258,18 @@ def test_register_cache_overflow(run: int | None) -> None:
         registers=registers,
     )
     assert PRICE.ve(item).lower.microseconds == pytest.approx(0.16 + round(128 * 11.5) / 2000)
+
+
+def test_vrf_bank_modulo_conflict() -> None:
+    """Two VRF operands colliding mod 8 pay 4.09 cy/pkt; 9-row stagger removes the bank stall."""
+
+    def make(regs: tuple[range, ...]) -> float:
+        it = Ve("u", 8192, 2, SUB, dtype=Scalar.F32, slice_ops=8192, packets=2048, registers=regs)
+        return PRICE.ve(it).lower.microseconds
+
+    t_bad = make((range(0, 8), range(8, 16)))
+    t_stagger = make((range(0, 8), range(9, 17)))
+    assert t_bad == pytest.approx(0.16 + 2048 * 4.09 / 1000)
+    assert t_stagger == pytest.approx(0.16 + 2048 / 1000)
+    assert make((range(0, 9), range(9, 18))) == pytest.approx(t_stagger)
+    assert t_bad / t_stagger > 3.0

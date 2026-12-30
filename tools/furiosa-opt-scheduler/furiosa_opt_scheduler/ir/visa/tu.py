@@ -9,7 +9,7 @@ from ...machine import Chip
 from ...machine.chip import Drain
 from .. import work as wk
 from ..mapping import Scalar, to_factors
-from .broadcast import parse_broadcast
+from .broadcast import Placement, parse_broadcast
 from .program_tree import Roots
 from .schema import RawTensorOp, RawVisaShape, VisaAxisLevel, VisaBroadcast, VisaRegion
 
@@ -84,10 +84,24 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             if fsrc.is_main_context is True
             else unit
         )
+        src_part = (
+            tuple(
+                m
+                for ax, m in fsrc.sram_input_shape.mappings.items()
+                if ax in (VisaAxisLevel.PARTITIONING, VisaAxisLevel.SLICE)
+            )
+            if fsrc.sram_input_shape is not None
+            else ()
+        )
+        src_sl = (
+            prod(m.active_size() for m in src_part)
+            if src_part
+            else (1 if fsrc.sram_input_shape is not None else None)
+        )
         sw = (
             wk.Switch(
                 origin, ftot, p.ring_size, p.label, p.slice0, fsl or None, fu,
-                axes=shape_axes(fsrc.sram_input_shape), slice1=p.slice1,
+                axes=shape_axes(fsrc.sram_input_shape), slice1=p.slice1, active_slices=src_sl,
             ),
         )  # fmt: skip
     ca, va, ta = args.contraction_args, args.ve_args, args.transpose_args
@@ -119,6 +133,11 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                     columns = temporal[-1].extent if len(temporal) > 1 else 1
                     groups = temporal[-2].extent if len(temporal) > 1 else 1
                     drain = Drain(ring, columns, groups, ta is not None, va.vau is not None)
+        trf_dt = parse_dtype(ca.trf_element_type or ca.input_element_type)
+        acc = c_sh.mappings.get(VisaAxisLevel.ACCESS) if c_sh else None
+        read_w = trf_dt.byte_size(acc.active_size()) if acc else 0
+        trf_in = ca.trf_shape.mappings.get(VisaAxisLevel.IN_SLICE) if ca.trf_shape else None
+        trf_rows = trf_dt.byte_size(trf_in.active_size()) // read_w if trf_in and read_w > 0 else 0
         dpe = wk.Dpe(
             origin,
             elems_of(c_sh),
@@ -138,6 +157,9 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             commit_bytes=bytes_of(args.output_shape, args.output_element_type)[1]
             if args.output_shape and args.output_shape.region in (VisaRegion.SRAM, VisaRegion.DM)
             else 0,
+            trf_rows_per_bank=trf_rows,
+            trf_read_bytes=read_w or 64,
+            pe_mask=Placement.of(c_sh).pe_mask if c_sh else 0,
         )
         if c_sh and (rows := c_sh.mappings.get(VisaAxisLevel.TRF_MAC_ROWS)) and rows.active_size():
             dpe = dpe.issued(chip, rows.active_size())

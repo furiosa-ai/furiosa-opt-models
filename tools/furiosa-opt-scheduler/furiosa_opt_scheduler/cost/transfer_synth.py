@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from ..ir import mapping as mp
 from ..ir import switch, work
 from ..ir.plan import Layout, Method
+from ..ir.visa.checks import has_padded_pair
 from ..machine import Machine
 from .route import packet_elems, switch_route
 
@@ -76,6 +77,7 @@ class Boundary:
             return out
         if (
             src.slice == dst.slice
+            and not has_padded_pair(src.slice)
             and mp.to_factors(src.element, self.axes)
             and mp.to_factors(dst.element, self.axes)
         ):

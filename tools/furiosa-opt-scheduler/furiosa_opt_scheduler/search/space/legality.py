@@ -11,6 +11,7 @@ from ...ir import mapping as mp
 from ...ir import work
 from ...ir.mapping import Scalar
 from ...ir.plan import Layout, Partition, PlanError, Tensor, Undecided
+from ...ir.visa.checks import has_padded_pair, packet_crosses_axis
 from ...ir.work import MemorySpace
 from ...machine import Compiler, Machine
 from .stripe import build_partition
@@ -180,6 +181,12 @@ class Limits:
                     return False
         return True
 
+    @staticmethod
+    def legal_contraction(p: Placement, reduce_axes: Collection[str]) -> bool:
+        """Rejects TRF contraction operands whose reduced axes cross a contraction packet."""
+        pkt = 64 if p.tensor.dtype.bits <= 8 else 32
+        return packet_crosses_axis(p.space.element, pkt, p.tensor.axes, reduce_axes) is None
+
     def is_legal(self, p: Placement) -> bool:
         t, m, c = p.tensor, self.machine, self.compiler
         ch, sram = m.chip, m.chip.cluster.pe.sram
@@ -242,11 +249,10 @@ class Limits:
             case MemorySpace.DM:
                 dm = per_slice * levels[1].allocated(axes) * slices
                 return (
-                    per_slice % DM_ALIGNMENT_BYTES == 0
-                    and per_slice <= slice_cap
-                    and dm <= dm_cap
+                    not has_padded_pair(levels[2]) and per_slice % DM_ALIGNMENT_BYTES == 0
+                    and per_slice <= slice_cap and dm <= dm_cap
                     and (not check_ppn or (dm + page - 1) // page <= max_pages)
-                )
+                )  # fmt: skip
             case MemorySpace.TRF:
                 return per_slice <= trf and per_slice % 8 == 0
             case MemorySpace.VRF:

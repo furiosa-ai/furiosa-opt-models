@@ -12,8 +12,16 @@ from ..mapping import Mapping, MappingNode, Scalar
 from ..mapping.nodes import RawDict
 from ..schema import InputModel
 from .access import Access
-from .broadcast import RawBroadcastSpec as BcastSpec
-from .broadcast import RawContractionArgs, RawTransposeArgs, RawVeArgs, RawVeSignature
+from .broadcast import (
+    RawBroadcastSpec as BcastSpec,
+)
+from .broadcast import (
+    RawContractionArgs,
+    RawSpecialFetchOption,
+    RawTransposeArgs,
+    RawVeArgs,
+    RawVeSignature,
+)
 from .control import RawGatherPrefix
 from .meta import RawStatementMeta
 from .scalars import (
@@ -66,17 +74,10 @@ class VisaAxisLevel(StrEnum):
     ACCESS = "Access"
 
 
-IN_SLICE_AXES = frozenset(
-    {
-        VisaAxisLevel.IN_SLICE,
-        VisaAxisLevel.ELEMENT,
-        VisaAxisLevel.PACKET,
-        VisaAxisLevel.TIME,
-        VisaAxisLevel.LANE,
-        VisaAxisLevel.TRF_MAC_ROWS,
-        VisaAxisLevel.ACCESS,
-    }
-)
+IN_SLICE_AXES = frozenset({
+    VisaAxisLevel.IN_SLICE, VisaAxisLevel.ELEMENT, VisaAxisLevel.PACKET,
+    VisaAxisLevel.TIME, VisaAxisLevel.LANE, VisaAxisLevel.TRF_MAC_ROWS, VisaAxisLevel.ACCESS,
+})  # fmt: skip
 SLICE_AXES = frozenset({VisaAxisLevel.CLUSTER, VisaAxisLevel.PARTITIONING, VisaAxisLevel.SLICE})
 VisaOpField = Annotated[VisaOpKind | str, Field(union_mode="left_to_right")]
 VisaRegionField = Annotated[VisaRegion | str, Field(union_mode="left_to_right")]
@@ -115,8 +116,10 @@ class RawFetchArgs(InputModel):
     interleave_label: str | None = None
     sram_input_shape: RawVisaShape | None = None
     sram_input_element_type: str = ""
+    output_element_type: str = ""
     broadcast_kind: VisaBroadcastField = VisaBroadcast.DIRECT
     is_main_context: bool | None = None
+    special_fetch_option: RawSpecialFetchOption | None = None
 
 
 class RawOpArgs(InputModel):

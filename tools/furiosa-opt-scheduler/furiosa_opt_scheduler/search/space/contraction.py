@@ -6,7 +6,7 @@ from ...ir import work
 from ...ir.mapping import Scalar
 from ...ir.plan import Factors, Method, Op, Undecided
 from ...machine.chip import Chip, Drain
-from .legality import Placement
+from .legality import Limits, Placement
 from .operands import Operands
 
 __all__ = ["Contraction", "steps"]
@@ -63,7 +63,7 @@ class Contraction:
             ):
                 continue
             parts = prod(sizes[a] // n for a, n in op.strip.items())
-            if rows % parts:
+            if rows % parts or not Limits.legal_contraction(reg, op.reduce_axes):
                 continue
             if issued := self.issue(count, fetch, reg, rows, parts):
                 method = Method.SWITCH_MAIN if fetch else Method(unit.value)

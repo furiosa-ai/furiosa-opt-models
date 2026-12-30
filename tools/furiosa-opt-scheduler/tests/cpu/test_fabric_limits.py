@@ -5,18 +5,11 @@ import time
 import pytest
 from test_fluid_contention import BF16, FP8, assert_interval_close, fast_link_machine, make_graph
 
-from furiosa_opt_scheduler.cost import (
-    CycleError,
-    duration,
-    simulate_fluid,
-)
+from furiosa_opt_scheduler.cost import CycleError, duration, simulate_fluid
 from furiosa_opt_scheduler.cost.fabric_profile import Banks
 from furiosa_opt_scheduler.ir import work
-from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection, LinkKind
-from furiosa_opt_scheduler.machine import (
-    Machine,
-    MemoryContention,
-)
+from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection, LinkKind, MemorySpace
+from furiosa_opt_scheduler.machine import Machine, MemoryContention
 from furiosa_opt_scheduler.result import Err, Ok
 
 
@@ -261,3 +254,39 @@ def test_same_slice_landing_stall() -> None:
     )
     res_d = simulate_fluid(make_graph((d_land, d_fill)), mach)
     assert isinstance(res_d, Ok) and res_d.value[0][1].end.upper < res_d.value[0][0].end.upper
+
+
+def test_trf_bank_conflict_stall() -> None:
+    """Main 64-B TRF reads across >4 rows/bank stall Sub to_trf; <=4 rows or 32 B do not."""
+    mach = Machine()
+
+    def fill(mask: int = 0) -> work.Sram:
+        return work.Sram(
+            "f", 16_777_216, 8, False, slice_bytes=32_768, unit=ComputeUnit.SUB,
+            pe_mask=mask, target=MemorySpace.TRF,
+        )  # fmt: skip
+
+    def dpe(rows: int, width: int, mask: int = 0) -> work.Dpe:
+        return work.Dpe(
+            "d", 1_073_741_824, FP8, ComputeUnit.MAIN, uses_ve=False,
+            trf_rows_per_bank=rows, trf_read_bytes=width, pe_mask=mask,
+        )  # fmt: skip
+
+    solo = duration(fill(), MemoryContention.UNCONTENDED, mach)
+    bad = dpe(16, 64)
+    res_bad = simulate_fluid(make_graph((fill(), bad)), mach)
+    assert isinstance(res_bad, Ok)
+    s0 = res_bad.value[0][0]
+    stall = s0.end.lower.microseconds - s0.start.lower.microseconds - solo.lower.microseconds
+    assert stall == pytest.approx(
+        duration(bad, MemoryContention.UNCONTENDED, mach).lower.microseconds - 0.2, rel=0.1
+    )
+    for ok_dpe in (dpe(4, 64), dpe(16, 32), dpe(16, 64, 0x0F)):
+        res_ok = simulate_fluid(make_graph((ok_dpe, fill(0xF0 if ok_dpe.pe_mask else 0))), mach)
+        assert isinstance(res_ok, Ok)
+        s1 = res_ok.value[0][1]
+        assert s1.end.lower.microseconds - s1.start.lower.microseconds == pytest.approx(
+            solo.lower.microseconds
+        ) and s1.end.upper.microseconds - s1.start.upper.microseconds == pytest.approx(
+            solo.upper.microseconds
+        )

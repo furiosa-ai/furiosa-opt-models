@@ -57,6 +57,13 @@ class Dpe:
     commit_bytes: int = 0
     drain: Drain = Drain()
     dwell: int = 1
+    trf_rows_per_bank: int = 0
+    trf_read_bytes: int = 64
+    pe_mask: int = 0
+
+    @property
+    def trf_bank_conflict(self) -> bool:
+        return self.trf_rows_per_bank > 4 and self.trf_read_bytes >= 64
 
     def mapped(self, chip: Chip, rows: int) -> Dpe:
         return replace(self.issued(chip, rows), rows=rows)
@@ -215,6 +222,7 @@ class Switch:
     slice1: int | None = None
     time0: int = 1
     target: MemorySpace | None = None
+    active_slices: int | None = None
 
     def __post_init__(self) -> None:
         assert self.ring_size >= 1

@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..ir import OpId
-from ..ir.work import Dpe, Engine, Hbm, Sram
+from ..ir.work import Dpe, Engine, Hbm, MemorySpace, Sram
 from ..machine import Duration, Interval, Machine, MemoryContention
 from ..result import Err, Ok, Result
 from .duration import duration
@@ -147,6 +147,7 @@ def simulate_fluid(
                     and isinstance(item, Sram)
                     and item.engine is Engine.SUB
                     and item.slice_bytes
+                    and item.target is not MemorySpace.TRF
                 ):
                     continue
                 if best_i is None or heap[0] < best_i:
@@ -179,14 +180,10 @@ def simulate_fluid(
                         elapsed = round((t - starts[main]) * chip.tcp_clock / 1e6)
                         consumed = round((t - starts[sub]) * chip.tcp_clock / 1e6)
                         length = max(0, (profs[sub].sub_read + 7) // 8 - consumed)
-                        waits = sum(
-                            s.stall(length, consumed * 8, elapsed) for s in profs[main].streams
-                        )
-                        clock = (
-                            chip.cluster.pe.tu.dpe.half_clock
-                            if idx == main and isinstance(events[main].item, Dpe)
-                            else 0
-                        )
+                        streams = profs[main].streams
+                        waits = sum(s.stall(length, consumed * 8, elapsed) for s in streams)
+                        is_dpe = idx == main and isinstance(events[main].item, Dpe)
+                        clock = chip.cluster.pe.tu.dpe.half_clock if is_dpe else 0
                         loss = (2 * waits + clock) * 1e6 / chip.core_clock
                         if sub in active:
                             active[sub] += loss
@@ -218,11 +215,18 @@ def simulate_fluid(
             h_sc = caps.water_fill(hbm_d, ceiling * hbm_share)
             dm_d = [(i, dm_r[i]) for i in active if dm_r[i] > 0.0 and (main is None or i != sub)]
             mapped = any(
-                isinstance(item := events[i].item, Dpe) and item.read_bytes is not None
-                for i in active
+                isinstance(it := events[i].item, Dpe) and it.read_bytes is not None for i in active
             )
             d_sc = caps.water_fill(dm_d, banks if mapped else caps.dm_port)
-            rates = {i: min(h_sc.get(i, 1.0), d_sc.get(i, 1.0)) for i in active}
+            trf_pes = 0
+            for k in active:
+                trf_pes |= profs[k].trf_conflict_pes
+            rates = {
+                i: 0.0
+                if profs[i].trf_writer_pes & trf_pes
+                else min(h_sc.get(i, 1.0), d_sc.get(i, 1.0))
+                for i in active
+            }
 
             # Compute delta directly to avoid catastrophic cancellation at large clocks.
             dt, eps = math.inf, max(1e-15, 1e-12 * max(1.0, t))
@@ -235,7 +239,8 @@ def simulate_fluid(
             if finishing:
                 dt = min(dt, max(0.0, finishing[0][0] - t))
             for i, rem in active.items():
-                dt = min(dt, rem / rates[i])
+                if rates[i] > 0.0:
+                    dt = min(dt, rem / rates[i])
             t += dt
             eps_n = max(1e-15, 1e-12 * max(1.0, t))
             done_now: list[int] = []
@@ -262,17 +267,13 @@ def simulate_fluid(
             observe(starts, ends, total)
         return starts, ends, total
 
+    def iv(a: float, b: float) -> Interval:
+        return Interval(Duration(min(a, b)), Duration(max(a, b)))
+
     s_lo, e_lo, tot_lo = run_bound(upper=False)
     s_hi, e_hi, tot_hi = run_bound(upper=True)
     spans = tuple(
-        TimelineSpan(
-            events[i].op_id,
-            events[i].item.engine,
-            Interval(Duration(min(s_lo[i], s_hi[i])), Duration(max(s_lo[i], s_hi[i]))),
-            Interval(Duration(min(e_lo[i], e_hi[i])), Duration(max(e_lo[i], e_hi[i]))),
-            events[i].coord,
-        )
-        for i in range(count)
+        TimelineSpan(ev.op_id, ev.item.engine, iv(s_lo[i], s_hi[i]), iv(e_lo[i], e_hi[i]), ev.coord)
+        for i, ev in enumerate(events)
     )
-    total_iv = Interval(Duration(min(tot_lo, tot_hi)), Duration(max(tot_lo, tot_hi)))
-    return Ok((spans, total_iv))
+    return Ok((spans, iv(tot_lo, tot_hi)))

@@ -82,6 +82,8 @@ class ItemProfile:
     sub_read: int
     landing_pes: int = 0
     dm_reader_pes: int = 0
+    trf_conflict_pes: int = 0
+    trf_writer_pes: int = 0
 
     @classmethod
     def of(cls, item: work.Item, machine: Machine) -> ItemProfile:
@@ -91,11 +93,13 @@ class ItemProfile:
         mask, ln_iv, hd_iv = ENG_BIT[item.engine], Interval.ZERO, dma.launch.interval
         hbm_b, is_rd, is_wr, is_gath, dm_b, dpe_sl = 0.0, False, False, False, 0.0, 0
         all_pe = (1 << (chip.clusters * chip.cluster.pes)) - 1
-        land_pes = reader_pes = 0
+        land_pes = reader_pes = trf_c_pes = trf_w_pes = 0
         match item:
             case work.Dpe():
                 mask |= BIT_DPE | (BIT_VE if item.occupies_ve else 0)
                 ln_iv = hd_iv = tu.dpe.launch.interval
+                if item.unit is work.ComputeUnit.MAIN and item.trf_bank_conflict:
+                    trf_c_pes = item.pe_mask or all_pe
                 if item.read_bytes is not None:
                     dm_b = float(item.read_bytes)
                 elif item.macs > 0:
@@ -135,6 +139,8 @@ class ItemProfile:
                 if item.slice_bytes is not None and not s_fan:
                     if item.engine is Engine.SUB and item.target is not work.MemorySpace.TRF:
                         mask |= BIT_VRF_WRITE
+                    elif item.engine is Engine.SUB and item.target is work.MemorySpace.TRF:
+                        trf_w_pes = item.pe_mask or all_pe
                     ln_iv = hd_iv = tu.te.fill_overhead.interval
                     act = min(chip.slices, max(1, item.active_slices or chip.slices))
                     dm_b = float(max(item.bytes_count, item.slice_bytes * act))
@@ -209,7 +215,7 @@ class ItemProfile:
         sub_read = read if item.engine is Engine.SUB else 0
         return cls(
             mask, ln_iv, hd_iv, hbm_b, is_rd, is_wr, is_gath, dm_b, dpe_sl,
-            tuple(streams), sub_read, land_pes, reader_pes,
+            tuple(streams), sub_read, land_pes, reader_pes, trf_c_pes, trf_w_pes,
         )  # fmt: skip
 
 

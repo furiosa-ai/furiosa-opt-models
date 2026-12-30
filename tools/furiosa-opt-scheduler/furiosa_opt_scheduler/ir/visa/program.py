@@ -13,6 +13,7 @@ from . import program_tree as pt
 from . import schema as vs
 from .access import Layout, Views
 from .arms import BoundEnv, loop_bounds
+from .checks import inspect_op
 from .control import Var, parse_expr, scalar_vars
 from .dma import bind_gather
 from .lower import lower_op_strict, output_allocation, sram_alloc
@@ -145,7 +146,8 @@ class Parser:
         if len(ops) != 1:
             return Err(f"TensorOp at statement {cmd.stmt_id} holds {len(ops)} operations")
         tag, op = next(iter(ops.items()))
-        cmd = replace(cmd, indirect=self.views.record(op, self.roots))
+        ind, chks = self.views.record(op, self.roots), inspect_op(tag, op, cmd.origin)
+        cmd = replace(cmd, indirect=ind, checks=chks)
         if tag is vs.VisaOpKind.TENSOR_DMA_DRAM_CHIP_SHUFFLE and not op.args.input_shape:
             sources = pt.rooted(self.roots, (op.input,))
             if len(sources) != 1 or (decl := self.declarations.get(sources[0])) is None:
@@ -166,6 +168,11 @@ class Parser:
         if any(isinstance(i, work.Ve) and i.run and i.vrf_slots for i in items.value):
             if (reads := self.registers.resolve(op, self.roots)) is None:
                 return Err(f"unresolved VRF allocation at statement {cmd.stmt_id}")
+            items = Ok(self.registers.bind(items.value, reads))
+        elif (
+            any(isinstance(i, work.Ve) and i.vrf_slots >= 2 for i in items.value)
+            and (reads := self.registers.resolve(op, self.roots)) is not None
+        ):
             items = Ok(self.registers.bind(items.value, reads))
         cmd = replace(cmd, items=items.value, uses=pt.rooted(self.roots, op.read_vars(tag)))
         if tag is vs.VisaOpKind.DMA_GATHER:
@@ -265,7 +272,6 @@ def parse_visa_program(
         return Err(f"unknown parameter tensors: {sorted(unknown)}")
     if unknown := parser.scalars.keys() - (parser.inputs - parser.loops):
         return Err(f"unknown scalar variables: {sorted(unknown)}")
-    return Ok(VisaProgram(
-        name, chips, tuple(parser.choices), body.value,
-        tuple(parser.scalars.items()), tuple(sorted(parser.scalar_names.items())),
-    ))  # fmt: skip
+    sc_items = tuple(parser.scalars.items())
+    nm_items = tuple(sorted(parser.scalar_names.items()))
+    return Ok(VisaProgram(name, chips, tuple(parser.choices), body.value, sc_items, nm_items))

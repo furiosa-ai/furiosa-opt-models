@@ -76,12 +76,19 @@ class Pricing:
         rr = ve.reduce_ops_per_cycle * clk
         stages = item.linear_stages or int(period is None)
         comp = period or Interval.ZERO
-        if (
-            item.registers
-            and not (item.run and not packets % item.run)
-            and (overflow := ve.overflow(packets, item.registers))
-        ):
-            comp = comp.max(overflow / core)
+        if item.registers and not (item.run and not packets % item.run):
+            if overflow := ve.overflow(packets, item.registers):
+                comp = comp.max(overflow / core)
+            active = tuple(lines for lines in item.registers if lines)
+            if len(active) >= 2:
+                cycle = math.lcm(*(len(lines) for lines in active))
+                full, rem = divmod(packets, cycle)
+                coll = [
+                    len({lines[i % len(lines)] % ve.vrf_banks for lines in active}) < len(active)
+                    for i in range(min(packets, cycle))
+                ]
+                if hits := full * sum(coll) + sum(coll[:rem]):
+                    comp = comp.max((hits * ve.vrf_bank_conflict_cycles) / Rate(clk, tol, clk))
         if stages:
             comp = comp.max((sl_ops * stages) / Rate(sr, tol, sr))
         if item.sfu_ops > 0:

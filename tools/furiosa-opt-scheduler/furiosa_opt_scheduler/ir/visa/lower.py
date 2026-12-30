@@ -104,13 +104,29 @@ def lower_op_strict(
             )  # fmt: skip
             if not direct:
                 p = parse_broadcast(src.broadcast_kind)
+                s_sh = src.sram_input_shape
+                part = (
+                    tuple(
+                        m
+                        for a, m in s_sh.mappings.items()
+                        if a in (VisaAxisLevel.PARTITIONING, VisaAxisLevel.SLICE)
+                    )
+                    if s_sh is not None
+                    else ()
+                )
+                src_sl = math.prod(m.active_size() for m in part) if part else (1 if s_sh else None)
                 return Ok((wk.Switch(
-                    origin, tot, p.ring_size, p.label, p.slice0,
-                    sl or None, fu, axes=ax, slice1=p.slice1, target=dst,
+                    origin, tot, p.ring_size, p.label, p.slice0, sl or None, fu,
+                    axes=ax, slice1=p.slice1, target=dst, active_slices=src_sl,
                 ),))  # fmt: skip
             return Ok(
-                (wk.Sram(origin, tot, 8, False, slice_bytes=sl, unit=fu, axes=ax, target=dst),)
-            )
+                (
+                    wk.Sram(
+                        origin, tot, 8, False, slice_bytes=sl, unit=fu, axes=ax,
+                        pe_mask=Placement.of(src.sram_input_shape).pe_mask, target=dst,
+                    ),
+                )
+            )  # fmt: skip
         case VisaOpKind.TU:
             return Ok(lower_tu(op, origin))
         case VisaOpKind.PCIE_DMA | VisaOpKind.ALL_REDUCE | VisaOpKind.COLLECTIVE:

@@ -4,16 +4,30 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Literal
 
+from ..ir import work
 from ..ir.schema import StrictModel
 from ..ir.visa.access import Region
 from .events import EventGraph
 
 __all__ = ["Hazard", "validate"]
 
+SHORT_CUSTOM_BROADCAST_RINGS = frozenset({16, 64, 128})
+
 
 class Hazard(StrictModel):
     code: Literal["HAZARD"] = "HAZARD"
-    kind: Literal["RAW", "WAR", "WAW", "STRIDE", "BOUNDS"]
+    kind: Literal[
+        "RAW",
+        "WAR",
+        "WAW",
+        "STRIDE",
+        "BOUNDS",
+        "BROADCAST_RING",
+        "INTRA_REDUCE_ACC",
+        "LUT_TO_TRF",
+        "HALF_PE_PACKET",
+        "PADDED_SLICE_PAIR",
+    ]
     event: int
     buffer: int | str
     previous: int | None = None
@@ -89,9 +103,32 @@ def validate(graph: EventGraph) -> tuple[Hazard, ...]:
         (prior.writers if use.mode == "W" else prior.readers).append(use)
 
     for i, event in enumerate(events):
+        sw = (
+            event.item
+            if isinstance(event.item, work.Switch)
+            else event.item.fetch
+            if isinstance(event.item, work.Dpe)
+            else None
+        )
+        if (
+            sw is not None
+            and sw.config == "CustomBroadcast"
+            and sw.active_slices == 1
+            and sw.ring_size in SHORT_CUSTOM_BROADCAST_RINGS
+        ):
+            issues.append(
+                Hazard(
+                    kind="BROADCAST_RING",
+                    event=i,
+                    buffer=sw.origin,
+                    detail=f"single-slice CustomBroadcast ring_size={sw.ring_size}",
+                )
+            )
         cmd = event.command
         if cmd is None:
             continue
+        for chk in cmd.checks:
+            issues.append(Hazard(kind=chk.kind, event=i, buffer=chk.buffer, detail=chk.detail))
         if (view := cmd.indirect) is not None:
             if len(view.strides) > 1:
                 issues.append(

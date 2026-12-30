@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from ...result import Err, Ok, Result
 from .. import work
 from .access import Indirect, Region
+from .checks import OpCheck
 from .control import Binary, Const, Expr, Select, Var, Widen
 
 __all__ = [
@@ -40,6 +41,7 @@ class ProgCmd:
     writes: tuple[Region, ...] = ()
     waits: tuple[int, ...] | None = None
     indirect: Indirect | None = None
+    checks: tuple[OpCheck, ...] = ()
 
 
 def references(expr: Expr | None, axis: int | None) -> bool:

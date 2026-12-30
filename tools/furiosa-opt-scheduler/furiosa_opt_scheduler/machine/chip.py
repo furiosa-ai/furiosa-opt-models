@@ -138,6 +138,8 @@ class Ve:
     sfu_ops_per_cycle: float = 4.0
     reduce_ops_per_cycle: float = 16.0
     vrf_slots: int = 2
+    vrf_banks: int = 8
+    vrf_bank_conflict_cycles: float = 4.09
     register_cache_lines: int = 32
     register_overflow_cycles: float = 11.5
     reduction_latency: Overhead = field(
