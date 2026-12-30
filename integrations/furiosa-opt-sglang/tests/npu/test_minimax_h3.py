@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from integrations.conftest import Device
-from integrations.h3 import PROFILE, assert_generated_media, checkpoint, t2va_request
+from tests.integrations.conftest import Device
+from tests.integrations.diffusion import PROFILE, assert_generated_media, checkpoint, t2va_request
 
 
 @pytest.mark.local_checkpoint

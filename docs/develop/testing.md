@@ -41,8 +41,8 @@ By default, inventory-parametrized tests run representative witnesses; pass `--a
 See the feature's serving guide for any additional test setup and model-specific inputs.
 A test that compares with [reference outputs](#reference-outputs) reads them from `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or from the directory passed to `--references <dir>`.
 
-Shared test setup lives in `integrations/conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both frameworks.
-`integrations/vllm_test_support.py` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
+Shared test setup lives in `tests/integrations/`, in `conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both frameworks.
+`support.py` in the vLLM plugin's `tests/` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
 Shared input contracts are tested in the furiosa-opt-models Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 
 ## Reference outputs

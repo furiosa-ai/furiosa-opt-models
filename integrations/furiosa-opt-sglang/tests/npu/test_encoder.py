@@ -10,8 +10,8 @@ from typing import Final
 
 import pytest
 import torch
-from integrations.conftest import INVENTORY, Device
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
+from tests.integrations.conftest import INVENTORY, Device
 
 from furiosa_opt_sglang.encoder.inputs import adapter_for
 from furiosa_opt_sglang.encoder.runner import Media

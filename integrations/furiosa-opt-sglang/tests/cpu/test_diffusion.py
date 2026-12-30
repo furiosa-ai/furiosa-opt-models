@@ -11,11 +11,11 @@ from typing import Any
 
 import pytest
 import torch
-from integrations.conftest import Inventory
-from integrations.h3 import t2va_request
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from tests.integrations.conftest import Inventory
+from tests.integrations.diffusion import t2va_request
 
 import furiosa_opt_sglang.diffusion  # noqa: F401
 from furiosa_opt_sglang.diffusion.config import (

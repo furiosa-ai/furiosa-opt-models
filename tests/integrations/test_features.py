@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Final, Literal, final
 
 import pytest
-from integrations.conftest import INVENTORY, Inventory
-from integrations.features import (
+
+from tests.integrations.conftest import INVENTORY, REPO_ROOT, Inventory
+from tests.integrations.features import (
     QUANTIZED_FEATURE,
     WHEN,
     CollectedItem,
@@ -29,8 +30,8 @@ pytestmark = pytest.mark.cpu
 
 FRAMEWORKS: Final = ("vLLM", "SGLang")
 ROOTS: Final[dict[str, Path]] = {
-    "vLLM": Path(__file__).resolve().parent / "furiosa-opt-vllm/tests",
-    "SGLang": Path(__file__).resolve().parent / "furiosa-opt-sglang/tests",
+    "vLLM": REPO_ROOT / "integrations/furiosa-opt-vllm/tests",
+    "SGLang": REPO_ROOT / "integrations/furiosa-opt-sglang/tests",
 }
 
 
@@ -368,11 +369,7 @@ def test_covers_every_feature(framework: str) -> None:
     param_marks: set[str] = set()
     function_level_quantized: list[str] = []
 
-    paths = list(directory.rglob("*.py"))
-    if framework == "vLLM":
-        # The suite imports its per-row quantized marker provider from shared test support.
-        paths.append(Path(__file__).with_name("vllm_test_support.py"))
-    for path in sorted(paths):
+    for path in sorted(directory.rglob("*.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
         file_marks, file_static, file_dynamic, file_quant, file_params = WitnessScanner.scan(
             tree, path, table
@@ -453,7 +450,7 @@ def test_collector_catches_dropped_or_misapplied_quantized_models(tmp_path: Path
     ]
     rows_code = f"""
 import pytest
-from integrations.features import FeatureTable
+from tests.integrations.features import FeatureTable
 
 ROWS = {rows!r}
 
@@ -526,7 +523,7 @@ def test_rejects_ineligible_witnesses(tmp_path: Path) -> None:
     ]
     base_conftest = """
 import pytest
-from integrations.features import FeatureTable
+from tests.integrations.features import FeatureTable
 
 ROWS = [{bf16_row}, *{quantized_entries}]
 

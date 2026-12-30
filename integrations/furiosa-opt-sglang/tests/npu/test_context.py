@@ -7,12 +7,12 @@ from typing import Final, Literal, NotRequired
 import pytest
 import torch
 from huggingface_hub import snapshot_download
-from integrations.conftest import INVENTORY, Session
-from integrations.reference import GreedyCache
 from pydantic import JsonValue, TypeAdapter
 from test_server import Chips
 from test_server import chips as chips
 from test_server import plugin as plugin
+from tests.integrations.conftest import INVENTORY, Session
+from tests.integrations.reference import GreedyCache
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from typing_extensions import TypedDict
 

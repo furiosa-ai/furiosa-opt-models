@@ -7,7 +7,7 @@ from typing import NamedTuple, final
 
 import pytest
 import torch
-from integrations.reference import GreedyCache, Reference
+from tests.integrations.reference import GreedyCache, Reference
 
 
 def test_quantize_nvfp4_matches_vllm() -> None:

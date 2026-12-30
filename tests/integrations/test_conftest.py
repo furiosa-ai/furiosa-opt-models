@@ -12,8 +12,9 @@ from textwrap import dedent
 from typing import NamedTuple, cast
 
 import pytest
-from integrations import checkpoints, conftest
-from integrations.conftest import INVENTORY, REPO_ROOT, Device, GroupOrder, Session
+
+from tests.integrations import checkpoints, conftest
+from tests.integrations.conftest import INVENTORY, REPO_ROOT, Device, GroupOrder, Session
 
 pytestmark = pytest.mark.cpu
 
@@ -24,17 +25,20 @@ def test_checkpoint_option_preserves_local_paths(tmp_path: Path) -> None:
     alias.symlink_to(tmp_path, target_is_directory=True)
     for selected in (tmp_path, alias):
         config = pytest.Config.fromdictargs(
-            {}, [str(tmp_path), "-p", "integrations.checkpoints", "--checkpoint", str(selected)]
+            {},
+            [str(tmp_path), "-p", "tests.integrations.checkpoints", "--checkpoint", str(selected)],
         )
         assert config.getoption("--checkpoint") == selected
         assert checkpoints.checkpoint_path(config) == selected.absolute()
-    missing = pytest.Config.fromdictargs({}, [str(tmp_path), "-p", "integrations.checkpoints"])
+    missing = pytest.Config.fromdictargs(
+        {}, [str(tmp_path), "-p", "tests.integrations.checkpoints"]
+    )
     with pytest.raises(pytest.fail.Exception, match="--checkpoint PATH"):
         checkpoints.checkpoint_path(missing)
 
 
 def test_h3_checkpoint_selects_release_profile(tmp_path: Path) -> None:
-    from integrations.h3 import checkpoint
+    from tests.integrations.diffusion import checkpoint
 
     root = tmp_path / "MiniMax-H3"
     profile = root / "FL2VA"
@@ -206,11 +210,7 @@ def test_xdist_two_workers_group_matching_parameters_with_shared_display_id(tmp_
     _ = (tmp_path / "conftest.py").write_text(
         dedent(
             """
-            from integrations.conftest import (
-                pytest_addoption,
-                pytest_collection_modifyitems,
-                pytest_configure,
-            )
+            pytest_plugins = ["tests.integrations.conftest"]
             """
         )
     )
@@ -372,11 +372,7 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
     _ = (tmp_path / "conftest.py").write_text(
         dedent(
             """
-            from integrations.conftest import (
-                pytest_addoption,
-                pytest_collection_modifyitems,
-                pytest_configure,
-            )
+            pytest_plugins = ["tests.integrations.conftest"]
             """
         )
     )
@@ -384,7 +380,7 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
         dedent(
             """
             import pytest
-            from integrations.conftest import Session
+            from tests.integrations.conftest import Session
 
             ROWS = [
                 {"id": "a1", "architecture": "Qwen3ForCausalLM"},
@@ -450,11 +446,7 @@ def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.M
     _ = (tmp_path / "conftest.py").write_text(
         dedent(
             """
-            from integrations.conftest import (
-                pytest_addoption,
-                pytest_collection_modifyitems,
-                pytest_configure,
-            )
+            pytest_plugins = ["tests.integrations.conftest"]
             """
         )
     )
@@ -465,8 +457,8 @@ def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.M
             import os
             from pathlib import Path
             import pytest
-            from integrations.conftest import Session
-            from integrations.reference import GreedyCache
+            from tests.integrations.conftest import Session
+            from tests.integrations.reference import GreedyCache
 
             def test_report(request: pytest.FixtureRequest) -> None:
                 session = Session.of(request.config)
@@ -538,8 +530,8 @@ def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.M
 
 
 def test_every_integration_test_file_lives_under_known_root() -> None:
-    """Every pytest file under `integrations/` belongs to the MECE root, cpu, or npu directory."""
-    root = Path(__file__).resolve().parent
+    """Every pytest file under `integrations/` belongs to a plugin's cpu or npu directory."""
+    root = REPO_ROOT / "integrations"
     ignored = {"__pycache__", "build", "dist"}
     found: list[Path] = []
     for path in sorted(root.rglob("*.py")):
@@ -560,12 +552,9 @@ def test_every_integration_test_file_lives_under_known_root() -> None:
         Path("furiosa-opt-sglang/tests/npu"),
     )
     stray = [
-        rel.as_posix()
-        for rel in found
-        if not (len(rel.parts) == 1 or any(rel.is_relative_to(known) for known in roots))
+        rel.as_posix() for rel in found if not any(rel.is_relative_to(known) for known in roots)
     ]
     assert not stray, f"Test files outside MECE CI discovery roots: {stray}"
-    assert any(len(rel.parts) == 1 for rel in found)
     for known in roots:
         assert any(rel.is_relative_to(known) for rel in found), f"No tests under {known}"
     for framework in ("furiosa-opt-vllm", "furiosa-opt-sglang"):
@@ -692,7 +681,7 @@ def test_device_open_reclaims_chips_when_holder_process_is_killed(tmp_path: Path
     script = (
         "import sys; from pathlib import Path; "
         f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
-        "from integrations.conftest import Device; "
+        "from tests.integrations.conftest import Device; "
         f"cm = Device.open(1, devices=Path({str(devices)!r}), pool=Path({str(pool)!r})); "
         "device = cm.__enter__(); print(device.chips, flush=True); "
         "import time; time.sleep(60)"

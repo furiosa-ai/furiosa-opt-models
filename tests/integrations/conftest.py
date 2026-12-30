@@ -17,7 +17,7 @@ from typing import ClassVar, Final, Literal, NotRequired, TypedDict, TypeVar, ca
 
 import pytest
 
-REPO_ROOT: Final = Path(__file__).resolve().parents[1]
+REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 RowT = TypeVar("RowT", bound=Mapping[str, object])
 
 

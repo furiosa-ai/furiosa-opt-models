@@ -13,8 +13,10 @@ from typing import ClassVar, Final, Literal, NamedTuple, cast, final, get_args
 from xml.etree import ElementTree
 
 import pytest
-from integrations.conftest import REPO_ROOT, Inventory
 from typing_extensions import override
+
+from tests.integrations import conftest
+from tests.integrations.conftest import REPO_ROOT, Inventory
 
 QUANTIZED_FEATURE: Final = "Quantized checkpoints (FP8, NVFP4)"
 
@@ -192,20 +194,13 @@ class Collector:
         entries = existing.split(os.pathsep) if existing else []
         if repo not in entries:
             env["PYTHONPATH"] = os.pathsep.join((*entries, repo))
-        integrations_root = (REPO_ROOT / "integrations").resolve()
-        under_integrations = bool(targets) and all(
-            (cwd / target).resolve().is_relative_to(integrations_root) for target in targets
-        )
-        extra_args = ["--all-models"]
-        if not under_integrations:
-            extra_args = ["-p", "integrations.conftest", *extra_args]
         result = subprocess.run(
             [
                 sys.executable,
                 "-m",
-                "integrations.features",
+                "tests.integrations.features",
                 str(output),
-                *extra_args,
+                "--all-models",
                 *(str(t) for t in targets),
             ],
             cwd=cwd,
@@ -238,11 +233,13 @@ class Collector:
     def main(cls, argv: Sequence[str]) -> int:
         if not argv:
             raise SystemExit(
-                "usage: python -m integrations.features <output.json> [pytest args...]"
+                "usage: python -m tests.integrations.features <output.json> [pytest args...]"
             )
         output = Path(argv[0])
         collector = cls()
-        code = int(pytest.main(["--collect-only", "-q", *argv[1:]], plugins=[collector]))
+        # Passed as a module, since pytest refuses to load a plugin by a name already imported.
+        plugins = [collector, conftest]
+        code = int(pytest.main(["--collect-only", "-q", *argv[1:]], plugins=plugins))
         if code != 0:
             return code
         _ = output.write_text(json.dumps(collector.records))

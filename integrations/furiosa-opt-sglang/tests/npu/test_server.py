@@ -19,9 +19,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, NotRequired,
 from urllib.request import Request, urlopen
 
 import pytest
-from integrations.conftest import INVENTORY, Device, Session
-from integrations.reference import ScoreReference
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
+from tests.integrations.conftest import INVENTORY, Device, Session
+from tests.integrations.reference import ScoreReference
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
 from typing_extensions import TypedDict
@@ -718,7 +718,7 @@ def test_prefix_cache(server: Callable[..., HTTPResponse]) -> None:
 @pytest.mark.feature("Text generation")
 def test_greedy_matches(server: Server, pytestconfig: pytest.Config) -> None:
     """Greedy token output agrees with the reference within BF16 top-score rounding."""
-    from integrations.reference import GreedyCache, Reference
+    from tests.integrations.reference import GreedyCache, Reference
     from transformers import AutoConfig, AutoTokenizer
 
     checkpoint = server.row["id"]

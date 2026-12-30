@@ -3,11 +3,11 @@
 from typing import TYPE_CHECKING
 
 import pytest
-from integrations.conftest import INVENTORY, Device
-from integrations.vllm_test_support import leased_llm
+from support import leased_llm
+from tests.integrations.conftest import INVENTORY, Device
 
 if TYPE_CHECKING:
-    from integrations.vllm_test_support import Options
+    from support import Options
 
 
 @pytest.mark.feature("Data parallelism")

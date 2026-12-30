@@ -6,8 +6,8 @@ from typing import Final
 
 import numpy as np
 import pytest
-from integrations.conftest import INVENTORY
-from integrations.vllm_test_support import leased_llm
+from support import leased_llm
+from tests.integrations.conftest import INVENTORY
 from transformers import PreTrainedTokenizerBase
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt

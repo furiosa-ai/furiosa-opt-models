@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from integrations.conftest import INVENTORY
-from integrations.vllm_test_support import leased_llm
+from support import leased_llm
+from tests.integrations.conftest import INVENTORY
 
 if TYPE_CHECKING:
     from vllm import LLM

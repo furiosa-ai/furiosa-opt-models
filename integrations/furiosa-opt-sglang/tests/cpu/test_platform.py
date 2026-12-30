@@ -6,8 +6,8 @@ from itertools import chain
 from pathlib import Path
 
 import pytest
-from integrations.conftest import INVENTORY
 from sglang.srt.server_args import ServerArgs, prepare_server_args
+from tests.integrations.conftest import INVENTORY
 from transformers import AutoConfig
 
 import furiosa_opt_models as engine

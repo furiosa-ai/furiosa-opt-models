@@ -4,7 +4,7 @@ from pathlib import Path
 from shutil import copyfile
 
 import pytest
-from integrations.conftest import Inventory
+from tests.integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 from furiosa_opt_vllm.diffusion.config import directory, fetch

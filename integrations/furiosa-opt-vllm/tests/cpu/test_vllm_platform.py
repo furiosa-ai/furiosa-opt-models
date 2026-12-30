@@ -3,8 +3,8 @@ from typing import Final, Literal, TypedDict, get_args
 
 import pytest
 import torch
-from integrations.conftest import INVENTORY
 from pydantic import ValidationError
+from tests.integrations.conftest import INVENTORY
 from transformers import (
     AutoConfig,
     BambaConfig,

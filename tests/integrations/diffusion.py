@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from integrations.conftest import Inventory
+
+from tests.integrations.conftest import Inventory
 
 PROFILE = (768, 1344, 124)
 FPS = 24

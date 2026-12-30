@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from integrations.conftest import INVENTORY
-from integrations.features import Collector
+from tests.integrations.conftest import INVENTORY
+from tests.integrations.features import Collector
 
 
 def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:

@@ -7,14 +7,14 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from integrations.conftest import Session
-from integrations.reference import ScoreReference
-from integrations.vllm_test_support import leased_llm, post
+from support import leased_llm, post
+from tests.integrations.conftest import Session
+from tests.integrations.reference import ScoreReference
 
 if TYPE_CHECKING:
     import torch
-    from integrations.conftest import Row
-    from integrations.vllm_test_support import Options
+    from support import Options
+    from tests.integrations.conftest import Row
     from vllm import LLM
     from vllm.entrypoints.pooling.scoring.typing import ScoreInput
 

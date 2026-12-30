@@ -10,10 +10,10 @@ from typing import TYPE_CHECKING, Final
 import pytest
 import torch
 from huggingface_hub import snapshot_download
-from integrations.conftest import INVENTORY
-from integrations.vllm_test_support import leased_llm
 from pydantic import JsonValue, TypeAdapter
 from safetensors.torch import load, save
+from support import leased_llm
+from tests.integrations.conftest import INVENTORY
 from typing_extensions import TypedDict
 from vllm import LLM, SamplingParams
 

@@ -22,7 +22,7 @@ dev = [
 typeCheckingMode = "all"
 pythonVersion = "3.11"
 pythonPlatform = "All"
-include = ["crates/furiosa-opt-python/python", "integrations"]
+include = ["crates/furiosa-opt-python/python", "integrations", "tests"]
 extraPaths = [
     "crates/furiosa-opt-python/python",
     "integrations/furiosa-opt-vllm",
@@ -59,7 +59,7 @@ docstring-code-format = true
 
 [tool.pytest.ini_options]
 addopts = ["-ra", "--strict-config", "--strict-markers"]
-testpaths = ["integrations"]
+testpaths = ["tests"]
 markers = [
     "model(name): identifies the model exercised by a test",
     "local_checkpoint: requires an explicitly supplied local composite checkpoint",

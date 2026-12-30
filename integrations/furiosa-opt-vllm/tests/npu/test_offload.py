@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from integrations.conftest import INVENTORY
-from integrations.vllm_test_support import leased_llm, post, serve
+from support import leased_llm, post, serve
 from test_preemption import CHECKPOINT, CONTEXT, PREEMPTED, counter, greedy
+from tests.integrations.conftest import INVENTORY
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import OffloadingConnectorWorker

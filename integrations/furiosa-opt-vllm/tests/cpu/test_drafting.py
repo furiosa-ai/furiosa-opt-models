@@ -9,8 +9,8 @@ from typing import Final
 
 import pytest
 from huggingface_hub import hf_hub_download
-from integrations.conftest import INVENTORY
 from test_vllm_platform import refused
+from tests.integrations.conftest import INVENTORY
 from transformers import BambaConfig, MambaConfig, PretrainedConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer

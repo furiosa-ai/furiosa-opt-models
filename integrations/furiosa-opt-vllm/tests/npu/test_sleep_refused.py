@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import pytest
-from integrations.conftest import INVENTORY
-from integrations.vllm_test_support import leased_llm
+from support import leased_llm
 from test_sleep import BLOCKS, CHECKPOINT, answers
+from tests.integrations.conftest import INVENTORY
 
 
 @pytest.mark.feature("Sleep mode")

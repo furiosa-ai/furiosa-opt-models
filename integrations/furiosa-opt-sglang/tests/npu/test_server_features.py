@@ -14,12 +14,12 @@ from typing import Final, NotRequired, TypedDict
 import pytest
 import torch
 from huggingface_hub import snapshot_download
-from integrations.conftest import INVENTORY, Session
 from safetensors.torch import load, save
 from test_server import DEFAULT, EMBEDDING_WITNESS, TOP, Chips, served
 from test_server import chips as chips
 from test_server import plugin as plugin
 from test_server import server as serving
+from tests.integrations.conftest import INVENTORY, Session
 
 server = serving
 

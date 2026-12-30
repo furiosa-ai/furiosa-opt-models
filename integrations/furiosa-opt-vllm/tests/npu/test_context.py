@@ -4,9 +4,9 @@ overrides set, as Transformers computes the same configuration."""
 from typing import TYPE_CHECKING
 
 import pytest
-from integrations.conftest import INVENTORY, Session
-from integrations.reference import GreedyCache
-from integrations.vllm_test_support import leased_llm
+from support import leased_llm
+from tests.integrations.conftest import INVENTORY, Session
+from tests.integrations.reference import GreedyCache
 
 from furiosa_opt_vllm import Refused
 

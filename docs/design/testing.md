@@ -82,13 +82,13 @@ Every framework integration suite splits its tests into two mutually exclusive, 
 
 Public exports of the installed `furiosa_opt_models` wheel are checked against its type stubs at build time by `mypy.stubtest` (Level 1/2), so they need no separate Python export test.
 Optional plugin dependencies required by feature tests (such as diffusion, Mooncake, or NIXL extras) belong in each plugin's `[project.optional-dependencies].test` so adding a feature needs no CI workflow edits.
-Shared test infrastructure lives in `integrations/test_*.py` and enforces that no integration test file falls outside those roots or duplicates basenames across `cpu/` and `npu/`.
+Shared test infrastructure lives in `tests/integrations/` and enforces that no integration test file falls outside those roots or duplicates basenames across `cpu/` and `npu/`.
 
 ### Hardware
 
 Never annotate tests with static chip-count marks or statically partition chips per worker.
 Rust device tests open hardware through `furiosa_opt_kernels::tests::open` (exposed under the `test-support` feature for downstream crates), queueing behind the shared host FIFO gate until the requested topology is free.
-Each Python launch choke point derives the required chip count directly from the launch topology (`tp * dp`, plus separate draft-model chips when placed apart) and opens free chips dynamically through `Device.open` (`integrations/conftest.py`) using kernel-managed `flock` locks over the same FIFO gate and per-chip lock pool.
+Each Python launch choke point derives the required chip count directly from the launch topology (`tp * dp`, plus separate draft-model chips when placed apart) and opens free chips dynamically through `Device.open` (`tests/integrations/conftest.py`) using kernel-managed `flock` locks over the same FIFO gate and per-chip lock pool.
 Leased chips are bound through `FURIOSA_VISIBLE_CHIPS` for the launch and released only after the process tree exits; if a worker dies abruptly, the kernel releases its locks automatically.
 
 ### Oracles { #assert-against-an-oracle }

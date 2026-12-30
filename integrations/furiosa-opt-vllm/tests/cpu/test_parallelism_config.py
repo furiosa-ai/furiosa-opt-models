@@ -3,7 +3,7 @@
 from typing import Any
 
 import pytest
-from integrations.conftest import INVENTORY
+from tests.integrations.conftest import INVENTORY
 
 
 @pytest.mark.usefixtures("platform_env")

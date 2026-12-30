@@ -5,8 +5,8 @@ from collections.abc import Generator
 from typing import Final
 
 import pytest
-from integrations.conftest import INVENTORY
-from integrations.vllm_test_support import leased_llm
+from support import leased_llm
+from tests.integrations.conftest import INVENTORY
 from vllm import LLM, SamplingParams
 from vllm.v1.watermarking import GumbelWatermarkDetector
 

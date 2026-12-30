@@ -21,9 +21,9 @@ from signal import SIGKILL, SIGTERM
 from typing import TYPE_CHECKING, Any, Final, Required, TypeVar
 
 import pytest
-from integrations.conftest import INVENTORY, Device, Row, Session
-from integrations.features import FeatureTable
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
+from tests.integrations.conftest import INVENTORY, Device, Row, Session
+from tests.integrations.features import FeatureTable
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 # Pydantic parses only this module's TypedDict before Python 3.12.

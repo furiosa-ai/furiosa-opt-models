@@ -14,10 +14,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import pytest
-from integrations.conftest import INVENTORY
-from integrations.reference import ScoreReference
-from integrations.vllm_test_support import leased_llm
 from pydantic import JsonValue, TypeAdapter
+from support import leased_llm
+from tests.integrations.conftest import INVENTORY
+from tests.integrations.reference import ScoreReference
 
 if TYPE_CHECKING:
     import torch

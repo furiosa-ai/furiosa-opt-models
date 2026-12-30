@@ -22,9 +22,9 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
-from integrations.conftest import Device, Inventory
-from integrations.h3 import JIT_SCRIPT_DEPRECATION
-from integrations.h3 import checkpoint as resolve_checkpoint
+from tests.integrations.conftest import Device, Inventory
+from tests.integrations.diffusion import JIT_SCRIPT_DEPRECATION
+from tests.integrations.diffusion import checkpoint as resolve_checkpoint
 from torch import nn
 
 from furiosa_opt_vllm.diffusion.inputs import CHIPS, Step

@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from integrations.conftest import INVENTORY, Device
 from test_draft_model import ACCEPTED, DRAFTED, counter
 from test_lora import MODEL, assert_peft_greedy, generate
+from tests.integrations.conftest import INVENTORY, Device
 
 if TYPE_CHECKING:
     from vllm import LLM

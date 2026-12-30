@@ -57,7 +57,7 @@ jobs:
             sglang:
               - 'integrations/furiosa-opt-sglang/**'
             shared:
-              - 'integrations/*.py'
+              - 'tests/**'
               - 'pyproject.toml'
               - 'uv.lock'
               - 'docs/models/inventory.json'
@@ -100,7 +100,7 @@ jobs:
               - '!crates/furiosa-opt-models/src/**'
               - '!crates/furiosa-opt-models/tests/**'
               - '!crates/furiosa-opt-python/**'
-              - '!integrations/*.py'
+              - '!tests/**'
               - '!integrations/furiosa-opt-vllm/**'
               - '!integrations/furiosa-opt-sglang/**'
 

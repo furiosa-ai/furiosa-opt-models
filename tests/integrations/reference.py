@@ -25,7 +25,7 @@ from typing import (
     final,
 )
 
-from integrations.conftest import Session
+from tests.integrations.conftest import Session
 
 if TYPE_CHECKING:
     import torch

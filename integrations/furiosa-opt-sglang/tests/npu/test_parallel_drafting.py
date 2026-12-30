@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from integrations.conftest import INVENTORY, Device
+from tests.integrations.conftest import INVENTORY, Device
 
 TARGET = "Qwen/Qwen3-1.7B"
 DRAFT = "amd/PARD-Qwen3-0.6B"

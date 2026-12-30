@@ -6,11 +6,11 @@ from typing import ClassVar
 from urllib.error import HTTPError
 
 import pytest
-from integrations.conftest import INVENTORY
 from pydantic import BaseModel, ConfigDict
 from test_server import Chips
 from test_server import chips as chips
 from test_server import plugin as plugin
+from tests.integrations.conftest import INVENTORY
 
 CHECKPOINT = "Qwen/Qwen3-0.6B"
 

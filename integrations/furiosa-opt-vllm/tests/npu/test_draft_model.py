@@ -8,9 +8,9 @@ from dataclasses import replace
 
 import pytest
 import torch
-from integrations.conftest import INVENTORY, Device, Session
-from integrations.reference import CausalReference, GreedyCache, Reference
-from integrations.vllm_test_support import leased_llm
+from support import leased_llm
+from tests.integrations.conftest import INVENTORY, Device, Session
+from tests.integrations.reference import CausalReference, GreedyCache, Reference
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig

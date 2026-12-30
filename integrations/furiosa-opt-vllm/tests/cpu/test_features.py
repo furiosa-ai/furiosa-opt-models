@@ -6,9 +6,8 @@ from contextlib import suppress
 from pathlib import Path
 
 import pytest
-from integrations.conftest import INVENTORY, Row
-from integrations.features import Collector
-from integrations.vllm_test_support import (
+from pydantic import ValidationError
+from support import (
     chips_for_flags,
     chips_for_options,
     parse_flags,
@@ -16,7 +15,8 @@ from integrations.vllm_test_support import (
     prefix_caching_enabled,
     stop,
 )
-from pydantic import ValidationError
+from tests.integrations.conftest import INVENTORY, Row
+from tests.integrations.features import Collector
 
 
 @pytest.mark.parametrize(

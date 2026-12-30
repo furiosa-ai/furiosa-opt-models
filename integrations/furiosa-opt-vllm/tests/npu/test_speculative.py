@@ -4,8 +4,8 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 import pytest
-from integrations.conftest import INVENTORY, Row, Session
-from integrations.vllm_test_support import Options, leased_llm
+from support import Options, leased_llm
+from tests.integrations.conftest import INVENTORY, Row, Session
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.sampling_params import RequestOutputKind

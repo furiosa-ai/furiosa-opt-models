@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import NoReturn, final
 
 import pytest
-from integrations.conftest import REPO_ROOT, Session
-from integrations.reference import GreedyCache, Reference
+
+from tests.integrations.conftest import REPO_ROOT, Session
+from tests.integrations.reference import GreedyCache, Reference
 
 pytestmark = pytest.mark.cpu
 
@@ -38,9 +39,9 @@ class FakeTokenizer:
 
 
 def test_imports_without_heavy_dependencies() -> None:
-    """Importing `integrations.reference` does not eagerly import Torch or framework packages."""
+    """Importing the reference helpers does not eagerly import Torch or framework packages."""
     script = (
-        "import sys, integrations.reference; "
+        "import sys, tests.integrations.reference; "
         "loaded = set(sys.modules) & {'torch', 'transformers', 'safetensors', "
         "'huggingface_hub', 'vllm', 'sglang'}; "
         "assert not loaded, loaded"

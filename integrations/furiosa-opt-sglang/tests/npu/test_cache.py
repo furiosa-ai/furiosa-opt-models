@@ -9,7 +9,7 @@ from pathlib import Path
 def run_isolated(mode: str, checkpoint: str, timeout: int) -> None:
     """Run `mode` on `checkpoint` in an interpreter of its own, on a chip of its own."""
     # The child runs this file as a script, without the repository on its path.
-    from integrations.conftest import INVENTORY, Device
+    from tests.integrations.conftest import INVENTORY, Device
 
     command = [sys.executable, __file__, mode, checkpoint, INVENTORY.revisions[checkpoint]]
     with Device.open(1) as device:
