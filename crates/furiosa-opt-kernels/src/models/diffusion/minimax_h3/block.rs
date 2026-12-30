@@ -69,4 +69,42 @@ pub struct BlockWeights<X: Memory = memory::Dram> {
     pub gate_proj: [X::Tensor<bf16, Chip, UpLayout>; 2],
     pub up_proj: [X::Tensor<bf16, Chip, UpLayout>; 2],
     pub down_proj: [X::Tensor<bf16, Chip, DownLayout>; 2],
+    /// Whether the head gains [bound the scores](bounds_scores), 1 or 0.
+    pub bounded: X::Tensor<i32, Chip, m![1]>,
+}
+
+/// Whether a block with these gains of the query and the key norm takes `exp(score)` for its
+/// attention weights, without a row maximum.
+///
+/// A normed head is at most `sqrt(Head)` long and rotation keeps its length, so no scaled score
+/// passes `sqrt(Head)` times the largest gains. Up to 68, `exp` times 2^16 rows of values below
+/// 2^13 is finite in FP32, and a row whose every score is -68 keeps weights 2^-26 below its largest.
+pub fn bounds_scores(query: &[bf16], key: &[bf16]) -> bool {
+    let largest = |gains: &[bf16]| {
+        gains
+            .iter()
+            .map(|gain| gain.to_f32().abs())
+            .fold(0.0, f32::max)
+    };
+    (Head::SIZE as f32).sqrt() * largest(query) * largest(key) <= 68.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sign of a gain does not matter, one outlier does, and a gain that is not finite bounds
+    /// nothing.
+    #[test]
+    fn large_gains_do_not_bound_scores() {
+        let gains = |outlier: f32| {
+            let mut gains = vec![bf16::from_f32(1.0); Head::SIZE];
+            gains[5] = bf16::from_f32(outlier);
+            gains
+        };
+        assert!(bounds_scores(&gains(6.0), &gains(1.0)));
+        assert!(!bounds_scores(&gains(6.0), &gains(1.5)));
+        assert!(!bounds_scores(&gains(-6.5), &gains(1.0)));
+        assert!(!bounds_scores(&gains(f32::INFINITY), &gains(1.0)));
+    }
 }

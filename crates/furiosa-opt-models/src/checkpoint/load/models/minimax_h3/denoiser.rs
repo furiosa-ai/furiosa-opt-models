@@ -1,10 +1,10 @@
 //! [`Load`] implementations for the denoiser, its embeddings, and its tied heads.
 
-use furiosa_opt_kernels::models::diffusion::minimax_h3::block::BlockWeights;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::block::mapping::{
     AdalnLayout, Chip, DownLayout, FullMod, Head as HeadWidth, HeadNormLayout, NormLayout,
     OutLayout, QkvLayout, TimeFeatures, UpLayout, Width,
 };
+use furiosa_opt_kernels::models::diffusion::minimax_h3::block::{BlockWeights, bounds_scores};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, PairedHead, TiedHeads};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
 use furiosa_opt_kernels::modules::diffusion::Head;
@@ -108,6 +108,26 @@ fn joined<A: M + 'static, B: M + 'static, E: M + 'static, T: Target<Packed<E>>>(
     })
 }
 
+/// The gains of the query and the key norm, and whether they bound the scores.
+fn head_norms<G: Target<Packed<HeadNormLayout>>, B: Target<HostReader<i32, m![{ Chip }, 1]>>>(
+    loader: &mut Loader<'_>,
+) -> Result<(G, B), Error> {
+    loader.leaf(|l| {
+        let mut children = Children::default();
+        let query = children.ask(stored::<m![HeadWidth]>(l, "attn.q_norm.weight"))?;
+        let key = children.ask(stored::<m![HeadWidth]>(l, "attn.k_norm.weight"))?;
+        let (query, key) = children.node(query.zip(key))?;
+        let (gains, bounded) = ((query.clone(), key.clone()), (query, key));
+        Ok((
+            Reader::new(move || Ok(images::pack_head_norms(&gains.0.read()?, &gains.1.read()?))),
+            Reader::new(move || {
+                let bounded = bounds_scores(&bounded.0.read()?, &bounded.1.read()?);
+                Ok(HostTensor::from_vec(vec![i32::from(bounded); Chip::SIZE]))
+            }),
+        ))
+    })
+}
+
 /// The halves of the stored `S`, each a leaf that `pack` lays out.
 fn halves<S: M + 'static, E: M + 'static, T: Target<Packed<E>>>(
     loader: &mut Loader<'_>,
@@ -132,6 +152,7 @@ where
     X::Tensor<bf16, Chip, OutLayout>: Target<Packed<OutLayout>>,
     X::Tensor<bf16, Chip, UpLayout>: Target<Packed<UpLayout>>,
     X::Tensor<bf16, Chip, DownLayout>: Target<Packed<DownLayout>>,
+    X::Tensor<i32, Chip, m![1]>: Target<HostReader<i32, m![{ Chip }, 1]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -151,11 +172,7 @@ where
                 "attn.qkv_proj.weight",
                 images::pack_qkv,
             ))?;
-            let qk_norm = children.ask(joined::<m![HeadWidth], m![HeadWidth], _, _>(
-                l,
-                ["attn.q_norm.weight", "attn.k_norm.weight"],
-                images::pack_head_norms,
-            ))?;
+            let head_norms = children.ask(head_norms(l))?;
             let out_proj = children.ask(packed::<m![Width, Attended], _, _>(
                 l,
                 "attn.out_proj.weight",
@@ -175,11 +192,11 @@ where
                 "mlp.fc2.weight",
                 images::pack_down,
             ))?;
-            let attention = adaln.zip(norm1).zip(qkv_proj.zip(qk_norm).zip(out_proj));
+            let attention = adaln.zip(norm1).zip(qkv_proj.zip(head_norms).zip(out_proj));
             let mlp = norm2.zip(gate_proj.zip(up_proj).zip(down_proj));
             children.node(attention.zip(mlp)).map(
                 |(
-                    ((adaln, norm1), ((qkv_proj, qk_norm), out_proj)),
+                    ((adaln, norm1), ((qkv_proj, (qk_norm, bounded)), out_proj)),
                     (norm2, ((gate_proj, up_proj), down_proj)),
                 )| Self {
                     adaln,
@@ -191,6 +208,7 @@ where
                     gate_proj,
                     up_proj,
                     down_proj,
+                    bounded,
                 },
             )
         })
