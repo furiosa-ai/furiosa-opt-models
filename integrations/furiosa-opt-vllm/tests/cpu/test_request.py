@@ -11,7 +11,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.decoder.inputs import Rows, State, plan_calls
+from furiosa_opt_vllm.decoder.inputs import Rows, State, partition_calls
 from furiosa_opt_vllm.decoder.runner import draw
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
@@ -288,31 +288,34 @@ def spec(served: Path) -> engine.decoder.Spec:
     return engine.CausalLM(engine.Checkpoint({"config.json": config}, {})).spec
 
 
-def test_splits_a_step_into_calls(spec: engine.decoder.Spec) -> None:
-    """Calls run every scheduled position once and in order, within a call's rows and prompts."""
-    assert list(plan_calls({}, spec, {})) == []
+def test_partitions_a_step_into_calls(spec: engine.decoder.Spec) -> None:
+    """Calls run every supplied position once and in order, within a call's rows and prompts."""
+    assert list(partition_calls({}, spec, {})) == []
     (cache,) = spec.cache
     count = spec.rows
     blocks = {"a": [list(range(-(-(count + 1) // cache.block_size)))], "b": [[count + 1]]}
-    assert list(plan_calls({"a": range(count + 1), "b": range(1)}, spec, blocks)) == [
+    assert list(partition_calls({"a": range(count + 1), "b": range(1)}, spec, blocks)) == [
         Rows(["a"] * count, list(range(count))),
         Rows(["a", "b"], [count, 0]),
     ]
     assert spec.prompt_slots is not None
     prompts = {str(i): range(2) for i in range(spec.prompt_slots + 1)}
     blocks = {req_id: [[i]] for i, req_id in enumerate(prompts)}
-    assert list(plan_calls(prompts, spec, blocks)) == [
-        Rows([str(i) for i in range(spec.prompt_slots) for _ in range(2)], [0, 1] * spec.prompt_slots),
+    assert list(partition_calls(prompts, spec, blocks)) == [
+        Rows(
+            [str(i) for i in range(spec.prompt_slots) for _ in range(2)],
+            [0, 1] * spec.prompt_slots,
+        ),
         Rows([str(spec.prompt_slots)] * 2, [0, 1]),
     ]
 
 
-def test_splits_shared_prefix_dependencies(spec: engine.decoder.Spec) -> None:
+def test_partitions_shared_prefix_dependencies(spec: engine.decoder.Spec) -> None:
     """A request reading a prefix written in this step follows its writer's call."""
     (cache,) = spec.cache
     count = cache.block_size
     assert list(
-        plan_calls(
+        partition_calls(
             {"writer": range(count), "reader": range(count, count + 1)},
             spec,
             {"writer": [[0]], "reader": [[0, 1]]},

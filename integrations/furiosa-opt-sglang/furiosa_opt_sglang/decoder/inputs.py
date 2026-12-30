@@ -170,12 +170,12 @@ def forward(
         )
         for req, tokens, past in zip(batch.reqs, inputs, snapshot.cached, strict=True)
     ]
-    scheduled = [
+    step_sequences = [
         engine.decoder.Sequence(len(tokens), past, [table])
         for tokens, past, table in zip(inputs, snapshot.cached, tables, strict=True)
     ]
     limits = loaded.spec
-    for call in limits.partition(scheduled):
+    for call in limits.partition(step_sequences):
         rows = queries[call.start : call.stop]
         sequences: list[engine.decoder.Sequence] = []
         kept: list[tuple[int, int]] = []

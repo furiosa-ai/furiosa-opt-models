@@ -286,22 +286,22 @@ class Rows:
     positions: Sequence[int]
 
 
-def plan_calls(
-    scheduled: Mapping[str, range],
+def partition_calls(
+    positions: Mapping[str, range],
     spec: engine.decoder.Spec,
     blocks: Mapping[str, Sequence[Sequence[int]]],
 ) -> Iterator[Rows]:
-    """The calls that run each request's `scheduled` positions in order, each within a decoder's
+    """The calls that run each request's `positions` in order, each within a decoder's
     limits, separating dependent physical cache blocks."""
-    pending = [(req_id, at) for req_id, positions in scheduled.items() for at in positions]
+    pending = [(req_id, at) for req_id, rows in positions.items() for at in rows]
     sequences = [
         engine.decoder.Sequence(
-            len(positions),
-            positions.start,
+            len(rows),
+            rows.start,
             list(map(engine.decoder.cache.Table.Paged, blocks[req_id])),
         )
-        for req_id, positions in scheduled.items()
-        if positions
+        for req_id, rows in positions.items()
+        if rows
     ]
     for call in spec.partition(sequences):
         yield Rows(
@@ -334,7 +334,7 @@ class Step:
             for req_id, count in self.scheduler.num_scheduled_tokens.items()
         }
         blocks = {req_id: requests[req_id].block_ids for req_id in scheduled}
-        return plan_calls(scheduled, limits, blocks)
+        return partition_calls(scheduled, limits, blocks)
 
     def completes(self, rows: Rows) -> list[bool]:
         """Whether each of `rows` is past its request's known tokens but the last, so that it

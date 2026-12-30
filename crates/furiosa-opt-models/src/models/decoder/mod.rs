@@ -24,13 +24,12 @@ pub mod cache;
 mod launch;
 mod metadata;
 mod model;
-mod planning;
+mod partition;
 
 pub use adapters::Adapter;
 pub use cache::Cache;
 pub use metadata::Metadata;
 pub use model::{CausalLM, Classifier, Decoder, Model};
-pub use planning::validate_token_ids;
 
 pub(crate) use launch::{Args, Calls, Held};
 
@@ -125,6 +124,24 @@ pub enum Input {
         overrides: Vec<(usize, Tensor)>,
     },
     Embeddings(Tensor),
+}
+
+/// Refuse IDs outside `vocabulary` or the decoder's signed-I32 operand before upload.
+pub fn validate_token_ids(ids: &[i64], vocabulary: usize) -> Result<(), Error> {
+    if ids
+        .iter()
+        .any(|&id| id < 0 || usize::try_from(id).map_or(true, |id| id >= vocabulary))
+    {
+        return Err(Error::InvalidInput(format!(
+            "token IDs must lie in the vocabulary of {vocabulary} tokens"
+        )));
+    }
+    if ids.iter().any(|&id| i32::try_from(id).is_err()) {
+        return Err(Error::InvalidInput(
+            "token IDs must fit the decoder's I32 operand".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The positions of a sequence's appended rows: those after its `past` ones, or explicit I32
@@ -281,6 +298,16 @@ impl AsRef<models::Options> for Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_ids_before_the_i32_cast() {
+        assert!(validate_token_ids(&[], 0).is_ok());
+        assert!(validate_token_ids(&[0, 7], 8).is_ok());
+        for ids in [[-1], [8]] {
+            assert!(validate_token_ids(&ids, 8).is_err());
+        }
+        assert!(validate_token_ids(&[i64::from(i32::MAX) + 1], usize::MAX).is_err());
+    }
 
     /// Options match a decoder that meets each of them and none that misses one.
     #[test]
