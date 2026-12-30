@@ -12,18 +12,18 @@ use crate::functional::activation::elementwise::add::Add;
 use crate::functional::activation::{Silu, swiglu};
 use crate::functional::attention::geometry;
 use crate::functional::attention::gqa::causal::Causal;
-use crate::functional::embedding;
 use crate::functional::linear::collective::{AllReduce, Part};
 use crate::functional::linear::sharded::Sharded;
-use crate::functional::normalization::{Chunk as NormChunk, PerRow, RmsNorm};
-use crate::functional::rotary::Rotary;
+use crate::functional::normalization::Chunk as NormChunk;
 use crate::functional::shape::Reshape;
 use crate::models::decoder;
 pub use crate::models::decoder::{Head, KvHeads};
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::language::Backbone;
 use crate::modules::linear::Blocked;
-use crate::modules::{attention, linear, transformer};
+use crate::modules::normalization::{PerRow, RmsNorm};
+use crate::modules::rotary::Rotary;
+use crate::modules::{attention, language, linear, transformer};
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
@@ -38,7 +38,7 @@ pub mod request;
 pub type Body<X = Dram, const N: usize = LAYERS> = Backbone<Embedding<X>, [Layer<X>; N]>;
 
 /// The complete token table, replicated on the four chips.
-pub type Embedding<X = Dram> = embedding::Embedding<
+pub type Embedding<X = Dram> = language::Embedding<
     Vocabulary,
     Hidden,
     Chips,

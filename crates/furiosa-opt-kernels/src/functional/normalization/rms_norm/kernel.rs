@@ -1,9 +1,5 @@
 //! A norm of rows in data memory on either unit: a row whole in its slice, or in parts across slices.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::gain::{Learned, whole_lanes};
 use super::share;
 use crate::primitives::hardware::engine::VRF;
@@ -11,6 +7,8 @@ use crate::primitives::hardware::layout::Flat;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
 use crate::primitives::{Map, Reduce, map, reduce};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// As many of a tile's rows as a register holds the factors of, beside a gain of `Part` features.
 #[derive(Clone, Debug)]
@@ -117,7 +115,7 @@ fn inverse<X: M, C: M, S: M, Rows: M>(
 
 /// Rows held in parts across slices, whose squares the slices sum.
 #[inline]
-pub(super) fn by_part<const T: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part>(
+pub(crate) fn by_part<const T: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part>(
     device: &mut Device,
     rows: &DmTensor<D, X, C, S, m![{ Rows }, Width % ({ Part })]>,
     gain: &impl Learned<Width, X, C, S, Part>,
@@ -158,7 +156,7 @@ where
 
 /// Rows each whole in a slice.
 #[inline]
-pub(super) fn whole<const T: Tu, const EPSILON: usize, Width, X, C, S, Rows>(
+pub(crate) fn whole<const T: Tu, const EPSILON: usize, Width, X, C, S, Rows>(
     device: &mut Device,
     rows: &DmTensor<bf16, X, C, S, m![{ Rows }, Width]>,
     gain: &DmTensor<bf16, X, C, S, m![Width]>,

@@ -1,23 +1,20 @@
 //! [`Load`] implementations for decoder root structs and config-derived rotary tables.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_kernels::functional::rotary::{
-    self, SplitHalf,
-    group::{InputHalf, OutputHalf},
-};
-use furiosa_opt_kernels::models::decoder::{
-    Config, ForCausalLM, Head, HeadNorm, Positions, Rotations, llama,
-};
-use furiosa_opt_kernels::tensor::Chip;
-use furiosa_opt_std::prelude::*;
-
 use crate::Error;
 use crate::checkpoint::config::rotary::Rotary;
 use crate::checkpoint::config::{Refusal, fixed};
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
+use furiosa_opt_kernels::functional::rotary;
+use furiosa_opt_kernels::functional::rotary::group::{InputHalf, OutputHalf};
+use furiosa_opt_kernels::models::decoder::{
+    Config, ForCausalLM, Head, HeadNorm, Positions, Rotations, llama,
+};
+use furiosa_opt_kernels::modules::rotary::SplitHalf;
+use furiosa_opt_kernels::tensor::Chip;
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 // ForCausalLM
 

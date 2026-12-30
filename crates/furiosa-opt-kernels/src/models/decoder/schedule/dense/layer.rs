@@ -13,30 +13,27 @@
 //!   tile's rows load while the tile before multiplies, once its register holds that tile's.
 //! - [`Spec`] and [`Mode`] say how a model's weights land and multiply; [`rows`] is how rows lie.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::{
     Capacity, ClInter, ClO, ClQ, DownWS, Few, GateS, Groups, Hidden, Intermediate, KeyS, Many,
     Mode, OutputS, QWidth, QueryS, Reach, Spec,
 };
 use crate::Module;
-use crate::functional::F32;
 use crate::functional::activation::elementwise::Convert;
 use crate::functional::activation::elementwise::add::add_held;
 use crate::functional::activation::swiglu::swiglu;
-use crate::functional::attention;
 use crate::functional::attention::full::paged;
 use crate::functional::embedding::gather::Gather;
 use crate::functional::embedding::scatter::Scatter;
 use crate::functional::normalization::norm_parts;
-use crate::functional::rotary::Rotary;
+use crate::functional::{F32, attention};
 use crate::models::decoder::schedule::serve::{HiddenHbm, Launch, SCALE};
 use crate::models::decoder::{Head, KvHeads};
+use crate::modules::rotary::Rotary;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 use rows::*;
 
 pub(super) mod rows;

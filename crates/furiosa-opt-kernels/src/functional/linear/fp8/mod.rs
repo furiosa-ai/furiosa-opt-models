@@ -172,6 +172,10 @@ where
     contramap::<Vector<Out, T, Chips>, { Transport::Tdma }, (), _>(device, &output)
 }
 
+pub(crate) mod block;
+pub(crate) mod descale;
+mod rows;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,7 +475,3 @@ mod tests {
         quantized::<Intermediate, Hidden>(&mut device).await;
     }
 }
-
-pub(crate) mod block;
-pub(crate) mod descale;
-mod rows;

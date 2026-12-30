@@ -4,19 +4,20 @@
 //!   SwiGLU experts, its top eight router probabilities renormalized.
 //! - Queries and keys are normalized head by head, over 128-feature heads.
 
+use crate::functional::F32;
 use crate::functional::activation::elementwise::add;
 use crate::functional::activation::elementwise::multiply::Multiply;
 use crate::functional::activation::{Silu, swiglu};
 use crate::functional::attention::{Attention, Strategy, geometry};
 use crate::functional::embedding::scatter::Scatter;
-use crate::functional::normalization::RmsNorm;
-use crate::functional::rotary::Rotary;
-use crate::functional::{F32, embedding};
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{NormalizedRouter, RowHead};
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::{Reduce, TopK};
+use crate::modules::language::Embedding;
 use crate::modules::linear::Affine;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use furiosa_opt_std::prelude::*;
@@ -32,7 +33,7 @@ pub type Qwen3MoeForCausalLM<
     const E: usize = EXPERTS,
     const S: usize = 8,
 > = language::Decoder<
-    embedding::Embedding<V, H>,
+    Embedding<V, H>,
     [PreNorm<
         attention::Cached<
             attention::NormalizedQkv<Qkv<H, Q, K>, RmsNorm<Head, EPSILON>, RmsNorm<Head, EPSILON>>,

@@ -18,8 +18,8 @@ use crate::functional::convolution::input::Lift;
 use crate::functional::convolution::output::{Lag, Lane, Term, Waveform};
 use crate::functional::convolution::residual::{Mean, Sum};
 use crate::functional::convolution::transpose::{Half, Phased, Quad, Three, Upsampled};
-use crate::functional::convolution::{Convolution, Produced, Reach, Split, transpose};
-use crate::modules::convolution::AntiAliased;
+use crate::functional::convolution::{Produced, Reach, Split, transpose};
+use crate::modules::convolution::{AntiAliased, Convolution, ConvolutionTranspose};
 use crate::tensor::memory::{Dram, Memory, Transfer};
 pub use bigvgan::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use furiosa_opt_std::prelude::*;
@@ -88,19 +88,18 @@ pub type Stage<In, Out, const STRIDE: usize, C = Chips, X = Dram, P = Zero> = Bi
 
 /// Normalized transposed coefficients split into three-tap phases, with a bias per phase.
 /// Input padding is zero; the upsampled frame repeats edge samples for the first activation.
-pub type Upsample<In, Out, const STRIDE: usize, C = Chips, X = Dram> =
-    transpose::ConvolutionTranspose<
-        transpose::Coefficients<
-            In,
-            Out,
-            STRIDE,
-            C,
-            <X as Memory>::Tensor<bf16, C, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>,
-        >,
-        <X as Memory>::Tensor<f32, C, m![{ Symbol<Phased<Out, STRIDE>> }]>,
+pub type Upsample<In, Out, const STRIDE: usize, C = Chips, X = Dram> = ConvolutionTranspose<
+    transpose::Coefficients<
+        In,
+        Out,
         STRIDE,
-        Edge,
-    >;
+        C,
+        <X as Memory>::Tensor<bf16, C, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>,
+    >,
+    <X as Memory>::Tensor<f32, C, m![{ Symbol<Phased<Out, STRIDE>> }]>,
+    STRIDE,
+    Edge,
+>;
 
 /// Three residual units of one kernel width, at dilations 1, 3 and 5.
 pub type Block<Channels, Tap, C = Chips, X = Dram> = AmpBlock<
@@ -192,7 +191,8 @@ pub mod input {
     use crate::Module;
     use crate::functional::convolution::frames::{Frames, Window, Zero};
     use crate::functional::convolution::input::Lifted;
-    use crate::functional::convolution::{Bias, Coefficients, Convolution, Produced};
+    use crate::functional::convolution::{Bias, Coefficients, Produced};
+    use crate::modules::convolution::Convolution;
     use crate::tensor::memory::{Dram, Memory, Transfer};
     use crate::tensor::{Chip, Parameter};
     use core::borrow::Borrow;

@@ -1,38 +1,13 @@
 //! Apply a row norm at the projection's panel or head layout.
 
-use super::{Blocked, Chunk, Element, Learned, RmsNorm, Spread};
+use super::{Blocked, Chunk, Element, Spread};
 use crate::Module;
 use crate::functional::linear::panels::{Count, FeaturePanels, read, read_heads};
 use crate::functional::rotary::NormalizedHeads;
 use crate::functional::shape::Reshape;
-
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
-
-/// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
-pub struct DeferredHeadNorm<X, R: AxisName, T: AxisName, Norm> {
-    rows: Live<X, R, T>,
-    norm: Norm,
-}
-
-impl<X, R: AxisName, T: AxisName, Norm> DeferredHeadNorm<X, R, T, Norm> {
-    pub(crate) fn new(rows: Live<X, R, T>, norm: Norm) -> Self {
-        Self { rows, norm }
-    }
-
-    pub(crate) fn work(&self) -> Live<(), R, T> {
-        self.rows.with(())
-    }
-
-    pub(crate) fn value(&self) -> &X {
-        self.rows.value()
-    }
-
-    pub(crate) fn norm(&self) -> &Norm {
-        &self.norm
-    }
-}
 
 /// Projected heads in the feature-block layout read directly by normalization.
 pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
@@ -68,21 +43,9 @@ where
     }
 }
 
-type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
+pub(crate) type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type N<R, T> = Symbol<Count<R, T>>;
 type NormPanel<W, T, C> = Spread<W, T, C>;
-
-impl<W: AxisName, const EPSILON: usize, C: M, P, R: AxisName, T: AxisName>
-    Module<&Live<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
-where
-    P: Learned<W, C>,
-{
-    type Output = Live<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
-
-    fn forward(&self, device: &mut Device, input: &Live<Rows<R, W, C>, R, T>) -> Self::Output {
-        input.with(normalize(device, self, input.value(), &input.with(())))
-    }
-}
 
 /// Apply an existing norm on row panels and leave each result in contiguous feature blocks.
 pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
@@ -150,7 +113,8 @@ pub(crate) fn row_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, 
     })
 }
 
-fn heads<Heads: AxisName, H: AxisName, T: AxisName, C: M>(
+/// A panel's heads as rows, each normalized alone by `norm`.
+pub(crate) fn heads<Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
     norm: &impl for<'a> Module<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
     mut read: impl FnMut(&mut Device, usize) -> NormPanel<H, T, C>,
@@ -177,7 +141,8 @@ mod tests {
     use super::*;
     use crate::functional::linear::panels::FeatureBlock;
     use crate::functional::linear::rows::panels::blocked;
-    use crate::functional::normalization::{EPSILON, UnitRmsNorm};
+    use crate::functional::normalization::EPSILON;
+    use crate::modules::normalization::UnitRmsNorm;
     use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
 

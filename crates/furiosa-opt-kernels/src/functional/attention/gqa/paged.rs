@@ -209,6 +209,50 @@ where
     }
 }
 
+/// Each live row's queries, as attention projects them, attend over the pages its row of the
+/// read operand names in the layer's blocks; a row group past the live rows reads nothing.
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    const SCALE: usize,
+>
+    Module<(
+        &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
+        &Blocks<Heads, Head>,
+        &Pages<Rows, Windows>,
+    )> for Windowed<Heads, Groups, Head, SCALE>
+{
+    type Output = Live<Attended<Rows, Heads, Groups, Head>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, blocks, read): (
+            &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
+            &Blocks<Heads, Head>,
+            &Pages<Rows, Windows>,
+        ),
+    ) -> Self::Output {
+        let mut heads = DmTensor::new();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (query.value().view(), heads.view_mut()),
+        );
+        let history = Paged {
+            blocks,
+            table: &read.table,
+            lengths: &read.lengths,
+        };
+        query.with(self.forward(
+            device,
+            (&heads, &history, &read.bias, &read.rest, query.with(())),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,49 +421,5 @@ mod tests {
         let unit = check::<Heads, Groups, Head, UNIT>(&mut device).await;
         let half = check::<Heads, Groups, Head, HALF>(&mut device).await;
         assert_ne!(unit, half, "the scale did not change the attention");
-    }
-}
-
-/// Each live row's queries, as attention projects them, attend over the pages its row of the
-/// read operand names in the layer's blocks; a row group past the live rows reads nothing.
-impl<
-    Heads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Windows: AxisName,
-    Rows: AxisName,
-    const SCALE: usize,
->
-    Module<(
-        &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
-        &Blocks<Heads, Head>,
-        &Pages<Rows, Windows>,
-    )> for Windowed<Heads, Groups, Head, SCALE>
-{
-    type Output = Live<Attended<Rows, Heads, Groups, Head>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, blocks, read): (
-            &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
-            &Blocks<Heads, Head>,
-            &Pages<Rows, Windows>,
-        ),
-    ) -> Self::Output {
-        let mut heads = DmTensor::new();
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (query.value().view(), heads.view_mut()),
-        );
-        let history = Paged {
-            blocks,
-            table: &read.table,
-            lengths: &read.lengths,
-        };
-        query.with(self.forward(
-            device,
-            (&heads, &history, &read.bias, &read.rest, query.with(())),
-        ))
     }
 }

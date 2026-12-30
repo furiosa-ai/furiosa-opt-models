@@ -7,7 +7,6 @@ use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
 use crate::{Dtype, Error};
-use furiosa_opt_kernels::functional::normalization::RmsNorm;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
     Chips, DownSlabs, EPSILON, ForCausalLM, HalfHidden, Layers, LocalHidden, MlpSlabs, OSlabs,
     QkvScaleElem, QkvSlabs, ScaleScalar, fused_head, pack_slab,
@@ -17,6 +16,7 @@ use furiosa_opt_kernels::models::decoder::mistral::{
 };
 use furiosa_opt_kernels::modules::language::{Argmax, Greedy};
 use furiosa_opt_kernels::modules::linear::Affine;
+use furiosa_opt_kernels::modules::normalization::RmsNorm;
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;

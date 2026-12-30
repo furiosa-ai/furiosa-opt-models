@@ -3,10 +3,10 @@
 use crate::functional::activation::elementwise::add::Add;
 use crate::functional::activation::{NewGelu, Silu};
 use crate::functional::convolution::image::{Grid, Image, SinCos, Unpatch};
-use crate::functional::embedding::Lookup;
 use crate::functional::normalization::adaptive::gated;
 use crate::modules::diffusion::{self, AdaptiveNorm};
 use crate::modules::diffusion::{SplitGates, SplitModulation};
+use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language};

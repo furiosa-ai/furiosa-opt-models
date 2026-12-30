@@ -1,15 +1,14 @@
 //! Muse Glimmer's tree: gated attention, norms whose epsilon and query scale the config gives, and
 //! the language model beside the vision tower its checkpoint stores.
 
+use crate::Error;
+use crate::checkpoint::{Children, Load, Loader};
 use furiosa_opt_kernels::functional::activation::elementwise::multiply::Scale;
-use furiosa_opt_kernels::functional::normalization::Rms;
 use furiosa_opt_kernels::models::decoder::muse_glimmer::{
     ForCausalLM, GatedAttention, ScaledQueryNorm,
 };
 use furiosa_opt_kernels::modules::language::Readout;
-
-use crate::Error;
-use crate::checkpoint::{Children, Load, Loader};
+use furiosa_opt_kernels::modules::normalization::Rms;
 
 impl<Attention: Load, Gate: Load, Multiply: Load, Project: Load> Load
     for GatedAttention<Attention, Gate, Multiply, Project>
@@ -82,22 +81,20 @@ impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
+    use crate::checkpoint::load::test::values;
+    use crate::checkpoint::transfer::Source;
+    use crate::checkpoint::{Checkpoint, Storage, Transfer, load_at};
+    use crate::tensor::Tensor;
+    use crate::{Dtype, Error};
     use furiosa_opt_kernels::functional::attention::geometry::QueryWidth;
     use furiosa_opt_kernels::models::decoder::gemma4::Layers;
+    use furiosa_opt_kernels::models::decoder::muse_glimmer;
     use furiosa_opt_kernels::models::decoder::muse_glimmer::{
-        self, Hidden, Intermediate, KvWidth, Vocabulary,
+        Hidden, Intermediate, KvWidth, Vocabulary,
     };
     use furiosa_opt_kernels::tensor::Chip;
     use furiosa_opt_std::prelude::*;
-
-    use crate::checkpoint::Storage;
-    use crate::checkpoint::load::test::values;
-    use crate::checkpoint::transfer::Source;
-    use crate::checkpoint::{Checkpoint, Transfer, load_at};
-    use crate::tensor::Tensor;
-    use crate::{Dtype, Error};
+    use std::collections::BTreeMap;
 
     /// The tensors the published checkpoint stores: ones for scales, and zeros no load reads.
     fn stored() -> BTreeMap<String, Tensor<crate::tensor::host::Storage>> {

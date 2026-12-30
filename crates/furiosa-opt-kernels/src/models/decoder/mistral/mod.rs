@@ -4,13 +4,13 @@
 use crate::functional::activation::elementwise::add::Add;
 use crate::functional::activation::{Silu, swiglu};
 use crate::functional::attention::geometry;
-use crate::functional::embedding::Embedding;
 use crate::functional::embedding::scatter::Scatter;
-use crate::functional::normalization::RmsNorm;
-use crate::functional::rotary::Rotary;
 use crate::models::decoder;
 use crate::models::decoder::{Config, ProjectedHeads};
+use crate::modules::language::Embedding;
 use crate::modules::linear::scaled::TensorScaled;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
 use furiosa_opt_std::prelude::*;

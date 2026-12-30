@@ -3,19 +3,20 @@
 //! - Each row goes to 2 of 8 SwiGLU experts, its top two router probabilities renormalized.
 
 use crate::Module;
+use crate::functional::F32;
 use crate::functional::activation::elementwise::add;
 use crate::functional::activation::elementwise::multiply::Multiply;
 use crate::functional::activation::{Silu, swiglu};
 use crate::functional::attention::{Attention, Strategy, geometry};
 use crate::functional::embedding::scatter::Scatter;
-use crate::functional::normalization::RmsNorm;
-use crate::functional::rotary::Rotary;
 use crate::functional::shape::Reshape;
-use crate::functional::{F32, embedding};
 use crate::models::decoder::ProjectedHeads;
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::{Normalize, Reduce, TopK};
+use crate::modules::language::Embedding;
 use crate::modules::linear::Affine;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::primitives::hardware::layout::Single;
@@ -23,7 +24,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 pub type MixtralForCausalLM = language::Decoder<
-    embedding::Embedding<Vocabulary, Hidden>,
+    Embedding<Vocabulary, Hidden>,
     [PreNorm<
         attention::Cached<Qkv, Rotary<Head>, Scatter, (), Attend, Linear<QueryWidth, Hidden>>,
         feedforward::Routed<Router, ExpertMlp, Reduce>,

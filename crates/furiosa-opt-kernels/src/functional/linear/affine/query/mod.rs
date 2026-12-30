@@ -60,13 +60,13 @@ mod tests {
     use crate::functional::normalization::Blocked;
     use crate::functional::normalization::span::{Fill, Span, Spill};
     use crate::functional::normalization::tests::random;
-    use crate::functional::rotary::group::{
-        InputHalf, OutputHalf, Rotation, land_rotation, load_key_rotation, load_rotation,
-    };
-    use crate::functional::rotary::{Rotary, Row, SplitHalf};
+    use crate::functional::rotary::Row;
+    use crate::functional::rotary::group::{InputHalf, OutputHalf, Rotation};
     use crate::functional::{Begin, F32, normalization};
     use crate::modules::linear::Affine;
     use crate::modules::linear::query::Dense;
+    use crate::modules::rotary::group::{land_rotation, load_key_rotation, load_rotation};
+    use crate::modules::rotary::{Rotary, SplitHalf};
     use crate::tensor::Parameter;
     use crate::tensor::live::{self, Live};
     use crate::tensor::scalar::Value;

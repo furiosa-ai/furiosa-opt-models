@@ -9,7 +9,7 @@ use super::{
     KeyE, KeyS, Many, Mode, Multiply, OutputE, OutputS, QueryE, QueryS, Spec,
 };
 use crate::functional::attention::full::head::Scale;
-use crate::functional::normalization::{Blocked, RmsNorm};
+use crate::functional::normalization::Blocked;
 use crate::models::decoder::schedule::serve;
 use crate::models::decoder::schedule::serve::Of;
 use crate::models::decoder::{
@@ -17,6 +17,7 @@ use crate::models::decoder::{
     qwen3::{self, Dense},
 };
 use crate::modules::language::Selected;
+use crate::modules::normalization::RmsNorm;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};

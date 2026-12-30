@@ -11,15 +11,15 @@ use crate::functional::activation::elementwise::multiply::Multiply;
 use crate::functional::activation::{Silu, swiglu};
 use crate::functional::attention::table::ByteOffset;
 use crate::functional::attention::{geometry, latent};
-use crate::functional::normalization::RmsNorm;
 use crate::functional::routing::Reduce;
 use crate::functional::shape::{Reshape, Split};
-use crate::functional::{embedding, rotary};
 use crate::models::decoder::mixtral::TopKRouter;
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::linear::Affine;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::{Adjacent, Frequencies};
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::primitives::hardware::layout::Single;
@@ -190,14 +190,14 @@ where
     }
 }
 
-type Embedding = OffsetEmbedding<Hidden, embedding::Embedding<Vocabulary, Hidden>>;
+type Embedding = OffsetEmbedding<Hidden, language::Embedding<Vocabulary, Hidden>>;
 
 type Projection = attention::LatentProjection<
     Query,
     KeyValue,
     RmsNorm<Latent>,
-    rotary::Frequencies<Rotary>,
-    rotary::Adjacent<Rotary>,
+    Frequencies<Rotary>,
+    Adjacent<Rotary>,
     latent::Key<Heads, Content, Value, Latent>,
 >;
 

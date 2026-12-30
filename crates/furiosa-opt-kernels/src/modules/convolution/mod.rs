@@ -5,16 +5,20 @@ use super::residual::Residual;
 use crate::Module;
 use crate::functional::convolution::activation::Snake;
 use crate::functional::convolution::frames::{Blocked, Doubled, Frames, Pads, Window};
-use crate::functional::convolution::transpose::{ConvolutionTranspose, UpBand};
-use crate::functional::convolution::{Convolution, DownBand, frames};
+use crate::functional::convolution::transpose::UpBand;
+use crate::functional::convolution::{DownBand, frames};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 pub use attention::Reshaped;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+pub use kernel::{Convolution, Flatten, Restore, Transpose, Upsample};
+pub use transpose::ConvolutionTranspose;
 
 mod attention;
+mod kernel;
+mod transpose;
 
 /// A residual block's branch: first layer, norm, activation, then second layer.
 #[derive(Clone, DeviceSend, Transfer)]

@@ -1,8 +1,7 @@
 //! Unit gain for an RMS norm whose epsilon is data.
 
-use super::{Chunk, Cluster, FeatureSlices, Rms, Spread, rms_norm};
-use crate::Module;
-use crate::primitives::hardware::layout::{Single, Tile};
+use super::{Chunk, Cluster, FeatureSlices, Spread, rms_norm};
+use crate::primitives::hardware::layout::Tile;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -66,68 +65,52 @@ impl<Width: AxisName, Chips: M> Gain<Width, Chips> for () {
     }
 }
 
-impl<Width: AxisName, Chips: M, Weight: Gain<Width, Chips>>
-    Module<&HbmTensor<bf16, Chips, m![Width]>> for Rms<Weight, Epsilon<Chips>>
-{
-    type Output = HbmTensor<bf16, Chips, m![Width]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chips, m![Width]>,
-    ) -> Self::Output {
-        let input =
-            contramap::<Spread<Width, Single, Chips>, { Transport::Tdma }, (), _>(device, input);
-        let normalized = self.weight.normalize(&mut *device, &input, &self.epsilon);
-        contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &normalized)
-    }
-}
-
 /// Rows normalized at a time: a row's inverse takes a register flit, beside those of the epsilon and
 /// the gain.
 type Batch<Rows> = Symbol<Tile<Rows, 128>>;
 
-impl<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>
-    Module<&HbmTensor<bf16, Chips, m![Rows, Width]>> for Rms<Weight, Epsilon<Chips>>
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, Width]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chips, m![Rows, Width]>,
-    ) -> Self::Output {
-        type Batched<Rows, Width> = m![Rows / ({ Batch<Rows> }), { Batch<Rows> }, Width];
-        let mut output: HbmTensor<bf16, Chips, Batched<Rows, Width>> = HbmTensor::new();
-        for at in 0..<m![Rows / ({ Batch<Rows> })] as M>::SIZE {
-            // SAFETY: the batches split the rows in order.
-            let rows = unsafe { input.view().reshape::<Chips, Batched<Rows, Width>>() };
-            let rows = contramap::<Spread<Width, Tile<Rows, 128>, Chips>, { Transport::Tdma }, (), _>(
-                device,
-                rows.tile::<m![Rows / ({ Batch<Rows> })], 1, m![
-                    Rows / ({ Batch<Rows> }) = 1 # (Rows / ({ Batch<Rows> })),
-                    { Batch<Rows> },
-                    Width
-                ]>(at),
-            );
-            let normalized = self.weight.normalize(&mut *device, &rows, &self.epsilon);
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    normalized.view(),
-                    output
-                        .view_mut()
-                        .tile::<m![Rows / ({ Batch<Rows> })], 1, m![
-                            Rows / ({ Batch<Rows> }) = 1 #{!} (Rows / ({ Batch<Rows> })),
-                            { Batch<Rows> },
-                            Width
-                        ]>(at),
-                ),
-            );
-        }
-        // SAFETY: the inverse of the split above.
-        unsafe { output.reshape() }
+/// Every row of `input` by its RMS and the gain `weight`, 128 rows a tile.
+pub(crate) fn normalize_rows<
+    Width: AxisName,
+    Rows: AxisName,
+    Chips: M,
+    Weight: Gain<Width, Chips>,
+>(
+    device: &mut Device,
+    input: &HbmTensor<bf16, Chips, m![Rows, Width]>,
+    weight: &Weight,
+    epsilon: &Epsilon<Chips>,
+) -> HbmTensor<bf16, Chips, m![Rows, Width]> {
+    type Batched<Rows, Width> = m![Rows / ({ Batch<Rows> }), { Batch<Rows> }, Width];
+    let mut output: HbmTensor<bf16, Chips, Batched<Rows, Width>> = HbmTensor::new();
+    for at in 0..<m![Rows / ({ Batch<Rows> })] as M>::SIZE {
+        // SAFETY: the batches split the rows in order.
+        let rows = unsafe { input.view().reshape::<Chips, Batched<Rows, Width>>() };
+        let rows = contramap::<Spread<Width, Tile<Rows, 128>, Chips>, { Transport::Tdma }, (), _>(
+            device,
+            rows.tile::<m![Rows / ({ Batch<Rows> })], 1, m![
+                Rows / ({ Batch<Rows> }) = 1 # (Rows / ({ Batch<Rows> })),
+                { Batch<Rows> },
+                Width
+            ]>(at),
+        );
+        let normalized = weight.normalize(&mut *device, &rows, epsilon);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                normalized.view(),
+                output
+                    .view_mut()
+                    .tile::<m![Rows / ({ Batch<Rows> })], 1, m![
+                        Rows / ({ Batch<Rows> }) = 1 #{!} (Rows / ({ Batch<Rows> })),
+                        { Batch<Rows> },
+                        Width
+                    ]>(at),
+            ),
+        );
     }
+    // SAFETY: the inverse of the split above.
+    unsafe { output.reshape() }
 }
 
 #[cfg(test)]
@@ -135,8 +118,8 @@ mod tests {
     use super::{Centered, Epsilon};
     use crate::Module;
     use crate::functional::attention::geometry::Hidden;
-    use crate::functional::normalization::Rms;
     use crate::functional::normalization::tests::random;
+    use crate::modules::normalization::Rms;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

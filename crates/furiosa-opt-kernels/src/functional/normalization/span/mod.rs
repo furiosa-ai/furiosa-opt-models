@@ -1,14 +1,11 @@
-use furiosa_opt_std::prelude::*;
-
 use super::tiling::capacity;
-use crate::Module;
 use crate::functional::normalization::rms_norm::share;
 use crate::functional::normalization::{FeatureSlices, Offset, Part};
-use crate::primitives::Prefix;
 use crate::primitives::reduce::{Along, Everywhere};
-use crate::primitives::{Reduce, Transport, contramap, reduce};
+use crate::primitives::{Prefix, Reduce, Transport, contramap, reduce};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
+use furiosa_opt_std::prelude::*;
 pub(crate) use residency::{Fill, Selection, Spill};
 
 pub(crate) mod kernel;
@@ -28,141 +25,101 @@ pub(crate) type Owned<Width, All, Chips = Chip> = DmTensor<
 
 /// A span's rows in one cluster's half.
 type Half = m![Span % (Span / 2)];
-const FEW: usize = 8;
+pub(crate) const FEW: usize = 8;
 type Few = m![{ Half } = { FEW }];
 
-/// A norm whose gain is in HBM writes it to DM for each span it normalizes.
-impl<Width: AxisName, R: AxisName, const EPSILON: usize> Module<&Live<Owned<Width, Span>, R>>
-    for super::RmsNorm<Width, EPSILON, Chip>
-{
-    type Output = Live<Owned<Width, Span>, R>;
-
-    fn forward(&self, context: &mut Device, rows: &Live<Owned<Width, Span>, R>) -> Self::Output {
-        let staged = stage_gain(context, self);
-        staged.forward(context, rows)
+/// Use the eight-row tile only for a pure decode launch with at most eight live rows.
+pub(crate) fn normalize_span<Width: AxisName, const EPSILON: usize, R: AxisName>(
+    context: &mut Device,
+    rows: &Live<Owned<Width, Span>, R>,
+    short_decode: bool,
+    gain: &Scale<Width, Span>,
+) -> Live<Owned<Width, Span>, R> {
+    let reach = reach::<Span>(rows.rows());
+    let gain: VrfTensor<f32, Chip, m![Span / (Span / 2)], FeatureSlices<Width>, Offset<Width>> =
+        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            context,
+            gain.view(),
+        );
+    // The variances of the rows each slice holds, reduced over the slices of their features.
+    let mut variance: DmTensor<f32, Chip, m![Span / (Span / 2)], m![256], m![{ Half }, 1 # 8]> =
+        DmTensor::new();
+    if short_decode {
+        reduce(
+            &mut *context,
+            Reduce::<
+                { ReduceOp::Sum },
+                DmTensor<
+                    f32,
+                    Chip,
+                    m![Span / (Span / 2)],
+                    m![256],
+                    m![{ kernel::Place<Half, FEW> }, 1 # 8],
+                >,
+                Along<Width, kernel::Eights<Few, Offset<Width>>, Few, m![1 # 2], Everywhere>,
+            >::on(
+                |x| x.narrow().square(),
+                |sum| {
+                    sum.div(const { Width::SIZE as f32 })
+                        .pad()
+                        .plus(const { share::<EPSILON>(<Part<Width> as M>::SIZE) })
+                },
+            ),
+            (
+                rows.value()
+                    .view()
+                    .tile::<Half, FEW, m![{ kernel::Window<Half, FEW> }, { Offset<Width> }]>(0)
+                    .unpad::<m![{ Few }, { Offset<Width> }]>(),
+                variance
+                    .view_mut()
+                    .tile::<Half, FEW, m![{ kernel::Place<Half, FEW> }, 1 # 8]>(0),
+                Prefix::<Few>::new(reach),
+            ),
+        );
+    } else {
+        reduce(
+            &mut *context,
+            Reduce::<
+                { ReduceOp::Sum },
+                DmTensor<f32, Chip, m![Span / (Span / 2)], m![256], m![{ Half }, 1 # 8]>,
+                Along<Width, kernel::Eights<Half, Offset<Width>>, Half, m![1 # 2], Everywhere>,
+            >::on(
+                |x| x.narrow().square(),
+                |sum| {
+                    sum.div(const { Width::SIZE as f32 })
+                        .pad()
+                        .plus(const { share::<EPSILON>(<Part<Width> as M>::SIZE) })
+                },
+            ),
+            (
+                rows.value().view(),
+                variance.view_mut(),
+                Prefix::<Half>::new(reach),
+            ),
+        );
     }
-}
-
-/// The live rows of each cluster's half of a span, capped at the half; the norm keeps them.
-impl<Width: AxisName, R: AxisName, const EPSILON: usize> Module<&Live<Owned<Width, Span>, R>>
-    for super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>
-{
-    type Output = Live<Owned<Width, Span>, R>;
-
-    fn forward(&self, context: &mut Device, rows: &Live<Owned<Width, Span>, R>) -> Self::Output {
-        self.normalize_span(context, rows, reach::<Span>(rows.rows()) <= FEW)
-    }
-}
-
-impl<Width: AxisName, const EPSILON: usize>
-    super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>
-{
-    /// Use the eight-row tile only for a pure decode launch with at most eight live rows.
-    pub(crate) fn normalize_span<R: AxisName>(
-        &self,
-        context: &mut Device,
-        rows: &Live<Owned<Width, Span>, R>,
-        short_decode: bool,
-    ) -> Live<Owned<Width, Span>, R> {
-        let reach = reach::<Span>(rows.rows());
-        let gain: VrfTensor<f32, Chip, m![Span / (Span / 2)], FeatureSlices<Width>, Offset<Width>> =
-            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                context,
-                self.weight().view(),
-            );
-        // The variances of the rows each slice holds, reduced over the slices of their features.
-        let mut variance: DmTensor<f32, Chip, m![Span / (Span / 2)], m![256], m![{ Half }, 1 # 8]> =
-            DmTensor::new();
-        if short_decode {
-            reduce(
-                &mut *context,
-                Reduce::<
-                    { ReduceOp::Sum },
-                    DmTensor<
-                        f32,
-                        Chip,
-                        m![Span / (Span / 2)],
-                        m![256],
-                        m![{ kernel::Place<Half, FEW> }, 1 # 8],
-                    >,
-                    Along<Width, kernel::Eights<Few, Offset<Width>>, Few, m![1 # 2], Everywhere>,
-                >::on(
-                    |x| x.narrow().square(),
-                    |sum| {
-                        sum.div(const { Width::SIZE as f32 })
-                            .pad()
-                            .plus(const { share::<EPSILON>(<Part<Width> as M>::SIZE) })
-                    },
-                ),
-                (
-                    rows.value()
-                        .view()
-                        .tile::<Half, FEW, m![{ kernel::Window<Half, FEW> }, { Offset<Width> }]>(0)
-                        .unpad::<m![{ Few }, { Offset<Width> }]>(),
-                    variance
-                        .view_mut()
-                        .tile::<Half, FEW, m![{ kernel::Place<Half, FEW> }, 1 # 8]>(0),
-                    Prefix::<Few>::new(reach),
-                ),
-            );
+    // SAFETY: the reduction broadcasts each scalar to the original feature partitions.
+    let variance: DmTensor<
+        f32,
+        Chip,
+        m![Span / (Span / 2)],
+        FeatureSlices<Width>,
+        m![{ Half }, 1 # 8],
+    > = unsafe { variance.reshape() };
+    let input = (rows.value(), &variance, &gain);
+    let mut output = Owned::<Width, Span>::new();
+    if short_decode {
+        kernel::normalize::<FEW, _, _, _, _>(context, input, &mut output, 0, reach);
+    } else {
+        // A tile's length is a constant parameter, so each capacity a width can have is an arm.
+        const { assert!(matches!(capacity::<Offset<Width>>(), 125 | 126)) };
+        if const { capacity::<Offset<Width>>() == 126 } {
+            tiles::<Width, 126, 4>(context, input, &mut output, reach);
         } else {
-            reduce(
-                &mut *context,
-                Reduce::<
-                    { ReduceOp::Sum },
-                    DmTensor<f32, Chip, m![Span / (Span / 2)], m![256], m![{ Half }, 1 # 8]>,
-                    Along<Width, kernel::Eights<Half, Offset<Width>>, Half, m![1 # 2], Everywhere>,
-                >::on(
-                    |x| x.narrow().square(),
-                    |sum| {
-                        sum.div(const { Width::SIZE as f32 })
-                            .pad()
-                            .plus(const { share::<EPSILON>(<Part<Width> as M>::SIZE) })
-                    },
-                ),
-                (
-                    rows.value().view(),
-                    variance.view_mut(),
-                    Prefix::<Half>::new(reach),
-                ),
-            );
+            tiles::<Width, 125, 6>(context, input, &mut output, reach);
         }
-        // SAFETY: the reduction broadcasts each scalar to the original feature partitions.
-        let variance: DmTensor<
-            f32,
-            Chip,
-            m![Span / (Span / 2)],
-            FeatureSlices<Width>,
-            m![{ Half }, 1 # 8],
-        > = unsafe { variance.reshape() };
-        let input = (rows.value(), &variance, &gain);
-        let mut output = Owned::<Width, Span>::new();
-        if short_decode {
-            kernel::normalize::<FEW, _, _, _, _>(context, input, &mut output, 0, reach);
-        } else {
-            // A tile's length is a constant parameter, so each capacity a width can have is an arm.
-            const { assert!(matches!(capacity::<Offset<Width>>(), 125 | 126)) };
-            if const { capacity::<Offset<Width>>() == 126 } {
-                tiles::<Width, 126, 4>(context, input, &mut output, reach);
-            } else {
-                tiles::<Width, 125, 6>(context, input, &mut output, reach);
-            }
-        }
-        rows.with(output)
     }
-}
-
-/// A norm with its retained gain written once in DM, where its forward on a span's rows reads it.
-pub(crate) fn stage_gain<Width: AxisName, const EPSILON: usize>(
-    device: &mut Device,
-    norm: &super::RmsNorm<Width, EPSILON, Chip>,
-) -> super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>> {
-    super::RmsNorm::new(contramap::<
-        DmTensor<_, _, _, _, _>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, norm.weight().tensor()))
+    rows.with(output)
 }
 
 /// A cluster's half of a span normalized into `output` in tiles of `CAPACITY` rows, then a last one
@@ -193,10 +150,12 @@ pub(crate) fn reach<Rows: AxisName>(rows: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::activation::elementwise::add::Add;
     use crate::functional::attention::geometry::Hidden;
     use crate::functional::normalization::tests::random;
-    use crate::functional::normalization::{Blocked, EPSILON, RmsNorm};
+    use crate::functional::normalization::{Blocked, EPSILON};
+    use crate::modules::normalization::RmsNorm;
     use crate::tensor::Parameter;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;

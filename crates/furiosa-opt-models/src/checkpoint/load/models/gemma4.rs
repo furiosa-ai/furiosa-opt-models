@@ -1,19 +1,16 @@
 //! Gemma 4's tree: a scaled embedding its head shares, layers scaled by their `layer_scalar`, and
 //! the language model beside the vision tower its checkpoint stores.
 
+use crate::Error;
+use crate::checkpoint::load::{RawReader, Target};
+use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::functional::activation::elementwise::multiply::Scale;
-use furiosa_opt_kernels::functional::embedding::Embedding;
 use furiosa_opt_kernels::models::decoder::gemma4::windowed::{ByKey, ForCausalLM};
 use furiosa_opt_kernels::models::decoder::gemma4::{Layers, ScaledEmbedding, ScaledLayer};
 use furiosa_opt_kernels::models::decoder::rows::Together;
-use furiosa_opt_kernels::modules::language::Readout;
+use furiosa_opt_kernels::modules::language::{Embedding, Readout};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
-
-use crate::Error;
-use crate::checkpoint::Reader;
-use crate::checkpoint::load::{RawReader, Target};
-use crate::checkpoint::{Children, Load, Loader};
 
 /// The table's rows scale by the square root of their width, rounded to BF16.
 impl<V: AxisName, H: AxisName, W, Factor> Load
@@ -121,19 +118,17 @@ impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use furiosa_opt_kernels::models::decoder::gemma4::windowed::{
-        self, Hidden, Intermediate, Vocabulary,
-    };
-
     use super::*;
     use crate::Dtype;
-    use crate::checkpoint::Storage;
     use crate::checkpoint::load::test::values;
     use crate::checkpoint::transfer::Source;
-    use crate::checkpoint::{Checkpoint, Transfer, load_at};
+    use crate::checkpoint::{Checkpoint, Storage, Transfer, load_at};
     use crate::tensor::Tensor;
+    use furiosa_opt_kernels::models::decoder::gemma4::windowed;
+    use furiosa_opt_kernels::models::decoder::gemma4::windowed::{
+        Hidden, Intermediate, Vocabulary,
+    };
+    use std::collections::BTreeMap;
 
     /// The tensors the published checkpoint stores: ones for scales, and zeros no load reads.
     fn stored() -> BTreeMap<String, Tensor<crate::tensor::host::Storage>> {

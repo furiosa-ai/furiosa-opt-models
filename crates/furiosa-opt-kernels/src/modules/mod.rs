@@ -15,5 +15,6 @@ pub mod multimodal;
 pub mod normalization;
 pub mod recurrent;
 pub mod residual;
+pub mod rotary;
 pub mod transformer;
 pub mod vision;

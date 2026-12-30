@@ -9,12 +9,12 @@
 
 use crate::functional::linear::collective::ChipMap;
 use crate::functional::linear::modulation;
-use crate::functional::normalization::adaptive;
 use crate::models::diffusion::minimax_h3::split;
 use crate::models::diffusion::minimax_h3::split::{Sides, Stacked};
 use crate::modules::diffusion;
 use crate::modules::diffusion::HeadModulation;
 use crate::modules::linear::Linear;
+use crate::modules::normalization::FinalNorm;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 
@@ -115,7 +115,7 @@ pub type Modulation<const STEP: usize, In = Time, W = Width, C = Chips, X = Dram
 
 /// RMS normalization rounds to BF16 before shift/scale modulation, which rounds again.
 pub type Norm<W = Width, C = Chips, X = Dram> =
-    adaptive::FinalNorm<W, EPSILON, C, <X as Memory>::Tensor<bf16, C, m![W]>>;
+    FinalNorm<W, EPSILON, C, <X as Memory>::Tensor<bf16, C, m![W]>>;
 
 /// BF16 hidden rows times the FP32 matrix's BF16 high/low images, summed with FP32 bias into
 /// FP32 velocities. Its prepared coefficient image is `[2*Out, In]`.

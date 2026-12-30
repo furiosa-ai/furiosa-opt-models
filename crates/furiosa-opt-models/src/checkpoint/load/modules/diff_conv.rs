@@ -1,17 +1,13 @@
 //! [`Load`] implementations for diffusion and convolution modules.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_kernels::functional::convolution::Convolution;
-use furiosa_opt_kernels::functional::convolution::activation::Snake;
-use furiosa_opt_kernels::functional::convolution::transpose::ConvolutionTranspose;
-use furiosa_opt_kernels::modules::convolution::AntiAliased;
-use furiosa_opt_kernels::modules::diffusion::Adaptive;
-use furiosa_opt_std::prelude::{AxisName, M, bf16};
-
 use crate::Error;
 use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader};
+use furiosa_opt_kernels::functional::convolution::activation::Snake;
+use furiosa_opt_kernels::modules::convolution::{AntiAliased, Convolution, ConvolutionTranspose};
+use furiosa_opt_kernels::modules::diffusion::Adaptive;
+use furiosa_opt_std::prelude::{AxisName, M, bf16};
+use std::marker::PhantomData;
 
 impl<
     Modulation: Load,

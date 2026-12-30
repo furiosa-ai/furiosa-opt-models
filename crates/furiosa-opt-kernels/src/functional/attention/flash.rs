@@ -13,10 +13,6 @@
 //! - A call names its live keys, a prefix of the spans' keys; a last span whose live keys fit its
 //!   first half takes that half alone, 32 keys a slice.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Error;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Columns;
@@ -27,8 +23,9 @@ use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
     Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
 };
-use crate::tensor::Chip;
-use crate::tensor::scalar;
+use crate::tensor::{Chip, scalar};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 mod single_pass;
 
@@ -624,10 +621,6 @@ type Seen<Chips = Chip, G = Groups, K = Span, const KEYS: usize = 64> =
 // The compiler opens a profile region wherever consecutive commands change source file, so the
 // trips stay in the file of the steps they run.
 mod one {
-    use core::marker::PhantomData;
-
-    use furiosa_opt_std::prelude::*;
-
     use super::super::single::{
         Channel, Head, Major, Quad, Rotation, Rows, Tokens, TokensView, Trips, Visible,
     };
@@ -638,8 +631,10 @@ mod one {
     use crate::Module;
     use crate::functional::F32;
     use crate::functional::attention::Attention;
-    use crate::functional::rotary::Rotary;
+    use crate::functional::rotary::rotate_heads;
     use crate::primitives::{Transport, contramap};
+    use core::marker::PhantomData;
+    use furiosa_opt_std::prelude::*;
 
     /// Four heads by two query groups of 1,024 rows.
     type Groups = m![Quad, Rows / { GROUP }];
@@ -883,8 +878,8 @@ mod one {
                     "a chip attends its heads eight a trip"
                 )
             };
-            let (query, key) = Rotary::<Head, Head, bf16, Chips>::new()
-                .forward(&mut *device, ((query, key), rotation));
+            let query = rotate_heads(&mut *device, query, rotation);
+            let key = rotate_heads(&mut *device, key, rotation);
             let output = self.forward(
                 device,
                 (
@@ -1494,11 +1489,8 @@ fn accumulate<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, cons
 
 #[cfg(test)]
 mod tests {
-    use crate::Module;
-    use furiosa_opt_std::prelude::*;
-    use furiosa_opt_std::runtime::launch;
-
     use super::{Duo, Head, KeyCount, Queries, Rows, Span, Tokens, Visible};
+    use crate::Module;
     use crate::functional::F32;
     use crate::functional::attention::{Attention, Flash, Strategy};
     use crate::functional::normalization::tests::random;
@@ -1507,6 +1499,8 @@ mod tests {
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
     use std::f32::consts::FRAC_1_SQRT_2;
     use std::marker::PhantomData;
 

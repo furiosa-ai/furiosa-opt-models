@@ -3,16 +3,14 @@
 //!
 //! - Every function that only a device runs is `#[inline]`, or the crate would generate host code for it.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
-use crate::functional::normalization::RmsNorm;
 use crate::models::decoder::schedule::serve::Axes;
 use crate::models::decoder::{self, Head, KvHeads};
+use crate::modules::normalization::RmsNorm;
 use crate::primitives::{Command, Contract, Transport, contract};
 use crate::tensor::Chip;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 pub(crate) mod affine;
 pub(crate) mod layer;

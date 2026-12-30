@@ -16,11 +16,9 @@
 use super::*;
 use crate::Module;
 use crate::functional::attention;
-
 use crate::tensor::scalar::Value;
-use furiosa_opt_std::runtime::HbmBuffer;
-
 pub(crate) use attend::ItemKvScalar;
+use furiosa_opt_std::runtime::HbmBuffer;
 pub use packing::{Packing, Tiling};
 pub(crate) use slots::Records;
 use std::io;
@@ -269,6 +267,364 @@ where
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ReachRows<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for ReachRows<Rows> {
+    const NAME: Ident = Ident::new("ItemsReachRows");
+    const SIZE: usize = Rows::SIZE + SINKS;
+}
+
+#[derive(Debug, DeviceSend)]
+pub struct PagedItems<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> {
+    gather: Gather,
+    geometry: PhantomData<(KvHeads, Groups, Head)>,
+}
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> Clone
+    for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> Copy
+    for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+}
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> Default
+    for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    fn default() -> Self {
+        Self {
+            gather: Gather,
+            geometry: PhantomData,
+        }
+    }
+}
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
+    PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    fn run<
+        Waves: AxisName,
+        Rows: AxisName,
+        Queries: AxisName,
+        Chips: M + 'static,
+        Kv: Records,
+        Time: AxisName,
+    >(
+        &self,
+        device: &mut Device,
+        query: &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        pool: Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
+        items: &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+        shape: Shape<Kv::Shape>,
+    ) -> HbmTensor<bf16, Chips, m![Rows, Queries]> {
+        const {
+            assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE * Head::SIZE);
+            assert!(Groups::SIZE <= 4);
+        }
+        // SAFETY: `Queries == KvHeads * Groups * Head`; items only gather within `0..Rows`.
+        let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
+            query
+                .view()
+                .reshape::<Chips, m![Rows, KvHeads, Groups, Head]>()
+                .alias()
+        };
+        let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> =
+            HbmTensor::new();
+        let att: Attention<KvHeads, Groups, Head> = attention::Attention {
+            heads: PhantomData,
+            scale: f32::from_bits(SCALE as u32),
+        };
+        let boundary = Idle;
+        let mut bstate = ();
+        Module::forward(
+            &att,
+            device,
+            (
+                &q_heads,
+                (items, shape, (&self.gather, pool)),
+                &mut out_reach,
+                (&boundary, &mut bstate),
+            ),
+        );
+        // SAFETY: the leading `Rows` of `ReachRows<Rows>` hold the contiguous attended rows.
+        let out_pad: HbmTensor<bf16, Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), Queries]> = unsafe {
+            out_reach
+                .view()
+                .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), Queries]>()
+                .alias()
+        };
+        // SAFETY: aliasing drops only the trailing sink rows beyond `Rows`.
+        unsafe { out_pad.view().alias() }
+    }
+}
+
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M + 'static,
+    Kv: Records,
+    Time: AxisName,
+    const SCALE: usize,
+>
+    Module<(
+        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        &Blocks<KvHeads, Head, Block, Kv, Chips>,
+        &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+    )> for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, blocks, items): (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<KvHeads, Head, Block, Kv, Chips>,
+            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+        ),
+    ) -> Self::Output {
+        let shape = items.shape();
+        self.run(device, query, Layer { blocks, entry: 0 }, items, shape)
+    }
+}
+
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M + 'static,
+    Kv: Records,
+    Time: AxisName,
+    const SCALE: usize,
+>
+    Module<(
+        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        &Blocks<KvHeads, Head, Block, Kv, Chips>,
+        &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+        &Shape<Kv::Shape>,
+    )> for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, blocks, items, shape): (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<KvHeads, Head, Block, Kv, Chips>,
+            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+            &Shape<Kv::Shape>,
+        ),
+    ) -> Self::Output {
+        self.run(device, query, Layer { blocks, entry: 0 }, items, *shape)
+    }
+}
+
+impl<
+    'a,
+    'b,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M + 'static,
+    Kv: Records,
+    Time: AxisName,
+    const SCALE: usize,
+>
+    Module<(
+        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        &'a super::super::LayerPool<'b, KvHeads, Head, Kv, Chips>,
+        (
+            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+            &Shape<Kv::Shape>,
+        ),
+        usize,
+    )> for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, pool, (items, shape), layer): (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &'a super::super::LayerPool<'b, KvHeads, Head, Kv, Chips>,
+            (
+                &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+                &Shape<Kv::Shape>,
+            ),
+            usize,
+        ),
+    ) -> Self::Output {
+        let entry = layer * pool.stride;
+        self.run(
+            device,
+            query,
+            Layer {
+                blocks: &*pool.blocks,
+                entry,
+            },
+            items,
+            *shape,
+        )
+    }
+}
+
+impl<
+    'a,
+    'b,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Rows: AxisName,
+    LocalQ: M + 'static,
+    Chips: M + 'static,
+    Kv: Records,
+    Time: AxisName,
+    const SCALE: usize,
+>
+    Module<(
+        &HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]>,
+        &'a super::super::LayerPool<'b, KvHeads, Head, Kv, Chips>,
+        (
+            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+            &Shape<Kv::Shape>,
+        ),
+        usize,
+    )> for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, pool, (items, shape), layer): (
+            &HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]>,
+            &'a super::super::LayerPool<'b, KvHeads, Head, Kv, Chips>,
+            (
+                &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+                &Shape<Kv::Shape>,
+            ),
+            usize,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(LocalQ::SIZE == KvHeads::SIZE * Groups::SIZE);
+            assert!(Groups::SIZE <= 4);
+        }
+        // SAFETY: `LocalQ == KvHeads * Groups`, preserving contiguous head-major layout.
+        let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
+            query
+                .view()
+                .reshape::<Chips, m![Rows, KvHeads, Groups, Head]>()
+                .alias()
+        };
+        let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> =
+            HbmTensor::new();
+        let att: Attention<KvHeads, Groups, Head> = attention::Attention {
+            heads: PhantomData,
+            scale: f32::from_bits(SCALE as u32),
+        };
+        let entry = layer * pool.stride;
+        let boundary = Idle;
+        let mut bstate = ();
+        Module::forward(
+            &att,
+            device,
+            (
+                &q_heads,
+                (
+                    items,
+                    *shape,
+                    (
+                        &self.gather,
+                        Layer {
+                            blocks: &*pool.blocks,
+                            entry,
+                        },
+                    ),
+                ),
+                &mut out_reach,
+                (&boundary, &mut bstate),
+            ),
+        );
+        // SAFETY: the leading `Rows` of `ReachRows<Rows>` hold the contiguous attended rows.
+        let out_pad: HbmTensor<
+            bf16,
+            Chips,
+            m![Rows # ({ Symbol<ReachRows<Rows>> }), { LocalQ }, Head],
+        > = unsafe {
+            out_reach
+                .view()
+                .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), { LocalQ }, Head]>()
+                .alias()
+        };
+        // SAFETY: aliasing drops only the trailing sink rows beyond `Rows`.
+        unsafe { out_pad.view().alias() }
+    }
+}
+
+/// Reads launch-constant item loop counts once outside a multi-layer loop.
+pub fn read_items_shape<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Chips: M + 'static,
+    Time: AxisName,
+    D: Records,
+>(
+    _device: &mut Device,
+    items: &Items<KvHeads, Groups, Head, Waves, Chips, Time, D>,
+) -> Shape<D::Shape> {
+    items.shape()
+}
+
+/// Row `at` of a table nothing writes once derived.
+fn row<Index: AxisName, Cells: M, Chips: M>(
+    table: &HbmTensor<i32, Chips, m![Index, { Cells }]>,
+    at: usize,
+) -> HbmTensor<i32, Chips, Cells> {
+    // SAFETY: nothing writes the table once derived.
+    unsafe {
+        table
+            .view()
+            .tile::<m![Index], 1, m![Index = 1 # Index, { Cells }]>(at)
+            .alias()
+    }
+}
+
+/// Rows `2 pair` and `2 pair + 1` of a table nothing writes once derived.
+fn row_pair<Index: AxisName, Cells: M, Chips: M>(
+    table: &HbmTensor<i32, Chips, m![Index, { Cells }]>,
+    pair: usize,
+) -> HbmTensor<i32, Chips, m![Index % 2, { Cells }]> {
+    // SAFETY: nothing writes the table once derived.
+    unsafe {
+        table
+            .view()
+            .tile::<m![Index / 2], 1, m![Index / 2 = 1 # (Index / 2), Index % 2, { Cells }]>(pair)
+            .alias()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
 
@@ -280,7 +636,8 @@ pub(crate) mod tests {
     use crate::functional::attention::{DECODES, HISTORY_WAVES, WAVES};
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::live::Rows;
-    use crate::tensor::{live::tests::count, scalar::Value};
+    use crate::tensor::live::tests::count;
+    use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::{HostBufferSlice, launch};
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -775,363 +1132,5 @@ pub(crate) mod tests {
                 }
             }
         }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ReachRows<Rows>(PhantomData<Rows>);
-
-impl<Rows: AxisName> AxisName for ReachRows<Rows> {
-    const NAME: Ident = Ident::new("ItemsReachRows");
-    const SIZE: usize = Rows::SIZE + SINKS;
-}
-
-#[derive(Debug, DeviceSend)]
-pub struct PagedItems<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> {
-    gather: Gather,
-    geometry: PhantomData<(KvHeads, Groups, Head)>,
-}
-
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> Clone
-    for PagedItems<KvHeads, Groups, Head, SCALE>
-{
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> Copy
-    for PagedItems<KvHeads, Groups, Head, SCALE>
-{
-}
-
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> Default
-    for PagedItems<KvHeads, Groups, Head, SCALE>
-{
-    fn default() -> Self {
-        Self {
-            gather: Gather,
-            geometry: PhantomData,
-        }
-    }
-}
-
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
-    PagedItems<KvHeads, Groups, Head, SCALE>
-{
-    fn run<
-        Waves: AxisName,
-        Rows: AxisName,
-        Queries: AxisName,
-        Chips: M + 'static,
-        Kv: Records,
-        Time: AxisName,
-    >(
-        &self,
-        device: &mut Device,
-        query: &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-        pool: Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
-        items: &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-        shape: Shape<Kv::Shape>,
-    ) -> HbmTensor<bf16, Chips, m![Rows, Queries]> {
-        const {
-            assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE * Head::SIZE);
-            assert!(Groups::SIZE <= 4);
-        }
-        // SAFETY: `Queries == KvHeads * Groups * Head`; items only gather within `0..Rows`.
-        let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
-            query
-                .view()
-                .reshape::<Chips, m![Rows, KvHeads, Groups, Head]>()
-                .alias()
-        };
-        let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> =
-            HbmTensor::new();
-        let att: Attention<KvHeads, Groups, Head> = attention::Attention {
-            heads: PhantomData,
-            scale: f32::from_bits(SCALE as u32),
-        };
-        let boundary = Idle;
-        let mut bstate = ();
-        Module::forward(
-            &att,
-            device,
-            (
-                &q_heads,
-                (items, shape, (&self.gather, pool)),
-                &mut out_reach,
-                (&boundary, &mut bstate),
-            ),
-        );
-        // SAFETY: the leading `Rows` of `ReachRows<Rows>` hold the contiguous attended rows.
-        let out_pad: HbmTensor<bf16, Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), Queries]> = unsafe {
-            out_reach
-                .view()
-                .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), Queries]>()
-                .alias()
-        };
-        // SAFETY: aliasing drops only the trailing sink rows beyond `Rows`.
-        unsafe { out_pad.view().alias() }
-    }
-}
-
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    Rows: AxisName,
-    Queries: AxisName,
-    Chips: M + 'static,
-    Kv: Records,
-    Time: AxisName,
-    const SCALE: usize,
->
-    Module<(
-        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-        &Blocks<KvHeads, Head, Block, Kv, Chips>,
-        &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-    )> for PagedItems<KvHeads, Groups, Head, SCALE>
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, blocks, items): (
-            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-            &Blocks<KvHeads, Head, Block, Kv, Chips>,
-            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-        ),
-    ) -> Self::Output {
-        let shape = items.shape();
-        self.run(device, query, Layer { blocks, entry: 0 }, items, shape)
-    }
-}
-
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    Rows: AxisName,
-    Queries: AxisName,
-    Chips: M + 'static,
-    Kv: Records,
-    Time: AxisName,
-    const SCALE: usize,
->
-    Module<(
-        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-        &Blocks<KvHeads, Head, Block, Kv, Chips>,
-        &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-        &Shape<Kv::Shape>,
-    )> for PagedItems<KvHeads, Groups, Head, SCALE>
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, blocks, items, shape): (
-            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-            &Blocks<KvHeads, Head, Block, Kv, Chips>,
-            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-            &Shape<Kv::Shape>,
-        ),
-    ) -> Self::Output {
-        self.run(device, query, Layer { blocks, entry: 0 }, items, *shape)
-    }
-}
-
-impl<
-    'a,
-    'b,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    Rows: AxisName,
-    Queries: AxisName,
-    Chips: M + 'static,
-    Kv: Records,
-    Time: AxisName,
-    const SCALE: usize,
->
-    Module<(
-        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-        &'a super::super::LayerPool<'b, KvHeads, Head, Kv, Chips>,
-        (
-            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-            &Shape<Kv::Shape>,
-        ),
-        usize,
-    )> for PagedItems<KvHeads, Groups, Head, SCALE>
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, pool, (items, shape), layer): (
-            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-            &'a super::super::LayerPool<'b, KvHeads, Head, Kv, Chips>,
-            (
-                &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-                &Shape<Kv::Shape>,
-            ),
-            usize,
-        ),
-    ) -> Self::Output {
-        let entry = layer * pool.stride;
-        self.run(
-            device,
-            query,
-            Layer {
-                blocks: &*pool.blocks,
-                entry,
-            },
-            items,
-            *shape,
-        )
-    }
-}
-
-impl<
-    'a,
-    'b,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    Rows: AxisName,
-    LocalQ: M + 'static,
-    Chips: M + 'static,
-    Kv: Records,
-    Time: AxisName,
-    const SCALE: usize,
->
-    Module<(
-        &HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]>,
-        &'a super::super::LayerPool<'b, KvHeads, Head, Kv, Chips>,
-        (
-            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-            &Shape<Kv::Shape>,
-        ),
-        usize,
-    )> for PagedItems<KvHeads, Groups, Head, SCALE>
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, pool, (items, shape), layer): (
-            &HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]>,
-            &'a super::super::LayerPool<'b, KvHeads, Head, Kv, Chips>,
-            (
-                &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-                &Shape<Kv::Shape>,
-            ),
-            usize,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(LocalQ::SIZE == KvHeads::SIZE * Groups::SIZE);
-            assert!(Groups::SIZE <= 4);
-        }
-        // SAFETY: `LocalQ == KvHeads * Groups`, preserving contiguous head-major layout.
-        let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
-            query
-                .view()
-                .reshape::<Chips, m![Rows, KvHeads, Groups, Head]>()
-                .alias()
-        };
-        let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> =
-            HbmTensor::new();
-        let att: Attention<KvHeads, Groups, Head> = attention::Attention {
-            heads: PhantomData,
-            scale: f32::from_bits(SCALE as u32),
-        };
-        let entry = layer * pool.stride;
-        let boundary = Idle;
-        let mut bstate = ();
-        Module::forward(
-            &att,
-            device,
-            (
-                &q_heads,
-                (
-                    items,
-                    *shape,
-                    (
-                        &self.gather,
-                        Layer {
-                            blocks: &*pool.blocks,
-                            entry,
-                        },
-                    ),
-                ),
-                &mut out_reach,
-                (&boundary, &mut bstate),
-            ),
-        );
-        // SAFETY: the leading `Rows` of `ReachRows<Rows>` hold the contiguous attended rows.
-        let out_pad: HbmTensor<
-            bf16,
-            Chips,
-            m![Rows # ({ Symbol<ReachRows<Rows>> }), { LocalQ }, Head],
-        > = unsafe {
-            out_reach
-                .view()
-                .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), { LocalQ }, Head]>()
-                .alias()
-        };
-        // SAFETY: aliasing drops only the trailing sink rows beyond `Rows`.
-        unsafe { out_pad.view().alias() }
-    }
-}
-
-/// Reads launch-constant item loop counts once outside a multi-layer loop.
-pub fn read_items_shape<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    Chips: M + 'static,
-    Time: AxisName,
-    D: Records,
->(
-    _device: &mut Device,
-    items: &Items<KvHeads, Groups, Head, Waves, Chips, Time, D>,
-) -> Shape<D::Shape> {
-    items.shape()
-}
-
-/// Row `at` of a table nothing writes once derived.
-fn row<Index: AxisName, Cells: M, Chips: M>(
-    table: &HbmTensor<i32, Chips, m![Index, { Cells }]>,
-    at: usize,
-) -> HbmTensor<i32, Chips, Cells> {
-    // SAFETY: nothing writes the table once derived.
-    unsafe {
-        table
-            .view()
-            .tile::<m![Index], 1, m![Index = 1 # Index, { Cells }]>(at)
-            .alias()
-    }
-}
-
-/// Rows `2 pair` and `2 pair + 1` of a table nothing writes once derived.
-fn row_pair<Index: AxisName, Cells: M, Chips: M>(
-    table: &HbmTensor<i32, Chips, m![Index, { Cells }]>,
-    pair: usize,
-) -> HbmTensor<i32, Chips, m![Index % 2, { Cells }]> {
-    // SAFETY: nothing writes the table once derived.
-    unsafe {
-        table
-            .view()
-            .tile::<m![Index / 2], 1, m![Index / 2 = 1 # (Index / 2), Index % 2, { Cells }]>(pair)
-            .alias()
     }
 }

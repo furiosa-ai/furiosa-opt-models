@@ -287,3 +287,27 @@ pub(crate) fn head_pass<Head: AxisName, const EPSILON: usize>(
         head: PhantomData,
     }
 }
+
+/// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
+pub struct DeferredHeadNorm<X, R: AxisName, T: AxisName, Norm> {
+    rows: Live<X, R, T>,
+    norm: Norm,
+}
+
+impl<X, R: AxisName, T: AxisName, Norm> DeferredHeadNorm<X, R, T, Norm> {
+    pub(crate) fn new(rows: Live<X, R, T>, norm: Norm) -> Self {
+        Self { rows, norm }
+    }
+
+    pub(crate) fn work(&self) -> Live<(), R, T> {
+        self.rows.with(())
+    }
+
+    pub(crate) fn value(&self) -> &X {
+        self.rows.value()
+    }
+
+    pub(crate) fn norm(&self) -> &Norm {
+        &self.norm
+    }
+}

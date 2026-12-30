@@ -10,9 +10,9 @@ use crate::functional::F32;
 use crate::functional::activation::elementwise::add::Add;
 use crate::functional::activation::elementwise::clamp::Clamp;
 use crate::functional::activation::softplus::Softplus;
-use crate::functional::embedding::Lookup;
-use crate::functional::normalization::Rms;
+use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
+use crate::modules::normalization::Rms;
 use crate::modules::recurrent::{
     Channels, Convolution, ConvolutionWindow, InputProjection, Projected, RmsNormGated,
     SelectiveScan,

@@ -5,7 +5,7 @@ use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::Value;
 pub use backbone::Backbone;
-pub use embedding::{ConditionedEmbedding, Embeddings};
+pub use embedding::{ConditionedEmbedding, Embedding, Embeddings, Factorized, Lookup};
 use furiosa_opt_std::prelude::*;
 pub use head::argmax::{Argmax, ScatterMax};
 pub use head::{

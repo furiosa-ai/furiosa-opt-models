@@ -1,13 +1,12 @@
 //! Prefetch rotary coefficient rows alongside the Q/K tiles that consume them.
 
-use furiosa_opt_std::prelude::*;
-
 use super::{
     CoefficientRows, Lines, OutputHalf, Rotation, Row, TileCoefficients, rotate_tile, tiles,
 };
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
+use furiosa_opt_std::prelude::*;
 
 type LandedTable<Width, Head, Chips> = DmTensor<
     bf16,
@@ -17,7 +16,8 @@ type LandedTable<Width, Head, Chips> = DmTensor<
     m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
 >;
 
-pub(super) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>(
+/// The live query and key rows turned into `output`, each tile landing while the one before turns.
+pub(crate) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>(
     device: &mut Device,
     (input, rotation): (
         Live<

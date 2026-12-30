@@ -1,9 +1,5 @@
 //! Mistral NeMo FP8 step on two chips: decode rows by tile, prompt chunks by fills of 256 rows.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::nemo::{
     AttnBlocks, AttnPages, AttnWindows, CachePool, Chips, DEPTH, DecodeItems, DecodeShape,
     DownBlocks, DownElem, DownOwner, DownSlices, EPSILON, ForCausalLM, HalfHidden, HalfRows, Input,
@@ -16,13 +12,10 @@ use crate::functional::activation::elementwise::add::{add, add_carried};
 use crate::functional::activation::elementwise::{accumulate_sum, accumulate_tile};
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::paged::causal::{
-    self, land_positions, load_heads, resident, share_heads, streamed,
+    land_positions, load_heads, resident, share_heads, streamed,
 };
-use crate::functional::attention::full::paged::{PagedItems, read_items_shape};
-use crate::functional::embedding::{
-    Embedding,
-    scatter::{Scatter, Store},
-};
+use crate::functional::attention::full::paged::{PagedItems, causal, read_items_shape};
+use crate::functional::embedding::scatter::{Scatter, Store};
 use crate::functional::linear;
 use crate::functional::linear::scale::{encode, encode_by_product, encode_chunks};
 use crate::functional::normalization::Spread;
@@ -30,6 +23,7 @@ use crate::functional::normalization::moments::{inv_norm, square_sum};
 use crate::functional::rotary::turn::{
     load_first_turns, load_turns, store_cluster, store_queries, turn,
 };
+use crate::modules::language::Embedding;
 use crate::primitives::contramap::{AllGather, Permute};
 use crate::primitives::hardware::layout::Tile;
 use crate::primitives::{Command, Contract, Contramap, Transport, contract, contramap};
@@ -38,6 +32,8 @@ use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram};
 use crate::tensor::quantization::Quantization;
 use crate::{Module, Scheduled};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 axes![
     Fills = 8,

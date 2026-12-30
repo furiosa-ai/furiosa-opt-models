@@ -4,10 +4,10 @@ use crate::Module;
 use crate::functional::activation::Relu;
 use crate::functional::activation::elementwise::cast::Convert as Cast;
 use crate::functional::embedding::gather::Gather;
-use crate::functional::normalization::Normalize;
 use crate::modules::language;
 use crate::modules::language::ScatterMax;
 use crate::modules::linear::Affine;
+use crate::modules::normalization::Normalize;
 use crate::primitives::hardware::layout::Single;
 use furiosa_opt_std::prelude::*;
 

@@ -1,10 +1,6 @@
 //! NVFP4 weights, stored a weight tile of a slice at a time: codes and block scales reach DM as
 //! stored, and `Main` restores a tile to BF16 before it is multiplied.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::layer::Kind;
 use super::layer::rows::{
     DownTrf, GateTrf, KeyTrf, KvStore, Lowered, MlpOut, OutputTrf, Projected, QProduct, QueryTrf,
@@ -24,18 +20,19 @@ use crate::functional::embedding::scatter::Scatter;
 use crate::functional::linear::nvfp4::blocks::{Inputs, contract_blocks};
 use crate::functional::linear::nvfp4::tiled;
 use crate::functional::linear::restore;
-use crate::functional::normalization::RmsNorm;
-use crate::functional::rotary::Rotary;
 use crate::models::decoder::schedule::serve::{Axes, SCALE};
 use crate::models::decoder::{Head, KvHeads};
 use crate::modules::attention::{Cached, Projection};
 use crate::modules::feedforward::glu::Glu;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Chip;
-use crate::tensor::Parameter;
 use crate::tensor::memory::{Depth, Dram, Memory, SliceLayer, Transfer};
+use crate::tensor::{Chip, Parameter};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 axes![Kinds = 8, Entry = 256];
 

@@ -1,28 +1,19 @@
 //! Per-row normalization with learned feature scales and FP32 statistics: the rows' operand
 //! types, beside one file per norm.
 
-pub use adaptive::{FinalNorm, Shift, gated};
-pub use gain::{Centered, Epsilon};
-pub use group_norm::GroupNorm;
-pub use layer_norm::LayerNorm;
-pub use normalize::Normalize;
-pub(crate) use rms_norm::Learned;
-pub use rms_norm::{EPSILON, InDm, Rms, RmsNorm, Scaled, UnitRmsNorm};
-pub(crate) use rms_norm::{norm_parts, norm_rows};
-pub use rows::PerRow;
-
+pub use adaptive::{Shift, gated};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+pub use gain::{Centered, Epsilon};
+pub use rms_norm::{EPSILON, InDm, Scaled};
+pub(crate) use rms_norm::{Learned, norm_parts, norm_rows};
 
 pub(crate) mod adaptive;
-mod gain;
-mod group_norm;
-mod layer_norm;
+pub(crate) mod gain;
+pub(crate) mod layer_norm;
 pub mod moments;
-mod normalize;
 pub mod panels;
-mod rms_norm;
-mod rows;
+pub(crate) mod rms_norm;
 pub(crate) mod span;
 pub(crate) mod tiling;
 

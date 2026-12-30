@@ -1,22 +1,20 @@
 //! Llama's and Mistral 7B's schedules: how each number format's projections divide over a cluster's
 //! 256 slices, and the launch of the two quantized formats.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::{CONFIG, DEPTH, EPSILON, ForCausalLM, Intermediate, LlamaForCausalLM};
-use crate::functional::normalization::RmsNorm;
 use crate::models::decoder::mistral::paged::CONFIG as MISTRAL;
 use crate::models::decoder::schedule::channel_fp8::{self, ClQ, HeadGainDm, Projections};
 use crate::models::decoder::schedule::dense::affine::Config;
 use crate::models::decoder::schedule::dense::{layer, restored};
 use crate::models::decoder::schedule::serve::{self, Of};
 use crate::models::decoder::{self, Head};
+use crate::modules::normalization::RmsNorm;
 use crate::primitives::{Command, Contramap, Transport};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::{Module, Scheduled};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 axes![
     InterHalf = 7168, // a cluster's half of the feed-forward's hidden features

@@ -1,68 +1,18 @@
 //! `x * w / sqrt(mean(x²) + epsilon)` per row, with FP32 statistics and one rounding.
 
-use crate::Module;
 pub(crate) use crate::primitives::reduce::SliceReduce;
-use crate::tensor::Parameter;
-use crate::tensor::memory::Transfer;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 pub use gain::InDm;
 pub(crate) use gain::Learned;
 pub(crate) use rows::{norm_parts, norm_rows};
 pub(super) use spread::{Features, normalize};
 
 mod gain;
-mod kernel;
-mod rows;
-mod spread;
+pub(crate) mod kernel;
+pub(crate) mod rows;
+pub(crate) mod spread;
 
 /// FP32 bits of the epsilon an [`RmsNorm`] adds when its type names none.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
-
-/// BF16 rows times learned weights, divided by sqrt(mean(x²) + epsilon).
-/// EPSILON stores the FP32 bit pattern in a usize const parameter.
-#[derive(DeviceSend, Transfer)]
-pub struct RmsNorm<
-    Width: AxisName,
-    const EPSILON: usize = { self::EPSILON },
-    Chips: M = m![1],
-    P = Parameter<m![Width], Chips>,
-> {
-    pub weight: P,
-    pub features: PhantomData<(Width, Chips)>,
-}
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, P> RmsNorm<Width, EPSILON, Chips, P> {
-    /// Retain one learned BF16 scale per feature on the same chip mapping as the input.
-    pub const fn new(weight: P) -> Self {
-        Self {
-            weight,
-            features: PhantomData,
-        }
-    }
-
-    /// Borrow the retained per-feature scale.
-    pub fn weight(&self) -> &P {
-        &self.weight
-    }
-}
-
-/// A copy reading the same scale; written out, as device code cannot clone a `PhantomData`.
-impl<Width: AxisName, const EPSILON: usize, Chips: M, P: Clone> Clone
-    for RmsNorm<Width, EPSILON, Chips, P>
-{
-    fn clone(&self) -> Self {
-        Self::new(self.weight.clone())
-    }
-}
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M> Default
-    for RmsNorm<Width, EPSILON, Chips, ()>
-{
-    fn default() -> Self {
-        Self::new(())
-    }
-}
 
 /// Rows `u` whose true values are `c s u`, `c` a positive factor of each row and `s` of each head,
 /// which only a head norm takes: its norm of `u` is the true rows' with epsilon `epsilon (c s)²`.
@@ -79,72 +29,6 @@ impl<X> Scaled<X> {
     }
 }
 
-/// An [`RmsNorm`] of unit gain, whose checkpoint stores no weight: it multiplies by a vector of
-/// ones a load places, held as `T`, so it runs the learned norm's kernel.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct UnitRmsNorm<
-    Width: AxisName,
-    const EPSILON: usize = { self::EPSILON },
-    Chips: M = m![1],
-    T = HbmTensor<bf16, Chips, m![Width]>,
->(pub RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>);
-
-/// The learned norm a unit norm runs.
-type Unit<Width, const EPSILON: usize, Chips, T> =
-    RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>;
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M> UnitRmsNorm<Width, EPSILON, Chips> {
-    /// The norm multiplying by `ones`, which must hold one in every feature.
-    pub const fn new(ones: Parameter<m![Width], Chips>) -> Self {
-        Self(RmsNorm::new(ones))
-    }
-}
-
-impl<I, Width: AxisName, const EPSILON: usize, Chips: M, T> crate::Module<I>
-    for UnitRmsNorm<Width, EPSILON, Chips, T>
-where
-    Unit<Width, EPSILON, Chips, T>: crate::Module<I>,
-{
-    type Output = <Unit<Width, EPSILON, Chips, T> as crate::Module<I>>::Output;
-
-    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
-        Module::forward(&self.0, device, input)
-    }
-}
-
-/// Typed RMS contract with runtime epsilon, FP32 statistics and source-dtype output.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct Rms<Weight, Epsilon> {
-    /// Per-feature gain: a learned scale, a [`Centered`](super::Centered) offset from one, or `()`
-    /// for unit gain.
-    pub weight: Weight,
-    /// Device-resident scalar added to the mean square.
-    pub epsilon: Epsilon,
-}
-
-impl<Weight, Epsilon> Rms<Weight, Epsilon> {
-    pub fn new(weight: Weight, epsilon: Epsilon) -> Self {
-        Self { weight, epsilon }
-    }
-}
-
-impl<D: Scalar, Source: Scalar, Width: AxisName, Count: AxisName, Chips: M + 'static>
-    Module<&HbmTensor<Source, Chips, m![Count, Width]>>
-    for Rms<HbmTensor<D, Chips, m![Width]>, HbmTensor<f32, Chips, m![1]>>
-{
-    type Output = HbmTensor<Source, Chips, m![Count, Width]>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: &HbmTensor<Source, Chips, m![Count, Width]>,
-    ) -> Self::Output {
-        todo!("NPU RMS normalization with FP32 statistics and source-dtype output")
-    }
-}
-
 /// The epsilon of `EPSILON`'s FP32 bits, split over the `slices` whose mean squares then add up.
 pub(super) const fn share<const EPSILON: usize>(slices: usize) -> f32 {
     f32::from_bits(EPSILON as u32) / slices as f32
@@ -153,22 +37,17 @@ pub(super) const fn share<const EPSILON: usize>(slices: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use crate::Module;
+    use crate::functional::attention::Heads;
+    use crate::functional::attention::geometry::{Hidden, QueryGroups};
+    use crate::functional::attention::tests::{Head, KvHeads};
+    use crate::functional::normalization::RowMajor;
+    use crate::functional::normalization::tests::{random, residual};
+    use crate::modules::normalization::RmsNorm;
+    use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
+    use crate::tensor::Parameter;
+    use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
-
-    use crate::functional::attention::geometry::{Hidden, QueryGroups};
-    use crate::functional::attention::{
-        Heads,
-        tests::{Head, KvHeads},
-    };
-    use crate::functional::normalization::{
-        RowMajor,
-        tests::{random, residual},
-    };
-
-    use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
-    use crate::tests::DEVICE;
-    use crate::{functional::normalization::RmsNorm, tensor::Parameter};
 
     type Chip = m![1];
     type Rows<Width, Count> = HbmTensor<bf16, Chip, RowMajor<Width, Count>>;

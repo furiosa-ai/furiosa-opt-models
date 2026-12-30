@@ -10,8 +10,6 @@
 //!   tile by tile.
 //! - [`map`] is how each tensor of a layer lies over clusters, slices and a slice's memory.
 
-use furiosa_opt_std::prelude::*;
-
 use super::{Capacity, ClDown, ClInter, ClO, Intermediate, MlpWeight, OWeight, Reach, Spec, Stack};
 use crate::Module;
 use crate::functional::activation::elementwise::add::add;
@@ -24,9 +22,10 @@ use crate::functional::linear::scale::{
     encode, magnitude, magnitude_of_parts, quantize, scale_amax,
 };
 use crate::functional::normalization::norm_parts;
-use crate::functional::rotary::{Rotary, rotate};
+use crate::functional::rotary::rotate;
 use crate::models::decoder::Head;
 use crate::models::decoder::schedule::serve::{HiddenHbm, Launch, RotHbm};
+use crate::modules::rotary::Rotary;
 use crate::primitives::contract::Operand;
 use crate::primitives::contramap::ClusterSwap;
 use crate::primitives::hardware::layout::reduces_only_axis;
@@ -40,6 +39,7 @@ use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
 use crate::tensor::memory::{Depth, Dram};
 use crate::tensor::quantization::Quantization;
+use furiosa_opt_std::prelude::*;
 use map::*;
 
 mod map;

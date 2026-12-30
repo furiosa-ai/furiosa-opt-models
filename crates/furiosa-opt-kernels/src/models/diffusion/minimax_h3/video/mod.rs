@@ -16,7 +16,7 @@ use crate::functional::activation::SwiGlu;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::{Attention as Attend, single};
 use crate::functional::embedding::scatter::{RegisterShape, Registers, Run};
-use crate::functional::normalization::RmsNorm;
+use crate::modules::normalization::RmsNorm;
 use crate::modules::normalization::head::UnitDivision;
 use crate::modules::{attention, feedforward};
 use crate::tensor::Parameter;

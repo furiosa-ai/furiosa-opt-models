@@ -9,13 +9,12 @@ use crate::functional::activation::elementwise::{add, multiply};
 use crate::functional::activation::{NewGelu, Tanh, swiglu};
 use crate::functional::attention::geometry;
 use crate::functional::attention::table::History;
-use crate::functional::embedding;
 use crate::functional::embedding::scatter::Scatter;
 use crate::functional::linear::fp8::ChannelScaled;
-use crate::functional::normalization::{RmsNorm, UnitRmsNorm};
-use crate::functional::rotary::Rotary;
 use crate::models::decoder;
 use crate::modules::linear::Affine;
+use crate::modules::normalization::{RmsNorm, UnitRmsNorm};
+use crate::modules::rotary::Rotary;
 use crate::modules::{attention, language, transformer};
 use crate::tensor::cache::Blocks;
 use crate::tensor::memory::Transfer;
@@ -130,7 +129,7 @@ where
 
 /// Token lookup scaled by the factor its configuration fixes.
 pub type Embedding<Vocabulary, Hidden> =
-    ScaledEmbedding<embedding::Embedding<Vocabulary, Hidden>, Scale>;
+    ScaledEmbedding<language::Embedding<Vocabulary, Hidden>, Scale>;
 
 /// An attention's query, key and value projections into heads: queries and keys
 /// normalized by learned gains, values by unit gain.

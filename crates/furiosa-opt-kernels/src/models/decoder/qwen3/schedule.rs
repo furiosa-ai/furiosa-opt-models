@@ -1,21 +1,21 @@
 //! Qwen3's schedules: how each number format's projections divide over a cluster's 256 slices, and the
 //! launch of the FP8 format.
 
-use furiosa_opt_std::prelude::*;
-
 use super::{
     EPSILON, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B, QWEN3_8B as CONFIG, Qwen3ForCausalLM,
 };
-use crate::functional::normalization::{RmsNorm, norm_rows};
+use crate::functional::normalization::norm_rows;
 use crate::models::decoder::schedule::channel_fp8::{self, ClQ, HeadGainDm, Projections};
 use crate::models::decoder::schedule::dense::affine::Config;
 use crate::models::decoder::schedule::serve::{self, Norm, Of};
 use crate::models::decoder::{self, Head};
 use crate::modules::attention::NormalizedQkv;
+use crate::modules::normalization::RmsNorm;
 use crate::primitives::{Command, Contramap, Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::{Module, Scheduled};
+use furiosa_opt_std::prelude::*;
 
 axes![
     InterHalf = 6144, // a cluster's half of the feed-forward's hidden features

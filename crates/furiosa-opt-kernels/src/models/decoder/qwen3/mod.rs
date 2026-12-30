@@ -16,12 +16,9 @@ use crate::functional::attention::full;
 use crate::functional::attention::full::head::Replicated;
 use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry::scale;
-use crate::functional::embedding::Embedding;
 use crate::functional::embedding::gather::Gather;
 use crate::functional::embedding::scatter::Scatter;
 use crate::functional::linear::fp8;
-use crate::functional::normalization::RmsNorm;
-use crate::functional::rotary::Rotary;
 use crate::models::decoder;
 use crate::models::decoder::{
     Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryHeads, QueryWidth, Vocabulary,
@@ -29,9 +26,10 @@ use crate::models::decoder::{
 };
 use crate::modules::attention::NormalizedQkv;
 use crate::modules::feedforward::Mlp;
-use crate::modules::language::Greedy;
+use crate::modules::language::{Embedding, Greedy};
 use crate::modules::linear::{Affine, Linear, output, query};
-use crate::modules::normalization::head;
+use crate::modules::normalization::{RmsNorm, head};
+use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
 use crate::tensor::memory::{Depth, Dram, Transfer};

@@ -8,8 +8,6 @@ use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
 use furiosa_opt_kernels::functional::activation::SwiGlu;
-use furiosa_opt_kernels::functional::normalization::LayerNorm;
-use furiosa_opt_kernels::functional::rotary::Rotary;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
     BiasLayout as InputBiasLayout, Folded, Layout as InputLayout,
 };
@@ -26,6 +24,8 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
 use furiosa_opt_kernels::modules::attention;
 use furiosa_opt_kernels::modules::feedforward::Mlp;
 use furiosa_opt_kernels::modules::linear::{Affine, PerHead};
+use furiosa_opt_kernels::modules::normalization::LayerNorm;
+use furiosa_opt_kernels::modules::rotary::Rotary;
 use furiosa_opt_kernels::tensor::memory::{Build, Memory};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;

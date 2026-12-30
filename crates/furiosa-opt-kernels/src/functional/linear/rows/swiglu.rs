@@ -60,8 +60,11 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
 mod tests {
     use super::super::Passes;
     use super::*;
-    use crate::functional::normalization::{EPSILON, UnitRmsNorm, panels::normalize};
-    use crate::tensor::{Parameter, scalar::Value};
+    use crate::functional::normalization::EPSILON;
+    use crate::functional::normalization::panels::normalize;
+    use crate::modules::normalization::UnitRmsNorm;
+    use crate::tensor::Parameter;
+    use crate::tensor::scalar::Value;
     use furiosa_opt_std::runtime::launch;
 
     axes![Capacity = 512, Tile = 128, Width = 4096, Expansion = 5120];

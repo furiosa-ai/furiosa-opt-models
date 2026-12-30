@@ -3,13 +3,12 @@
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
+use furiosa_opt_kernels::functional::convolution::Coefficients;
 use furiosa_opt_kernels::functional::convolution::activation::Snake;
 use furiosa_opt_kernels::functional::convolution::output::{Band, Lag, Lane, Term, Waveform};
-use furiosa_opt_kernels::functional::convolution::transpose::{
-    Coefficients as TransposeCoefficients, ConvolutionTranspose,
-};
-use furiosa_opt_kernels::functional::convolution::{Coefficients, Convolution};
+use furiosa_opt_kernels::functional::convolution::transpose::Coefficients as TransposeCoefficients;
 use furiosa_opt_kernels::functional::embedding::scatter::{RegisterShape, Registers};
+use furiosa_opt_kernels::modules::convolution::{Convolution, ConvolutionTranspose};
 use furiosa_opt_kernels::modules::language::Argmax;
 use furiosa_opt_std::prelude::*;
 use std::f64::consts::PI;

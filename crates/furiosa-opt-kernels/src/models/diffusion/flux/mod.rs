@@ -12,6 +12,7 @@ use crate::functional::rotary;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::head::HeadNorm;
+use crate::modules::rotary::Adjacent;
 use crate::modules::{attention, diffusion, feedforward};
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
@@ -143,7 +144,7 @@ type Dual<I, T> = diffusion::Dual<
         Projection,
         Projection,
         JoinQkv,
-        rotary::Adjacent<Head>,
+        Adjacent<Head>,
         Attend,
         sequence::Split<T, I>,
         Linear<Width<3072>, Width<3072>>,
@@ -243,7 +244,7 @@ where
 type Single = diffusion::Single<
     Modulation<Width<9216>, SplitGate<Width<3072>>>,
     AdaptiveNorm,
-    attention::Unprojected<PositionedQkv<Projection, rotary::Adjacent<Head>>, Attend>,
+    attention::Unprojected<PositionedQkv<Projection, Adjacent<Head>>, Attend>,
     ActivatedUp<Linear<Width<3072>, Width<12288>>, NewGelu>,
     sequence::Columns<Width<15360>>,
     Linear<Width<15360>, Width<3072>>,

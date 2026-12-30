@@ -8,7 +8,6 @@
 use crate::Module;
 use crate::functional::attention::gqa::Read;
 use crate::functional::attention::table::Offset;
-use crate::functional::embedding;
 use crate::functional::embedding::gather::Gather;
 use crate::functional::rotary::Rotation;
 use crate::functional::shape::Reshape;
@@ -44,7 +43,7 @@ impl<const N: usize> Module<&mut Context<'_, [(vision::Projected, Offset); N]>> 
 /// Token embeddings with selected image features replacing image placeholders.
 pub type Embedding = multimodal::InputEmbedding<Tokens, vision::Encoder, vision::Projector, Merge>;
 
-type Tokens = embedding::Embedding<Vocabulary, Hidden>;
+type Tokens = text::Embedding<Vocabulary, Hidden>;
 
 type Merge = multimodal::Replace<Selection>;
 

@@ -13,8 +13,8 @@ use crate::functional::attention::full::paged;
 use crate::functional::attention::gqa::Cache;
 use crate::functional::linear::affine::Columns;
 use crate::functional::normalization::Blocked;
+use crate::functional::rotary::group;
 use crate::functional::rotary::group::TableIn;
-use crate::functional::rotary::{SplitHalf, group};
 use crate::functional::{embedding, rotary};
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, tiles};
 use crate::models::decoder::{
@@ -25,6 +25,7 @@ use crate::modules::attention::key_value;
 use crate::modules::language::Selected;
 use crate::modules::linear::query::Width;
 use crate::modules::lora::{Layer as Projections, Rank};
+use crate::modules::rotary::SplitHalf;
 use crate::modules::{attention, language, lora};
 use crate::tensor::cache::Blocks;
 use crate::tensor::memory::{Dram, Memory};

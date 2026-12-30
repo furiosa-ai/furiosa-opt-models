@@ -9,11 +9,11 @@ use crate::functional::attention::sequence::Sum;
 use crate::functional::attention::table::Offset;
 use crate::functional::convolution::Double;
 use crate::functional::convolution::image::{ChannelFirst, Grid, Image, Pack, Unpatch, Vector};
-use crate::functional::rotary::Axial;
 use crate::models::diffusion::autoencoder_kl;
 use crate::models::encoder::clip;
 use crate::models::encoder_decoder::t5;
 use crate::modules::diffusion::{self, flow_match};
+use crate::modules::rotary::Axial;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
@@ -33,8 +33,7 @@ pub type FluxPipeline<const GUIDED: bool> = diffusion::Pipeline<
 
 /// Pooled text, token text, and coordinate-dependent rotary conditioning.
 pub mod encode {
-    use super::super::Encoded;
-    use super::super::Phases;
+    use super::super::{Encoded, Phases};
     use super::*;
 
     /// Computes both text representations and their joint rotary phases.

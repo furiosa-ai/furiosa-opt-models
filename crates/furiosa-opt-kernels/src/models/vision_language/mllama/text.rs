@@ -7,15 +7,15 @@ use crate::functional::activation::elementwise::multiply::{Multiply, RowScale};
 use crate::functional::activation::{Silu, Tanh};
 use crate::functional::attention::Attention;
 use crate::functional::attention::table::{KeyValue, Read, Selection};
-use crate::functional::embedding::Lookup;
 use crate::functional::embedding::gather::RowStorage;
 use crate::functional::embedding::scatter::Scatter;
-use crate::functional::normalization::Rms;
 use crate::functional::normalization::adaptive::gated;
-use crate::functional::rotary;
 use crate::modules::feedforward::glu::Glu;
+use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
+use crate::modules::normalization::Rms;
 use crate::modules::normalization::head::Untiled;
+use crate::modules::rotary::SplitHalf;
 use crate::modules::{attention, language, multimodal, residual, transformer};
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
@@ -124,14 +124,8 @@ type Embedding = Lookup<HbmTensor<bf16, m![1], m![Embeddings, Hidden]>>;
 
 pub type Layer = transformer::PreNorm<SelfAttention, Mlp, Norm, Add>;
 
-type SelfAttention = attention::Cached<
-    Projection,
-    rotary::SplitHalf<Head>,
-    Scatter,
-    (),
-    Attend,
-    Linear<Hidden, Hidden>,
->;
+type SelfAttention =
+    attention::Cached<Projection, SplitHalf<Head>, Scatter, (), Attend, Linear<Hidden, Hidden>>;
 
 type Projection =
     attention::Projection<Linear<Hidden, Hidden>, Linear<Hidden, KvWidth>, Linear<Hidden, KvWidth>>;

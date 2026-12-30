@@ -7,20 +7,15 @@
 //! - Depthwise by two: an output block of four input rows times two phases takes eight lanes, and a
 //!   window pair of sixteen input rows covers its reach (`x[t + 2 ..= t + 8]`). Its output is the
 //!   signal's fixed-point copy, which SnakeBeta reads.
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use super::frames::{Blocks, Frames, Groups, LEAD, Pads, Phase, Stereo, Window};
+use super::frames::{Blocks, Frames, Groups, LEAD, Phase, Stereo, Window};
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term, frames};
-use crate::Module;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
-use crate::tensor::memory::Transfer;
 use crate::tensor::{Chip, Parameter};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 axes![Three = 3, Quad = 4, Half = 2];
 
@@ -74,53 +69,6 @@ pub(crate) trait Upsampled<const STRIDE: usize>: Window {
     type Output: Window;
 }
 
-/// torch's transposed convolution `y[o, t] = b[o] + sum_c sum_k w[c, o, k] x[c, (t + pad - k) /
-/// STRIDE]` over `STRIDE`-divisible `t + pad - k`; padding rows hold what `P` reads.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct ConvolutionTranspose<W, B, const STRIDE: usize, P = ()> {
-    pub weight: W,
-    pub bias: B,
-    pub pads: PhantomData<P>,
-}
-
-/// The phased coefficients and the bias of every phase on every chip of `X`.
-/// Three taps into every phase of every output channel in FP32, the phases then unfolded into
-/// consecutive rows.
-impl<'x, In, Out, const STRIDE: usize, S, U, P, X, T, B> Module<&'x Frames<f32, In, S, X>>
-    for ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
-where
-    In: AxisName,
-    Out: AxisName,
-    S: Upsampled<STRIDE, Output = U>,
-    U: Window,
-    P: Pads,
-    X: M,
-    T: Borrow<HbmTensor<bf16, X, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>>,
-    B: Borrow<Bias<Out, STRIDE, X>>,
-{
-    type Output = Frames<f32, Out, U, X>;
-
-    fn forward(&self, device: &mut Device, input: &'x Frames<f32, In, S, X>) -> Self::Output {
-        const {
-            assert!(matches!(
-                Strategy::of(1, STRIDE * Out::SIZE, Three::SIZE, 1),
-                Strategy::Dense
-            ));
-            assert!(U::SIZE == STRIDE * S::SIZE);
-        };
-        let phased = super::Dense {
-            weight: self.weight.tensor(),
-            bias: self.bias.borrow(),
-        }
-        .forward(&mut *device, (input, 1));
-        let mut output = Frames::<f32, Out, U, X>::new();
-        unfold(device, &phased, &mut output);
-        P::fill(device, &mut output, S::SAMPLES);
-        output
-    }
-}
-
 /// Integer bits of the fixed-point copy of the up-sampled signal: `|u| < 2^9`.
 pub(crate) const INTEGER: u32 = 10;
 
@@ -130,83 +78,77 @@ pub type UpBand<X = Chip> = HbmTensor<bf16, X, m![Quad, Phase, Half, Split, Term
 
 /// `u[c, 2t + p] = sum_m w_p[m] x[c, clamp(t + m - 5)]`, then its Q10.21 fixed-point copy, for
 /// every row of each block; `input` repeats its edge samples over its padding rows.
-impl<'x, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Window, X: M, U>
-    Module<&'x Frames<D, C, S, X>> for ConvolutionTranspose<U, (), 2>
-where
-    U: Borrow<UpBand<X>>,
-{
-    type Output = frames::Upsampled<i32, C, S, X>;
-
-    fn forward(&self, device: &mut Device, input: &'x Frames<D, C, S, X>) -> Self::Output {
-        const {
-            assert!(matches!(
-                Strategy::of(C::SIZE, C::SIZE, Strategy::reach(2), 2),
-                Strategy::Depthwise
-            ))
-        };
-        let band: &UpBand<X> = self.weight.borrow();
-        type Rows<D, C, S, X> = DmTensor<D, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Lag, C]>;
-        let near: Rows<D, C, S, X> =
-            frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5).relabel();
-        let far: Rows<D, C, S, X> =
-            frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5 + 8).relabel();
-        let band = contramap::<
-            DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Quad, Phase, Half, Split, Term, Lag]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, band);
-        let register: TrfTensor<
-            bf16,
-            X,
-            m![Stereo],
-            Blocks<S>,
-            m![Quad, Phase],
-            m![Half, Split, Term, Lag],
-        > = contramap::<
-            TrfTensor<_, _, _, _, _, _>,
-            { Transport::Direct(Tu::Sub) },
-            Packets<m![Quad, Phase, Half, Split], m![Term, Lag]>,
-            _,
-        >(device, band.view());
-        // Every window row streams once for each of the coefficients' two BF16 parts.
-        type Time<C, S> = m![{ Group<S> }, { Chunks<C> }, Half, Split, Term, Lag];
-        type Summed<C, S> = m![
-            { Group<S> },
-            { Chunks<C> },
-            Half,
-            Quad,
-            Phase,
-            C % ({ Symbol<Narrow<C>> }) / 8
-        ];
-        let fixed: DmTensor<i32, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Half, Quad, Phase, C]> =
-            contract(
-                device,
-                Contract::<
-                    DmTensor<i32, _, _, _, _>,
-                    { Transport::Direct(Tu::Main) },
-                    Nest<
-                        Interleaved<
-                            Term,
-                            ReadAs<
-                                bf16,
-                                Packets<Time<C, S>, Flit<C>, Flit<C>, Time<C, S>, Packet<C>>,
-                            >,
-                        >,
-                        Packets<Time<C, S>, Flit<C>>,
-                        Packets<m![{ Group<S> }, { Chunks<C> }, Half], Packet<C>>,
-                        Packets<Summed<C, S>, m![C % 8]>,
+pub(crate) fn upsample<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Window, X: M>(
+    device: &mut Device,
+    input: &Frames<D, C, S, X>,
+    weight: &UpBand<X>,
+) -> frames::Upsampled<i32, C, S, X> {
+    const {
+        assert!(matches!(
+            Strategy::of(C::SIZE, C::SIZE, Strategy::reach(2), 2),
+            Strategy::Depthwise
+        ))
+    };
+    let band: &UpBand<X> = weight;
+    type Rows<D, C, S, X> = DmTensor<D, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Lag, C]>;
+    let near: Rows<D, C, S, X> =
+        frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5).relabel();
+    let far: Rows<D, C, S, X> =
+        frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5 + 8).relabel();
+    let band = contramap::<
+        DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Quad, Phase, Half, Split, Term, Lag]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, band);
+    let register: TrfTensor<
+        bf16,
+        X,
+        m![Stereo],
+        Blocks<S>,
+        m![Quad, Phase],
+        m![Half, Split, Term, Lag],
+    > = contramap::<
+        TrfTensor<_, _, _, _, _, _>,
+        { Transport::Direct(Tu::Sub) },
+        Packets<m![Quad, Phase, Half, Split], m![Term, Lag]>,
+        _,
+    >(device, band.view());
+    // Every window row streams once for each of the coefficients' two BF16 parts.
+    type Time<C, S> = m![{ Group<S> }, { Chunks<C> }, Half, Split, Term, Lag];
+    type Summed<C, S> = m![
+        { Group<S> },
+        { Chunks<C> },
+        Half,
+        Quad,
+        Phase,
+        C % ({ Symbol<Narrow<C>> }) / 8
+    ];
+    let fixed: DmTensor<i32, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Half, Quad, Phase, C]> =
+        contract(
+            device,
+            Contract::<
+                DmTensor<i32, _, _, _, _>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Interleaved<
+                        Term,
+                        ReadAs<bf16, Packets<Time<C, S>, Flit<C>, Flit<C>, Time<C, S>, Packet<C>>>,
                     >,
-                >::then(LaneMode::Sequential, |x| x.plain().to_fixed(INTEGER)),
-                ((near.view(), far.view()), &register, ()),
-            );
-        // SAFETY: a group's halves of quads are the block's consecutive rows; only the axes are renamed.
-        unsafe { fixed.reshape() }
-    }
+                    Packets<Time<C, S>, Flit<C>>,
+                    Packets<m![{ Group<S> }, { Chunks<C> }, Half], Packet<C>>,
+                    Packets<Summed<C, S>, m![C % 8]>,
+                >,
+            >::then(LaneMode::Sequential, |x| x.plain().to_fixed(INTEGER)),
+            ((near.view(), far.view()), &register, ()),
+        );
+    // SAFETY: a group's halves of quads are the block's consecutive rows; only the axes are renamed.
+    unsafe { fixed.reshape() }
 }
 
 /// Writes each phase of a row as the row's consecutive samples.
-fn unfold<Out: AxisName, const STRIDE: usize, S: Window, U: Window, X: M>(
+/// The phases of `phased` as consecutive rows of `output`.
+pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Window, U: Window, X: M>(
     device: &mut Device,
     phased: &Frames<f32, Phased<Out, STRIDE>, S, X>,
     output: &mut Frames<f32, Out, U, X>,
@@ -231,7 +173,7 @@ mod tests {
     axes![Wide = 512, Narrow = 8];
 
     impl Fixture {
-        fn unfold<Out: AxisName, const STRIDE: usize, S: Window, U: Window>(
+        pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Window, U: Window>(
             device: &mut Device,
             phased: &Frames<f32, Phased<Out, STRIDE>, S>,
         ) -> Frames<f32, Out, U> {

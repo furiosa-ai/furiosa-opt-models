@@ -1,13 +1,6 @@
 //! Token features gathered from an embedding table: the table row of each token id.
 
-use std::borrow::Borrow;
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use crate::functional::activation::elementwise::add::Add;
 use crate::functional::attention::table::{ByteOffset, Offset};
-use crate::functional::embedding::gather::Gather;
 use crate::functional::linear::Groups;
 use crate::functional::normalization;
 use crate::functional::normalization::span::Owned;
@@ -15,9 +8,9 @@ use crate::functional::normalization::{Blocked, Chunk, Part, Spread};
 use crate::primitives::hardware::layout::{Clusters, Lanes, Packets, RowGroups as Layout};
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
 use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
-use crate::tensor::{Chip, Parameter, live};
+use crate::tensor::{Chip, live};
 use crate::{Module, primitives};
+use furiosa_opt_std::prelude::*;
 
 pub mod gather;
 pub mod scatter;
@@ -39,30 +32,6 @@ const REST: usize = 8;
 /// `Rows` are ignored.
 pub type Ids<Rows, Chips = Chip> = HbmTensor<i32, Chips, Packets<Rows>>;
 
-/// Look up token features by a row byte offset or by token IDs.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct Embedding<
-    Vocabulary: AxisName,
-    Hidden: AxisName,
-    Chips: M = m![1],
-    Table = Parameter<m![Vocabulary, Hidden], Chips>,
-> {
-    pub weight: Table,
-    pub features: PhantomData<(Vocabulary, Hidden, Chips)>,
-}
-
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Table>
-    Embedding<Vocabulary, Hidden, Chips, Table>
-{
-    pub const fn new(weight: Table) -> Self {
-        Self {
-            weight,
-            features: PhantomData,
-        }
-    }
-}
-
 // Keep row axes visible: associated mappings hide Rows from inference between composed modules.
 pub type Vectors<Hidden, Rows, Chips = Chip> = DmTensor<
     bf16,
@@ -76,128 +45,85 @@ pub type Vectors<Hidden, Rows, Chips = Chip> = DmTensor<
     ],
 >;
 
-impl<Vocabulary: AxisName, Hidden: AxisName, Table, Chips: M + 'static>
-    Embedding<Vocabulary, Hidden, Chips, Table>
-where
-    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
-{
-    /// The rows at byte `offsets`, a gather a feature tile: each gather reads its tile's view of
-    /// the table at the rows' own offsets.
-    fn tiles<Rows: AxisName, O: M>(
-        &self,
-        device: &mut Device,
-        offsets: &HbmTensor<i32, Chips, O>,
-    ) -> Vectors<Hidden, Rows, Chips> {
-        let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = self.weight.borrow();
-        let mut output = DmTensor::new();
-        for tile in 0..(Hidden::SIZE / FEATURES) {
-            let gathered = flat_map::<
-                DmTensor<
-                    bf16,
-                    Chips,
-                    m![{ Layout<Rows>::Spatial } # 2],
-                    m![{ Layout<Rows>::Lanes } # 8, Hidden % { FEATURES } / 16],
-                    m![{ Layout<Rows>::Serial }, Hidden % 16],
-                >,
-                Keyed<
-                    m![Vocabulary],
-                    m![ Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }), Hidden % { FEATURES } ],
-                >,
-                _,
-            >(
-                device,
-                (
-                    weight.view().tile::<m![Hidden / { FEATURES }], 1, m![
-                        Vocabulary, Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }),
-                        Hidden % { FEATURES }
-                    ]>(tile),
-                    offsets,
-                ),
-            );
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    gathered.view(),
-                    output.view_mut().tile::<m![Hidden / { FEATURES }], 1, m![
-                        1 #{!} (Hidden / { FEATURES }), { Layout<Rows>::Serial }, Hidden % 16
-                    ]>(tile),
-                ),
-            );
-        }
-        output
+/// The rows at byte `offsets`, a gather a feature tile: each gather reads its tile's view of
+/// the table at the rows' own offsets.
+pub(crate) fn gather_tiles<
+    Vocabulary: AxisName,
+    Hidden: AxisName,
+    Chips: M + 'static,
+    Rows: AxisName,
+    O: M,
+>(
+    device: &mut Device,
+    offsets: &HbmTensor<i32, Chips, O>,
+    weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
+) -> Vectors<Hidden, Rows, Chips> {
+    let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
+    let mut output = DmTensor::new();
+    for tile in 0..(Hidden::SIZE / FEATURES) {
+        let gathered = flat_map::<
+            DmTensor<
+                bf16,
+                Chips,
+                m![{ Layout<Rows>::Spatial } # 2],
+                m![{ Layout<Rows>::Lanes } # 8, Hidden % { FEATURES } / 16],
+                m![{ Layout<Rows>::Serial }, Hidden % 16],
+            >,
+            Keyed<
+                m![Vocabulary],
+                m![ Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }), Hidden % { FEATURES } ],
+            >,
+            _,
+        >(
+            device,
+            (
+                weight.view().tile::<m![Hidden / { FEATURES }], 1, m![
+                    Vocabulary, Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }),
+                    Hidden % { FEATURES }
+                ]>(tile),
+                offsets,
+            ),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                gathered.view(),
+                output.view_mut().tile::<m![Hidden / { FEATURES }], 1, m![
+                    1 #{!} (Hidden / { FEATURES }), { Layout<Rows>::Serial }, Hidden % 16
+                ]>(tile),
+            ),
+        );
     }
+    output
 }
 
 /// Select one embedding row by its byte offset.
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Table> Module<&Offset<Chips>>
-    for Embedding<Vocabulary, Hidden, Chips, Table>
-where
-    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
-{
-    type Output = HbmTensor<bf16, Chips, m![Hidden]>;
-
-    fn forward(&self, device: &mut Device, offset: &Offset<Chips>) -> Self::Output {
-        let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = self.weight.borrow();
-        let row = flat_map::<
-            DmTensor<bf16, Chips, m![1 # 2], m![1 # 256], m![Hidden]>,
-            Keyed<m![Vocabulary], m![Hidden]>,
-            _,
-        >(device, (weight, offset));
-        contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &row)
-    }
+pub fn gather_at<Vocabulary: AxisName, Hidden: AxisName, Chips: M>(
+    device: &mut Device,
+    offset: &Offset<Chips>,
+    weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
+) -> HbmTensor<bf16, Chips, m![Hidden]> {
+    let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
+    let row = flat_map::<
+        DmTensor<bf16, Chips, m![1 # 2], m![1 # 256], m![Hidden]>,
+        Keyed<m![Vocabulary], m![Hidden]>,
+        _,
+    >(device, (weight, offset));
+    contramap::<HbmTensor<bf16, Chips, m![Hidden]>, { Transport::Tdma }, (), _>(device, &row)
 }
 
-/// Select the row of one token ID, at the byte offset of its row.
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Table> Module<&HbmTensor<i32, Chips, m![1]>>
-    for Embedding<Vocabulary, Hidden, Chips, Table>
-where
-    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
-{
-    type Output = HbmTensor<bf16, Chips, m![Hidden]>;
-
-    fn forward(&self, device: &mut Device, id: &HbmTensor<i32, Chips, m![1]>) -> Self::Output {
-        let offset = Module::forward(&ByteOffset::<bf16, m![Hidden]>::default(), &mut *device, id);
-        Module::forward(self, device, &offset)
-    }
-}
-
-impl<'x, Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Table, Chips: M + 'static>
-    Module<&'x HbmTensor<i32, Chips, Packets<Rows>>> for Embedding<Vocabulary, Hidden, Chips, Table>
-where
-    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
-{
-    type Output = Vectors<Hidden, Rows, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ids: &'x HbmTensor<i32, Chips, Packets<Rows>>,
-    ) -> Self::Output {
-        let offsets = Module::forward(
-            &ByteOffset::<bf16, m![Hidden], m![Rows]>::default(),
-            &mut *device,
-            ids,
-        );
-        self.tiles(device, &offsets)
-    }
-}
-
-/// The rows of a launch's tokens in the decoder's feature mapping, with the launch's live rows.
-impl<'x, Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Table, Chips: M + 'static>
-    Module<(&'x Ids<Rows, Chips>, Live<(), Rows>)> for Embedding<Vocabulary, Hidden, Chips, Table>
-where
-    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
-{
-    type Output = Live<Spread<Hidden, Rows, Chips>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (ids, tiles): (&'x Ids<Rows, Chips>, Live<(), Rows>),
-    ) -> Self::Output {
-        let rows = tiles.with(Module::forward(&self, &mut *device, ids));
-        reorder(device, rows)
-    }
+/// The rows of `weight` at each token ID, in the slices a decoder's first layer reads.
+pub fn gather_ids<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
+    device: &mut Device,
+    ids: &HbmTensor<i32, Chips, Packets<Rows>>,
+    weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
+) -> Vectors<Hidden, Rows, Chips> {
+    let offsets = Module::forward(
+        &ByteOffset::<bf16, m![Hidden], m![Rows]>::default(),
+        &mut *device,
+        ids,
+    );
+    gather_tiles(device, &offsets, weight)
 }
 
 /// A launch's tokens, its live rows and the rows their features are written in.
@@ -209,124 +135,122 @@ pub(crate) struct Launch<'a, Hidden: AxisName, Capacity: AxisName, Chips: M + 's
 
 /// The live rows' features: whole spans of whole rows, then blocks of feature tiles, then a last
 /// short gather, at the lengths of the specialized embedding gathers.
-impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Table, Chips: M + 'static>
-    Module<Launch<'_, Hidden, Capacity, Chips>> for Embedding<Vocabulary, Hidden, Chips, Table>
-where
-    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
-{
-    type Output = ();
+pub(crate) fn gather_launch<
+    Vocabulary: AxisName,
+    Hidden: AxisName,
+    Capacity: AxisName,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    Launch { ids, count, output }: Launch<'_, Hidden, Capacity, Chips>,
+    weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
+) {
+    type Span = live::Rows<SPAN>;
+    type Block = live::Rows<BLOCK>;
+    type Rest = live::Rows<REST>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        Launch { ids, count, output }: Launch<'_, Hidden, Capacity, Chips>,
-    ) {
-        type Span = live::Rows<SPAN>;
-        type Block = live::Rows<BLOCK>;
-        type Rest = live::Rows<REST>;
-
-        // Rows per slice of a span's half: at least two, over a power-of-two slice count.
-        const P: usize = {
-            let mut slices = 1;
-            while slices < 256 && SPAN / 2 % (2 * slices) == 0 && SPAN / 2 / (2 * slices) >= 2 {
-                slices *= 2;
-            }
-            SPAN / 2 / slices
-        };
-        let offsets = Module::forward(
-            &ByteOffset::<bf16, m![Hidden], Packets<Capacity>>::default(),
-            &mut *device,
-            ids,
-        );
-        let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = self.weight.borrow();
-        let live = count.rows();
-        for span in 0..live / SPAN {
-            let offset = offsets.view().tile::<m![Capacity / Span], 1,
+    // Rows per slice of a span's half: at least two, over a power-of-two slice count.
+    const P: usize = {
+        let mut slices = 1;
+        while slices < 256 && SPAN / 2 % (2 * slices) == 0 && SPAN / 2 / (2 * slices) >= 2 {
+            slices *= 2;
+        }
+        SPAN / 2 / slices
+    };
+    let offsets = Module::forward(
+        &ByteOffset::<bf16, m![Hidden], Packets<Capacity>>::default(),
+        &mut *device,
+        ids,
+    );
+    let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
+    let live = count.rows();
+    for span in 0..live / SPAN {
+        let offset = offsets.view().tile::<m![Capacity / Span], 1,
                 m![1, Capacity / Span = 1 # (Capacity / Span), Capacity % Span]
             >(span);
-            // SAFETY: the selected window owns exactly a span of consecutive row indices.
-            let offset = unsafe { offset.alias::<Chips, m![Capacity % Span]>() };
-            // SAFETY: one index per row, in row order.
-            let offset = unsafe { offset.reshape::<Chips, m![Span]>() };
-            // Whole rows move as one DMA element each, where feature tiles chain an index pass
-            // and a gather per tile ahead of the first layer.
-            let whole = flat_map::<
-                DmTensor<
-                    bf16,
-                    Chips,
-                    m![Span / (Span / 2)],
-                    m![Span % (Span / 2) / { P } # 256],
-                    m![Span % { P }, Hidden],
-                >,
-                Keyed<m![Vocabulary], m![Hidden]>,
-                _,
-            >(device, (weight, &offset));
-            // Feature chunks lead each slice, so the relayout moves every chunk's rows as one run.
-            let embedded = contramap::<
-                DmTensor<
-                    bf16,
-                    Chips,
-                    m![Span / (Span / 2)],
-                    m![Span % (Span / 2) / { P } # 256],
-                    m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> }],
-                >,
-                { Transport::Direct(Tu::Main) },
-                primitives::hardware::ve::Packets<
-                    m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> } / 16],
-                    m![Hidden % 16],
-                >,
-                _,
-            >(&mut *device, whole.view());
-            let mut rows = Owned::<Hidden, Span, Chips>::new();
-            contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    rows.view(),
-                    output
-                        .view_mut()
-                        .tile::<m![{ Symbol<Capacity> }], { SPAN }, m![
-                            { Part<Hidden> },
-                            { Symbol<Capacity> } = { SPAN } #{!} ({ Symbol<Capacity> }),
-                            { normalization::Offset<Hidden> }
-                        ]>(span * SPAN),
-                ),
-            );
-        }
-        // The block gathers after the whole spans; the difference saturates at zero blocks.
-        let first = live / SPAN * (SPAN / BLOCK);
-        for block in 0..live / BLOCK + (live % BLOCK + BLOCK - REST - 1) / BLOCK - first {
-            let block = first + block;
-            let offset = offsets.view().tile::<m![Capacity / Block], 1,
-                m![1, Capacity / Block = 1 # (Capacity / Block), Capacity % Block]
-            >(block);
-            // SAFETY: the selected window owns exactly a block of consecutive row indices.
-            let offset = unsafe { offset.alias::<Chips, m![Capacity % Block]>() };
-            // SAFETY: packet groups reinterpret the same indices without changing their order.
-            let offset = unsafe { offset.reshape::<Chips, Packets<Block>>() };
-            let embedded = self.tiles::<Block, _>(&mut *device, &offset);
-            let mut rows: DmTensor<
+        // SAFETY: the selected window owns exactly a span of consecutive row indices.
+        let offset = unsafe { offset.alias::<Chips, m![Capacity % Span]>() };
+        // SAFETY: one index per row, in row order.
+        let offset = unsafe { offset.reshape::<Chips, m![Span]>() };
+        // Whole rows move as one DMA element each, where feature tiles chain an index pass
+        // and a gather per tile ahead of the first layer.
+        let whole = flat_map::<
+            DmTensor<
                 bf16,
                 Chips,
-                m![Capacity % Block / (Block / 2)],
-                m![{ Part<Hidden> } # 256],
-                m![Capacity % (Block / 2), { normalization::Offset<Hidden> }],
-            > = DmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    rows.view(),
-                    output.view_mut().tile::<m![Capacity / Block], 1, m![
-                        { Part<Hidden> }, Capacity / Block = 1 #{!} (Capacity / Block),
-                        Capacity % Block, { normalization::Offset<Hidden> },
-                    ]>(block),
-                ),
-            );
-        }
-        for _ in 0..(live % BLOCK + BLOCK - REST - 1) % BLOCK / (BLOCK - REST) {
-            let block = BLOCK / REST * (live / BLOCK);
-            let offset = offsets
+                m![Span / (Span / 2)],
+                m![Span % (Span / 2) / { P } # 256],
+                m![Span % { P }, Hidden],
+            >,
+            Keyed<m![Vocabulary], m![Hidden]>,
+            _,
+        >(device, (weight, &offset));
+        // Feature chunks lead each slice, so the relayout moves every chunk's rows as one run.
+        let embedded = contramap::<
+            DmTensor<
+                bf16,
+                Chips,
+                m![Span / (Span / 2)],
+                m![Span % (Span / 2) / { P } # 256],
+                m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> }],
+            >,
+            { Transport::Direct(Tu::Main) },
+            primitives::hardware::ve::Packets<
+                m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> } / 16],
+                m![Hidden % 16],
+            >,
+            _,
+        >(&mut *device, whole.view());
+        let mut rows = Owned::<Hidden, Span, Chips>::new();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                rows.view(),
+                output
+                    .view_mut()
+                    .tile::<m![{ Symbol<Capacity> }], { SPAN }, m![
+                        { Part<Hidden> },
+                        { Symbol<Capacity> } = { SPAN } #{!} ({ Symbol<Capacity> }),
+                        { normalization::Offset<Hidden> }
+                    ]>(span * SPAN),
+            ),
+        );
+    }
+    // The block gathers after the whole spans; the difference saturates at zero blocks.
+    let first = live / SPAN * (SPAN / BLOCK);
+    for block in 0..live / BLOCK + (live % BLOCK + BLOCK - REST - 1) / BLOCK - first {
+        let block = first + block;
+        let offset = offsets.view().tile::<m![Capacity / Block], 1,
+                m![1, Capacity / Block = 1 # (Capacity / Block), Capacity % Block]
+            >(block);
+        // SAFETY: the selected window owns exactly a block of consecutive row indices.
+        let offset = unsafe { offset.alias::<Chips, m![Capacity % Block]>() };
+        // SAFETY: packet groups reinterpret the same indices without changing their order.
+        let offset = unsafe { offset.reshape::<Chips, Packets<Block>>() };
+        let embedded = gather_tiles::<Vocabulary, _, _, Block, _>(&mut *device, &offset, weight);
+        let mut rows: DmTensor<
+            bf16,
+            Chips,
+            m![Capacity % Block / (Block / 2)],
+            m![{ Part<Hidden> } # 256],
+            m![Capacity % (Block / 2), { normalization::Offset<Hidden> }],
+        > = DmTensor::new();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                rows.view(),
+                output.view_mut().tile::<m![Capacity / Block], 1, m![
+                    { Part<Hidden> }, Capacity / Block = 1 #{!} (Capacity / Block),
+                    Capacity % Block, { normalization::Offset<Hidden> },
+                ]>(block),
+            ),
+        );
+    }
+    for _ in 0..(live % BLOCK + BLOCK - REST - 1) % BLOCK / (BLOCK - REST) {
+        let block = BLOCK / REST * (live / BLOCK);
+        let offset = offsets
                 .view()
                 .tile::<
                     m![Capacity / Rest],
@@ -335,122 +259,36 @@ where
                 >(
                     block,
                 );
-            // SAFETY: the selected window owns exactly a rest of consecutive row indices.
-            let offset = unsafe { offset.alias::<Chips, m![Capacity % Rest]>() };
-            // SAFETY: one packet group reinterprets the same indices in order.
-            let offset = unsafe { offset.reshape::<Chips, Packets<Rest>>() };
-            let embedded = self.tiles::<Rest, _>(&mut *device, &offset);
-            let mut rows: DmTensor<
-                bf16,
-                Chips,
-                m![1 # 2],
-                m![{ Part<Hidden> } # 256],
-                m![Capacity % Rest, { normalization::Offset<Hidden> }],
-            > = DmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
-            contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), output.view_mut().tile::<m![Capacity / Rest], 1, m![
+        // SAFETY: the selected window owns exactly a rest of consecutive row indices.
+        let offset = unsafe { offset.alias::<Chips, m![Capacity % Rest]>() };
+        // SAFETY: one packet group reinterprets the same indices in order.
+        let offset = unsafe { offset.reshape::<Chips, Packets<Rest>>() };
+        let embedded = gather_tiles::<Vocabulary, _, _, Rest, _>(&mut *device, &offset, weight);
+        let mut rows: DmTensor<
+            bf16,
+            Chips,
+            m![1 # 2],
+            m![{ Part<Hidden> } # 256],
+            m![Capacity % Rest, { normalization::Offset<Hidden> }],
+        > = DmTensor::new();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                rows.view(),
+                output.view_mut().tile::<m![Capacity / Rest], 1, m![
                     { Part<Hidden> }, Capacity / Rest = 1 #{!} (Capacity / Rest), Capacity % Rest,
                     { normalization::Offset<Hidden> },
-                ]>(block)));
-        }
-    }
-}
-
-/// Embedding parameters whose row and column counts come from the checkpoint.
-#[derive(DeviceSend)]
-pub struct Lookup<Weight> {
-    pub weight: Weight,
-}
-
-impl<Weight> Lookup<Weight> {
-    pub fn new(weight: Weight) -> Self {
-        Self { weight }
-    }
-}
-
-impl<D: Scalar, Vocabulary: AxisName, Width: AxisName, Rows: AxisName, Chips: M + 'static>
-    Module<&HbmTensor<i32, Chips, m![Rows]>>
-    for Lookup<HbmTensor<D, Chips, m![Vocabulary, Width]>>
-{
-    type Output = HbmTensor<D, Chips, m![Rows, Width]>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<i32, Chips, m![Rows]>) -> Self::Output {
-        todo!("NPU embedding lookup into contiguous rows")
-    }
-}
-
-/// A factorized position embedding: a table row for each position along each of two coordinates,
-/// stored as one tensor under the embedding's own name.
-#[derive(DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct Factorized<Table> {
-    pub table: Table,
-}
-
-/// Each item's position row: the sum of its coordinates' table rows, read at the rows' byte
-/// offsets, in FP32 and rounded once.
-impl<
-    'x,
-    't,
-    P: M,
-    W: AxisName,
-    R: AxisName,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M + 'static,
->
-    Module<(
-        &'x HbmTensor<i32, Chips, m![R]>,
-        &'x HbmTensor<i32, Chips, m![R]>,
-    )> for Factorized<&'t HbmTensor<D, Chips, m![{ P }, W]>>
-{
-    type Output = HbmTensor<D, Chips, m![R, W]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (first, second): (
-            &'x HbmTensor<i32, Chips, m![R]>,
-            &'x HbmTensor<i32, Chips, m![R]>,
-        ),
-    ) -> Self::Output {
-        let first = Module::forward(&Gather, &mut *device, (self.table, first));
-        let second = Module::forward(&Gather, &mut *device, (self.table, second));
-        Module::forward(&Add, device, (&first, &second))
-    }
-}
-
-/// The owned table runs as its borrowed view.
-impl<
-    'x,
-    P: M,
-    W: AxisName,
-    R: AxisName,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M + 'static,
->
-    Module<(
-        &'x HbmTensor<i32, Chips, m![R]>,
-        &'x HbmTensor<i32, Chips, m![R]>,
-    )> for Factorized<HbmTensor<D, Chips, m![{ P }, W]>>
-{
-    type Output = HbmTensor<D, Chips, m![R, W]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        offsets: (
-            &'x HbmTensor<i32, Chips, m![R]>,
-            &'x HbmTensor<i32, Chips, m![R]>,
-        ),
-    ) -> Self::Output {
-        Module::forward(&Factorized { table: &self.table }, device, offsets)
+                ]>(block),
+            ),
+        );
     }
 }
 
 /// Places the live embedding rows in a decoder's feature mapping: every row in one copy when every
 /// packet is live, else each serial step of the gathered rows that holds a live row; a later step's
 /// rows are left unwritten.
-fn reorder<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
+pub(crate) fn reorder<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
     device: &mut Device,
     input: Live<Vectors<Hidden, Rows, Chips>, Rows>,
 ) -> Live<Spread<Hidden, Rows, Chips>, Rows> {
@@ -491,9 +329,10 @@ fn reorder<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Embedding, Ids};
+    use super::Ids;
     use crate::Module;
     use crate::functional::normalization::{Blocked, RowMajor};
+    use crate::modules::language::Embedding;
     use crate::primitives::hardware::layout::{Eight, Packets, Single, Sixteen};
     use crate::tensor::Parameter;
     use crate::tensor::live::Live;
