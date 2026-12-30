@@ -2,6 +2,9 @@
 //!
 //! - The residual rows and each branch stay in the feature slices of DM; the heads that attention
 //!   pages against its history, and the rows a projection moves between slices, pass through HBM.
+//! - A projection lands its rows from HBM, which reads a row once for every slice that takes it; a
+//!   copy between slices would move each of them its own.
+//! - Every row's heads rotate together in the slices that norm them.
 //! - A full layer projects its key weight once for its keys and its values, which differ in the norm.
 //! - The value heads' norm has no gain, so nothing is loaded for it.
 //! - A branch is added to its residual and the sum scaled by the layer's scalar in one pass, which
@@ -15,19 +18,21 @@ use super::{
 use crate::functional::normalization;
 use crate::functional::normalization::EPSILON;
 use crate::functional::rotary::Rotation;
-use crate::models::decoder::rows::{Capacity, Context, HeadRows, Reads, Rows};
+use crate::models::decoder::rows::{Capacity, Context, Each, HeadRows, Reads, Rows};
 use crate::modules::attention::Projection;
 use crate::modules::elementwise::{Add, Multiply, Scale};
 use crate::modules::language::{Backbone, Normalized, Readout};
 use crate::modules::normalization::{PerRow, RmsNorm};
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Along;
-use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
+use crate::primitives::zip_with::Unzip;
+use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;
 use crate::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 /// A launch's rows of `Width` features in DM, a slice a part of the features.
 type Spread<Width> = normalization::Spread<Width, Capacity>;
@@ -37,6 +42,20 @@ type LiveRows<Width> = Live<Spread<Width>, Capacity>;
 /// A launch's heads in DM, one whole head a slice.
 type Heads<Count, Head> =
     DmTensor<bf16, Chip, m![Capacity / 4], m![Capacity % 4, Count # 64], m![1, Head]>;
+
+/// A launch's heads in HBM, row by row.
+type Stored<Count, Head> = HbmTensor<bf16, Chip, m![Capacity, Count, Head]>;
+
+axes![Half = 2, Turned = 2];
+
+/// A launch's rotations in DM, a copy of a row's in each slice that holds a head of it.
+type Turns<Rotated> = DmTensor<
+    bf16,
+    Chip,
+    m![Capacity / 4],
+    m![Capacity % 4, 64],
+    m![Turned, Half, Rotated % (Rotated / 2)],
+>;
 
 /// One value for each of [`Heads`].
 type HeadValues<Count> =
@@ -57,9 +76,10 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<Gemma4ForCausalLM> {
             sliding: own,
             full: global,
         } = &input.rotation;
+        let (own, global) = (turns(device, own), turns(device, global));
         let (own, global) = (
-            input.sliding.context(own, live),
-            input.full.context(global, live),
+            input.sliding.context(&own, live),
+            input.full.context(&global, live),
         );
         let Gemma4ForCausalLM(Readout(
             Normalized {
@@ -114,15 +134,20 @@ fn sliding_layer(
     device: &mut Device,
     layer: &SlidingLayer,
     hidden: LiveRows<Hidden>,
-    context: &Context<'_, &Rotation<sliding::Head, Chip, Capacity>, sliding::Windows>,
+    context: &Context<'_, &Turns<sliding::Head>, sliding::Windows>,
     cache: &mut Blocks<sliding::Heads, sliding::Head>,
 ) -> LiveRows<Hidden> {
     let Projection { query, key, value } = &layer.layer.self_attn.qkv.projection;
     let rows = normed(device, &layer.layer.input_layernorm, &hidden);
+    let rows = spill(device, &rows);
     let heads = project(device, &query.heads.projection, &rows);
-    let queries = normalize::<Queries, _>(device, &heads, &query.norm);
+    let queries = normalize(device, &heads, &query.norm);
+    let queries = turn(device, queries, context.positions.0);
+    let queries = store::<Queries, _>(device, &queries);
     let heads = project(device, &key.heads.projection, &rows);
-    let keys = normalize::<sliding::Heads, _>(device, &heads, &key.norm);
+    let keys = normalize(device, &heads, &key.norm);
+    let keys = turn(device, keys, context.positions.0);
+    let keys = store::<sliding::Heads, _>(device, &keys);
     let heads = project(device, &value.heads.projection, &rows);
     let values = normalize_unit::<sliding::Heads, _>(device, &heads);
     attend_and_feed(
@@ -141,7 +166,7 @@ fn full_layer(
     device: &mut Device,
     layer: &FullLayer,
     hidden: LiveRows<Hidden>,
-    context: &Context<'_, &Rotation<full::Rotated, Chip, Capacity>, full::Windows>,
+    context: &Context<'_, &Turns<full::Rotated>, full::Windows>,
     cache: &mut Blocks<full::Heads, full::Head>,
 ) -> LiveRows<Hidden> {
     let Projection {
@@ -150,10 +175,15 @@ fn full_layer(
         value: ByKey(_),
     } = &layer.layer.self_attn.qkv.projection;
     let rows = normed(device, &layer.layer.input_layernorm, &hidden);
+    let rows = spill(device, &rows);
     let heads = project(device, &query.heads.projection, &rows);
-    let queries = normalize::<Queries, _>(device, &heads, &query.norm);
+    let queries = normalize(device, &heads, &query.norm);
+    let queries = turn(device, queries, context.positions.0);
+    let queries = store::<Queries, _>(device, &queries);
     let heads = project(device, &key.heads.projection, &rows);
-    let keys = normalize::<full::Heads, _>(device, &heads, &key.norm.0);
+    let keys = normalize(device, &heads, &key.norm.0);
+    let keys = turn(device, keys, context.positions.0);
+    let keys = store::<full::Heads, _>(device, &keys);
     let values = normalize_unit::<full::Heads, _>(device, &heads);
     attend_and_feed(
         device,
@@ -173,9 +203,9 @@ fn attend_and_feed<Qkv, Position, Attend, Width, KvHeads, Head, P, Windows>(
     layer: &Layer<Qkv, Position, Attend, Project<Width, Hidden>>,
     hidden: LiveRows<Hidden>,
     (queries, keys, values): (
-        HeadRows<Queries, Head>,
-        HeadRows<KvHeads, Head>,
-        HeadRows<KvHeads, Head>,
+        Stored<Queries, Head>,
+        Stored<KvHeads, Head>,
+        Stored<KvHeads, Head>,
     ),
     context: &Context<'_, P, Windows>,
     cache: &mut Blocks<KvHeads, Head>,
@@ -185,13 +215,6 @@ where
     KvHeads: AxisName,
     Head: AxisName,
     Windows: AxisName,
-    Position: for<'x> Module<
-            (
-                (HeadRows<Queries, Head>, HeadRows<KvHeads, Head>),
-                &'x (P, Live<(), Capacity>),
-            ),
-            Output = (HeadRows<Queries, Head>, HeadRows<KvHeads, Head>),
-        >,
     Attend: for<'x, 'r> Module<
             (
                 &'x HeadRows<Queries, Head>,
@@ -203,12 +226,14 @@ where
 {
     let ScaledLayer { layer, scale } = layer;
     let attention = &layer.self_attn;
-    let (queries, keys) =
-        (attention.qkv.positions).forward(&mut *device, ((queries, keys), &context.positions));
-    (attention.cache.write).forward(
+    let (slots, live) = context.write;
+    let Each(scatter) = &attention.cache.write;
+    scatter.forward(
         &mut *device,
-        (&mut *cache, &context.write, (&keys, &values)),
+        (&mut *cache, slots, live.rows(), (&keys, &values)),
     );
+    // SAFETY: a launch's heads are its rows' heads in order.
+    let queries: HeadRows<Queries, Head> = unsafe { queries.reshape() };
     let attended = (attention.attend).forward(&mut *device, (&queries, &*cache, &context.read));
 
     const { assert!(Queries::SIZE * Head::SIZE == Width::SIZE) };
@@ -222,10 +247,12 @@ where
     let residual = Add.forward(&mut *device, (&hidden, &branch));
 
     let rows = normed(device, &layer.pre_feedforward_layernorm, &residual);
+    let rows = residual.with(spill(device, &rows));
     let gate = feed(device, &layer.mlp.gate_proj, &rows);
     let gate = gelu(device, &gate);
     let up = feed(device, &layer.mlp.up_proj, &rows);
     let product = Multiply.forward(&mut *device, (&gate, &up));
+    let product = product.with(spill(device, &product));
     let branch = feed(device, &layer.mlp.down_proj, &product);
     let branch = normed(device, &layer.post_feedforward_layernorm, &branch);
     add_scaled(device, &residual, &branch, scale)
@@ -235,6 +262,12 @@ where
 #[inline]
 fn spread<Width: AxisName>(device: &mut Device, rows: &Rows<Width>) -> Spread<Width> {
     contramap::<Spread<Width>, { Transport::Tdma }, (), _>(device, rows)
+}
+
+/// The live rows of a launch in HBM.
+#[inline]
+fn spill<Width: AxisName>(device: &mut Device, rows: &LiveRows<Width>) -> Rows<Width> {
+    contramap::<Rows<Width>, { Transport::Tdma }, (), _>(device, rows.value())
 }
 
 #[inline]
@@ -252,10 +285,11 @@ fn normed(
 fn feed<I: AxisName, O: AxisName>(
     device: &mut Device,
     projection: &Quantized<I, O>,
-    rows: &LiveRows<I>,
+    rows: &Live<Rows<I>, Capacity>,
 ) -> LiveRows<O> {
-    let stored = contramap::<Rows<I>, { Transport::Tdma }, (), _>(device, rows.value());
-    let projected = projection.0.forward(&mut *device, (rows.with(()), &stored));
+    let projected = projection
+        .0
+        .forward(&mut *device, (rows.with(()), rows.value()));
     rows.with(spread(device, &projected))
 }
 
@@ -264,10 +298,12 @@ fn feed<I: AxisName, O: AxisName>(
 fn project<Count: AxisName, Width: AxisName, Head: AxisName>(
     device: &mut Device,
     projection: &Project<Hidden, Width>,
-    rows: &LiveRows<Hidden>,
+    rows: &Rows<Hidden>,
 ) -> Heads<Count, Head> {
     const { assert!(Count::SIZE * Head::SIZE == Width::SIZE) };
-    let projected = projection.0.forward(&mut *device, rows.value());
+    let input = Live::<(), Capacity>::all().with(PhantomData);
+    let projected =
+        (projection.0.affine).forward(&mut *device, (input, rows.view(), |_| rows.view()));
     let projected = contramap::<Rows<Width>, { Transport::Tdma }, (), _>(device, &projected);
     // SAFETY: a row's features are its heads' in order.
     let heads = unsafe {
@@ -284,13 +320,12 @@ fn normalize<Count: AxisName, Head: AxisName>(
     device: &mut Device,
     heads: &Heads<Count, Head>,
     norm: &RmsNorm<Head>,
-) -> HeadRows<Count, Head> {
+) -> Heads<Count, Head> {
     type Gain<Count, Head> =
         DmTensor<bf16, Chip, m![Capacity / 4], m![Capacity % 4, Count # 64], m![Head]>;
     let gain = &norm.weight.tensor;
     let gain = contramap::<Gain<Count, Head>, { Transport::Tdma }, (), _>(device, gain);
-    let normed = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (heads, &gain));
-    store(device, &normed)
+    RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (heads, &gain))
 }
 
 /// The heads normed without a gain.
@@ -298,7 +333,7 @@ fn normalize<Count: AxisName, Head: AxisName>(
 fn normalize_unit<Count: AxisName, Head: AxisName>(
     device: &mut Device,
     heads: &Heads<Count, Head>,
-) -> HeadRows<Count, Head> {
+) -> Stored<Count, Head> {
     type Eights<Head> = Packets<m![1, Head / 8], m![Head % 8]>;
     let squares = reduce(
         device,
@@ -334,11 +369,102 @@ fn normalize_unit<Count: AxisName, Head: AxisName>(
 fn store<Count: AxisName, Head: AxisName>(
     device: &mut Device,
     heads: &Heads<Count, Head>,
-) -> HeadRows<Count, Head> {
-    let mut rows: HbmTensor<bf16, Chip, m![Capacity, Count, Head]> = HbmTensor::new();
+) -> Stored<Count, Head> {
+    let mut rows = Stored::new();
     contramap::<_, { Transport::Tdma }, (), _>(device, (heads.view(), rows.view_mut()));
-    // SAFETY: a launch's heads are its rows' heads in order.
-    unsafe { rows.reshape() }
+    rows
+}
+
+/// A launch's rotations beside every head: of each output half, what each input half gives.
+#[inline]
+fn turns<Rotated: AxisName>(
+    device: &mut Device,
+    rotation: &Rotation<Rotated, Chip, Capacity>,
+) -> Turns<Rotated> {
+    let mut turns = Turns::new();
+    let mut land = |device: &mut Device, rows: &Rows<Rotated>, half| {
+        // SAFETY: a coefficient row is its two output halves in order.
+        let rows = unsafe {
+            rows.view()
+                .reshape::<Chip, m![Capacity, Turned, Rotated % (Rotated / 2)]>()
+        };
+        let into = (turns.view_mut())
+            .tile::<m![Half], 1, m![Turned, Half = 1 #{!} 2, Rotated % (Rotated / 2)]>(half);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (rows, into));
+    };
+    land(device, &rotation.low, 0);
+    land(device, &rotation.high, 1);
+    turns
+}
+
+/// The heads with the first pairs of their halves rotated. Each product rounds to BF16 before the
+/// sum, as the checkpoint's reference computes it.
+#[inline]
+fn turn<Count: AxisName, Head: AxisName, Rotated: AxisName>(
+    device: &mut Device,
+    mut heads: Heads<Count, Head>,
+    turns: &Turns<Rotated>,
+) -> Heads<Count, Head> {
+    type Order<Rotated> = Packets<
+        m![Turned, Half, { Angle<Rotated> } / 8],
+        m![Rotated % 8],
+        m![Rotated % 8],
+        m![Turned, Half, { Angle<Rotated> } / 16],
+        m![Rotated % 16],
+    >;
+    type Angle<Rotated> = m![Rotated % (Rotated / 2)];
+    type Pairs<Rotated> = m![Turned, Half, { Angle<Rotated> }];
+    type Part<Head, Rotated> = m![Head % (Head / 2) / (Rotated / 2)];
+    type Clusters = m![Capacity / 4];
+    type Slices<Count> = m![Capacity % 4, Count # 64];
+    type Halves<Side, Head, Rotated> = m![Side, { Part<Head, Rotated> }, { Angle<Rotated> }];
+    type First<Head, Rotated> =
+        m![Turned, { Part<Head, Rotated> } = 1 #{!} (Head / Rotated), { Angle<Rotated> }];
+    // SAFETY: every slice of a row holds the row's rotation, so any partition names it.
+    let turns = unsafe {
+        turns
+            .view()
+            .reshape::<Chip, Clusters, Slices<Count>, Pairs<Rotated>>()
+    };
+    let turns = contramap::<
+        VrfTensor<f32, Chip, Clusters, Slices<Count>, Pairs<Rotated>>,
+        { Transport::Direct(Tu::Sub) },
+        Order<Rotated>,
+        _,
+    >(device, turns);
+    // SAFETY: a head is its two halves in order, each its rotated pairs and the rest.
+    let halves = unsafe {
+        heads
+            .view()
+            .reshape::<Chip, Clusters, Slices<Count>, Halves<Half, Head, Rotated>>()
+    };
+    let products = map(
+        device,
+        Map::<DmTensor<bf16, Chip, Clusters, Slices<Count>, Pairs<Rotated>>, Order<Rotated>>::on(
+            |x| x.narrow().mul(&turns).widen(),
+        ),
+        halves.tile::<Part<Head, Rotated>, 1, m![
+            Half, { Part<Head, Rotated> } = 1 # (Head / Rotated), { Angle<Rotated> }
+        ]>(0),
+    );
+    // SAFETY: as the view above.
+    let turned = unsafe {
+        heads
+            .view_mut()
+            .reshape::<Chip, Clusters, Slices<Count>, Halves<Turned, Head, Rotated>>()
+    };
+    zip_with(
+        device,
+        ZipWith::<
+            DmTensor<bf16, Chip, Clusters, Slices<Count>, First<Head, Rotated>>,
+            Unzip<Half, m![Turned], m![{ Angle<Rotated> } / 16], 16>,
+        >::eights(|halves, ()| halves.narrow().zip_add().widen()),
+        (
+            products.view(),
+            turned.tile::<Part<Head, Rotated>, 1, First<Head, Rotated>>(0),
+        ),
+    );
+    heads
 }
 
 /// The tanh approximation of GELU, `x / 2 * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))`: the
