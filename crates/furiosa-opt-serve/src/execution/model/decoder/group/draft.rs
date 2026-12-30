@@ -27,7 +27,7 @@ pub(crate) struct ResolvedDraft {
     pub(crate) mask: Option<u32>,
 }
 
-pub(crate) fn draft_plan(
+pub(crate) async fn draft_plan(
     model: &crate::ModelConfig,
     target: &CheckpointSnapshot,
     chips: usize,
@@ -47,7 +47,7 @@ pub(crate) fn draft_plan(
         .as_ref()
         .map(crate::checkpoint::CheckpointRevision::parse)
         .transpose()?;
-    let snapshot = CheckpointSnapshot::resolve(checkpoint, revision)?;
+    let snapshot = CheckpointSnapshot::resolve(checkpoint, revision).await?;
     let target_processor = crate::preprocessing::Processor::load(target)?;
     let draft_processor = crate::preprocessing::Processor::load(&snapshot)?;
     if !target_processor.same_vocabulary(&draft_processor) {

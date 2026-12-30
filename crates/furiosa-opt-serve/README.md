@@ -202,7 +202,7 @@ The capability union is traced to the active repository integration paths below.
 
 Decoder media consumption, prompt embeddings, non-greedy sampling/logprobs/logit changes, forced grammar, watermarking, FP8 KV, decoder TP/PP, EAGLE/MTP/Medusa/MLP, and non-FL2VA diffusion components are refused by both current integration paths. These remain explicit rejections. The standalone encoder emits cacheable tensor payloads through its HTTP API; each framework keeps its own producer connector protocol and encoder-cache scheduling. Native encoders finish their internal chunks before cancellation is observed, and model management runs only on idle groups.
 
-The model inventory owns checkpoint metadata; the processor, score-task, and H3 integration tests cover their concrete serving contracts. Use `ServeEngine::inspect_config` or `inspect` to inspect configured checkpoints.
+The model inventory owns checkpoint metadata; the processor, score-task, and H3 integration tests cover their concrete serving contracts. Use `ServeEngine::inspect_config(&config, alias).await` to resolve and inspect configured checkpoints; `inspect` synchronously reports metadata already held by the service. Hub downloads use the caller’s Tokio runtime, while checkpoint/model parsing runs off that runtime.
 
 NPU integration tests lease available chips through opt-kernels' shared reservation queue and configure replicas from the devices' actual placements. H3 leases one four-chip pipeline topology. The queue returns open devices, which `ServeEngineBuilder::with_devices` transfers to the execution loaders without reopening them; serving tests need no exclusive nextest override. Production device opening retains its fail-fast behavior.
 

@@ -33,22 +33,21 @@ pub struct ModelInfo {
     pub prompt_slots: Option<usize>,
 }
 
-/// Validate local checkpoint metadata and registry selection through opt-models's public API.
-/// No model implementation or runtime type crosses this inspection boundary.
-pub(crate) fn inspect_checkpoint(model: &ModelConfig) -> Result<ModelInfo, ServeError> {
-    let placement = model.resolve_placement()?;
-    let checkpoint_snapshot = open_checkpoint(model)?;
-    inspect_checkpoint_snapshot(model, &checkpoint_snapshot, placement)
-}
-
-/// Resolve and inspect one checkpoint off the async runtime before its executor loads it.
+/// Await snapshot resolution, then validate native roots off the async runtime.
 pub(crate) async fn inspect_checkpoint_async(
     model: &ModelConfig,
 ) -> Result<(ModelInfo, CheckpointSnapshot), ServeError> {
+    let placement = model.resolve_placement()?;
+    let revision = model
+        .revision
+        .as_deref()
+        .map(CheckpointRevision::parse)
+        .transpose()?;
+    let snapshot = CheckpointSnapshot::resolve(&model.checkpoint, revision)
+        .await?
+        .with_overrides(&model.hf_overrides);
     let model = model.clone();
     tokio::task::spawn_blocking(move || {
-        let placement = model.resolve_placement()?;
-        let snapshot = open_checkpoint(&model)?;
         let info = inspect_checkpoint_snapshot(&model, &snapshot, placement)?;
         Ok((info, snapshot))
     })
@@ -218,17 +217,4 @@ mod identity_tests {
             config.revision.unwrap()
         );
     }
-}
-
-fn open_checkpoint(model: &ModelConfig) -> Result<CheckpointSnapshot, ServeError> {
-    resolve_checkpoint(&model.checkpoint, model.revision.as_deref())
-        .map(|snapshot| snapshot.with_overrides(&model.hf_overrides))
-}
-
-fn resolve_checkpoint(
-    location: &str,
-    revision: Option<&str>,
-) -> Result<CheckpointSnapshot, ServeError> {
-    let revision = revision.map(CheckpointRevision::parse).transpose()?;
-    Ok(CheckpointSnapshot::resolve(location, revision)?)
 }

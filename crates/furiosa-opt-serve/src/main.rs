@@ -107,7 +107,7 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
         }
         Some(Command::Inspect { model }) => {
             let config = ServeConfig::load(&config)?;
-            let report = ServeEngine::inspect_config(&config, model.as_deref())?;
+            let report = ServeEngine::inspect_config(&config, model.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }

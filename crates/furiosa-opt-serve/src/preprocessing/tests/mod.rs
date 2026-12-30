@@ -189,10 +189,20 @@ fn fixtures() -> FixtureSet {
     serde_json::from_str(PROCESSOR_FIXTURES).unwrap()
 }
 
-fn processor(id: String, revision: String) -> Processor {
-    let checkpoint = Published::from_owned(id, revision).tokenizer_snapshot();
-    let snapshot = CheckpointSnapshot::resolve(checkpoint, None).unwrap();
-    Processor::load(&snapshot).unwrap()
+async fn snapshot(id: String, revision: String) -> CheckpointSnapshot {
+    let checkpoint = tokio::task::spawn_blocking(move || {
+        Published::from_owned(id, revision).tokenizer_snapshot()
+    })
+    .await
+    .unwrap();
+    CheckpointSnapshot::resolve(checkpoint, None).await.unwrap()
+}
+
+async fn processor(id: String, revision: String) -> Processor {
+    let snapshot = snapshot(id, revision).await;
+    tokio::task::spawn_blocking(move || Processor::load(&snapshot).unwrap())
+        .await
+        .unwrap()
 }
 
 fn generate(processor: &Processor, prompt: Prompt) -> Vec<u32> {
@@ -202,8 +212,8 @@ fn generate(processor: &Processor, prompt: Prompt) -> Vec<u32> {
         .unwrap()
 }
 
-#[test]
-fn pinned_checkpoint_processors_match_transformers() {
+#[tokio::test]
+async fn pinned_checkpoint_processors_match_transformers() {
     let fixtures = fixtures();
     assert_eq!(fixtures.reference.version, "4.53.3");
     assert_eq!(fixtures.reference.tokenizers_version, "0.21.4");
@@ -281,7 +291,7 @@ fn pinned_checkpoint_processors_match_transformers() {
             fixture.expected_chat_token_ids.is_some()
         );
 
-        let processor = processor(fixture.id, fixture.revision);
+        let processor = processor(fixture.id, fixture.revision).await;
         let input_tokens = if fixture.task == "embedding" {
             processor
                 .prepare_text(&fixtures.text_input, &InputLimits::default())
@@ -310,14 +320,14 @@ fn pinned_checkpoint_processors_match_transformers() {
     }
 }
 
-#[test]
-fn qwen3_rerank_pair_matches_transformers() {
+#[tokio::test]
+async fn qwen3_rerank_pair_matches_transformers() {
     let fixture = fixtures().qwen3_rerank;
     assert_eq!(
         fixture.template_source,
         "Qwen/Qwen3-Reranker-0.6B@e61197ed45024b0ed8a2d74b80b4d909f1255473"
     );
-    let processor = processor(fixture.id, fixture.revision);
+    let processor = processor(fixture.id, fixture.revision).await;
     let actual = processor
         .prepare_rerank_pair(
             &fixture.query,
@@ -329,8 +339,8 @@ fn qwen3_rerank_pair_matches_transformers() {
     assert_eq!(actual, fixture.expected_token_ids);
 }
 
-#[test]
-fn gemma4_encoder_preserves_image_audio_and_video_frame_order() {
+#[tokio::test]
+async fn gemma4_encoder_preserves_image_audio_and_video_frame_order() {
     use super::{Gemma4MediaProcessor, ProcessedMedia};
     use crate::{EncodeInput, EncodeItem, MediaInput, VideoFrame};
     let inventory: serde_json::Value = serde_json::from_str(INVENTORY).unwrap();
@@ -340,13 +350,15 @@ fn gemma4_encoder_preserves_image_audio_and_video_frame_order() {
         .iter()
         .find(|row| row["id"] == GEMMA4_REPOSITORY)
         .unwrap();
-    let snapshot = Published::from_owned(
+    let snapshot = snapshot(
         GEMMA4_REPOSITORY.to_owned(),
         checkpoint["revision"].as_str().unwrap().to_owned(),
     )
-    .tokenizer_snapshot();
-    let snapshot = CheckpointSnapshot::resolve(snapshot, None).unwrap();
-    let encoder = Gemma4MediaProcessor::load(&snapshot).unwrap();
+    .await;
+    let encoder =
+        tokio::task::spawn_blocking(move || Gemma4MediaProcessor::load(&snapshot).unwrap())
+            .await
+            .unwrap();
     let image = MediaInput {
         bytes: include_bytes!("../../../../../docs/assets/favicon-64.png").to_vec(),
         mime_type: "image/png".into(),

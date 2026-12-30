@@ -114,10 +114,12 @@ impl DecoderGroupLoadPlan {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pipeline_parallelism_is_refused_before_checkpoint_loading() {
+    #[tokio::test]
+    async fn pipeline_parallelism_is_refused_before_checkpoint_loading() {
         let directory = tempfile::tempdir().unwrap();
-        let snapshot = CheckpointSnapshot::resolve(directory.path(), None).unwrap();
+        let snapshot = CheckpointSnapshot::resolve(directory.path(), None)
+            .await
+            .unwrap();
         let model: crate::ModelConfig = serde_json::from_value(serde_json::json!({
             "alias": "fixture", "checkpoint": directory.path(),
             "pipeline_parallel": 2, "chips": [0, 1],

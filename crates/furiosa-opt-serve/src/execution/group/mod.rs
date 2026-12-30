@@ -301,7 +301,7 @@ async fn initialize_worker(
     devices: crate::devices::Devices,
 ) -> Result<(WorkerState, WorkerInfo), ServeError> {
     let draft_plan =
-        crate::execution::model::draft_plan(model, snapshot, topology.tensor_parallel())?;
+        crate::execution::model::draft_plan(model, snapshot, topology.tensor_parallel()).await?;
     if let Some(requested) = draft_plan
         .as_ref()
         .and_then(|draft| draft.placement.as_ref())

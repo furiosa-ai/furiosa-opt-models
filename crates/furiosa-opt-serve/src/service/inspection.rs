@@ -4,7 +4,7 @@ use super::{ServeEngine, TaskExecutors};
 use crate::{
     config::{ModelConfig, ServeConfig},
     error::ServeError,
-    execution::{ModelInfo, inspect_checkpoint},
+    execution::{ModelInfo, inspect_checkpoint_async},
     tasks::TaskKind,
 };
 use serde::Serialize;
@@ -32,7 +32,7 @@ pub struct InspectionReport {
 }
 
 impl ServeEngine {
-    pub fn inspect_config(
+    pub async fn inspect_config(
         config: &ServeConfig,
         alias: Option<&str>,
     ) -> Result<InspectionReport, ServeError> {
@@ -42,21 +42,21 @@ impl ServeEngine {
         {
             return Err(ServeError::NotFound(alias.to_owned()));
         }
-        let models = config
+        let mut models = Vec::new();
+        for configured in config
             .models
             .iter()
             .filter(|model| alias.is_none_or(|alias| model.alias == alias))
-            .map(|config| {
-                let model = inspect_checkpoint(config)?;
-                let supported_tasks = model.task.into_iter().collect();
-                Ok(InspectionModel {
-                    model,
-                    loaded: false,
-                    configured_topology: TopologyInfo::from(config),
-                    supported_tasks,
-                })
-            })
-            .collect::<Result<Vec<_>, ServeError>>()?;
+        {
+            let (model, _) = inspect_checkpoint_async(configured).await?;
+            let supported_tasks = model.task.into_iter().collect();
+            models.push(InspectionModel {
+                model,
+                loaded: false,
+                configured_topology: TopologyInfo::from(configured),
+                supported_tasks,
+            });
+        }
         Ok(InspectionReport {
             ready: false,
             models,

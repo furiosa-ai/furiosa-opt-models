@@ -51,7 +51,7 @@ mod stop;
 use crate::checkpoint::CheckpointSnapshot;
 use crate::profiles::ScoringTaskProfile;
 pub use model::ModelInfo;
-pub(crate) use model::{inspect_checkpoint, inspect_checkpoint_async};
+pub(crate) use model::inspect_checkpoint_async;
 pub(crate) use stop::{GenerationStopMatcher, StopConditions, StopReason};
 
 use group::{WorkerInfo, run_group_thread};

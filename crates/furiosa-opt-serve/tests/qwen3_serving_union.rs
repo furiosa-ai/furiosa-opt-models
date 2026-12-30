@@ -62,7 +62,9 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
     );
     // The device fixture resolves placements in its owned config, leaving this clone unresolved.
     config.models[0].chips = inspection.models[0].configured_topology.chips.clone();
-    let offline = furiosa_opt_serve::ServeEngine::inspect_config(&config, Some("qwen3")).unwrap();
+    let offline = furiosa_opt_serve::ServeEngine::inspect_config(&config, Some("qwen3"))
+        .await
+        .unwrap();
     assert!(!offline.models[0].loaded);
     assert_eq!(
         offline.models[0].supported_tasks,
@@ -77,7 +79,7 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
         Err(furiosa_opt_serve::ServeError::NotFound(_))
     ));
     assert!(matches!(
-        furiosa_opt_serve::ServeEngine::inspect_config(&config, Some("missing")),
+        furiosa_opt_serve::ServeEngine::inspect_config(&config, Some("missing")).await,
         Err(furiosa_opt_serve::ServeError::NotFound(_))
     ));
     let expected = generate(&baseline, PROMPT.to_vec()).await.0;

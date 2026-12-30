@@ -73,14 +73,13 @@ pub(super) async fn operate(
                     "LoRA is not enabled for this decoder".into(),
                 ));
             }
-            let source = tokio::task::spawn_blocking(move || {
-                let revision = revision
-                    .map(crate::checkpoint::CheckpointRevision::parse)
-                    .transpose()?;
-                CheckpointSnapshot::resolve(checkpoint, revision)?.open()
-            })
-            .await
-            .map_err(|error| ServeError::Internal(format!("adapter load task: {error}")))??;
+            let revision = revision
+                .map(crate::checkpoint::CheckpointRevision::parse)
+                .transpose()?;
+            let snapshot = CheckpointSnapshot::resolve(checkpoint, revision).await?;
+            let source = tokio::task::spawn_blocking(move || snapshot.open())
+                .await
+                .map_err(|error| ServeError::Internal(format!("adapter load task: {error}")))??;
             state.group.load_adapter(
                 name,
                 &source,

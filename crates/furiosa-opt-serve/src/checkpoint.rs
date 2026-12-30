@@ -56,37 +56,43 @@ impl CheckpointSnapshot {
         }
         Ok(value)
     }
-    /// Resolve one local directory or `owner/name` Hub model at a pinned commit.
-    pub fn resolve(
+    /// Resolve a local directory or pinned Hub snapshot on the caller's async runtime.
+    pub async fn resolve(
         location: impl AsRef<Path>,
         revision: Option<CheckpointRevision>,
     ) -> Result<Self, ServeError> {
-        let local_path = location.as_ref();
-        let location_label = local_path.to_string_lossy();
-        match fs::metadata(&local_path) {
+        let local_path = location.as_ref().to_path_buf();
+        let location_label = local_path.to_string_lossy().into_owned();
+        let has_revision = revision.is_some();
+        let local = tokio::task::spawn_blocking(move || match fs::metadata(&local_path) {
             Ok(metadata) => {
                 if !metadata.is_dir() {
                     return Err(ServeError::Config(format!(
-                        "checkpoint path {location_label:?} is not a directory"
+                        "checkpoint path {:?} is not a directory",
+                        local_path.to_string_lossy()
                     )));
                 }
-                if revision.is_some() {
+                if has_revision {
                     return Err(ServeError::Config(
                         "revision is valid only for a Hugging Face Hub checkpoint".into(),
                     ));
                 }
                 let path = fs::canonicalize(&local_path)?;
                 let identity = format!("file://{}", path.display());
-                Ok(Self {
+                Ok(Some(Self {
                     path,
                     identity,
                     overrides: Default::default(),
-                })
+                }))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::resolve_hub(&location_label, revision)
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
+        })
+        .await
+        .map_err(|error| ServeError::Internal(format!("checkpoint resolution task: {error}")))??;
+        match local {
+            Some(snapshot) => Ok(snapshot),
+            None => Self::resolve_hub(&location_label, revision).await,
         }
     }
 
@@ -127,7 +133,7 @@ impl CheckpointSnapshot {
         &self.path
     }
 
-    fn resolve_hub(
+    async fn resolve_hub(
         location: &str,
         revision: Option<CheckpointRevision>,
     ) -> Result<Self, ServeError> {
@@ -144,49 +150,57 @@ impl CheckpointSnapshot {
                 "Hub checkpoint {location:?} requires a pinned 40-character commit SHA"
             ))
         })?;
-        // The synchronous API also serves Tokio callers; its download runtime owns a thread.
-        let path = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let client = HFClient::new().map_err(|error| {
-                        ServeError::ModelUnavailable(format!(
-                            "create Hugging Face Hub client: {error}"
-                        ))
-                    })?;
-                    let runtime = tokio::runtime::Builder::new_multi_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| {
-                            ServeError::ModelUnavailable(format!(
-                                "create Hugging Face Hub download runtime: {error}"
-                            ))
-                        })?;
-                    runtime
-                        .block_on(async {
-                            client
-                                .model(owner, name)
-                                .snapshot_download()
-                                .revision(revision.as_str().to_owned())
-                                .send()
-                                .await
-                        })
-                        .map_err(|error| {
-                            ServeError::ModelUnavailable(format!(
-                                "resolve Hub checkpoint {location:?} at {}: {error}",
-                                revision.as_str()
-                            ))
-                        })
-                })
-                .join()
-                .map_err(|_| {
-                    ServeError::ModelUnavailable("Hub checkpoint download thread panicked".into())
-                })?
+        let client = HFClient::new().map_err(|error| {
+            ServeError::ModelUnavailable(format!("create Hugging Face Hub client: {error}"))
         })?;
+        let path = client
+            .model(owner, name)
+            .snapshot_download()
+            .revision(revision.as_str().to_owned())
+            .send()
+            .await
+            .map_err(|error| {
+                ServeError::ModelUnavailable(format!(
+                    "resolve Hub checkpoint {location:?} at {}: {error}",
+                    revision.as_str()
+                ))
+            })?;
         let identity = format!("hf://{location}@{}", revision.as_str());
         Ok(Self {
             path,
             identity,
             overrides: Default::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn local_resolution_and_invalid_hub_sources_use_the_current_runtime() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = CheckpointSnapshot::resolve(directory.path(), None)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.path(), fs::canonicalize(directory.path()).unwrap());
+        assert!(snapshot.identity().starts_with("file://"));
+        assert!(matches!(
+            CheckpointSnapshot::resolve(
+                directory.path(),
+                Some(
+                    CheckpointRevision::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()
+                )
+            )
+            .await,
+            Err(ServeError::Config(_))
+        ));
+        assert!(
+            matches!(CheckpointSnapshot::resolve("owner/model", None).await, Err(ServeError::Config(message)) if message.contains("pinned"))
+        );
+        assert!(matches!(
+            CheckpointSnapshot::resolve("invalid/hub/identifier", None).await,
+            Err(ServeError::Config(_))
+        ));
     }
 }
