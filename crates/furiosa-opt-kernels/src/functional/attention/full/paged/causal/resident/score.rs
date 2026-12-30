@@ -115,7 +115,7 @@ pub fn score_exponents<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, 
     );
 }
 
-/// As [`ScoreExponents`], into a tensor of its own for keys yet to be hidden.
+/// As [`score_exponents`], into a tensor of its own for keys yet to be hidden.
 pub fn score_shifted<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
     device: &mut Device,
     scale: f32,

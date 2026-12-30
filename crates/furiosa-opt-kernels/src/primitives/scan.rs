@@ -2,7 +2,7 @@ use furiosa_opt_std::prelude::*;
 
 /// The running sum of each of the eight lanes along `Axis`, in one pass of `Main`.
 ///
-/// It is a primitive beside [`reduce`](super::reduce), not a form of it. A step reads the sum the step
+/// It is a primitive beside [`reduce`](super::reduce()), not a form of it. A step reads the sum the step
 /// before left, so the steps run one after another, where a reduction's monoid combines in a tree,
 /// over lanes and slices at once. And its output has the axis, where a reduction's does not.
 pub fn scan<Chip, Cluster, Slice, Axis, Lane>(

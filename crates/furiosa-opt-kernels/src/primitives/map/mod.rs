@@ -115,7 +115,7 @@ impl<const T: Tu, X: M, C: M, S: M, Elem: M> Map<VrfTensor<f32, X, C, S, Elem>, 
 
 impl<X: M, C: M, S: M, Elem: M> Map<VrfTensor<i4, X, C, S, Elem>> {
     /// The tags of every value under four `comparisons`, for a stream
-    /// [`tagged`](VectorTensor::tagged) by them.
+    /// [`tagged`](VectorInitTensor::tagged) by them.
     pub const fn tags<D: VeScalar>(
         comparisons: [Cmp<D>; 4],
     ) -> Map<VrfTensor<i4, X, C, S, Elem>, (), { Tu::Main }, [Cmp<D>; 4]> {

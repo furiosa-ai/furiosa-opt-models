@@ -15,7 +15,7 @@ use crate::primitives::hardware::layout::Packet as Flit;
 ///
 /// Operands that a slice holds for several rows are faster read once for all of them, and rows
 /// that a packet of eight does not fill are padded. A stage function sees the eight lanes, so
-/// arithmetic in FP32 takes [`narrow`](super::Value::narrow) and [`widen`](super::Value::widen):
+/// arithmetic in FP32 takes [`narrow`](VectorTensor::narrow) and [`widen`](VectorTensor::widen):
 ///
 /// `Map::<Dst, Packets<m![Width / 8, Row], m![Width % 8]>>::on(|x| x.narrow().mul(&gain).widen())`
 pub struct Packets<Time, Packet, Kept = Packet, FetchTime = Time, Fetch = Packet>(

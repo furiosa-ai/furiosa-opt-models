@@ -102,7 +102,7 @@ pub fn decode_values<
     );
 }
 
-/// As [`DecodeValues`], with the values of keys past the last live one zeroed.
+/// As [`decode_values`], with the values of keys past the last live one zeroed.
 pub fn decode_live_values<
     Chips: M + 'static,
     KvHeads: AxisName,

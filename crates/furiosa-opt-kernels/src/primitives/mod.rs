@@ -3,11 +3,11 @@
 //!
 //! | Primitive | What it computes | Where |
 //! |---|---|---|
-//! | [`contramap`] | Nothing: its destination names where every value comes from | DMA, switch, registers, chips |
+//! | [`contramap()`] | Nothing: its destination names where every value comes from | DMA, switch, registers, chips |
 //! | [`map`] | A function of every value | One vector-engine pass |
-//! | [`zip_with`] | A function of the values of two tensors at one place | One vector-engine pass |
-//! | [`reduce`] | An axis combined under a [`ReduceOp`] | One vector-engine pass |
-//! | [`contract`] | The products of two tensors, summed over the axes they share | One contraction |
+//! | [`zip_with()`] | A function of the values of two tensors at one place | One vector-engine pass |
+//! | [`reduce()`] | An axis combined under a [`ReduceOp`](furiosa_opt_std::prelude::ReduceOp) | One vector-engine pass |
+//! | [`contract()`] | The products of two tensors, summed over the axes they share | One contraction |
 //! | [`scan`] | The running sum along an axis | One vector-engine pass |
 //! | [`flat_map`] | The rows that indices name at run time, read or written | DMA |
 //!
