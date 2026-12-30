@@ -62,7 +62,7 @@ A step whose requests are all greedy, without logprobs, penalties or other sampl
 Every other step needs scores for the framework's sampler, which a causal model's calls do not return yet, so the plugins refuse it.
 The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/decoder/config.py) and [`greedy` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/decoder/runner.py).
 
-A call with no kept rows waits for its launch and releases its output backing before returning an empty tensor. Calls with useful rows retain their asynchronous completion contract, and their tokens can feed the next call on the device.
+A prompt chunk that continues in a later call or framework step keeps no row: it only writes keys and values for the remaining prompt. Such a call waits for its launch and releases its output backing before returning an empty tensor, so unused output allocations do not accumulate across chunks. Calls with useful rows retain their asynchronous completion contract, and their tokens can feed the next call on the device.
 
 Both plugins call `decoder.validate_token_ids(ids, vocabulary)` before casting host token IDs to I32 and uploading them. It refuses negative IDs, IDs outside the configured vocabulary and IDs that cannot fit the operand; device-resident tokens from earlier calls need no host read.
 
