@@ -86,12 +86,3 @@ impl<A, B, Held, Place> Call<Twice> for (A, B, Held, Place) {
         ((self.0, self.1, self.2), self.3)
     }
 }
-
-impl<A, B, Held, Place, Row: M> Call<Twice> for (A, B, Held, Place, Prefix<Row>) {
-    type Inputs = (A, B, Held);
-    type Sink = (Place, Leading<Row>);
-
-    fn split(self) -> (Self::Inputs, Self::Sink) {
-        ((self.0, self.1, self.2), (self.3, Leading::new(self.4.0)))
-    }
-}

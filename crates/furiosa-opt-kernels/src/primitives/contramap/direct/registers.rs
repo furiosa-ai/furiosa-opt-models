@@ -9,9 +9,9 @@ use furiosa_opt_std::prelude::*;
 use super::super::{Contramap, PktElem, PktTime};
 use super::{MAIN, SUB};
 use crate::primitives::Command;
-use crate::primitives::hardware::engine::{Prefix, TRF};
+use crate::primitives::hardware::engine::TRF;
 use crate::primitives::hardware::layout::Packet;
-use crate::primitives::hardware::ve::{Interleaved, Order};
+use crate::primitives::hardware::ve::Order;
 
 #[derive(Clone, Debug)]
 struct HalfPacket<D>(PhantomData<D>);
@@ -102,58 +102,6 @@ where
         source: DmTensorView<'a, D, X, C, S, Source>,
     ) -> Self::Output {
         fill::<_, O, _, _, _, _, _, _, _, _>(device.sub.begin(source))
-    }
-}
-
-/// Fills the first `Row`s of contraction registers, a number known at run time. The rest keep what
-/// they held.
-impl<'a, D, Lane: M, Row: M, X: M, C: M, S: M, Source: M, Elem: M, O>
-    Command<(DmTensorView<'a, D, X, C, S, Source>, Prefix<Row>)>
-    for Contramap<TrfTensor<D, X, C, S, Lane, Elem>, { SUB }, O>
-where
-    D: MaterializableScalar,
-    O: Order<D, TrfTensor<D, X, C, S, Lane, Elem>>,
-{
-    type Output = TrfTensor<D, X, C, S, Lane, Elem>;
-
-    fn execute(
-        self,
-        device: &mut Device,
-        (source, rows): (DmTensorView<'a, D, X, C, S, Source>, Prefix<Row>),
-    ) -> Self::Output {
-        device
-            .sub
-            .begin(source)
-            .fetch::<O::FetchTime, O::Fetch>()
-            .collect::<O::Time, O::Packet>()
-            .to_trf_prefix::<Row, _, _>(rows.0)
-    }
-}
-
-impl<'a, 'b, D, Lane: M, X: M, C: M, S: M, Source: M, Elem: M, Axis: AxisName, O>
-    Command<(
-        DmTensorView<'a, D, X, C, S, Source>,
-        DmTensorView<'b, D, X, C, S, Source>,
-    )> for Contramap<TrfTensor<D, X, C, S, Lane, Elem>, { SUB }, Interleaved<Axis, O>>
-where
-    D: MaterializableScalar,
-    O: Order<D, TrfTensor<D, X, C, S, Lane, Elem>>,
-{
-    type Output = TrfTensor<D, X, C, S, Lane, Elem>;
-
-    fn execute(
-        self,
-        device: &mut Device,
-        (left, right): (
-            DmTensorView<'a, D, X, C, S, Source>,
-            DmTensorView<'b, D, X, C, S, Source>,
-        ),
-    ) -> Self::Output {
-        fill::<_, O, _, _, _, _, _, _, _, _>(
-            device
-                .sub
-                .begin_interleaved::<Axis, _, _, _, _, _>(left, right),
-        )
     }
 }
 
