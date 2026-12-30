@@ -17,13 +17,30 @@ const KV_SCATTER_DM_LIMIT: usize = 32 * 1024;
 
 pub(crate) type HiddenRows<Chips, Width, Rows> = HbmTensor<bf16, Chips, RowMajor<Width, Rows>>;
 
-/// The features of every row one stored slice holds: those of sixteen feature slices.
+/// The feature slices whose features one stored slice holds: sixteen, or the greatest smaller power
+/// of two that divides the feature slices.
+#[derive(Clone, Debug)]
+pub(crate) struct Joined<Width>(PhantomData<Width>);
+
+impl<Width: AxisName> AxisName for Joined<Width> {
+    const NAME: Ident = Ident::new("Joined");
+    const SIZE: usize = {
+        let slices = Width::SIZE / <Chunk<Width> as AxisName>::SIZE;
+        let mut joined = 16;
+        while !slices.is_multiple_of(joined) {
+            joined /= 2;
+        }
+        joined
+    };
+}
+
+/// The features of every row one stored slice holds: those of [`Joined`] feature slices.
 #[derive(Clone, Debug)]
 pub(crate) struct Span<Width>(PhantomData<Width>);
 
 impl<Width: AxisName> AxisName for Span<Width> {
     const NAME: Ident = Ident::new("Span");
-    const SIZE: usize = 16 * <Chunk<Width> as AxisName>::SIZE;
+    const SIZE: usize = Joined::<Width>::SIZE * <Chunk<Width> as AxisName>::SIZE;
 }
 
 pub(crate) type Spanned<Width> = Symbol<Span<Width>>;
@@ -33,7 +50,10 @@ pub(crate) type Stored<Chips, Width, Rows> = DmTensor<
     bf16,
     Chips,
     m![2],
-    m![Width / ({ Spanned<Width> }) # 16, 1 # 16],
+    m![
+        Width / ({ Spanned<Width> }) # (256 / ({ Symbol<Joined<Width>> })),
+        1 # ({ Symbol<Joined<Width>> })
+    ],
     m![Rows, Width % ({ Spanned<Width> })],
 >;
 
@@ -358,7 +378,7 @@ fn span_rows<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
         Width,
     >;
     let route = SwitchConfig::Broadcast1 {
-        slice1: 16,
+        slice1: Joined::<Width>::SIZE,
         slice0: 1,
     };
     if const { <Chunk<Width> as AxisName>::SIZE == 16 } {
