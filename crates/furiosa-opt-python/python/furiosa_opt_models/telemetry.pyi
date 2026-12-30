@@ -7,9 +7,7 @@ __all__ = [
     "replica_load_metric_names",
 ]
 
-def replica_load_metric_names() -> tuple[
-    builtins.str, builtins.str, builtins.str, builtins.str
-]:
+def replica_load_metric_names() -> tuple[builtins.str, builtins.str, builtins.str, builtins.str]:
     r"""
     The canonical queued, running, reserved-token, and cache-ratio metric names.
     """
