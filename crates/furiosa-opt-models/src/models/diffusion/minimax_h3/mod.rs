@@ -2,19 +2,22 @@
 
 pub(crate) use crate::checkpoint::config::minimax_h3::Inputs;
 
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    embeddings::Chips, packing::DEFAULT_GATHER_ROWS,
-};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;
+use packing::DEFAULT_GATHER_ROWS;
 
 mod audio;
 mod components;
 mod condition;
 mod denoiser;
+mod joint;
 mod layout;
 pub(crate) mod model;
+mod packing;
 mod parameters;
+mod positions;
+mod prepared;
 mod request;
 mod text;
 pub(crate) mod video;

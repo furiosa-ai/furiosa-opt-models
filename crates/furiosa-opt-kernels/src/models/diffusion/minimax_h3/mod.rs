@@ -1,8 +1,8 @@
-//! MiniMax H3 FL2VA configuration, component weight trees and request metadata.
+//! MiniMax H3 FL2VA configuration, component weight trees and device programs.
 //!
 //! Checked inputs describe the supported geometry. Input projections and final heads compose
-//! public numerical leaves; packing and positions describe runtime work. The engine sequences
-//! the component calls on one four-chip pipeline with separately owned request state. Latent
+//! public numerical leaves. The engine packs a request's rows and positions, and sequences the
+//! component calls on one four-chip pipeline with separately owned request state. Latent
 //! statistics are retained without changing the normalization boundary or folding them into
 //! decoder parameters.
 
@@ -15,9 +15,7 @@ pub mod audio;
 pub mod block;
 pub mod denoiser;
 pub mod embeddings;
-pub mod packing;
-pub mod positions;
-pub mod request;
+pub mod geometry;
 mod schedule;
 pub mod text;
 pub mod transformer;

@@ -18,7 +18,6 @@ pub use mapping::{
     PackedCap, TimeFeatures, TimeStep, TimeTable as TimeHbm, Width,
 };
 
-pub mod host;
 pub mod mapping;
 
 /// Bytes of a chip's hidden rows.

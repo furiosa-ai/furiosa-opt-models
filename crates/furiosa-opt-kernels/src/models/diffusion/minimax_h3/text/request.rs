@@ -1,7 +1,7 @@
 //! A prompt's rows through the streamed layers: what a launch reads, checked on the host before its
 //! upload, and the launches of the embedding and of a layer.
 
-use super::super::packing::DEFAULT_MAX_TEXT;
+use super::super::geometry::DEFAULT_MAX_TEXT;
 use super::{self as text, Head};
 use crate::functional::attention::gqa::causal;
 use crate::functional::embedding::Ids;

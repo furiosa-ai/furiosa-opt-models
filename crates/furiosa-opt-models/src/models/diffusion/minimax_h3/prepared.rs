@@ -1,16 +1,16 @@
 //! One H3 request's host metadata, checked against the compiled rows before its first upload.
 
-use super::block;
+use super::joint;
 use super::packing::{DEFAULT_MAX_TEXT, Packing};
 use super::positions::Positions;
 use crate::Error;
-use crate::functional::attention::packed::RowLayout;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{RowLayout, block};
 use furiosa_opt_std::prelude::*;
 use std::fmt;
 
 /// What every launch of one request reads derives from its `packing`, so no two launches can mix
 /// requests: the row transfers of the stages around the blocks, and the blocks' angles and masks.
-pub struct Prepared<R, T, A, V> {
+pub(super) struct Prepared<R, T, A, V> {
     packing: Packing,
     rows: RowLayout<R, T, A, V>,
     positions: Positions,
@@ -29,7 +29,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> fmt::Debug for Prepared
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R, T, A, V> {
     /// Checks the rows and positions of `packing` against the compiled local rows `R` and modality
     /// rows, before any device storage is allocated.
-    pub fn new(packing: Packing, positions: &[[f64; 3]], theta: f32) -> Result<Self, Error> {
+    pub(super) fn new(packing: Packing, positions: &[[f64; 3]], theta: f32) -> Result<Self, Error> {
         let rows = Self::layout(packing)?;
         let positions = Positions::new(packing, positions, theta)?;
         Ok(Self {
@@ -40,29 +40,32 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R, T, A, V> {
     }
 
     /// The row transfers of `packing`, which the compiled rows must hold.
-    pub fn layout(packing: Packing) -> Result<RowLayout<R, T, A, V>, Error> {
+    pub(super) fn layout(packing: Packing) -> Result<RowLayout<R, T, A, V>, Error> {
         if packing.capacity().max_text() > DEFAULT_MAX_TEXT {
-            return Err(Error::Unsupported(format!(
-                "joint execution supports maximum text capacity {DEFAULT_MAX_TEXT}"
-            )));
+            return Err(Error::Unsupported {
+                name: "text capacity".into(),
+                reason: format!(
+                    "joint execution supports maximum text capacity {DEFAULT_MAX_TEXT}"
+                ),
+            });
         }
         packing.capacity().check_rows::<R>()?;
         packing.row_layout()
     }
 
-    pub fn packing(&self) -> Packing {
+    pub(super) fn packing(&self) -> Packing {
         self.packing
     }
 
-    pub fn rows(&self) -> &RowLayout<R, T, A, V> {
+    pub(super) fn rows(&self) -> &RowLayout<R, T, A, V> {
         &self.rows
     }
 
     /// Uploads the checked rows, angles and visibility of the joint blocks.
-    pub async fn upload_joint(&self, device: &mut Device) -> Result<block::Request, Error> {
+    pub(super) async fn upload_joint(&self, device: &mut Device) -> Result<block::Request, Error> {
         let rotation = self.positions.low().iter();
         let rotation: Vec<_> = rotation.map(|v| bf16::from_bits(v.to_bits())).collect();
-        Ok(block::Request::upload(device, &self.packing, &rotation).await?)
+        joint::upload(device, &self.packing, &rotation).await
     }
 }
 
@@ -70,7 +73,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R, T, A, V> {
 mod tests {
     use super::*;
     use crate::models::diffusion::minimax_h3::packing::Capacity;
-    use crate::tensor::live::Rows;
+    use furiosa_opt_kernels::tensor::live::Rows;
 
     type Layout<R> = Prepared<R, Rows<128>, Rows<112>, Rows<9328>>;
 
@@ -80,7 +83,7 @@ mod tests {
         let source = Capacity::default().pack(77).unwrap();
         assert!(matches!(
             Layout::<Rows<9984>>::layout(source),
-            Err(Error::Invalid(_))
+            Err(Error::InvalidInput(_))
         ));
     }
 
@@ -92,7 +95,7 @@ mod tests {
             .pack(1)
             .unwrap();
         let error = Layout::<Rows<10496>>::layout(source).err().unwrap();
-        assert!(matches!(error, Error::Unsupported(_)));
+        assert!(matches!(error, Error::Unsupported { .. }));
         assert!(error.to_string().contains("maximum text capacity 2048"));
     }
 }

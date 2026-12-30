@@ -1,10 +1,10 @@
 //! [`Load`] implementations for the denoiser, its embeddings, and its tied heads.
 
+use furiosa_opt_kernels::models::diffusion::minimax_h3::block::BlockWeights;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::block::mapping::{
     AdalnLayout, Chip, DownLayout, FullMod, Head as HeadWidth, HeadNormLayout, NormLayout,
     OutLayout, QkvLayout, TimeFeatures, UpLayout, Width,
 };
-use furiosa_opt_kernels::models::diffusion::minimax_h3::block::{BlockWeights, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, PairedHead, TiedHeads};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
 use furiosa_opt_kernels::modules::diffusion::Head;
@@ -12,6 +12,7 @@ use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
+use super::images;
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::loader::Reader;
@@ -138,41 +139,41 @@ where
             let adaln = children.ask(joined::<m![FullMod, TimeFeatures], m![FullMod], _, _>(
                 l,
                 ["adaln_proj.linear.weight", "adaln_proj.linear.bias"],
-                host::pack_adaln,
+                images::pack_adaln,
             ))?;
             let norm1 = children.ask(packed::<m![Width], _, _>(
                 l,
                 "norm1.weight",
-                host::pack_norm,
+                images::pack_norm,
             ))?;
             let qkv_proj = children.ask(packed::<m![Joined, Width], _, _>(
                 l,
                 "attn.qkv_proj.weight",
-                host::pack_qkv,
+                images::pack_qkv,
             ))?;
             let qk_norm = children.ask(joined::<m![HeadWidth], m![HeadWidth], _, _>(
                 l,
                 ["attn.q_norm.weight", "attn.k_norm.weight"],
-                host::pack_head_norms,
+                images::pack_head_norms,
             ))?;
             let out_proj = children.ask(packed::<m![Width, Attended], _, _>(
                 l,
                 "attn.out_proj.weight",
-                host::pack_out,
+                images::pack_out,
             ))?;
             let norm2 = children.ask(packed::<m![Width], _, _>(
                 l,
                 "norm2.weight",
-                host::pack_norm,
+                images::pack_norm,
             ))?;
             let up = "mlp.fc1.weight";
             let gate_proj =
-                children.ask(halves::<m![Gated, Width], _, _>(l, up, host::pack_gate))?;
-            let up_proj = children.ask(halves::<m![Gated, Width], _, _>(l, up, host::pack_up))?;
+                children.ask(halves::<m![Gated, Width], _, _>(l, up, images::pack_gate))?;
+            let up_proj = children.ask(halves::<m![Gated, Width], _, _>(l, up, images::pack_up))?;
             let down_proj = children.ask(halves::<m![Width, Inner], _, _>(
                 l,
                 "mlp.fc2.weight",
-                host::pack_down,
+                images::pack_down,
             ))?;
             let attention = adaln.zip(norm1).zip(qkv_proj.zip(qk_norm).zip(out_proj));
             let mlp = norm2.zip(gate_proj.zip(up_proj).zip(down_proj));

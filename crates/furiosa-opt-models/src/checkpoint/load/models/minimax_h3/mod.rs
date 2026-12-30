@@ -2,4 +2,5 @@
 
 mod audio;
 mod denoiser;
+mod images;
 mod video;

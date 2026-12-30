@@ -1,6 +1,9 @@
 //! The text encoder streams some layers, so placement needs the whole pipeline's memory budget.
 
 use super::components::Components;
+use super::packing::{
+    AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS,
+};
 use super::request::{Prompt, Request};
 use super::{AudioRows, HostParameters, Inputs, VideoRows, audio, denoiser, layout, video};
 use crate::checkpoint::Checkpoint;
@@ -13,7 +16,6 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     block::HIDDEN_SHAPE,
     denoiser::DEPTH,
     embeddings::{Chips, Condition, Latent as AudioLatent, Patch},
-    packing::{AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS},
 };
 use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;

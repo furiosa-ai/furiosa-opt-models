@@ -101,7 +101,7 @@ pub fn trim<R: AxisName, W: AxisName, Chips: M>(
 }
 
 #[cfg(test)]
-pub(crate) mod row_tests {
+mod row_tests {
     //! Checked row transfers against host addresses, independently for Join and Split.
     //!
     //! No checkpoint data is used. Sources outside the declared initialized intervals are NaN;
@@ -110,6 +110,7 @@ pub(crate) mod row_tests {
 
     use crate::functional::attention::packed::{RowInputs, RowLayout, Rows, join_into, join_rows};
     use crate::functional::linear::collective::Shard;
+    use crate::tensor::live;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::ops::Range;
@@ -120,10 +121,10 @@ pub(crate) mod row_tests {
     type Header<R, T, A, V> = RowInputs<R, T, A, V, Chips>;
 
     #[derive(Clone, Debug)]
-    pub(crate) struct Case {
-        pub(crate) initialized: [Range<usize>; 3],
-        pub(crate) copies: [(Range<usize>, usize); 3],
-        pub(crate) work: usize,
+    struct Case {
+        initialized: [Range<usize>; 3],
+        copies: [(Range<usize>, usize); 3],
+        work: usize,
     }
 
     #[device(chip = 4)]
@@ -217,7 +218,7 @@ pub(crate) mod row_tests {
         }
     }
 
-    pub(crate) async fn cases<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
+    async fn cases<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
         device: &mut Device,
         cases: &[(Case, RowLayout<R, T, A, V>)],
     ) {
@@ -342,5 +343,35 @@ pub(crate) mod row_tests {
                 assert_bits(&actual, &expected, "independent Split", case_index);
             }
         }
+    }
+
+    /// Joins and splits over work that grows and shrinks touch only the rows they name.
+    #[tokio::test(flavor = "current_thread")]
+    async fn checked_join_split_preserve_addresses_and_work_guards() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        type Transfers =
+            RowLayout<live::Rows<10496>, live::Rows<512>, live::Rows<112>, live::Rows<9328>>;
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
+        let requests =
+            [(32, 9472), (48, 9728), (512, 9984), (16, 9472), (32, 9472)].map(|(text, work)| {
+                Case {
+                    initialized: [0..text, 0..112, 0..9328],
+                    copies: [(0..text, 0), (0..112, text), (0..9328, text + 112)],
+                    work,
+                }
+            });
+        let empty = Case {
+            initialized: [0..0, 0..0, 0..0],
+            copies: [(0..0, 0), (0..0, 0), (0..0, 0)],
+            work: 0,
+        };
+        let requests: Vec<_> = (requests.into_iter().chain([empty]))
+            .map(|case| {
+                let rows =
+                    Transfers::try_new(case.initialized.clone(), case.copies.clone(), case.work);
+                (case, rows.unwrap())
+            })
+            .collect();
+        cases(&mut device, &requests).await;
     }
 }

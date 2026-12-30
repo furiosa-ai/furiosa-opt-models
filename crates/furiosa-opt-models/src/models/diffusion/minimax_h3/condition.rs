@@ -1,6 +1,7 @@
 //! Request-level conditioning with separate projection, refiner-layer and final-norm launches.
 //! Runtime prompt padding and distribution supply chip-local text rows for denoising.
 
+use super::packing::{DEFAULT_MAX_TEXT, Modality, PARTS, Packing};
 use super::{TextRows, occupied, request::Text};
 use crate::checkpoint::transfer::borrow;
 use crate::models::forward;
@@ -13,7 +14,6 @@ use furiosa_opt_kernels::functional::{
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::Denoiser,
     embeddings::{self, Chips, Condition as Encoded, Width},
-    packing::{DEFAULT_MAX_TEXT, Modality, PARTS, Packing},
     transformer,
 };
 use furiosa_opt_kernels::tensor::memory::Dram;

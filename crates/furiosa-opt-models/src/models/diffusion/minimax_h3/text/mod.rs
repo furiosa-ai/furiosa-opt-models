@@ -11,7 +11,7 @@ use crate::checkpoint::transfer::{
 use crate::models::forward;
 use furiosa_opt_kernels::functional::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    embeddings::Chips, packing::DEFAULT_MAX_TEXT, text,
+    embeddings::Chips, geometry::DEFAULT_MAX_TEXT, text,
 };
 use furiosa_opt_kernels::modules::language::Backbone;
 use furiosa_opt_kernels::tensor::memory::Dram;

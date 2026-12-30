@@ -1,15 +1,14 @@
 //! What the denoising steps of one prompt share: a [`Prompt`] packs it on the host alone, and a
 //! [`Request`] holds it on the chips.
 
-use super::{AudioRows, JointRows, TextRows, VideoRows, condition, occupied};
+use super::packing::{Capacity, Packing};
+use super::{AudioRows, JointRows, TextRows, VideoRows, condition, occupied, prepared};
 use crate::{Error, Tensor};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     RowInputs,
     block::{self, mapping},
     denoiser::Denoiser,
     embeddings::{Chips, Width},
-    packing::{Capacity, Packing},
-    request,
 };
 use furiosa_opt_kernels::tensor::{memory::Dram, scalar::Value};
 use furiosa_opt_std::prelude::*;
@@ -123,7 +122,7 @@ impl Request {
 }
 
 pub(super) type Rows = RowInputs<JointRows, TextRows, AudioRows, VideoRows, Chips>;
-type Prepared = request::Prepared<JointRows, TextRows, AudioRows, VideoRows>;
+type Prepared = prepared::Prepared<JointRows, TextRows, AudioRows, VideoRows>;
 /// Refined text rows of each chip.
 pub(super) type Text = HbmTensor<bf16, Chips, m![TextRows, Width]>;
 

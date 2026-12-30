@@ -7,7 +7,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::functional::linear::register::RowRegister;
-use crate::models::diffusion::minimax_h3::packing::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS};
+use crate::models::diffusion::minimax_h3::geometry::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS};
 use crate::primitives::zip_with::Interleave;
 
 axes![

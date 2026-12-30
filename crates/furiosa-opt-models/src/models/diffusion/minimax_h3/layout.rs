@@ -1,9 +1,7 @@
 //! Canonical H3 media packing and unpacking between contiguous modality tensors and chip parts.
 
+use super::packing::{AUDIO_TOKENS, Modality, PARTS, Packing, VIDEO_TOKENS};
 use crate::Error;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{
-    AUDIO_TOKENS, Modality, PARTS, Packing, VIDEO_TOKENS,
-};
 use furiosa_opt_std::prelude::AxisName;
 
 /// Validate canonical position triples for `packing`. Every coordinate must be finite.
@@ -129,7 +127,7 @@ fn invalid(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::Capacity;
+    use crate::models::diffusion::minimax_h3::packing::Capacity;
     use furiosa_opt_kernels::tensor::live::Rows;
 
     /// Splitting media into chip parts and gathering them back preserves every value.
