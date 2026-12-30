@@ -525,7 +525,8 @@ mod tests {
             "tenant-b",
             None,
         );
-        assert_eq!(cache.probe_prefix(&tenant_a, &[1, 2, 3, 4]), 4);
+        // Prefix probes exclude the final token because its KV may not be reusable.
+        assert_eq!(cache.probe_prefix(&tenant_a, &[1, 2, 3, 4]), 2);
         assert_eq!(cache.probe_prefix(&tenant_b, &[1, 2, 3, 4]), 0);
 
         let wrong_tenant = client
