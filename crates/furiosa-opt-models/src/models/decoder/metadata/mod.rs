@@ -268,7 +268,9 @@ pub(crate) fn split(
             Spec::Paged {
                 block_size, window, ..
             } => Ok((*block_size, *window)),
-            Spec::Recurrent { .. } => Err(unsupported("a call takes paged caches")),
+            Spec::Recurrent { .. } | Spec::Partitioned { .. } => {
+                Err(unsupported("a call takes paged caches"))
+            }
         })
         .collect::<Result<_, Error>>()?;
     if blocks.is_empty() {
@@ -298,7 +300,9 @@ pub(crate) fn split(
         let own = (sequence.cache.iter())
             .map(|table| match table {
                 Table::Paged(ids) => Ok(ids.as_slice()),
-                Table::Recurrent { .. } => Err(unsupported("only paged cache tables are served")),
+                Table::Recurrent { .. } | Table::Partitioned(_) => {
+                    Err(unsupported("only paged cache tables are served"))
+                }
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let end = sequence
@@ -504,7 +508,7 @@ fn check(sequences: &[Sequence]) -> Result<(), Error> {
             return Err(Error::invalid("kept rows lie outside the appended rows"));
         }
         let unfit = |table: &Table| match table {
-            Table::Paged(_) => false,
+            Table::Paged(_) | Table::Partitioned(_) => false,
             Table::Recurrent { write, .. } => ![1, len].contains(&write.len()),
         };
         if sequence.cache.iter().any(unfit) {
@@ -567,7 +571,9 @@ pub(super) fn kept_range(keep: &Keep, len: usize) -> Range<usize> {
 pub(super) fn paged_table(sequence: &Sequence, cache: usize) -> &[u32] {
     match &sequence.cache[cache] {
         Table::Paged(ids) => ids,
-        Table::Recurrent { .. } => unreachable!("split validates paged cache tables"),
+        Table::Recurrent { .. } | Table::Partitioned(_) => {
+            unreachable!("split validates paged cache tables")
+        }
     }
 }
 
