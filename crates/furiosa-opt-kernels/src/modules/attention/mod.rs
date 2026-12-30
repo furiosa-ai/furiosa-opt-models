@@ -1,22 +1,24 @@
 //! Attention: a `Qkv` child projects one call's queries, keys and values, a `Cache` child stores
 //! them and returns the history, an `Attend` child attends over it and an output child projects it.
 
+use crate::Module;
+use crate::tensor::memory::Transfer;
 pub use cache::{Cached, KeyValue};
 pub use cross::Cross;
 pub use full::{Full, Unprojected};
+use furiosa_opt_std::prelude::{Device, DeviceSend};
 pub use joint::Joint;
 pub use latent::{Latent, LatentProjection};
 pub use positioned::Positioned;
 pub use stored::{Source, Stored};
 
-use crate::Module;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
-
 pub(crate) mod cache;
+pub mod causal;
 pub mod compressed;
 mod cross;
+pub mod dot_product;
 mod full;
+pub mod items;
 mod joint;
 pub mod key_value;
 mod latent;

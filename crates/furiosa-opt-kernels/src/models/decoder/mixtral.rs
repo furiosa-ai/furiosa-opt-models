@@ -5,9 +5,10 @@
 use crate::Module;
 use crate::functional::F32;
 use crate::functional::activation::swiglu;
-use crate::functional::attention::{Attention, Strategy, geometry};
+use crate::functional::attention::{Strategy, geometry};
 use crate::models::decoder::ProjectedHeads;
 use crate::modules::activation::Silu;
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::{Normalize, Reduce, TopK};

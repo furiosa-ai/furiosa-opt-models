@@ -1,7 +1,9 @@
 //! DiT: class-conditioned latent prediction assembled into one device entry.
 
+use crate::Module;
 use crate::functional::convolution::image::{Grid, Image};
 use crate::modules::activation::{NewGelu, Silu};
+use crate::modules::attention::dot_product;
 use crate::modules::diffusion::gated;
 use crate::modules::diffusion::{self, AdaptiveNorm};
 use crate::modules::diffusion::{SplitGates, SplitModulation};
@@ -13,7 +15,6 @@ use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language};
 pub use crate::primitives::hardware::layout::Single;
 use crate::tensor::scalar::Scalar;
-use crate::{Module, functional};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 pub mod pipeline;
@@ -97,7 +98,7 @@ pub type Linear<In, Out> = Coefficients<f32, In, Out, 1>;
 
 type Attention = attention::Full<
     attention::Projection<Linear<Hidden, Hidden>>,
-    functional::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
+    dot_product::Attention<PhantomData<Heads>, Scalar<f32>>,
     Linear<Hidden, Hidden>,
 >;
 

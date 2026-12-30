@@ -10,7 +10,6 @@
 
 use crate::functional::F32;
 use crate::functional::activation::swiglu::GateUp;
-use crate::functional::attention::full;
 use crate::functional::attention::full::head::Replicated;
 use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry::scale;
@@ -22,6 +21,7 @@ use crate::models::decoder::{
 };
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::NormalizedQkv;
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Add;
 use crate::modules::feedforward::Mlp;
 use crate::modules::indexing::{Gather, Scatter};
@@ -70,7 +70,7 @@ pub type Layer<const C: Config, Query, Key, Value, Output, GateUp, Down, H, cons
             Rotary<Head>,
             Scatter,
             Gather,
-            full::Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
+            Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
             Output,
         >,
         Mlp<GateUp, SwiGlu, Down>,

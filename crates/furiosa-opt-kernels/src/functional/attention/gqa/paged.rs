@@ -1,19 +1,17 @@
 use super::partition::Geometry;
-use super::{Attended, Cache, Paged, Windowed, shard};
-use crate::Module;
+use super::{Cache, shard};
 use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::attention::table::{BlockCounts, BlockIndex};
 use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue};
-use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
 type Slices<Heads> = m![Heads, 1 # (16 / Heads), Cache / 32];
 type Merged<Heads> = m![Heads, 1 # (16 / Heads), 1 # 16];
-type Query<Queries, Head, Chips = Chip> = HbmTensor<bf16, Chips, m![Queries, Head]>;
+pub(crate) type Query<Queries, Head, Chips = Chip> = HbmTensor<bf16, Chips, m![Queries, Head]>;
 
 /// Cache blocks as the sparse DMA writes them, before element conversion.
 type CacheTile<Heads, Head, D = bf16, Chips = Chip> = DmTensor<
@@ -66,7 +64,8 @@ type Partition<Heads, Groups, Head, const SCALE: usize, Chips> = Geometry<
     SCALE,
 >;
 
-impl<
+/// The queries of one row attended over the cache blocks `read` names, a window at a time.
+pub(crate) fn attend_blocks<
     Heads: AxisName,
     Groups: AxisName,
     Head: AxisName,
@@ -75,186 +74,124 @@ impl<
     const SCALE: usize,
     D: MaterializableScalar + FetchCast<f32>,
     Chip: M,
->
-    Module<(
-        &Query<Queries, Head, Chip>,
-        &Blocks<Heads, Head, Block, D, Chip>,
-        &Read<Windows, Chip>,
-    )> for Windowed<Heads, Groups, Head, SCALE>
+>(
+    device: &mut Device,
+    query: &Query<Queries, Head, Chip>,
+    cache: &Blocks<Heads, Head, Block, D, Chip>,
+    read: &Read<Windows, Chip>,
+) -> Query<Queries, Head, Chip>
 where
     D: ConvertTo<bf16>,
 {
-    type Output = Query<Queries, Head, Chip>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, cache, read): (
-            &Query<Queries, Head, Chip>,
-            &Blocks<Heads, Head, Block, D, Chip>,
-            &Read<Windows, Chip>,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE);
-            assert!(Heads::SIZE > 0 && 16 % Heads::SIZE == 0);
-            assert!(Windows::SIZE > 0);
-        }
-        // SAFETY: the queries are `Groups` for each of `Heads`, in order.
-        let query = contramap::<
-            DmTensor<bf16, Chip, Cluster, m![Heads, 1 # (16 / Heads), 16], m![1, Groups, Head]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, unsafe {
-            query.view().reshape::<Chip, m![Heads, Groups, Head]>()
-        });
-        // The broadcast copies become the shards that consume the same query.
-        let query: DmTensor<bf16, Chip, Cluster, Slices<Heads>, m![1, Groups, Head]> =
+    const {
+        assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE);
+        assert!(Heads::SIZE > 0 && 16 % Heads::SIZE == 0);
+        assert!(Windows::SIZE > 0);
+    }
+    // SAFETY: the queries are `Groups` for each of `Heads`, in order.
+    let query = contramap::<
+        DmTensor<bf16, Chip, Cluster, m![Heads, 1 # (16 / Heads), 16], m![1, Groups, Head]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, unsafe {
+        query.view().reshape::<Chip, m![Heads, Groups, Head]>()
+    });
+    // The broadcast copies become the shards that consume the same query.
+    let query: DmTensor<bf16, Chip, Cluster, Slices<Heads>, m![1, Groups, Head]> =
             // SAFETY: the broadcast copies become the shards that read the same query.
             unsafe { query.reshape() };
-        let attended = <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::windows(
-            device,
-            read.rest.extent::<m![Windows]>(),
-            |device, at| {
-                let mut blocks: HbmTensor<i32, Chip, m![BlockIndex]> = HbmTensor::new();
-                contramap::<_, { Transport::Tdma }, (), _>(
-                    device,
-                    (
-                        read.blocks
-                            .view()
-                            .tile::<m![Windows], 1, m![Windows = 1 # Windows, BlockIndex]>(at),
-                        blocks.view_mut(),
-                    ),
-                );
-                let mut lengths: HbmTensor<i32, Chip, m![1]> = HbmTensor::new();
-                contramap::<_, { Transport::Tdma }, (), _>(
-                    device,
-                    (
-                        read.lengths
-                            .view()
-                            .tile::<m![Windows], 1, m![Windows = 1 # Windows, 1]>(at),
-                        lengths.view_mut(),
-                    ),
-                );
-                let in_dm = flat_map::<CacheTile<Heads, Head, D, Chip>, (), _>(
-                    device,
-                    (
-                        &cache.tokens,
-                        &blocks,
-                        Lengths::<m![BlockIndex], _>::new(&lengths, 0),
-                    ),
-                );
-                let in_dm = D::convert_to(device, in_dm);
-                // Two consecutive blocks fill each shard's 32 token slots.
-                // SAFETY: two consecutive blocks fill each shard's 32 token slots.
-                let in_dm: DmTensor<
-                    bf16,
-                    Chip,
-                    Cluster,
-                    Slices<Heads>,
-                    m![1, KeyValue, Cache % 32, Head],
-                > = unsafe { in_dm.reshape() };
-                let mut bias: DmTensor<
-                    f32,
-                    Chip,
-                    Cluster,
-                    Slices<Heads>,
-                    m![1, Groups, Cache % 32],
-                > = DmTensor::new();
-                contramap::<_, { Transport::Tdma }, (), _>(
-                    device,
-                    (
-                        read.bias
-                            .view()
-                            .tile::<m![Windows], 1, m![Windows = 1 # Windows, Cache]>(at),
-                        bias.view_mut(),
-                    ),
-                );
-                let mut partial =
-                    shard::Partial::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
-                let mut lse = shard::Local::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
-                <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::attend_precise::<
-                    m![1],
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                >(
-                    device,
-                    query.view(),
-                    in_dm
+    let attended = <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::windows(
+        device,
+        read.rest.extent::<m![Windows]>(),
+        |device, at| {
+            let mut blocks: HbmTensor<i32, Chip, m![BlockIndex]> = HbmTensor::new();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    read.blocks
                         .view()
-                        .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(0),
-                    in_dm
+                        .tile::<m![Windows], 1, m![Windows = 1 # Windows, BlockIndex]>(at),
+                    blocks.view_mut(),
+                ),
+            );
+            let mut lengths: HbmTensor<i32, Chip, m![1]> = HbmTensor::new();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    read.lengths
                         .view()
-                        .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(1),
-                    bias.view(),
-                    partial.view_mut(),
-                    lse.view_mut(),
-                );
-                (partial, lse)
-            },
+                        .tile::<m![Windows], 1, m![Windows = 1 # Windows, 1]>(at),
+                    lengths.view_mut(),
+                ),
+            );
+            let in_dm = flat_map::<CacheTile<Heads, Head, D, Chip>, (), _>(
+                device,
+                (
+                    &cache.tokens,
+                    &blocks,
+                    Lengths::<m![BlockIndex], _>::new(&lengths, 0),
+                ),
+            );
+            let in_dm = D::convert_to(device, in_dm);
+            // Two consecutive blocks fill each shard's 32 token slots.
+            // SAFETY: two consecutive blocks fill each shard's 32 token slots.
+            let in_dm: DmTensor<
+                bf16,
+                Chip,
+                Cluster,
+                Slices<Heads>,
+                m![1, KeyValue, Cache % 32, Head],
+            > = unsafe { in_dm.reshape() };
+            let mut bias: DmTensor<f32, Chip, Cluster, Slices<Heads>, m![1, Groups, Cache % 32]> =
+                DmTensor::new();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    read.bias
+                        .view()
+                        .tile::<m![Windows], 1, m![Windows = 1 # Windows, Cache]>(at),
+                    bias.view_mut(),
+                ),
+            );
+            let mut partial = shard::Partial::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
+            let mut lse = shard::Local::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
+            <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::attend_precise::<
+                m![1],
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                device,
+                query.view(),
+                in_dm
+                    .view()
+                    .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(0),
+                in_dm
+                    .view()
+                    .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(1),
+                bias.view(),
+                partial.view_mut(),
+                lse.view_mut(),
+            );
+            (partial, lse)
+        },
+    );
+    let output =
+        contramap::<HbmTensor<bf16, Chip, m![Heads, Groups, Head]>, { Transport::Tdma }, (), _>(
+            device, &attended,
         );
-        let output = contramap::<
-            HbmTensor<bf16, Chip, m![Heads, Groups, Head]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, &attended);
-        // SAFETY: the inverse of the head grouping above.
-        unsafe { output.reshape() }
-    }
-}
-
-/// Each live row's queries, as attention projects them, attend over the pages its row of the
-/// read operand names in the layer's blocks; a row group past the live rows reads nothing.
-impl<
-    Heads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Windows: AxisName,
-    Rows: AxisName,
-    const SCALE: usize,
->
-    Module<(
-        &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
-        &Blocks<Heads, Head>,
-        &Pages<Rows, Windows>,
-    )> for Windowed<Heads, Groups, Head, SCALE>
-{
-    type Output = Live<Attended<Rows, Heads, Groups, Head>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, blocks, read): (
-            &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
-            &Blocks<Heads, Head>,
-            &Pages<Rows, Windows>,
-        ),
-    ) -> Self::Output {
-        let mut heads = DmTensor::new();
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (query.value().view(), heads.view_mut()),
-        );
-        let history = Paged {
-            blocks,
-            table: &read.table,
-            lengths: &read.lengths,
-        };
-        query.with(self.forward(
-            device,
-            (&heads, &history, &read.bias, &read.rest, query.with(())),
-        ))
-    }
+    // SAFETY: the inverse of the head grouping above.
+    unsafe { output.reshape() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
+    use crate::modules::attention::dot_product::windowed::Windowed;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

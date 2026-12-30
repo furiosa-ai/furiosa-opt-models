@@ -5,8 +5,9 @@
 
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::functional::attention::full::paged::{
-    Items, Packing, PagedItems, ReachRows, Tiling, Waves, WideTime64,
+    Items, Packing, ReachRows, Tiling, Waves, WideTime64,
 };
+use furiosa_opt_kernels::modules::attention::items::PagedItems;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks, KeyValue};
 use furiosa_opt_kernels::tests::open;
 use furiosa_opt_std::prelude::*;

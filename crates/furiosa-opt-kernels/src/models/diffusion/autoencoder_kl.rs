@@ -3,11 +3,10 @@
 //! - The weights hold for [`Pixels`] of any extent; the defaults are the encoder and decoder of
 //!   RGB pixels and four latent channels.
 
-use crate::functional::attention;
 use crate::functional::convolution::image::Image;
 use crate::functional::convolution::{Bias, Spatial};
 use crate::modules::activation::Silu;
-use crate::modules::attention::Full;
+use crate::modules::attention::{Full, dot_product};
 use crate::modules::convolution::{Convolution, Flatten, Restore, Upsample};
 use crate::modules::elementwise::Add;
 use crate::modules::linear::Coefficients;
@@ -106,7 +105,7 @@ pub type Stack<C, G, const N: usize> = convolution::Stack<Residual<C, C, G>, Res
 pub type Attention<C, G> = VaeAttention<
     Norm<C, G>,
     modules::attention::Projection<Linear<C>>,
-    attention::Attention<PhantomData<Point>, Scalar<f32>>,
+    dot_product::Attention<PhantomData<Point>, Scalar<f32>>,
     Linear<C>,
     Add,
     Flatten,

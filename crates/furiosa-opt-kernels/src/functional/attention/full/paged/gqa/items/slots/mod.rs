@@ -73,7 +73,7 @@ type Limits<Chips, Waves, J> = HbmTensor<i32, Chips, m![Half, Column, Waves, J, 
 
 /// Runtime loop counts of a [`Slots`], read once per launch.
 #[derive(Clone, Copy)]
-pub struct Shape {
+pub(crate) struct Shape {
     pub groups: usize,
     pub waves: usize,
     pub slices: usize,

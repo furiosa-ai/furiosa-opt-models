@@ -86,7 +86,7 @@ pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 
 type Attention = attention::Full<
     attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, Unpositioned>,
-    crate::functional::attention::Attention<PhantomData<VisionHeads>, Scalar<f32>>,
+    crate::modules::attention::dot_product::Attention<PhantomData<VisionHeads>, Scalar<f32>>,
     Linear<VisionWidth, VisionWidth, 0>,
 >;
 

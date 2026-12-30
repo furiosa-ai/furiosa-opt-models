@@ -4,11 +4,11 @@
 //!   rotates the first half of each head's features.
 //! - [`Input`] holds a call's attention histories and recurrent states.
 
-use crate::functional;
 use crate::functional::attention::table::KeyValue;
 use crate::functional::embedding::gather::RowStorage;
 use crate::models::decoder::{mamba, mamba2};
 use crate::modules::activation::Silu;
+use crate::modules::attention::dot_product;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::{Gather, Scatter};
@@ -60,7 +60,7 @@ pub type Attention = attention::Cached<
     prefix::Rotary<AttentionHead, Rotated>,
     Scatter,
     Gather,
-    functional::attention::Attention<PhantomData<AttentionHeads>, Scalar<f32>>,
+    dot_product::Attention<PhantomData<AttentionHeads>, Scalar<f32>>,
     Linear<Width, Width>,
 >;
 

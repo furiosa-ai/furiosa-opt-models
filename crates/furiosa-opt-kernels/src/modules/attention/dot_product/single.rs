@@ -1,0 +1,116 @@
+//! Bidirectional attention of tiles whose keys fit one span.
+
+use crate::Module;
+use crate::functional::F32;
+use crate::functional::attention::flash::{Duo, one};
+use crate::functional::attention::single::{
+    Head, Major, Quad, Rotation, Rows, Tokens, TokensView, Trips, Visible,
+};
+use crate::functional::rotary::rotate_heads;
+use crate::modules::attention::dot_product::Attention;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
+
+impl<Trips: AxisName, Heads: AxisName, Chips: M, const SCALE: usize>
+    Module<(
+        (
+            TokensView<'_, Trips, Chips>,
+            TokensView<'_, Trips, Chips>,
+            TokensView<'_, Trips, Chips>,
+        ),
+        &Visible<Chips>,
+    )> for Attention<PhantomData<Heads>, F32<SCALE>>
+{
+    type Output = Tokens<Trips, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, visible): (
+            (
+                TokensView<'_, Trips, Chips>,
+                TokensView<'_, Trips, Chips>,
+                TokensView<'_, Trips, Chips>,
+            ),
+            &Visible<Chips>,
+        ),
+    ) -> Self::Output {
+        one::attend_trips::<Trips, Chips, SCALE>(device, rows, visible)
+    }
+}
+
+/// Bidirectional attention of a head-major 2,048-row tile over its visible keys, eight heads a
+/// trip, each row rotated by its own rotation; an absent key's row gets an output no row reads.
+impl<W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
+    Module<(
+        &Major<W, Chips>,
+        &Major<W, Chips>,
+        &Major<W, Chips>,
+        (&Rotation<Chips>, &Visible<Chips>),
+    )> for Attention<PhantomData<Heads>, F32<BITS>>
+{
+    type Output = Major<W, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, key, value, (rotation, visible)): (
+            &Major<W, Chips>,
+            &Major<W, Chips>,
+            &Major<W, Chips>,
+            (&Rotation<Chips>, &Visible<Chips>),
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Heads::SIZE == 8 * Trips::<W>::SIZE,
+                "a chip attends its heads eight a trip"
+            )
+        };
+        let query = rotate_heads(&mut *device, query, rotation);
+        let key = rotate_heads(&mut *device, key, rotation);
+        let output = self.forward(
+            device,
+            (
+                (
+                    query
+                        .view()
+                        .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
+                    key.view()
+                        .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
+                    value
+                        .view()
+                        .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
+                ),
+                visible,
+            ),
+        );
+        output.relabel()
+    }
+}
+
+/// Bidirectional attention of a head-major tile, its operands lent as a layer's context.
+impl<'c, 'o, W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
+    Module<(
+        &Major<W, Chips>,
+        &Major<W, Chips>,
+        &Major<W, Chips>,
+        &'c mut (&'o Rotation<Chips>, &'o Visible<Chips>),
+    )> for Attention<PhantomData<Heads>, F32<BITS>>
+{
+    type Output = Major<W, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, key, value, context): (
+            &Major<W, Chips>,
+            &Major<W, Chips>,
+            &Major<W, Chips>,
+            &'c mut (&'o Rotation<Chips>, &'o Visible<Chips>),
+        ),
+    ) -> Self::Output {
+        let (rotation, visible) = *context;
+        self.forward(device, (query, key, value, (rotation, visible)))
+    }
+}

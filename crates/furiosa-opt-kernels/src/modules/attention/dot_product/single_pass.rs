@@ -1,0 +1,92 @@
+//! Bidirectional attention in a single pass over the keys.
+
+use crate::Module;
+use crate::functional::F32;
+use crate::functional::attention::flash::single_pass::Visibility;
+use crate::functional::attention::flash::{KeyCount, Queries, Tokens, single_pass};
+use crate::functional::attention::{Flash, Strategy};
+use crate::modules::attention::dot_product::Attention;
+use crate::tensor::live::Live;
+use furiosa_opt_std::prelude::*;
+
+impl<
+    R: AxisName,
+    Spans: AxisName,
+    Pairs: AxisName,
+    Heads: AxisName,
+    Chips: M,
+    V: Visibility<Spans, Chips>,
+    const BITS: usize,
+>
+    Module<(
+        &Queries<R, Pairs, Chips>,
+        &Tokens<Spans, Pairs, Chips>,
+        &Tokens<Spans, Pairs, Chips>,
+        (&V, &KeyCount<Spans, Chips>),
+    )>
+    for Attention<
+        std::marker::PhantomData<Heads>,
+        F32<BITS>,
+        { Strategy::Items },
+        { Flash::SinglePass },
+    >
+{
+    type Output = Queries<R, Pairs, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, key, value, (visible, spans)): (
+            &Queries<R, Pairs, Chips>,
+            &Tokens<Spans, Pairs, Chips>,
+            &Tokens<Spans, Pairs, Chips>,
+            (&V, &KeyCount<Spans, Chips>),
+        ),
+    ) -> Self::Output {
+        self.forward(
+            device,
+            (Live::all().with(query), key, value, (visible, spans)),
+        )
+        .into_value()
+    }
+}
+
+impl<
+    R: AxisName,
+    Spans: AxisName,
+    Pairs: AxisName,
+    Heads: AxisName,
+    Chips: M,
+    V: Visibility<Spans, Chips>,
+    const BITS: usize,
+>
+    Module<(
+        Live<&Queries<R, Pairs, Chips>, R>,
+        &Tokens<Spans, Pairs, Chips>,
+        &Tokens<Spans, Pairs, Chips>,
+        (&V, &KeyCount<Spans, Chips>),
+    )>
+    for Attention<
+        std::marker::PhantomData<Heads>,
+        F32<BITS>,
+        { Strategy::Items },
+        { Flash::SinglePass },
+    >
+{
+    type Output = Live<Queries<R, Pairs, Chips>, R>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, key, value, visibility): (
+            Live<&Queries<R, Pairs, Chips>, R>,
+            &Tokens<Spans, Pairs, Chips>,
+            &Tokens<Spans, Pairs, Chips>,
+            (&V, &KeyCount<Spans, Chips>),
+        ),
+    ) -> Self::Output {
+        single_pass::single_pass::<R, Spans, Pairs, Heads, Chips, V, BITS>(
+            device, query, key, value, visibility,
+        )
+    }
+}

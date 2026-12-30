@@ -11,13 +11,11 @@
 //!   holds the row.
 //! - Scores round to BF16 before they are scaled; the maximum and the products are FP32.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::flash::{Duo, Span, SpanStep};
 use super::full::heads::tiles;
 use crate::functional::rotary;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 axes![Rows = 2048, Head = 64, Channel = 80];
 
@@ -62,14 +60,13 @@ pub type Rotation<Chips = m![1]> = rotary::Rotation<Head, Chips, Rows>;
 
 #[cfg(test)]
 mod tests {
-    use furiosa_opt_std::prelude::*;
-    use furiosa_opt_std::runtime::launch;
-
     use super::{Duo, Head, Quad, Rows, Span, Tokens, Visible};
     use crate::functional::F32;
-    use crate::functional::attention::Attention;
     use crate::functional::normalization::tests::random;
+    use crate::modules::attention::dot_product::Attention;
     use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
     use std::marker::PhantomData;
 
     axes![One = 1];

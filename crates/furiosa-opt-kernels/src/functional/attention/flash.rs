@@ -27,7 +27,7 @@ use crate::tensor::{Chip, scalar};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-mod single_pass;
+pub(crate) mod single_pass;
 
 axes![
     Rows = 4096,
@@ -619,20 +619,14 @@ type Seen<Chips = Chip, G = Groups, K = Span, const KEYS: usize = 64> =
 /// span, which the last-span step attends from the softmax's start.
 // The compiler opens a profile region wherever consecutive commands change source file, so the
 // trips stay in the file of the steps they run.
-mod one {
-    use super::super::single::{
-        Channel, Head, Major, Quad, Rotation, Rows, Tokens, TokensView, Trips, Visible,
-    };
+pub(crate) mod one {
+    use super::super::single::{Channel, Head, Quad, Rows, Tokens, TokensView, Visible};
     use super::{
         Cluster, Duo, Following, OnlineSoftmax, Seen, Span, SpanStep, clear, finish_trip, register,
         visible_values,
     };
     use crate::Module;
-    use crate::functional::F32;
-    use crate::functional::attention::Attention;
-    use crate::functional::rotary::rotate_heads;
     use crate::primitives::{Transport, contramap};
-    use core::marker::PhantomData;
     use furiosa_opt_std::prelude::*;
 
     /// Four heads by two query groups of 1,024 rows.
@@ -651,131 +645,6 @@ mod one {
     /// A trip, a unit of one span: its queries and its span's keys and values.
     type InDm<Chips> = super::InDm<Chips, (), Groups, Rows, Head, GROUP, SLICE>;
     type Ready<Chips> = super::Ready<Chips, (), Groups, Rows, Head, GROUP, SLICE>;
-
-    /// softmax(scale * QKᵀ)V of every head over the visible keys, `SCALE` the bits of the FP32
-    /// scale: each trip of eight heads is a unit of one span, whose last-span step is its sweep.
-    impl<Trips: AxisName, Heads: AxisName, Chips: M, const SCALE: usize>
-        Module<(
-            (
-                TokensView<'_, Trips, Chips>,
-                TokensView<'_, Trips, Chips>,
-                TokensView<'_, Trips, Chips>,
-            ),
-            &Visible<Chips>,
-        )> for Attention<PhantomData<Heads>, F32<SCALE>>
-    {
-        type Output = Tokens<Trips, Chips>;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            ((query, key, value), visible): (
-                (
-                    TokensView<'_, Trips, Chips>,
-                    TokensView<'_, Trips, Chips>,
-                    TokensView<'_, Trips, Chips>,
-                ),
-                &Visible<Chips>,
-            ),
-        ) -> Self::Output {
-            let mut output = Tokens::<Trips, Chips>::new();
-            let seen = contramap::<
-                DmTensor<bf16, Chips, m![2], m![4, 2, Span / 64], m![Span % 64]>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(device, visible);
-            let sweep = Sweep {
-                // SAFETY: every head and query group holds the same visibility; only broadcast
-                // axes are named.
-                seen: unsafe { seen.reshape() },
-                scale: const { f32::from_bits(SCALE as u32) },
-            };
-            let queries = |device: &mut Device,
-                           tokens: &TokensView<'_, Trips, Chips>,
-                           trip: usize|
-             -> Query<Chips> {
-                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-                    device,
-                    tokens
-                        .clone()
-                        .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip),
-                )
-            };
-            let tokens = |device: &mut Device,
-                          rows: &TokensView<'_, Trips, Chips>,
-                          trip: usize|
-             -> Key<Chips> {
-                // SAFETY: the span's keys are the tile's rows in order; only the row axis is
-                // renamed.
-                let in_dm = contramap::<
-                    DmTensor<bf16, Chips, Cluster, Copies, m![Span % 64, Head]>,
-                    { Transport::Tdma },
-                    (),
-                    _,
-                >(device, unsafe {
-                    rows.clone()
-                        .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip)
-                        .reshape::<Chips, m![Trips = 1 # Trips, Duo, Quad, Span, Head]>()
-                });
-                // SAFETY: every query group holds the same keys; only the broadcast axis is named.
-                unsafe { in_dm.reshape() }
-            };
-            let to_dm = |device: &mut Device, trip: usize| -> InDm<Chips> {
-                super::InDm {
-                    rows: queries(device, &query, trip),
-                    keys: tokens(device, &key, trip),
-                    first: tokens(device, &value, trip),
-                    second: (),
-                }
-            };
-            let mut transposed = ChannelMajor::<Chips>::new();
-            let (mut ready, first) =
-                <InDm<Chips> as Following<Chips, Groups, Head, Channel>>::score(
-                    to_dm(device, 0),
-                    device,
-                );
-            sweep.stage(device, &first, &mut transposed);
-            drop(first);
-            // Each trip scores the next one's span under its own; the last hands on nothing.
-            #[unroll]
-            for trip in 0..Trips::SIZE - 1 {
-                let following = to_dm(device, trip + 1);
-                ready = sweep.forward(
-                    device,
-                    (
-                        (ready, following, &mut transposed),
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            let heads = output.view_mut().tile::<m![Trips], 1, m![
-                                Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
-                            ]>(trip);
-                            contramap::<_, { Transport::Tdma }, (), _>(
-                                device,
-                                (attended.view(), heads),
-                            );
-                        },
-                    ),
-                );
-            }
-            let last = Trips::SIZE - 1;
-            sweep.forward(
-                device,
-                (
-                    (ready, (), &mut transposed),
-                    |device: &mut Device, attended: &Attended<Chips>| {
-                        let heads = output.view_mut().tile::<m![Trips], 1, m![
-                            Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
-                        ]>(last);
-                        contramap::<_, { Transport::Tdma }, (), _>(
-                            device,
-                            (attended.view(), heads),
-                        );
-                    },
-                ),
-            );
-            output
-        }
-    }
 
     /// A call's sweep over trips of one span: the span's visibility in every slice that holds its
     /// keys, and the FP32 scale.
@@ -849,80 +718,107 @@ mod one {
         }
     }
 
-    /// Bidirectional attention of a head-major 2,048-row tile over its visible keys, eight heads a
-    /// trip, each row rotated by its own rotation; an absent key's row gets an output no row reads.
-    impl<W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
-        Module<(
-            &Major<W, Chips>,
-            &Major<W, Chips>,
-            &Major<W, Chips>,
-            (&Rotation<Chips>, &Visible<Chips>),
-        )> for Attention<PhantomData<Heads>, F32<BITS>>
-    {
-        type Output = Major<W, Chips>;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            (query, key, value, (rotation, visible)): (
-                &Major<W, Chips>,
-                &Major<W, Chips>,
-                &Major<W, Chips>,
-                (&Rotation<Chips>, &Visible<Chips>),
-            ),
-        ) -> Self::Output {
-            const {
-                assert!(
-                    Heads::SIZE == 8 * Trips::<W>::SIZE,
-                    "a chip attends its heads eight a trip"
-                )
+    /// softmax(scale * QKᵀ)V of every head over the visible keys, `SCALE` the bits of the FP32
+    /// scale: each trip of eight heads is a unit of one span, whose last-span step is its sweep.
+    pub(crate) fn attend_trips<Trips: AxisName, Chips: M, const SCALE: usize>(
+        device: &mut Device,
+        (query, key, value): (
+            TokensView<'_, Trips, Chips>,
+            TokensView<'_, Trips, Chips>,
+            TokensView<'_, Trips, Chips>,
+        ),
+        visible: &Visible<Chips>,
+    ) -> Tokens<Trips, Chips> {
+        let mut output = Tokens::<Trips, Chips>::new();
+        let seen = contramap::<
+            DmTensor<bf16, Chips, m![2], m![4, 2, Span / 64], m![Span % 64]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, visible);
+        let sweep = Sweep {
+            // SAFETY: every head and query group holds the same visibility; only broadcast
+            // axes are named.
+            seen: unsafe { seen.reshape() },
+            scale: const { f32::from_bits(SCALE as u32) },
+        };
+        let queries = |device: &mut Device,
+                       tokens: &TokensView<'_, Trips, Chips>,
+                       trip: usize|
+         -> Query<Chips> {
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                device,
+                tokens
+                    .clone()
+                    .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip),
+            )
+        };
+        let tokens =
+            |device: &mut Device, rows: &TokensView<'_, Trips, Chips>, trip: usize| -> Key<Chips> {
+                // SAFETY: the span's keys are the tile's rows in order; only the row axis is
+                // renamed.
+                let in_dm = contramap::<
+                    DmTensor<bf16, Chips, Cluster, Copies, m![Span % 64, Head]>,
+                    { Transport::Tdma },
+                    (),
+                    _,
+                >(device, unsafe {
+                    rows.clone()
+                        .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip)
+                        .reshape::<Chips, m![Trips = 1 # Trips, Duo, Quad, Span, Head]>()
+                });
+                // SAFETY: every query group holds the same keys; only the broadcast axis is named.
+                unsafe { in_dm.reshape() }
             };
-            let query = rotate_heads(&mut *device, query, rotation);
-            let key = rotate_heads(&mut *device, key, rotation);
-            let output = self.forward(
+        let to_dm = |device: &mut Device, trip: usize| -> InDm<Chips> {
+            super::InDm {
+                rows: queries(device, &query, trip),
+                keys: tokens(device, &key, trip),
+                first: tokens(device, &value, trip),
+                second: (),
+            }
+        };
+        let mut transposed = ChannelMajor::<Chips>::new();
+        let (mut ready, first) = <InDm<Chips> as Following<Chips, Groups, Head, Channel>>::score(
+            to_dm(device, 0),
+            device,
+        );
+        sweep.stage(device, &first, &mut transposed);
+        drop(first);
+        // Each trip scores the next one's span under its own; the last hands on nothing.
+        #[unroll]
+        for trip in 0..Trips::SIZE - 1 {
+            let following = to_dm(device, trip + 1);
+            ready = sweep.forward(
                 device,
                 (
-                    (
-                        query
-                            .view()
-                            .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
-                        key.view()
-                            .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
-                        value
-                            .view()
-                            .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
-                    ),
-                    visible,
+                    (ready, following, &mut transposed),
+                    |device: &mut Device, attended: &Attended<Chips>| {
+                        let heads = output.view_mut().tile::<m![Trips], 1, m![
+                            Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
+                        ]>(trip);
+                        contramap::<_, { Transport::Tdma }, (), _>(
+                            device,
+                            (attended.view(), heads),
+                        );
+                    },
                 ),
             );
-            output.relabel()
         }
-    }
-
-    /// Bidirectional attention of a head-major tile, its operands lent as a layer's context.
-    impl<'c, 'o, W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
-        Module<(
-            &Major<W, Chips>,
-            &Major<W, Chips>,
-            &Major<W, Chips>,
-            &'c mut (&'o Rotation<Chips>, &'o Visible<Chips>),
-        )> for Attention<PhantomData<Heads>, F32<BITS>>
-    {
-        type Output = Major<W, Chips>;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            (query, key, value, context): (
-                &Major<W, Chips>,
-                &Major<W, Chips>,
-                &Major<W, Chips>,
-                &'c mut (&'o Rotation<Chips>, &'o Visible<Chips>),
+        let last = Trips::SIZE - 1;
+        sweep.forward(
+            device,
+            (
+                (ready, (), &mut transposed),
+                |device: &mut Device, attended: &Attended<Chips>| {
+                    let heads = output.view_mut().tile::<m![Trips], 1, m![
+                        Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
+                    ]>(last);
+                    contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
+                },
             ),
-        ) -> Self::Output {
-            let (rotation, visible) = *context;
-            self.forward(device, (query, key, value, (rotation, visible)))
-        }
+        );
+        output
     }
 }
 
@@ -1491,8 +1387,9 @@ mod tests {
     use super::{Duo, Head, KeyCount, Queries, Rows, Span, Tokens, Visible};
     use crate::Module;
     use crate::functional::F32;
-    use crate::functional::attention::{Attention, Flash, Strategy};
+    use crate::functional::attention::{Flash, Strategy};
     use crate::functional::normalization::tests::random;
+    use crate::modules::attention::dot_product::Attention;
     use crate::primitives::hardware::layout::Single;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;

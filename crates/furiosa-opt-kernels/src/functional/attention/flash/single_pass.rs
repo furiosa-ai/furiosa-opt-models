@@ -14,8 +14,6 @@
 //! - A call names its live keys, a prefix of the spans' keys; a last span whose live keys fit its
 //!   first half takes that half alone, 32 keys a slice.
 
-use furiosa_opt_std::prelude::*;
-
 use super::{
     Agreed, AgreedTop, Attended, ChannelMajor, Cluster, Copies, Groups, Head, Key, KeyCount,
     KeyRegister, OnlineSoftmax as Softmax, Peak, Queries, Query, QuerySlices, Rows, START,
@@ -23,8 +21,6 @@ use super::{
     Weights, Whole, absorb, accumulate, average, calculate, clear, decay, keep, maximum, transpose,
 };
 use crate::Module;
-use crate::functional::F32;
-use crate::functional::attention::{Attention, Flash, Strategy};
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::direct;
 use crate::primitives::hardware::ve::{Packets, Turned};
@@ -34,6 +30,7 @@ use crate::primitives::{
 };
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
+use furiosa_opt_std::prelude::*;
 
 mod half;
 
@@ -56,7 +53,7 @@ type OnlineSoftmax<Chips, Max = Peak<Chips>> = Softmax<Max, Product<Chips>>;
 
 /// A key visibility and where its absent keys may lie, which decides how each span's values enter
 /// the sum.
-trait Visibility<Spans: AxisName, Chips: M = Chip> {
+pub(crate) trait Visibility<Spans: AxisName, Chips: M = Chip> {
     /// Whether the visible keys are a prefix, so that the live keys' count says where they end.
     const PREFIX: bool;
 
@@ -631,7 +628,8 @@ impl LoadScore {
     }
 }
 
-impl<
+/// Bidirectional attention of the live query rows in one pass over the keys `visible` admits.
+pub(crate) fn single_pass<
     R: AxisName,
     Spans: AxisName,
     Pairs: AxisName,
@@ -639,109 +637,47 @@ impl<
     Chips: M,
     V: Visibility<Spans, Chips>,
     const BITS: usize,
->
-    Module<(
-        &Queries<R, Pairs, Chips>,
-        &Tokens<Spans, Pairs, Chips>,
-        &Tokens<Spans, Pairs, Chips>,
-        (&V, &KeyCount<Spans, Chips>),
-    )>
-    for Attention<
-        std::marker::PhantomData<Heads>,
-        F32<BITS>,
-        { Strategy::Items },
-        { Flash::SinglePass },
-    >
-{
-    type Output = Queries<R, Pairs, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, (visible, spans)): (
-            &Queries<R, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            (&V, &KeyCount<Spans, Chips>),
-        ),
-    ) -> Self::Output {
-        self.forward(
-            device,
-            (Live::all().with(query), key, value, (visible, spans)),
+>(
+    device: &mut Device,
+    query: Live<&Queries<R, Pairs, Chips>, R>,
+    key: &Tokens<Spans, Pairs, Chips>,
+    value: &Tokens<Spans, Pairs, Chips>,
+    (visible, spans): (&V, &KeyCount<Spans, Chips>),
+) -> Live<Queries<R, Pairs, Chips>, R> {
+    const {
+        assert!(
+            Heads::SIZE == 2 * Pairs::SIZE,
+            "a chip attends its heads in pairs"
         )
-        .into_value()
+    };
+    let interval = query.with(());
+    let query = *query.value();
+    let mut output = HbmTensor::new();
+    if interval.rows() == 0 {
+        return interval.with(output);
     }
-}
-
-impl<
-    R: AxisName,
-    Spans: AxisName,
-    Pairs: AxisName,
-    Heads: AxisName,
-    Chips: M,
-    V: Visibility<Spans, Chips>,
-    const BITS: usize,
->
-    Module<(
-        Live<&Queries<R, Pairs, Chips>, R>,
-        &Tokens<Spans, Pairs, Chips>,
-        &Tokens<Spans, Pairs, Chips>,
-        (&V, &KeyCount<Spans, Chips>),
-    )>
-    for Attention<
-        std::marker::PhantomData<Heads>,
-        F32<BITS>,
-        { Strategy::Items },
-        { Flash::SinglePass },
-    >
-{
-    type Output = Live<Queries<R, Pairs, Chips>, R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, (visible, spans)): (
-            Live<&Queries<R, Pairs, Chips>, R>,
-            &Tokens<Spans, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            (&V, &KeyCount<Spans, Chips>),
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(
-                Heads::SIZE == 2 * Pairs::SIZE,
-                "a chip attends its heads in pairs"
-            )
-        };
-        let interval = query.with(());
-        let query = *query.value();
-        let mut output = HbmTensor::new();
-        if interval.rows() == 0 {
-            return interval.with(output);
+    let keys = spans.extent();
+    let live = (keys + Span::SIZE - 1) / Span::SIZE;
+    // The last span's live keys within its first half take the half span's geometry.
+    let short = V::PREFIX && keys - (live - 1) * Span::SIZE <= half::HalfSpan::SIZE;
+    if short {
+        Sweep::<_, _, _, _, BITS, true> {
+            key,
+            value,
+            visible,
+            live,
         }
-        let keys = spans.extent();
-        let live = (keys + Span::SIZE - 1) / Span::SIZE;
-        // The last span's live keys within its first half take the half span's geometry.
-        let short = V::PREFIX && keys - (live - 1) * Span::SIZE <= half::HalfSpan::SIZE;
-        if short {
-            Sweep::<_, _, _, _, BITS, true> {
-                key,
-                value,
-                visible,
-                live,
-            }
-            .forward(device, (query, &mut output, interval));
-        } else {
-            Sweep::<_, _, _, _, BITS, false> {
-                key,
-                value,
-                visible,
-                live,
-            }
-            .forward(device, (query, &mut output, interval));
+        .forward(device, (query, &mut output, interval));
+    } else {
+        Sweep::<_, _, _, _, BITS, false> {
+            key,
+            value,
+            visible,
+            live,
         }
-        interval.with(output)
+        .forward(device, (query, &mut output, interval));
     }
+    interval.with(output)
 }
 
 /// `held` raised to each row's scaled scores over its group's key slices in one pass; rounding

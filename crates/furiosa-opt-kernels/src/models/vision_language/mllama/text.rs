@@ -1,10 +1,10 @@
 //! Self-attention decoding interleaved with gated reads of cached image features.
 use super::{encoder, *};
 use crate::Module;
-use crate::functional::attention::Attention;
 use crate::functional::attention::table::{KeyValue, Read, Selection};
 use crate::functional::embedding::gather::RowStorage;
 use crate::modules::activation::{Silu, Tanh};
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::diffusion::gated;
 use crate::modules::elementwise::{Add, Convert, Multiply, RowScale};
 use crate::modules::feedforward::glu::Glu;

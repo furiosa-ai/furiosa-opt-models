@@ -1,8 +1,10 @@
 //! The CLIP image encoder with independently callable feature readouts.
+use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::functional::convolution::image::{Grid, Image};
 use crate::functional::shape::Sum;
 use crate::modules::activation::QuickGelu;
+use crate::modules::attention::dot_product;
 use crate::modules::elementwise::Add;
 use crate::modules::indexing::Gather;
 use crate::modules::linear::Coefficients;
@@ -13,7 +15,6 @@ use crate::modules::{attention, feedforward, language, transformer};
 use crate::primitives::hardware::layout::Single;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
-use crate::{Module, functional};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -91,7 +92,7 @@ pub type Layer<W, I, H, A> = transformer::PreNorm<Attention<W, H>, Mlp<W, I, A>,
 
 type Attention<W, H> = attention::Full<
     attention::Projection<Linear<W, W>>,
-    functional::attention::Attention<PhantomData<H>, Scalar<f32>>,
+    dot_product::Attention<PhantomData<H>, Scalar<f32>>,
     Linear<W, W>,
 >;
 

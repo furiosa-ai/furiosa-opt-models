@@ -1,166 +1,33 @@
 //! Causal grouped-query attention over contiguous prompt panels.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use crate::Module;
 use crate::functional::attention::full::paged::chunks::Cache as Panel;
 use crate::functional::attention::gqa::shard::{Local, Partial, Partition};
 use crate::functional::linear::panels::Count;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::KeyValue;
 use crate::tensor::live::{Live, Rows};
-use crate::tensor::memory::Transfer;
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 /// Additive mask for the diagonal key panel.
 pub type DiagonalMask<Placement, Query> = HbmTensor<f32, Placement, Mask<Query>>;
 
-/// Scaled dot-product attention for post-normalization, post-rotary Q/K and projected V.
-/// Each panel uses `attend_precise` with FP32 logits, softmax statistics, and partial sums.
-#[derive(DeviceSend, Transfer)]
-pub struct Causal<
+/// The shards of a causal prompt tile's keys.
+pub(crate) struct Shards<
     Placement: M,
     Query: AxisName,
     LocalKv: AxisName,
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
->(pub PhantomData<fn() -> (Placement, Query, LocalKv, Groups, Head)>);
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Clone for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Copy for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-}
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Default for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-/// All operands must share the same prefix block count; `query` supplies it.
-impl<
-    'a,
-    'm,
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
->
-    Module<(
-        &'a Live<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
-        &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'m DiagonalMask<Placement, Query>,
-    )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    type Output = Live<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, mask): (
-            &'a Live<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
-            &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'m DiagonalMask<Placement, Query>,
-        ),
-    ) -> Self::Output {
-        query.with(Self::attend(
-            device,
-            query.value().view(),
-            key.value(),
-            value.value(),
-            mask,
-            &query.with(()),
-        ))
-    }
-}
-
-/// All operands must share the same prefix block count; `query` supplies it.
-impl<
-    'a,
-    'm,
-    Placement: M,
-    Query: AxisName,
-    QHeads: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
->
-    Module<(
-        &'a Live<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
-        &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'m DiagonalMask<Placement, Query>,
-    )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    type Output = Live<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, mask): (
-            &'a Live<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
-            &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'m DiagonalMask<Placement, Query>,
-        ),
-    ) -> Self::Output {
-        const { assert!(QHeads::SIZE == LocalKv::SIZE * Groups::SIZE) };
-        let grouped = query
-            .value()
-            .view()
-            .relabel::<Placement, m![Query, LocalKv, Groups, Head]>();
-        let attended = Self::attend(
-            device,
-            grouped,
-            key.value(),
-            value.value(),
-            mask,
-            &query.with(()),
-        );
-        query.with(attended.relabel())
-    }
-}
+>(PhantomData<fn() -> (Placement, Query, LocalKv, Groups, Head)>);
 
 /// Query or attention output in token, local KV head, query group and channel order.
-type QueryRows<Placement, Query, LocalKv, Groups, Head> =
+pub(crate) type QueryRows<Placement, Query, LocalKv, Groups, Head> =
     HbmTensor<bf16, Placement, m![Query, LocalKv, Groups, Head]>;
 /// Key or value in token, local KV head and channel order.
-type KvRows<Placement, Query, LocalKv, Head> = HbmTensor<bf16, Placement, m![Query, LocalKv, Head]>;
+pub(crate) type KvRows<Placement, Query, LocalKv, Head> =
+    HbmTensor<bf16, Placement, m![Query, LocalKv, Head]>;
 
 type Tile = Rows<64>;
 type QueryTiles<Query> = m![Query / Tile];
@@ -198,7 +65,7 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
-> Partition for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+> Partition for Shards<Placement, Query, LocalKv, Groups, Head, SCALE>
 {
     type Chip = Placement;
     type Cluster = Clusters<Query>;
@@ -234,7 +101,7 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
-> Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+> Shards<Placement, Query, LocalKv, Groups, Head, SCALE>
 {
     fn load_bias(
         device: &mut Device,
@@ -305,7 +172,8 @@ impl<
         }
     }
 
-    fn attend(
+    /// Each live query panel attended over the key panels up to its own, `mask` over the last.
+    pub(crate) fn attend(
         device: &mut Device,
         query: HbmTensorView<'_, bf16, Placement, m![Query, LocalKv, Groups, Head]>,
         key: &KvRows<Placement, Query, LocalKv, Head>,
@@ -374,6 +242,8 @@ pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, Mask<Query>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
+    use crate::modules::attention::causal::Causal;
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::runtime::launch;
 

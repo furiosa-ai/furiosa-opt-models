@@ -24,8 +24,7 @@ use furiosa_opt_std::runtime::HbmBuffer;
 pub(crate) use gqa::items::Records;
 use gqa::items::{GroupTile, SINKS, Shape, Tiled};
 pub use gqa::items::{
-    Items, ItemsShape, Packing, PagedItems, ReachRows, Tiling, Waves, WideTime64, WideTime128,
-    read_items_shape,
+    Items, ItemsShape, Packing, ReachRows, Tiling, Waves, WideTime64, WideTime128, read_items_shape,
 };
 use std::io;
 use std::marker::PhantomData;
@@ -33,7 +32,7 @@ use std::marker::PhantomData;
 mod append;
 pub mod causal;
 pub mod chunks;
-mod gqa {
+pub(crate) mod gqa {
     use super::*;
     use crate::functional::embedding::gather::{Prefix, Read};
     use crate::tensor::cache::{Block, KeyValue};
@@ -172,123 +171,18 @@ pub struct Retained<'a, Reach: AxisName, Heads: AxisName, Head: AxisName> {
 }
 
 /// A launch's query rows of each (KV head, group) and the rows attention returns.
-type Rows<Reach, Heads, Groups, Head> = HbmTensor<bf16, Chip, m![Reach, Heads, Groups, Head]>;
+pub(crate) type Rows<Reach, Heads, Groups, Head> =
+    HbmTensor<bf16, Chip, m![Reach, Heads, Groups, Head]>;
 
 axes![Physical = 256, Slot = 2];
 
 /// Nothing to run once the last history is in flight.
-struct Idle;
+pub(crate) struct Idle;
 
 impl Module<&mut ()> for Idle {
     type Output = ();
 
     fn forward(&self, _: &mut Device, _: &mut ()) {}
-}
-
-/// Every live row attends its visible keys into `attended`, items over the pool, chunks also over
-/// their retained keys and values; `boundary` runs once the last history is in flight.
-impl<
-    Reach: AxisName,
-    Sequences: AxisName,
-    Heads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Scale: Copy + Into<f32>,
-    Waves: AxisName,
-    W: AxisName,
-    L: AxisName,
-    H,
-    G,
->
-    Module<(
-        &Rows<Reach, Heads, Groups, Head>,
-        &Retained<'_, Reach, Heads, Head>,
-        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-        (&H, &mut G),
-        &mut Rows<Reach, Heads, Groups, Head>,
-    )> for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
-where
-    H: for<'g> Module<&'g mut G, Output = ()>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        (query, history, work, (boundary, state), attended): (
-            &Rows<Reach, Heads, Groups, Head>,
-            &Retained<'_, Reach, Heads, Head>,
-            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-            (&H, &mut G),
-            &mut Rows<Reach, Heads, Groups, Head>,
-        ),
-    ) {
-        let attention = Scoring {
-            heads: self.heads,
-            scale: self.scale.into(),
-        };
-        attention.items(
-            &mut *context,
-            (
-                query,
-                (&work.work.items, work.shape, history.pool),
-                &mut *attended,
-                (boundary, &mut *state),
-            ),
-        );
-        // The chunks run `boundary` only when no item did.
-        let idle = (Reach::SIZE - work.items.rows()) / Reach::SIZE;
-        attention.chunks(
-            context,
-            (
-                (query, history.key, history.value),
-                (&work.work.chunks, work.chunks),
-                history.pool,
-                attended,
-                ((boundary, state), idle),
-            ),
-        );
-    }
-}
-
-/// Every live row's query attends its visible keys, as the 5-tuple form does with no boundary,
-/// into attended rows it returns.
-impl<
-    'a,
-    Reach: AxisName,
-    Sequences: AxisName,
-    Heads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Scale: Copy + Into<f32>,
-    Waves: AxisName,
-    W: AxisName,
-    L: AxisName,
->
-    Module<(
-        &Rows<Reach, Heads, Groups, Head>,
-        Retained<'a, Reach, Heads, Head>,
-        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-    )> for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
-{
-    type Output = Rows<Reach, Heads, Groups, Head>;
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        (query, history, work): (
-            &Rows<Reach, Heads, Groups, Head>,
-            Retained<'a, Reach, Heads, Head>,
-            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-        ),
-    ) -> Self::Output {
-        let mut attended = Rows::new();
-        self.forward(
-            context,
-            (query, &history, work, (&Idle, &mut ()), &mut attended),
-        );
-        attended
-    }
 }
 
 /// The rows of `R` with the items' sinks after them, as the items address them in HBM.
@@ -313,69 +207,6 @@ impl<R: AxisName> AxisName for Sinked<R> {
     const SIZE: usize = R::SIZE + SINKS;
 }
 
-/// The heads of each live row of `R`, as the catalog's projection leaves them, attend as items over
-/// the pool the layer's cache stage wrote them to.
-impl<
-    R: AxisName,
-    Sequences: AxisName,
-    Heads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Scale: Copy + Into<f32>,
-    Waves: AxisName,
-    W: AxisName,
->
-    Module<(
-        &Live<attention::Heads<R, Heads, Groups, Head>, R>,
-        Layer<&Blocks<Heads, Head>>,
-        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
-    )> for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
-{
-    type Output = Live<Attended<R, Heads, Groups, Head>, R>;
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        (query, pool, work): (
-            &Live<attention::Heads<R, Heads, Groups, Head>, R>,
-            Layer<&Blocks<Heads, Head>>,
-            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
-        ),
-    ) -> Self::Output {
-        let attention = Scoring {
-            heads: self.heads,
-            scale: self.scale.into(),
-        };
-        let mut rows = TileMajor::<R, Heads, Groups, Head>::new();
-        contramap::<_, { Transport::Tdma }, (), _>(
-            context,
-            (query.value().view(), rows.view_mut()),
-        );
-        // SAFETY: each row's group tiles in turn are item rows; the rows past `R` are the sinks,
-        // which the items only write.
-        let rows: Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head> =
-            unsafe { rows.reshape() };
-        let mut attended = Rows::<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>::new();
-        attention.items(
-            &mut *context,
-            (
-                &rows,
-                (&work.work.items, work.shape, pool),
-                &mut attended,
-                (&Idle, &mut ()),
-            ),
-        );
-        // SAFETY: the same rows, the sinks after them as padding.
-        let attended: TileMajor<R, Heads, Groups, Head> = unsafe { attended.reshape() };
-        query.with(contramap::<
-            DmTensor<_, _, _, _, _>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(context, &attended))
-    }
-}
-
 /// Multi-layer paged KV cache pool carrying a per-layer block stride.
 pub struct LayerPool<'a, Heads: AxisName, Head: AxisName, D: Scalar = bf16, Chips: M = Chip> {
     pub blocks: &'a mut Blocks<Heads, Head, crate::tensor::cache::Block, D, Chips>,
@@ -390,14 +221,9 @@ pub struct Cache<'a, Heads: AxisName, Head: AxisName, Reach: AxisName, Cap: Axis
     pub stride: usize,
 }
 
-impl<
-    'a,
-    's,
-    'q,
-    'k,
-    'v,
-    'c,
-    'w,
+/// Every live row attends its visible keys into `attended`, items over the pool, chunks also over
+/// their retained keys and values; `boundary` runs once the last history is in flight.
+pub(crate) fn attend_retained<
     Reach: AxisName,
     Sequences: AxisName,
     Heads: AxisName,
@@ -405,46 +231,92 @@ impl<
     Head: AxisName,
     Waves: AxisName,
     W: AxisName,
-    Cap: AxisName,
-    const SCALE: usize,
->
-    Module<(
-        &'a Cache<'s, Heads, Head, Reach, Cap>,
-        (
-            &'q Rows<Reach, Heads, Groups, Head>,
-            &'k HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
-            &'v HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
-        ),
-        &'c Context<'w, Sequences, Heads, Groups, Head, Waves, W, Cap>,
-        usize,
-    )> for attention::Attention<PhantomData<(Heads, Groups, Head)>, crate::functional::F32<SCALE>>
+    L: AxisName,
+    H,
+    G,
+>(
+    context: &mut Device,
+    query: &Rows<Reach, Heads, Groups, Head>,
+    history: &Retained<'_, Reach, Heads, Head>,
+    work: &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
+    (boundary, state): (&H, &mut G),
+    attended: &mut Rows<Reach, Heads, Groups, Head>,
+    scale: f32,
+) where
+    H: for<'g> Module<&'g mut G, Output = ()>,
 {
-    type Output = Rows<Reach, Heads, Groups, Head>;
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        (cache, (query, key, value), work, layer): (
-            &'a Cache<'s, Heads, Head, Reach, Cap>,
-            (
-                &'q Rows<Reach, Heads, Groups, Head>,
-                &'k HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
-                &'v HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
-            ),
-            &'c Context<'w, Sequences, Heads, Groups, Head, Waves, W, Cap>,
-            usize,
+    let attention = Scoring {
+        heads: PhantomData,
+        scale: scale,
+    };
+    attention.items(
+        &mut *context,
+        (
+            query,
+            (&work.work.items, work.shape, history.pool),
+            &mut *attended,
+            (boundary, &mut *state),
         ),
-    ) -> Self::Output {
-        let history = Retained {
-            pool: Layer {
-                blocks: cache.blocks,
-                entry: layer * cache.stride,
-            },
-            key,
-            value,
-        };
-        self.forward(context, (query, history, work))
-    }
+    );
+    // The chunks run `boundary` only when no item did.
+    let idle = (Reach::SIZE - work.items.rows()) / Reach::SIZE;
+    attention.chunks(
+        context,
+        (
+            (query, history.key, history.value),
+            (&work.work.chunks, work.chunks),
+            history.pool,
+            attended,
+            ((boundary, state), idle),
+        ),
+    );
+}
+
+/// The heads of each live row of `R`, as the catalog's projection leaves them, attend as items over
+/// the pool the layer's cache stage wrote them to.
+pub(crate) fn attend_items<
+    R: AxisName,
+    Sequences: AxisName,
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    W: AxisName,
+>(
+    context: &mut Device,
+    query: &Live<attention::Heads<R, Heads, Groups, Head>, R>,
+    pool: Layer<&Blocks<Heads, Head>>,
+    work: &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
+    scale: f32,
+) -> Live<Attended<R, Heads, Groups, Head>, R> {
+    let attention = Scoring {
+        heads: PhantomData,
+        scale: scale,
+    };
+    let mut rows = TileMajor::<R, Heads, Groups, Head>::new();
+    contramap::<_, { Transport::Tdma }, (), _>(context, (query.value().view(), rows.view_mut()));
+    // SAFETY: each row's group tiles in turn are item rows; the rows past `R` are the sinks,
+    // which the items only write.
+    let rows: Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head> =
+        unsafe { rows.reshape() };
+    let mut attended = Rows::<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>::new();
+    attention.items(
+        &mut *context,
+        (
+            &rows,
+            (&work.work.items, work.shape, pool),
+            &mut attended,
+            (&Idle, &mut ()),
+        ),
+    );
+    // SAFETY: the same rows, the sinks after them as padding.
+    let attended: TileMajor<R, Heads, Groups, Head> = unsafe { attended.reshape() };
+    query.with(contramap::<
+        DmTensor<_, _, _, _, _>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(context, &attended))
 }
 
 #[cfg(test)]
@@ -453,7 +325,8 @@ mod tests {
     use crate::functional::F32;
     use crate::functional::attention::gqa::{Cache, Pages};
     use crate::functional::attention::table::{BlockIndex, PADDING_BIAS};
-    use crate::functional::attention::{Attention, HISTORY_WAVES, Heads, Strategy, WAVES};
+    use crate::functional::attention::{HISTORY_WAVES, Heads, Strategy, WAVES};
+    use crate::modules::attention::dot_product::Attention;
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::live::Rows;
     use crate::tensor::live::tests::count;

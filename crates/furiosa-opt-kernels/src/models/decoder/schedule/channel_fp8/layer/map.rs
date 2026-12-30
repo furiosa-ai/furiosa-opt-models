@@ -4,24 +4,21 @@
 //! - [`wide`] is a tile of 128, and [`pair`] the stages of it whose slices multiply 64 rows.
 //! - [`wave`] is half of a full launch, four tiles that stay in their registers.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::super::{
     ClDown, ClInter, ClO, ClQ, DownE, DownS, Groups, Hidden, Inter16th, Inter32nd, InterHalf,
     Intermediate, MlpE, MlpS, OE, OS, QE, QS, Reach,
 };
 use crate::functional::F32;
-use crate::functional::attention;
 use crate::models::decoder::schedule::serve::SCALE;
 use crate::models::decoder::{Head, KvHeads};
+use crate::modules::attention::dot_product::Attention;
 use crate::tensor::Chip;
 use crate::tensor::quantization::{Quantization, Scaled};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 pub(super) type Codes<Dst, Scales> = Scaled<Dst, Scales, { Quantization::Fp8Channel }>;
-pub(super) type PagedAttn<C> =
-    attention::Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>;
+pub(super) type PagedAttn<C> = Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>;
 
 axes![OutGroups = 8];
 
@@ -143,12 +140,11 @@ pub(super) type InterCodes<C, R> = Rows<
 
 /// What a tile of a slice's 128 features needs.
 pub(super) mod narrow {
-    use furiosa_opt_std::prelude::*;
-
     use super::super::super::{
         ClInter, ClO, Hidden, Inter64th, InterHalf, Intermediate, OS, QWidth, Spec,
     };
     use super::*;
+    use furiosa_opt_std::prelude::*;
 
     pub(crate) type NormGain<C, R> = DmTensor<
         bf16,
@@ -254,13 +250,12 @@ pub(super) mod narrow {
 
 /// What a tile of 128 rows needs, a slice holding 256 features of a row.
 pub(super) mod wide {
-    use furiosa_opt_std::prelude::*;
-
     use super::super::super::{
         Capacity, ClDown, ClO, DownS, Hidden, Inter32nd, Inter64th, Intermediate, OS, QWidth, Spec,
     };
     pub(crate) use super::super::Rows128 as R;
     use super::*;
+    use furiosa_opt_std::prelude::*;
 
     axes![Tiles = 8];
 
@@ -351,11 +346,10 @@ pub(super) mod wide {
 
 /// The attention stage of such a tile: a slice multiplies 64 rows, for all of a head's groups.
 pub(super) mod pair {
-    use furiosa_opt_std::prelude::*;
-
     use super::super::super::{ClO, ClQ, Groups, Hidden, QWidth, Spec};
     use super::wide::{R, Tiles};
     use super::*;
+    use furiosa_opt_std::prelude::*;
 
     axes![OutPairs = 4];
 
@@ -446,14 +440,13 @@ pub(super) mod pair {
 
 /// Half of a full launch: a slice keeps 16 of its rows with all their features.
 pub(super) mod wave {
-    use furiosa_opt_std::prelude::*;
-
     use super::super::super::{
         ClInter, ClQ, Groups, Hidden, Inter16th, Inter32nd, Inter64th, InterHalf, Intermediate,
         MlpS, Reach, Spec,
     };
     use super::wide::{R, Tiles};
     use super::*;
+    use furiosa_opt_std::prelude::*;
 
     axes![Wave = 2, Quarter = 4];
 

@@ -1,11 +1,9 @@
 //! Scaled dot-product attention: each query's softmax-weighted values over the keys it sees.
 
-use crate::Module;
-use crate::functional::{F32, linear};
+use crate::functional::linear;
 use crate::primitives::hardware::layout::{RowGroups as Layout, Tile};
 use crate::tensor::Chip;
 use crate::tensor::cache::KeyValue;
-use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 #[cfg(test)]
@@ -25,102 +23,8 @@ mod softmax {
 mod strategy;
 pub mod table;
 
-/// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
-/// heads grouped over key/value heads, a decode's history attended as `STRATEGY` says.
-/// Bidirectional flash calls select their mass channels and maximum update with `FLASH`.
-#[derive(DeviceSend, Transfer)]
-pub struct Attention<
-    Heads = usize,
-    Scale = f64,
-    const STRATEGY: Strategy = { Strategy::Items },
-    const FLASH: Flash = { Flash::Standard },
-> {
-    /// Query-head geometry.
-    pub heads: Heads,
-    /// Multiplier applied to query/key scores before additive bias.
-    pub scale: Scale,
-}
-
-/// The attention a kernel compiles whole: its heads a type and its scale a compile-time FP32.
-impl<Heads, const BITS: usize, const STRATEGY: Strategy, const FLASH: Flash> Default
-    for Attention<PhantomData<Heads>, F32<BITS>, STRATEGY, FLASH>
-{
-    fn default() -> Self {
-        Self {
-            heads: PhantomData,
-            scale: F32,
-        }
-    }
-}
-
 pub(crate) type Rows<D, Count, Width, Chips = m![1]> = HbmTensor<D, Chips, m![Count, Width]>;
-type Scale = HbmTensor<f32, m![1], m![1]>;
-
-impl<
-    D: Scalar,
-    Width: AxisName,
-    KvWidth: AxisName,
-    Queries: AxisName,
-    Keys: AxisName,
-    Heads: AxisName,
-    Bias,
->
-    Module<(
-        &Rows<D, Queries, Width>,
-        &Rows<D, Keys, KvWidth>,
-        &Rows<D, Keys, KvWidth>,
-        Bias,
-    )> for Attention<PhantomData<Heads>, Scale>
-{
-    type Output = Rows<D, Queries, Width>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: (
-            &Rows<D, Queries, Width>,
-            &Rows<D, Keys, KvWidth>,
-            &Rows<D, Keys, KvWidth>,
-            Bias,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(Heads::SIZE > 0 && Width::SIZE > 0 && Width::SIZE % Heads::SIZE == 0);
-            assert!(KvWidth::SIZE > 0 && KvWidth::SIZE % (Width::SIZE / Heads::SIZE) == 0);
-            assert!(Width::SIZE % KvWidth::SIZE == 0);
-        }
-        todo!("NPU scaled dot-product attention with broadcast additive bias")
-    }
-}
-
-impl<
-    D: Scalar,
-    Width: AxisName,
-    KvWidth: AxisName,
-    Queries: AxisName,
-    Keys: AxisName,
-    Heads: AxisName,
->
-    Module<(
-        &Rows<D, Queries, Width>,
-        &Rows<D, Keys, KvWidth>,
-        &Rows<D, Keys, KvWidth>,
-    )> for Attention<PhantomData<Heads>, Scale>
-{
-    type Output = Rows<D, Queries, Width>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value): (
-            &Rows<D, Queries, Width>,
-            &Rows<D, Keys, KvWidth>,
-            &Rows<D, Keys, KvWidth>,
-        ),
-    ) -> Self::Output {
-        self.forward(device, (query, key, value, ()))
-    }
-}
+pub(crate) type Scale = HbmTensor<f32, m![1], m![1]>;
 
 /// Width constructors a model module names its attention widths with; head counts, head width
 /// and window envelope are the model's own.

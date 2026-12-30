@@ -2,8 +2,10 @@
 use super::clip;
 use super::clip::Linear;
 use super::clip::vision::{Body, Layer, Mlp, NoNorm, Norm, Patches, RowNorm};
+use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::modules::activation::NewGelu;
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Add;
 use crate::modules::indexing::Gather;
 use crate::modules::language::{self, Readout, SelectRow};
@@ -13,7 +15,6 @@ use crate::modules::vision::{self, Patch};
 use crate::primitives::hardware::layout::Single;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
-use crate::{Module, functional};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -87,7 +88,7 @@ pub type VisionHead<D, I, A> = vision::Pool<
     Linear<D, D>,
     Linear<D, D>,
     Linear<D, D>,
-    functional::attention::Attention<PhantomData<A>, Scalar<f32>>,
+    Attention<PhantomData<A>, Scalar<f32>>,
     Linear<D, D>,
     Residual<Norm<D>, Mlp<D, I, NewGelu>, Add>,
 >;

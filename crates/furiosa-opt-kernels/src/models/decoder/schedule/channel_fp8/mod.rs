@@ -3,11 +3,11 @@
 
 use crate::Module;
 use crate::functional::F32;
-use crate::functional::attention::full;
 use crate::models::decoder;
 use crate::models::decoder::schedule::serve::{Axes, Norm, SCALE};
 use crate::models::decoder::{Head, KvHeads};
 use crate::modules::activation::Silu;
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::attention::{Cached, Projection};
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
@@ -114,7 +114,7 @@ pub(crate) type Layer<C, const EPSILON: usize, X = Dram> = PreNorm<
         Rotary<Head, Head, bf16>,
         Scatter,
         Gather,
-        full::Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
+        Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
         OWeight<C, X>,
     >,
     Ffn<C, X>,

@@ -11,13 +11,13 @@ use super::{
 };
 use crate::Module;
 use crate::functional::F32;
-use crate::functional::attention::full;
 use crate::functional::linear::nvfp4::blocks::{Inputs, contract_blocks};
 use crate::functional::linear::nvfp4::tiled;
 use crate::functional::linear::restore;
 use crate::models::decoder::schedule::serve::{Axes, SCALE};
 use crate::models::decoder::{Head, KvHeads};
 use crate::modules::activation::Silu;
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::attention::{Cached, Projection};
 use crate::modules::elementwise::{Add, Multiply as ElemMul};
 use crate::modules::feedforward::glu::Glu;
@@ -204,7 +204,7 @@ pub(crate) type Layer<C, const E: usize, X = Dram> = PreNorm<
         Rotary<Head, Head, bf16>,
         Scatter,
         Gather,
-        full::Attention<PhantomData<(KvHeads, Groups<Restored<C, E>>, Head)>, F32<SCALE>>,
+        Attention<PhantomData<(KvHeads, Groups<Restored<C, E>>, Head)>, F32<SCALE>>,
         Output<C, E, X>,
     >,
     Glu<Gate<C, E, X>, Silu, Gate<C, E, X>, ElemMul, Down<C, E, X>>,

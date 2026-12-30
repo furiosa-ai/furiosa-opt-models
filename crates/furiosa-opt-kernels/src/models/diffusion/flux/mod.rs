@@ -4,11 +4,11 @@
 //!   declares `guidance_embeds`, embeds the guidance scale; a timestep-distilled one has none.
 pub use super::dit::Width;
 use crate::Module;
-use crate::functional::attention::Attention;
 use crate::functional::convolution::image;
 use crate::functional::rotary;
 use crate::functional::shape::Sum;
 use crate::modules::activation::{NewGelu, Silu};
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::diffusion::{
     AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation, gated,
 };

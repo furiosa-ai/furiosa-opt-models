@@ -2,8 +2,8 @@
 
 use super::Unpositioned;
 use crate::Module;
-use crate::functional::attention::Attention;
 use crate::modules::activation::{Gelu, Tanh};
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::{Add, Convert as Cast};
 use crate::modules::indexing::Gather;
 use crate::modules::language::Lookup;

@@ -1,14 +1,15 @@
 //! Causal decoding appends self history and either creates or reads immutable encoder memory.
 
 use super::{Embedding, Linear, Mask, Norm, Positions};
+use crate::Module;
 use crate::models::encoder::Unpositioned;
+use crate::modules::attention::dot_product;
 use crate::modules::attention::{self, relative};
 use crate::modules::elementwise::{Add, Scale};
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::{language, transformer};
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
-use crate::{Module, functional};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -105,7 +106,7 @@ type Attention<Width, KvWidth, Heads> = attention::Cached<
     Unpositioned,
     Scatter,
     Gather,
-    functional::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
+    dot_product::Attention<PhantomData<Heads>, Scalar<f32>>,
     Linear<KvWidth, Width>,
 >;
 
@@ -114,7 +115,7 @@ type CrossAttention<Width, KvWidth, Heads> = attention::Cross<
     KeyValueProjection<Width, KvWidth>,
     Scatter,
     Gather,
-    functional::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
+    dot_product::Attention<PhantomData<Heads>, Scalar<f32>>,
     Linear<KvWidth, Width>,
 >;
 

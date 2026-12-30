@@ -18,13 +18,14 @@ use super::{
     Mode, OutputS, QWidth, QueryS, Reach, Spec,
 };
 use crate::Module;
+use crate::functional::F32;
 use crate::functional::activation::elementwise::add::add_held;
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::paged;
 use crate::functional::normalization::norm_parts;
-use crate::functional::{F32, attention};
 use crate::models::decoder::schedule::serve::{HiddenHbm, Launch, SCALE};
 use crate::models::decoder::{Head, KvHeads};
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Convert;
 use crate::modules::indexing::Scatter;
 use crate::modules::rotary::Rotary;
@@ -53,7 +54,7 @@ pub(crate) enum Kind {
 
 type ResidualHbm<D> = HbmTensor<f32, Chip, m![{ Symbol<Capacity> }, { Symbol<Hidden<D>> }]>;
 
-type PagedAttn<D> = attention::Attention<PhantomData<(KvHeads, Groups<D>, Head)>, F32<SCALE>>;
+type PagedAttn<D> = Attention<PhantomData<(KvHeads, Groups<D>, Head)>, F32<SCALE>>;
 type ClRep = m![2];
 type QRowsHbm<D> =
     HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, { Symbol<Groups<D>> }, Head]>;

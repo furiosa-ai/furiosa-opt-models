@@ -6,6 +6,7 @@
 //!   shares; their fields carry Hugging Face's names, so a checkpoint loads into them by name.
 //! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
 
+use crate::Module;
 use crate::functional::F32;
 use crate::functional::attention::Strategy;
 #[doc(inline)]
@@ -14,6 +15,7 @@ pub use crate::functional::attention::full::paged::{Tiling, chunks::Masks};
 pub use crate::functional::attention::table::{BlockIndex, FIELDS};
 #[doc(inline)]
 pub use crate::functional::linear::affine::{COLUMNS, Columns};
+use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Multiply;
 #[doc(inline)]
 use crate::modules::feedforward::glu::Glu;
@@ -25,7 +27,6 @@ pub use crate::modules::lora::{RANK, Rank};
 use crate::modules::shape::Reshape;
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
-use crate::{Module, functional};
 use furiosa_opt_std::prelude::*;
 #[doc(hidden)]
 pub use schedule::launch::{
@@ -313,11 +314,8 @@ pub type NormalizedHeads<Projection, Count, Head, Norm> =
 
 /// Grouped-query attention of `Heads` key/value heads of `Head`, `Groups` query heads each, its
 /// scores multiplied by `SCALE` (FP32 bits), over the windows of history a call pages.
-pub type Attend<Heads, Groups, Head, const SCALE: usize> = functional::attention::Attention<
-    PhantomData<(Heads, Groups, Head)>,
-    F32<SCALE>,
-    { Strategy::Windows },
->;
+pub type Attend<Heads, Groups, Head, const SCALE: usize> =
+    Attention<PhantomData<(Heads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>;
 
 /// The `Activation` of the gate projection times the up projection, both of leaf `GateUp`,
 /// projected back by `Down`.
