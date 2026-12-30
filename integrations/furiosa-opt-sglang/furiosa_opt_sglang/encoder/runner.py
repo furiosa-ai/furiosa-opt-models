@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, final
 import torch
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang import checkpoint
+from furiosa_opt_sglang.checkpoint import Source
 from furiosa_opt_sglang.encoder.config import stored
 from furiosa_opt_sglang.encoder.inputs import ADAPTERS, adapter_for
 
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from sglang.srt.configs.device_config import DeviceConfig
+    from sglang.srt.configs.load_config import LoadConfig
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
@@ -89,7 +90,7 @@ def load(
     original: Callable[..., object],
     *,
     model_config: ModelConfig,
-    load_config: object,
+    load_config: LoadConfig,
     device_config: DeviceConfig,
 ) -> object:
     """Replace the framework model on encoder-only workers with a registered encoder adapter."""
@@ -100,7 +101,8 @@ def load(
             model_config=model_config, load_config=load_config, device_config=device_config
         )
     adapter = adapter_for(model_config.hf_config.architectures or ())
-    vision, audio = stored(checkpoint.locate(model_config).open())
+    source = Source.of(model_config, load_config.download_dir)
+    vision, audio = stored(source.fetch().open())
     device = engine.Device(
         engine.Placement.visible([int(device_config.gpu_id)], range(engine.Placement.PE_COUNT))
     )

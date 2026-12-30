@@ -36,7 +36,8 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.checkpoint import Location, Source
 from furiosa_opt_vllm.decoder.cache import offload
 from furiosa_opt_vllm.decoder.config import Placement, Section, quantization
 from furiosa_opt_vllm.decoder.speculative import Draft, Method
@@ -729,10 +730,10 @@ def test_refuses_an_unquantizable_checkpoint_before_its_download(
     """A Hub checkpoint whose size the engine does not quantize is refused from its config alone,
     before the plugin downloads any weight."""
 
-    def download(model: str, *_: object) -> str:
-        raise AssertionError(f"{model} downloaded for a refused quantization")
+    def fetch(source: Source) -> Location:
+        raise AssertionError(f"{source.model} downloaded for a refused quantization")
 
-    monkeypatch.setattr(checkpoint, "checkout", download)
+    monkeypatch.setattr(Source, "fetch", fetch)
     arguments = EngineArgs(
         model="Qwen/Qwen3-8B",
         revision=INVENTORY.revisions["Qwen/Qwen3-8B"],

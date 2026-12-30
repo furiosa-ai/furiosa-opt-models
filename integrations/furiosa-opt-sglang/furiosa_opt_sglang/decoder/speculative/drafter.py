@@ -6,17 +6,16 @@ or context window. A draft config with a mask token drafts the later positions i
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sglang.srt.runtime_context import get_exec, get_model, get_serving
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang import Refused, checkpoint, refusing
+from furiosa_opt_sglang import Refused, refusing
+from furiosa_opt_sglang.checkpoint import Source
 from furiosa_opt_sglang.decoder.cache import budget
 from furiosa_opt_sglang.decoder.config import CACHE_DTYPES, DRAFT_PLACEMENT_ENV, DraftPlacement
 from furiosa_opt_sglang.decoder.speculative.draft import (
@@ -30,7 +29,6 @@ from furiosa_opt_sglang.decoder.speculative.draft import (
 if TYPE_CHECKING:
     from collections.abc import Sequence, Set
 
-    from pydantic import JsonValue
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang.decoder.config import Options
@@ -90,9 +88,8 @@ class Drafter:
                 "speculative_draft_model_path",
                 "speculative_draft_model_path requires the target's token-to-id mapping",
             )
-        directory = checkpoint.checkout(path, revision)
-        config: dict[str, JsonValue] = json.loads((Path(directory) / "config.json").read_bytes())
-        location = checkpoint.Location(directory, config)
+        location = Source(path, revision, {}, model.download_dir).fetch()
+        config = location.config
         vocabulary = config.get("vocab_size")
         chips = target.model.spec.chips
         loads: Options = {

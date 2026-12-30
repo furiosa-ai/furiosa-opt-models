@@ -23,7 +23,7 @@ from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunne
 from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import checkpoint
+from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.encoder.config import stored
 from furiosa_opt_vllm.encoder.inputs import adapter_for
 
@@ -66,8 +66,8 @@ class Encoder:
             raise ValueError("the engine loads only checkpoint weights")
         model = self.vllm_config.model_config
         adapter = adapter_for(model.architectures)
-        location = checkpoint.locate(model, self.vllm_config.load_config.download_dir)
-        vision, audio = stored(location.open())
+        source = Source.of(model, self.vllm_config.load_config.download_dir)
+        vision, audio = stored(source.fetch().open())
         # Rank 0's chip holds the encoder.
         chips = [current_platform.device_id_to_physical_device_id(0)]
         device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))

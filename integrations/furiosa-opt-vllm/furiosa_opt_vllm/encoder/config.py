@@ -6,7 +6,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, TypeVar
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, checkpoint, refusing
+from furiosa_opt_vllm import Refused, refusing
+from furiosa_opt_vllm.checkpoint import Source
+from furiosa_opt_vllm.decoder.config import online_quantization
 from furiosa_opt_vllm.encoder.inputs import adapter_for
 
 if TYPE_CHECKING:
@@ -47,6 +49,7 @@ def verify(config: VllmConfig) -> None:
             "tensor_parallel_size",
             "loads the encoder-only model on one chip, which requires tensor_parallel_size=1",
         )
-    if checkpoint.online_quantization(config.model_config) is not None:
+    if online_quantization(config.model_config) is not None:
         raise Refused("quantization", "quantizes no media encoder at load")
-    _ = checkpoint.verify(config.model_config, config.load_config, "model", stored)
+    source = Source.of(config.model_config, config.load_config.download_dir)
+    _ = source.verify("model", stored)

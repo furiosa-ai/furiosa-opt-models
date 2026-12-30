@@ -563,10 +563,10 @@ def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) ->
     """Refuse under `option` the checkpoint of `model_config` if the engine cannot construct its
     decoder with `loads`, or would load as BF16 what SGLang found quantized. The config alone
     decides, so a refused checkpoint downloads no weight."""
-    from furiosa_opt_sglang.checkpoint import read_config
+    from furiosa_opt_sglang.checkpoint import Source
 
     with refusing(option):
-        _ = root(model_config)(read_config(model_config), **loads)
+        _ = root(model_config)(Source.of(model_config).stored(), **loads)
     method = model_config.quantization
     if method is not None and getattr(model_config.hf_config, "quantization_config", None) is None:
         raise Refused(

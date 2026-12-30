@@ -37,7 +37,8 @@ from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR, get_kv_connector
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.decoder import cache
 from furiosa_opt_vllm.decoder.cache.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.decoder.config import greedy, options, root
@@ -113,7 +114,7 @@ class Decoder:
         the decoder's window."""
         settings = config.model_config
         loads = options(config)
-        location = checkpoint.locate(settings, config.load_config.download_dir)
+        location = Source.of(settings, config.load_config.download_dir).fetch()
         model = root(location.open(), loads)
         window = model.spec.window
         if settings.max_model_len > window:

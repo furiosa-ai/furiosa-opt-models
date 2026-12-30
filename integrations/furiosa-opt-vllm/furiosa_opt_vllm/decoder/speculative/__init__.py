@@ -21,7 +21,8 @@ from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.decoder.config import CACHE_DTYPES, Section, shared
 from furiosa_opt_vllm.decoder.inputs import read
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
@@ -132,11 +133,8 @@ class Draft:
             memory_utilization=config.cache_config.gpu_memory_utilization,
             mask=parallel_mask(drafter) if settings.parallel_drafting else None,
         )
-        _ = checkpoint.verify(
-            draft.model,
-            load,
-            "speculative_config.model",
-            lambda stored: engine.CausalLM(stored, **draft.options),
+        _ = Source.of(draft.model, draft.download_dir).verify(
+            "speculative_config.model", lambda stored: engine.CausalLM(stored, **draft.options)
         )
         return draft
 

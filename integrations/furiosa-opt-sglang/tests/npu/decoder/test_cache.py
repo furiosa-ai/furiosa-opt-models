@@ -1,9 +1,7 @@
 """SGLang's cache hooks copy the token rows it selects to and from the engine cache."""
 
-import json
 import subprocess
 import sys
-from pathlib import Path
 
 
 def run_isolated(mode: str, checkpoint: str, timeout: int) -> None:
@@ -27,23 +25,17 @@ def test_copy_hooks_follow_the_engine_layout() -> None:
 
 
 def copy_blocks(checkpoint: str, revision: str) -> None:
-    from collections.abc import Callable
-    from typing import cast
-
-    import huggingface_hub
     import torch
     from transformers import AutoConfig
 
     import furiosa_opt_models as engine
-    from furiosa_opt_sglang.checkpoint import Location
+    from furiosa_opt_sglang.checkpoint import Source
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
     from furiosa_opt_sglang.decoder.runner import Decoder
 
-    download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
-    directory = download(checkpoint, revision=revision)
-    config = AutoConfig.from_pretrained(directory)
+    location = Source(checkpoint, revision, {}).fetch()
+    config = AutoConfig.from_pretrained(checkpoint, revision=revision)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
-    location = Location(directory, json.loads((Path(directory) / "config.json").read_bytes()))
     model = engine.CausalLM(location.open())
     decoder = Decoder.load(model, location, device, config.vocab_size, options={})
     heads, head = config.num_key_value_heads, config.head_dim
@@ -65,25 +57,19 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
 
 
 def follow_layout(checkpoint: str, revision: str) -> None:
-    from collections.abc import Callable
-    from typing import cast
-
-    import huggingface_hub
     import numpy as np
     import torch
     from transformers import AutoConfig, AutoTokenizer
 
     import furiosa_opt_models as engine
-    from furiosa_opt_sglang.checkpoint import Location
+    from furiosa_opt_sglang.checkpoint import Source
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
     from furiosa_opt_sglang.decoder.runner import Decoder
 
-    download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
-    directory = download(checkpoint, revision=revision)
-    config = AutoConfig.from_pretrained(directory)
-    tokenizer = AutoTokenizer.from_pretrained(directory)
+    location = Source(checkpoint, revision, {}).fetch()
+    config = AutoConfig.from_pretrained(checkpoint, revision=revision)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
-    location = Location(directory, json.loads((Path(directory) / "config.json").read_bytes()))
     model = engine.Decoder(location.open(), architecture="Qwen3Model")
     decoder = Decoder.load(
         model, location, device, config.vocab_size, options={"architecture": "Qwen3Model"}

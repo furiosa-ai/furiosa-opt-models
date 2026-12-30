@@ -57,7 +57,8 @@ from sglang.srt.utils.torch_memory_saver_adapter import (
 from typing_extensions import override
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang import Refused, checkpoint, refusing
+from furiosa_opt_sglang import Refused, refusing
+from furiosa_opt_sglang.checkpoint import Source
 from furiosa_opt_sglang.decoder.cache import (
     RELEASED,
     Allocator,
@@ -337,7 +338,7 @@ class Runner(ModelRunner):
             raise Refused("SGLANG_EMBEDDINGS_SPARSE_HEAD", "serves no sparse embedding head")
         # The operator's options keep the tensor degree the platform resolved to one scheduler.
         tensor = get_parallel().tp_size
-        location = checkpoint.locate(config)
+        location = Source.of(config, settings.download_dir).fetch()
         loads = options(
             config,
             tensor,

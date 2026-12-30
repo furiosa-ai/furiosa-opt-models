@@ -6,7 +6,8 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, assert_never
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.decoder.cache import block_bytes, budget, fit
 from furiosa_opt_vllm.decoder.speculative.draft import DraftRequest, DraftSession, paged_blocks
 
@@ -101,7 +102,7 @@ class Drafter:
             raise refused(
                 "speculative_config.model requires matching target and draft token-to-ID mappings"
             )
-        location = checkpoint.locate(draft.model, draft.download_dir)
+        location = Source.of(draft.model, draft.download_dir).fetch()
         options = draft.options
         # The config alone selects the stored model, so a draft model whose cache cannot follow the
         # target's is refused before a device opens or a weight is read.

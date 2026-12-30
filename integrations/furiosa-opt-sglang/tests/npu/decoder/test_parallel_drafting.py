@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 from tests.integrations.conftest import INVENTORY, REPO_ROOT, Device
@@ -42,20 +40,18 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     import furiosa_opt_models as engine
-    from furiosa_opt_sglang.checkpoint import Location, checkout
+    from furiosa_opt_sglang.checkpoint import Source
     from furiosa_opt_sglang.decoder.config import DRAFT_PLACEMENT_ENV, DraftPlacement
     from furiosa_opt_sglang.decoder.runner import Decoder
     from furiosa_opt_sglang.decoder.speculative import Decoding
     from furiosa_opt_sglang.decoder.speculative import drafter as drafting
     from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
 
-    target_directory = checkout(TARGET, INVENTORY.revisions[TARGET])
+    target_location = Source(TARGET, INVENTORY.revisions[TARGET], {}).fetch()
+    target_directory = target_location.directory
     target_config = AutoConfig.from_pretrained(target_directory)
     target_tokenizer = AutoTokenizer.from_pretrained(target_directory)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
-    target_location = Location(
-        target_directory, json.loads((Path(target_directory) / "config.json").read_bytes())
-    )
     target = Decoder.load(
         engine.CausalLM(target_location.open()),
         target_location,
@@ -69,7 +65,10 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         tokenizer_backend="auto",
     )
     model_config = SimpleNamespace(
-        trust_remote_code=False, revision=INVENTORY.revisions[TARGET], kv_cache_dtype="auto"
+        trust_remote_code=False,
+        revision=INVENTORY.revisions[TARGET],
+        kv_cache_dtype="auto",
+        download_dir=None,
     )
     options = SimpleNamespace(
         speculative_draft_model_path=DRAFT,

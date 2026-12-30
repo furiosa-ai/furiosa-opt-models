@@ -32,7 +32,8 @@ from pydantic_core import PydanticCustomError
 from vllm import envs
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.checkpoint import Source
 
 if TYPE_CHECKING:
     from vllm.config import (
@@ -373,9 +374,7 @@ DRAFT_MODEL: Final[tuple[Contract[SpeculativeConfig], ...]] = (
     ),
     Contract(
         "speculative_config.quantization",
-        lambda s: (
-            checkpoint.online_quantization(s.draft_model_config, "speculative_config.") is None
-        ),
+        lambda s: online_quantization(s.draft_model_config, "speculative_config.") is None,
         "quantizes no draft model at load",
     ),
 )
@@ -532,6 +531,20 @@ class Options(TypedDict, total=False):
     adapters: bool
 
 
+def online_quantization(model: ModelConfig, scope: str = "") -> str | None:
+    """The method vLLM's options ask a load to quantize the checkpoint of `model` by, or none; a
+    quantized checkpoint refuses one, naming the option within `scope`."""
+    if model.model_arch_config.quantization_config is None:
+        return model.quantization
+    # vLLM itself refuses a --quantization other than the checkpoint's own method.
+    if model.quantization_config is not None:
+        raise Refused(
+            f"{scope}quantization_config",
+            "quantizes no layer a quantized checkpoint leaves unquantized",
+        )
+    return None
+
+
 def quantization(config: ModelConfig) -> engine.Quantization | None:
     """The quantization vLLM's `--quantization` and `--quantization-config` ask a load of
     `config`'s BF16 checkpoint for, or none to load the checkpoint's own weights; refuses what the
@@ -542,7 +555,7 @@ def quantization(config: ModelConfig) -> engine.Quantization | None:
         kFp8StaticTensorSym,
     )
 
-    method = checkpoint.online_quantization(config)
+    method = online_quantization(config)
     if method is None:
         return None
     settings = (
@@ -640,9 +653,8 @@ def verify(config: VllmConfig) -> None:
     """Refuse the checkpoint of `config` unless the engine loads it, and LoRA settings past its
     limits: a rank above theirs, or more adapters in a batch than a call runs."""
     loads = options(config)
-    model = checkpoint.verify(
-        config.model_config, config.load_config, "model", lambda stored: root(stored, loads)
-    )
+    source = Source.of(config.model_config, config.load_config.download_dir)
+    model = source.verify("model", lambda stored: root(stored, loads))
     lora, limits = config.lora_config, model.spec.adapters
     if lora is None:
         return
