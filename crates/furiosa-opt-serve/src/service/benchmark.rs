@@ -499,27 +499,27 @@ impl BenchmarkEngineTimings {
         Self {
             scope: BenchmarkMetricsScope::ProcessGlobalDelta,
             host_sampler: histogram_delta(
-                "opt_engine_sampler_operation_duration_seconds",
+                "opt_serve_sampler_operation_duration_seconds",
                 before,
                 after,
             ),
             decoder_submission: histogram_delta(
-                "opt_engine_decoder_submission_duration_seconds",
+                "opt_serve_decoder_submission_duration_seconds",
                 before,
                 after,
             ),
             decoder_completion_wait: histogram_delta(
-                "opt_engine_decoder_completion_wait_duration_seconds",
+                "opt_serve_decoder_completion_wait_duration_seconds",
                 before,
                 after,
             ),
             decoder_launch_to_completion: histogram_delta(
-                "opt_engine_decoder_launch_to_completion_duration_seconds",
+                "opt_serve_decoder_launch_to_completion_duration_seconds",
                 before,
                 after,
             ),
             decoder_output_transfer: histogram_delta(
-                "opt_engine_decoder_output_transfer_duration_seconds",
+                "opt_serve_decoder_output_transfer_duration_seconds",
                 before,
                 after,
             ),

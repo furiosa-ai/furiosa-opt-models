@@ -14,7 +14,10 @@ use prefix::{PrefixHit, PrefixIndex};
 
 use crate::ServeError;
 use crate::request::MediaDigest;
-use furiosa_opt_models::serving::routing::{KV_CACHE_USAGE_RATIO_METRIC, kv_cache_usage_ratio};
+use furiosa_opt_models::serving::replica_load::{
+    KV_CACHE_BLOCKS_CAPACITY_METRIC, KV_CACHE_BLOCKS_RESIDENT_METRIC, KV_CACHE_USAGE_RATIO_METRIC,
+    kv_cache_usage_ratio,
+};
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SEQUENCE_LEASE_ID: AtomicU64 = AtomicU64::new(1);
@@ -39,8 +42,8 @@ fn subtract_metric_blocks(total: &AtomicU64, count: usize) {
 pub fn record_kv_cache_occupancy() {
     let capacity = KV_CACHE_CAPACITY_BLOCKS.load(Ordering::Relaxed);
     let resident = KV_CACHE_RESIDENT_BLOCKS.load(Ordering::Relaxed);
-    metrics::gauge!("opt_engine_kv_cache_blocks_capacity").set(capacity as f64);
-    metrics::gauge!("opt_engine_kv_cache_blocks_resident").set(resident as f64);
+    metrics::gauge!(KV_CACHE_BLOCKS_CAPACITY_METRIC).set(capacity as f64);
+    metrics::gauge!(KV_CACHE_BLOCKS_RESIDENT_METRIC).set(resident as f64);
     metrics::gauge!(KV_CACHE_USAGE_RATIO_METRIC)
         .set(kv_cache_usage_ratio(resident, capacity).unwrap_or(0.0));
 }
@@ -271,11 +274,11 @@ impl PagedCache {
         };
         if record {
             metrics::counter!(
-                "opt_engine_kv_cache_prefix_lookups_total",
+                "opt_serve_kv_cache_prefix_lookups_total",
                 "result" => if hit.tokens == 0 { "miss" } else { "hit" }
             )
             .increment(1);
-            metrics::counter!("opt_engine_kv_cache_prefix_hit_tokens_total")
+            metrics::counter!("opt_serve_kv_cache_prefix_hit_tokens_total")
                 .increment(u64::try_from(hit.tokens).unwrap_or(u64::MAX));
         }
         let mut by_pool = vec![Vec::new(); cache.pools.len()];
@@ -643,7 +646,7 @@ impl PagedCacheInner {
             None => false,
         };
         if evicted {
-            metrics::counter!("opt_engine_kv_cache_prefix_evictions_total").increment(1);
+            metrics::counter!("opt_serve_kv_cache_prefix_evictions_total").increment(1);
         }
         Ok(evicted)
     }
@@ -665,15 +668,15 @@ impl PagedCacheInner {
                 .allocate_request(count);
             match allocation {
                 Ok(pages) => {
-                    metrics::counter!("opt_engine_kv_cache_pages_allocated_total")
+                    metrics::counter!("opt_serve_kv_cache_pages_allocated_total")
                         .increment(u64::try_from(pages.len()).unwrap_or(u64::MAX));
                     add_metric_blocks(&KV_CACHE_RESIDENT_BLOCKS, pages.len());
                     return Ok(pages);
                 }
                 Err(error @ ServeError::Capacity(_)) => {
-                    metrics::counter!("opt_engine_kv_cache_pressure_events_total").increment(1);
+                    metrics::counter!("opt_serve_kv_cache_pressure_events_total").increment(1);
                     if !self.evict_lru_prefix()? {
-                        metrics::counter!("opt_engine_kv_cache_allocation_failures_total")
+                        metrics::counter!("opt_serve_kv_cache_allocation_failures_total")
                             .increment(1);
                         return Err(error);
                     }

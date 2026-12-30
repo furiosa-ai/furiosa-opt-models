@@ -305,18 +305,20 @@ jobs:
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
+          uv build integrations/furiosa-opt-ray --wheel --force-pep517 --out-dir products
 
-          for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang; do
+          for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang furiosa_opt_ray; do
             test -s products/"$pkg"-*.whl
           done
 
       - name: Check Python stubs against the wheel
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
-          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy pytest prometheus-client
           uv pip install --no-deps products/*.whl
 
           python -m mypy.stubtest furiosa_opt_models
+          python -m pytest integrations/furiosa-opt-ray/tests
 
       - name: Save kernels
         if: ${{ !cancelled() && steps.restore.outcome == 'success' }}

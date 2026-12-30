@@ -54,12 +54,12 @@ impl PendingDecoderStep {
             "failed"
         };
         record_decoder_phase(
-            "opt_engine_decoder_completion_wait_duration_seconds",
+            "opt_serve_decoder_completion_wait_duration_seconds",
             profile.output(),
             outcome,
             completion_started.elapsed().as_secs_f64(),
         );
-        metrics::histogram!("opt_engine_decoder_launch_to_completion_duration_seconds", "output" => decoder_output_name(profile.output()), "outcome" => outcome).record(submitted_at.elapsed().as_secs_f64());
+        metrics::histogram!("opt_serve_decoder_launch_to_completion_duration_seconds", "output" => decoder_output_name(profile.output()), "outcome" => outcome).record(submitted_at.elapsed().as_secs_f64());
         if let Err(error) = completed {
             request_cache.retire();
             return Err(DecoderStepError::FailedAfterAccept(ServeError::Device(

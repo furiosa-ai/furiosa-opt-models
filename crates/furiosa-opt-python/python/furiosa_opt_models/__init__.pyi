@@ -11,7 +11,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import checkpoint, decoder, decoder_calls, device, diffusion, encoder, host
+from . import checkpoint, decoder, decoder_calls, device, diffusion, encoder, host, serving
 
 __all__ = [
     "Adapter",
@@ -35,6 +35,7 @@ __all__ = [
     "diffusion",
     "encoder",
     "host",
+    "serving",
 ]
 
 _M = typing_extensions.TypeVar("_M", default=device.Dram)

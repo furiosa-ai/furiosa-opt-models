@@ -327,7 +327,7 @@ pub(super) async fn run_group_actor(
             let _ = ready.send(Err(failure));
         }
     }
-    crate::metrics::record_scheduler_routing_load(&model.alias, group_index, 0, 0);
+    crate::metrics::record_scheduler_replica_load(&model.alias, group_index, 0, 0);
     healthy.store(false, Ordering::Release);
     stopped.send_replace(true);
 }
@@ -492,7 +492,7 @@ async fn run_worker(
     mut commands: mpsc::Receiver<WorkerMessage>,
     healthy: &AtomicBool,
 ) {
-    record_scheduler_routing_load(&state);
+    record_scheduler_replica_load(&state);
     let mut commands_closed = false;
     loop {
         match commands.try_recv() {
@@ -629,8 +629,8 @@ async fn run_worker(
     }
 }
 
-fn record_scheduler_routing_load(state: &WorkerState) {
-    crate::metrics::record_scheduler_routing_load(
+fn record_scheduler_replica_load(state: &WorkerState) {
+    crate::metrics::record_scheduler_replica_load(
         &state.model_config.alias,
         state.group_index,
         state.scheduler.queued_len(),

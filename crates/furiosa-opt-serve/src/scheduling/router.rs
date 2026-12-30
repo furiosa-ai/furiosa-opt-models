@@ -161,7 +161,7 @@ impl DpRouter {
     }
 
     fn record_reserved_tokens(&self, group: GroupId) {
-        crate::metrics::record_reserved_routing_tokens(
+        crate::metrics::record_reserved_replica_tokens(
             &self.model,
             group.get() as usize,
             self.reservations.get(&group).copied().unwrap_or(0),

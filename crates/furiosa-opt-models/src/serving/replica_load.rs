@@ -1,13 +1,11 @@
-//! Stable per-replica load and KV-cache telemetry for external routers.
-//!
-//! Queue and request gauges describe the serving frontend's continuous-batching scheduler. The
-//! reserved-token gauge is the live token pressure held by its routing leases. KV-cache usage is a
-//! capacity ratio; prefix-hit counters are a separate signal and do not describe cache contents.
+//! Common queue, token, and KV-capacity telemetry semantics for replica selection.
 
-/// Prometheus gauge names consumed by external replica routers.
-pub const QUEUED_REQUESTS_METRIC: &str = "opt_serve_routing_queued_requests";
-pub const RUNNING_REQUESTS_METRIC: &str = "opt_serve_routing_running_requests";
-pub const RESERVED_TOKENS_METRIC: &str = "opt_serve_routing_reserved_tokens";
+/// Prometheus metric names exported by `furiosa-opt-serve`.
+pub const QUEUED_REQUESTS_METRIC: &str = "opt_serve_replica_queued_requests";
+pub const RUNNING_REQUESTS_METRIC: &str = "opt_serve_replica_running_requests";
+pub const RESERVED_TOKENS_METRIC: &str = "opt_serve_replica_reserved_tokens";
+pub const KV_CACHE_BLOCKS_CAPACITY_METRIC: &str = "opt_serve_kv_cache_blocks_capacity";
+pub const KV_CACHE_BLOCKS_RESIDENT_METRIC: &str = "opt_serve_kv_cache_blocks_resident";
 pub const KV_CACHE_USAGE_RATIO_METRIC: &str = "opt_serve_kv_cache_usage_ratio";
 
 /// Prometheus HELP text for [`QUEUED_REQUESTS_METRIC`].
@@ -18,25 +16,35 @@ pub const RUNNING_REQUESTS_HELP: &str =
     "Generation requests admitted to the continuous-batching scheduler.";
 /// Prometheus HELP text for [`RESERVED_TOKENS_METRIC`].
 pub const RESERVED_TOKENS_HELP: &str =
-    "Prompt and generated tokens currently held by live replica-routing leases.";
+    "Prompt and generated tokens currently held by live replica load leases.";
+/// Prometheus HELP text for [`KV_CACHE_BLOCKS_CAPACITY_METRIC`].
+pub const KV_CACHE_BLOCKS_CAPACITY_HELP: &str = "Total KV-cache block capacity.";
+/// Prometheus HELP text for [`KV_CACHE_BLOCKS_RESIDENT_METRIC`].
+pub const KV_CACHE_BLOCKS_RESIDENT_HELP: &str = "Resident KV-cache blocks.";
 /// Prometheus HELP text for [`KV_CACHE_USAGE_RATIO_METRIC`].
 pub const KV_CACHE_USAGE_RATIO_HELP: &str =
-    "Resident KV-cache blocks divided by total KV-cache block capacity, in the range 0 to 1.";
+    "Resident KV-cache blocks divided by total block capacity, in the range 0 to 1.";
 
-/// One replica's current scheduler and routing load.
+/// Queue and token pressure for one model and data-parallel group.
+///
+/// `reserved_tokens` is absent when a frontend does not export a token-reservation signal.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RoutingLoad {
+pub struct ReplicaLoad {
     /// Generation requests waiting for continuous-batching admission.
     pub queued_requests: u64,
     /// Generation requests admitted to the continuous-batching scheduler.
     pub running_requests: u64,
-    /// Prompt and generated tokens held by live routing leases.
-    pub reserved_tokens: u64,
+    /// Prompt and generated tokens held by active requests.
+    pub reserved_tokens: Option<u64>,
 }
 
-impl RoutingLoad {
-    /// Build a snapshot using the units documented by the corresponding metric names.
-    pub const fn new(queued_requests: u64, running_requests: u64, reserved_tokens: u64) -> Self {
+impl ReplicaLoad {
+    /// Build a load snapshot with values in the documented metric units.
+    pub const fn new(
+        queued_requests: u64,
+        running_requests: u64,
+        reserved_tokens: Option<u64>,
+    ) -> Self {
         Self {
             queued_requests,
             running_requests,
@@ -64,13 +72,13 @@ mod tests {
     }
 
     #[test]
-    fn routing_load_keeps_request_counts_and_token_pressure_distinct() {
+    fn load_keeps_request_counts_and_token_pressure_distinct() {
         assert_eq!(
-            RoutingLoad::new(2, 3, 2048),
-            RoutingLoad {
+            ReplicaLoad::new(2, 3, Some(2048)),
+            ReplicaLoad {
                 queued_requests: 2,
                 running_requests: 3,
-                reserved_tokens: 2048,
+                reserved_tokens: Some(2048),
             }
         );
     }
