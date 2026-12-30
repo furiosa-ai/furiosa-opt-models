@@ -129,10 +129,8 @@ def _round_trip(
     monkeypatch: pytest.MonkeyPatch,
     chips: tuple[int, ...],
 ) -> None:
-    from furiosa_opt_vllm.decoder import PES
-
     with ExitStack() as stack:
-        device = engine.Device(engine.Placement(chips, PES))
+        device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
         writer_page = pinned_page(device, slots=2)
         reader_page = pinned_page(device, slots=2)
         config_path = tmp_path / "mooncake.json"

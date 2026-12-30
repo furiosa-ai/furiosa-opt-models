@@ -85,10 +85,8 @@ def test_sglang_hicache_round_trips_registered_engine_pages(mooncake_master: str
 
 
 def _round_trip(mooncake_master: str, chips: tuple[int, ...]) -> None:
-    from furiosa_opt_sglang.decoder import PES
-
     with ExitStack() as stack:
-        device = engine.Device(engine.Placement(chips, PES))
+        device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
         writer_page = pinned_page(device, slots=2)
         reader_page = pinned_page(device, slots=2)
         namespace = f"mooncake-contract-{uuid4().hex}"
