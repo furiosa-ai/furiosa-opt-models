@@ -1,11 +1,6 @@
 //! Linear layers: a weight in the form a projection computes with, its optional bias, and the
 //! functions each runs over rows on chip or in HBM.
 
-pub mod joint;
-pub mod output;
-pub mod query;
-pub mod scaled;
-
 use crate::Module;
 use crate::functional::attention::gqa;
 use crate::functional::attention::output::project_dense;
@@ -33,6 +28,11 @@ use crate::tensor::{Chip, Parameter};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+pub mod joint;
+pub mod output;
+pub mod query;
+pub mod scaled;
 
 /// Projection coefficients in the device form a projection computes with.
 #[derive(Clone, DeviceSend, Transfer)]

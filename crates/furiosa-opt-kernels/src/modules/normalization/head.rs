@@ -273,21 +273,6 @@ impl<Head: AxisName, L: M, K: M, C: M, P: M, Cap: AxisName, const EPSILON: usize
     }
 }
 
-/// A head norm with its replicated gain written once in DM, where its forward reads it.
-pub(crate) fn head_pass<Head: AxisName, const EPSILON: usize>(
-    device: &mut Device,
-    norm: &Stored<Head, EPSILON>,
-) -> Staged<Head, EPSILON> {
-    HeadNorm {
-        weight: contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            norm.weight.tensor(),
-        ),
-        epsilon: F32,
-        head: PhantomData,
-    }
-}
-
 /// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
 pub struct DeferredHeadNorm<X, R: AxisName, T: AxisName, Norm> {
     rows: Live<X, R, T>,
@@ -309,5 +294,20 @@ impl<X, R: AxisName, T: AxisName, Norm> DeferredHeadNorm<X, R, T, Norm> {
 
     pub(crate) fn norm(&self) -> &Norm {
         &self.norm
+    }
+}
+
+/// A head norm with its replicated gain written once in DM, where its forward reads it.
+pub(crate) fn head_pass<Head: AxisName, const EPSILON: usize>(
+    device: &mut Device,
+    norm: &Stored<Head, EPSILON>,
+) -> Staged<Head, EPSILON> {
+    HeadNorm {
+        weight: contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+            device,
+            norm.weight.tensor(),
+        ),
+        epsilon: F32,
+        head: PhantomData,
     }
 }

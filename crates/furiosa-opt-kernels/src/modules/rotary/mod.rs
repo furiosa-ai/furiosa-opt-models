@@ -1,8 +1,5 @@
 //! Rotary position embeddings: the layers that rotate query and key heads by their positions.
 
-pub(crate) mod group;
-pub mod prefix;
-
 use crate::Module;
 use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::attention::full::heads::tiles;
@@ -24,6 +21,9 @@ use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+pub(crate) mod group;
+pub mod prefix;
 
 /// Query and key operands must share the same prefix block count; `query` supplies it.
 impl<'a, Head, QueryHeads, KvHeads, R, T, Chips, QNorm, KNorm>

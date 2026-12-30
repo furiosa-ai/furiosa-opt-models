@@ -19,82 +19,6 @@ type Indices<Chips, R> = HbmTensor<i32, Chips, m![{ Layout<R>::Lanes }]>;
 type Groups<R> = Layout<R>::Groups;
 type Write<W, R> = Layout<R>::GroupMut<m![W]>;
 
-/// The rows of `input` at `offsets`, in the order of the offsets.
-pub fn gather_storage<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>(
-    device: &mut Device,
-    input: &RowStorage<W, D, Chips>,
-    offsets: &HbmTensor<i32, Chips, m![R]>,
-) -> HbmTensor<D, Chips, m![R, W]> {
-    if const { <Groups<R> as M>::SIZE == 1 } {
-        let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, offsets));
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
-    } else {
-        let mut output = HbmTensor::new();
-        for group in 0..<Groups<R> as M>::SIZE {
-            let mut index: Indices<Chips, R> = HbmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    offsets
-                        .view()
-                        .tile::<Groups<R>, 1, m![{ Layout<R>::Selected }, { Layout<R>::Lanes }]>(
-                            group,
-                        ),
-                    index.view_mut(),
-                ),
-            );
-            let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, &index));
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    selected.view(),
-                    output.view_mut().tile::<Groups<R>, 1, Write<W, R>>(group),
-                ),
-            );
-        }
-        output
-    }
-}
-
-/// Rows of a dense table, the table's rows any mapping before its features.
-pub fn gather<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>(
-    device: &mut Device,
-    input: &HbmTensor<D, Chips, m![{ R }, W]>,
-    offsets: &HbmTensor<i32, Chips, m![C]>,
-) -> HbmTensor<D, Chips, m![C, W]> {
-    if const { <Groups<C> as M>::SIZE == 1 } {
-        let selected =
-            flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, offsets));
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
-    } else {
-        let mut output = HbmTensor::new();
-        for group in 0..<Groups<C> as M>::SIZE {
-            let mut index: Indices<Chips, C> = HbmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    offsets
-                        .view()
-                        .tile::<Groups<C>, 1, m![{ Layout<C>::Selected }, { Layout<C>::Lanes }]>(
-                            group,
-                        ),
-                    index.view_mut(),
-                ),
-            );
-            let selected =
-                flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, &index));
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    selected.view(),
-                    output.view_mut().tile::<Groups<C>, 1, Write<W, C>>(group),
-                ),
-            );
-        }
-        output
-    }
-}
-
 /// The rows of a slice, the live rows `0..len` of an `R`-row envelope.
 #[derive(DeviceSend)]
 pub struct Rows<'a, D: Scalar, W: AxisName, R: AxisName, Chips: M + 'static = Chip> {
@@ -178,6 +102,82 @@ pub struct Prefix<Read, Sparse: M, Lengths> {
     pub lengths: Lengths,
     pub offset: i32,
     pub sparse: PhantomData<Sparse>,
+}
+
+/// The rows of `input` at `offsets`, in the order of the offsets.
+pub fn gather_storage<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>(
+    device: &mut Device,
+    input: &RowStorage<W, D, Chips>,
+    offsets: &HbmTensor<i32, Chips, m![R]>,
+) -> HbmTensor<D, Chips, m![R, W]> {
+    if const { <Groups<R> as M>::SIZE == 1 } {
+        let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, offsets));
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
+    } else {
+        let mut output = HbmTensor::new();
+        for group in 0..<Groups<R> as M>::SIZE {
+            let mut index: Indices<Chips, R> = HbmTensor::new();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    offsets
+                        .view()
+                        .tile::<Groups<R>, 1, m![{ Layout<R>::Selected }, { Layout<R>::Lanes }]>(
+                            group,
+                        ),
+                    index.view_mut(),
+                ),
+            );
+            let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, &index));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    selected.view(),
+                    output.view_mut().tile::<Groups<R>, 1, Write<W, R>>(group),
+                ),
+            );
+        }
+        output
+    }
+}
+
+/// Rows of a dense table, the table's rows any mapping before its features.
+pub fn gather<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, m![{ R }, W]>,
+    offsets: &HbmTensor<i32, Chips, m![C]>,
+) -> HbmTensor<D, Chips, m![C, W]> {
+    if const { <Groups<C> as M>::SIZE == 1 } {
+        let selected =
+            flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, offsets));
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
+    } else {
+        let mut output = HbmTensor::new();
+        for group in 0..<Groups<C> as M>::SIZE {
+            let mut index: Indices<Chips, C> = HbmTensor::new();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    offsets
+                        .view()
+                        .tile::<Groups<C>, 1, m![{ Layout<C>::Selected }, { Layout<C>::Lanes }]>(
+                            group,
+                        ),
+                    index.view_mut(),
+                ),
+            );
+            let selected =
+                flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, &index));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    selected.view(),
+                    output.view_mut().tile::<Groups<C>, 1, Write<W, C>>(group),
+                ),
+            );
+        }
+        output
+    }
 }
 
 /// The blocks the read's indices name, laid out as its output.

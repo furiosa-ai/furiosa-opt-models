@@ -15,6 +15,17 @@ pub struct Partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
     Live<Hidden<R, W, N>, R, B>,
 );
 
+type Tile = Rows<32>;
+type Passes<R> = Symbol<Count<R, Tile>>;
+
+type Clusters = m![Tile / 16];
+type Slices<W> = m![Tile % 16 / 4, W / 128 # 64];
+type Elements<W> = m![Tile % 4, W % 128];
+type Time<W> = m![Tile % 4, W % 128 / 8];
+type Lanes<W> = m![W % 8];
+type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
+pub(crate) type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
+
 /// The chips' partial rows, whose sum [`add_partial`] takes with the residual.
 pub fn reduce_packed<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
     _: &mut Device,
@@ -32,17 +43,6 @@ pub fn add_partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
     let work = residual.with((residual.value(), partial.0.value()));
     residual.with(add_packed(device, &work))
 }
-
-type Tile = Rows<32>;
-type Passes<R> = Symbol<Count<R, Tile>>;
-
-type Clusters = m![Tile / 16];
-type Slices<W> = m![Tile % 16 / 4, W / 128 # 64];
-type Elements<W> = m![Tile % 4, W % 128];
-type Time<W> = m![Tile % 4, W % 128 / 8];
-type Lanes<W> = m![W % 8];
-type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
-pub(crate) type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
 
 /// FP32 all-reduce followed by a BF16 residual add, in 32-row packed tiles.
 fn add_packed<'a, R: AxisName, W: AxisName, B: AxisName, const N: usize>(

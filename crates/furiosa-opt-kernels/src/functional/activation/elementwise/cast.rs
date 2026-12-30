@@ -29,30 +29,6 @@ type Order<D, E> = Packets<
     m![{ Symbol<Flat<E>> } % ({ Symbol<layout::Packet<D>> })],
 >;
 
-/// Every element converted to `Out`, in the slices and order of the input.
-pub fn convert_rows<
-    In: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
-    X: M,
-    C: M,
-    S: M,
-    E: M + 'static,
->(
-    device: &mut Device,
-    input: &DmTensor<In, X, C, S, E>,
-) -> DmTensor<Out, X, C, S, E> {
-    const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-    // SAFETY: flattening preserves slice ownership and contiguous element order.
-    let input = unsafe { input.view().reshape::<X, C, S, m![{ Symbol<Flat<E>> }]>() };
-    let output = map(
-        device,
-        Map::<DmTensor<Out, X, C, S, m![{ Symbol<Flat<E>> }]>, Order<In, E>>::on(|x| x),
-        input,
-    );
-    // SAFETY: inverse of the local flattening above.
-    unsafe { output.reshape() }
-}
-
 /// A scalar a data-memory tile converts to `Out`; converting to itself moves nothing.
 pub(crate) trait ConvertTo<Out: Scalar>: Scalar {
     fn convert_to<Chips: M, K: M, S: M, E: M + 'static>(
@@ -86,6 +62,30 @@ impl ConvertTo<f8e4m3> for bf16 {
     ) -> DmTensor<f8e4m3, Chips, K, S, E> {
         convert(device, input)
     }
+}
+
+/// Every element converted to `Out`, in the slices and order of the input.
+pub fn convert_rows<
+    In: CommitScalar<Lane = f32> + FetchCast<f32>,
+    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
+    X: M,
+    C: M,
+    S: M,
+    E: M + 'static,
+>(
+    device: &mut Device,
+    input: &DmTensor<In, X, C, S, E>,
+) -> DmTensor<Out, X, C, S, E> {
+    const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
+    // SAFETY: flattening preserves slice ownership and contiguous element order.
+    let input = unsafe { input.view().reshape::<X, C, S, m![{ Symbol<Flat<E>> }]>() };
+    let output = map(
+        device,
+        Map::<DmTensor<Out, X, C, S, m![{ Symbol<Flat<E>> }]>, Order<In, E>>::on(|x| x),
+        input,
+    );
+    // SAFETY: inverse of the local flattening above.
+    unsafe { output.reshape() }
 }
 
 pub(crate) fn convert<In, Out, Chips: M, K: M, S: M, E: M + 'static>(

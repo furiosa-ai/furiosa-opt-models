@@ -150,26 +150,6 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>
     }
 }
 
-/// The live rows of a launch in HBM through one projection, into HBM.
-pub(crate) fn rows<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization>(
-    device: &mut Device,
-    live: Live<(), R>,
-    input: &Rows<R, I>,
-    weight: &Scaled<
-        HbmTensor<f4e2m1, Chip, m![O, I]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
-        Q,
-        (TensorScale, A),
-    >,
-) -> Rows<R, O>
-where
-    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
-{
-    let staged = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input);
-    let projected = weight.project(device, live, staged);
-    contramap::<Rows<R, O>, { Transport::Tdma }, (), _>(device, &projected)
-}
-
 impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
     Scaled<
         HbmTensor<f4e2m1, Chip, m![O, I]>,
@@ -347,6 +327,26 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
         contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), output.view_mut()));
         live.with(output)
     }
+}
+
+/// The live rows of a launch in HBM through one projection, into HBM.
+pub(crate) fn rows<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization>(
+    device: &mut Device,
+    live: Live<(), R>,
+    input: &Rows<R, I>,
+    weight: &Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        Q,
+        (TensorScale, A),
+    >,
+) -> Rows<R, O>
+where
+    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
+{
+    let staged = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input);
+    let projected = weight.project(device, live, staged);
+    contramap::<Rows<R, O>, { Transport::Tdma }, (), _>(device, &projected)
 }
 
 /// `value` in every slice's vector registers: written in one slice a cluster, then copied by the

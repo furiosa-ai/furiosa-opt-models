@@ -66,6 +66,104 @@ impl<Out: AxisName> AxisName for Produced<Out> {
 /// from 5 rows before the block's first input row, as a BF16 sum of two (`Split`).
 pub type DownBand<X = Chip> = HbmTensor<bf16, X, m![Lane, Split, Term, Reach]>;
 
+/// Banded coefficients into one channel: lane `l` weighs row `q` of the window pair by tap `q - l`;
+/// held as `T`, the HBM tensor or a borrow of it.
+pub type Band<C, X = Chip, T = HbmTensor<bf16, X, m![Lane, Term, Lag, C]>> =
+    Parameter<m![Lane, Term, Lag, C], X, T>;
+
+/// Scale an axis extent by an exact positive rational factor.
+#[derive(Clone, Debug)]
+pub struct Scale<Extent, const NUMERATOR: usize, const DENOMINATOR: usize>(PhantomData<Extent>);
+
+impl<Extent: AxisName, const N: usize, const D: usize> AxisName for Scale<Extent, N, D> {
+    const NAME: Ident = Extent::NAME;
+
+    const SIZE: usize = {
+        assert!(N > 0 && D > 0 && Extent::SIZE % D == 0);
+        Extent::SIZE / D * N
+    };
+}
+
+/// Half an even axis extent.
+pub type Half<E> = Scale<E, 1, 2>;
+
+/// Twice an axis extent.
+pub type Double<E> = Scale<E, 2, 1>;
+
+/// Row-major spatial positions of an image.
+pub type Pixels<H, W> = Grid<H, W, Single, Single>;
+
+/// Channel-first FP32 coefficients over one spatial axis: output channel, input channel, tap.
+pub type Temporal<In, Out, Tap> = HbmTensor<f32, m![1], m![Out, In, Tap]>;
+
+/// Channel-first FP32 coefficients over two spatial axes: output channel, input channel, kernel
+/// row and column.
+pub type Spatial<In, Out, Kernel> = HbmTensor<
+    f32,
+    m![1],
+    m![
+        { Symbol<linear::affine::Outputs<Out>> },
+        { Symbol<linear::affine::Inputs<In>> },
+        { Symbol<KernelRows<Kernel>> },
+        { Symbol<KernelColumns<Kernel>> }
+    ],
+>;
+
+/// Vertical position in a square convolution kernel.
+#[derive(Clone, Debug)]
+pub struct KernelRows<K>(PhantomData<K>);
+
+impl<K: AxisName> AxisName for KernelRows<K> {
+    const NAME: Ident = Ident::new("KernelRows");
+    const SIZE: usize = K::SIZE;
+}
+
+/// Horizontal position in a square convolution kernel.
+#[derive(Clone, Debug)]
+pub struct KernelColumns<K>(PhantomData<K>);
+
+impl<K: AxisName> AxisName for KernelColumns<K> {
+    const NAME: Ident = Ident::new("KernelColumns");
+    const SIZE: usize = K::SIZE;
+}
+
+type Part<In> = Symbol<Narrow<In>>;
+type Block<Out, Tap> = Symbol<Outputs<Out, Tap>>;
+type Rows<In, Out, Tap, S> = Symbol<Group<In, Out, Tap, S>>;
+type Count<D, In, Out, Tap, S> = Symbol<Slabs<D, In, Out, Tap, S>>;
+
+/// A slab's output channels: the outer digit of `Out`.
+type Slab<D, In, Out, Tap, S> = m![Out / (Out / ({ Count<D, In, Out, Tap, S> }))];
+/// A slice's output channels of one slab.
+type Within<D, In, Out, Tap, S> = m![Out % ({ Block<Out, Tap> } / ({ Count<D, In, Out, Tap, S> }))];
+/// The output block of a slab a slice computes.
+type Blocks<D, In, Out, Tap, S> = m![
+    Out % (Out / ({ Count<D, In, Out, Tap, S> })) / ({ Block<
+        Out,
+        Tap,
+    > } / ({ Count<D, In, Out, Tap, S> }))
+];
+
+/// A cluster's slices: row group, output block, input part.
+type Slices<D, In, Out, Tap, S> = m![[
+    { Symbol<S> } / ({ Rows<In, Out, Tap, S> }),
+    { Blocks<D, In, Out, Tap, S> },
+    In / ({ Part<In> })
+] # 256];
+
+/// The slices holding results: the first input part of each row group and output block.
+type Reduced<D, In, Out, Tap, S> = m![[
+    { Symbol<S> } / ({ Rows<In, Out, Tap, S> }),
+    { Blocks<D, In, Out, Tap, S> },
+    1 # (In / ({ Part<In> }))
+] # 256];
+
+type Row<In, Out, Tap, S> = m![{ Symbol<S> } % ({ Rows<In, Out, Tap, S> })];
+type Packet<In> = m![In % ({ Part<In> })];
+type Chunks<In> = m![In / ({ Part<In> })];
+type Flit<In> = m![In % ({ Part<In> }) # 16];
+type Lanes<D, In, Out, Tap, S> = m![{ Within<D, In, Out, Tap, S> } / 8];
+
 /// `y[c, t] = sum_k f[k] x[c, clamp(2t + k - 5)]` for every row of each block, the result in the
 /// output span `S`; `input` repeats its edge samples over its padding rows.
 pub(crate) fn downsample<C: AxisName, S: Doubled, X: M>(
@@ -134,11 +232,6 @@ pub(crate) fn downsample<C: AxisName, S: Doubled, X: M>(
     unsafe { filtered.reshape() }
 }
 
-/// Banded coefficients into one channel: lane `l` weighs row `q` of the window pair by tap `q - l`;
-/// held as `T`, the HBM tensor or a borrow of it.
-pub type Band<C, X = Chip, T = HbmTensor<bf16, X, m![Lane, Term, Lag, C]>> =
-    Parameter<m![Lane, Term, Lag, C], X, T>;
-
 /// `y[t] = sum_k sum_c w[k, c] x[c, t + k - 3]` for seven taps, the input channels into one;
 /// `input` holds zeros in its padding rows.
 pub(crate) fn band<C: AxisName, S: Window, X: M>(
@@ -204,62 +297,6 @@ pub(crate) fn band<C: AxisName, S: Window, X: M>(
     contramap::<HbmTensor<f32, X, m![Stereo, { Symbol<S> }]>, { Transport::Tdma }, (), _>(
         device, &samples,
     )
-}
-
-/// Scale an axis extent by an exact positive rational factor.
-#[derive(Clone, Debug)]
-pub struct Scale<Extent, const NUMERATOR: usize, const DENOMINATOR: usize>(PhantomData<Extent>);
-
-impl<Extent: AxisName, const N: usize, const D: usize> AxisName for Scale<Extent, N, D> {
-    const NAME: Ident = Extent::NAME;
-
-    const SIZE: usize = {
-        assert!(N > 0 && D > 0 && Extent::SIZE % D == 0);
-        Extent::SIZE / D * N
-    };
-}
-
-/// Half an even axis extent.
-pub type Half<E> = Scale<E, 1, 2>;
-
-/// Twice an axis extent.
-pub type Double<E> = Scale<E, 2, 1>;
-
-/// Row-major spatial positions of an image.
-pub type Pixels<H, W> = Grid<H, W, Single, Single>;
-
-/// Channel-first FP32 coefficients over one spatial axis: output channel, input channel, tap.
-pub type Temporal<In, Out, Tap> = HbmTensor<f32, m![1], m![Out, In, Tap]>;
-
-/// Channel-first FP32 coefficients over two spatial axes: output channel, input channel, kernel
-/// row and column.
-pub type Spatial<In, Out, Kernel> = HbmTensor<
-    f32,
-    m![1],
-    m![
-        { Symbol<linear::affine::Outputs<Out>> },
-        { Symbol<linear::affine::Inputs<In>> },
-        { Symbol<KernelRows<Kernel>> },
-        { Symbol<KernelColumns<Kernel>> }
-    ],
->;
-
-/// Vertical position in a square convolution kernel.
-#[derive(Clone, Debug)]
-pub struct KernelRows<K>(PhantomData<K>);
-
-impl<K: AxisName> AxisName for KernelRows<K> {
-    const NAME: Ident = Ident::new("KernelRows");
-    const SIZE: usize = K::SIZE;
-}
-
-/// Horizontal position in a square convolution kernel.
-#[derive(Clone, Debug)]
-pub struct KernelColumns<K>(PhantomData<K>);
-
-impl<K: AxisName> AxisName for KernelColumns<K> {
-    const NAME: Ident = Ident::new("KernelColumns");
-    const SIZE: usize = K::SIZE;
 }
 
 /// `y[t] = b + sum_k W_k x[t + k * dilation - pad]` in FP32, `pad = (taps - 1) * dilation / 2`,
@@ -437,43 +474,6 @@ pub(crate) fn convolve<
     }
     output
 }
-
-type Part<In> = Symbol<Narrow<In>>;
-type Block<Out, Tap> = Symbol<Outputs<Out, Tap>>;
-type Rows<In, Out, Tap, S> = Symbol<Group<In, Out, Tap, S>>;
-type Count<D, In, Out, Tap, S> = Symbol<Slabs<D, In, Out, Tap, S>>;
-
-/// A slab's output channels: the outer digit of `Out`.
-type Slab<D, In, Out, Tap, S> = m![Out / (Out / ({ Count<D, In, Out, Tap, S> }))];
-/// A slice's output channels of one slab.
-type Within<D, In, Out, Tap, S> = m![Out % ({ Block<Out, Tap> } / ({ Count<D, In, Out, Tap, S> }))];
-/// The output block of a slab a slice computes.
-type Blocks<D, In, Out, Tap, S> = m![
-    Out % (Out / ({ Count<D, In, Out, Tap, S> })) / ({ Block<
-        Out,
-        Tap,
-    > } / ({ Count<D, In, Out, Tap, S> }))
-];
-
-/// A cluster's slices: row group, output block, input part.
-type Slices<D, In, Out, Tap, S> = m![[
-    { Symbol<S> } / ({ Rows<In, Out, Tap, S> }),
-    { Blocks<D, In, Out, Tap, S> },
-    In / ({ Part<In> })
-] # 256];
-
-/// The slices holding results: the first input part of each row group and output block.
-type Reduced<D, In, Out, Tap, S> = m![[
-    { Symbol<S> } / ({ Rows<In, Out, Tap, S> }),
-    { Blocks<D, In, Out, Tap, S> },
-    1 # (In / ({ Part<In> }))
-] # 256];
-
-type Row<In, Out, Tap, S> = m![{ Symbol<S> } % ({ Rows<In, Out, Tap, S> })];
-type Packet<In> = m![In % ({ Part<In> })];
-type Chunks<In> = m![In / ({ Part<In> })];
-type Flit<In> = m![In % ({ Part<In> }) # 16];
-type Lanes<D, In, Out, Tap, S> = m![{ Within<D, In, Out, Tap, S> } / 8];
 
 #[cfg(test)]
 pub(crate) mod tests {

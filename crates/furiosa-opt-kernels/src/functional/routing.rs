@@ -44,6 +44,15 @@ const MASKED: i32 = -(1 << 30);
 const NEGATIVE: TagGuard =
     TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
+/// Every row's selections, row after row.
+#[derive(Clone, Debug)]
+pub struct Selections<R, K>(PhantomData<(R, K)>);
+
+impl<R: AxisName, K: AxisName> AxisName for Selections<R, K> {
+    const NAME: Ident = Ident::new("Selections");
+    const SIZE: usize = R::SIZE * K::SIZE;
+}
+
 /// Each row's `Selected` most likely experts and their probabilities.
 pub fn top_k<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
     device: &mut Device,
@@ -224,15 +233,6 @@ pub fn normalize<R: AxisName, K: AxisName, C: M>(
         probabilities.view(),
     );
     contramap::<Probabilities<R, K, C>, { Transport::Tdma }, (), _>(device, &normalized)
-}
-
-/// Every row's selections, row after row.
-#[derive(Clone, Debug)]
-pub struct Selections<R, K>(PhantomData<(R, K)>);
-
-impl<R: AxisName, K: AxisName> AxisName for Selections<R, K> {
-    const NAME: Ident = Ident::new("Selections");
-    const SIZE: usize = R::SIZE * K::SIZE;
 }
 
 /// Each row's selected rows, summed over the chips and weighted by their probabilities.

@@ -17,6 +17,123 @@ type Columns<W> = Packets<m![W / 1024], m![W % 4 # 8], m![W % 4]>;
 /// The same of every row.
 type RowColumns<R, W> = Packets<m![R, W / 1024], m![W % 4 # 8], m![W % 4]>;
 
+// The chips whose parts make up the rows, as an axis of the rows.
+axes![Two = 2];
+
+/// Two- or four-chip shard coordinates supported by the collective layouts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shard<const N: usize>;
+
+impl<const N: usize> AxisName for Shard<N> {
+    const NAME: Ident = Ident::new("Chips");
+
+    const SIZE: usize = {
+        assert!(N == 2 || N == 4);
+        N
+    };
+}
+
+/// One shard's equal share of a feature axis, retaining its axis name.
+pub struct Part<W, const N: usize>(PhantomData<W>);
+
+impl<W: AxisName, const N: usize> AxisName for Part<W, N> {
+    const NAME: Ident = W::NAME;
+
+    const SIZE: usize = {
+        assert!(W::SIZE.is_multiple_of(Shard::<N>::SIZE));
+        W::SIZE / Shard::<N>::SIZE
+    };
+}
+
+/// `N` chips, each with a part or a copy of its own.
+pub type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
+pub(crate) type Rows<D, const N: usize, R, W> = HbmTensor<D, ChipMap<N>, m![R, W]>;
+type ReductionSlices<W> = m![W % 1024 / 128, W % 128 / 4];
+type Local<D, Chips, W> = DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![W / 1024, W % 4]>;
+/// A chip's rows in the sum's layout: each slice one part of every row.
+pub(crate) type RowsLocal<D, Chips, R, W> =
+    DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![R, W / 1024, W % 4]>;
+
+/// The rows one pass of a sum of rows takes: the partner's rows of a pass take one 32-byte VRF
+/// packet for each row and kilofeature, at most 4 KiB.
+#[derive(Clone, Debug)]
+struct Tile<R, W>(PhantomData<(R, W)>);
+
+impl<R: AxisName, W: AxisName> AxisName for Tile<R, W> {
+    const NAME: Ident = Ident::new("SumRows");
+    const SIZE: usize = {
+        let mut rows = 4096 / (32 * (W::SIZE / 1024));
+        while !R::SIZE.is_multiple_of(rows) {
+            rows -= 1;
+        }
+        rows
+    };
+}
+
+/// The passes of a sum of rows.
+#[derive(Clone, Debug)]
+struct Tiles<R, W>(PhantomData<(R, W)>);
+
+impl<R: AxisName, W: AxisName> AxisName for Tiles<R, W> {
+    const NAME: Ident = Ident::new("SumPasses");
+    const SIZE: usize = R::SIZE / Tile::<R, W>::SIZE;
+}
+
+/// Floating-point storage supported by the chip sum.
+pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
+    /// Convert the completed f32 reduction to its output element type.
+    fn narrow<Chips: M, W: AxisName>(
+        device: &mut Device,
+        input: Local<f32, Chips, W>,
+    ) -> Local<Self, Chips, W>;
+
+    /// [`OutputScalar::narrow`] for every row of a sum of rows.
+    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
+        device: &mut Device,
+        input: RowsLocal<f32, Chips, R, W>,
+    ) -> RowsLocal<Self, Chips, R, W>;
+}
+
+impl OutputScalar for f32 {
+    fn narrow<Chips: M, W: AxisName>(
+        _: &mut Device,
+        input: Local<f32, Chips, W>,
+    ) -> Local<Self, Chips, W> {
+        input
+    }
+
+    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
+        _: &mut Device,
+        input: RowsLocal<f32, Chips, R, W>,
+    ) -> RowsLocal<Self, Chips, R, W> {
+        input
+    }
+}
+
+impl OutputScalar for bf16 {
+    fn narrow<Chips: M, W: AxisName>(
+        device: &mut Device,
+        input: Local<f32, Chips, W>,
+    ) -> Local<Self, Chips, W> {
+        map(
+            device,
+            Map::<Local<Self, Chips, W>, Columns<W>>::cast(),
+            input.view(),
+        )
+    }
+
+    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
+        device: &mut Device,
+        input: RowsLocal<f32, Chips, R, W>,
+    ) -> RowsLocal<Self, Chips, R, W> {
+        map(
+            device,
+            Map::<RowsLocal<Self, Chips, R, W>, RowColumns<R, W>>::cast(),
+            input.view(),
+        )
+    }
+}
+
 /// The sum of the chips' vectors, on every chip.
 pub(crate) fn all_reduce_vector<D: OutputScalar, W: AxisName, const N: usize>(
     device: &mut Device,
@@ -221,123 +338,6 @@ pub(crate) fn reduce_rows_round<const N: usize, R: AxisName, W: AxisName>(
         }),
         low.view(),
     )
-}
-
-// The chips whose parts make up the rows, as an axis of the rows.
-axes![Two = 2];
-
-/// Two- or four-chip shard coordinates supported by the collective layouts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Shard<const N: usize>;
-
-impl<const N: usize> AxisName for Shard<N> {
-    const NAME: Ident = Ident::new("Chips");
-
-    const SIZE: usize = {
-        assert!(N == 2 || N == 4);
-        N
-    };
-}
-
-/// One shard's equal share of a feature axis, retaining its axis name.
-pub struct Part<W, const N: usize>(PhantomData<W>);
-
-impl<W: AxisName, const N: usize> AxisName for Part<W, N> {
-    const NAME: Ident = W::NAME;
-
-    const SIZE: usize = {
-        assert!(W::SIZE.is_multiple_of(Shard::<N>::SIZE));
-        W::SIZE / Shard::<N>::SIZE
-    };
-}
-
-/// `N` chips, each with a part or a copy of its own.
-pub type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
-pub(crate) type Rows<D, const N: usize, R, W> = HbmTensor<D, ChipMap<N>, m![R, W]>;
-type ReductionSlices<W> = m![W % 1024 / 128, W % 128 / 4];
-type Local<D, Chips, W> = DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![W / 1024, W % 4]>;
-/// A chip's rows in the sum's layout: each slice one part of every row.
-pub(crate) type RowsLocal<D, Chips, R, W> =
-    DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![R, W / 1024, W % 4]>;
-
-/// The rows one pass of a sum of rows takes: the partner's rows of a pass take one 32-byte VRF
-/// packet for each row and kilofeature, at most 4 KiB.
-#[derive(Clone, Debug)]
-struct Tile<R, W>(PhantomData<(R, W)>);
-
-impl<R: AxisName, W: AxisName> AxisName for Tile<R, W> {
-    const NAME: Ident = Ident::new("SumRows");
-    const SIZE: usize = {
-        let mut rows = 4096 / (32 * (W::SIZE / 1024));
-        while !R::SIZE.is_multiple_of(rows) {
-            rows -= 1;
-        }
-        rows
-    };
-}
-
-/// The passes of a sum of rows.
-#[derive(Clone, Debug)]
-struct Tiles<R, W>(PhantomData<(R, W)>);
-
-impl<R: AxisName, W: AxisName> AxisName for Tiles<R, W> {
-    const NAME: Ident = Ident::new("SumPasses");
-    const SIZE: usize = R::SIZE / Tile::<R, W>::SIZE;
-}
-
-/// Floating-point storage supported by the chip sum.
-pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
-    /// Convert the completed f32 reduction to its output element type.
-    fn narrow<Chips: M, W: AxisName>(
-        device: &mut Device,
-        input: Local<f32, Chips, W>,
-    ) -> Local<Self, Chips, W>;
-
-    /// [`OutputScalar::narrow`] for every row of a sum of rows.
-    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
-        device: &mut Device,
-        input: RowsLocal<f32, Chips, R, W>,
-    ) -> RowsLocal<Self, Chips, R, W>;
-}
-
-impl OutputScalar for f32 {
-    fn narrow<Chips: M, W: AxisName>(
-        _: &mut Device,
-        input: Local<f32, Chips, W>,
-    ) -> Local<Self, Chips, W> {
-        input
-    }
-
-    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
-        _: &mut Device,
-        input: RowsLocal<f32, Chips, R, W>,
-    ) -> RowsLocal<Self, Chips, R, W> {
-        input
-    }
-}
-
-impl OutputScalar for bf16 {
-    fn narrow<Chips: M, W: AxisName>(
-        device: &mut Device,
-        input: Local<f32, Chips, W>,
-    ) -> Local<Self, Chips, W> {
-        map(
-            device,
-            Map::<Local<Self, Chips, W>, Columns<W>>::cast(),
-            input.view(),
-        )
-    }
-
-    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
-        device: &mut Device,
-        input: RowsLocal<f32, Chips, R, W>,
-    ) -> RowsLocal<Self, Chips, R, W> {
-        map(
-            device,
-            Map::<RowsLocal<Self, Chips, R, W>, RowColumns<R, W>>::cast(),
-            input.view(),
-        )
-    }
 }
 
 /// Rounds of an all-reduce over `chips` chips, a power of two.

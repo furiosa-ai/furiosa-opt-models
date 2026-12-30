@@ -46,6 +46,13 @@ pub type Vectors<Hidden, Rows, Chips = Chip> = DmTensor<
     ],
 >;
 
+/// A launch's tokens, its live rows and the rows their features are written in.
+pub(crate) struct Launch<'a, Hidden: AxisName, Capacity: AxisName, Chips: M + 'static = Chip> {
+    pub(crate) ids: &'a Ids<Capacity, Chips>,
+    pub(crate) count: Live<(), Capacity>,
+    pub(crate) output: &'a mut HbmTensor<bf16, Chips, Blocked<Hidden, Capacity>>,
+}
+
 /// The rows at byte `offsets`, a gather a feature tile: each gather reads its tile's view of
 /// the table at the rows' own offsets.
 pub(crate) fn gather_tiles<
@@ -121,13 +128,6 @@ pub fn gather_ids<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips:
 ) -> Vectors<Hidden, Rows, Chips> {
     let offsets = table::byte_offsets::<bf16, m![Hidden], m![Rows], Rows, _>(&mut *device, ids);
     gather_tiles(device, &offsets, weight)
-}
-
-/// A launch's tokens, its live rows and the rows their features are written in.
-pub(crate) struct Launch<'a, Hidden: AxisName, Capacity: AxisName, Chips: M + 'static = Chip> {
-    pub(crate) ids: &'a Ids<Capacity, Chips>,
-    pub(crate) count: Live<(), Capacity>,
-    pub(crate) output: &'a mut HbmTensor<bf16, Chips, Blocked<Hidden, Capacity>>,
 }
 
 /// The live rows' features: whole spans of whole rows, then blocks of feature tiles, then a last

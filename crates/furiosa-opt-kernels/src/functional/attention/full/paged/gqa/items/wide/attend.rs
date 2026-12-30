@@ -57,7 +57,7 @@ where
             let tables = &items.tables;
             let indices = &row(&tables.entries, wave);
             let read = Read {
-                pool: pool,
+                pool,
                 indices,
                 output: PhantomData,
             };

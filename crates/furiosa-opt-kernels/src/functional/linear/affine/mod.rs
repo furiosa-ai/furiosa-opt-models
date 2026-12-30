@@ -53,6 +53,15 @@ type Column<Rows> = m![Rows, Columns = 1 #{!} Columns];
 /// Each row's FP32 sum, held by every slice of both clusters.
 type Sums<Rows> = DmTensor<f32, m![1], Cluster, m![256], m![Rows, 1 # 8]>;
 
+/// Borrowed input rows and writable output rows for a runtime-sized affine projection.
+#[derive(DeviceSend)]
+pub struct Context<'a, D: Scalar, In: AxisName, Rows: AxisName> {
+    /// The live input rows of the compiled row envelope.
+    pub input: gather::Rows<'a, D, In, Rows>,
+    /// One writable FP32 row of output columns per input row.
+    pub output: HbmTensor<f32, m![1], m![Rows, Columns]>,
+}
+
 /// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
 /// is not empty, in FP32; columns past the weight rows are left as they were.
 pub fn columns<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>(
@@ -138,15 +147,6 @@ pub fn columns<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: Axi
             }
         }
     }
-}
-
-/// Borrowed input rows and writable output rows for a runtime-sized affine projection.
-#[derive(DeviceSend)]
-pub struct Context<'a, D: Scalar, In: AxisName, Rows: AxisName> {
-    /// The live input rows of the compiled row envelope.
-    pub input: gather::Rows<'a, D, In, Rows>,
-    /// One writable FP32 row of output columns per input row.
-    pub output: HbmTensor<f32, m![1], m![Rows, Columns]>,
 }
 
 #[cfg(test)]

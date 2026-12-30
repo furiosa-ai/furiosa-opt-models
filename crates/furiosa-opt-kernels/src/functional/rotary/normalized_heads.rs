@@ -28,6 +28,11 @@ impl<N: AxisName> AxisName for HeadsPerSlice<N> {
     };
 }
 
+pub(crate) type Table<R, Head, Chips> = (
+    HbmTensor<bf16, Chips, m![R, Head]>,
+    HbmTensor<bf16, Chips, m![R, Head]>,
+);
+
 /// Rotate one panel of already normalized heads without round-tripping through HBM.
 pub(crate) fn rotate_normalized_heads<Head: AxisName, Chips: M, N: AxisName, R: AxisName>(
     device: &mut Device,
@@ -122,11 +127,6 @@ where
         unsafe { output.reshape::<Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>() };
     contramap::<HbmTensor<bf16, Chips, m![R, N, Head]>, { Transport::Tdma }, (), _>(device, &output)
 }
-
-pub(crate) type Table<R, Head, Chips> = (
-    HbmTensor<bf16, Chips, m![R, Head]>,
-    HbmTensor<bf16, Chips, m![R, Head]>,
-);
 
 #[cfg(test)]
 mod tests {

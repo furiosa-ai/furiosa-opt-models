@@ -155,6 +155,498 @@ impl<Rotated: AxisName, Chips: M, Rows: AxisName> fmt::Debug for Rotation<Rotate
 pub(crate) type HeadRows<Rows, Slice, Group, Head> =
     Live<DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Group> }, Head]>, Rows>;
 
+/// Cosine and sine for adjacent feature pairs, in token order.
+pub type Phases<Rows, Head> = (
+    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
+    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
+);
+
+type Dense<Width, Rows> = HbmTensor<f32, m![1], m![Rows, Width]>;
+pub(crate) type Qkv<Width, Rows> = (Dense<Width, Rows>, Dense<Width, Rows>, Dense<Width, Rows>);
+
+/// The `R / 2` rotated pairs' frequencies in radians per position and every rotation's amplitude,
+/// positive and finite in FP32; coordinates `i` and `i + R / 2` turn at pair `i`'s.
+#[derive(Debug)]
+pub struct PairFrequencies<R> {
+    pairs: Vec<f32>,
+    amplitude: f32,
+    rotated: core::marker::PhantomData<fn() -> R>,
+}
+
+impl<R> Clone for PairFrequencies<R> {
+    fn clone(&self) -> Self {
+        Self {
+            pairs: self.pairs.clone(),
+            amplitude: self.amplitude,
+            rotated: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<R> PartialEq for PairFrequencies<R> {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.pairs, self.amplitude) == (&other.pairs, other.amplitude)
+    }
+}
+
+impl<R: AxisName> PairFrequencies<R> {
+    /// The frequencies of `pairs` at `amplitude`, rounded to FP32; another count than `R / 2`, or
+    /// a frequency or amplitude FP32 does not hold as a positive finite value, is refused.
+    pub fn new(pairs: &[f64], amplitude: f64) -> std::io::Result<Self> {
+        let held = |value: f32| value.is_normal() && value > 0.0;
+        let rounded: Vec<f32> = pairs.iter().map(|&frequency| frequency as f32).collect();
+        match pairs.len() * 2 == R::SIZE && rounded.iter().all(|&f| held(f)) {
+            true if held(amplitude as f32) => Ok(Self {
+                pairs: rounded,
+                amplitude: amplitude as f32,
+                rotated: core::marker::PhantomData,
+            }),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "rotary frequencies: found {pairs:?} at amplitude {amplitude}, compiled {} \
+                     positive finite pairs at a positive finite amplitude",
+                    R::SIZE / 2
+                ),
+            )),
+        }
+    }
+
+    /// The unscaled spectrum of base `theta` over a `Head`-wide head: pair `i` turns at
+    /// `theta^(-2i / Head)`, at amplitude one.
+    pub fn unscaled<Head: AxisName>(theta: f32) -> std::io::Result<Self> {
+        let theta = f64::from(theta);
+        let pairs: Vec<f64> = (0..R::SIZE / 2)
+            .map(|pair| theta.powf(-2.0 * pair as f64 / Head::SIZE as f64))
+            .collect();
+        Self::new(&pairs, 1.0)
+    }
+
+    /// The frequency of each pair.
+    pub fn pairs(&self) -> &[f32] {
+        &self.pairs
+    }
+
+    /// The amplitude every pair's rotation scales by.
+    pub fn amplitude(&self) -> f32 {
+        self.amplitude
+    }
+
+    /// The frequency of each of the `R` coordinates.
+    pub fn coordinates(&self) -> Vec<f32> {
+        [self.pairs.as_slice(), self.pairs.as_slice()].concat()
+    }
+}
+
+/// The rotation as a projection applies it a wave group at a time: coefficient tables gathered
+/// by position and written beside the projected heads.
+pub mod group {
+    use crate::functional::linear::query::Tile;
+    use crate::primitives::contract::Nest;
+    use crate::primitives::contramap::Transposed;
+    use crate::primitives::hardware::layout::{BroadcastClusters, BroadcastSlices};
+    use crate::primitives::hardware::ve::Packets;
+    use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
+    use crate::tensor::Chip;
+    use crate::tensor::memory::{Dram, Memory};
+    use furiosa_opt_std::prelude::*;
+    use std::marker::PhantomData;
+
+    axes![InputHalf = 2, OutputHalf = 2];
+
+    pub type Table<Position, Half> =
+        HbmTensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
+
+    pub type TableIn<Position, Half, X = Dram> =
+        <X as Memory>::Tensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
+
+    /// Each position's rotation, a [`Table`] owned or borrowed: what a gather reads.
+    pub(crate) trait Rotations {
+        type Position: AxisName;
+        type Half: AxisName;
+        fn table(&self) -> &Table<Self::Position, Self::Half>;
+    }
+
+    impl<Position: AxisName, Half: AxisName> Rotations for Table<Position, Half> {
+        type Position = Position;
+        type Half = Half;
+        fn table(&self) -> &Self {
+            self
+        }
+    }
+
+    impl<Position: AxisName, Half: AxisName> Rotations for &Table<Position, Half> {
+        type Position = Position;
+        type Half = Half;
+        fn table(&self) -> &Table<Position, Half> {
+            self
+        }
+    }
+
+    pub(crate) type Rotation<S, Half> =
+        HbmTensor<bf16, Chip, m![S, Tile, OutputHalf, InputHalf, Half]>;
+    pub(crate) type Coefficients<C, P, Half> =
+        DmTensor<bf16, Chip, C, P, m![OutputHalf, Tile % 8, InputHalf, Half]>;
+    pub(crate) type Registers<C, P, Half> =
+        TrfTensor<bf16, Chip, C, P, m![OutputHalf], m![Tile % 8, InputHalf, Half]>;
+    /// Rows of `Local` heads rotated in the slices `P` of clusters `C`, each head's halves apart.
+    pub(crate) type Rotated<C, P, Local, Half> =
+        DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, OutputHalf, Half]>;
+
+    /// A rotation's coefficients in data memory, owned or borrowed: the view [`load_rotation`] reads.
+    pub(crate) trait Coefficient {
+        type Cluster: M;
+        type Slice: M;
+        type Half: AxisName;
+        fn view(
+            &self,
+        ) -> DmTensorView<
+            '_,
+            bf16,
+            Chip,
+            Self::Cluster,
+            Self::Slice,
+            m![OutputHalf, Tile % 8, InputHalf, { Symbol<Self::Half> }],
+        >;
+    }
+
+    impl<Rotated: M, Chips: M, Half: AxisName> Coefficient for Coefficients<Rotated, Chips, Half> {
+        type Cluster = Rotated;
+        type Slice = Chips;
+        type Half = Half;
+        fn view(
+            &self,
+        ) -> DmTensorView<'_, bf16, Chip, Rotated, Chips, m![OutputHalf, Tile % 8, InputHalf, Half]>
+        {
+            self.view()
+        }
+    }
+
+    impl<C: M, P: M, Half: AxisName> Coefficient
+        for DmTensorView<'_, bf16, Chip, C, P, m![OutputHalf, Tile % 8, InputHalf, Half]>
+    {
+        type Cluster = C;
+        type Slice = P;
+        type Half = Half;
+        fn view(
+            &self,
+        ) -> DmTensorView<'_, bf16, Chip, C, P, m![OutputHalf, Tile % 8, InputHalf, Half]> {
+            self.clone()
+        }
+    }
+
+    /// Where the queries' own rotations of rows' positions lie in a table of `Position` rows, whose
+    /// second half holds them.
+    pub(crate) struct Tempered<Position>(pub(crate) PhantomData<Position>);
+
+    pub(crate) struct Gather<'a, All: AxisName, S: AxisName, Half: AxisName> {
+        pub(crate) positions: &'a HbmTensor<i32, Chip, m![All]>,
+        pub(crate) coefficients: &'a mut Rotation<S, Half>,
+        /// The slot the first tile's coefficients go to.
+        pub(crate) start: usize,
+        pub(crate) live: usize,
+    }
+
+    /// Head rows of a tile turned by the coefficients of `table` beside them.
+    pub(crate) fn turn<Head: AxisName, Half: AxisName, Local: M, C: M, P: M>(
+        context: &mut Device,
+        normalized: &DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>,
+        table: &Registers<C, P, Half>,
+    ) -> Rotated<C, P, Local, Half> {
+        const { assert!(Head::SIZE == 2 * Half::SIZE) };
+        // SAFETY: Head preserves contiguous InputHalf and Half coordinates.
+        let normalized = unsafe {
+            normalized
+                .view()
+                .reshape::<Chip, C, P, m![{ Local }, Tile % 8, InputHalf, Half]>()
+        };
+        contract(
+            context,
+            Contract::<
+                Rotated<C, P, Local, Half>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Packets<
+                        m![{ Local }, Tile % 8, Half / 32, InputHalf, Half % 32 / 16],
+                        m![Half % 16],
+                        m![Half % 16],
+                        m![{ Local }, Tile % 8, Half / 32, InputHalf],
+                        m![Half % 32],
+                    >,
+                    Packets<m![{ Local }, Tile % 8, Half / 32, InputHalf], m![Half % 32]>,
+                    Packets<m![{ Local }, Tile % 8, Half / 32], m![Half % 32]>,
+                    Packets<
+                        m![{ Local }, Tile % 8, Half / 32, OutputHalf, Half % 32 / 8],
+                        m![Half % 8],
+                    >,
+                >,
+            >::new(LaneMode::Sequential),
+            (normalized, table, ()),
+        )
+    }
+
+    /// `coefficients` filled into the register file.
+    pub(crate) fn load<F: Coefficient>(
+        device: &mut Device,
+        coefficients: &F,
+    ) -> Registers<F::Cluster, F::Slice, F::Half> {
+        contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<
+                m![OutputHalf, Tile % 8, InputHalf, { Symbol<F::Half> } / 16],
+                m![{ Symbol<F::Half> } % 16],
+            >,
+            _,
+        >(device, coefficients.view())
+    }
+
+    /// Each position moved into the second half of a table of `Position` rows.
+    pub(crate) fn temper<Position: AxisName, R: AxisName>(
+        device: &mut Device,
+        positions: &HbmTensor<i32, Chip, m![R]>,
+    ) -> HbmTensor<i32, Chip, m![R]> {
+        type Positions<R> = DmTensor<i32, Chip, BroadcastClusters, BroadcastSlices, m![R]>;
+        let positions = contramap::<Positions<R>, { Transport::Tdma }, (), _>(device, positions);
+        let shifted = map(
+            &mut *device,
+            Map::<Positions<R>, Packets<m![R / 8], m![R % 8]>>::words(|position| {
+                position.add(const { (Position::SIZE / 2) as i32 })
+            }),
+            positions.view(),
+        );
+        contramap::<HbmTensor<i32, Chip, m![R]>, { Transport::Tdma }, (), _>(device, &shifted)
+    }
+
+    /// The live rows' rotations gathered by position into `coefficients`, a tile a wave.
+    pub(crate) fn gather<
+        Head: AxisName,
+        Half: AxisName,
+        All: AxisName,
+        S: AxisName,
+        F: Rotations<Half = Half>,
+    >(
+        context: &mut Device,
+        Gather {
+            positions,
+            coefficients,
+            start: slot,
+            live,
+        }: Gather<'_, All, S, Half>,
+        rotations: &F,
+    ) {
+        const {
+            assert!(All::SIZE >= Tile::SIZE);
+            assert!(S::SIZE.is_multiple_of(All::SIZE.div_ceil(Tile::SIZE)));
+            assert!(Head::SIZE == 2 * Half::SIZE);
+        }
+        for wave in 0..live {
+            type Halves = m![Tile / (Tile / 2)];
+            type Copies = m![Tile % (Tile / 2) / 2, 1024 / Tile];
+            let (rotation, start) = (&mut *coefficients, wave * Tile::SIZE);
+            let positions = positions
+                .view()
+                .tile::<m![All], { Tile::SIZE }, m![All = { Tile::SIZE } # All]>(start);
+            // Two positions a slice fill a DMA word. SAFETY: the window's rows are the wave's,
+            // in order.
+            let positions = contramap::<
+                DmTensor<i32, Chip, Halves, Copies, m![Tile % 2]>,
+                { Transport::Tdma },
+                (),
+                _,
+            >(context, unsafe {
+                positions.reshape::<Chip, m![Tile # All]>()
+            });
+            let coefficients: DmTensor<
+                bf16,
+                Chip,
+                Halves,
+                Copies,
+                m![Tile % 2, Half, OutputHalf, InputHalf],
+            > = rotations.table().dma_gather_unscaled(&positions);
+            let coefficients: DmTensor<
+                bf16,
+                Chip,
+                Halves,
+                Copies,
+                m![Tile % 2, OutputHalf, InputHalf, Half],
+            > = contramap::<
+                DmTensor<_, _, _, _, _>,
+                { Transport::Te(Tu::Main) },
+                Transposed<
+                    Packets<
+                        m![Tile % 2, Half],
+                        m![(OutputHalf, InputHalf) # 16],
+                        m![(OutputHalf, InputHalf) # 16],
+                        m![Tile % 2, Half],
+                        m![OutputHalf, InputHalf],
+                    >,
+                    m![Tile % 2, Half / 4, OutputHalf, InputHalf],
+                    m![Half % 4],
+                >,
+                _,
+            >(context, coefficients.view());
+            contramap::<_, { Transport::Tdma }, (), _>(
+                context,
+                (
+                    coefficients.view(),
+                    rotation
+                        .view_mut()
+                        .tile::<m![S], 1, m![S = 1 #{!} S, Tile, OutputHalf, InputHalf, Half]>(
+                            slot + wave,
+                        ),
+                ),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RotaryVrf<RowTile, Width>(PhantomData<(RowTile, Width)>);
+
+impl<RowTile: M + 'static, Width: M + 'static> AxisName for RotaryVrf<RowTile, Width> {
+    const NAME: Ident = Ident::new("RotaryVrf");
+    const SIZE: usize = {
+        let mut step = RowTile::SIZE;
+        while step * Width::SIZE * 8 + 1024 > 8192 || !RowTile::SIZE.is_multiple_of(step) {
+            step /= 2;
+            assert!(step > 0, "single rotary row coefficients exceed VRF");
+        }
+        step
+    };
+}
+
+/// Row-element mapping exposing its enclosing row-tile axis for `Rotation` HBM slicing.
+pub(crate) trait RowAxis: M + 'static {
+    type Tile: AxisName;
+}
+
+impl<R: AxisName> RowAxis for Symbol<R> {
+    type Tile = R;
+}
+
+impl<L: RowAxis, F: Count + 'static> RowAxis for Modulo<L, F> {
+    type Tile = L::Tile;
+}
+
+impl<L: RowAxis, F: Count + 'static> RowAxis for Stride<L, F> {
+    type Tile = L::Tile;
+}
+
+impl<L: RowAxis, R: RowAxis> RowAxis for Pair<L, R> {
+    type Tile = L::Tile;
+}
+
+/// Padding slice axis for `m![Head / Part # 256]` cross-slice rotary layouts.
+#[derive(Clone, Debug)]
+pub struct SlicePad<Head, Part>(PhantomData<(Head, Part)>);
+
+impl<Head: AxisName, Part: Count + 'static> AxisName for SlicePad<Head, Part> {
+    const NAME: Ident = Ident::new("SlicePad");
+    const SIZE: usize = {
+        let slices = Head::SIZE / Part::SIZE;
+        assert!(slices > 0 && 256usize.is_multiple_of(slices));
+        256 / slices
+    };
+}
+
+/// Compile-time slice mapping for cross-slice `Rotary`, deriving its half-swap `SwitchConfig`.
+pub(crate) trait HeadSlice<Head: AxisName, Part: Count + 'static>: M {
+    type WithHalf: M;
+    type OutHalf: M;
+    const SLICE0: usize;
+    const SWITCH_CONFIG: SwitchConfig = SwitchConfig::Broadcast1 {
+        slice1: 2,
+        slice0: Self::SLICE0,
+    };
+}
+
+impl<Head: AxisName, Part: Count + 'static> HeadSlice<Head, Part> for Stride<Symbol<Head>, Part> {
+    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part })];
+    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part })];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE;
+}
+
+impl<Head: AxisName, Part: Count + 'static> HeadSlice<Head, Part>
+    for Padding<Stride<Symbol<Head>, Part>, Broadcast<256>>
+{
+    type WithHalf = m![
+        1 # ({ Symbol<SlicePad<Head, Part>> }),
+        Half,
+        { Symbol<Row<Head>> } / ({ Part })
+    ];
+    type OutHalf = m![
+        1 # ({ Symbol<SlicePad<Head, Part>> }),
+        OutputHalf,
+        { Symbol<Row<Head>> } / ({ Part })
+    ];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE;
+}
+
+impl<Head: AxisName, Part: Count + 'static, const N: usize> HeadSlice<Head, Part>
+    for Pair<Stride<Symbol<Head>, Part>, Broadcast<N>>
+{
+    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part }), { Broadcast<N> }];
+    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part }), { Broadcast<N> }];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE * N;
+}
+
+impl<Head: AxisName, Part: Count + 'static, Inner: AxisName> HeadSlice<Head, Part>
+    for Pair<Stride<Symbol<Head>, Part>, Symbol<Inner>>
+{
+    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part }), Inner];
+    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part }), Inner];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE * Inner::SIZE;
+}
+
+impl<Head: AxisName, Part: Count + 'static, Outer: AxisName, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Symbol<Outer>, Inner>
+{
+    type WithHalf = Pair<Symbol<Outer>, Inner::WithHalf>;
+    type OutHalf = Pair<Symbol<Outer>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, const N: usize, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Broadcast<N>, Inner>
+{
+    type WithHalf = Pair<Broadcast<N>, Inner::WithHalf>;
+    type OutHalf = Pair<Broadcast<N>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, L: M, F: Count, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Modulo<L, F>, Inner>
+{
+    type WithHalf = Pair<Modulo<L, F>, Inner::WithHalf>;
+    type OutHalf = Pair<Modulo<L, F>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, L: M, P: Count, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Padding<L, P>, Inner>
+{
+    type WithHalf = Pair<Padding<L, P>, Inner::WithHalf>;
+    type OutHalf = Pair<Padding<L, P>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, A: M, B: M, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Pair<A, B>, Inner>
+{
+    type WithHalf = Pair<Pair<A, B>, Inner::WithHalf>;
+    type OutHalf = Pair<Pair<A, B>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, A: M, B: Count, F: Count, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Stride<Modulo<A, B>, F>, Inner>
+{
+    type WithHalf = Pair<Stride<Modulo<A, B>, F>, Inner::WithHalf>;
+    type OutHalf = Pair<Stride<Modulo<A, B>, F>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
 /// Head rows of `input`, a rotation shared by every row turning the first `Rotated` features.
 pub(crate) fn rotate_rows<
     Head: AxisName,
@@ -357,353 +849,6 @@ where
     )
 }
 
-/// Cosine and sine for adjacent feature pairs, in token order.
-pub type Phases<Rows, Head> = (
-    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
-    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
-);
-
-type Dense<Width, Rows> = HbmTensor<f32, m![1], m![Rows, Width]>;
-pub(crate) type Qkv<Width, Rows> = (Dense<Width, Rows>, Dense<Width, Rows>, Dense<Width, Rows>);
-
-/// The `R / 2` rotated pairs' frequencies in radians per position and every rotation's amplitude,
-/// positive and finite in FP32; coordinates `i` and `i + R / 2` turn at pair `i`'s.
-#[derive(Debug)]
-pub struct PairFrequencies<R> {
-    pairs: Vec<f32>,
-    amplitude: f32,
-    rotated: core::marker::PhantomData<fn() -> R>,
-}
-
-impl<R> Clone for PairFrequencies<R> {
-    fn clone(&self) -> Self {
-        Self {
-            pairs: self.pairs.clone(),
-            amplitude: self.amplitude,
-            rotated: core::marker::PhantomData,
-        }
-    }
-}
-
-impl<R> PartialEq for PairFrequencies<R> {
-    fn eq(&self, other: &Self) -> bool {
-        (&self.pairs, self.amplitude) == (&other.pairs, other.amplitude)
-    }
-}
-
-impl<R: AxisName> PairFrequencies<R> {
-    /// The frequencies of `pairs` at `amplitude`, rounded to FP32; another count than `R / 2`, or
-    /// a frequency or amplitude FP32 does not hold as a positive finite value, is refused.
-    pub fn new(pairs: &[f64], amplitude: f64) -> std::io::Result<Self> {
-        let held = |value: f32| value.is_normal() && value > 0.0;
-        let rounded: Vec<f32> = pairs.iter().map(|&frequency| frequency as f32).collect();
-        match pairs.len() * 2 == R::SIZE && rounded.iter().all(|&f| held(f)) {
-            true if held(amplitude as f32) => Ok(Self {
-                pairs: rounded,
-                amplitude: amplitude as f32,
-                rotated: core::marker::PhantomData,
-            }),
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!(
-                    "rotary frequencies: found {pairs:?} at amplitude {amplitude}, compiled {} \
-                     positive finite pairs at a positive finite amplitude",
-                    R::SIZE / 2
-                ),
-            )),
-        }
-    }
-
-    /// The unscaled spectrum of base `theta` over a `Head`-wide head: pair `i` turns at
-    /// `theta^(-2i / Head)`, at amplitude one.
-    pub fn unscaled<Head: AxisName>(theta: f32) -> std::io::Result<Self> {
-        let theta = f64::from(theta);
-        let pairs: Vec<f64> = (0..R::SIZE / 2)
-            .map(|pair| theta.powf(-2.0 * pair as f64 / Head::SIZE as f64))
-            .collect();
-        Self::new(&pairs, 1.0)
-    }
-
-    /// The frequency of each pair.
-    pub fn pairs(&self) -> &[f32] {
-        &self.pairs
-    }
-
-    /// The amplitude every pair's rotation scales by.
-    pub fn amplitude(&self) -> f32 {
-        self.amplitude
-    }
-
-    /// The frequency of each of the `R` coordinates.
-    pub fn coordinates(&self) -> Vec<f32> {
-        [self.pairs.as_slice(), self.pairs.as_slice()].concat()
-    }
-}
-
-/// The rotation as a projection applies it a wave group at a time: coefficient tables gathered
-/// by position and written beside the projected heads.
-pub mod group {
-
-    use crate::functional::linear::query::Tile;
-    use crate::primitives::contract::Nest;
-    use crate::primitives::contramap::Transposed;
-    use crate::primitives::hardware::layout::{BroadcastClusters, BroadcastSlices};
-    use crate::primitives::hardware::ve::Packets;
-    use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
-    use crate::tensor::Chip;
-    use crate::tensor::memory::{Dram, Memory};
-    use furiosa_opt_std::prelude::*;
-    use std::marker::PhantomData;
-
-    axes![InputHalf = 2, OutputHalf = 2];
-
-    pub type Table<Position, Half> =
-        HbmTensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
-
-    pub type TableIn<Position, Half, X = Dram> =
-        <X as Memory>::Tensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
-
-    /// Each position's rotation, a [`Table`] owned or borrowed: what a gather reads.
-    pub(crate) trait Rotations {
-        type Position: AxisName;
-        type Half: AxisName;
-        fn table(&self) -> &Table<Self::Position, Self::Half>;
-    }
-
-    impl<Position: AxisName, Half: AxisName> Rotations for Table<Position, Half> {
-        type Position = Position;
-        type Half = Half;
-        fn table(&self) -> &Self {
-            self
-        }
-    }
-
-    impl<Position: AxisName, Half: AxisName> Rotations for &Table<Position, Half> {
-        type Position = Position;
-        type Half = Half;
-        fn table(&self) -> &Table<Position, Half> {
-            self
-        }
-    }
-
-    pub(crate) type Rotation<S, Half> =
-        HbmTensor<bf16, Chip, m![S, Tile, OutputHalf, InputHalf, Half]>;
-    pub(crate) type Coefficients<C, P, Half> =
-        DmTensor<bf16, Chip, C, P, m![OutputHalf, Tile % 8, InputHalf, Half]>;
-    pub(crate) type Registers<C, P, Half> =
-        TrfTensor<bf16, Chip, C, P, m![OutputHalf], m![Tile % 8, InputHalf, Half]>;
-    /// Rows of `Local` heads rotated in the slices `P` of clusters `C`, each head's halves apart.
-    pub(crate) type Rotated<C, P, Local, Half> =
-        DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, OutputHalf, Half]>;
-
-    /// A rotation's coefficients in data memory, owned or borrowed: the view [`load_rotation`] reads.
-    pub(crate) trait Coefficient {
-        type Cluster: M;
-        type Slice: M;
-        type Half: AxisName;
-        fn view(
-            &self,
-        ) -> DmTensorView<
-            '_,
-            bf16,
-            Chip,
-            Self::Cluster,
-            Self::Slice,
-            m![OutputHalf, Tile % 8, InputHalf, { Symbol<Self::Half> }],
-        >;
-    }
-
-    impl<Rotated: M, Chips: M, Half: AxisName> Coefficient for Coefficients<Rotated, Chips, Half> {
-        type Cluster = Rotated;
-        type Slice = Chips;
-        type Half = Half;
-        fn view(
-            &self,
-        ) -> DmTensorView<'_, bf16, Chip, Rotated, Chips, m![OutputHalf, Tile % 8, InputHalf, Half]>
-        {
-            self.view()
-        }
-    }
-
-    impl<C: M, P: M, Half: AxisName> Coefficient
-        for DmTensorView<'_, bf16, Chip, C, P, m![OutputHalf, Tile % 8, InputHalf, Half]>
-    {
-        type Cluster = C;
-        type Slice = P;
-        type Half = Half;
-        fn view(
-            &self,
-        ) -> DmTensorView<'_, bf16, Chip, C, P, m![OutputHalf, Tile % 8, InputHalf, Half]> {
-            self.clone()
-        }
-    }
-
-    /// Head rows of a tile turned by the coefficients of `table` beside them.
-    pub(crate) fn turn<Head: AxisName, Half: AxisName, Local: M, C: M, P: M>(
-        context: &mut Device,
-        normalized: &DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>,
-        table: &Registers<C, P, Half>,
-    ) -> Rotated<C, P, Local, Half> {
-        const { assert!(Head::SIZE == 2 * Half::SIZE) };
-        // SAFETY: Head preserves contiguous InputHalf and Half coordinates.
-        let normalized = unsafe {
-            normalized
-                .view()
-                .reshape::<Chip, C, P, m![{ Local }, Tile % 8, InputHalf, Half]>()
-        };
-        contract(
-            context,
-            Contract::<
-                Rotated<C, P, Local, Half>,
-                { Transport::Direct(Tu::Main) },
-                Nest<
-                    Packets<
-                        m![{ Local }, Tile % 8, Half / 32, InputHalf, Half % 32 / 16],
-                        m![Half % 16],
-                        m![Half % 16],
-                        m![{ Local }, Tile % 8, Half / 32, InputHalf],
-                        m![Half % 32],
-                    >,
-                    Packets<m![{ Local }, Tile % 8, Half / 32, InputHalf], m![Half % 32]>,
-                    Packets<m![{ Local }, Tile % 8, Half / 32], m![Half % 32]>,
-                    Packets<
-                        m![{ Local }, Tile % 8, Half / 32, OutputHalf, Half % 32 / 8],
-                        m![Half % 8],
-                    >,
-                >,
-            >::new(LaneMode::Sequential),
-            (normalized, table, ()),
-        )
-    }
-
-    /// Where the queries' own rotations of rows' positions lie in a table of `Position` rows, whose
-    /// second half holds them.
-    pub(crate) struct Tempered<Position>(pub(crate) PhantomData<Position>);
-
-    /// `coefficients` filled into the register file.
-    pub(crate) fn load<F: Coefficient>(
-        device: &mut Device,
-        coefficients: &F,
-    ) -> Registers<F::Cluster, F::Slice, F::Half> {
-        contramap::<
-            TrfTensor<_, _, _, _, _, _>,
-            { Transport::Direct(Tu::Sub) },
-            Packets<
-                m![OutputHalf, Tile % 8, InputHalf, { Symbol<F::Half> } / 16],
-                m![{ Symbol<F::Half> } % 16],
-            >,
-            _,
-        >(device, coefficients.view())
-    }
-
-    /// Each position moved into the second half of a table of `Position` rows.
-    pub(crate) fn temper<Position: AxisName, R: AxisName>(
-        device: &mut Device,
-        positions: &HbmTensor<i32, Chip, m![R]>,
-    ) -> HbmTensor<i32, Chip, m![R]> {
-        type Positions<R> = DmTensor<i32, Chip, BroadcastClusters, BroadcastSlices, m![R]>;
-        let positions = contramap::<Positions<R>, { Transport::Tdma }, (), _>(device, positions);
-        let shifted = map(
-            &mut *device,
-            Map::<Positions<R>, Packets<m![R / 8], m![R % 8]>>::words(|position| {
-                position.add(const { (Position::SIZE / 2) as i32 })
-            }),
-            positions.view(),
-        );
-        contramap::<HbmTensor<i32, Chip, m![R]>, { Transport::Tdma }, (), _>(device, &shifted)
-    }
-
-    pub(crate) struct Gather<'a, All: AxisName, S: AxisName, Half: AxisName> {
-        pub(crate) positions: &'a HbmTensor<i32, Chip, m![All]>,
-        pub(crate) coefficients: &'a mut Rotation<S, Half>,
-        /// The slot the first tile's coefficients go to.
-        pub(crate) start: usize,
-        pub(crate) live: usize,
-    }
-
-    /// The live rows' rotations gathered by position into `coefficients`, a tile a wave.
-    pub(crate) fn gather<
-        Head: AxisName,
-        Half: AxisName,
-        All: AxisName,
-        S: AxisName,
-        F: Rotations<Half = Half>,
-    >(
-        context: &mut Device,
-        Gather {
-            positions,
-            coefficients,
-            start: slot,
-            live,
-        }: Gather<'_, All, S, Half>,
-        rotations: &F,
-    ) {
-        const {
-            assert!(All::SIZE >= Tile::SIZE);
-            assert!(S::SIZE.is_multiple_of(All::SIZE.div_ceil(Tile::SIZE)));
-            assert!(Head::SIZE == 2 * Half::SIZE);
-        }
-        for wave in 0..live {
-            type Halves = m![Tile / (Tile / 2)];
-            type Copies = m![Tile % (Tile / 2) / 2, 1024 / Tile];
-            let (rotation, start) = (&mut *coefficients, wave * Tile::SIZE);
-            let positions = positions
-                .view()
-                .tile::<m![All], { Tile::SIZE }, m![All = { Tile::SIZE } # All]>(start);
-            // Two positions a slice fill a DMA word. SAFETY: the window's rows are the wave's,
-            // in order.
-            let positions = contramap::<
-                DmTensor<i32, Chip, Halves, Copies, m![Tile % 2]>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(context, unsafe {
-                positions.reshape::<Chip, m![Tile # All]>()
-            });
-            let coefficients: DmTensor<
-                bf16,
-                Chip,
-                Halves,
-                Copies,
-                m![Tile % 2, Half, OutputHalf, InputHalf],
-            > = rotations.table().dma_gather_unscaled(&positions);
-            let coefficients: DmTensor<
-                bf16,
-                Chip,
-                Halves,
-                Copies,
-                m![Tile % 2, OutputHalf, InputHalf, Half],
-            > = contramap::<
-                DmTensor<_, _, _, _, _>,
-                { Transport::Te(Tu::Main) },
-                Transposed<
-                    Packets<
-                        m![Tile % 2, Half],
-                        m![(OutputHalf, InputHalf) # 16],
-                        m![(OutputHalf, InputHalf) # 16],
-                        m![Tile % 2, Half],
-                        m![OutputHalf, InputHalf],
-                    >,
-                    m![Tile % 2, Half / 4, OutputHalf, InputHalf],
-                    m![Half % 4],
-                >,
-                _,
-            >(context, coefficients.view());
-            contramap::<_, { Transport::Tdma }, (), _>(
-                context,
-                (
-                    coefficients.view(),
-                    rotation
-                        .view_mut()
-                        .tile::<m![S], 1, m![S = 1 #{!} S, Tile, OutputHalf, InputHalf, Half]>(
-                            slot + wave,
-                        ),
-                ),
-            );
-        }
-    }
-}
-
 /// Each live row's queries times the FP32 temperature of its own position, rounded to BF16 once;
 /// the keys, and so the cache, keep their values.
 pub fn scale_live_queries<Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>(
@@ -755,152 +900,6 @@ pub fn scale_live_queries<Head: AxisName, Rows: AxisName, Slice: M, Query: AxisN
     }
     let value = scaled.relabel();
     (query.with(value), key)
-}
-
-#[derive(Clone, Debug)]
-struct RotaryVrf<RowTile, Width>(PhantomData<(RowTile, Width)>);
-
-impl<RowTile: M + 'static, Width: M + 'static> AxisName for RotaryVrf<RowTile, Width> {
-    const NAME: Ident = Ident::new("RotaryVrf");
-    const SIZE: usize = {
-        let mut step = RowTile::SIZE;
-        while step * Width::SIZE * 8 + 1024 > 8192 || !RowTile::SIZE.is_multiple_of(step) {
-            step /= 2;
-            assert!(step > 0, "single rotary row coefficients exceed VRF");
-        }
-        step
-    };
-}
-
-/// Row-element mapping exposing its enclosing row-tile axis for `Rotation` HBM slicing.
-pub(crate) trait RowAxis: M + 'static {
-    type Tile: AxisName;
-}
-
-impl<R: AxisName> RowAxis for Symbol<R> {
-    type Tile = R;
-}
-
-impl<L: RowAxis, F: Count + 'static> RowAxis for Modulo<L, F> {
-    type Tile = L::Tile;
-}
-
-impl<L: RowAxis, F: Count + 'static> RowAxis for Stride<L, F> {
-    type Tile = L::Tile;
-}
-
-impl<L: RowAxis, R: RowAxis> RowAxis for Pair<L, R> {
-    type Tile = L::Tile;
-}
-
-/// Padding slice axis for `m![Head / Part # 256]` cross-slice rotary layouts.
-#[derive(Clone, Debug)]
-pub struct SlicePad<Head, Part>(PhantomData<(Head, Part)>);
-
-impl<Head: AxisName, Part: Count + 'static> AxisName for SlicePad<Head, Part> {
-    const NAME: Ident = Ident::new("SlicePad");
-    const SIZE: usize = {
-        let slices = Head::SIZE / Part::SIZE;
-        assert!(slices > 0 && 256usize.is_multiple_of(slices));
-        256 / slices
-    };
-}
-
-/// Compile-time slice mapping for cross-slice `Rotary`, deriving its half-swap `SwitchConfig`.
-pub(crate) trait HeadSlice<Head: AxisName, Part: Count + 'static>: M {
-    type WithHalf: M;
-    type OutHalf: M;
-    const SLICE0: usize;
-    const SWITCH_CONFIG: SwitchConfig = SwitchConfig::Broadcast1 {
-        slice1: 2,
-        slice0: Self::SLICE0,
-    };
-}
-
-impl<Head: AxisName, Part: Count + 'static> HeadSlice<Head, Part> for Stride<Symbol<Head>, Part> {
-    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part })];
-    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part })];
-    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE;
-}
-
-impl<Head: AxisName, Part: Count + 'static> HeadSlice<Head, Part>
-    for Padding<Stride<Symbol<Head>, Part>, Broadcast<256>>
-{
-    type WithHalf = m![
-        1 # ({ Symbol<SlicePad<Head, Part>> }),
-        Half,
-        { Symbol<Row<Head>> } / ({ Part })
-    ];
-    type OutHalf = m![
-        1 # ({ Symbol<SlicePad<Head, Part>> }),
-        OutputHalf,
-        { Symbol<Row<Head>> } / ({ Part })
-    ];
-    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE;
-}
-
-impl<Head: AxisName, Part: Count + 'static, const N: usize> HeadSlice<Head, Part>
-    for Pair<Stride<Symbol<Head>, Part>, Broadcast<N>>
-{
-    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part }), { Broadcast<N> }];
-    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part }), { Broadcast<N> }];
-    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE * N;
-}
-
-impl<Head: AxisName, Part: Count + 'static, Inner: AxisName> HeadSlice<Head, Part>
-    for Pair<Stride<Symbol<Head>, Part>, Symbol<Inner>>
-{
-    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part }), Inner];
-    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part }), Inner];
-    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE * Inner::SIZE;
-}
-
-impl<Head: AxisName, Part: Count + 'static, Outer: AxisName, Inner: HeadSlice<Head, Part>>
-    HeadSlice<Head, Part> for Pair<Symbol<Outer>, Inner>
-{
-    type WithHalf = Pair<Symbol<Outer>, Inner::WithHalf>;
-    type OutHalf = Pair<Symbol<Outer>, Inner::OutHalf>;
-    const SLICE0: usize = Inner::SLICE0;
-}
-
-impl<Head: AxisName, Part: Count + 'static, const N: usize, Inner: HeadSlice<Head, Part>>
-    HeadSlice<Head, Part> for Pair<Broadcast<N>, Inner>
-{
-    type WithHalf = Pair<Broadcast<N>, Inner::WithHalf>;
-    type OutHalf = Pair<Broadcast<N>, Inner::OutHalf>;
-    const SLICE0: usize = Inner::SLICE0;
-}
-
-impl<Head: AxisName, Part: Count + 'static, L: M, F: Count, Inner: HeadSlice<Head, Part>>
-    HeadSlice<Head, Part> for Pair<Modulo<L, F>, Inner>
-{
-    type WithHalf = Pair<Modulo<L, F>, Inner::WithHalf>;
-    type OutHalf = Pair<Modulo<L, F>, Inner::OutHalf>;
-    const SLICE0: usize = Inner::SLICE0;
-}
-
-impl<Head: AxisName, Part: Count + 'static, L: M, P: Count, Inner: HeadSlice<Head, Part>>
-    HeadSlice<Head, Part> for Pair<Padding<L, P>, Inner>
-{
-    type WithHalf = Pair<Padding<L, P>, Inner::WithHalf>;
-    type OutHalf = Pair<Padding<L, P>, Inner::OutHalf>;
-    const SLICE0: usize = Inner::SLICE0;
-}
-
-impl<Head: AxisName, Part: Count + 'static, A: M, B: M, Inner: HeadSlice<Head, Part>>
-    HeadSlice<Head, Part> for Pair<Pair<A, B>, Inner>
-{
-    type WithHalf = Pair<Pair<A, B>, Inner::WithHalf>;
-    type OutHalf = Pair<Pair<A, B>, Inner::OutHalf>;
-    const SLICE0: usize = Inner::SLICE0;
-}
-
-impl<Head: AxisName, Part: Count + 'static, A: M, B: Count, F: Count, Inner: HeadSlice<Head, Part>>
-    HeadSlice<Head, Part> for Pair<Stride<Modulo<A, B>, F>, Inner>
-{
-    type WithHalf = Pair<Stride<Modulo<A, B>, F>, Inner::WithHalf>;
-    type OutHalf = Pair<Stride<Modulo<A, B>, F>, Inner::OutHalf>;
-    const SLICE0: usize = Inner::SLICE0;
 }
 
 /// Rows whose heads are split over slices, `Part` features each, turned by one rotation a row.

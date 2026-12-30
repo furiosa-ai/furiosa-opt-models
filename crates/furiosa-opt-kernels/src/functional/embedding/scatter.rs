@@ -37,6 +37,307 @@ pub(crate) type Stored<Chips, Width, Rows> = DmTensor<
     m![Rows, Width % ({ Spanned<Width> })],
 >;
 
+/// The slots of an envelope's rows and its live rows: rows `0..rows.rows()` write their slots,
+/// and a later row's entry is never read.
+pub type Slots<'s, R, Chips = Chip> = (&'s HbmTensor<i32, Chips, m![R]>, Live<(), R>);
+
+/// The keys and values of a launch's rows in HBM, the slot each row names, its live rows and the
+/// layer's range of the cache they write.
+pub(crate) struct Rows<
+    'a,
+    Reach: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    R: AxisName,
+    Chips: M + 'static = Chip,
+> {
+    pub pair: (
+        &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>,
+        &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>,
+    ),
+    pub slot: &'a HbmTensor<i32, Chips, m![Reach]>,
+    pub rows: Live<(), R>,
+    pub pool: Layer<&'a mut Blocks<Heads, Head, Block, bf16, Chips>>,
+}
+
+/// A store's `T` rows in DM, `P` a slice: each cluster copies and scatters its own four heads, so
+/// no scatter reads the other cluster's copy.
+type Token<Chips, T, const P: usize, Heads, Head> = DmTensor<
+    bf16,
+    Chips,
+    m![Heads / 4],
+    m![Heads % 4, T / { P } # 64],
+    m![T % { P }, KeyValue, Head],
+>;
+
+impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + 'static>
+    Rows<'a, Reach, Heads, Head, R, Chips>
+{
+    /// Copies the `T` rows from `row` and writes each to its slot; `N` is `T`'s size.
+    fn store<T: AxisName, const N: usize, const P: usize>(
+        &mut self,
+        device: &mut Device,
+        row: usize,
+    ) {
+        const { assert!(T::SIZE == N && P == per_slice(N)) };
+        let mut token = Token::<Chips, T, P, Heads, Head>::new();
+        let (key, value) = self.pair;
+        let window = |tensor: &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>| {
+            // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
+            unsafe {
+                tensor
+                    .view()
+                    .tile::<m![Reach], N, m![Reach = { N } # Reach, Heads, Head]>(row)
+                    .reshape::<Chips, m![T # Reach, Heads, Head]>()
+            }
+        };
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                window(key),
+                token
+                    .view_mut()
+                    .tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head]>(0),
+            ),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                window(value),
+                token
+                    .view_mut()
+                    .tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head]>(1),
+            ),
+        );
+        // SAFETY: the immutable window contains the store's slots in row order.
+        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
+            self.slot
+                .view()
+                .tile::<m![Reach], N, m![Reach = { N } # Reach]>(row)
+                .reshape::<Chips, m![T # Reach]>()
+                .alias()
+        };
+        // SAFETY: the host reserves a distinct slot for every live row; all fit the selected
+        // layer and exclude committed history.
+        flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
+            device,
+            (
+                unsafe { EntryMut::unchecked(&mut self.pool.blocks.tokens, self.pool.entry) },
+                &destination,
+                token.view(),
+            ),
+        );
+    }
+}
+
+/// Rows of a store, longest first: each store is the longest that the remaining live rows
+/// fill, and the rows past the last full store write a packet, then a row, at a time.
+const LENGTHS: [usize; 3] = [512, 128, 32];
+
+/// Rows of a packet: the eight lanes of an index packet.
+const PACKET: usize = 8;
+
+/// What shape a register tensor has in the checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
+pub enum RegisterShape {
+    /// Accept up to `N` rows, flattening the leading axes.
+    Flattened,
+    /// Require `[1, learned_rows, width]` exactly.
+    Batched(usize),
+}
+
+/// `N` consecutive rows, as one copy moves them.
+#[derive(Clone, Debug)]
+pub struct Run<const N: usize>;
+
+impl<const N: usize> AxisName for Run<N> {
+    const NAME: Ident = Ident::new("Run");
+    const SIZE: usize = N;
+}
+
+#[derive(Clone, Debug)]
+struct KvPerSlice<Rows, Heads>(PhantomData<(Rows, Heads)>);
+
+impl<Rows: AxisName, Heads: AxisName> AxisName for KvPerSlice<Rows, Heads> {
+    const NAME: Ident = Ident::new("KvPerSlice");
+    const SIZE: usize = Rows::SIZE.div_ceil(256 / Heads::SIZE);
+}
+
+type KvRows<Chips, R, Heads, Head> = HbmTensor<bf16, Chips, m![R, Heads, Head]>;
+type KvToken<Chips, T, Heads, Head> = DmTensor<
+    bf16,
+    Chips,
+    m![1 # 2],
+    m![Heads, T / ({ Symbol<KvPerSlice<T, Heads>> }) # (256 / Heads)],
+    m![T % ({ Symbol<KvPerSlice<T, Heads>> }), KeyValue, Head],
+>;
+
+struct KvScatter;
+
+impl KvScatter {
+    const fn fits(rows: usize, heads: usize, head: usize) -> bool {
+        rows.div_ceil(256 / heads) * 4 * head <= KV_SCATTER_DM_LIMIT
+    }
+
+    fn chunk<
+        R: AxisName,
+        T: AxisName,
+        const N: usize,
+        Heads: AxisName,
+        Head: AxisName,
+        Chips: M + 'static,
+    >(
+        device: &mut Device,
+        layer: &mut Blocks<Heads, Head, Block, bf16, Chips>,
+        slots: &HbmTensor<i32, Chips, m![R]>,
+        keys: &KvRows<Chips, R, Heads, Head>,
+        values: &KvRows<Chips, R, Heads, Head>,
+        row: usize,
+    ) {
+        type RowsPerSlice<T, Heads> = Symbol<KvPerSlice<T, Heads>>;
+        const { assert!(T::SIZE == N) };
+        let mut token: KvToken<Chips, T, Heads, Head> = DmTensor::new();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (keys.view()
+                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row).relabel::<Chips, m![T # R, Heads, Head]>(), token.view_mut().tile::<
+                m![KeyValue],
+                1,
+                m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
+            >(0)));
+        contramap::<_, { Transport::Tdma }, (), _>(device, (values
+                .view()
+                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row).relabel::<Chips, m![T # R, Heads, Head]>(), token.view_mut().tile::<
+                m![KeyValue],
+                1,
+                m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
+            >(1)));
+        // SAFETY: the immutable window contains the chunk's slots in row order.
+        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
+            slots
+                .view()
+                .tile::<m![R], N, m![R = { N } # R]>(row)
+                .relabel::<Chips, m![T # R]>()
+                .alias()
+        };
+        flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
+            device,
+            (&mut layer.tokens, &destination, token.view()),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chunk_fp8<
+        R: AxisName,
+        SlotsCap: AxisName,
+        T: AxisName,
+        const N: usize,
+        Heads: AxisName,
+        Head: AxisName,
+        Chips: M + 'static,
+    >(
+        device: &mut Device,
+        layer: &mut Blocks<Heads, Head, Block, f8e4m3, Chips>,
+        entry: usize,
+        slots: &HbmTensor<i32, Chips, m![SlotsCap]>,
+        keys: &KvRows<Chips, R, Heads, Head>,
+        values: &KvRows<Chips, R, Heads, Head>,
+        row: usize,
+    ) {
+        const {
+            assert!(T::SIZE == N && N <= 256);
+            assert!(SlotsCap::SIZE >= R::SIZE);
+            assert!(Head::SIZE > 0 && Head::SIZE.is_multiple_of(16));
+        };
+        // A slice holds one row, whose heads are one run of the cache.
+        let mut token: DmTensor<bf16, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]> =
+            DmTensor::new();
+        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                unsafe {
+                    keys.view()
+                        .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
+                        .reshape::<Chips, m![T # R, Heads, Head]>()
+                },
+                token
+                    .view_mut()
+                    .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(0),
+            ),
+        );
+        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                unsafe {
+                    values
+                        .view()
+                        .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
+                        .reshape::<Chips, m![T # R, Heads, Head]>()
+                },
+                token
+                    .view_mut()
+                    .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(1),
+            ),
+        );
+        let cast = map(
+            &mut *device,
+            Map::<
+                DmTensor<f8e4m3, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]>,
+                Packets<
+                    m![KeyValue, Heads, Head / 8],
+                    m![Head % 8],
+                    m![Head % 8],
+                    m![KeyValue, Heads, Head / 16],
+                    m![Head % 16],
+                >,
+            >::cast(),
+            token.view(),
+        );
+        // SAFETY: the immutable window contains the chunk's slots in row order.
+        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
+            slots
+                .view()
+                .tile::<m![SlotsCap], N, m![SlotsCap = { N } # SlotsCap]>(row)
+                .reshape::<Chips, m![T # SlotsCap]>()
+                .alias()
+        };
+        // SAFETY: host slots are distinct within the layer's allocated block range.
+        flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
+            device,
+            (
+                unsafe { EntryMut::unchecked(&mut layer.tokens, entry) },
+                &destination,
+                cast.view(),
+            ),
+        );
+    }
+
+    fn level<R: AxisName, const N: usize, const PREV_N: usize, Heads: AxisName, Head: AxisName>(
+        device: &mut Device,
+        base: usize,
+        live: usize,
+        mut emit: impl FnMut(&mut Device, usize),
+    ) -> usize {
+        if const { R::SIZE >= N && Self::fits(N, Heads::SIZE, Head::SIZE) } {
+            let max_tiles = const {
+                if PREV_N > 0 && R::SIZE >= PREV_N && Self::fits(PREV_N, Heads::SIZE, Head::SIZE) {
+                    PREV_N / N - 1
+                } else {
+                    R::SIZE / N
+                }
+            };
+            for tile in 0..max_tiles {
+                if base + (tile + 1) * N <= live {
+                    emit(device, base + tile * N);
+                }
+            }
+            base + ((live - base) / N) * N
+        } else {
+            base
+        }
+    }
+}
+
 /// The input rows in the slices a store transfers whole.
 fn span_rows<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
     device: &mut Device,
@@ -240,10 +541,6 @@ pub fn scatter_pairs<
     );
 }
 
-/// The slots of an envelope's rows and its live rows: rows `0..rows.rows()` write their slots,
-/// and a later row's entry is never read.
-pub type Slots<'s, R, Chips = Chip> = (&'s HbmTensor<i32, Chips, m![R]>, Live<(), R>);
-
 /// The live rows' interleaved keys and values written in the slots their byte offsets name, all in
 /// one transfer when every row is live, else a packet at a time; no other slot changes.
 pub fn scatter_live_pairs<
@@ -318,102 +615,6 @@ pub fn scatter_live_pairs<
     );
 }
 
-/// The keys and values of a launch's rows in HBM, the slot each row names, its live rows and the
-/// layer's range of the cache they write.
-pub(crate) struct Rows<
-    'a,
-    Reach: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
-    R: AxisName,
-    Chips: M + 'static = Chip,
-> {
-    pub pair: (
-        &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>,
-        &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>,
-    ),
-    pub slot: &'a HbmTensor<i32, Chips, m![Reach]>,
-    pub rows: Live<(), R>,
-    pub pool: Layer<&'a mut Blocks<Heads, Head, Block, bf16, Chips>>,
-}
-
-/// A store's `T` rows in DM, `P` a slice: each cluster copies and scatters its own four heads, so
-/// no scatter reads the other cluster's copy.
-type Token<Chips, T, const P: usize, Heads, Head> = DmTensor<
-    bf16,
-    Chips,
-    m![Heads / 4],
-    m![Heads % 4, T / { P } # 64],
-    m![T % { P }, KeyValue, Head],
->;
-
-impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + 'static>
-    Rows<'a, Reach, Heads, Head, R, Chips>
-{
-    /// Copies the `T` rows from `row` and writes each to its slot; `N` is `T`'s size.
-    fn store<T: AxisName, const N: usize, const P: usize>(
-        &mut self,
-        device: &mut Device,
-        row: usize,
-    ) {
-        const { assert!(T::SIZE == N && P == per_slice(N)) };
-        let mut token = Token::<Chips, T, P, Heads, Head>::new();
-        let (key, value) = self.pair;
-        let window = |tensor: &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>| {
-            // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
-            unsafe {
-                tensor
-                    .view()
-                    .tile::<m![Reach], N, m![Reach = { N } # Reach, Heads, Head]>(row)
-                    .reshape::<Chips, m![T # Reach, Heads, Head]>()
-            }
-        };
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                window(key),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head]>(0),
-            ),
-        );
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                window(value),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head]>(1),
-            ),
-        );
-        // SAFETY: the immutable window contains the store's slots in row order.
-        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
-            self.slot
-                .view()
-                .tile::<m![Reach], N, m![Reach = { N } # Reach]>(row)
-                .reshape::<Chips, m![T # Reach]>()
-                .alias()
-        };
-        // SAFETY: the host reserves a distinct slot for every live row; all fit the selected
-        // layer and exclude committed history.
-        flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
-            device,
-            (
-                unsafe { EntryMut::unchecked(&mut self.pool.blocks.tokens, self.pool.entry) },
-                &destination,
-                token.view(),
-            ),
-        );
-    }
-}
-
-/// Rows of a store, longest first: each store is the longest that the remaining live rows
-/// fill, and the rows past the last full store write a packet, then a row, at a time.
-const LENGTHS: [usize; 3] = [512, 128, 32];
-
-/// Rows of a packet: the eight lanes of an index packet.
-const PACKET: usize = 8;
-
 /// Only the live rows write, each into its slot: stores of each of [`LENGTHS`], longest
 /// first, while the live rows fill one, then the rest a packet, then a row, at a time.
 pub(crate) fn scatter_rows<
@@ -460,24 +661,6 @@ pub(crate) fn scatter_rows<
     }
 }
 
-/// What shape a register tensor has in the checkpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
-pub enum RegisterShape {
-    /// Accept up to `N` rows, flattening the leading axes.
-    Flattened,
-    /// Require `[1, learned_rows, width]` exactly.
-    Batched(usize),
-}
-
-/// `N` consecutive rows, as one copy moves them.
-#[derive(Clone, Debug)]
-pub struct Run<const N: usize>;
-
-impl<const N: usize> AxisName for Run<N> {
-    const NAME: Ident = Ident::new("Run");
-    const SIZE: usize = N;
-}
-
 /// `rows` written over the `N` rows of `stream` from row `AT`.
 pub fn append_registers<W: AxisName, R: AxisName, const AT: usize, const N: usize, Chips: M>(
     device: &mut Device,
@@ -493,189 +676,6 @@ pub fn append_registers<W: AxisName, R: AxisName, const AT: usize, const N: usiz
     let rows: &HbmTensor<f32, Chips, m![{ L<N> }, W]> = rows;
     contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
     stream
-}
-
-#[derive(Clone, Debug)]
-struct KvPerSlice<Rows, Heads>(PhantomData<(Rows, Heads)>);
-
-impl<Rows: AxisName, Heads: AxisName> AxisName for KvPerSlice<Rows, Heads> {
-    const NAME: Ident = Ident::new("KvPerSlice");
-    const SIZE: usize = Rows::SIZE.div_ceil(256 / Heads::SIZE);
-}
-
-type KvRows<Chips, R, Heads, Head> = HbmTensor<bf16, Chips, m![R, Heads, Head]>;
-type KvToken<Chips, T, Heads, Head> = DmTensor<
-    bf16,
-    Chips,
-    m![1 # 2],
-    m![Heads, T / ({ Symbol<KvPerSlice<T, Heads>> }) # (256 / Heads)],
-    m![T % ({ Symbol<KvPerSlice<T, Heads>> }), KeyValue, Head],
->;
-
-struct KvScatter;
-
-impl KvScatter {
-    const fn fits(rows: usize, heads: usize, head: usize) -> bool {
-        rows.div_ceil(256 / heads) * 4 * head <= KV_SCATTER_DM_LIMIT
-    }
-
-    fn chunk<
-        R: AxisName,
-        T: AxisName,
-        const N: usize,
-        Heads: AxisName,
-        Head: AxisName,
-        Chips: M + 'static,
-    >(
-        device: &mut Device,
-        layer: &mut Blocks<Heads, Head, Block, bf16, Chips>,
-        slots: &HbmTensor<i32, Chips, m![R]>,
-        keys: &KvRows<Chips, R, Heads, Head>,
-        values: &KvRows<Chips, R, Heads, Head>,
-        row: usize,
-    ) {
-        type RowsPerSlice<T, Heads> = Symbol<KvPerSlice<T, Heads>>;
-        const { assert!(T::SIZE == N) };
-        let mut token: KvToken<Chips, T, Heads, Head> = DmTensor::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (keys.view()
-                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row).relabel::<Chips, m![T # R, Heads, Head]>(), token.view_mut().tile::<
-                m![KeyValue],
-                1,
-                m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
-            >(0)));
-        contramap::<_, { Transport::Tdma }, (), _>(device, (values
-                .view()
-                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row).relabel::<Chips, m![T # R, Heads, Head]>(), token.view_mut().tile::<
-                m![KeyValue],
-                1,
-                m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
-            >(1)));
-        // SAFETY: the immutable window contains the chunk's slots in row order.
-        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
-            slots
-                .view()
-                .tile::<m![R], N, m![R = { N } # R]>(row)
-                .relabel::<Chips, m![T # R]>()
-                .alias()
-        };
-        flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
-            device,
-            (&mut layer.tokens, &destination, token.view()),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn chunk_fp8<
-        R: AxisName,
-        SlotsCap: AxisName,
-        T: AxisName,
-        const N: usize,
-        Heads: AxisName,
-        Head: AxisName,
-        Chips: M + 'static,
-    >(
-        device: &mut Device,
-        layer: &mut Blocks<Heads, Head, Block, f8e4m3, Chips>,
-        entry: usize,
-        slots: &HbmTensor<i32, Chips, m![SlotsCap]>,
-        keys: &KvRows<Chips, R, Heads, Head>,
-        values: &KvRows<Chips, R, Heads, Head>,
-        row: usize,
-    ) {
-        const {
-            assert!(T::SIZE == N && N <= 256);
-            assert!(SlotsCap::SIZE >= R::SIZE);
-            assert!(Head::SIZE > 0 && Head::SIZE.is_multiple_of(16));
-        };
-        // A slice holds one row, whose heads are one run of the cache.
-        let mut token: DmTensor<bf16, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]> =
-            DmTensor::new();
-        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                unsafe {
-                    keys.view()
-                        .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
-                        .reshape::<Chips, m![T # R, Heads, Head]>()
-                },
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(0),
-            ),
-        );
-        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                unsafe {
-                    values
-                        .view()
-                        .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
-                        .reshape::<Chips, m![T # R, Heads, Head]>()
-                },
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(1),
-            ),
-        );
-        let cast = map(
-            &mut *device,
-            Map::<
-                DmTensor<f8e4m3, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]>,
-                Packets<
-                    m![KeyValue, Heads, Head / 8],
-                    m![Head % 8],
-                    m![Head % 8],
-                    m![KeyValue, Heads, Head / 16],
-                    m![Head % 16],
-                >,
-            >::cast(),
-            token.view(),
-        );
-        // SAFETY: the immutable window contains the chunk's slots in row order.
-        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
-            slots
-                .view()
-                .tile::<m![SlotsCap], N, m![SlotsCap = { N } # SlotsCap]>(row)
-                .reshape::<Chips, m![T # SlotsCap]>()
-                .alias()
-        };
-        // SAFETY: host slots are distinct within the layer's allocated block range.
-        flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
-            device,
-            (
-                unsafe { EntryMut::unchecked(&mut layer.tokens, entry) },
-                &destination,
-                cast.view(),
-            ),
-        );
-    }
-
-    fn level<R: AxisName, const N: usize, const PREV_N: usize, Heads: AxisName, Head: AxisName>(
-        device: &mut Device,
-        base: usize,
-        live: usize,
-        mut emit: impl FnMut(&mut Device, usize),
-    ) -> usize {
-        if const { R::SIZE >= N && Self::fits(N, Heads::SIZE, Head::SIZE) } {
-            let max_tiles = const {
-                if PREV_N > 0 && R::SIZE >= PREV_N && Self::fits(PREV_N, Heads::SIZE, Head::SIZE) {
-                    PREV_N / N - 1
-                } else {
-                    R::SIZE / N
-                }
-            };
-            for tile in 0..max_tiles {
-                if base + (tile + 1) * N <= live {
-                    emit(device, base + tile * N);
-                }
-            }
-            base + ((live - base) / N) * N
-        } else {
-            base
-        }
-    }
 }
 
 /// The first `count` rows' keys and values written in the slots their byte offsets name.

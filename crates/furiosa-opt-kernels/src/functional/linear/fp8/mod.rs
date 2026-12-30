@@ -30,6 +30,11 @@ pub(crate) type ChannelScaled<In, Out, X = Dram> = Scaled<
     <X as Memory>::Tensor<f32, Chip, m![Out, 1 # 8]>,
     { Quantization::Fp8Channel },
 >;
+
+pub(crate) mod block;
+pub(crate) mod descale;
+mod rows;
+
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.
 pub fn row<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>(
     device: &mut Device,
@@ -171,10 +176,6 @@ where
     }
     contramap::<Vector<Out, T, Chips>, { Transport::Tdma }, (), _>(device, &output)
 }
-
-pub(crate) mod block;
-pub(crate) mod descale;
-mod rows;
 
 #[cfg(test)]
 mod tests {

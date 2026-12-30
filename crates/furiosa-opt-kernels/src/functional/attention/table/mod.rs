@@ -23,47 +23,6 @@ type OfValue = primitives::hardware::ve::Packets<m![1], m![1 # 8]>;
 /// Byte offset from the source allocation or tensor base.
 pub type Offset<Chips = m![1]> = HbmTensor<i32, Chips, m![Single]>;
 
-/// One index.
-pub fn byte_offset<D: Scalar, S: M, O: M, Chips: M>(
-    device: &mut Device,
-    input: &HbmTensor<i32, Chips, m![1]>,
-) -> HbmTensor<i32, Chips, O> {
-    let input = scalar::packet(device, input);
-    let offset = map(
-        &mut *device,
-        Map::<scalar::Packet<i32, Chips>, OfValue>::words(|index| {
-            index.mul(const { (S::SIZE * D::BITS / 8) as i32 })
-        }),
-        input.view(),
-    );
-    contramap::<HbmTensor<i32, Chips, O>, { Transport::Tdma }, (), _>(device, &offset)
-}
-
-/// The ids of `Rows` tokens, a packet of eight per row group.
-pub fn byte_offsets<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M>(
-    device: &mut Device,
-    ids: &HbmTensor<i32, Chips, Packets<Rows>>,
-) -> HbmTensor<i32, Chips, O> {
-    let ids = contramap::<
-        DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, ids);
-    let offsets = map(
-        &mut *device,
-        Map::<
-            DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>>,
-            primitives::hardware::ve::Packets<
-                m![{ Groups<Rows> }],
-                m![{ Layout<Rows>::Lanes } # 8],
-            >,
-        >::words(|id| id.mul(const { (S::SIZE * D::BITS / 8) as i32 })),
-        ids.view(),
-    );
-    contramap::<HbmTensor<i32, Chips, O>, { Transport::Tdma }, (), _>(device, &offsets)
-}
-
 pub type KeyValue<T> = (T, T);
 
 pub(crate) type Offsets<Count, Chips = Chip> = KeyValue<HbmTensor<i32, Chips, m![Count]>>;
@@ -131,6 +90,47 @@ pub const FIELDS: usize = 5;
 
 axes![Fields = 5];
 const _: () = assert!(Fields::SIZE == FIELDS);
+
+/// One index.
+pub fn byte_offset<D: Scalar, S: M, O: M, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<i32, Chips, m![1]>,
+) -> HbmTensor<i32, Chips, O> {
+    let input = scalar::packet(device, input);
+    let offset = map(
+        &mut *device,
+        Map::<scalar::Packet<i32, Chips>, OfValue>::words(|index| {
+            index.mul(const { (S::SIZE * D::BITS / 8) as i32 })
+        }),
+        input.view(),
+    );
+    contramap::<HbmTensor<i32, Chips, O>, { Transport::Tdma }, (), _>(device, &offset)
+}
+
+/// The ids of `Rows` tokens, a packet of eight per row group.
+pub fn byte_offsets<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M>(
+    device: &mut Device,
+    ids: &HbmTensor<i32, Chips, Packets<Rows>>,
+) -> HbmTensor<i32, Chips, O> {
+    let ids = contramap::<
+        DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, ids);
+    let offsets = map(
+        &mut *device,
+        Map::<
+            DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>>,
+            primitives::hardware::ve::Packets<
+                m![{ Groups<Rows> }],
+                m![{ Layout<Rows>::Lanes } # 8],
+            >,
+        >::words(|id| id.mul(const { (S::SIZE * D::BITS / 8) as i32 })),
+        ids.view(),
+    );
+    contramap::<HbmTensor<i32, Chips, O>, { Transport::Tdma }, (), _>(device, &offsets)
+}
 
 #[cfg(test)]
 pub(crate) fn block_counts<Rows: AxisName, Windows: AxisName>(

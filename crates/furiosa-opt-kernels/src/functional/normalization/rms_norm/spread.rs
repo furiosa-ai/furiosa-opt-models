@@ -18,6 +18,25 @@ const VECTORS: usize = 1;
 /// A slice's part of a row.
 type Eights<W> = Packets<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>;
 
+type Reduced = m![256];
+
+/// A feature slice's part of every row, eight features at a time.
+type RowEights<Width, Rows> =
+    Packets<m![Rows, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>;
+
+/// Per-feature FP32 operands of the normalized rows' pass.
+pub(in super::super) type Features<Width, Chips> =
+    VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Width % ({ Symbol<Chunk<Width>> })]>;
+
+/// The packets a gain multiplies in: each row's features four at a time.
+type Normalized<Width, Rows, Chips> = VeTensorShape<
+    Chips,
+    Cluster,
+    FeatureSlices<Width>,
+    m![(Rows, Width % ({ Symbol<Chunk<Width>> }) / 8), Width % 8 / 4],
+    m![Width % 8 % 4],
+>;
+
 /// Rows of `D` normalized by their RMS and the learned weight, rounded once to BF16, a tile at a
 /// time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
 pub(crate) fn rms_norm<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>(
@@ -134,25 +153,6 @@ where
     }
     output
 }
-
-type Reduced = m![256];
-
-/// A feature slice's part of every row, eight features at a time.
-type RowEights<Width, Rows> =
-    Packets<m![Rows, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>;
-
-/// Per-feature FP32 operands of the normalized rows' pass.
-pub(in super::super) type Features<Width, Chips> =
-    VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Width % ({ Symbol<Chunk<Width>> })]>;
-
-/// The packets a gain multiplies in: each row's features four at a time.
-type Normalized<Width, Rows, Chips> = VeTensorShape<
-    Chips,
-    Cluster,
-    FeatureSlices<Width>,
-    m![(Rows, Width % ({ Symbol<Chunk<Width>> }) / 8), Width % 8 / 4],
-    m![Width % 8 % 4],
->;
 
 /// `input * gain / sqrt(mean(input²) + epsilon)` per row with FP32 statistics and one BF16
 /// rounding; epsilon joins the whole row's mean square once, as a device operand.

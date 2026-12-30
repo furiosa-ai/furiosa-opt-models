@@ -3,14 +3,14 @@
 pub use gather::Gather;
 pub use scatter::{Scatter, Store};
 
-mod gather;
-mod scatter;
-
 use crate::Module;
 use crate::functional::attention::table;
 use crate::primitives::hardware::layout::{Packets, Single};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
+
+mod gather;
+mod scatter;
 
 /// Convert a row index to the exact, nonnegative I32 byte offset of a row shaped `S` with elements
 /// `D`, laid out as `O`. The caller supplies indices whose product with the row size fits I32.

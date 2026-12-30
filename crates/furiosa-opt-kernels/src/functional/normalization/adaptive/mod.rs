@@ -28,6 +28,9 @@ pub(crate) type Operand<W, X = m![1]> = VrfTensor<f32, X, Half, Slices<W>, m![W 
 type RowOperand<W, X = m![1]> = VrfTensor<f32, X, Half, Slices<W>, m![Strip % 8, 1 # 8]>;
 type Eights<W> = Packets<m![Strip % 8, W % 128 / 8], m![W % 8]>;
 
+/// One timestep's `(shift, scale)`.
+pub type Shift<W, Chips = m![1]> = (HbmTensor<bf16, Chips, m![W]>, HbmTensor<bf16, Chips, m![W]>);
+
 /// A written per-feature vector, widened.
 pub(crate) fn widened<Width: AxisName, X: M>(
     device: &mut Device,
@@ -35,9 +38,6 @@ pub(crate) fn widened<Width: AxisName, X: M>(
 ) -> Operand<Width, X> {
     contramap::<Operand<Width, X>, { Transport::Direct(Tu::Sub) }, (), _>(device, in_dm.view())
 }
-
-/// One timestep's `(shift, scale)`.
-pub type Shift<W, Chips = m![1]> = (HbmTensor<bf16, Chips, m![W]>, HbmTensor<bf16, Chips, m![W]>);
 
 /// `bf16(n * (1 + scale) + shift)` of each row, `n` the row over its RMS times `weight`, rounded to
 /// BF16; `EPSILON` holds the FP32 epsilon's bits.

@@ -14,6 +14,9 @@ use furiosa_opt_std::prelude::*;
 
 type Elements<E> = m![{ Symbol<Flat<E>> }];
 
+/// The FP32 vectors of the features the add keeps in its registers: the gate and the residual.
+const VECTORS: usize = 2;
+
 /// `left + right` in FP32, rounded once to BF16, the terms read interleaved along `Inputs` in
 /// `Time` packets of `Run` runs of `Packet` values, stored into `sink`.
 pub(crate) fn add_interleaved<
@@ -128,9 +131,6 @@ pub fn add_spans<Width: AxisName, Rows: AxisName, R: AxisName, Chips: M + 'stati
 }
 
 // --8<-- [end:add]
-
-/// The FP32 vectors of the features the add keeps in its registers: the gate and the residual.
-const VECTORS: usize = 2;
 
 /// `x + gate * branch` per row of an FP32 residual and a BF16 branch, FP32 inside and out, a tile
 /// at a time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.

@@ -21,6 +21,15 @@ impl<W: AxisName> AxisName for ShiftScale<W> {
     const SIZE: usize = 2 * W::SIZE;
 }
 
+/// Six modulation chunks of each modality: one projection output per timestep.
+#[derive(Clone, Debug)]
+pub struct Modulations<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for Modulations<W> {
+    const NAME: Ident = Ident::new("Modulations");
+    const SIZE: usize = Modality::SIZE * Chunks::SIZE * W::SIZE;
+}
+
 /// The final norm's `(shift, scale)` of timestep `TIMESTEP` (video 0, audio 1): `bf16(silu(t))`
 pub fn shift_scale<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T, B>(
     device: &mut Device,
@@ -56,13 +65,4 @@ where
         vector
     };
     (part(device, 0), part(device, 1))
-}
-
-/// Six modulation chunks of each modality: one projection output per timestep.
-#[derive(Clone, Debug)]
-pub struct Modulations<W>(PhantomData<W>);
-
-impl<W: AxisName> AxisName for Modulations<W> {
-    const NAME: Ident = Ident::new("Modulations");
-    const SIZE: usize = Modality::SIZE * Chunks::SIZE * W::SIZE;
 }

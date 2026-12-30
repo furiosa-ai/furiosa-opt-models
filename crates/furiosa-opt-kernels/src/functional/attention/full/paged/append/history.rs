@@ -165,7 +165,7 @@ pub(crate) fn last_panel<KvHeads: AxisName, Head: AxisName>(
         &mut *context,
         Prefix {
             read: Read {
-                pool: pool,
+                pool,
                 indices: entries,
                 output: PhantomData,
             },
@@ -208,7 +208,7 @@ pub(crate) fn gathered<P: Panel, KvHeads: AxisName, Head: AxisName, W: AxisName>
     gather_heads(
         context,
         Read {
-            pool: pool,
+            pool,
             indices: &block_entries::<P, W>(table, at),
             output: PhantomData,
         },
@@ -226,7 +226,7 @@ pub(crate) fn gathered_prefix<P: Panel, KvHeads: AxisName, Head: AxisName, W: Ax
         context,
         Prefix {
             read: Read {
-                pool: pool,
+                pool,
                 indices: &block_entries::<P, W>(table, at),
                 output: PhantomData,
             },
