@@ -2,7 +2,6 @@ use crate::{
     ServeError,
     config::DecoderOutputMode,
     execution::cache::{PagedCache, SequenceCacheLease},
-    execution::model::EncodedPromptMediaRows,
     scheduling::SequenceId,
 };
 use furiosa_opt_models::decoder;
@@ -76,7 +75,6 @@ pub struct DecoderCall {
         Option<std::time::Instant>,
     )>,
     pub(super) adapter: Option<decoder::Adapter>,
-    pub(super) media_features: Vec<EncodedPromptMediaRows>,
 }
 
 /// Owned decoder-call inputs returned when a call is consumed into an error or retry path.
@@ -84,7 +82,6 @@ pub struct DecoderCall {
 pub struct DecoderCallParts {
     pub sequence_id: Option<SequenceId>,
     pub lease: SequenceCacheLease,
-    pub media_features: Vec<EncodedPromptMediaRows>,
 }
 
 impl DecoderCall {
@@ -105,7 +102,6 @@ impl DecoderCall {
             verify_drafts: false,
             lifecycle: None,
             adapter: None,
-            media_features: Vec::new(),
         }
     }
 
@@ -133,27 +129,16 @@ impl DecoderCall {
         self
     }
 
-    /// Attach same-device HBM media rows to the prompt span they replace.
-    pub fn with_media_features(mut self, features: EncodedPromptMediaRows) -> Self {
-        self.media_features.push(features);
-        self
-    }
-
-    /// Consume the call into its owned append and attached media rows.
+    /// Recover the sequence identity and lease for completion or retry.
     pub fn into_parts(self) -> DecoderCallParts {
         let Self {
             sequence_id,
             lease,
             input_start: _,
             token_ids: _,
-            media_features,
             ..
         } = self;
-        DecoderCallParts {
-            sequence_id,
-            lease,
-            media_features,
-        }
+        DecoderCallParts { sequence_id, lease }
     }
 }
 
@@ -220,8 +205,11 @@ impl DecoderBatch {
                     ),
                 });
             }
-            if let Err(cause) = validate_media_features(call) {
-                return Err(DecoderBatchBuildError { calls, cause });
+            if call.input_start.checked_add(call.token_ids.len()).is_none() {
+                return Err(DecoderBatchBuildError {
+                    calls,
+                    cause: ServeError::InvalidRequest("decoder append extent overflows".into()),
+                });
             }
         }
         Ok(Self { calls })
@@ -231,49 +219,6 @@ impl DecoderBatch {
     pub fn into_calls(self) -> Vec<DecoderCall> {
         self.calls
     }
-}
-
-fn validate_media_features(call: &DecoderCall) -> Result<(), ServeError> {
-    let append_end = call
-        .input_start
-        .checked_add(call.token_ids.len())
-        .ok_or_else(|| ServeError::InvalidRequest("decoder append extent overflows".into()))?;
-    let mut previous_atomic_end = None;
-    let mut feature_width = None;
-    for media in &call.media_features {
-        let atomic = media.atomic_token_span();
-        let features = media.feature_token_span();
-        if atomic.start >= features.start
-            || features.start >= features.end
-            || features.end >= atomic.end
-            || atomic.start < call.input_start
-            || atomic.end > append_end
-        {
-            return Err(ServeError::InvalidRequest(
-                "media marker and feature spans must fit wholly within one decoder append".into(),
-            ));
-        }
-        if previous_atomic_end.is_some_and(|end| atomic.start < end) {
-            return Err(ServeError::InvalidRequest(
-                "decoder call media spans must be ordered and non-overlapping".into(),
-            ));
-        }
-        let rows = media.rows();
-        let [row_count, width] = rows.shape();
-        if row_count != features.len() || width == 0 || rows.dtype() != "BF16" {
-            return Err(ServeError::InvalidRequest(
-                "media override rows must match placeholder count and use BF16 features".into(),
-            ));
-        }
-        if feature_width.is_some_and(|previous| previous != width) {
-            return Err(ServeError::InvalidRequest(
-                "decoder call media features must share one hidden width".into(),
-            ));
-        }
-        feature_width = Some(width);
-        previous_atomic_end = Some(atomic.end);
-    }
-    Ok(())
 }
 
 /// Batch-construction failure with original calls available for retry or cleanup.

@@ -61,18 +61,18 @@ impl ServeEngineBuilder {
         let mut executors = BTreeMap::<String, TaskExecutors>::new();
         let mut inspected_models = BTreeMap::new();
         for model in &config.models {
-            let (info, snapshot, processor) = inspect_checkpoint_async(model).await?;
-            inspected_models.insert(model.alias.clone(), (info, snapshot, processor));
+            let (info, snapshot) = inspect_checkpoint_async(model).await?;
+            inspected_models.insert(model.alias.clone(), (info, snapshot));
         }
         let model_info = inspected_models
             .iter()
-            .map(|(alias, (info, _, _))| (alias.clone(), (*info).clone()))
+            .map(|(alias, (info, _))| (alias.clone(), (*info).clone()))
             .collect::<BTreeMap<_, _>>();
         let production_tasks = config
             .models
             .iter()
             .map(|model| {
-                let (info, snapshot, processor) = inspected_models
+                let (info, snapshot) = inspected_models
                     .remove(&model.alias)
                     .expect("every configured model has been inspected");
                 let task = info.task.ok_or_else(|| {
@@ -81,11 +81,11 @@ impl ServeEngineBuilder {
                         model.alias
                     ))
                 })?;
-                Ok((model, task, snapshot, processor))
+                Ok((model, task, snapshot))
             })
             .collect::<Result<Vec<_>, ServeError>>()?;
         drop(inspected_models);
-        for (model, task, snapshot, processor) in production_tasks {
+        for (model, task, snapshot) in production_tasks {
             let mut registered = TaskExecutors::default();
             match task {
                 TaskKind::Encode => {
@@ -112,7 +112,6 @@ impl ServeEngineBuilder {
                     let executor = EngineExecutor::load(
                         model.clone(),
                         snapshot,
-                        processor,
                         config.limits.clone(),
                         config.scheduler.clone(),
                         config.dp_routing_profile,

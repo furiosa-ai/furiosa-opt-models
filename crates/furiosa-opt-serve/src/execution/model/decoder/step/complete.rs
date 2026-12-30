@@ -55,7 +55,7 @@ pub(super) async fn read_output(
                 )));
             }
             let transfer_started = Instant::now();
-            let transfer_result = crate::execution::model::read_i32(output, device, 0).await;
+            let transfer_result = crate::execution::model::read_i32(output, device).await;
             record_output_transfer(profile, &transfer_result, transfer_started);
             let mut tokens = transfer_result
                 .map_err(|error| ServeError::Device(format!("read decoder tokens: {error}")))?;
@@ -82,7 +82,7 @@ pub(super) async fn read_output(
                 )));
             }
             let transfer_started = Instant::now();
-            let transfer_result = crate::execution::model::read_f32_values(output, device, 0).await;
+            let transfer_result = crate::execution::model::read_f32_values(output, device).await;
             record_output_transfer(profile, &transfer_result, transfer_started);
             let mut values = transfer_result
                 .map_err(|error| ServeError::Device(format!("read decoder output: {error}")))?;

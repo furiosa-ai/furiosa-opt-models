@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -18,16 +17,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::execution::GenerationStopMatcher;
 use crate::{
+    checkpoint::CheckpointSnapshot,
     config::ModelConfig,
     error::ServeError,
-    execution::{CheckpointSnapshot, model::DecoderGroupLoadPlan},
+    execution::model::DecoderGroupLoadPlan,
     execution::{
         cache::{CacheNamespace, SequenceCacheLease},
         model::{CacheBudget, DecoderGroupInstance, DecoderOutput, DecoderStepError},
     },
     lifecycle::worker_runtime,
     placement::ModelGroupPlacement,
-    preprocessing::{PreparedMediaSegment, Processor},
+    preprocessing::Processor,
     request::{GenerationEvent, RequestContext},
     scheduling::SequenceId,
     scheduling::{Scheduler, SchedulerConfig, SequenceReadiness},
@@ -49,8 +49,6 @@ struct RuntimeSequence {
     choice_index: usize,
     prompt_tokens: Arc<[u32]>,
     initial_prompt_tokens: Arc<[u32]>,
-    media_segments: Vec<PreparedMediaSegment>,
-    atomic_spans: Vec<Range<usize>>,
     lease: Option<SequenceCacheLease>,
     started_at: Instant,
     last_token_at: Option<Instant>,
@@ -476,7 +474,7 @@ async fn run_worker(
                         sequence_id: *id,
                         prompt_start,
                         prompt_rows_remaining,
-                        atomic_spans: &sequence.atomic_spans,
+                        atomic_spans: &[],
                     }),
                     (None, true) => Ok(SequenceReadiness::Decode { sequence_id: *id }),
                     (None, false) => Ok(SequenceReadiness::Idle { sequence_id: *id }),

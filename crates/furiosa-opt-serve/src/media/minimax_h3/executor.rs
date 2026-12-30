@@ -19,9 +19,10 @@ use super::artifact;
 use super::schedule::H3DenoiseSchedule;
 use crate::{
     ServeError,
+    checkpoint::CheckpointSnapshot,
     config::{ModelConfig, RequestLimits},
     execution::model::H3PipelineInstance,
-    execution::{CheckpointSnapshot, model::H3PipelineLoadPlan},
+    execution::model::H3PipelineLoadPlan,
     lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
     ports::{Executor, VideoGenerationExecutor},
     preprocessing::Processor,

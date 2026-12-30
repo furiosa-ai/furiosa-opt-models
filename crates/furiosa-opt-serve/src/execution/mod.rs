@@ -5,7 +5,6 @@ pub(crate) mod model;
 
 use std::{
     collections::BTreeMap,
-    ops::Range,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -32,9 +31,9 @@ use crate::{
     ports::{
         ClassificationExecutor, Executor, GenerationExecutor, GenerationStream, RerankExecutor,
     },
-    preprocessing::{PreparedMediaSegment, Processor},
+    preprocessing::Processor,
     request::{
-        ClassificationInput, ClassificationResponse, GenerateInput, GenerationEvent, MediaDigest,
+        ClassificationInput, ClassificationResponse, GenerateInput, GenerationEvent,
         RequestContext, RerankInput, RerankResponse, SamplingConfig,
     },
     scheduling::{DpRouter, GroupRouteState, RouteLease, SchedulerConfig, workers_ready},
@@ -49,9 +48,10 @@ mod scoring;
 mod speculative;
 mod stop;
 
+use crate::checkpoint::CheckpointSnapshot;
 use crate::profiles::ScoringTaskProfile;
 pub use model::ModelInfo;
-pub(crate) use model::{CheckpointSnapshot, inspect_checkpoint, inspect_checkpoint_async};
+pub(crate) use model::{inspect_checkpoint, inspect_checkpoint_async};
 pub(crate) use stop::{GenerationStopMatcher, StopConditions, StopReason};
 
 use group::{WorkerInfo, run_group_thread};
@@ -111,9 +111,6 @@ struct Command {
 /// Tokenized one-choice work accepted by the execution group.
 struct PreparedGeneration {
     prompt_tokens: Vec<u32>,
-    media_digest: Option<MediaDigest>,
-    media_segments: Vec<PreparedMediaSegment>,
-    atomic_spans: Vec<Range<usize>>,
     max_cached_prefix_tokens: usize,
     max_output_tokens: usize,
     sampling: SamplingConfig,
@@ -164,7 +161,6 @@ impl EngineExecutor {
     pub(crate) async fn load(
         model: ModelConfig,
         snapshot: CheckpointSnapshot,
-        processor: Option<Processor>,
         limits: RequestLimits,
         scheduler: SchedulerConfig,
         router_profile: DpRoutingProfile,
@@ -175,10 +171,7 @@ impl EngineExecutor {
         let first_group = placement.decoder_group(0)?.clone();
         let cache_budget =
             CacheBudget::new(model.kv_cache_blocks, model.max_kv_cache_bytes_per_group)?;
-        let processor = Arc::new(match processor {
-            Some(processor) => processor,
-            None => Processor::load(&snapshot)?,
-        });
+        let processor = Arc::new(Processor::load(&snapshot)?);
         let selected =
             DecoderGroupLoadPlan::resolve(&snapshot, topology, first_group, cache_budget, &model)?;
         let output = selected.output();
@@ -463,11 +456,7 @@ impl GenerationExecutor for EngineExecutor {
             .map_err(|error| {
                 ServeError::Internal(format!("generation preprocessing task: {error}"))
             })??;
-        let (token_ids, media_segments, media_digest) = prepared.into_parts();
-        let atomic_spans = media_segments
-            .iter()
-            .map(|segment| segment.atomic_token_span())
-            .collect::<Vec<_>>();
+        let (token_ids, _, _) = prepared.into_parts();
         if token_ids.is_empty() {
             return Err(ServeError::InvalidRequest(
                 "tokenizer produced an empty prompt".into(),
@@ -489,10 +478,6 @@ impl GenerationExecutor for EngineExecutor {
             context.tenant().unwrap_or("default"),
             context.adapter(),
         );
-        let namespace = match media_digest {
-            Some(digest) => namespace.with_media_digest(digest),
-            None => namespace,
-        };
         let token_ids: Arc<[u32]> = token_ids.into();
         let replies = join_all(self.workers.iter().map(|worker| async {
             (
@@ -510,12 +495,7 @@ impl GenerationExecutor for EngineExecutor {
             .collect::<BTreeMap<_, _>>();
         let prefix_matches = probe_by_group
             .iter()
-            .map(|(group, probe)| {
-                (
-                    *group,
-                    prefix_before_atomic_span(probe.cached_prefix_tokens, &atomic_spans),
-                )
-            })
+            .map(|(group, probe)| (*group, probe.cached_prefix_tokens))
             .collect::<BTreeMap<_, _>>();
         let mut route = self.reserve_route(token_ids.len(), &prefix_matches)?;
         let group = route.group();
@@ -528,9 +508,6 @@ impl GenerationExecutor for EngineExecutor {
             .submit_generation(
                 PreparedGeneration {
                     prompt_tokens: token_ids.to_vec(),
-                    media_digest,
-                    media_segments,
-                    atomic_spans,
                     max_cached_prefix_tokens: prefix_matches.get(&group).copied().unwrap_or(0),
                     max_output_tokens,
                     sampling,
@@ -719,14 +696,6 @@ fn cache_namespace_prefix(model: &ModelConfig, snapshot: &CheckpointSnapshot) ->
     format!("{}:{}", model.alias, snapshot.identity())
 }
 
-/// Keep prefix reuse before an atomic media span; cached pages must never end inside the span.
-fn prefix_before_atomic_span(prefix_tokens: usize, atomic_spans: &[Range<usize>]) -> usize {
-    atomic_spans
-        .iter()
-        .find(|span| span.start < prefix_tokens && prefix_tokens < span.end)
-        .map_or(prefix_tokens, |span| span.start)
-}
-
 fn request_namespace(model: &str, tenant: &str, adapter: Option<&str>) -> CacheNamespace {
     CacheNamespace::new(
         serde_json::to_string(&(model, tenant, adapter))
@@ -735,7 +704,7 @@ fn request_namespace(model: &str, tenant: &str, adapter: Option<&str>) -> CacheN
 }
 
 #[cfg(test)]
-mod namespace_tests {
+mod tests {
     use super::*;
     #[test]
     fn prefixes_are_separate_for_models_tenants_and_adapters_without_delimiter_collisions() {
@@ -755,5 +724,46 @@ mod namespace_tests {
             request_namespace("m", "a", Some("x")),
             request_namespace("m", "a", Some("y"))
         );
+    }
+
+    #[test]
+    fn decoder_admission_refuses_media_in_every_prompt_container() {
+        use crate::request::{
+            ChatConversationMessage, ChatMessage, ContentPart, MediaInput, Prompt,
+        };
+        let image = ContentPart::Image(MediaInput {
+            bytes: vec![0],
+            mime_type: "image/png".into(),
+        });
+        for prompt in [
+            Prompt::Media(vec![image.clone()]),
+            Prompt::Chat(vec![ChatMessage {
+                role: "user".into(),
+                content: vec![image.clone()],
+            }]),
+            Prompt::ChatWithTools {
+                messages: vec![ChatConversationMessage {
+                    role: "user".into(),
+                    content: vec![image],
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                }],
+                tools: Vec::new(),
+            },
+        ] {
+            let request = GenerateInput::new(prompt, 1, SamplingConfig::default()).unwrap();
+            assert!(
+                matches!(validate_greedy_request(&request), Err(ServeError::Unsupported(message))
+                if message == "decoder media-feature overrides are unavailable in this frontend")
+            );
+        }
+        let text = GenerateInput::new(
+            Prompt::Media(vec![ContentPart::Text("hello".into())]),
+            1,
+            SamplingConfig::default(),
+        )
+        .unwrap();
+        validate_greedy_request(&text).unwrap();
     }
 }

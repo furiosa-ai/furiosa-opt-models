@@ -51,22 +51,12 @@ impl DecoderGroupInstance {
         batch: DecoderBatch,
         hints: Vec<super::super::PrefillLookahead>,
     ) -> Result<DecoderBatchResult, DecoderStepError> {
-        if self.stages.len() != 1 {
-            return Err(DecoderStepError::Rejected {
-                batch,
-                cause: ServeError::Unsupported("decoder TP/PP execution is unsupported".into()),
-            });
-        }
-        if let Err(cause) = self.stages[0].decoder.preflight(&batch) {
+        if let Err(cause) = self.decoder.preflight(&batch) {
             return Err(DecoderStepError::Rejected { batch, cause });
         }
         if let Err(cause) = self.offload_for_batch(&batch).await {
             return Err(DecoderStepError::Rejected { batch, cause });
         }
-        let stage = &mut self.stages[0];
-        stage
-            .decoder
-            .run_step(&mut stage.device, batch, hints)
-            .await
+        self.decoder.run_step(&mut self.device, batch, hints).await
     }
 }

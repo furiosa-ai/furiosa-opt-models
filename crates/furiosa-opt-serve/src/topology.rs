@@ -1,7 +1,7 @@
-//! Frontend placement degrees and decoder layer planning.
+//! Frontend placement degrees.
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
-use std::{error::Error as StdError, fmt, ops::Range};
+use std::{error::Error as StdError, fmt};
 
 /// One compiled tensor/pipeline-parallel decoder topology.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
@@ -67,50 +67,12 @@ impl ModelTopology {
     }
 }
 
-/// One non-empty, half-open interval of decoder layers assigned to a pipeline stage.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct LayerRange {
-    start: usize,
-    end: usize,
-}
-
-impl LayerRange {
-    /// Construct a non-empty half-open interval of decoder layers.
-    pub fn new(start: usize, end: usize) -> Result<Self, TopologyError> {
-        if start >= end {
-            return Err(TopologyError::InvalidLayerRange { start, end });
-        }
-        Ok(Self { start, end })
-    }
-
-    /// First layer assigned to this stage.
-    pub const fn start(self) -> usize {
-        self.start
-    }
-
-    /// First layer after this stage's assignment.
-    pub const fn end(self) -> usize {
-        self.end
-    }
-
-    /// Number of layers assigned to this stage.
-    pub const fn len(self) -> usize {
-        self.end - self.start
-    }
-
-    /// The range accepted by slice and checkpoint APIs.
-    pub fn as_range(self) -> Range<usize> {
-        self.start..self.end
-    }
-}
-
-/// Invalid compiled topology or decoder layer range.
+/// Invalid compiled topology.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TopologyError {
     ZeroTensorParallel,
     ZeroPipelineParallel,
     ChipCountOverflow,
-    InvalidLayerRange { start: usize, end: usize },
 }
 
 impl fmt::Display for TopologyError {
@@ -119,9 +81,6 @@ impl fmt::Display for TopologyError {
             Self::ZeroTensorParallel => write!(f, "tensor-parallel degree must be positive"),
             Self::ZeroPipelineParallel => write!(f, "pipeline-parallel degree must be positive"),
             Self::ChipCountOverflow => write!(f, "TP*PP overflows the host chip-count type"),
-            Self::InvalidLayerRange { start, end } => {
-                write!(f, "layer range {start}..{end} is empty or reversed")
-            }
         }
     }
 }

@@ -6,7 +6,7 @@ use super::super::{
     cache_layout::CacheLayout,
 };
 use super::{CacheBudget, DecoderGroupInstance};
-use crate::{ServeError, execution::CheckpointSnapshot};
+use crate::{ServeError, checkpoint::CheckpointSnapshot};
 use furiosa_opt_models::decoder;
 use furiosa_opt_std::prelude::{Device, Placement};
 
@@ -168,7 +168,7 @@ impl DecoderGroupInstance {
             placement,
             mask,
         } = draft;
-        let target = self.stages[0].device.placement();
+        let target = self.device.placement();
         let own = match placement {
             Some(placement) if &placement != target => {
                 if placement
@@ -185,10 +185,10 @@ impl DecoderGroupInstance {
             _ => None,
         };
         let mut own = own;
-        let device = own.as_mut().unwrap_or(&mut self.stages[0].device);
+        let device = own.as_mut().unwrap_or(&mut self.device);
         let model = plan.load_served(device, keep_host)?;
         let mut decoder = DecoderInstance::from_decoder(device, model, budget)?;
-        let target_specs = self.stages[0].decoder.cache_spec();
+        let target_specs = self.decoder.cache_spec();
         let sizes = |specs: &[decoder::cache::Spec]| {
             specs
                 .iter()
@@ -205,8 +205,8 @@ impl DecoderGroupInstance {
                 "draft requires matching paged block sizes and at least the target window".into(),
             ));
         }
-        let layout = CacheLayout::new(&[decoder.cache_spec()], budget.blocks.get())?;
-        layout.attach_decoder(0, &mut decoder)?;
+        let layout = CacheLayout::new(decoder.cache_spec(), budget.blocks.get())?;
+        layout.attach_decoder(&mut decoder)?;
         let chips = self.profile.topology().tensor_parallel();
         self.draft = Some(NativeDraft {
             decoder,
@@ -232,7 +232,7 @@ impl DecoderGroupInstance {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let device = draft.device.as_mut().unwrap_or(&mut self.stages[0].device);
+        let device = draft.device.as_mut().unwrap_or(&mut self.device);
         let mut lease = draft.cache.allocate_sequence()?;
         let mut input = history.to_vec();
         let count = count.min(
@@ -315,8 +315,8 @@ impl NativeDraft {
             .reload(device, &self.snapshot, self.options.clone(), self.keep_host)?;
         self.cache.retire();
         self.decoder.reset_attachment();
-        let layout = CacheLayout::new(&[self.decoder.cache_spec()], self.decoder.cache_blocks())?;
-        layout.attach_decoder(0, &mut self.decoder)?;
+        let layout = CacheLayout::new(self.decoder.cache_spec(), self.decoder.cache_blocks())?;
+        layout.attach_decoder(&mut self.decoder)?;
         self.cache = layout.cache;
         Ok(())
     }
@@ -346,9 +346,8 @@ impl NativeDraft {
         if tags.is_empty() || tags.contains(&crate::request::ResidencyTag::KvCache) {
             self.cache.retire();
             self.decoder.reset_attachment();
-            let layout =
-                CacheLayout::new(&[self.decoder.cache_spec()], self.decoder.cache_blocks())?;
-            layout.attach_decoder(0, &mut self.decoder)?;
+            let layout = CacheLayout::new(self.decoder.cache_spec(), self.decoder.cache_blocks())?;
+            layout.attach_decoder(&mut self.decoder)?;
             self.cache = layout.cache;
         }
         Ok(())

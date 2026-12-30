@@ -3,7 +3,7 @@
 mod batch;
 mod cache_layout;
 mod group;
-pub(super) mod load;
+mod load;
 mod residency;
 mod step;
 pub(crate) use step::PrefillLookahead;
@@ -12,6 +12,7 @@ pub(crate) use batch::{
     CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts, DecoderOutput, DecoderStepError,
 };
 pub(crate) use group::{CacheBudget, DecoderGroupInstance, DecoderGroupLoadPlan, draft_plan};
+pub(super) use load::DecoderRoot;
 pub use load::{DecoderInstance, DecoderLoadPlan};
 
 pub(super) fn decoder_output_name(output: DecoderOutput) -> &'static str {

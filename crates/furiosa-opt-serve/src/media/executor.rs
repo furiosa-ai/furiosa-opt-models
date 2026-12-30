@@ -16,9 +16,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    checkpoint::CheckpointSnapshot,
     config::{ModelConfig, RequestLimits},
     error::ServeError,
-    execution::CheckpointSnapshot,
     execution::model::{MediaEncoderLoadPlan, encode_processed_media_with_check},
     lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
     ports::{EncodeExecutor, Executor},

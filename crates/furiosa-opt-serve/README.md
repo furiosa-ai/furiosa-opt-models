@@ -99,7 +99,7 @@ The source boundaries follow the request's transformation and resource ownership
 
 ## Scheduling and cache
 
-Each decoder group has an independent scheduler that mixes prompt prefill with token generation under a per-step token budget. It tracks prompt progress, chunks long prompts, preserves model-declared atomic media spans, and reserves a configurable share of each step for decode work.
+Each decoder group has an independent scheduler that mixes prompt prefill with token generation under a per-step token budget. It tracks prompt progress, chunks long text prompts, and reserves a configurable share of each step for decode work.
 
 The scheduler bounds live sequences, queued requests, queued prompt tokens, prefill chunk size, and total step tokens. Its decode profile selects the prefill/decode budget split; defaults and validation live in `SchedulerConfig`.
 

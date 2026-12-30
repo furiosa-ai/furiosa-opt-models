@@ -7,10 +7,7 @@ mod teacache;
 pub(crate) use layout::H3LatentLayout;
 pub(crate) use teacache::TeaCacheState;
 
-use crate::{
-    ServeError,
-    execution::{CheckpointSnapshot, model::read_f32_values},
-};
+use crate::{ServeError, checkpoint::CheckpointSnapshot, execution::model::read_f32_values};
 use furiosa_opt_models::{Diffusion, Dtype, Tensor, diffusion, host};
 use furiosa_opt_std::prelude::{Device, Placement};
 use std::{collections::HashSet, io, sync::Arc};
@@ -113,7 +110,7 @@ impl H3PipelineInstance {
                 .forward(device, &hidden, &time, metadata)
                 .await
                 .map_err(io::Error::other)?;
-            let probe = read_f32_values(&hidden, device, 0).await?;
+            let probe = read_f32_values(&hidden, device).await?;
             let full = state.full(&probe, config);
             if full {
                 state.previous = None;
@@ -124,7 +121,7 @@ impl H3PipelineInstance {
                         .await
                         .map_err(io::Error::other)?;
                 }
-                let final_rows = read_f32_values(&hidden, device, 0).await?;
+                let final_rows = read_f32_values(&hidden, device).await?;
                 state.residual = Some(
                     final_rows
                         .iter()
@@ -193,8 +190,8 @@ impl H3PipelineInstance {
             return Err(io::Error::other("H3 did not return audio/video velocities"));
         };
         Ok((
-            read_f32_values(&video, device, 0).await?,
-            read_f32_values(&audio, device, 0).await?,
+            read_f32_values(&video, device).await?,
+            read_f32_values(&audio, device).await?,
         ))
     }
 

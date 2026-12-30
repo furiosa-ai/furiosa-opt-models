@@ -2,14 +2,13 @@
 
 use serde::Serialize;
 
-use super::decoder::load::DecoderRoot;
+use super::decoder::DecoderRoot;
 use super::encoder::MediaEncoderLoadPlan;
 use crate::topology::ModelTopology;
 use crate::{
+    checkpoint::{CheckpointRevision, CheckpointSnapshot},
     config::{DecoderOutputMode, ModelConfig, ModelExecution},
     error::ServeError,
-    execution::model::{CheckpointRevision, CheckpointSnapshot},
-    preprocessing::Processor,
     tasks::TaskKind,
 };
 use furiosa_opt_models::{Diffusion, decoder, diffusion, host};
@@ -39,19 +38,19 @@ pub struct ModelInfo {
 pub(crate) fn inspect_checkpoint(model: &ModelConfig) -> Result<ModelInfo, ServeError> {
     let placement = model.resolve_placement()?;
     let checkpoint_snapshot = open_checkpoint(model)?;
-    inspect_checkpoint_snapshot(model, &checkpoint_snapshot, placement).map(|(info, _)| info)
+    inspect_checkpoint_snapshot(model, &checkpoint_snapshot, placement)
 }
 
 /// Resolve and inspect one checkpoint off the async runtime before its executor loads it.
 pub(crate) async fn inspect_checkpoint_async(
     model: &ModelConfig,
-) -> Result<(ModelInfo, CheckpointSnapshot, Option<Processor>), ServeError> {
+) -> Result<(ModelInfo, CheckpointSnapshot), ServeError> {
     let model = model.clone();
     tokio::task::spawn_blocking(move || {
         let placement = model.resolve_placement()?;
         let snapshot = open_checkpoint(&model)?;
-        let (info, processor) = inspect_checkpoint_snapshot(&model, &snapshot, placement)?;
-        Ok((info, snapshot, processor))
+        let info = inspect_checkpoint_snapshot(&model, &snapshot, placement)?;
+        Ok((info, snapshot))
     })
     .await
     .map_err(|error| ServeError::Internal(format!("checkpoint inspection task: {error}")))?
@@ -61,7 +60,7 @@ fn inspect_checkpoint_snapshot(
     model: &ModelConfig,
     checkpoint_snapshot: &CheckpointSnapshot,
     placement: crate::placement::ModelPlacement,
-) -> Result<(ModelInfo, Option<Processor>), ServeError> {
+) -> Result<ModelInfo, ServeError> {
     let checkpoint = checkpoint_snapshot.open()?;
     let inspect_decoder = || {
         let options = model.decoder_options(placement.decoder_topology()?.chips());
@@ -151,7 +150,7 @@ fn inspect_checkpoint_snapshot(
     if let Some(profile) = &model.task_profile {
         profile.validate_checkpoint(&checkpoint)?;
     }
-    Ok((info, None))
+    Ok(info)
 }
 
 fn model_info(

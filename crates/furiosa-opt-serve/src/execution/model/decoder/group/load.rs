@@ -1,16 +1,14 @@
 use crate::topology::ModelTopology;
-use crate::{ServeError, execution::CheckpointSnapshot};
-use furiosa_opt_std::prelude::Device;
+use crate::{ServeError, checkpoint::CheckpointSnapshot};
+use furiosa_opt_std::prelude::Placement;
 use std::num::NonZeroUsize;
 
-use crate::placement::{
-    DecoderStagePlanning, ModelGroupPlacement, ModelStagePlacement, plan_decoder_stages,
-};
+use crate::placement::ModelGroupPlacement;
 
 use super::super::batch::DecoderOutput;
 use super::super::cache_layout::CacheLayout;
 use super::super::{DecoderInstance, DecoderLoadPlan};
-use super::instance::{DecoderGroupInstance, DecoderGroupProfile, DecoderStageInstance};
+use super::instance::{DecoderGroupInstance, DecoderGroupProfile};
 
 /// Physical KV cache capacity accepted for one loaded decoder group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,20 +31,11 @@ impl CacheBudget {
 /// A validated topology and load choice for one opaque decoder execution group.
 pub struct DecoderGroupLoadPlan {
     topology: ModelTopology,
-    stages: Vec<DecoderStageLoadPlan>,
+    decoder: DecoderLoadPlan,
+    placement: ModelGroupPlacement,
     cache_budget: CacheBudget,
     keep_host: bool,
     host_kv_bytes: usize,
-}
-
-struct DecoderStageLoadPlan {
-    decoder: DecoderLoadPlan,
-    placement: ModelStagePlacement,
-}
-
-struct LoadedDecoderStage<M> {
-    model: M,
-    device: Device,
 }
 
 impl DecoderGroupLoadPlan {
@@ -75,24 +64,10 @@ impl DecoderGroupLoadPlan {
                 "requested output differs from the registered decoder profile".into(),
             ));
         }
-        let layer_count = full_model.decoder_layers().ok_or_else(|| {
-            ServeError::Internal("registered decoder has no static layer count".into())
-        })?;
-        let stage_placement = plan_decoder_stages(
-            &placement,
-            topology,
-            DecoderStagePlanning::Balanced { layer_count },
-        )?
-        .into_iter()
-        .next()
-        .ok_or_else(|| ServeError::Internal("single-chip decoder placement was empty".into()))?;
-        let stages = vec![DecoderStageLoadPlan {
-            decoder: full_model,
-            placement: stage_placement,
-        }];
         Ok(Self {
             topology,
-            stages,
+            decoder: full_model,
+            placement,
             cache_budget,
             keep_host: model.enable_sleep_mode,
             host_kv_bytes: model.host_kv_cache_bytes,
@@ -101,90 +76,74 @@ impl DecoderGroupLoadPlan {
 
     /// Return the task output checked during preflight.
     pub fn output(&self) -> DecoderOutput {
-        self.stages
-            .last()
-            .expect("a resolved decoder group has a final stage")
-            .decoder
-            .output()
+        self.decoder.output()
     }
 
-    /// Open one device per stage, load stage roots, and attach caches to one logical group.
+    /// Load one native root and bind its physical caches to logical request pages.
     pub(crate) fn load(
         self,
         devices: &crate::devices::Devices,
     ) -> Result<DecoderGroupInstance, ServeError> {
-        const PE_COUNT: u8 = 8;
-
-        let mut loaded_stages: Vec<LoadedDecoderStage<_>> = Vec::with_capacity(self.stages.len());
-        for stage in self.stages {
-            let placement = stage.placement;
-            let stage_layers = placement.layers().end() - placement.layers().start();
-            if stage.decoder.decoder_layers() != Some(stage_layers) {
-                return Err(ServeError::Unsupported(format!(
-                    "decoder stage {} owns {stage_layers} layers, but its selected root owns {:?}",
-                    placement.stage(),
-                    stage.decoder.decoder_layers(),
-                )));
-            }
-            let mut device = devices
-                .open(placement.device_placement(0..PE_COUNT))
-                .map_err(|error| {
-                    ServeError::Device(format!(
-                        "open decoder group stage {} device: {error}",
-                        placement.stage()
-                    ))
-                })?;
-            let model = stage.decoder.load_served(&mut device, self.keep_host)?;
-            loaded_stages.push(LoadedDecoderStage { device, model });
-        }
-
-        let mut required_cache_bytes = 0usize;
-        for stage in &loaded_stages {
-            let model = &stage.model;
-            let limits = model.model.spec();
-            let stage_bytes = DecoderInstance::required_cache_bytes(
-                limits,
-                limits.chips,
-                self.cache_budget.blocks.get(),
-            )?;
-            required_cache_bytes = required_cache_bytes
-                .checked_add(stage_bytes)
-                .ok_or_else(|| ServeError::Config("group KV cache size overflows".into()))?;
-        }
-        if required_cache_bytes > self.cache_budget.max_bytes.get() {
+        let mut device = devices
+            .open(Placement {
+                chips: self.placement.chips().to_vec(),
+                pes: 0..8,
+            })
+            .map_err(|error| ServeError::Device(format!("open decoder group device: {error}")))?;
+        let model = self.decoder.load_served(&mut device, self.keep_host)?;
+        let limits = model.model.spec();
+        let required = DecoderInstance::required_cache_bytes(
+            limits,
+            limits.chips,
+            self.cache_budget.blocks.get(),
+        )?;
+        if required > self.cache_budget.max_bytes.get() {
             return Err(ServeError::Config(format!(
-                "decoder group KV cache needs {required_cache_bytes} bytes; configured limit is {}",
-                self.cache_budget.max_bytes.get()
+                "decoder group KV cache needs {required} bytes; configured limit is {}",
+                self.cache_budget.max_bytes.get(),
             )));
         }
-
-        let mut stages = Vec::with_capacity(loaded_stages.len());
-        for stage in loaded_stages {
-            let LoadedDecoderStage { device, model } = stage;
-            let decoder = DecoderInstance::from_decoder(&device, model, self.cache_budget)?;
-            stages.push(DecoderStageInstance { decoder, device });
-        }
-
+        let mut decoder = DecoderInstance::from_decoder(&device, model, self.cache_budget)?;
         let profile = DecoderGroupProfile {
             topology: self.topology,
-            decoder: stages[0].decoder.profile(),
+            decoder: decoder.profile(),
         };
-        let specs = stages
-            .iter()
-            .map(|stage| stage.decoder.cache_spec())
-            .collect::<Vec<_>>();
-        let cache_layout = CacheLayout::new(&specs, self.cache_budget.blocks.get())?;
-        for (index, stage) in stages.iter_mut().enumerate() {
-            cache_layout.attach_decoder(index, &mut stage.decoder)?;
-        }
-        let cache = cache_layout.cache;
+        let layout = CacheLayout::new(decoder.cache_spec(), self.cache_budget.blocks.get())?;
+        layout.attach_decoder(&mut decoder)?;
         Ok(DecoderGroupInstance {
-            stages,
-            cache,
+            decoder,
+            draft: None,
+            device,
+            cache: layout.cache,
             profile,
             poisoned: false,
-            draft: None,
             host_prefixes: super::offload::HostPrefixes::new(self.host_kv_bytes),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_parallelism_is_refused_before_checkpoint_loading() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = CheckpointSnapshot::resolve(directory.path(), None).unwrap();
+        let model: crate::ModelConfig = serde_json::from_value(serde_json::json!({
+            "alias": "fixture", "checkpoint": directory.path(),
+            "pipeline_parallel": 2, "chips": [0, 1],
+        }))
+        .unwrap();
+        let placement = model.resolve_placement().unwrap();
+        let result = DecoderGroupLoadPlan::resolve(
+            &snapshot,
+            placement.decoder_topology().unwrap(),
+            placement.decoder_group(0).unwrap().clone(),
+            CacheBudget::new(1, 1).unwrap(),
+            &model,
+        );
+        assert!(matches!(result, Err(ServeError::Unsupported(message))
+            if message == "the selected model profile does not support tensor or pipeline parallel execution"));
     }
 }

@@ -2,7 +2,7 @@
 use super::load::{DecoderInstance, DecoderRoot};
 use crate::{
     ServeError,
-    execution::CheckpointSnapshot,
+    checkpoint::CheckpointSnapshot,
     request::{AdapterInfo, ResidencyTag},
 };
 use furiosa_opt_models::{decoder, host};

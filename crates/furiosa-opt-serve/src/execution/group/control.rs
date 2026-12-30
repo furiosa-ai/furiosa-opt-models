@@ -2,7 +2,8 @@
 use super::WorkerState;
 use crate::{
     ServeError,
-    execution::{CheckpointSnapshot, ControlCommand},
+    checkpoint::CheckpointSnapshot,
+    execution::ControlCommand,
     request::{ModelControl, ModelGroupStatus},
 };
 

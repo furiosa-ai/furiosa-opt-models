@@ -42,16 +42,6 @@ pub(super) fn validate_batch(
     request_cache: &PagedCache,
     profile: DecoderProfile,
 ) -> Result<StepPlan, ServeError> {
-    if batch
-        .calls
-        .iter()
-        .any(|call| !call.media_features.is_empty())
-    {
-        return Err(ServeError::Unsupported(
-            "loaded decoder does not accept media feature rows".into(),
-        ));
-    }
-
     let prompts = batch
         .calls
         .iter()

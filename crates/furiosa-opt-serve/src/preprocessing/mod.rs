@@ -29,8 +29,7 @@ use video::decode_h264_mp4;
 #[cfg(test)]
 mod tests;
 
-/// Checkpoint-owned text preprocessing. Media payload decoding and model-specific media
-/// alignment stay in a native modality processor selected by the engine capability manifest.
+/// Text and model-specific media preprocessing selected from checkpoint metadata.
 pub struct Processor {
     tokenizer: TokenizerBackend,
     media_processor: Option<Gemma4MediaProcessor>,

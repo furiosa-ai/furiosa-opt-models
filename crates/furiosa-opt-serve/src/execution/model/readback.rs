@@ -4,15 +4,11 @@ use furiosa_opt_models::{Dtype, Tensor};
 use furiosa_opt_std::prelude::Device;
 use std::io;
 
-pub(crate) async fn read_f32_values(
-    output: &Tensor,
-    device: &mut Device,
-    rank: usize,
-) -> io::Result<Vec<f32>> {
-    if rank != 0 || output.shape().is_empty() {
+pub(crate) async fn read_f32_values(output: &Tensor, device: &mut Device) -> io::Result<Vec<f32>> {
+    if output.shape().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "readback requires the first chip and a non-scalar tensor",
+            "readback requires a non-scalar tensor",
         ));
     }
     let host = output.to_host(device).await.map_err(io::Error::other)?;
@@ -28,20 +24,16 @@ pub(crate) async fn read_f32_values(
             .collect()),
         dtype => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("decoder output dtype {dtype:?} is not BF16 or F32"),
+            format!("model output dtype {dtype:?} is not BF16 or F32"),
         )),
     }
 }
 
-pub(crate) async fn read_i32(
-    output: &Tensor,
-    device: &mut Device,
-    rank: usize,
-) -> io::Result<Vec<i32>> {
-    if rank != 0 || output.dtype() != Dtype::I32 || output.shape().len() != 1 {
+pub(crate) async fn read_i32(output: &Tensor, device: &mut Device) -> io::Result<Vec<i32>> {
+    if output.dtype() != Dtype::I32 || output.shape().len() != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "decoder output is not a one-dimensional I32 tensor on the first chip",
+            "decoder output is not a one-dimensional I32 tensor",
         ));
     }
     let host = output.to_host(device).await.map_err(io::Error::other)?;

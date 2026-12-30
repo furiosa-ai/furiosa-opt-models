@@ -37,9 +37,6 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
     } = command;
     let PreparedGeneration {
         prompt_tokens: token_ids,
-        media_digest,
-        media_segments,
-        atomic_spans,
         max_cached_prefix_tokens,
         max_output_tokens,
         sampling,
@@ -73,12 +70,6 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         )));
         return;
     }
-    if !media_segments.is_empty() {
-        let _ = accepted.send(Err(ServeError::Unsupported(
-            "loaded decoder does not accept media feature rows".into(),
-        )));
-        return;
-    }
     let adapter_name = context.adapter().map(str::to_owned);
     let adapter = match adapter_name
         .as_deref()
@@ -96,10 +87,6 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         context.tenant().unwrap_or("default"),
         context.adapter(),
     );
-    let namespace = match media_digest {
-        Some(digest) => namespace.with_media_digest(digest),
-        None => namespace,
-    };
     let prompt_tokens: Arc<[u32]> = token_ids.into();
     let lease = match state
         .group
@@ -117,10 +104,6 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         }
     };
     let cached_prompt_tokens = lease.cached_prefix_tokens();
-    let media_segments = media_segments
-        .into_iter()
-        .filter(|segment| segment.atomic_token_span().end > cached_prompt_tokens)
-        .collect();
     let stop_matcher = match GenerationStopMatcher::new_with_stop_string_output(
         StopConditions {
             stop_strings: sampling.stop.clone(),
@@ -138,7 +121,7 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
     };
     let id = match state
         .scheduler
-        .enqueue_with_atomic_spans(prompt_tokens.len(), &atomic_spans)
+        .enqueue_with_atomic_spans(prompt_tokens.len(), &[])
     {
         Ok(id) => id,
         Err(error) => {
@@ -151,8 +134,6 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         choice_index,
         initial_prompt_tokens: prompt_tokens.clone(),
         prompt_tokens,
-        media_segments,
-        atomic_spans,
         lease: Some(lease),
         started_at: enqueued_at,
         last_token_at: None,
@@ -281,47 +262,8 @@ pub(super) async fn execute_step(
             }
         }
         let append_end = input_start + tokens.len();
-        let mut media_features = Vec::new();
         let cancel = sequence.cancel.clone();
         let deadline = sequence.deadline;
-        for segment in state.sequences[&sequence_id]
-            .media_segments
-            .iter()
-            .filter(|segment| {
-                let span = segment.atomic_token_span();
-                span.start < append_end && input_start < span.end
-            })
-        {
-            let atomic_span = segment.atomic_token_span();
-            if atomic_span.start < input_start || atomic_span.end > append_end {
-                restore_decoder_calls(state, calls)?;
-                state.scheduler.abort_step(plan)?;
-                finish_sequence(
-                    state,
-                    sequence_id,
-                    Some(Err(ServeError::Internal(
-                        "scheduler split an atomic media span".into(),
-                    ))),
-                )
-                .await;
-                return Ok(());
-            }
-            let encoded = state
-                .group
-                .encode_prepared_media_segment_rows_with_check(segment, || {
-                    check_lifecycle(&cancel, deadline)
-                })
-                .await;
-            match encoded {
-                Ok(features) => media_features.push(features),
-                Err(error) => {
-                    restore_decoder_calls(state, calls)?;
-                    state.scheduler.abort_step(plan)?;
-                    finish_sequence(state, sequence_id, Some(Err(error.into()))).await;
-                    return Ok(());
-                }
-            }
-        }
         if lookahead.is_empty() && matches!(item.kind(), WorkKind::Prefill { .. }) {
             let sequence = &state.sequences[&sequence_id];
             let rows = if state.group.profile().decoder().prompt_slots() == Some(0) {
@@ -332,7 +274,7 @@ pub(super) async fn execute_step(
             let end = append_end
                 .saturating_add(rows)
                 .min(sequence.prompt_tokens.len());
-            if end > append_end && sequence.atomic_spans.is_empty() {
+            if end > append_end {
                 lookahead.push(crate::execution::model::decoder::PrefillLookahead {
                     lease_id: sequence.lease.as_ref().expect("owned lease").id(),
                     start: append_end,
@@ -355,9 +297,6 @@ pub(super) async fn execute_step(
             .with_lifecycle(cancel.clone(), deadline);
         if verifying {
             call = call.verifying();
-        }
-        for features in media_features {
-            call = call.with_media_features(features);
         }
         calls.push(call);
         executed_work.push(*item);
@@ -551,10 +490,7 @@ fn restore_decoder_calls(
     for call in calls {
         let parts = call.into_parts();
         let DecoderCallParts {
-            sequence_id,
-            lease,
-            media_features: _media_features,
-            ..
+            sequence_id, lease, ..
         } = parts;
         let sequence_id = sequence_id.ok_or_else(|| {
             ServeError::Internal("generation decoder call has no sequence identity".into())
@@ -568,10 +504,6 @@ fn restore_decoder_calls(
                 sequence_id.get()
             )));
         }
-        let committed_tokens = lease.committed_tokens();
-        sequence
-            .media_segments
-            .retain(|segment| segment.atomic_token_span().end > committed_tokens);
         sequence.lease = Some(lease);
     }
     Ok(())
@@ -595,10 +527,6 @@ fn restore_completed_sequences(
                 sequence_id.get()
             )));
         }
-        let committed_tokens = lease.committed_tokens();
-        sequence
-            .media_segments
-            .retain(|segment| segment.atomic_token_span().end > committed_tokens);
         sequence.lease = Some(lease);
     }
     Ok(())

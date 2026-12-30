@@ -1,5 +1,5 @@
 //! Resolve and load the public vision and audio roots for one media group.
-use crate::{ServeError, execution::CheckpointSnapshot, topology::ModelTopology};
+use crate::{ServeError, checkpoint::CheckpointSnapshot, topology::ModelTopology};
 use furiosa_opt_models::{Audio, Checkpoint, Tensor, Vision, encoder, host};
 use furiosa_opt_std::prelude::Device;
 use std::io;

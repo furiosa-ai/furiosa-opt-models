@@ -123,6 +123,7 @@ mod tests {
         let cli = Cli::try_parse_from(["furiosa-opt-serve", "--config", "custom.toml"]).unwrap();
         assert!(cli.command.is_none());
         assert_eq!(cli.config, PathBuf::from("custom.toml"));
+        assert!(Cli::try_parse_from(["furiosa-opt-serve", "serve"]).is_err());
     }
 
     #[test]

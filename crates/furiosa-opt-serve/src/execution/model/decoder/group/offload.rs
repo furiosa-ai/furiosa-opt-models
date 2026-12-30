@@ -99,7 +99,7 @@ impl DecoderGroupInstance {
                 "host prefix copies currently use single-chip decoder replicas".into(),
             ));
         }
-        let missing = self.stages[0].decoder.missing_pages(batch)?;
+        let missing = self.decoder.missing_pages(batch)?;
         loop {
             let mut has_capacity = true;
             for (pool, missing) in missing.iter().enumerate() {
@@ -117,12 +117,11 @@ impl DecoderGroupInstance {
                 .iter()
                 .any(|entry| entry.namespace == namespace && entry.tokens.starts_with(&tokens));
             if !covered {
-                let bytes = self.stages[0].decoder.prefix_bytes(tokens.len())?;
+                let bytes = self.decoder.prefix_bytes(tokens.len())?;
                 if bytes <= self.host_prefixes.budget {
-                    let stage = &mut self.stages[0];
-                    let layers = stage
+                    let layers = self
                         .decoder
-                        .backup_prefix(&mut stage.device, &pages, tokens.len())
+                        .backup_prefix(&mut self.device, &pages, tokens.len())
                         .await?;
                     self.host_prefixes.insert(HostPrefix {
                         namespace,
@@ -165,11 +164,10 @@ impl DecoderGroupInstance {
         self.host_prefixes.entries.push_back(entry.clone());
         self.cache
             .grow_for_tokens(lease.request_pages_mut(), matched)?;
-        let stage = &mut self.stages[0];
-        if let Err(error) = stage
+        if let Err(error) = self
             .decoder
             .restore_prefix(
-                &mut stage.device,
+                &mut self.device,
                 lease.request_pages(),
                 matched,
                 &entry.layers,

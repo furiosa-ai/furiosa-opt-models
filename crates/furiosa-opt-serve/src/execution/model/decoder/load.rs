@@ -2,7 +2,7 @@ use super::batch::{DecoderOutput, DecoderProfile};
 use super::group::CacheBudget;
 use crate::{
     ServeError,
-    execution::CheckpointSnapshot,
+    checkpoint::CheckpointSnapshot,
     execution::cache::{PagedCache, RequestPages},
 };
 use furiosa_opt_models::{Checkpoint, Tensor, decoder, host};
@@ -163,14 +163,6 @@ impl DecoderLoadPlan {
     }
     pub fn output(&self) -> DecoderOutput {
         self.model.output()
-    }
-    pub(crate) fn decoder_layers(&self) -> Option<usize> {
-        let config = &self.checkpoint.configs["config.json"];
-        config["text_config"]["num_hidden_layers"]
-            .as_u64()
-            .or_else(|| config["num_hidden_layers"].as_u64())
-            .and_then(|layers| usize::try_from(layers).ok())
-            .filter(|layers| *layers > 0)
     }
     pub(crate) fn checkpoint(&self) -> &Checkpoint {
         &self.checkpoint
