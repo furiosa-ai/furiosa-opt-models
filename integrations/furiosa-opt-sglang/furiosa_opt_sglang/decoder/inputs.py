@@ -2,10 +2,10 @@
 
 - A call of `engine.CausalLM` returns each kept row's greedy token, one of `engine.Decoder` its
   hidden values and one of `engine.Classifier` its label scores.
-- `forward` runs a step's rows and returns once its calls are submitted, without waiting for them. A
-  greedy step (`Sampled`) leaves its tokens on the device: the plugin's hook reads them as SGLang
-  processes the step, and each request's next decode row takes its token on the device, so the next
-  step need not wait for this one.
+- `forward` returns useful output rows once their calls are submitted. Calls keeping no rows finish
+  and release their output backing before returning. A greedy step (`Sampled`) leaves its tokens on
+  the device: the plugin's hook reads them as SGLang processes the step, and each request's next
+  decode row takes its token on the device, so the next step need not wait for this one.
 """
 
 from __future__ import annotations
