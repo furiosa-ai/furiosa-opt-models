@@ -32,6 +32,7 @@ pub(crate) type ChannelScaled<In, Out, X = Dram> = Scaled<
 >;
 
 pub(crate) mod block;
+pub(crate) mod channels;
 pub(crate) mod descale;
 pub(crate) mod rows;
 

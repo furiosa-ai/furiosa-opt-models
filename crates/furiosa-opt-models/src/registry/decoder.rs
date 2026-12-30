@@ -140,21 +140,21 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         |source, _| admit::<QWEN3_8B>(source, UNTIED, Projections::Stored(Quantization::FP8_BLOCK)),
     ),
     quantized::<
-        Sequential<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, ChannelScaled<QWEN3_0_6B>, 28, true>>,
+        Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, ChannelScaled<QWEN3_0_6B>, 28, true>>,
         QWEN3_0_6B,
         28,
     >("Qwen3ForCausalLM", "0.6B", |source, _| {
         admit::<QWEN3_0_6B>(source, QWEN, Projections::AtLoad)
     }),
     quantized::<
-        Sequential<qwen3::Qwen3ForCausalLM<QWEN3_1_7B, ChannelScaled<QWEN3_1_7B>, 28, true>>,
+        Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_1_7B, ChannelScaled<QWEN3_1_7B>, 28, true>>,
         QWEN3_1_7B,
         28,
     >("Qwen3ForCausalLM", "1.7B", |source, _| {
         admit::<QWEN3_1_7B>(source, QWEN, Projections::AtLoad)
     }),
     quantized::<
-        Sequential<qwen3::Qwen3ForCausalLM<QWEN3_4B, ChannelScaled<QWEN3_4B>, 36, true>>,
+        Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_4B, ChannelScaled<QWEN3_4B>, 36, true>>,
         QWEN3_4B,
         36,
     >("Qwen3ForCausalLM", "4B", |source, _| {

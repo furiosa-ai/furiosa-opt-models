@@ -7,8 +7,8 @@
 //!   for it.
 
 use super::{
-    Dense, EPSILON, HeadNorm, QWEN3_8B, Qwen3ForCausalLM, Qwen3ForSequenceClassification,
-    Qwen3Model,
+    ChannelScaled, Dense, EPSILON, HeadNorm, QWEN3_8B, Qwen3ForCausalLM,
+    Qwen3ForSequenceClassification, Qwen3Model,
 };
 use crate::functional::F32;
 use crate::functional::activation::swiglu::swiglu;
@@ -64,19 +64,16 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
         ),
     ) {
         let decoder::ForCausalLM { model, lm_head } = &self.0;
-        let (rows, selected) =
-            launch::run_body::<C, dense::Layers<C, HeadNorm, DEPTH, EPSILON>, DEPTH, EPSILON>(
-                device,
-                (&model.body, &model.rotary_emb),
-                (input, embedded, blocks),
-                |device, stack, hidden, launch| {
-                    let heads = &stack.self_attn.qkv.projection;
-                    let norms = Some([&heads.query_norm, &heads.key_norm]);
-                    dense::forward::<C, HeadNorm, DEPTH, EPSILON>(
-                        device, stack, norms, hidden, launch,
-                    )
-                },
-            );
+        let (rows, selected) = launch::run_body::<C, dense::Layers<Dense<C>, DEPTH>, DEPTH, EPSILON>(
+            device,
+            (&model.body, &model.rotary_emb),
+            (input, embedded, blocks),
+            |device, stack, hidden, launch| {
+                let heads = &stack.self_attn.qkv.projection;
+                let norms = Some([&heads.query_norm, &heads.key_norm]);
+                dense::forward::<C, Dense<C>, DEPTH, EPSILON>(device, stack, norms, hidden, launch)
+            },
+        );
         lm_head.read(device, &rows, selected, output);
     }
 }
@@ -100,19 +97,16 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
         ),
     ) {
         let model = &self.0;
-        let (rows, selected) =
-            launch::run_body::<C, dense::Layers<C, HeadNorm, DEPTH, EPSILON>, DEPTH, EPSILON>(
-                device,
-                (&model.body, &model.rotary_emb),
-                (input, embedded, blocks),
-                |device, stack, hidden, launch| {
-                    let heads = &stack.self_attn.qkv.projection;
-                    let norms = Some([&heads.query_norm, &heads.key_norm]);
-                    dense::forward::<C, HeadNorm, DEPTH, EPSILON>(
-                        device, stack, norms, hidden, launch,
-                    )
-                },
-            );
+        let (rows, selected) = launch::run_body::<C, dense::Layers<Dense<C>, DEPTH>, DEPTH, EPSILON>(
+            device,
+            (&model.body, &model.rotary_emb),
+            (input, embedded, blocks),
+            |device, stack, hidden, launch| {
+                let heads = &stack.self_attn.qkv.projection;
+                let norms = Some([&heads.query_norm, &heads.key_norm]);
+                dense::forward::<C, Dense<C>, DEPTH, EPSILON>(device, stack, norms, hidden, launch)
+            },
+        );
         selected.hidden(device, &rows, output);
     }
 }
@@ -136,20 +130,53 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
         ),
     ) {
         let decoder::ForSequenceClassification { model, score } = &self.0;
+        let (rows, selected) = launch::run_body::<C, dense::Layers<Dense<C>, DEPTH>, DEPTH, EPSILON>(
+            device,
+            (&model.body, &model.rotary_emb),
+            (input, embedded, blocks),
+            |device, stack, hidden, launch| {
+                let heads = &stack.self_attn.qkv.projection;
+                let norms = Some([&heads.query_norm, &heads.key_norm]);
+                dense::forward::<C, Dense<C>, DEPTH, EPSILON>(device, stack, norms, hidden, launch)
+            },
+        );
+        score.read(device, &rows, selected, output);
+    }
+}
+
+/// The causal model of E4M3 weights under one scale an output channel, at every size.
+impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
+    Module<(
+        &'i mut decoder::Input<'a, C>,
+        decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+    )> for Scheduled<Qwen3ForCausalLM<C, ChannelScaled<C>, DEPTH, TIED>>
+{
+    type Output = ();
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (((embedded, (blocks, _)), ()), output)): (
+            &'i mut decoder::Input<'a, C>,
+            decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        ),
+    ) {
+        let decoder::ForCausalLM { model, lm_head } = &self.0;
         let (rows, selected) =
-            launch::run_body::<C, dense::Layers<C, HeadNorm, DEPTH, EPSILON>, DEPTH, EPSILON>(
+            launch::run_body::<C, dense::Layers<ChannelScaled<C>, DEPTH>, DEPTH, EPSILON>(
                 device,
                 (&model.body, &model.rotary_emb),
                 (input, embedded, blocks),
                 |device, stack, hidden, launch| {
                     let heads = &stack.self_attn.qkv.projection;
                     let norms = Some([&heads.query_norm, &heads.key_norm]);
-                    dense::forward::<C, HeadNorm, DEPTH, EPSILON>(
+                    dense::forward::<C, ChannelScaled<C>, DEPTH, EPSILON>(
                         device, stack, norms, hidden, launch,
                     )
                 },
             );
-        score.read(device, &rows, selected, output);
+        lm_head.read(device, &rows, selected, output);
     }
 }
 
@@ -195,8 +222,10 @@ type ClQ = m![KvHeads / 4];
 type HeadGainDm<S> = DmTensor<bf16, Chip, ClQ, S, m![Head]>;
 
 pub(in crate::models::decoder) mod dense {
-    //! BF16 weights multiplied as they are stored, by a launch's rows.
+    //! Weights multiplied as they are stored, by a launch's BF16 rows.
     //!
+    //! - [`Stored`] is the form of a layer's weights: BF16 values, or E4M3 codes under one scale an
+    //!   output that multiply the rows unrestored.
     //! - A tile's rows cost a contraction and the copies its registers take what the whole tile does. A
     //!   launch's code is one task's at most, which holds two straight layers beside the tiled one; more
     //!   than 16 rows take the tiled one, whose loops also run once.
@@ -212,14 +241,20 @@ pub(in crate::models::decoder) mod dense {
     use super::*;
     use crate::functional::activation::elementwise::add::add_held;
     use crate::functional::attention::full::head::Scale;
+    use crate::functional::linear::fp8;
+    use crate::functional::linear::fp8::channels::contract_channels;
+    use crate::models::decoder::launch::LayerWork;
+    use crate::models::decoder::qwen3::ChannelScaled;
     use crate::modules::elementwise::Convert;
+    use crate::primitives::hardware::layout::AxisFactor;
+    use crate::tensor::quantization::Scaled;
     use std::marker::ConstParamTy;
 
     axes![Rows8 = 8, Rows16 = 16, Term = 2];
 
     /// A share of a width that a group of slices, a slice or a weight tile holds.
     #[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
-    enum Part {
+    pub(in crate::models::decoder) enum Part {
         /// The outputs a group of slices puts out of the output, down and gate projections, and those
         /// of them that one weight tile holds.
         Output,
@@ -227,29 +262,41 @@ pub(in crate::models::decoder) mod dense {
         DownTile,
         Inter,
         InterTile,
-        /// The features of a row one slice holds between two projections, which are also the inputs of
-        /// the key projections it multiplies.
+        /// The features of a row one slice holds between two projections.
         Rows,
-        /// The inputs of the query and gate projections one slice multiplies, and of the other two.
+        /// The inputs of the key and value projections one slice multiplies.
+        Keys,
+        /// The inputs of the query, output, gate and down projections one slice multiplies.
         Heads,
         Attended,
+        Mlp,
         Gated,
+        /// The slices such shares of a row take: as many, up to the next power of two.
+        RowsParts,
+        KeysParts,
+        HeadsParts,
+        MlpParts,
+        GatedParts,
         /// The copies that spread rows, or a projection of few slices, over the cluster.
         RowsCopies,
         HeadsCopies,
         KeysCopies,
         OutputCopies,
         GateCopies,
+        DownCopies,
     }
 
     /// The slices of a cluster.
     const SLICES: usize = 256;
 
+    /// Bytes of a slice's data memory that one tensor of at least that takes whole.
+    const PAGE: usize = 32 * 1024;
+
     /// The inputs of the output projection one slice multiplies.
     const ATTENDED: usize = 256;
 
     /// The coordinates of one [`Part`] of dimensions `C`.
-    struct Share<const C: Config, const PART: Part>;
+    pub(in crate::models::decoder) struct Share<const C: Config, const PART: Part>;
 
     impl<const C: Config, const PART: Part> AxisName for Share<C, PART> {
         const NAME: Ident = Ident::new("Share");
@@ -262,7 +309,7 @@ pub(in crate::models::decoder) mod dense {
 
     impl<const C: Config> AxisName for Wide<C> {
         const NAME: Ident = Ident::new("Wide");
-        const SIZE: usize = if C.hidden == 2560 { 16 } else { 32 };
+        const SIZE: usize = 32;
     }
 
     type OPart<const C: Config> = Share<C, { Part::Output }>;
@@ -279,11 +326,11 @@ pub(in crate::models::decoder) mod dense {
 
     type HeadsIn<const C: Config> = Symbol<Share<C, { Part::Heads }>>;
 
-    type KeysIn<const C: Config> = RowsIn<C>;
+    type KeysIn<const C: Config> = Symbol<Share<C, { Part::Keys }>>;
 
     type OutputIn<const C: Config> = Symbol<Share<C, { Part::Attended }>>;
 
-    type MlpIn<const C: Config> = HeadsIn<C>;
+    type MlpIn<const C: Config> = Symbol<Share<C, { Part::Mlp }>>;
 
     type DownIn<const C: Config> = Symbol<Share<C, { Part::Gated }>>;
 
@@ -297,11 +344,29 @@ pub(in crate::models::decoder) mod dense {
 
     type GatePad<const C: Config> = Symbol<Share<C, { Part::GateCopies }>>;
 
+    type DownPad<const C: Config> = Symbol<Share<C, { Part::DownCopies }>>;
+
+    // # The slices that share a row's features, by what each multiplies or holds
+    type RowParts<const C: Config> =
+        m![{ Symbol<Hidden<C>> } / ({ RowsIn<C> }) # ({ Symbol<Share<C, { Part::RowsParts }>> })];
+
+    type KeyParts<const C: Config> =
+        m![{ Symbol<Hidden<C>> } / ({ KeysIn<C> }) # ({ Symbol<Share<C, { Part::KeysParts }>> })];
+
+    type HeadParts<const C: Config> =
+        m![{ Symbol<Hidden<C>> } / ({ HeadsIn<C> }) # ({ Symbol<Share<C, { Part::HeadsParts }>> })];
+
+    type MlpParts<const C: Config> =
+        m![{ Symbol<Hidden<C>> } / ({ MlpIn<C> }) # ({ Symbol<Share<C, { Part::MlpParts }>> })];
+
+    type DownParts<const C: Config> = m![
+        { Symbol<Intermediate<C>> } / ({ DownIn<C> })
+            # ({ Symbol<Share<C, { Part::GatedParts }>> })
+    ];
+
     type QuerySplit<const C: Config> = m![KvHeads % 4, { Symbol<Groups<C>> }];
 
     type QueryOut = m![Head];
-
-    type HeadRows<const C: Config> = m![{ Symbol<Hidden<C>> } / ({ HeadsIn<C> })];
 
     type ClO<const C: Config> = m![{ Symbol<Hidden<C>> } / ({ Symbol<Hidden<C>> } / 2)];
 
@@ -311,18 +376,14 @@ pub(in crate::models::decoder) mod dense {
     type QueryS<const C: Config> = m![
         1 # ({ HeadsPad<C> }),
         { QuerySplit<C> },
-        { Symbol<Hidden<C>> } / ({ HeadsIn<C> })
+        { HeadParts<C> }
     ];
 
     type KeyS<const C: Config> = m![
         1 # ({ KeysPad<C> }),
         KvHeads % 4,
-        { Symbol<Hidden<C>> } / ({ KeysIn<C> })
+        { KeyParts<C> }
     ];
-
-    type QueryE<const C: Config> = m![{ QueryOut }, { Symbol<Hidden<C>> } % ({ HeadsIn<C> })];
-
-    type KeyE<const C: Config> = m![Head, { Symbol<Hidden<C>> } % ({ KeysIn<C> })];
 
     type OutputS<const C: Config> = m![
         1 # ({ OutputPad<C> }),
@@ -330,34 +391,19 @@ pub(in crate::models::decoder) mod dense {
         { Symbol<QueryWidth<C>> } / ({ OutputIn<C> })
     ];
 
-    type OutputE<const C: Config> = m![
-        { Symbol<Hidden<C>> } % ({ Symbol<OPart<C>> }),
-        { Symbol<QueryWidth<C>> } % ({ OutputIn<C> })
-    ];
-
     type GateS<const C: Config> = m![
         1 # ({ GatePad<C> }),
         { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 2) / ({ Symbol<InterPart<C>> }),
-        { Symbol<Hidden<C>> } / ({ MlpIn<C> })
-    ];
-
-    type GateE<const C: Config> = m![
-        { Symbol<Intermediate<C>> } % ({ Symbol<InterTile<C>> }),
-        { Symbol<Hidden<C>> } % ({ MlpIn<C> })
+        { MlpParts<C> }
     ];
 
     type DownWS<const C: Config> = m![
+        1 # ({ DownPad<C> }),
         { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 2) / ({ Symbol<DownPart<C>> }),
-        { Symbol<Intermediate<C>> } / ({ DownIn<C> })
+        { DownParts<C> }
     ];
 
-    type DownE<const C: Config> = m![
-        { Symbol<Hidden<C>> } % ({ Symbol<DownTile<C>> }),
-        { Symbol<Intermediate<C>> } % ({ DownIn<C> })
-    ];
-
-    type ActS<const C: Config, R> =
-        m![R / 8 # ({ RowsPad<C> }), { Symbol<Hidden<C>> } / ({ RowsIn<C> })];
+    type ActS<const C: Config, R> = m![R / 8 # ({ RowsPad<C> }), { RowParts<C> }];
 
     type Act<const C: Config, R> =
         DmTensor<bf16, Chip, ClRep, ActS<C, R>, m![R % 8, { Symbol<Hidden<C>> } % ({ RowsIn<C> })]>;
@@ -382,7 +428,7 @@ pub(in crate::models::decoder) mod dense {
         m![
             1 # ({ HeadsPad<C> }),
             { QuerySplit<C> },
-            R / 8 # ({ Symbol<Hidden<C>> } / ({ HeadsIn<C> }))
+            R / 8 # ({ Symbol<Share<C, { Part::HeadsParts }>> })
         ],
         m![R % 8, { QueryOut }],
     >;
@@ -391,13 +437,13 @@ pub(in crate::models::decoder) mod dense {
         1 # ({ HeadsPad<C> }),
         KvHeads % 4,
         { Symbol<Groups<C>> },
-        R / 8 # ({ HeadRows<C> })
+        R / 8 # ({ Symbol<Share<C, { Part::HeadsParts }>> })
     ];
 
     type KvStoreS<const C: Config, R> = m![
         1 # ({ KeysPad<C> }),
         KvHeads % 4,
-        R / 8 # ({ Symbol<Hidden<C>> } / ({ KeysIn<C> }))
+        R / 8 # ({ Symbol<Share<C, { Part::KeysParts }>> })
     ];
 
     type QStore<const C: Config, R> = DmTensor<bf16, Chip, ClQ, QStoreS<C, R>, m![R % 8, Head]>;
@@ -480,14 +526,15 @@ pub(in crate::models::decoder) mod dense {
         m![
             1 # ({ GatePad<C> }),
             { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 2) / ({ Symbol<InterPart<C>> }),
-            R / 8 # ({ Symbol<Hidden<C>> } / ({ MlpIn<C> }))
+            R / 8 # ({ Symbol<Share<C, { Part::MlpParts }>> })
         ],
         m![R % 8, { Symbol<Intermediate<C>> } % ({ Symbol<InterTile<C>> })],
     >;
 
     type DownS<const C: Config, R> = m![
+        1 # ({ DownPad<C> }),
         { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 2) / ({ Symbol<DownPart<C>> }),
-        R / 8 # ({ Symbol<Intermediate<C>> } / ({ DownIn<C> }))
+        R / 8 # ({ Symbol<Share<C, { Part::GatedParts }>> })
     ];
 
     /// The down projection's rows, `Tiles` of them, whole once each output tile wrote its share.
@@ -571,52 +618,364 @@ pub(in crate::models::decoder) mod dense {
 
     type KvRowsHbm = HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>;
 
-    type QueryWeight<const C: Config> = DmTensor<bf16, Chip, ClQ, QueryS<C>, QueryE<C>>;
+    type QueryWeight<const C: Config, W> =
+        <W as Stored<C>>::Tile<ClQ, QueryS<C>, QueryOut, HeadsInput<C>>;
 
-    type KeyWeight<const C: Config> = DmTensor<bf16, Chip, ClQ, KeyS<C>, KeyE<C>>;
+    type KeyWeight<const C: Config, W> =
+        <W as Stored<C>>::Tile<ClQ, KeyS<C>, m![Head], KeysInput<C>>;
 
-    type OutputWeight<const C: Config> = DmTensor<bf16, Chip, ClO<C>, OutputS<C>, OutputE<C>>;
+    type OutputWeight<const C: Config, W> = <W as Stored<C>>::Tile<
+        ClO<C>,
+        OutputS<C>,
+        m![{ Symbol<Hidden<C>> } % ({ Symbol<OPart<C>> })],
+        OutputInput<C>,
+    >;
 
-    type GateWeight<const C: Config> = DmTensor<bf16, Chip, ClInter<C>, GateS<C>, GateE<C>>;
+    type GateWeight<const C: Config, W> = <W as Stored<C>>::Tile<
+        ClInter<C>,
+        GateS<C>,
+        m![{ Symbol<Intermediate<C>> } % ({ Symbol<InterTile<C>> })],
+        GateInput<C>,
+    >;
 
-    type DownWeight<const C: Config> = DmTensor<bf16, Chip, ClO<C>, DownWS<C>, DownE<C>>;
+    type DownWeight<const C: Config, W> = <W as Stored<C>>::Tile<
+        ClO<C>,
+        DownWS<C>,
+        m![{ Symbol<Hidden<C>> } % ({ Symbol<DownTile<C>> })],
+        DownInput<C>,
+    >;
 
-    /// The layers `Dense<C, H, EPSILON>` of a launch, stacked leaf by leaf.
-    pub(in crate::models::decoder) type Layers<
-        const C: Config,
-        H,
-        const DEPTH: usize,
-        const EPSILON: usize,
-    > = <Dense<C, H, EPSILON> as Transfer>::In<(Depth<DEPTH>, Dram)>;
+    /// The gain of a layer's norm.
+    type Gain<const C: Config> = HbmTensor<bf16, Chip, m![{ Symbol<Hidden<C>> }]>;
+
+    /// A layer as its weights are stored: how a launch lands each of them, and multiplies rows by them.
+    pub(in crate::models::decoder) trait Stored<const C: Config>:
+        Transfer<In<Dram> = Self>
+    {
+        /// `Out` outputs of `In` inputs in each slice.
+        type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static>;
+
+        /// The norms before the attention and before the feed-forward.
+        fn norms(&self) -> [&Gain<C>; 2];
+
+        /// The query, key and value weights.
+        fn heads(
+            &self,
+            device: &mut Device,
+        ) -> (QueryWeight<C, Self>, KeyWeight<C, Self>, KeyWeight<C, Self>);
+
+        /// The place of the output projection's weights.
+        fn unlanded() -> OutputWeight<C, Self>;
+
+        /// The output projection's weights, which the attention before it loads into their place once
+        /// its last history read is in flight: the scores that follow need no transfer.
+        fn land_output(&self, device: &mut Device, place: &mut OutputWeight<C, Self>);
+
+        /// Output tile `tile` of the gate's weights, then of the up projection's.
+        fn gate_up(
+            &self,
+            device: &mut Device,
+            tile: usize,
+        ) -> (GateWeight<C, Self>, GateWeight<C, Self>);
+
+        /// Output tile `tile` of the down projection's weights.
+        fn down(&self, device: &mut Device, tile: usize) -> DownWeight<C, Self>;
+
+        /// `rows` by the weights of a tile, the slices' sums added into the slices `To`.
+        fn multiply<Cl, S, To, Lane, Group, Out, In>(
+            device: &mut Device,
+            rows: &TrfTensor<bf16, Chip, Cl, S, Lane, Pair<Group, In>>,
+            weight: &Self::Tile<Cl, S, Out, In>,
+        ) -> DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>
+        where
+            Cl: M,
+            S: M + 'static,
+            To: M + 'static,
+            Lane: M + 'static,
+            Group: M + 'static,
+            Out: M + 'static,
+            In: AxisFactor + 'static;
+    }
+
+    /// The layers `W` of a launch, stacked leaf by leaf.
+    pub(in crate::models::decoder) type Layers<W, const DEPTH: usize> =
+        <W as Transfer>::In<(Depth<DEPTH>, Dram)>;
 
     /// The norms of every layer's query and key heads.
     pub(in crate::models::decoder) type HeadNorms<'a, const DEPTH: usize> =
         [&'a <HeadNorm as Transfer>::In<(Depth<DEPTH>, Dram)>; 2];
 
-    /// The output projection's weights, which the attention before it loads into their place once its
-    /// last history read is in flight: the scores that follow need no transfer.
-    #[inline]
-    fn land_output<const C: Config, H: Transfer, const EPSILON: usize>(
-        device: &mut Device,
-        layer: &Dense<C, H, EPSILON>,
-        place: &mut OutputWeight<C>,
-    ) {
-        let output = layer.self_attn.output.weight.view();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (output, place.view_mut()));
+    /// The rows of the query weight, a query head its group of its KV head.
+    type QuerySource<const C: Config, Row> = m![KvHeads, { Symbol<Groups<C>> }, Head, { Row }];
+
+    /// The gate's rows, then the up projection's.
+    type GateUpSource<const C: Config, Row> = m![Term, { Symbol<Intermediate<C>> }, { Row }];
+
+    /// Output tile `tile` of them.
+    type GateUpTile<const C: Config, Row> = m![
+        Term = 1 # Term,
+        { Symbol<Intermediate<C>> } / ({ Symbol<InterPart<C>> }),
+        { InterTiles<C> } = 1 # ({ Symbol<InterPart<C>> } / ({ Symbol<InterTile<C>> })),
+        { Symbol<Intermediate<C>> } % ({ Symbol<InterTile<C>> }),
+        { Row }
+    ];
+
+    /// Output tile `tile` of the down projection's rows.
+    type DownRowsTile<const C: Config, Row> = m![
+        { Symbol<Hidden<C>> } / ({ Symbol<DownPart<C>> }),
+        { DownTiles<C> } = 1 # ({ Symbol<DownPart<C>> } / ({ Symbol<DownTile<C>> })),
+        { Symbol<Hidden<C>> } % ({ Symbol<DownTile<C>> }),
+        { Row }
+    ];
+
+    impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
+        for Dense<C, H, EPSILON>
+    {
+        type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static> =
+            DmTensor<bf16, Chip, Cl, S, Pair<Out, In>>;
+
+        #[inline]
+        fn norms(&self) -> [&Gain<C>; 2] {
+            [
+                &self.input_layernorm.weight.tensor,
+                &self.post_attention_layernorm.weight.tensor,
+            ]
+        }
+
+        #[inline]
+        fn heads(
+            &self,
+            device: &mut Device,
+        ) -> (QueryWeight<C, Self>, KeyWeight<C, Self>, KeyWeight<C, Self>) {
+            let heads = &self.self_attn.qkv.projection.projection;
+            let query = heads.query.weight.view();
+            // SAFETY: a query head is its group of its KV head, in the same order.
+            let query =
+                unsafe { query.reshape::<Chip, QuerySource<C, m![{ Symbol<Hidden<C>> }]>>() };
+            (
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, query),
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                    device,
+                    &heads.key.weight,
+                ),
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                    device,
+                    &heads.value.weight,
+                ),
+            )
+        }
+
+        #[inline]
+        fn unlanded() -> OutputWeight<C, Self> {
+            DmTensor::new()
+        }
+
+        #[inline]
+        fn land_output(&self, device: &mut Device, place: &mut OutputWeight<C, Self>) {
+            let output = self.self_attn.output.weight.view();
+            contramap::<_, { Transport::Tdma }, (), _>(device, (output, place.view_mut()));
+        }
+
+        #[inline]
+        fn gate_up(
+            &self,
+            device: &mut Device,
+            tile: usize,
+        ) -> (GateWeight<C, Self>, GateWeight<C, Self>) {
+            let mut term = |term: usize| -> GateWeight<C, Self> {
+                let rows = self.mlp.up.affine.weight.view();
+                // SAFETY: the gate's output rows come first, then the up projection's.
+                let rows =
+                    unsafe { rows.reshape::<Chip, GateUpSource<C, m![{ Symbol<Hidden<C>> }]>>() };
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                    device,
+                    gate_up_tile::<C, _, _>(rows, term, tile),
+                )
+            };
+            (term(0), term(1))
+        }
+
+        #[inline]
+        fn down(&self, device: &mut Device, tile: usize) -> DownWeight<C, Self> {
+            let rows = self.mlp.down.affine.weight.view();
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                device,
+                rows.tile::<DownTiles<C>, 1, DownRowsTile<C, m![{ Symbol<Intermediate<C>> }]>>(
+                    tile,
+                ),
+            )
+        }
+
+        #[inline]
+        fn multiply<Cl, S, To, Lane, Group, Out, In>(
+            device: &mut Device,
+            rows: &TrfTensor<bf16, Chip, Cl, S, Lane, Pair<Group, In>>,
+            weight: &Self::Tile<Cl, S, Out, In>,
+        ) -> DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>
+        where
+            Cl: M,
+            S: M + 'static,
+            To: M + 'static,
+            Lane: M + 'static,
+            Group: M + 'static,
+            Out: M + 'static,
+            In: AxisFactor + 'static,
+        {
+            contract(
+                device,
+                Contract::<DmTensor<_, _, _, _, _>>::new(),
+                (rows, weight),
+            )
+        }
+    }
+
+    /// One scale an output, as a load leaves it.
+    type ScaleRow = m![1 # 8];
+
+    impl<const C: Config> Stored<C> for ChannelScaled<C> {
+        type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static> =
+            fp8::channels::Tile<Chip, Cl, S, Out, In>;
+
+        #[inline]
+        fn norms(&self) -> [&Gain<C>; 2] {
+            [
+                &self.input_layernorm.weight.tensor,
+                &self.post_attention_layernorm.weight.tensor,
+            ]
+        }
+
+        #[inline]
+        fn heads(
+            &self,
+            device: &mut Device,
+        ) -> (QueryWeight<C, Self>, KeyWeight<C, Self>, KeyWeight<C, Self>) {
+            type KeySource<Row> = m![KvHeads, Head, { Row }];
+            type Inputs<const C: Config> = m![{ Symbol<Hidden<C>> }];
+            let heads = &self.self_attn.qkv.projection.projection;
+            let (query, key, value) = (&heads.query.tensor, &heads.key.tensor, &heads.value.tensor);
+            // SAFETY: a query head is its group of its KV head, in the same order.
+            let query = unsafe {
+                (
+                    query
+                        .codes
+                        .view()
+                        .reshape::<Chip, QuerySource<C, Inputs<C>>>(),
+                    query
+                        .scales
+                        .view()
+                        .reshape::<Chip, QuerySource<C, ScaleRow>>(),
+                )
+            };
+            // SAFETY: the features are the heads', in head order.
+            let [key, value] = [key, value].map(|weight| unsafe {
+                (
+                    weight.codes.view().reshape::<Chip, KeySource<Inputs<C>>>(),
+                    weight.scales.view().reshape::<Chip, KeySource<ScaleRow>>(),
+                )
+            });
+            (land(device, query), land(device, key), land(device, value))
+        }
+
+        #[inline]
+        fn unlanded() -> OutputWeight<C, Self> {
+            Scaled {
+                codes: DmTensor::new(),
+                scales: DmTensor::new(),
+                extra: (),
+            }
+        }
+
+        #[inline]
+        fn land_output(&self, device: &mut Device, place: &mut OutputWeight<C, Self>) {
+            let output = &self.self_attn.output.tensor;
+            let codes = (output.codes.view(), place.codes.view_mut());
+            contramap::<_, { Transport::Tdma }, (), _>(device, codes);
+            let scales = (output.scales.view(), place.scales.view_mut());
+            contramap::<_, { Transport::Tdma }, (), _>(device, scales);
+        }
+
+        #[inline]
+        fn gate_up(
+            &self,
+            device: &mut Device,
+            tile: usize,
+        ) -> (GateWeight<C, Self>, GateWeight<C, Self>) {
+            let mut term = |term: usize| -> GateWeight<C, Self> {
+                let weight = &self.mlp.up.affine.weight;
+                // SAFETY: the gate's output rows come first, then the up projection's.
+                let (codes, scales) = unsafe {
+                    (
+                        weight
+                            .codes
+                            .view()
+                            .reshape::<Chip, GateUpSource<C, m![{ Symbol<Hidden<C>> }]>>(),
+                        weight
+                            .scales
+                            .view()
+                            .reshape::<Chip, GateUpSource<C, ScaleRow>>(),
+                    )
+                };
+                let tiles = (
+                    gate_up_tile::<C, _, _>(codes, term, tile),
+                    gate_up_tile::<C, _, _>(scales, term, tile),
+                );
+                land(device, tiles)
+            };
+            (term(0), term(1))
+        }
+
+        #[inline]
+        fn down(&self, device: &mut Device, tile: usize) -> DownWeight<C, Self> {
+            let weight = &self.mlp.down.affine.weight;
+            let tiles = (
+                weight
+                    .codes
+                    .view()
+                    .tile::<DownTiles<C>, 1, DownRowsTile<C, m![{ Symbol<Intermediate<C>> }]>>(
+                        tile,
+                    ),
+                weight
+                    .scales
+                    .view()
+                    .tile::<DownTiles<C>, 1, DownRowsTile<C, ScaleRow>>(tile),
+            );
+            land(device, tiles)
+        }
+
+        #[inline]
+        fn multiply<Cl, S, To, Lane, Group, Out, In>(
+            device: &mut Device,
+            rows: &TrfTensor<bf16, Chip, Cl, S, Lane, Pair<Group, In>>,
+            weight: &Self::Tile<Cl, S, Out, In>,
+        ) -> DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>
+        where
+            Cl: M,
+            S: M + 'static,
+            To: M + 'static,
+            Lane: M + 'static,
+            Group: M + 'static,
+            Out: M + 'static,
+            In: AxisFactor + 'static,
+        {
+            contract_channels(device, rows, weight)
+        }
     }
 
     /// How a size's projections divide over the slices of a cluster.
     const fn share(config: Config, part: Part) -> usize {
-        let (output, down, down_tile, inter, inter_tile, rows, heads, gated) =
+        // Memory moves bursts of 256 bytes, and reads a slice the rest of one that it takes a part of:
+        // the widest weights go in runs of whole bursts, or of two at least, in either form.
+        let (output, down, down_tile, inter, inter_tile, rows, keys, heads, mlp, gated) =
             match (config.hidden, config.intermediate) {
-                (1024, 3072) => (32, 64, 64, 192, 192, 128, 128, 96),
-                (2048, 6144) => (64, 128, 128, 192, 192, 128, 256, 192),
-                (2560, 9728) => (80, 80, 40, 152, 152, 160, 320, 608),
-                (4096, 12288) => (128, 256, 64, 384, 128, 128, 256, 384),
-                (4096, 14336) => (128, 256, 64, 448, 112, 128, 256, 448),
+                (1024, 3072) => (32, 64, 64, 192, 192, 128, 128, 128, 128, 96),
+                (2048, 6144) => (64, 128, 128, 192, 192, 128, 128, 256, 256, 192),
+                (2560, 9728) => (80, 160, 80, 304, 152, 128, 256, 512, 256, 512),
+                (4096, 12288) => (128, 256, 64, 384, 128, 128, 128, 256, 256, 384),
+                (4096, 14336) => (128, 256, 64, 448, 112, 128, 128, 256, 256, 448),
+                (5120, 16384) => (160, 320, 64, 512, 128, 128, 256, 320, 320, 512),
                 _ => panic!("no division over the slices is written for these widths"),
             };
-        let hidden = config.hidden;
+        let (hidden, intermediate) = (config.hidden, config.intermediate);
         match part {
             Part::Output => output,
             Part::Down => down,
@@ -624,14 +983,22 @@ pub(in crate::models::decoder) mod dense {
             Part::Inter => inter,
             Part::InterTile => inter_tile,
             Part::Rows => rows,
+            Part::Keys => keys,
             Part::Heads => heads,
             Part::Attended => ATTENDED,
+            Part::Mlp => mlp,
             Part::Gated => gated,
-            Part::RowsCopies => SLICES * rows / hidden,
-            Part::HeadsCopies => SLICES * heads / (4 * config.groups * hidden),
-            Part::KeysCopies => SLICES * rows / (4 * hidden),
+            Part::RowsParts => (hidden / rows).next_power_of_two(),
+            Part::KeysParts => (hidden / keys).next_power_of_two(),
+            Part::HeadsParts => (hidden / heads).next_power_of_two(),
+            Part::MlpParts => (hidden / mlp).next_power_of_two(),
+            Part::GatedParts => (intermediate / gated).next_power_of_two(),
+            Part::RowsCopies => SLICES / share(config, Part::RowsParts),
+            Part::HeadsCopies => SLICES / (4 * config.groups * share(config, Part::HeadsParts)),
+            Part::KeysCopies => SLICES / (4 * share(config, Part::KeysParts)),
             Part::OutputCopies => 2 * SLICES * output * ATTENDED / (hidden * config.query_width()),
-            Part::GateCopies => 2 * SLICES * inter * heads / (config.intermediate * hidden),
+            Part::GateCopies => 2 * SLICES * inter / (intermediate * share(config, Part::MlpParts)),
+            Part::DownCopies => 2 * SLICES * down / (hidden * share(config, Part::GatedParts)),
         }
     }
 
@@ -640,23 +1007,21 @@ pub(in crate::models::decoder) mod dense {
     #[inline]
     pub(in crate::models::decoder) fn forward<
         const C: Config,
-        H: Transfer<In<Dram> = H>,
+        W: Stored<C>,
         const DEPTH: usize,
         const EPSILON: usize,
     >(
         device: &mut Device,
-        stack: &Layers<C, H, DEPTH, EPSILON>,
+        stack: &Layers<W, DEPTH>,
         norms: Option<HeadNorms<'_, DEPTH>>,
         input: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C> {
-        let layer = |index: usize| -> Dense<C, H, EPSILON> {
-            let Ok(layer) = <Dense<C, H, EPSILON> as Transfer>::map::<(Depth<DEPTH>, Dram), Dram, _>(
-                stack,
-                &mut SliceLayer(index),
-            );
+        let layer = |index: usize| -> W {
+            let Ok(layer) = W::map::<(Depth<DEPTH>, Dram), Dram, _>(stack, &mut SliceLayer(index));
             layer
         };
+        let (query_low, query_high) = launch.queries();
         let Launch {
             rows,
             rotation: (low, high),
@@ -670,7 +1035,7 @@ pub(in crate::models::decoder) mod dense {
             let t = 0;
             let x = contramap::<Act<C, R>, { Transport::Tdma }, (), _>(device, (&input, t));
             let mut x: Residual<C, R> = Convert::<f32>::new().forward(device, &x);
-            let mut ahead = load_heads(device, &layer(0));
+            let mut ahead = layer(0).heads(device);
             for l in 0..DEPTH {
                 let this = layer(l);
                 let next = layer((l + 1) % DEPTH);
@@ -680,7 +1045,7 @@ pub(in crate::models::decoder) mod dense {
                 // # Query, key and value heads
                 let gain = contramap::<NormGain<C, R>, { Transport::Tdma }, (), _>(
                     device,
-                    &this.input_layernorm.weight.tensor,
+                    this.norms()[0],
                 );
                 let (gain_q, gain_k) = head_gains(device, norms, l);
                 let rows =
@@ -695,7 +1060,7 @@ pub(in crate::models::decoder) mod dense {
                     contramap::<KeyRows<C, R>, { Transport::Tdma }, (), _>(device, (&spread, t));
                 let gain = contramap::<NormGain<C, R>, { Transport::Tdma }, (), _>(
                     device,
-                    &this.post_attention_layernorm.weight.tensor,
+                    this.norms()[1],
                 );
                 let query = contramap::<QueryTrf<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &query,
@@ -704,25 +1069,14 @@ pub(in crate::models::decoder) mod dense {
                     contramap::<KeyTrf<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &key);
                 let (q, k, v) = {
                     let key = &key;
-                    let q = contract(
-                        device,
-                        Contract::<QProduct<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&query, &w_q),
-                    );
+                    let q: QProduct<C, R> = W::multiply(device, &query, &w_q);
                     // SAFETY: the projection leaves a head in the slices, and the order, the stores name.
                     let q: QStore<C, R> = unsafe { q.reshape() };
-                    let k = contract(
-                        device,
-                        Contract::<KvStore<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (key, &w_k),
-                    );
-                    let v = contract(
-                        device,
-                        Contract::<KvStore<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (key, &w_v),
-                    );
+                    let k: KvStore<C, R> = W::multiply(device, key, &w_k);
+                    let v: KvStore<C, R> = W::multiply(device, key, &w_v);
                     let q = normalize::<_, _, EPSILON>(device, q, &gain_q);
-                    let q = Rotary::<Head, Head>::new().forward(device, (&q, low, high, t));
+                    let q =
+                        Rotary::<Head, Head>::new().forward(device, (&q, query_low, query_high, t));
                     let k = normalize::<_, _, EPSILON>(device, k, &gain_k);
                     let k = Rotary::<Head, Head>::new().forward(device, (&k, low, high, t));
                     (q, k, v)
@@ -750,18 +1104,7 @@ pub(in crate::models::decoder) mod dense {
                     key: &k_hbm,
                     value: &v_hbm,
                 };
-                let mut w_o = OutputWeight::<C>::new();
-                let mut attended = QRowsHbm::<C>::new();
-                PagedAttn::<C>::default().forward(
-                    device,
-                    (
-                        &q_hbm,
-                        &history,
-                        work,
-                        &mut |device: &mut Device| land_output(device, &this, &mut w_o),
-                        &mut attended,
-                    ),
-                );
+                let (attended, w_o) = attend(device, &this, (&q_hbm, &history, work));
                 // SAFETY: a row's query heads in turn are its features.
                 let attended = unsafe {
                     attended.reshape::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>()
@@ -772,16 +1115,12 @@ pub(in crate::models::decoder) mod dense {
                     device,
                     (&attended, t),
                 );
-                let mut pending = load_gate_up(device, &this, 0);
+                let mut pending = this.gate_up(device, 0);
                 let rows = contramap::<OutputTrf<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &rows,
                 );
                 let o = {
-                    let o = contract(
-                        device,
-                        Contract::<Projected<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&rows, &w_o),
-                    );
+                    let o: Projected<C, R> = W::multiply(device, &rows, &w_o);
                     contramap::<Act<C, R>, { Transport::Tdma }, (), _>(device, &o)
                 };
                 let middle = {
@@ -808,19 +1147,11 @@ pub(in crate::models::decoder) mod dense {
                 let last = const { InterPart::<C>::SIZE / InterTile::<C>::SIZE - 1 };
                 #[unroll]
                 for tile in 0..const { InterPart::<C>::SIZE / InterTile::<C>::SIZE - 1 } {
-                    let following = load_gate_up(device, &this, tile + 1);
+                    let following = this.gate_up(device, tile + 1);
                     let (w_gate, w_up) = pending;
                     let product = {
-                        let gate = contract(
-                            device,
-                            Contract::<MlpOut<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                            (&rows, &w_gate),
-                        );
-                        let up = contract(
-                            device,
-                            Contract::<MlpOut<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                            (&rows, &w_up),
-                        );
+                        let gate: MlpOut<C, R> = W::multiply(device, &rows, &w_gate);
+                        let up: MlpOut<C, R> = W::multiply(device, &rows, &w_up);
                         swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
                     };
                     let place = inter
@@ -830,19 +1161,11 @@ pub(in crate::models::decoder) mod dense {
                     contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
                     pending = following;
                 }
-                let mut lowering = load_down(device, &this, 0);
+                let mut lowering = this.down(device, 0);
                 let (w_gate, w_up) = pending;
                 let product = {
-                    let gate = contract(
-                        device,
-                        Contract::<MlpOut<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&rows, &w_gate),
-                    );
-                    let up = contract(
-                        device,
-                        Contract::<MlpOut<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&rows, &w_up),
-                    );
+                    let gate: MlpOut<C, R> = W::multiply(device, &rows, &w_gate);
+                    let up: MlpOut<C, R> = W::multiply(device, &rows, &w_up);
                     swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
                 };
                 let place = inter
@@ -863,13 +1186,9 @@ pub(in crate::models::decoder) mod dense {
                 let last = const { DownPart::<C>::SIZE / DownTile::<C>::SIZE - 1 };
                 #[unroll]
                 for tile in 0..const { DownPart::<C>::SIZE / DownTile::<C>::SIZE - 1 } {
-                    let following = load_down(device, &this, tile + 1);
+                    let following = this.down(device, tile + 1);
                     let weight = lowering;
-                    let lowered = contract(
-                        device,
-                        Contract::<Lowered<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&rows, &weight),
-                    );
+                    let lowered: Lowered<C, R> = W::multiply(device, &rows, &weight);
                     let place = down
                         .view_mut()
                         .tile::<m![1], 1, LoweredRow<C, R, m![1]>>(0)
@@ -877,13 +1196,9 @@ pub(in crate::models::decoder) mod dense {
                     contramap::<_, { Transport::Tdma }, (), _>(device, (lowered.view(), place));
                     lowering = following;
                 }
-                ahead = load_heads(device, &next);
+                ahead = next.heads(device);
                 let weight = lowering;
-                let lowered = contract(
-                    device,
-                    Contract::<Lowered<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                    (&rows, &weight),
-                );
+                let lowered: Lowered<C, R> = W::multiply(device, &rows, &weight);
                 let place = down
                     .view_mut()
                     .tile::<m![1], 1, LoweredRow<C, R, m![1]>>(0)
@@ -905,7 +1220,7 @@ pub(in crate::models::decoder) mod dense {
             let t = 0;
             let x = contramap::<Act<C, R>, { Transport::Tdma }, (), _>(device, (&input, t));
             let mut x: Residual<C, R> = Convert::<f32>::new().forward(device, &x);
-            let mut ahead = load_heads(device, &layer(0));
+            let mut ahead = layer(0).heads(device);
             for l in 0..DEPTH {
                 let this = layer(l);
                 let next = layer((l + 1) % DEPTH);
@@ -915,7 +1230,7 @@ pub(in crate::models::decoder) mod dense {
                 // # Query, key and value heads
                 let gain = contramap::<NormGain<C, R>, { Transport::Tdma }, (), _>(
                     device,
-                    &this.input_layernorm.weight.tensor,
+                    this.norms()[0],
                 );
                 let (gain_q, gain_k) = head_gains(device, norms, l);
                 let rows =
@@ -930,7 +1245,7 @@ pub(in crate::models::decoder) mod dense {
                     contramap::<KeyRows<C, R>, { Transport::Tdma }, (), _>(device, (&spread, t));
                 let gain = contramap::<NormGain<C, R>, { Transport::Tdma }, (), _>(
                     device,
-                    &this.post_attention_layernorm.weight.tensor,
+                    this.norms()[1],
                 );
                 let query = contramap::<QueryTrf<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &query,
@@ -939,25 +1254,14 @@ pub(in crate::models::decoder) mod dense {
                     contramap::<KeyTrf<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &key);
                 let (q, k, v) = {
                     let key = &key;
-                    let q = contract(
-                        device,
-                        Contract::<QProduct<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&query, &w_q),
-                    );
+                    let q: QProduct<C, R> = W::multiply(device, &query, &w_q);
                     // SAFETY: the projection leaves a head in the slices, and the order, the stores name.
                     let q: QStore<C, R> = unsafe { q.reshape() };
-                    let k = contract(
-                        device,
-                        Contract::<KvStore<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (key, &w_k),
-                    );
-                    let v = contract(
-                        device,
-                        Contract::<KvStore<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (key, &w_v),
-                    );
+                    let k: KvStore<C, R> = W::multiply(device, key, &w_k);
+                    let v: KvStore<C, R> = W::multiply(device, key, &w_v);
                     let q = normalize::<_, _, EPSILON>(device, q, &gain_q);
-                    let q = Rotary::<Head, Head>::new().forward(device, (&q, low, high, t));
+                    let q =
+                        Rotary::<Head, Head>::new().forward(device, (&q, query_low, query_high, t));
                     let k = normalize::<_, _, EPSILON>(device, k, &gain_k);
                     let k = Rotary::<Head, Head>::new().forward(device, (&k, low, high, t));
                     (q, k, v)
@@ -985,18 +1289,7 @@ pub(in crate::models::decoder) mod dense {
                     key: &k_hbm,
                     value: &v_hbm,
                 };
-                let mut w_o = OutputWeight::<C>::new();
-                let mut attended = QRowsHbm::<C>::new();
-                PagedAttn::<C>::default().forward(
-                    device,
-                    (
-                        &q_hbm,
-                        &history,
-                        work,
-                        &mut |device: &mut Device| land_output(device, &this, &mut w_o),
-                        &mut attended,
-                    ),
-                );
+                let (attended, w_o) = attend(device, &this, (&q_hbm, &history, work));
                 // SAFETY: a row's query heads in turn are its features.
                 let attended = unsafe {
                     attended.reshape::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>()
@@ -1007,16 +1300,12 @@ pub(in crate::models::decoder) mod dense {
                     device,
                     (&attended, t),
                 );
-                let mut pending = load_gate_up(device, &this, 0);
+                let mut pending = this.gate_up(device, 0);
                 let rows = contramap::<OutputTrf<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &rows,
                 );
                 let o = {
-                    let o = contract(
-                        device,
-                        Contract::<Projected<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&rows, &w_o),
-                    );
+                    let o: Projected<C, R> = W::multiply(device, &rows, &w_o);
                     contramap::<Act<C, R>, { Transport::Tdma }, (), _>(device, &o)
                 };
                 let middle = {
@@ -1043,19 +1332,11 @@ pub(in crate::models::decoder) mod dense {
                 let last = const { InterPart::<C>::SIZE / InterTile::<C>::SIZE - 1 };
                 #[unroll]
                 for tile in 0..const { InterPart::<C>::SIZE / InterTile::<C>::SIZE - 1 } {
-                    let following = load_gate_up(device, &this, tile + 1);
+                    let following = this.gate_up(device, tile + 1);
                     let (w_gate, w_up) = pending;
                     let product = {
-                        let gate = contract(
-                            device,
-                            Contract::<MlpOut<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                            (&rows, &w_gate),
-                        );
-                        let up = contract(
-                            device,
-                            Contract::<MlpOut<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                            (&rows, &w_up),
-                        );
+                        let gate: MlpOut<C, R> = W::multiply(device, &rows, &w_gate);
+                        let up: MlpOut<C, R> = W::multiply(device, &rows, &w_up);
                         swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
                     };
                     let place = inter
@@ -1065,19 +1346,11 @@ pub(in crate::models::decoder) mod dense {
                     contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
                     pending = following;
                 }
-                let mut lowering = load_down(device, &this, 0);
+                let mut lowering = this.down(device, 0);
                 let (w_gate, w_up) = pending;
                 let product = {
-                    let gate = contract(
-                        device,
-                        Contract::<MlpOut<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&rows, &w_gate),
-                    );
-                    let up = contract(
-                        device,
-                        Contract::<MlpOut<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&rows, &w_up),
-                    );
+                    let gate: MlpOut<C, R> = W::multiply(device, &rows, &w_gate);
+                    let up: MlpOut<C, R> = W::multiply(device, &rows, &w_up);
                     swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
                 };
                 let place = inter
@@ -1098,13 +1371,9 @@ pub(in crate::models::decoder) mod dense {
                 let last = const { DownPart::<C>::SIZE / DownTile::<C>::SIZE - 1 };
                 #[unroll]
                 for tile in 0..const { DownPart::<C>::SIZE / DownTile::<C>::SIZE - 1 } {
-                    let following = load_down(device, &this, tile + 1);
+                    let following = this.down(device, tile + 1);
                     let weight = lowering;
-                    let lowered = contract(
-                        device,
-                        Contract::<Lowered<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&rows, &weight),
-                    );
+                    let lowered: Lowered<C, R> = W::multiply(device, &rows, &weight);
                     let place = down
                         .view_mut()
                         .tile::<m![1], 1, LoweredRow<C, R, m![1]>>(0)
@@ -1112,13 +1381,9 @@ pub(in crate::models::decoder) mod dense {
                     contramap::<_, { Transport::Tdma }, (), _>(device, (lowered.view(), place));
                     lowering = following;
                 }
-                ahead = load_heads(device, &next);
+                ahead = next.heads(device);
                 let weight = lowering;
-                let lowered = contract(
-                    device,
-                    Contract::<Lowered<C, R>, { Transport::Direct(Tu::Main) }>::new(),
-                    (&rows, &weight),
-                );
+                let lowered: Lowered<C, R> = W::multiply(device, &rows, &weight);
                 let place = down
                     .view_mut()
                     .tile::<m![1], 1, LoweredRow<C, R, m![1]>>(0)
@@ -1141,7 +1406,7 @@ pub(in crate::models::decoder) mod dense {
             let first = layer(0);
             let gain = contramap::<NormGain<C, Wide<C>>, { Transport::Tdma }, (), _>(
                 device,
-                &first.input_layernorm.weight.tensor,
+                first.norms()[0],
             );
             let (mut x_hbm, mut spread) = (ResidualHbm::<C>::new(), HiddenHbm::<C>::new());
             for t in 0..tiles {
@@ -1155,7 +1420,7 @@ pub(in crate::models::decoder) mod dense {
                 spread =
                     contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (spread, t, &x));
             }
-            let mut ahead = load_heads(device, &first);
+            let mut ahead = first.heads(device);
             for l in 0..DEPTH {
                 let this = layer(l);
                 let next = layer((l + 1) % DEPTH);
@@ -1163,10 +1428,7 @@ pub(in crate::models::decoder) mod dense {
                 // # Query, key and value heads
                 let (w_q, w_k, w_v) = ahead;
                 let (gain_q, gain_k) = head_gains(device, norms, l);
-                let w_o = contramap::<OutputWeight<C>, { Transport::Tdma }, (), _>(
-                    device,
-                    &this.self_attn.output.weight,
-                );
+                let early = const { lands_early::<C>() }.then(|| landed(device, &this));
                 let (mut q_hbm, mut k_hbm, mut v_hbm) =
                     (QRowsHbm::<C>::new(), KvRowsHbm::new(), KvRowsHbm::new());
                 let mut query = contramap::<QueryRows<C, Wide<C>>, { Transport::Tdma }, (), _>(
@@ -1196,26 +1458,14 @@ pub(in crate::models::decoder) mod dense {
                     );
                     let (q, k, v) = {
                         let key = &key_trf;
-                        let q = contract(
-                            device,
-                            Contract::<QProduct<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(
-                            ),
-                            (&query_trf, &w_q),
-                        );
+                        let q: QProduct<C, Wide<C>> = W::multiply(device, &query_trf, &w_q);
                         // SAFETY: the projection leaves a head in the slices, and the order, the stores name.
                         let q: QStore<C, Wide<C>> = unsafe { q.reshape() };
-                        let k = contract(
-                            device,
-                            Contract::<KvStore<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                            (key, &w_k),
-                        );
-                        let v = contract(
-                            device,
-                            Contract::<KvStore<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                            (key, &w_v),
-                        );
+                        let k: KvStore<C, Wide<C>> = W::multiply(device, key, &w_k);
+                        let v: KvStore<C, Wide<C>> = W::multiply(device, key, &w_v);
                         let q = normalize::<_, _, EPSILON>(device, q, &gain_q);
-                        let q = Rotary::<Head, Head>::new().forward(device, (&q, low, high, t));
+                        let q = Rotary::<Head, Head>::new()
+                            .forward(device, (&q, query_low, query_high, t));
                         let k = normalize::<_, _, EPSILON>(device, k, &gain_k);
                         let k = Rotary::<Head, Head>::new().forward(device, (&k, low, high, t));
                         (q, k, v)
@@ -1238,25 +1488,14 @@ pub(in crate::models::decoder) mod dense {
                 );
                 let (q, k, v) = {
                     let key = &key_trf;
-                    let q = contract(
-                        device,
-                        Contract::<QProduct<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&query_trf, &w_q),
-                    );
+                    let q: QProduct<C, Wide<C>> = W::multiply(device, &query_trf, &w_q);
                     // SAFETY: the projection leaves a head in the slices, and the order, the stores name.
                     let q: QStore<C, Wide<C>> = unsafe { q.reshape() };
-                    let k = contract(
-                        device,
-                        Contract::<KvStore<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                        (key, &w_k),
-                    );
-                    let v = contract(
-                        device,
-                        Contract::<KvStore<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                        (key, &w_v),
-                    );
+                    let k: KvStore<C, Wide<C>> = W::multiply(device, key, &w_k);
+                    let v: KvStore<C, Wide<C>> = W::multiply(device, key, &w_v);
                     let q = normalize::<_, _, EPSILON>(device, q, &gain_q);
-                    let q = Rotary::<Head, Head>::new().forward(device, (&q, low, high, last_rows));
+                    let q = Rotary::<Head, Head>::new()
+                        .forward(device, (&q, query_low, query_high, last_rows));
                     let k = normalize::<_, _, EPSILON>(device, k, &gain_k);
                     let k = Rotary::<Head, Head>::new().forward(device, (&k, low, high, last_rows));
                     (q, k, v)
@@ -1278,6 +1517,7 @@ pub(in crate::models::decoder) mod dense {
                 cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
                 let attended = PagedAttn::<C>::default()
                     .forward(device, (&cache, (&q_hbm, &k_hbm, &v_hbm), work, l));
+                let w_o = early.unwrap_or_else(|| landed(device, &this));
                 // SAFETY: a row's query heads in turn are its features.
                 let attended = unsafe {
                     attended.reshape::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>()
@@ -1286,9 +1526,9 @@ pub(in crate::models::decoder) mod dense {
                 // # Output projection
                 let gain = contramap::<NormGain<C, Wide<C>>, { Transport::Tdma }, (), _>(
                     device,
-                    &this.post_attention_layernorm.weight.tensor,
+                    this.norms()[1],
                 );
-                let mut pending = load_gate_up(device, &this, 0);
+                let mut pending = this.gate_up(device, 0);
                 let mut middle = ResidualHbm::<C>::new();
                 let mut rows = contramap::<OutputRows<C, Wide<C>>, { Transport::Tdma }, (), _>(
                     device,
@@ -1308,12 +1548,7 @@ pub(in crate::models::decoder) mod dense {
                         (&attended, t + 1),
                     );
                     let o = {
-                        let o = contract(
-                            device,
-                            Contract::<Projected<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(
-                            ),
-                            (&register, &w_o),
-                        );
+                        let o: Projected<C, Wide<C>> = W::multiply(device, &register, &w_o);
                         contramap::<Act<C, Wide<C>>, { Transport::Tdma }, (), _>(device, &o)
                     };
                     let m = {
@@ -1346,11 +1581,7 @@ pub(in crate::models::decoder) mod dense {
                     (&x_hbm, last_rows),
                 );
                 let o = {
-                    let o = contract(
-                        device,
-                        Contract::<Projected<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&register, &w_o),
-                    );
+                    let o: Projected<C, Wide<C>> = W::multiply(device, &register, &w_o);
                     contramap::<Act<C, Wide<C>>, { Transport::Tdma }, (), _>(device, &o)
                 };
                 let m = {
@@ -1375,7 +1606,7 @@ pub(in crate::models::decoder) mod dense {
                 let mut inter = InterHbm::<C, Wide<C>, WidePlaces<C>>::new();
                 #[unroll]
                 for tile in 0..const { InterPart::<C>::SIZE / InterTile::<C>::SIZE - 1 } {
-                    let following = load_gate_up(device, &this, tile + 1);
+                    let following = this.gate_up(device, tile + 1);
                     let (w_gate, w_up) = pending;
                     {
                         let mut rows = contramap::<GateRows<C, Wide<C>>, { Transport::Tdma }, (), _>(
@@ -1393,26 +1624,12 @@ pub(in crate::models::decoder) mod dense {
                                 device,
                                 (&spread, t + 1),
                             );
-                            let product =
-                                {
-                                    let gate = contract(
-                                        device,
-                                        Contract::<
-                                            MlpOut<C, Wide<C>>,
-                                            { Transport::Direct(Tu::Main) },
-                                        >::new(),
-                                        (&register, &w_gate),
-                                    );
-                                    let up = contract(
-                                        device,
-                                        Contract::<
-                                            MlpOut<C, Wide<C>>,
-                                            { Transport::Direct(Tu::Main) },
-                                        >::new(),
-                                        (&register, &w_up),
-                                    );
-                                    swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
-                                };
+                            let product = {
+                                let gate: MlpOut<C, Wide<C>> =
+                                    W::multiply(device, &register, &w_gate);
+                                let up: MlpOut<C, Wide<C>> = W::multiply(device, &register, &w_up);
+                                swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
+                            };
                             let place = inter
                                 .view_mut()
                                 .tile::<WidePlaces<C>, 1, InterRow<C, Wide<C>, WidePlaces<C>>>(t)
@@ -1431,9 +1648,8 @@ pub(in crate::models::decoder) mod dense {
                             _,
                         >(device, &rows);
                         let product = {
-                            let gate = contract(device, Contract::<MlpOut<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(), (&register, &w_gate));
-                            let up =
-                            contract(device, Contract::<MlpOut<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(), (&register, &w_up));
+                            let gate: MlpOut<C, Wide<C>> = W::multiply(device, &register, &w_gate);
+                            let up: MlpOut<C, Wide<C>> = W::multiply(device, &register, &w_up);
                             swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
                         };
                         let place = inter
@@ -1446,7 +1662,7 @@ pub(in crate::models::decoder) mod dense {
                     }
                     pending = following;
                 }
-                let mut lowering = load_down(device, &this, 0);
+                let mut lowering = this.down(device, 0);
                 let last = const { InterPart::<C>::SIZE / InterTile::<C>::SIZE - 1 };
                 let (w_gate, w_up) = pending;
                 {
@@ -1466,9 +1682,8 @@ pub(in crate::models::decoder) mod dense {
                             (&spread, t + 1),
                         );
                         let product = {
-                            let gate = contract(device, Contract::<MlpOut<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(), (&register, &w_gate));
-                            let up =
-                            contract(device, Contract::<MlpOut<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(), (&register, &w_up));
+                            let gate: MlpOut<C, Wide<C>> = W::multiply(device, &register, &w_gate);
+                            let up: MlpOut<C, Wide<C>> = W::multiply(device, &register, &w_up);
                             swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
                         };
                         let place = inter
@@ -1482,16 +1697,8 @@ pub(in crate::models::decoder) mod dense {
                             device, &rows,
                         );
                     let product = {
-                        let gate = contract(
-                            device,
-                            Contract::<MlpOut<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                            (&register, &w_gate),
-                        );
-                        let up = contract(
-                            device,
-                            Contract::<MlpOut<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                            (&register, &w_up),
-                        );
+                        let gate: MlpOut<C, Wide<C>> = W::multiply(device, &register, &w_gate);
+                        let up: MlpOut<C, Wide<C>> = W::multiply(device, &register, &w_up);
                         swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
                     };
                     let place = inter
@@ -1505,7 +1712,7 @@ pub(in crate::models::decoder) mod dense {
                 let mut down = DownOut::<C, Wide<C>, WideTiles<C>>::new();
                 #[unroll]
                 for tile in 0..const { DownPart::<C>::SIZE / DownTile::<C>::SIZE - 1 } {
-                    let following = load_down(device, &this, tile + 1);
+                    let following = this.down(device, tile + 1);
                     let weight = lowering;
                     let mut rows = contramap::<DownRows<C, Wide<C>>, { Transport::Tdma }, (), _>(
                         device,
@@ -1528,11 +1735,7 @@ pub(in crate::models::decoder) mod dense {
                                     t + 1,
                                 ),
                         );
-                        let lowered = contract(
-                            device,
-                            Contract::<Lowered<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                            (&register, &weight),
-                        );
+                        let lowered: Lowered<C, Wide<C>> = W::multiply(device, &register, &weight);
                         let place = down
                             .view_mut()
                             .tile::<WideTiles<C>, 1, LoweredRow<C, Wide<C>, WideTiles<C>>>(t)
@@ -1543,11 +1746,7 @@ pub(in crate::models::decoder) mod dense {
                         contramap::<DownTrf<C, Wide<C>>, { Transport::Direct(Tu::Sub) }, (), _>(
                             device, &rows,
                         );
-                    let lowered = contract(
-                        device,
-                        Contract::<Lowered<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&register, &weight),
-                    );
+                    let lowered: Lowered<C, Wide<C>> = W::multiply(device, &register, &weight);
                     let place = down
                         .view_mut()
                         .tile::<WideTiles<C>, 1, LoweredRow<C, Wide<C>, WideTiles<C>>>(last_rows)
@@ -1555,10 +1754,10 @@ pub(in crate::models::decoder) mod dense {
                     contramap::<_, { Transport::Tdma }, (), _>(device, (lowered.view(), place));
                     lowering = following;
                 }
-                ahead = load_heads(device, &next);
+                ahead = next.heads(device);
                 let gain = contramap::<NormGain<C, Wide<C>>, { Transport::Tdma }, (), _>(
                     device,
-                    &next.input_layernorm.weight.tensor,
+                    next.norms()[0],
                 );
                 let last = const { DownPart::<C>::SIZE / DownTile::<C>::SIZE - 1 };
                 let weight = lowering;
@@ -1578,11 +1777,7 @@ pub(in crate::models::decoder) mod dense {
                         .view()
                         .tile::<WidePlaces<C>, 1, InterRead<C, Wide<C>, WidePlaces<C>>>(1),
                 );
-                let lowered = contract(
-                    device,
-                    Contract::<Lowered<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                    (&register, &weight),
-                );
+                let lowered: Lowered<C, Wide<C>> = W::multiply(device, &register, &weight);
                 let place = down
                     .view_mut()
                     .tile::<WideTiles<C>, 1, LoweredRow<C, Wide<C>, WideTiles<C>>>(0)
@@ -1600,11 +1795,7 @@ pub(in crate::models::decoder) mod dense {
                             .view()
                             .tile::<WidePlaces<C>, 1, InterRead<C, Wide<C>, WidePlaces<C>>>(t + 2),
                     );
-                    let lowered = contract(
-                        device,
-                        Contract::<Lowered<C, Wide<C>>, { Transport::Direct(Tu::Main) }>::new(),
-                        (&register, &weight),
-                    );
+                    let lowered: Lowered<C, Wide<C>> = W::multiply(device, &register, &weight);
                     let sum = {
                         let residual = contramap::<Residual<C, Wide<C>>, { Transport::Tdma }, (), _>(
                             device,
@@ -1700,6 +1891,47 @@ pub(in crate::models::decoder) mod dense {
         }
     }
 
+    /// Whether the output projection's weights land before the scores of the attention before it: those
+    /// of a prompt chunk leave a slice two pages for them.
+    const fn lands_early<const C: Config>() -> bool {
+        OPart::<C>::SIZE * ATTENDED * size_of::<bf16>() <= 2 * PAGE
+    }
+
+    /// The output projection's weights.
+    #[inline]
+    fn landed<const C: Config, W: Stored<C>>(device: &mut Device, layer: &W) -> OutputWeight<C, W> {
+        let mut place = W::unlanded();
+        layer.land_output(device, &mut place);
+        place
+    }
+
+    /// The attended rows, and the output projection's weights: they land once the last history read is
+    /// in flight, as the scores that follow need no transfer, or behind scores that leave them no room.
+    #[inline]
+    fn attend<const C: Config, W: Stored<C>>(
+        device: &mut Device,
+        layer: &W,
+        (query, history, work): (
+            &QRowsHbm<C>,
+            &paged::Retained<'_, Reach, KvHeads, Head>,
+            &LayerWork<'_, C>,
+        ),
+    ) -> (QRowsHbm<C>, OutputWeight<C, W>) {
+        if const { lands_early::<C>() } {
+            let mut weight = W::unlanded();
+            let mut attended = QRowsHbm::<C>::new();
+            let land = &mut |device: &mut Device| layer.land_output(device, &mut weight);
+            PagedAttn::<C>::default().forward(device, (query, history, work, land, &mut attended));
+            (attended, weight)
+        } else {
+            let mut attended = QRowsHbm::<C>::new();
+            let nothing = &mut |_: &mut Device| {};
+            PagedAttn::<C>::default()
+                .forward(device, (query, history, work, nothing, &mut attended));
+            (attended, landed(device, layer))
+        }
+    }
+
     /// The gains of layer `layer`'s query and key heads, in the slices `Q` and `K` that hold them.
     #[inline]
     fn head_gains<Q: M, K: M, const DEPTH: usize>(
@@ -1718,92 +1950,32 @@ pub(in crate::models::decoder) mod dense {
         unsafe { (Some(query.reshape()), Some(key.reshape())) }
     }
 
-    #[inline]
-    fn load_heads<const C: Config, H: Transfer, const EPSILON: usize>(
-        device: &mut Device,
-        layer: &Dense<C, H, EPSILON>,
-    ) -> (QueryWeight<C>, KeyWeight<C>, KeyWeight<C>) {
-        let heads = &layer.self_attn.qkv.projection.projection;
-        // SAFETY: a query head is its group of its KV head, in the same order.
-        let query = {
-            let query = heads.query.weight.view();
-            unsafe {
-                query.reshape::<Chip, m![KvHeads, { Symbol<Groups<C>> }, Head, { Symbol<Hidden<C>> }]>()
-            }
-        };
-        (
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, query),
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-                device,
-                &heads.key.weight,
-            ),
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-                device,
-                &heads.value.weight,
-            ),
-        )
+    /// Output tile `tile` of the rows of `term`, the gate's or the up projection's.
+    fn gate_up_tile<'w, const C: Config, D: Scalar, Row: M>(
+        rows: HbmTensorView<'w, D, Chip, GateUpSource<C, Row>>,
+        term: usize,
+        tile: usize,
+    ) -> HbmTensorView<'w, D, Chip, GateUpTile<C, Row>> {
+        rows.tile::<m![Term], 1, m![Term = 1 # Term, { Symbol<Intermediate<C>> }, { Row }]>(term)
+            .tile::<InterTiles<C>, 1, GateUpTile<C, Row>>(tile)
     }
 
-    /// Output tile `tile` of the gate's weights and of the up projection's.
+    /// The codes and the scales of a weight, each output's scale in every slice that holds it.
     #[inline]
-    fn load_gate_up<const C: Config, H: Transfer, const EPSILON: usize>(
+    fn land<Cl: M, S: M, Out: M + 'static, In: M + 'static, Codes: M, Scales: M>(
         device: &mut Device,
-        layer: &Dense<C, H, EPSILON>,
-        tile: usize,
-    ) -> (GateWeight<C>, GateWeight<C>) {
-        let weights = &layer.mlp.up;
-        let mut term = |term: usize| -> GateWeight<C> {
-            // SAFETY: the gate's output rows come first, then the up projection's.
-            let weights = {
-                let weights = weights.affine.weight.view();
-                unsafe {
-                    weights.reshape::<Chip, m![Term, { Symbol<Intermediate<C>> }, { Symbol<Hidden<C>> }]>()
-                }
-            };
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, weights
-                .tile::<
-                    m![Term],
-                    1,
-                    m![Term = 1 # Term, { Symbol<Intermediate<C>> }, { Symbol<Hidden<C>> }],
-                >(term)
-                .tile::<
-                    m![{ Symbol<Intermediate<C>> } % ({ Symbol<InterPart<C>> }) / ({ Symbol<InterTile<C>> })],
-                    1,
-                    m![
-                        Term = 1 # Term,
-                        { Symbol<Intermediate<C>> } / ({ Symbol<InterPart<C>> }),
-                        { Symbol<Intermediate<C>> } % ({ Symbol<InterPart<C>> }) / ({ Symbol<InterTile<C>> })
-                            = 1 # ({ Symbol<InterPart<C>> } / ({ Symbol<InterTile<C>> })),
-                        { Symbol<Intermediate<C>> } % ({ Symbol<InterTile<C>> }),
-                        { Symbol<Hidden<C>> }
-                    ],
-                >(tile))
-        };
-        (term(0), term(1))
-    }
-
-    /// Output tile `tile` of the down projection's weights.
-    #[inline]
-    fn load_down<const C: Config, H: Transfer, const EPSILON: usize>(
-        device: &mut Device,
-        layer: &Dense<C, H, EPSILON>,
-        tile: usize,
-    ) -> DownWeight<C> {
-        let down = &layer.mlp.down;
-        contramap::<DownWeight<C>, { Transport::Tdma }, (), _>(device, down.affine
-            .weight
-            .view()
-            .tile::<
-                m![{ Symbol<Hidden<C>> } % ({ Symbol<DownPart<C>> }) / ({ Symbol<DownTile<C>> })],
-                1,
-                m![
-                    { Symbol<Hidden<C>> } / ({ Symbol<DownPart<C>> }),
-                    { Symbol<Hidden<C>> } % ({ Symbol<DownPart<C>> }) / ({ Symbol<DownTile<C>> })
-                        = 1 # ({ Symbol<DownPart<C>> } / ({ Symbol<DownTile<C>> })),
-                    { Symbol<Hidden<C>> } % ({ Symbol<DownTile<C>> }),
-                    { Symbol<Intermediate<C>> }
-                ],
-            >(tile))
+        (codes, scales): (
+            HbmTensorView<'_, f8e4m3, Chip, Codes>,
+            HbmTensorView<'_, f32, Chip, Scales>,
+        ),
+    ) -> fp8::channels::Tile<Chip, Cl, S, Out, In> {
+        Scaled {
+            codes: contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, codes),
+            scales: contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                device, scales,
+            ),
+            extra: (),
+        }
     }
 }
 

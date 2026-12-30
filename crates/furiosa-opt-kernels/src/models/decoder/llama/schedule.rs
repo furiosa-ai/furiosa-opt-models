@@ -101,7 +101,9 @@ impl<'i, 'a, 's, 'b>
             (&model.body, &model.rotary_emb),
             (input, embedded, blocks),
             |device, stack, hidden, launch| {
-                dense::forward::<CONFIG, (), DEPTH, EPSILON>(device, stack, None, hidden, launch)
+                dense::forward::<CONFIG, Dense<CONFIG>, DEPTH, EPSILON>(
+                    device, stack, None, hidden, launch,
+                )
             },
         );
         lm_head.read(device, &rows, selected, tokens);

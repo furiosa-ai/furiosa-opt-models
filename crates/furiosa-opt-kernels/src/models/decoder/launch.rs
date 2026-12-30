@@ -241,6 +241,15 @@ pub(crate) struct Launch<'a, const C: Config> {
     pub(crate) work: &'a LayerWork<'a, C>,
 }
 
+impl<'a, const C: Config> Launch<'a, C> {
+    /// The rotation of the rows' queries, which scales them where they are
+    /// [`tempered`](Config::tempered).
+    #[inline]
+    pub(crate) fn queries(&self) -> (&'a RotHbm, &'a RotHbm) {
+        self.tempered.unwrap_or(self.rotation)
+    }
+}
+
 axes![RowTile = 128];
 
 type ActS<const C: Config> = m![RowTile / 8, { Symbol<Hidden<C>> } / ({ Symbol<Hidden<C>> } / 16)];
@@ -653,7 +662,7 @@ where
         |device, stack, hidden, launch| {
             let reads = Reads {
                 live: launch.cache.rows,
-                queries: launch.tempered.unwrap_or(launch.rotation),
+                queries: launch.queries(),
                 keys: launch.rotation,
                 work: launch.work,
             };

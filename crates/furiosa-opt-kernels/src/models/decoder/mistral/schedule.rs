@@ -91,7 +91,7 @@ impl<'i, 'a, 's, 'b>
             (&model.body, &model.rotary_emb),
             (input, embedded, blocks),
             |device, stack, hidden, launch| {
-                qwen3::dense::forward::<CONFIG, (), LAYERS, { llama::EPSILON }>(
+                qwen3::dense::forward::<CONFIG, llama::Dense<CONFIG>, LAYERS, { llama::EPSILON }>(
                     device, stack, None, hidden, launch,
                 )
             },
