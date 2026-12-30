@@ -23,12 +23,16 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 ROOT = Path(__file__).resolve().parents[1]
-PYPROJECTS = [
-    ROOT / "pyproject.toml",
-    ROOT / "crates/furiosa-opt-python/pyproject.toml",
-    ROOT / "integrations/furiosa-opt-vllm/pyproject.toml",
-    ROOT / "integrations/furiosa-opt-sglang/pyproject.toml",
-]
+
+
+def project_manifests() -> list[Path]:
+    """Discover every in-tree Python project manifest, including future packages."""
+    generated_directories = {".git", ".venv", "build", "dist", "site", "target"}
+    return sorted(
+        path
+        for path in ROOT.rglob("pyproject.toml")
+        if not generated_directories.intersection(path.relative_to(ROOT).parts)
+    )
 
 
 def normalized(name: str) -> str:
@@ -38,7 +42,7 @@ def normalized(name: str) -> str:
 def external_requirements() -> tuple[dict[tuple[str, str], set[str]], set[str]]:
     requirements: dict[tuple[str, str], set[str]] = defaultdict(set)
     internal_projects: set[str] = set()
-    project_data = [(path, tomllib.loads(path.read_text())) for path in PYPROJECTS]
+    project_data = [(path, tomllib.loads(path.read_text())) for path in project_manifests()]
     for _, data in project_data:
         project = data.get("project", {})
         if project.get("name"):
