@@ -180,7 +180,6 @@ impl PagedCache {
     }
 
     /// Return free block count for one cache-spec pool.
-    #[cfg(test)]
     pub fn available(&self, pool_index: usize) -> Result<usize, ServeError> {
         let cache = self
             .inner

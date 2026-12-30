@@ -55,7 +55,6 @@ impl BlockPool {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn available(&self) -> usize {
         self.free.len()
     }

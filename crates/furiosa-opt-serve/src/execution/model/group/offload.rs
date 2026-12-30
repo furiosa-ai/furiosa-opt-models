@@ -101,11 +101,11 @@ impl DecoderGroupInstance {
         }
         let missing = self.stages[0].decoder.missing_pages(batch)?;
         loop {
-            if missing.iter().enumerate().all(|(pool, missing)| {
-                self.cache
-                    .available(pool)
-                    .is_ok_and(|available| available >= *missing)
-            }) {
+            let mut has_capacity = true;
+            for (pool, missing) in missing.iter().enumerate() {
+                has_capacity &= self.cache.available(pool)? >= *missing;
+            }
+            if has_capacity {
                 break;
             }
             let Some((namespace, tokens, pages)) = self.cache.oldest_prefix()? else {

@@ -455,17 +455,43 @@ mod wire_conformance_fixtures {
         let fixture: Value = serde_json::from_str(EMBEDDING_REQUEST).unwrap();
         let request: OpenAiEmbeddingRequest =
             serde_json::from_value(fixture["request"].clone()).unwrap();
-        let inputs = match request.input {
-            OpenAiEmbeddingInput::One(input) => vec![input],
-            OpenAiEmbeddingInput::Many(inputs) => inputs,
+        let input = match request.input {
+            OpenAiEmbeddingInput::One(input) => {
+                EmbeddingInput::new(vec![input], request.dimensions)
+            }
+            OpenAiEmbeddingInput::Many(inputs) => EmbeddingInput::new(inputs, request.dimensions),
+            OpenAiEmbeddingInput::TokenIds(tokens) => {
+                EmbeddingInput::from_token_ids(vec![tokens], request.dimensions)
+            }
+            OpenAiEmbeddingInput::TokenBatch(tokens) => {
+                EmbeddingInput::from_token_ids(tokens, request.dimensions)
+            }
         };
-        let input = EmbeddingInput::new(inputs, request.dimensions).unwrap();
+        let input = input.unwrap();
 
         assert_eq!(request.model, fixture["expected"]["model"]);
         assert_eq!(input.inputs(), ["first", "second"]);
         assert_eq!(input.dimensions(), Some(2));
         assert_eq!(request.encoding_format.as_deref(), Some("base64"));
         assert_eq!(request.user.as_deref(), Some("tenant-a"));
+    }
+
+    #[test]
+    fn embedding_wire_preserves_token_ids_and_token_batch_boundaries() {
+        let request: OpenAiEmbeddingRequest = serde_json::from_value(serde_json::json!({
+            "model": "fixture", "input": [1, 2, 3], "dimensions": 2,
+        }))
+        .unwrap();
+        assert!(
+            matches!(request.input, OpenAiEmbeddingInput::TokenIds(tokens) if tokens == [1, 2, 3])
+        );
+        let request: OpenAiEmbeddingRequest = serde_json::from_value(serde_json::json!({
+            "model": "fixture", "input": [[1, 2], [3]], "dimensions": 2,
+        }))
+        .unwrap();
+        assert!(
+            matches!(request.input, OpenAiEmbeddingInput::TokenBatch(tokens) if tokens == [vec![1, 2], vec![3]])
+        );
     }
 
     #[test]
