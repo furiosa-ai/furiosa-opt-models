@@ -51,7 +51,7 @@ class Platform(SRTPlatform):
         speculation = decoder.speculation(server_args)
         speculative = speculation is not None
         raw: dict[str, Any] = server_args._raw_input
-        # The srt_empty install omits xgrammar; constrained-output requests are refused below.
+        # Structured outputs are not yet implemented, and srt_empty omits SGLang's default backend.
         if raw.get("grammar_backend") is None:
             server_args.grammar_backend = "none"
         # One scheduler drives every chip of a split model, which SGLang's ranks would each load

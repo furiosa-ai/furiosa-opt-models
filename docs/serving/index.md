@@ -413,7 +413,8 @@ Asking for a feature that is not supported yet has one of three outcomes:
 
 Why each feature is not served yet:
 
-- **Sampling, logprobs and logit changes**: structured outputs (and so a `required` or named tool choice), custom logits processors, watermarking, penalties and logit bias. A decoder call returns each row's greedy token, not the scores of the vocabulary.
+- **Structured outputs**: neither plugin serves grammar-constrained requests yet. This is an implementation gap and remains required follow-up work; the SGLang plugin currently defaults its grammar backend to `none` because its device-agnostic install profile omits XGrammar.
+- **Sampling, logprobs and logit changes**: custom logits processors, watermarking, penalties and logit bias. A decoder call returns each row's greedy token, not the scores of the vocabulary.
 - **Other score heads**: only a Qwen3 sequence-classification head is served; [Qwen3 Reranker](../models/qwen3-reranker.md#supported-sequence-score-head) explains why `classifier_from_token` and the original Qwen3 reranker are not.
 - **Prompt embeddings**: a decoder call takes token IDs.
 - **Multimodal generation requests**: neither plugin's generation endpoint accepts images, video or audio. Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but neither plugin serves its language-only consumer.

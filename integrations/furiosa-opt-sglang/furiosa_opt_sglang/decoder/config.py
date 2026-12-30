@@ -159,7 +159,7 @@ SERVED: Final = (
     Contract(
         "grammar_backend",
         one_of(None, "none"),
-        "does not support structured outputs; use --grammar-backend none",
+        "structured outputs are not yet implemented; use --grammar-backend none",
     ),
     # Of SGLang's EPD roles the engine runs only registered encoder-only media producers.
     Contract.off("language_only"),
