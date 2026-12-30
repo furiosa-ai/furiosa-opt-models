@@ -340,20 +340,47 @@ fn normalize<Count: AxisName>(
     epsilon: &Scalar,
     scale: Option<&Scalar>,
 ) -> Heads<Count> {
-    type Values<Count> =
-        DmTensor<f32, Chip, HeadCluster, HeadSlices<Count>, m![Batch % 8, 1, 1 # 8]>;
+    axes![Chunks = 8];
+    type Channels = Symbol<normalization::Chunk<Head>>;
+    type Values<Count, Rows> =
+        DmTensor<f32, Chip, HeadCluster, HeadSlices<Count>, m![{ Rows }, 1 # 8]>;
     type Register<Count, E> = VrfTensor<f32, Chip, HeadCluster, HeadSlices<Count>, E>;
     type Eights = Packets<m![Batch % 8, 1, Head / 8], m![Head % 8]>;
     type One<Count> = DmTensor<f32, Chip, HeadCluster, HeadSlices<Count>, m![1 # 8]>;
     let epsilon = contramap::<One<Count>, { Transport::Tdma }, (), _>(device, epsilon);
     let epsilon = scalar::register(device, &epsilon);
-    let squares = reduce(
+    // An FP32 sum depends on its order: this one adds chunk by chunk, as a norm whose slices split a
+    // head does.
+    // SAFETY: a head is its chunks in order.
+    let parts = unsafe {
+        heads
+            .view()
+            .reshape::<Chip, HeadCluster, HeadSlices<Count>, m![Batch % 8, 1, Chunks, { Channels }]>()
+    };
+    let chunks = reduce(
         &mut *device,
-        Reduce::<{ ReduceOp::Sum }, Values<Count>, Along<Head, Eights, m![Batch % 8, 1]>>::on(
+        Reduce::<
+            { ReduceOp::Sum },
+            Values<Count, m![Batch % 8, 1, Chunks]>,
+            Along<
+                normalization::Chunk<Head>,
+                Packets<m![Batch % 8, 1, Chunks, { Channels } / 8], m![{ Channels } % 8]>,
+                m![Batch % 8, 1, Chunks],
+            >,
+        >::on(
             |x| x.narrow().square(),
             |sum| sum.div(const { Head::SIZE as f32 }).pad(),
         ),
-        heads.view(),
+        parts,
+    );
+    let squares = reduce(
+        &mut *device,
+        Reduce::<
+            { ReduceOp::Sum },
+            Values<Count, m![Batch % 8, 1]>,
+            Along<Chunks, Packets<m![Batch % 8, 1, Chunks], m![1 # 8]>, m![Batch % 8, 1]>,
+        >::on(|x| x.first(), |sum| sum.pad()),
+        chunks.view(),
     );
     let inverse = map(
         &mut *device,
