@@ -11,15 +11,7 @@ use std::marker::PhantomData;
 
 pub(crate) type Vector<W, Chips = Chip> = HbmTensor<bf16, Chips, m![W]>;
 
-#[derive(Clone, Debug)]
-pub(super) struct Rows<W>(PhantomData<W>);
-
-impl<W: AxisName> AxisName for Rows<W> {
-    const NAME: Ident = Ident::new("Rows");
-    const SIZE: usize = W::SIZE / 64;
-}
-
-pub(super) type Block<W> = Symbol<Rows<W>>;
+pub(super) type Block<W> = m![W / 64];
 pub(super) type Slices<I, O> = m![O / ({ Block<O> }), 1 # 2, I / (I / 2)];
 pub(super) type Reduced<O> = m![O / ({ Block<O> }), 1 # 2, 1 # 2];
 type Elements<O> = m![O % ({ Block<O> }) = 4];

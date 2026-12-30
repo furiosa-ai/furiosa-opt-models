@@ -3,6 +3,7 @@
 //! for another chip's rows.
 
 use crate::kernels::activation::elementwise::add::add_views;
+use crate::kernels::linear::panels::Count;
 use crate::primitives::order::Packets;
 use crate::primitives::{Map, Transport, contramap, map};
 use furiosa_opt_std::prelude::*;
@@ -68,15 +69,6 @@ impl<R: AxisName, W: AxisName> AxisName for Tile<R, W> {
         }
         rows
     };
-}
-
-/// The passes of a sum of rows.
-#[derive(Clone, Debug)]
-struct Tiles<R, W>(PhantomData<(R, W)>);
-
-impl<R: AxisName, W: AxisName> AxisName for Tiles<R, W> {
-    const NAME: Ident = Ident::new("SumPasses");
-    const SIZE: usize = R::SIZE / Tile::<R, W>::SIZE;
 }
 
 /// Floating-point storage supported by the chip sum.
@@ -162,43 +154,43 @@ pub(crate) fn all_reduce_matrix<D: OutputScalar, R: AxisName, W: AxisName, const
     device: &mut Device,
     input: HbmTensor<D, ChipMap<N>, m![R, W]>,
 ) -> HbmTensor<D, ChipMap<N>, m![R, W]> {
-    type T<R, W> = Tile<R, W>;
-    type Passes<R, W> = m![{ Symbol<Tiles<R, W>> }];
+    /// The passes of a sum of rows.
+    type Passes<R, W> = Symbol<Count<R, Tile<R, W>>>;
     const { assert!(W::SIZE > 0 && W::SIZE % 1024 == 0 && W::SIZE <= 32768) };
     let rows = input
         .view()
-        .relabel::<ChipMap<N>, m![{ Symbol<Tiles<R, W>> }, { Symbol<T<R, W>> }, W]>();
+        .relabel::<ChipMap<N>, m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W]>();
     let mut output: HbmTensor<D, ChipMap<N>, m![R, W]> = HbmTensor::new();
     for pass in 0..<Passes<R, W> as M>::SIZE {
-        let tile = contramap::<RowsLocal<D, ChipMap<N>, T<R, W>, W>, { Transport::Tdma }, (), _>(
+        let tile = contramap::<RowsLocal<D, ChipMap<N>, Tile<R, W>, W>, { Transport::Tdma }, (), _>(
             device,
             rows.tile::<Passes<R, W>, 1, m![
-                { Symbol<Tiles<R, W>> } = 1 # ({ Symbol<Tiles<R, W>> }),
-                { Symbol<T<R, W>> },
+                { Passes<R, W> } = 1 # ({ Passes<R, W> }),
+                { Symbol<Tile<R, W>> },
                 W
             ]>(pass),
         );
         let mut sum = contramap::<
-            RowsLocal<f32, ChipMap<N>, T<R, W>, W>,
+            RowsLocal<f32, ChipMap<N>, Tile<R, W>, W>,
             { Transport::Direct(Tu::Main) },
-            RowColumns<T<R, W>, W>,
+            RowColumns<Tile<R, W>, W>,
             _,
         >(&mut *device, tile.view());
         #[unroll]
         for round in 0..const { rounds(N) } {
-            sum = reduce_rows_round::<_, T<R, W>, W>(device, sum, round);
+            sum = reduce_rows_round::<_, Tile<R, W>, W>(device, sum, round);
         }
         let target = output
             .view_mut()
-            .relabel::<ChipMap<N>, m![{ Symbol<Tiles<R, W>> }, { Symbol<T<R, W>> }, W]>();
-        let sum = D::narrow_rows::<ChipMap<N>, T<R, W>, W>(device, sum);
+            .relabel::<ChipMap<N>, m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W]>();
+        let sum = D::narrow_rows::<ChipMap<N>, Tile<R, W>, W>(device, sum);
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 sum.view(),
                 target.tile::<Passes<R, W>, 1, m![
-                    { Symbol<Tiles<R, W>> } = 1 #{!} ({ Symbol<Tiles<R, W>> }),
-                    { Symbol<T<R, W>> },
+                    { Passes<R, W> } = 1 #{!} ({ Passes<R, W> }),
+                    { Symbol<Tile<R, W>> },
                     W
                 ]>(pass),
             ),

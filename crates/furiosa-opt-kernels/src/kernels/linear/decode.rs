@@ -14,7 +14,6 @@ use crate::tensor::quantization::{
     Activations, GroupScales, Quantization, ScalePoint, Scaled, TensorScale,
 };
 use core::borrow::Borrow;
-use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -184,33 +183,22 @@ impl<In: AxisName, Out: AxisName> Matrix
             _,
             _,
             _,
-            m![{ T::Rows } / ({ Symbol<Pass<T, In, Out>> })],
-            m![{ T::Rows } % ({ Symbol<Pass<T, In, Out>> })],
+            m![{ T::Rows } / ({ Symbol<Height<T::Rows, T::Inputs>> })],
+            m![{ T::Rows } % ({ Symbol<Height<T::Rows, T::Inputs>> })],
             _,
             _,
         >(device, coded, |values| values.div(&global))
     }
 }
 
-/// Rows of a tile one restoration scales: the most, up to twelve, dividing the tile's rows whose
-/// block scales fit the vector registers.
-struct Pass<T, In, Out>(PhantomData<fn() -> (T, In, Out)>);
+/// Rows of a slice's `Rows` one restoration scales: the most, up to twelve, dividing them whose block
+/// scales over `Inputs` fit the vector registers.
+#[derive(Clone, Debug)]
+pub(super) struct Height<Rows, Inputs>(PhantomData<fn() -> (Rows, Inputs)>);
 
-impl<T, In, Out> Clone for Pass<T, In, Out> {
-    fn clone(&self) -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<T, In, Out> fmt::Debug for Pass<T, In, Out> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Pass")
-    }
-}
-
-impl<In: AxisName, Out: AxisName, T: Tiling<In, Out>> AxisName for Pass<T, In, Out> {
-    const NAME: Ident = Ident::new("Pass");
-    const SIZE: usize = tiling::height(<T::Rows as M>::SIZE, <T::Inputs as M>::SIZE);
+impl<Rows: M + 'static, Inputs: M + 'static> AxisName for Height<Rows, Inputs> {
+    const NAME: Ident = Ident::new("Height");
+    const SIZE: usize = tiling::height(Rows::SIZE, Inputs::SIZE);
 }
 
 /// A tile of E2M1 codes, `Rows` rows of `Inputs` inputs in each slice of partition `(C, S)`, and

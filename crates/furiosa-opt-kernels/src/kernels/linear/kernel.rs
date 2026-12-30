@@ -1,3 +1,4 @@
+use super::panels::Count;
 use super::tiling;
 use super::tiling::{BAND, Routing};
 use crate::kernels::linear::{Groups, Matrix};
@@ -5,14 +6,15 @@ use crate::kernels::normalization;
 use crate::kernels::normalization::Part;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::SLICES;
-use crate::primitives::hardware::ve::{Packets, Routed, Sink, Turned};
-use crate::primitives::hardware::{layout, ve};
+use crate::primitives::hardware::layout;
+use crate::primitives::hardware::ve::{self, Packets, Routed, Sink, Turned};
 use crate::primitives::layout::RowGroups as Layout;
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude;
 use furiosa_opt_std::prelude::*;
+use std::marker::ConstParamTy;
 
 /// A projection's tiling: the measured choices and the geometry they fix.
 struct Config {
@@ -78,75 +80,45 @@ impl<In: AxisName, Out: AxisName> AxisName for Contraction<In, Out> {
 
 pub(crate) type Chunk<In, Out> = Symbol<Contraction<In, Out>>;
 
-#[derive(Clone, Debug)]
-pub struct OutputBlock<In, Out>(PhantomData<(In, Out)>);
+/// A size that the tiling of a projection fixes, each a field of its [`Config`] or made of them.
+#[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
+pub enum Choice {
+    Block,
+    Carve,
+    Top,
+    Padded,
+    Passes,
+    /// Output rows of a block one restoration scales: a power of two dividing the block, at most 64,
+    /// so their FP32 scales take at most 2 KiB of the VRF.
+    Restored,
+}
 
-impl<In: AxisName, Out: AxisName> AxisName for OutputBlock<In, Out> {
-    const NAME: Ident = Ident::new("OutputBlock");
+/// The [`Choice`] of the projection of `In` to `Out`.
+#[derive(Clone, Debug)]
+pub struct Tiled<In, Out, const CHOICE: Choice>(PhantomData<(In, Out)>);
+
+impl<In: AxisName, Out: AxisName, const CHOICE: Choice> AxisName for Tiled<In, Out, CHOICE> {
+    const NAME: Ident = Ident::new("Tiled");
 
     const SIZE: usize = {
         let c = Contraction::<In, Out>::config();
-        c.block
+        match CHOICE {
+            Choice::Block => c.block,
+            Choice::Carve => c.top * c.passes,
+            Choice::Top => c.top,
+            Choice::Padded => c.padded,
+            Choice::Passes => c.passes,
+            Choice::Restored => tiling::restored(c.block),
+        }
     };
 }
 
-pub(crate) type Block<In, Out> = Symbol<OutputBlock<In, Out>>;
-
-#[derive(Clone, Debug)]
-pub struct Carving<In, Out>(PhantomData<(In, Out)>);
-
-impl<In: AxisName, Out: AxisName> AxisName for Carving<In, Out> {
-    const NAME: Ident = Ident::new("Carving");
-
-    const SIZE: usize = {
-        let c = Contraction::<In, Out>::config();
-        c.top * c.passes
-    };
-}
-
-pub(crate) type Carve<In, Out> = Symbol<Carving<In, Out>>;
-
-#[derive(Clone, Debug)]
-pub struct TopDigit<In, Out>(PhantomData<(In, Out)>);
-
-impl<In: AxisName, Out: AxisName> AxisName for TopDigit<In, Out> {
-    const NAME: Ident = Ident::new("TopDigit");
-
-    const SIZE: usize = {
-        let c = Contraction::<In, Out>::config();
-        c.top
-    };
-}
-
-pub(crate) type Top<In, Out> = Symbol<TopDigit<In, Out>>;
-
-#[derive(Clone, Debug)]
-pub struct PaddingCount<In, Out>(PhantomData<(In, Out)>);
-
-impl<In: AxisName, Out: AxisName> AxisName for PaddingCount<In, Out> {
-    const NAME: Ident = Ident::new("PaddingCount");
-
-    const SIZE: usize = {
-        let c = Contraction::<In, Out>::config();
-        c.padded
-    };
-}
-
-pub(crate) type Padded<In, Out> = Symbol<PaddingCount<In, Out>>;
-
-#[derive(Clone, Debug)]
-pub struct PassCount<In, Out>(PhantomData<(In, Out)>);
-
-impl<In: AxisName, Out: AxisName> AxisName for PassCount<In, Out> {
-    const NAME: Ident = Ident::new("PassCount");
-
-    const SIZE: usize = {
-        let c = Contraction::<In, Out>::config();
-        c.passes
-    };
-}
-
-pub(crate) type Passes<In, Out> = Symbol<PassCount<In, Out>>;
+pub(crate) type Block<In, Out> = Symbol<Tiled<In, Out, { Choice::Block }>>;
+pub(crate) type Carve<In, Out> = Symbol<Tiled<In, Out, { Choice::Carve }>>;
+pub(crate) type Top<In, Out> = Symbol<Tiled<In, Out, { Choice::Top }>>;
+pub(crate) type Padded<In, Out> = Symbol<Tiled<In, Out, { Choice::Padded }>>;
+pub(crate) type Passes<In, Out> = Symbol<Tiled<In, Out, { Choice::Passes }>>;
+type RestoredRows<In, Out> = Symbol<Tiled<In, Out, { Choice::Restored }>>;
 
 type Parts<In, Out> = m![In / ({ Chunk<In, Out> })];
 type Chunked<In, Out> = m![In % ({ Chunk<In, Out> })];
@@ -200,33 +172,24 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Batch<In, Out, Ro
     );
 }
 
-/// The rows of an HBM envelope one staging is written beside a resident weight slab.
+/// The rows of a band, which one staging writes beside a resident weight slab: the same axis in every
+/// envelope, under a name that no envelope has.
 #[derive(Clone, Debug)]
-pub(crate) struct Band<Rows>(PhantomData<Rows>);
+pub(crate) struct Line;
 
-impl<Rows: AxisName> AxisName for Band<Rows> {
-    const NAME: Ident = Ident::new("Band");
-
-    const SIZE: usize = {
-        assert!(Rows::SIZE.is_multiple_of(BAND));
-        BAND
-    };
+impl AxisName for Line {
+    const NAME: Ident = Ident::new("Line");
+    const SIZE: usize = BAND;
 }
 
-/// The bands of an HBM envelope, in row order.
-#[derive(Clone, Debug)]
-pub(crate) struct Bands<Rows>(PhantomData<Rows>);
-
-impl<Rows: AxisName> AxisName for Bands<Rows> {
-    const NAME: Ident = Ident::new("Bands");
-    const SIZE: usize = Rows::SIZE / Band::<Rows>::SIZE;
-}
+/// The bands of an HBM envelope of `Rows`, in row order.
+type Of<Rows> = Symbol<Count<Rows, Line>>;
 
 /// An HBM envelope's rows as its bands.
-type Banded<Rows, Width> = m![{ Symbol<Bands<Rows>> }, { Symbol<Band<Rows>> }, Width];
+type Banded<Rows, Width> = m![{ Of<Rows> }, Line, Width];
 
 /// Lane groups in one batch of `B` rows.
-type Count<Rows, B> = m![Rows % B / ({ Symbol<layout::Lanes<Rows>> })];
+type LaneGroups<Rows, B> = m![Rows % B / ({ Symbol<layout::Lanes<Rows>> })];
 
 type Lanes<In, Out, Rows, B, X = m![1]> = TrfTensor<
     bf16,
@@ -234,7 +197,7 @@ type Lanes<In, Out, Rows, B, X = m![1]> = TrfTensor<
     Cluster<In, Out>,
     ProjectionSlices<In, Out>,
     m![{ Layout<Rows>::Lanes }],
-    m![{ Count<Rows, B> }, { Chunked<In, Out> }],
+    m![{ LaneGroups<Rows, B> }, { Chunked<In, Out> }],
 >;
 
 /// The inputs of one switch packet: 16 for each lane.
@@ -255,46 +218,44 @@ impl<D: Scalar> AxisName for Step<D> {
 type Replicated<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, ProjectionSlices<In, Out>, m![Rows, { Chunked<In, Out> }]>;
 
-/// The inputs a transposed route spreads: all of them, or one packet's where none can take it.
-#[derive(Clone, Debug)]
-pub(crate) struct Routable<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+/// The inputs a transposed route takes together.
+#[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
+pub(crate) enum Reach {
+    /// All of them, spread over the slices.
+    Inputs,
+    /// A part's.
+    Part,
+    /// A part's rounded up to whole packets.
+    Packets,
+}
 
-impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Routable<In, Out, Rows> {
-    const NAME: Ident = Ident::new("Routable");
-    const SIZE: usize = match transposes::<In, Out, Rows>() {
-        true => In::SIZE,
-        false => 16,
+/// The inputs in `REACH` of a transposed route, or of one that fills the slices with one packet's
+/// where the projection cannot take it.
+#[derive(Clone, Debug)]
+pub(crate) struct Reached<In, Out, Rows, const REACH: Reach>(PhantomData<(In, Out, Rows)>);
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName, const REACH: Reach> AxisName
+    for Reached<In, Out, Rows, REACH>
+{
+    const NAME: Ident = Ident::new("Reached");
+    const SIZE: usize = {
+        let part = <Chunked<In, Out> as M>::SIZE;
+        match (REACH, transposes::<In, Out, Rows>()) {
+            (Reach::Inputs, true) => In::SIZE,
+            (Reach::Part, true) => part,
+            (Reach::Packets, true) => part.next_multiple_of(<Packet<Rows> as M>::SIZE),
+            (Reach::Inputs | Reach::Part, false) => 16,
+            (Reach::Packets, false) => 16 * SLICES,
+        }
     };
 }
 
-/// The inputs of a part on a transposed route.
-#[derive(Clone, Debug)]
-pub(crate) struct RoutedPart<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
-
-impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for RoutedPart<In, Out, Rows> {
-    const NAME: Ident = Ident::new("RoutedPart");
-    const SIZE: usize = match transposes::<In, Out, Rows>() {
-        true => <Chunked<In, Out> as M>::SIZE,
-        false => 16,
-    };
-}
-
-/// A part's inputs rounded up to whole packets.
-#[derive(Clone, Debug)]
-pub(crate) struct Whole<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
-
-impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Whole<In, Out, Rows> {
-    const NAME: Ident = Ident::new("Whole");
-    const SIZE: usize = match transposes::<In, Out, Rows>() {
-        true => <Chunked<In, Out> as M>::SIZE.next_multiple_of(<Packet<Rows> as M>::SIZE),
-        false => 16 * SLICES,
-    };
-}
+type RoutedPart<In, Out, Rows> = Symbol<Reached<In, Out, Rows, { Reach::Part }>>;
 
 /// A part's inputs in whole packets. The compiler checks this mapping for every tiling, though
 /// only a part that needs no padding routes transposed, so any other fills the slices with padding.
 type Packeted<In, Out, Rows> = m![
-    In % ({ Symbol<RoutedPart<In, Out, Rows>> }) # ({ Symbol<Whole<In, Out, Rows>> })
+    In % ({ RoutedPart<In, Out, Rows> }) # ({ Symbol<Reached<In, Out, Rows, { Reach::Packets }>> })
 ];
 
 type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
@@ -302,7 +263,8 @@ type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
     X,
     Cluster<In, Out>,
     m![
-        In % ({ Symbol<Routable<In, Out, Rows>> }) / ({ Symbol<RoutedPart<In, Out, Rows>> }),
+        In % ({ Symbol<Reached<In, Out, Rows, { Reach::Inputs }>> })
+            / ({ RoutedPart<In, Out, Rows> }),
         { Layout<Rows>::Lanes },
         { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
     ],
@@ -392,12 +354,12 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X>
 
             Self::Transposed(input) => contramap::<TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>, { Transport::Switch(Tu::Sub) }, Routed<m![
                             { Layout<Rows>::Lanes },
-                            { Count<Rows, B> },
+                            { LaneGroups<Rows, B> },
                             { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
                         ], Packets<
                         m![
                             { Layout<Rows>::Lanes },
-                            { Count<Rows, B> },
+                            { LaneGroups<Rows, B> },
                             { Chunked<In, Out> } / 16
                         ],
                         m![In % 16],
@@ -420,12 +382,12 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X>
             Self::Ring(input) => contramap::<TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>, { Transport::Switch(Tu::Sub) }, Packets<
                         m![
                             { Layout<Rows>::Lanes },
-                            { Count<Rows, B> },
+                            { LaneGroups<Rows, B> },
                             { Chunked<In, Out> } / 16
                         ],
                         m![In % 16],
                         m![In % 16],
-                        m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }],
+                        m![{ Layout<Rows>::Lanes }, { LaneGroups<Rows, B> }],
                         m![In % 16],
                     >, _>(&mut *device, (
                     input.view().tile::<
@@ -439,14 +401,14 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X>
             Self::Chunk(input) => contramap::<TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>, { Transport::Switch(Tu::Sub) }, Packets<
                         m![
                             { Layout<Rows>::Lanes },
-                            { Count<Rows, B> },
+                            { LaneGroups<Rows, B> },
                             { Chunked<In, Out> } / 16
                         ],
                         m![In % 16],
                         m![In % 16],
                         m![
                             { Layout<Rows>::Lanes },
-                            { Count<Rows, B> },
+                            { LaneGroups<Rows, B> },
                             { Chunked<In, Out> } / 16
                         ],
                         m![In % 16],
@@ -594,18 +556,6 @@ pub(crate) trait Stored {
     fn band_mut(&mut self, at: usize) -> HbmTensorViewMut<'_, bf16, m![1], Self::BandMut>;
 }
 
-/// The rows of a band, the same axis in every envelope.
-#[derive(Clone, Debug)]
-pub(crate) struct Line;
-
-impl AxisName for Line {
-    const NAME: Ident = Ident::new("Line");
-    const SIZE: usize = BAND;
-}
-
-/// The bands of an envelope of `Rows`.
-type Of<Rows> = Symbol<Bands<Rows>>;
-
 /// Row-major rows: a lane group's rows, each with all its features.
 impl<Rows: AxisName, In: AxisName> Stored for HbmTensor<bf16, m![1], m![Rows, In]> {
     type Rows = Rows;
@@ -728,7 +678,7 @@ impl<In: AxisName, Out: AxisName> Tiling<In, Out> for Contraction<In, Out> {
     type Rows = m![Out % ({ Block<In, Out> })];
     type Inputs = Chunked<In, Out>;
     type Restorations = Restorations<In, Out>;
-    type Restored = m![Out % ({ Symbol<RestoredRows<In, Out>> })];
+    type Restored = m![Out % ({ RestoredRows<In, Out> })];
 
     fn to_dm<D: MaterializableScalar, X: M, K: M, E: M>(
         device: &mut Device,
@@ -742,18 +692,8 @@ impl<In: AxisName, Out: AxisName> Tiling<In, Out> for Contraction<In, Out> {
     }
 }
 
-/// Output rows of a block one restoration scales: a power of two dividing the block, at most 64,
-/// so their FP32 scales take at most 2 KiB of the VRF.
-#[derive(Clone, Debug)]
-pub(crate) struct RestoredRows<In, Out>(PhantomData<(In, Out)>);
-
-impl<In: AxisName, Out: AxisName> AxisName for RestoredRows<In, Out> {
-    const NAME: Ident = Ident::new("RestoredRows");
-    const SIZE: usize = tiling::restored(Contraction::<In, Out>::config().block);
-}
-
 /// The restorations of a slice's block.
-type Restorations<In, Out> = m![Out % ({ Block<In, Out> }) / ({ Symbol<RestoredRows<In, Out>> })];
+type Restorations<In, Out> = m![Out % ({ Block<In, Out> }) / ({ RestoredRows<In, Out> })];
 
 /// A slice's weights, and the lanes in its registers.
 type Operands<'a, D, X, C, S, Rows, Inputs, Time, Lane> = (
@@ -946,7 +886,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
     ) {
         Contraction::<In, Out>::contract_then::<
             Turned<
-                m![Out % ({ Block<In, Out> }) / 4, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
+                m![Out % ({ Block<In, Out> }) / 4, { LaneGroups<Rows, B> }, { Layout<Rows>::Lanes }],
                 m![Out % 4],
             >,
             Reduced<In, Out>,
@@ -972,7 +912,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
             |x| {
                 x.reduce_slices::<{ ReduceOp::Sum }, _, m![
                     Out % ({ Block<In, Out> }),
-                    { Count<Rows, B> }
+                    { LaneGroups<Rows, B> }
                 ]>()
             },
             Contraction::<In, Out>::cells::<Rows, B, bf16, X, 4>(result.view_mut(), slab, at),
@@ -997,7 +937,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
     ) {
         Contraction::<In, Out>::contract_then::<
             Turned<
-                m![Out % ({ Block<In, Out> }) / 4, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
+                m![Out % ({ Block<In, Out> }) / 4, { LaneGroups<Rows, B> }, { Layout<Rows>::Lanes }],
                 m![Out % 4],
             >,
             Reduced<In, Out>,
@@ -1025,7 +965,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
                     .plus(&self.0)
                     .reduce_slices::<{ ReduceOp::Sum }, _, m![
                         Out % ({ Block<In, Out> }),
-                        { Count<Rows, B> }
+                        { LaneGroups<Rows, B> }
                     ]>()
             },
             Contraction::<In, Out>::cells::<Rows, B, bf16, X, 4>(result.view_mut(), slab, at),
@@ -1050,7 +990,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
     ) {
         Contraction::<In, Out>::contract_then::<
             Turned<
-                m![Out % ({ Block<In, Out> }) / 2, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
+                m![Out % ({ Block<In, Out> }) / 2, { LaneGroups<Rows, B> }, { Layout<Rows>::Lanes }],
                 m![Out % 2],
             >,
             Reduced<In, Out>,
@@ -1076,7 +1016,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
             |x| {
                 x.reduce_slices::<{ ReduceOp::Sum }, _, m![
                     Out % ({ Block<In, Out> }),
-                    { Count<Rows, B> }
+                    { LaneGroups<Rows, B> }
                 ]>()
             },
             Contraction::<In, Out>::cells::<Rows, B, f32, X, 2>(result.view_mut(), slab, at),
@@ -1230,7 +1170,7 @@ pub(crate) fn project_bands<In, Out, Rows, Window, S, O, W>(
     O: Stored<Rows = Window>,
     W: Matrix<In = In, Out = Out>,
 {
-    let (first, bands) = live.groups::<Band<Rows>>();
+    let (first, bands) = live.groups::<Line>();
     for band in 0..bands {
         let rows = live.subrange(band * BAND, BAND).rows();
         let projected = project_groups(
@@ -1255,7 +1195,6 @@ pub(crate) fn project_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName
     output: &mut HbmTensor<f32, Chips, m![Rows, Out]>,
     weight: &HbmTensor<bf16, Chips, m![Out, In]>,
 ) {
-    type B<Rows> = Band<Rows>;
     type Slab<In, Out, Rows> = m![
         { SlabIndex<In, Out> } = 1 # ({ SlabIndex<In, Out> }),
         Rows,
@@ -1265,17 +1204,17 @@ pub(crate) fn project_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName
     let input = input.view().relabel::<Chips, Banded<Rows, In>>();
     for at in 0..<Passes<In, Out> as M>::SIZE {
         let weight = weight.tile::<Contraction<In, Out>>(device, at);
-        for band in 0..Bands::<Rows>::SIZE {
-            let rows = project::<In, Out, B<Rows>, Batch<In, Out, B<Rows>>, _>(
+        for band in 0..<Of<Rows> as M>::SIZE {
+            let rows = project::<In, Out, Line, Batch<In, Out, Line>, _>(
                 device,
-                input.tile::<m![{ Symbol<Bands<Rows>> }], 1, m![
-                    { Symbol<Bands<Rows>> } = 1 # ({ Symbol<Bands<Rows>> }),
-                    { Symbol<B<Rows>> },
+                input.tile::<m![{ Of<Rows> }], 1, m![
+                    { Of<Rows> } = 1 # ({ Of<Rows> }),
+                    Line,
                     In
                 ]>(band),
             );
-            let mut result: Wide<In, Out, B<Rows>, Chips> = DmTensor::new();
-            Contraction::<In, Out>::batches::<_, Batch<In, Out, B<Rows>>, _, _>(
+            let mut result: Wide<In, Out, Line, Chips> = DmTensor::new();
+            Contraction::<In, Out>::batches::<_, Batch<In, Out, Line>, _, _>(
                 device,
                 &rows,
                 &weight,
@@ -1288,18 +1227,18 @@ pub(crate) fn project_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName
                 (
                     result
                         .view()
-                        .tile::<SlabIndex<In, Out>, 1, Slab<In, Out, B<Rows>>>(at),
+                        .tile::<SlabIndex<In, Out>, 1, Slab<In, Out, Line>>(at),
                     output
                         .view_mut()
                         .relabel::<Chips, Banded<Rows, Out>>()
-                        .tile::<m![{ Symbol<Bands<Rows>> }], 1, m![
-                            { Symbol<Bands<Rows>> } = 1 #{!} ({ Symbol<Bands<Rows>> }),
-                            { Symbol<B<Rows>> },
+                        .tile::<m![{ Of<Rows> }], 1, m![
+                            { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
+                            Line,
                             Out
                         ]>(band)
                         .tile::<SlabIndex<In, Out>, 1, m![
-                            { Symbol<Bands<Rows>> } = 1 #{!} ({ Symbol<Bands<Rows>> }),
-                            { Symbol<B<Rows>> },
+                            { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
+                            Line,
                             { SlabSelected<In, Out> },
                             Out % (Out / ({ Passes<In, Out> }))
                         ]>(at),

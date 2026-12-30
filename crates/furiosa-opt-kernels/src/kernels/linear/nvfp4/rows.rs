@@ -12,7 +12,9 @@
 
 use crate::Module;
 use crate::kernels::linear::decode::Coded;
+use crate::kernels::linear::decode::Height;
 use crate::kernels::linear::kernel::Contraction;
+use crate::kernels::linear::owners::{Owned, Ring};
 use crate::kernels::linear::tiling;
 use crate::kernels::normalization::Spread;
 use crate::kernels::quantization::nvfp4::{Group, Quantization};
@@ -42,27 +44,9 @@ impl<I: AxisName> AxisName for Chunk<I> {
     const SIZE: usize = I::SIZE / tiling::parts(I::SIZE);
 }
 
-/// Output rows one slice owns: its cluster's half of the output over the cluster's owners.
-#[derive(Clone, Debug)]
-pub(crate) struct Owned<I, O>(PhantomData<(I, O)>);
-
-impl<I: AxisName, O: AxisName> AxisName for Owned<I, O> {
-    const NAME: Ident = Ident::new("Owned");
-    const SIZE: usize = O::SIZE / 2 / (256 / (I::SIZE / Chunk::<I>::SIZE));
-}
-
-/// Output rows a slice restores in one pass: the most, up to twelve, dividing its rows whose block
-/// scales fill at most the slice's vector registers.
-#[derive(Clone, Debug)]
-struct Height<I, O>(PhantomData<(I, O)>);
-
-impl<I: AxisName, O: AxisName> AxisName for Height<I, O> {
-    const NAME: Ident = Ident::new("Height");
-    const SIZE: usize = tiling::height(Owned::<I, O>::SIZE, Chunk::<I>::SIZE);
-}
-
 type Width<I> = Symbol<Chunk<I>>;
-type Block<I, O> = Symbol<Owned<I, O>>;
+/// Output rows one slice owns: its cluster's half of the output over the cluster's owners.
+type Block<I, O> = Symbol<Owned<O, Ring<I, Chunk<I>>>>;
 type Parts<I> = m![I / ({ Width<I> })];
 type Part<I> = m![I % ({ Width<I> })];
 type Blocks<I> = m![I % ({ Width<I> }) / 16];
@@ -75,8 +59,10 @@ type Clusters<O> = m![O / (O / 2)];
 type Owners<I, O> = m![O % (O / 2) / ({ Block<I, O> }), { Parts<I> }];
 type Reduced<I, O> = m![O % (O / 2) / ({ Block<I, O> }), 1 # ({ Parts<I> })];
 
-type Tiles<I, O> = m![O % ({ Block<I, O> }) / ({ Symbol<Height<I, O>> })];
-type Elements<I, O> = m![O % ({ Symbol<Height<I, O>> })];
+/// Output rows a slice restores in one pass.
+type Pass<I, O> = Symbol<Height<m![O % ({ Block<I, O> })], Part<I>>>;
+type Tiles<I, O> = m![O % ({ Block<I, O> }) / ({ Pass<I, O> })];
+type Elements<I, O> = m![O % ({ Pass<I, O> })];
 type Restored<I, O> =
     DmTensor<bf16, Chip, Clusters<O>, Owners<I, O>, m![{ Elements<I, O> }, { Part<I> }]>;
 type Operand<I, O, R> =
@@ -195,8 +181,8 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
                     && O::SIZE.is_multiple_of(256)
                     && R::SIZE.is_multiple_of(8)
                     && Chunk::<I>::SIZE.is_multiple_of(128)
-                    && Owned::<I, O>::SIZE.is_multiple_of(4)
-                    && Height::<I, O>::SIZE * Chunk::<I>::SIZE / 16 * 4 <= VRF
+                    && <Block<I, O> as M>::SIZE.is_multiple_of(4)
+                    && <Pass<I, O> as M>::SIZE * Chunk::<I>::SIZE / 16 * 4 <= VRF
             )
         };
         let batches = live.count::<Batch<R>>();

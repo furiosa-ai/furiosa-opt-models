@@ -15,6 +15,7 @@ pub mod grouped;
 pub(crate) mod kernel;
 pub mod modulation;
 pub mod nvfp4;
+mod owners;
 pub mod panels;
 pub(crate) mod projection;
 pub(crate) mod register;

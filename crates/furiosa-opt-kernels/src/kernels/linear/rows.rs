@@ -13,8 +13,10 @@
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
+use std::marker::ConstParamTy;
 
 use super::kernel::Tiling;
+use super::panels::Count;
 use super::{Matrix, tiling};
 use crate::primitives;
 use crate::primitives::contract::Nest;
@@ -98,53 +100,42 @@ impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
     }
 }
 
-/// Outputs a slice computes in a pass.
-#[derive(Clone, Debug)]
-pub(crate) struct SliceOutputs<I, O, R>(PhantomData<(I, O, R)>);
-
-impl<I: AxisName, O: AxisName, R: AxisName> AxisName for SliceOutputs<I, O, R> {
-    const NAME: Ident = Ident::new("RowSliceOutputs");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).outputs(R::SIZE);
+/// A count of outputs, or of weight passes, that the row tile fixes.
+#[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
+pub(crate) enum Choice {
+    /// Outputs a slice computes in a pass.
+    Slice,
+    /// Outputs a pass computes.
+    Pass,
+    /// Outputs a slice keeps of each row after the reduction.
+    Kept,
+    /// Weight passes.
+    Passes,
 }
 
-/// Outputs a pass computes.
+/// The [`Choice`] of the row tile of `I` to `O` over the rows `R`.
 #[derive(Clone, Debug)]
-pub(crate) struct PassOutputs<I, O, R>(PhantomData<(I, O, R)>);
+pub(crate) struct Tiled<I, O, R, const CHOICE: Choice>(PhantomData<(I, O, R)>);
 
-impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PassOutputs<I, O, R> {
-    const NAME: Ident = Ident::new("RowPassOutputs");
+impl<I: AxisName, O: AxisName, R: AxisName, const CHOICE: Choice> AxisName
+    for Tiled<I, O, R, CHOICE>
+{
+    const NAME: Ident = Ident::new("RowTiled");
     const SIZE: usize = {
         let tiling = Config::new(I::SIZE, O::SIZE, R::SIZE);
-        256 / tiling.parts * tiling.outputs(R::SIZE)
+        match CHOICE {
+            Choice::Slice => tiling.outputs(R::SIZE),
+            Choice::Pass => 256 / tiling.parts * tiling.outputs(R::SIZE),
+            Choice::Kept => tiling.kept,
+            Choice::Passes => tiling.passes,
+        }
     };
 }
 
-/// Outputs a slice keeps of each row after the reduction.
-#[derive(Clone, Debug)]
-pub(crate) struct KeptOutputs<I, O, R>(PhantomData<(I, O, R)>);
-
-impl<I: AxisName, O: AxisName, R: AxisName> AxisName for KeptOutputs<I, O, R> {
-    const NAME: Ident = Ident::new("RowKeptOutputs");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).kept;
-}
-
-/// Weight passes.
-#[derive(Clone, Debug)]
-pub(crate) struct Passes<I, O, R>(PhantomData<(I, O, R)>);
-
-impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Passes<I, O, R> {
-    const NAME: Ident = Ident::new("RowPasses");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).passes;
-}
-
-/// Rows a cluster holds of a block.
-#[derive(Clone, Debug)]
-pub(crate) struct Half<R>(PhantomData<(R,)>);
-
-impl<R: AxisName> AxisName for Half<R> {
-    const NAME: Ident = Ident::new("RowHalf");
-    const SIZE: usize = tiling::half(R::SIZE);
-}
+type SliceOutputs<I, O, R> = Tiled<I, O, R, { Choice::Slice }>;
+pub(crate) type PassOutputs<I, O, R> = Tiled<I, O, R, { Choice::Pass }>;
+pub(crate) type KeptOutputs<I, O, R> = Tiled<I, O, R, { Choice::Kept }>;
+pub(crate) type Passes<I, O, R> = Tiled<I, O, R, { Choice::Passes }>;
 
 /// The rows of one block, both clusters'.
 #[derive(Clone, Debug)]
@@ -152,25 +143,18 @@ pub(crate) struct RowBlock<R>(PhantomData<(R,)>);
 
 impl<R: AxisName> AxisName for RowBlock<R> {
     const NAME: Ident = Ident::new("RowBlock");
-    const SIZE: usize = 2 * Half::<R>::SIZE;
-}
-
-/// The blocks of the rows, in row order.
-#[derive(Clone, Debug)]
-pub(crate) struct RowBlocks<R>(PhantomData<(R,)>);
-
-impl<R: AxisName> AxisName for RowBlocks<R> {
-    const NAME: Ident = Ident::new("RowBlocks");
-    const SIZE: usize = R::SIZE / (2 * Half::<R>::SIZE);
+    const SIZE: usize = 2 * tiling::half(R::SIZE);
 }
 
 type Ks<I, O, R> = Symbol<Chunked<I, O, R>>;
 type Ns<I, O, R> = Symbol<SliceOutputs<I, O, R>>;
 type Np<I, O, R> = Symbol<PassOutputs<I, O, R>>;
 type Nr<I, O, R> = Symbol<KeptOutputs<I, O, R>>;
-type Hr<R> = Symbol<Half<R>>;
 type B<R> = Symbol<RowBlock<R>>;
-type Bs<R> = Symbol<RowBlocks<R>>;
+/// Rows a cluster holds of a block.
+type Hr<R> = m![{ B<R> } / 2];
+/// The blocks of the rows, in row order.
+type Bs<R> = Symbol<Count<R, RowBlock<R>>>;
 
 /// The rows as blocks.
 type Blocked<R, W> = m![{ Bs<R> }, { B<R> }, W];

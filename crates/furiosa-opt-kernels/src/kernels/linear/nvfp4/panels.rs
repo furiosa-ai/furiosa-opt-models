@@ -18,6 +18,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::rows::broadcast;
 use crate::kernels::linear::kernel::Contraction;
+use crate::kernels::linear::owners::{self, Copies, Halves};
 use crate::kernels::quantization::nvfp4::{Group, Quantization};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, TRF, VRF};
@@ -39,37 +40,6 @@ impl<I: AxisName> AxisName for Part<I> {
     const SIZE: usize = part(I::SIZE);
 }
 
-/// The slices of an owner, its parts padded to a power of two.
-#[derive(Clone, Debug)]
-pub(crate) struct Ring<I>(PhantomData<I>);
-
-impl<I: AxisName> AxisName for Ring<I> {
-    const NAME: Ident = Ident::new("Ring");
-    const SIZE: usize = (I::SIZE / Part::<I>::SIZE).next_power_of_two();
-}
-
-/// The owners of a cluster, each with a copy of the rows.
-#[derive(Clone, Debug)]
-pub(crate) struct Copies<I>(PhantomData<I>);
-
-impl<I: AxisName> AxisName for Copies<I> {
-    const NAME: Ident = Ident::new("Copies");
-    const SIZE: usize = SLICES / Ring::<I>::SIZE;
-}
-
-/// The output rows of one owner.
-#[derive(Clone, Debug)]
-pub(crate) struct Owned<I, O>(PhantomData<(I, O)>);
-
-impl<I: AxisName, O: AxisName> AxisName for Owned<I, O> {
-    const NAME: Ident = Ident::new("Owned");
-    const SIZE: usize = {
-        let owners = 2 * Copies::<I>::SIZE;
-        assert!(O::SIZE.is_multiple_of(4 * owners));
-        O::SIZE / owners
-    };
-}
-
 /// The output rows of a tile: the most dividing the owner's, whole packets of four, whose block
 /// scales fit the vector registers.
 #[derive(Clone, Debug)]
@@ -79,6 +49,10 @@ impl<I: AxisName, O: AxisName> AxisName for Height<I, O> {
     const NAME: Ident = Ident::new("Height");
     const SIZE: usize = {
         let owned = Owned::<I, O>::SIZE;
+        assert!(
+            owned.is_multiple_of(4),
+            "an owner holds whole packets of four outputs"
+        );
         let mut rows = VRF / (Part::<I>::SIZE / 16 * 4);
         while !owned.is_multiple_of(rows) || !rows.is_multiple_of(4) {
             rows -= 1;
@@ -87,7 +61,10 @@ impl<I: AxisName, O: AxisName> AxisName for Height<I, O> {
     };
 }
 
-axes![Halves = 2];
+/// The slices of an owner.
+pub(crate) type Ring<I> = owners::Ring<I, Part<I>>;
+/// The output rows of one owner.
+pub(crate) type Owned<I, O> = owners::Owned<O, Ring<I>>;
 
 type Inputs<I> = m![I % ({ Symbol<Part<I>> })];
 type Blocks<I> = m![I % ({ Symbol<Part<I>> }) / 16];
@@ -103,7 +80,7 @@ pub(crate) type Clusters<O> = m![O / (O / 2)];
 type Owners<I, O> = m![O % (O / 2) / ({ Symbol<Owned<I, O>> })];
 type Slices<I, O> = m![{ Owners<I, O> }, { Parts<I> }];
 pub(crate) type Reduced<I, O> = m![{ Owners<I, O> }, 1 # ({ Symbol<Ring<I>> })];
-type Shared<I> = m![{ Symbol<Copies<I>> }, { Parts<I> }];
+type Shared<I> = m![{ Symbol<Copies<Ring<I>>> }, { Parts<I> }];
 
 pub(crate) type Rows<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 type Sliced<D, I, O, E> = DmTensor<D, Chip, Clusters<O>, Slices<I, O>, E>;

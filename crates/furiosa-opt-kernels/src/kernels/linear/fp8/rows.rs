@@ -13,6 +13,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::block::{FLOOR, GROUP, Group, RECIPROCAL};
+use crate::kernels::linear::owners::{self, Copies, Halves};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, VRF};
 use crate::primitives::layout::Eight;
@@ -68,39 +69,6 @@ impl Panels {
     }
 }
 
-/// How the outputs of a projection spread over the owners.
-struct Layout {
-    /// The output rows of an owner.
-    rows: usize,
-    /// The output rows of an owner that one weight slab carries.
-    slab: usize,
-}
-
-impl Layout {
-    /// The most rows a slab whose bytes and scales a slice holds.
-    const fn of(inputs: usize, outputs: usize) -> Self {
-        let Panels { blocks, ring } = Panels::of(inputs);
-        let owners = 2 * SLICES / ring;
-        assert!(
-            outputs.is_multiple_of(8 * owners),
-            "an owner holds whole pairs of four-row tiles"
-        );
-        let rows = outputs / owners;
-        // Beside the activation scales, a flit a block, the registers hold a flit for each block's
-        // scale of every four rows.
-        let registers = VRF / 32 / blocks - 1;
-        let bytes = SLAB / (4 * GROUP * blocks);
-        let mut tiles = if registers < bytes { registers } else { bytes };
-        while !(rows / 4).is_multiple_of(tiles) {
-            tiles -= 1;
-        }
-        Self {
-            rows,
-            slab: 4 * tiles,
-        }
-    }
-}
-
 /// The inputs of one panel.
 #[derive(Clone, Debug)]
 pub(crate) struct Panel<I>(PhantomData<I>);
@@ -110,43 +78,36 @@ impl<I: AxisName> AxisName for Panel<I> {
     const SIZE: usize = Panels::of(I::SIZE).blocks * GROUP;
 }
 
-/// The slices of one owner.
-#[derive(Clone, Debug)]
-pub(crate) struct Ring<I>(PhantomData<I>);
-
-impl<I: AxisName> AxisName for Ring<I> {
-    const NAME: Ident = Ident::new("Ring");
-    const SIZE: usize = Panels::of(I::SIZE).ring;
-}
-
-/// The owners of a cluster, each with a copy of the rows.
-#[derive(Clone, Debug)]
-pub(crate) struct Copies<I>(PhantomData<I>);
-
-impl<I: AxisName> AxisName for Copies<I> {
-    const NAME: Ident = Ident::new("Copies");
-    const SIZE: usize = SLICES / Ring::<I>::SIZE;
-}
-
-axes![Halves = 2];
-
-/// The output rows of one owner.
-#[derive(Clone, Debug)]
-pub(crate) struct Owned<I, O>(PhantomData<(I, O)>);
-
-impl<I: AxisName, O: AxisName> AxisName for Owned<I, O> {
-    const NAME: Ident = Ident::new("Owned");
-    const SIZE: usize = Layout::of(I::SIZE, O::SIZE).rows;
-}
-
-/// The output rows of one owner that a weight slab carries.
+/// The output rows of one owner that a weight slab carries: the most whose bytes and scales a slice
+/// holds.
 #[derive(Clone, Debug)]
 pub(crate) struct Slab<I, O>(PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for Slab<I, O> {
     const NAME: Ident = Ident::new("Slab");
-    const SIZE: usize = Layout::of(I::SIZE, O::SIZE).slab;
+    const SIZE: usize = {
+        let Panels { blocks, ring } = Panels::of(I::SIZE);
+        let owners = 2 * SLICES / ring;
+        assert!(
+            O::SIZE.is_multiple_of(8 * owners),
+            "an owner holds whole pairs of four-row tiles"
+        );
+        // Beside the activation scales, a flit a block, the registers hold a flit for each block's
+        // scale of every four rows.
+        let registers = VRF / 32 / blocks - 1;
+        let bytes = SLAB / (4 * GROUP * blocks);
+        let mut tiles = if registers < bytes { registers } else { bytes };
+        while !(O::SIZE / owners / 4).is_multiple_of(tiles) {
+            tiles -= 1;
+        }
+        4 * tiles
+    };
 }
+
+/// The slices of one owner.
+type Ring<I> = owners::Ring<I, Panel<I>>;
+/// The output rows of one owner.
+type Owned<I, O> = owners::Owned<O, Ring<I>>;
 
 type Inputs<I> = m![I % ({ Symbol<Panel<I>> })];
 type Blocks<I> = m![I % ({ Symbol<Panel<I>> }) / 128];
@@ -163,7 +124,8 @@ type Reduced<I, O> = m![{ Owners<I, O> }, 1 # ({ Symbol<Ring<I>> })];
 
 type Sliced<D, I, O, E> = DmTensor<D, Chip, Clusters<O>, Slices<I, O>, E>;
 type Register<I, O, E> = VrfTensor<f32, Chip, Clusters<O>, Slices<I, O>, E>;
-type Shared<I> = m![{ Symbol<Copies<I>> }, I / ({ Symbol<Panel<I>> }) # ({ Symbol<Ring<I>> })];
+type Shared<I> =
+    m![{ Symbol<Copies<Ring<I>>> }, I / ({ Symbol<Panel<I>> }) # ({ Symbol<Ring<I>> })];
 type Copied<D, I, E> = DmTensor<D, Chip, m![Halves], Shared<I>, E>;
 pub(crate) type Rows<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 
