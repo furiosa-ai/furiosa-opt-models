@@ -9,9 +9,9 @@ use crate::models::decoder::{self, Config, qwen3};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
-mod schedule;
-
 pub use schedule::{Tiled, TokenScaled};
+
+mod schedule;
 
 /// Llama's causal model of dimensions `C` and `N` layers `L`.
 pub type LlamaForCausalLM<const C: Config, L, const N: usize> = decoder::Model<C, L, N, EPSILON>;

@@ -36,9 +36,9 @@ use crate::tensor::{Chip, Parameter};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-mod schedule;
-
 pub use schedule::RowScaled;
+
+mod schedule;
 
 /// Qwen3's causal model of dimensions `C` and `N` layers `L`, its head tied when `TIED`.
 pub type Qwen3ForCausalLM<const C: Config, L, const N: usize, const TIED: bool> =

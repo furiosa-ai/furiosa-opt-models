@@ -480,40 +480,6 @@ type Outcome<'a, const C: decoder::Config> = (
     &'a Selected<decoder::Capacity>,
 );
 
-/// Runs a BF16 base model through its dense layer stack.
-#[inline]
-fn run<
-    'i,
-    'a,
-    's,
-    'b,
-    const C: decoder::Config,
-    H: HeadGain,
-    const DEPTH: usize,
-    const EPSILON: usize,
->(
-    device: &mut Device,
-    base: &decoder::Base<C, Dense<C, H, EPSILON>, DEPTH, EPSILON>,
-    args: (
-        &'i mut decoder::Input<'a, C>,
-        decoder::Body<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-    ),
-) -> Outcome<'a, C>
-where
-    Of<C>: Config,
-{
-    serve::run_body::<Of<C>, Layers<C, H, DEPTH, EPSILON>, DEPTH, EPSILON>(
-        device,
-        (&base.body, &base.rotary_emb),
-        args,
-        |device, stack, hidden, launch| {
-            super::layer::forward::<Plain<C, H, EPSILON>, DEPTH, EPSILON>(
-                device, stack, hidden, launch,
-            )
-        },
-    )
-}
-
 impl<
     'i,
     'a,
@@ -612,4 +578,38 @@ where
         let (rows, selected) = run(device, &self.0.model, (input, body));
         self.0.score.read(device, &rows, selected, output);
     }
+}
+
+/// Runs a BF16 base model through its dense layer stack.
+#[inline]
+fn run<
+    'i,
+    'a,
+    's,
+    'b,
+    const C: decoder::Config,
+    H: HeadGain,
+    const DEPTH: usize,
+    const EPSILON: usize,
+>(
+    device: &mut Device,
+    base: &decoder::Base<C, Dense<C, H, EPSILON>, DEPTH, EPSILON>,
+    args: (
+        &'i mut decoder::Input<'a, C>,
+        decoder::Body<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+    ),
+) -> Outcome<'a, C>
+where
+    Of<C>: Config,
+{
+    serve::run_body::<Of<C>, Layers<C, H, DEPTH, EPSILON>, DEPTH, EPSILON>(
+        device,
+        (&base.body, &base.rotary_emb),
+        args,
+        |device, stack, hidden, launch| {
+            super::layer::forward::<Plain<C, H, EPSILON>, DEPTH, EPSILON>(
+                device, stack, hidden, launch,
+            )
+        },
+    )
 }
