@@ -200,6 +200,9 @@ mod tests {
                         assert_eq!(command, "inspect");
                         assert_eq!(model.as_deref(), Some("qwen3"));
                     }
+                    Some(Command::Licenses) => {
+                        assert_eq!(command, "licenses");
+                    }
                     None => panic!("explicit command must not select default serving"),
                 }
             }
@@ -248,5 +251,11 @@ mod tests {
             .is_err()
         );
         assert!(parse_config("unknown_http_setting = 1").is_err());
+    }
+
+    #[test]
+    fn licenses_command_parses_without_loading_a_configuration() {
+        let cli = Cli::try_parse_from(["furiosa-opt-serve", "licenses"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Licenses)));
     }
 }
