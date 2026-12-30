@@ -194,9 +194,7 @@ def _audit_soundfile_components(distribution, allowed, licensing, archive_path):
         copying = distribution.locate_file(files[copying_path]).read_text()
     except (KeyError, OSError, UnicodeError):
         copying = ""
-    copying_version = re.search(
-        r"GNU LESSER GENERAL PUBLIC LICENSE\s+Version\s+([0-9.]+)", copying
-    )
+    copying_version = re.search(r"GNU LESSER GENERAL PUBLIC LICENSE\s+Version\s+([0-9.]+)", copying)
     copying_expression = None
     if copying_version:
         version = copying_version.group(1)
@@ -286,8 +284,7 @@ def _audit_scipy_components(distribution, allowed, licensing, archive_path):
     license_paths = sorted(
         path
         for path in files
-        if path.endswith(".dist-info/LICENSE.txt")
-        and path.startswith("scipy-")
+        if path.endswith(".dist-info/LICENSE.txt") and path.startswith("scipy-")
     )
     if len(license_paths) != 1:
         item, error = _component(
