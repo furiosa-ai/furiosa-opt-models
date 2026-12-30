@@ -257,6 +257,13 @@ def write_license_artifacts(
         "schema": "https://furiosa.ai/schemas/python-license-notices/v1",
         "profile": label,
         "scope": scope,
+        "on_prem_release_clearance": {
+            "status": "Not evaluated",
+            "reason": (
+                "This CI audit artifact is not a customer release bundle and does not contain "
+                "component source, replacement libraries, or relinking materials."
+            ),
+        },
         "packages": [],
         "embedded_components": embedded_components,
         "embedded_tool_scope": (
@@ -319,6 +326,13 @@ def write_license_artifacts(
         "profile": label,
         "scope": scope,
         "python_version": python_version,
+        "on_prem_release_clearance": {
+            "status": "Not evaluated",
+            "reason": (
+                "This CI audit artifact is not a customer release bundle and does not contain "
+                "component source, replacement libraries, or relinking materials."
+            ),
+        },
         "platform": {"system": platform.system(), "machine": platform.machine()},
         "packages": package_rows,
         "embedded_components": embedded_components,

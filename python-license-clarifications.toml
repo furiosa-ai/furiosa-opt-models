@@ -224,6 +224,14 @@ evidence-url = "https://raw.githubusercontent.com/pytorch/vision/v0.28.0/LICENSE
 evidence-sha256 = "6502f676851cfe25f8af75531dfb32375b7325b73c37e7b43741fa422893e71d"
 
 [[clarification]]
+name = "torchvision"
+version = "0.29.2"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/pytorch/vision/v0.29.2/LICENSE"
+evidence-sha256 = "6502f676851cfe25f8af75531dfb32375b7325b73c37e7b43741fa422893e71d"
+
+[[clarification]]
 name = "transformers"
 version = "5.17.0"
 expression = "Apache-2.0"
@@ -446,3 +454,69 @@ evidence-file = "watchdog-6.0.0/LICENSE"
 evidence-sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 artifact-url = "https://files.pythonhosted.org/packages/db/7d/7f3d619e951c88ed75c6037b246ddcf2d322812ee8ea189be89511721d54/watchdog-6.0.0.tar.gz"
 artifact-sha256 = "9ddf7c82fda3ae8e24decda1338ede66e1c99883db93711d8fb941eaa2d8c282"
+
+[[clarification]]
+name = "markdown-it-py"
+version = "4.4.0"
+expression = "MIT"
+scope = "environment"
+evidence-url = "https://pypi.org/project/markdown-it-py/4.4.0/#files"
+evidence-file = "markdown_it_py-4.4.0/LICENSE"
+evidence-sha256 = "4a2260d6e2cd0f5a151a1e86dbfe7d3ed552b1e2beabf9941c1ba5c49cbce484"
+artifact-url = "https://files.pythonhosted.org/packages/d6/42/7307c420a8571c10f5a10ecc9f5cccbb433093f4ba69e03f32efb09e05e6/markdown_it_py-4.4.0.tar.gz"
+artifact-sha256 = "fd3818d620986c906b06e15cd8d2013a55fe58c948ce1fe6f2ebf926145a0503"
+
+[[clarification]]
+name = "mdurl"
+version = "0.1.2"
+expression = "MIT"
+scope = "environment"
+evidence-url = "https://pypi.org/project/mdurl/0.1.2/#files"
+evidence-file = "mdurl-0.1.2/LICENSE"
+evidence-sha256 = "7c605df6e28667a9603118e98274f64a49ce3eed0d26fccce9534a345e0ef955"
+artifact-url = "https://files.pythonhosted.org/packages/d6/54/cfe61301667036ec958cb99bd3efefba235e65cdeb9c84d24a8293ba1d90/mdurl-0.1.2.tar.gz"
+artifact-sha256 = "bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba"
+
+[[clarification]]
+name = "mpmath"
+version = "1.3.0"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://pypi.org/project/mpmath/1.3.0/#files"
+evidence-file = "mpmath-1.3.0/LICENSE"
+evidence-sha256 = "c26cae81da4508e5e249985777a33821f183223ebb74d7f8cfbf90fe7eef2fb7"
+artifact-url = "https://files.pythonhosted.org/packages/e0/47/dd32fa426cc72114383ac549964eecb20ecfd886d1e5ccf5340b55b02f57/mpmath-1.3.0.tar.gz"
+artifact-sha256 = "7a28eb2a9774d00c7bc92411c19a89209d5da7c4c9a9e227be8330a23a25b91f"
+
+[[clarification]]
+name = "safetensors"
+version = "0.8.0"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://pypi.org/project/safetensors/0.8.0/#files"
+evidence-file = "safetensors-0.8.0/LICENSE"
+evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+artifact-url = "https://files.pythonhosted.org/packages/45/06/f955dbbb1859e3bd23c8ac6141af5106e7ad5fedec4a3a6e3d60f94b7001/safetensors-0.8.0.tar.gz"
+artifact-sha256 = "fabaf3e0f18a6618d9b36560682562157f77c2b71fcffc7b432be2baed9d753d"
+
+[[clarification]]
+name = "shellingham"
+version = "1.5.4"
+expression = "ISC"
+scope = "environment"
+evidence-url = "https://pypi.org/project/shellingham/1.5.4/#files"
+evidence-file = "shellingham-1.5.4/LICENSE"
+evidence-sha256 = "f388fd38cad13112c1dc0f669bbe80e7f84541edbafb72f3030d2ca7642c3c9d"
+artifact-url = "https://files.pythonhosted.org/packages/58/15/8b3609fd3830ef7b27b655beb4b4e9c62313a4e8da8c676e142cc210d58e/shellingham-1.5.4.tar.gz"
+artifact-sha256 = "8dbca0739d487e5bd35ab3ca4b36e11c4078f3a234bfce294b0a0291363404de"
+
+[[clarification]]
+name = "sympy"
+version = "1.14.0"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://pypi.org/project/sympy/1.14.0/#files"
+evidence-file = "sympy-1.14.0/LICENSE"
+evidence-sha256 = "07a5e9819f727b4986ad2829c7a29a6320d42575f720eb24d71b7fef573a0286"
+artifact-url = "https://files.pythonhosted.org/packages/83/d3/803453b36afefb7c2bb238361cd4ae6125a569b4db67cd9e79846ba2d68c/sympy-1.14.0.tar.gz"
+artifact-sha256 = "d3d3fe8df1e5a0b42f0e7bdf50541697dbe7d23746e894990c030e2b05e72517"

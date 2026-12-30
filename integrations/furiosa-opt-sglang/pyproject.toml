@@ -16,8 +16,8 @@ dependencies = [
     "huggingface-hub>=0.34",
     "typing-extensions>=4.12",
     "numpy>=1.26",
-    "torch==2.13.0",
-    "torchvision==0.28.0",
+    "torch==2.14.1",
+    "torchvision==0.29.2",
     "xgrammar==0.2.7",
 ]
 
