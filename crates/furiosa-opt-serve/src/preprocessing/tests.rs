@@ -171,6 +171,13 @@ struct RerankFixture {
 #[derive(Deserialize)]
 struct Inventory {
     models: Vec<InventoryModel>,
+    fixtures: Vec<InventoryFixture>,
+}
+
+#[derive(Deserialize)]
+struct InventoryFixture {
+    id: String,
+    revision: String,
 }
 
 #[derive(Deserialize)]
@@ -204,7 +211,20 @@ fn pinned_checkpoint_processors_match_transformers() {
     assert_eq!(fixtures.reference.version, "4.53.3");
     assert_eq!(fixtures.reference.tokenizers_version, "0.21.4");
 
-    let inventory: Inventory = serde_json::from_str(INVENTORY).unwrap();
+    let mut inventory: Inventory = serde_json::from_str(INVENTORY).unwrap();
+    // NVFP4 remains a pinned tokenizer contract even though the inventory now lists it as an
+    // auxiliary checkpoint. The score-head model is covered by the dedicated rerank fixture.
+    let nvfp4 = inventory
+        .fixtures
+        .iter()
+        .find(|fixture| fixture.id == "nvidia/Llama-3.1-8B-Instruct-NVFP4")
+        .expect("the NVFP4 tokenizer fixture remains pinned in the inventory");
+    inventory.models.push(InventoryModel {
+        id: nvfp4.id.clone(),
+        revision: nvfp4.revision.clone(),
+        task: "text".into(),
+        chat: Some(true),
+    });
     let inventory_keys = inventory
         .models
         .iter()
@@ -224,17 +244,29 @@ fn pinned_checkpoint_processors_match_transformers() {
         .models
         .iter()
         .map(|fixture| (fixture.id.clone(), fixture.revision.clone()))
+        .chain(std::iter::once((
+            fixtures.qwen3_rerank.id.clone(),
+            fixtures.qwen3_rerank.revision.clone(),
+        )))
         .collect::<BTreeSet<_>>();
     assert_eq!(
         fixture_keys.len(),
-        fixtures.models.len(),
+        fixtures.models.len() + 1,
         "fixture keys are unique"
     );
     assert_eq!(
         fixture_keys, inventory_keys,
-        "fixtures cover inventory exactly"
+        "processor fixtures cover inventory models and the pinned NVFP4 case exactly"
     );
-    assert_eq!(fixtures.models.len(), inventory.len());
+    assert_eq!(fixtures.models.len() + 1, inventory.len());
+    assert_eq!(
+        inventory[&(
+            fixtures.qwen3_rerank.id.clone(),
+            fixtures.qwen3_rerank.revision.clone()
+        )]
+            .task,
+        "classification"
+    );
 
     for fixture in fixtures.models {
         let model = inventory

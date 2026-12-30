@@ -54,9 +54,16 @@ impl ServeEngine {
 pub(crate) mod test_support {
     use super::*;
     pub(crate) fn engine(
-        config: ServeConfig,
+        mut config: ServeConfig,
         executor: Arc<dyn GenerationExecutor>,
     ) -> ServeEngine {
+        assert!(config.models.is_empty());
+        config.models.push(
+            serde_json::from_value(serde_json::json!({
+                "alias": "transport-fixture", "checkpoint": "transport-fixture",
+            }))
+            .unwrap(),
+        );
         let mut tasks = TaskExecutors::default();
         tasks
             .register(
