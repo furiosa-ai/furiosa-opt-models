@@ -2,7 +2,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::{Command, EntryMut, FlatMap, Keyed, Stack};
+use super::{Command, Entry, FlatMap, Keyed, Stack};
 
 /// Scatters `updates`, a row for every offset, into the table in place. Two offsets that name one
 /// row leave either row's values.
@@ -80,7 +80,7 @@ where
 /// Scatters into one entry of a stack.
 impl<'a, D, Chip, Table, Row, Width, Index, Cluster, Slice, Elem>
     Command<(
-        EntryMut<'a, D, Chip, Table>,
+        Entry<&'a mut Stack<D, Chip, Table>>,
         &'a HbmTensor<i32, Chip, Index>,
         DmTensorView<'a, D, Chip, Cluster, Slice, Elem>,
     )> for FlatMap<HbmTensor<D, Chip, Table>, Keyed<Row, Width>>
@@ -101,7 +101,7 @@ where
         self,
         device: &mut Device,
         (entry, offsets, updates): (
-            EntryMut<'a, D, Chip, Table>,
+            Entry<&'a mut Stack<D, Chip, Table>>,
             &'a HbmTensor<i32, Chip, Index>,
             DmTensorView<'a, D, Chip, Cluster, Slice, Elem>,
         ),

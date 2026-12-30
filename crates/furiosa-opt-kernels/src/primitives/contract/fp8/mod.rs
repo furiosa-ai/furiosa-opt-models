@@ -3,7 +3,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::layout::{self, FetchPo, Packet, PacketKStep, PacketPk, PacketPo};
+use super::layout::{self, FetchPo, PacketKStep, PacketPk, PacketPo};
 use super::{Contract, Operand, VRF_SCALE_LIMIT};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{TRF, Transport};
@@ -138,7 +138,7 @@ where
             weight: weight_scales,
             act: Some(act_scales),
         };
-        if const { Packet::<WeightElem, TrfElem, FP8_BYTES>::is_packed() } {
+        if const { layout::is_packed::<WeightElem, TrfElem, FP8_BYTES>() } {
             commit_packed::<_, _, _, _, _, _, TrfElem, WeightElem, DstElem, _, _, _>(
                 device,
                 Operands::<{ Feed::Packets }, _, _, _, _, _, _> {
@@ -204,7 +204,7 @@ where
                 "Fp8Tensor scale must be row-invariant"
             );
             assert!(
-                Packet::<WeightElem, TrfElem, FP8_BYTES>::is_packed(),
+                layout::is_packed::<WeightElem, TrfElem, FP8_BYTES>(),
                 "Fp8Tensor Contract requires packet-packed (Po, Pk) DM weights"
             );
         }
@@ -335,7 +335,7 @@ where
     TrfElem: Operand,
     WeightElem: Operand<true>,
 {
-    Packet::<WeightElem, TrfElem, FP8_BYTES>::check::<Lane>();
+    layout::check_packet::<WeightElem, TrfElem, Lane, FP8_BYTES>();
     layout::check_step::<
         Cluster,
         Slice,

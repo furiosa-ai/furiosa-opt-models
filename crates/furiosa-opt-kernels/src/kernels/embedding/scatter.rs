@@ -5,7 +5,7 @@ use crate::kernels::linear::argmax::Selected;
 use crate::kernels::normalization::{Chunk, RowMajor, Spread};
 use crate::primitives::hardware::layout::{Lanes, RowGroups as Layout, Single, Tile};
 use crate::primitives::hardware::ve::Packets;
-use crate::primitives::{EntryMut, Keyed, Map, Transport, contramap, flat_map, map};
+use crate::primitives::{Entry, Keyed, Map, Transport, contramap, flat_map, map};
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
 use crate::tensor::live::Live;
 use crate::tensor::{Chip, live};
@@ -142,7 +142,7 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
             device,
             (
-                unsafe { EntryMut::unchecked(&mut self.pool.blocks.tokens, self.pool.entry) },
+                unsafe { Entry::unchecked(&mut self.pool.blocks.tokens, self.pool.entry) },
                 &destination,
                 token.view(),
             ),
@@ -325,7 +325,7 @@ impl KvScatter {
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
             device,
             (
-                unsafe { EntryMut::unchecked(&mut layer.tokens, entry) },
+                unsafe { Entry::unchecked(&mut layer.tokens, entry) },
                 &destination,
                 cast.view(),
             ),

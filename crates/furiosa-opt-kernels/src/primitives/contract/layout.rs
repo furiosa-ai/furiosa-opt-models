@@ -35,7 +35,7 @@ impl<const PART: PacketPart, W: Operand<true>, T: Operand, const ELEM_BYTES: usi
         PacketPart::Po => "PacketPo",
     });
     const SIZE: usize = {
-        let (po, pk) = Packet::<W, T, ELEM_BYTES>::resolve();
+        let (po, pk) = packet::<W, T, ELEM_BYTES>();
         let unpacked = po == 1 && pk == DPE_CHUNK_BYTES / ELEM_BYTES;
         match PART {
             PacketPart::Po => {
@@ -71,99 +71,12 @@ pub(super) type PacketPk<W, T, const B: usize> = PacketDim<{ PacketPart::Pk }, W
 pub(super) type PacketKStep<W, T, const B: usize> = PacketDim<{ PacketPart::KStep }, W, T, B>;
 pub(super) type FetchPo<W, T, const B: usize> = PacketDim<{ PacketPart::FetchPo }, W, T, B>;
 
-pub(super) type DstOutRow<O, L, D> = m![{ D } % ({ Symbol<ActDstOut<O, L, D>> })];
-pub(super) type DstOutCol<O, L, D> = m![{ D } / ({ Symbol<ActDstRows<O, L, D>> })];
+pub(super) type DstOutRow<O, L, D> = m![{ D } % ({ Symbol<ActDst<{ DstPart::Out }, O, L, D>> })];
+pub(super) type DstOutCol<O, L, D> = m![{ D } / ({ Symbol<ActDst<{ DstPart::Rows }, O, L, D>> })];
 pub(super) type DstTrfRow<O, L, D> =
-    m![{ D } / ({ Symbol<ActDstOut<O, L, D>> }) / ({ Symbol<SizeOf<L>> })];
+    m![{ D } / ({ Symbol<ActDst<{ DstPart::Out }, O, L, D>> }) / ({ Symbol<SizeOf<L>> })];
 pub(super) type DstTrfCol<O, L, D> =
-    m![{ D } % ({ Symbol<ActDstRows<O, L, D>> }) / ({ Symbol<SizeOf<L>> })];
-
-/// Compile-time `(Po, Pk)` DPE packet geometry resolver and legality checker.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Packet<W = (), T = (), const ELEM_BYTES: usize = 1>(PhantomData<fn() -> (W, T)>);
-
-impl Packet {
-    /// Validates `(Po, Pk)` packet-packing and DPE accumulator capacity (`8 * InnerTime * Po <= 1024`).
-    pub(crate) const fn valid(
-        po: usize,
-        pk: usize,
-        elem_bytes: usize,
-        k_slice: usize,
-        out_slice: usize,
-        inner_time: usize,
-        lane: usize,
-    ) -> bool {
-        let po_ok = matches!(po, 1 | 2 | 4 | 8);
-        let pk_ok = if elem_bytes == 1 {
-            matches!(pk, 64 | 32 | 16 | 8)
-        } else if elem_bytes == 2 {
-            matches!(pk, 32 | 16 | 8)
-        } else {
-            false
-        };
-        let pkt_bytes = po * pk * elem_bytes;
-        let pkt_ok = matches!(pkt_bytes, 32 | 64);
-        let k_min = DPE_CHUNK_BYTES / elem_bytes;
-        let k_ok = k_slice >= k_min && k_slice.is_multiple_of(pk);
-        let out_ok = out_slice > 0 && out_slice.is_multiple_of(po);
-        let acc_ok = lane == LANES && LANES * inner_time * po <= DPE_ACC_CAPACITY;
-        po_ok && pk_ok && pkt_ok && k_ok && out_ok && acc_ok
-    }
-}
-
-impl<W: Operand<true>, T: Operand, const ELEM_BYTES: usize> Packet<W, T, ELEM_BYTES> {
-    pub(super) const fn resolve() -> (usize, usize) {
-        let chunk = DPE_CHUNK_BYTES / ELEM_BYTES;
-        if W::SPLIT > 0 {
-            (W::Inner::SIZE, W::SPLIT)
-        } else if let Some(po) = chunk.checked_div(T::SPLIT) {
-            (po, T::SPLIT)
-        } else {
-            (1, chunk)
-        }
-    }
-
-    pub(super) const fn is_packed() -> bool {
-        let (po, pk) = Self::resolve();
-        po > 1 || pk < DPE_CHUNK_BYTES / ELEM_BYTES
-    }
-
-    pub(super) fn check<Lane: M>() {
-        const {
-            let () = W::VALID;
-            let () = T::VALID;
-            let (po, pk) = Self::resolve();
-            let flit = (DPE_CHUNK_BYTES / 2) / ELEM_BYTES;
-            assert!(
-                W::K::CONST.eq(T::K::CONST),
-                "Act-in-TRF weight K axis must match TRF K axis"
-            );
-            assert!(
-                W::SPLIT == 0
-                    || T::SPLIT == 0
-                    || T::SPLIT == W::SPLIT
-                    || T::SPLIT.is_multiple_of(W::SPLIT),
-                "packet-packed weight Pk must divide split-K TRF Pk"
-            );
-            assert!(
-                W::SPLIT > 0 || po == 1 || pk == flit,
-                "unpacked DM weights only support Po=2 at one-flit Pk; packet-pack weights for finer Pk"
-            );
-            assert!(
-                Packet::valid(
-                    po,
-                    pk,
-                    ELEM_BYTES,
-                    T::K::SIZE,
-                    W::Rows::SIZE,
-                    T::Inner::SIZE,
-                    Lane::SIZE,
-                ),
-                "Contract (Po, Pk) packet geometry or 8 * InnerTime * Po <= 1024 accumulator bound failed"
-            );
-        }
-    }
-}
+    m![{ D } % ({ Symbol<ActDst<{ DstPart::Rows }, O, L, D>> }) / ({ Symbol<SizeOf<L>> })];
 
 /// Inputs of an unsplit packet: `MOST`, or the most that divide a slice's `K` where only split
 /// packets run.
@@ -181,24 +94,110 @@ impl<K: M + 'static, const MOST: usize> AxisName for Unsplit<K, MOST> {
     };
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct ActDstRows<OutSlice, Lane, DstElem>(PhantomData<(OutSlice, Lane, DstElem)>);
-
-impl<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static> AxisName
-    for ActDstRows<OutSlice, Lane, DstElem>
-{
-    const NAME: Ident = Ident::new("ActDstRows");
-    const SIZE: usize = act_rows::<OutSlice, Lane, DstElem>();
+#[derive(Clone, Copy, Debug, PartialEq, Eq, core::marker::ConstParamTy)]
+pub(super) enum DstPart {
+    Out,
+    Rows,
 }
 
+/// The rows in registers, or the outputs of the streamed weight, that `DstElem` holds.
 #[derive(Clone, Debug)]
-pub(super) struct ActDstOut<OutSlice, Lane, DstElem>(PhantomData<(OutSlice, Lane, DstElem)>);
+pub(super) struct ActDst<const PART: DstPart, OutSlice, Lane, DstElem>(
+    PhantomData<(OutSlice, Lane, DstElem)>,
+);
 
-impl<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static> AxisName
-    for ActDstOut<OutSlice, Lane, DstElem>
+impl<const PART: DstPart, OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static> AxisName
+    for ActDst<PART, OutSlice, Lane, DstElem>
 {
-    const NAME: Ident = Ident::new("ActDstOut");
-    const SIZE: usize = act_out::<OutSlice, Lane, DstElem>();
+    const NAME: Ident = Ident::new(match PART {
+        DstPart::Out => "ActDstOut",
+        DstPart::Rows => "ActDstRows",
+    });
+    const SIZE: usize = match PART {
+        DstPart::Out => act_out::<OutSlice, Lane, DstElem>(),
+        DstPart::Rows => act_rows::<OutSlice, Lane, DstElem>(),
+    };
+}
+
+/// Validates `(Po, Pk)` packet-packing and DPE accumulator capacity (`8 * InnerTime * Po <= 1024`).
+const fn fits(
+    po: usize,
+    pk: usize,
+    elem_bytes: usize,
+    k_slice: usize,
+    out_slice: usize,
+    inner_time: usize,
+    lane: usize,
+) -> bool {
+    let po_ok = matches!(po, 1 | 2 | 4 | 8);
+    let pk_ok = if elem_bytes == 1 {
+        matches!(pk, 64 | 32 | 16 | 8)
+    } else if elem_bytes == 2 {
+        matches!(pk, 32 | 16 | 8)
+    } else {
+        false
+    };
+    let pkt_bytes = po * pk * elem_bytes;
+    let pkt_ok = matches!(pkt_bytes, 32 | 64);
+    let k_min = DPE_CHUNK_BYTES / elem_bytes;
+    let k_ok = k_slice >= k_min && k_slice.is_multiple_of(pk);
+    let out_ok = out_slice > 0 && out_slice.is_multiple_of(po);
+    let acc_ok = lane == LANES && LANES * inner_time * po <= DPE_ACC_CAPACITY;
+    po_ok && pk_ok && pkt_ok && k_ok && out_ok && acc_ok
+}
+
+/// `(Po, Pk)`: the outputs of a packet, and the elements of `K` for each.
+pub(super) const fn packet<W: Operand<true>, T: Operand, const ELEM_BYTES: usize>() -> (usize, usize)
+{
+    let chunk = DPE_CHUNK_BYTES / ELEM_BYTES;
+    if W::SPLIT > 0 {
+        (W::Inner::SIZE, W::SPLIT)
+    } else if let Some(po) = chunk.checked_div(T::SPLIT) {
+        (po, T::SPLIT)
+    } else {
+        (1, chunk)
+    }
+}
+
+pub(super) const fn is_packed<W: Operand<true>, T: Operand, const ELEM_BYTES: usize>() -> bool {
+    let (po, pk) = packet::<W, T, ELEM_BYTES>();
+    po > 1 || pk < DPE_CHUNK_BYTES / ELEM_BYTES
+}
+
+pub(super) fn check_packet<W: Operand<true>, T: Operand, Lane: M, const ELEM_BYTES: usize>() {
+    const {
+        let () = W::VALID;
+        let () = T::VALID;
+        let (po, pk) = packet::<W, T, ELEM_BYTES>();
+        let flit = (DPE_CHUNK_BYTES / 2) / ELEM_BYTES;
+        assert!(
+            W::K::CONST.eq(T::K::CONST),
+            "Act-in-TRF weight K axis must match TRF K axis"
+        );
+        assert!(
+            W::SPLIT == 0
+                || T::SPLIT == 0
+                || T::SPLIT == W::SPLIT
+                || T::SPLIT.is_multiple_of(W::SPLIT),
+            "packet-packed weight Pk must divide split-K TRF Pk"
+        );
+        assert!(
+            W::SPLIT > 0 || po == 1 || pk == flit,
+            "unpacked DM weights only support Po=2 at one-flit Pk; packet-pack weights for finer Pk"
+        );
+        assert!(
+            fits(
+                po,
+                pk,
+                ELEM_BYTES,
+                T::K::SIZE,
+                W::Rows::SIZE,
+                T::Inner::SIZE,
+                Lane::SIZE,
+            ),
+            "Contract (Po, Pk) packet geometry or 8 * InnerTime * Po <= 1024 accumulator bound failed"
+        );
+    }
 }
 
 /// Whether a pass lands `po` outputs in each packet of `DstElem`, with every digit in its operand.
@@ -365,13 +364,13 @@ pub(super) const fn scatter_transpose<
 mod tests {
     use super::*;
 
-    /// `Packet::valid` enforces packet byte width, alignment, and DPE accumulator capacity.
+    /// [`fits`] enforces packet byte width, alignment, and DPE accumulator capacity.
     #[test]
     fn validates_packet_geometry_and_acc_capacity() {
-        assert!(Packet::valid(1, 64, 1, 128, 32, 4, 8));
-        assert!(Packet::valid(4, 16, 1, 128, 32, 4, 8));
-        assert!(Packet::valid(2, 16, 2, 64, 32, 4, 8));
-        assert!(!Packet::valid(8, 8, 1, 128, 32, 17, 8));
-        assert!(!Packet::valid(3, 16, 1, 128, 32, 4, 8));
+        assert!(fits(1, 64, 1, 128, 32, 4, 8));
+        assert!(fits(4, 16, 1, 128, 32, 4, 8));
+        assert!(fits(2, 16, 2, 64, 32, 4, 8));
+        assert!(!fits(8, 8, 1, 128, 32, 17, 8));
+        assert!(!fits(3, 16, 1, 128, 32, 4, 8));
     }
 }

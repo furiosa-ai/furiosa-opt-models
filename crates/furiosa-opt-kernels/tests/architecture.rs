@@ -25,8 +25,9 @@ const PASS: &[&str] = &[
     ".vector_init(",
 ];
 
-/// What only a kernel takes or returns: the registers of a pass, its end, and the engine that moves.
-const REGISTER: &[&str] = &["VrfTensor", "TrfTensor", "Transport", "VeOutput"];
+/// What only a kernel takes or returns: the registers of a pass and the engine that moves. So is the
+/// end of a pass, the `Sink` of the primitives.
+const REGISTER: &[&str] = &["VrfTensor", "TrfTensor", "Transport"];
 
 const PRIMITIVES: &str = "src/primitives/";
 const FUNCTIONS: &str = "src/functional/";
@@ -422,10 +423,14 @@ fn holds_register(modules: &BTreeMap<String, String>, module: &str, name: &str) 
     while let Some((module, name)) = open.pop() {
         for path in paths(item(&modules[&module], &name).unwrap()) {
             let register = |part: &str| REGISTER.iter().any(|name| part.starts_with(name));
-            if path.split("::").any(register) {
+            let named = resolve(modules, &module, path);
+            let ends = |(module, name): &(String, String)| {
+                module.starts_with("crate::primitives") && name == "Sink"
+            };
+            if path.split("::").any(register) || named.as_ref().is_some_and(ends) {
                 return true;
             }
-            let aliased = resolve(modules, &module, path).filter(|(module, name)| {
+            let aliased = named.filter(|(module, name)| {
                 let declared = item(&modules[module], name).unwrap();
                 declared.split('<').next().unwrap().contains("type ")
             });

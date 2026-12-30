@@ -20,33 +20,18 @@ pub struct FlatMap<Dst, Order>(PhantomData<fn() -> (Dst, Order)>);
 /// The part `Row` of a table's mapping that an offset picks, and the `Width` it moves for each.
 pub struct Keyed<Row, Width>(PhantomData<fn() -> (Row, Width)>);
 
-/// One entry of a stack of tables, to read rows of.
-pub struct Entry<'a, D: MaterializableScalar, Chip: M, Table: M> {
-    stack: &'a Stack<D, Chip, Table>,
+/// One entry of a stack of tables, borrowed to read rows of it, or mutably to write them.
+pub struct Entry<S> {
+    stack: S,
     at: usize,
 }
 
-impl<'a, D: MaterializableScalar, Chip: M, Table: M> Entry<'a, D, Chip, Table> {
+impl<S> Entry<S> {
     /// # Safety
     ///
     /// The stack's tables follow one another in memory, and every offset looked up in the entry
     /// names a row of it: the hardware steps from table to table and checks no offset.
-    pub const unsafe fn unchecked(stack: &'a Stack<D, Chip, Table>, at: usize) -> Self {
-        Self { stack, at }
-    }
-}
-
-/// One entry of a stack of tables, to write rows of.
-pub struct EntryMut<'a, D: MaterializableScalar, Chip: M, Table: M> {
-    stack: &'a mut Stack<D, Chip, Table>,
-    at: usize,
-}
-
-impl<'a, D: MaterializableScalar, Chip: M, Table: M> EntryMut<'a, D, Chip, Table> {
-    /// # Safety
-    ///
-    /// As for [`Entry::unchecked`].
-    pub const unsafe fn unchecked(stack: &'a mut Stack<D, Chip, Table>, at: usize) -> Self {
+    pub const unsafe fn unchecked(stack: S, at: usize) -> Self {
         Self { stack, at }
     }
 }

@@ -9,7 +9,7 @@ use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 use crate::primitives::hardware::layout::Packet;
-use crate::primitives::hardware::ve::{Alone, Call, Order, Packets, VeOutput};
+use crate::primitives::hardware::ve::{Alone, Call, Order, Packets, Sink};
 
 /// The packets of `Order` turned: `Time` packets of the values `Kept`.
 pub struct Transposed<Order, Time, Kept>(PhantomData<fn() -> (Order, Time, Kept)>);
@@ -55,7 +55,7 @@ impl<'a, Args, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M
     for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Main) }, Transposed<O, Turned, Kept>>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
-    K: VeOutput<E> + CommitTarget<D, X, C, S, <K as VeOutput<E>>::Element, Output = R>,
+    K: Sink<D, X, C, S, E, Output = R>,
     D: MaterializableScalar,
     O: Order<D>,
 {
@@ -71,7 +71,7 @@ impl<'a, Args, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M
     for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Sub) }, Transposed<O, Turned, Kept>>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
-    K: VeOutput<E> + CommitTarget<D, X, C, S, <K as VeOutput<E>>::Element, Output = R>,
+    K: Sink<D, X, C, S, E, Output = R>,
     D: MaterializableScalar,
     O: Order<D>,
 {
@@ -91,7 +91,7 @@ fn turn<const T: Tu, O, Turned: M, Kept: M, D, X: M, C: M, S: M, Source: M, E: M
 where
     O: Order<D>,
     D: MaterializableScalar,
-    K: VeOutput<E> + CommitTarget<D, X, C, S, <K as VeOutput<E>>::Element>,
+    K: Sink<D, X, C, S, E>,
 {
     const {
         assert!(

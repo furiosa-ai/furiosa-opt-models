@@ -5,9 +5,7 @@ use furiosa_opt_std::prelude::*;
 use super::lanes::{Feed, Operands, Scales};
 use super::{FP8_BYTES, OutSlice, PktTime, Po, Rows, TrfRows};
 use crate::primitives::contract::Operand;
-use crate::primitives::contract::layout::{
-    self, DstOutCol, DstOutRow, DstTrfCol, DstTrfRow, Packet,
-};
+use crate::primitives::contract::layout::{self, DstOutCol, DstOutRow, DstTrfCol, DstTrfRow};
 use crate::primitives::contract::sums::{reorder, store, store_turned, turn};
 use crate::primitives::hardware::layout::{SizeOf, same_mapping};
 
@@ -45,7 +43,7 @@ pub(super) fn commit_packed<
     type O<W> = OutSlice<W>;
     let packed_dst = const {
         layout::packed_act::<O<WeightElem>, TrfRows<TrfElem>, Lane, DstElem>(
-            Packet::<WeightElem, TrfElem, FP8_BYTES>::resolve().0,
+            layout::packet::<WeightElem, TrfElem, FP8_BYTES>().0,
         )
     };
     if !packed_dst {

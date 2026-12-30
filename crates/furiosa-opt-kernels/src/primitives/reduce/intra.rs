@@ -10,7 +10,7 @@ use super::Reduce;
 use super::around::Around;
 use crate::primitives::Command;
 use crate::primitives::hardware::ve::{
-    Alone, Call, Eight, Fetched, Four, Lays, Order, Packets, Stages, Tags, VeOutput, read, run,
+    Alone, Call, Eight, Fetched, Four, Lays, Order, Packets, Sink, Stages, Tags, read, run,
 };
 
 /// Axis `Axis` reduced to one value for each of `Rows`, the lanes of a packet too.
@@ -215,7 +215,7 @@ impl<
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<Out, X, C, To, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<Out, X, C, To, Elem, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,

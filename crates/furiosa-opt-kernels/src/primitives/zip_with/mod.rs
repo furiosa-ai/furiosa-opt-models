@@ -11,7 +11,7 @@ use super::hardware::ve::{
     Beside, Call, Eight, Eights, Fetched, Fours, Lays, Order, Own, Packets, Plain, Quarter, Rounds,
     Stages, Twice, Untagged, run,
 };
-use crate::primitives::hardware::ve::VeOutput;
+use crate::primitives::hardware::ve::Sink;
 pub use streams::{Between, Interleave, Term, Unzip};
 
 mod streams;
@@ -40,7 +40,7 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        ZipWith(Fours(f, PhantomData), PhantomData)
+        ZipWith(Fours::new(PhantomData, f), PhantomData)
     }
 
     /// As [`on`](Self::on), over packets of eight, which the stage function tags first.
@@ -66,7 +66,7 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        ZipWith(Untagged(f), PhantomData)
+        ZipWith(Untagged::new((), f), PhantomData)
     }
 
     /// `f` of an I32 stream, eight lanes wide.
@@ -121,7 +121,7 @@ impl<
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Beside, Inputs = (DmTensorView<'a, In, X, C, S, Source>, Held), Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<Out, X, C, S, Elem, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,
@@ -193,7 +193,7 @@ where
     Device: AsMut<TuContext<T>>,
     Args:
         Call<Twice, Inputs = (DmTensorView<'a, In, X, C, S, Source>, SwitchConfig, Held), Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<Out, X, C, To, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<Out, X, C, To, Elem, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,

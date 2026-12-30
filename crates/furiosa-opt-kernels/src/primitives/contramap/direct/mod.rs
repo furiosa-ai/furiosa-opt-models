@@ -7,7 +7,7 @@ use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{Transport, VRF};
 use crate::primitives::hardware::layout::Packet;
-use crate::primitives::hardware::ve::{Alone, Call, Order, VeOutput};
+use crate::primitives::hardware::ve::{Alone, Call, Order, Sink};
 use crate::tensor::quantization::{Quantization, Scaled};
 
 mod registers;
@@ -119,7 +119,7 @@ impl<'a, Args, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O> Command<Args
     for Contramap<DmTensor<V, X, C, S, Elem>, { MAIN }, O>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<V, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<V, X, C, S, Elem, Output = R>,
     D: MaterializableScalar + FetchCast<V>,
     V: MaterializableScalar,
     O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
@@ -137,7 +137,7 @@ impl<'a, Args, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O> Command<Args
     for Contramap<DmTensor<V, X, C, S, Elem>, { SUB }, O>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<V, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<V, X, C, S, Elem, Output = R>,
     D: MaterializableScalar + FetchCast<V>,
     V: MaterializableScalar,
     O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
@@ -173,7 +173,7 @@ where
     O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
     D: MaterializableScalar + FetchCast<V>,
     V: MaterializableScalar,
-    K: VeOutput<Elem> + CommitTarget<V, X, C, S, <K as VeOutput<Elem>>::Element>,
+    K: Sink<V, X, C, S, Elem>,
 {
     unit.begin(source)
         .fetch::<O::FetchTime, O::Fetch>()

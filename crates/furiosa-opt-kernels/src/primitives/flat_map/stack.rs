@@ -79,8 +79,10 @@ where
 
 /// The rows of one entry.
 impl<'a, D, Chip, Table, Index, Cluster, Slice, Elem>
-    Command<(Entry<'a, D, Chip, Table>, &'a HbmTensor<i32, Chip, Index>)>
-    for FlatMap<DmTensor<D, Chip, Cluster, Slice, Elem>, ()>
+    Command<(
+        Entry<&'a Stack<D, Chip, Table>>,
+        &'a HbmTensor<i32, Chip, Index>,
+    )> for FlatMap<DmTensor<D, Chip, Cluster, Slice, Elem>, ()>
 where
     D: MaterializableScalar,
     Chip: M,
@@ -95,7 +97,10 @@ where
     fn execute(
         self,
         device: &mut Device,
-        (entry, offsets): (Entry<'a, D, Chip, Table>, &'a HbmTensor<i32, Chip, Index>),
+        (entry, offsets): (
+            Entry<&'a Stack<D, Chip, Table>>,
+            &'a HbmTensor<i32, Chip, Index>,
+        ),
     ) -> Self::Output {
         // SAFETY: the entry's maker answers for every offset.
         unsafe {
@@ -112,7 +117,7 @@ where
 /// The rows of one entry, into a part of a tensor.
 impl<'a, 'b, D, Chip, Table, Index, Cluster, Slice, Elem>
     Command<(
-        Entry<'a, D, Chip, Table>,
+        Entry<&'a Stack<D, Chip, Table>>,
         &'a HbmTensor<i32, Chip, Index>,
         DmTensorViewMut<'b, D, Chip, Cluster, Slice, Elem>,
     )> for FlatMap<DmTensor<D, Chip, Cluster, Slice, Elem>, ()>
@@ -131,7 +136,7 @@ where
         self,
         device: &mut Device,
         (entry, offsets, into): (
-            Entry<'a, D, Chip, Table>,
+            Entry<&'a Stack<D, Chip, Table>>,
             &'a HbmTensor<i32, Chip, Index>,
             DmTensorViewMut<'b, D, Chip, Cluster, Slice, Elem>,
         ),
@@ -151,7 +156,7 @@ where
 /// [`Lengths`] of the rows of one entry.
 impl<'a, D, Chip, Table, Row, Counts, Index, Cluster, Slice, Elem>
     Command<(
-        Entry<'a, D, Chip, Table>,
+        Entry<&'a Stack<D, Chip, Table>>,
         &'a HbmTensor<i32, Chip, Index>,
         Lengths<'a, Row, HbmTensor<i32, Chip, Counts>, true>,
     )> for FlatMap<DmTensor<D, Chip, Cluster, Slice, Elem>, ()>
@@ -172,7 +177,7 @@ where
         self,
         device: &mut Device,
         (entry, offsets, lengths): (
-            Entry<'a, D, Chip, Table>,
+            Entry<&'a Stack<D, Chip, Table>>,
             &'a HbmTensor<i32, Chip, Index>,
             Lengths<'a, Row, HbmTensor<i32, Chip, Counts>, true>,
         ),
@@ -194,7 +199,7 @@ where
 /// [`Lengths`] of the rows of one entry, into a part of a tensor.
 impl<'a, 'b, D, Chip, Table, Row, Counts, Index, Cluster, Slice, Elem>
     Command<(
-        Entry<'a, D, Chip, Table>,
+        Entry<&'a Stack<D, Chip, Table>>,
         &'a HbmTensor<i32, Chip, Index>,
         Lengths<'a, Row, HbmTensor<i32, Chip, Counts>, true>,
         DmTensorViewMut<'b, D, Chip, Cluster, Slice, Elem>,
@@ -216,7 +221,7 @@ where
         self,
         device: &mut Device,
         (entry, offsets, lengths, into): (
-            Entry<'a, D, Chip, Table>,
+            Entry<&'a Stack<D, Chip, Table>>,
             &'a HbmTensor<i32, Chip, Index>,
             Lengths<'a, Row, HbmTensor<i32, Chip, Counts>, true>,
             DmTensorViewMut<'b, D, Chip, Cluster, Slice, Elem>,
@@ -239,7 +244,7 @@ where
 /// [`Lengths`] of the rows of one entry, which scratchpad memory holds.
 impl<'a, D, Chip, Table, Row, Counts, CountCluster, CountPe, Index, Cluster, Slice, Elem>
     Command<(
-        Entry<'a, D, Chip, Table>,
+        Entry<&'a Stack<D, Chip, Table>>,
         &'a HbmTensor<i32, Chip, Index>,
         Lengths<'a, Row, SpmTensor<i32, Chip, CountCluster, CountPe, Counts>, true>,
     )> for FlatMap<DmTensor<D, Chip, Cluster, Slice, Elem>, ()>
@@ -262,7 +267,7 @@ where
         self,
         device: &mut Device,
         (entry, offsets, lengths): (
-            Entry<'a, D, Chip, Table>,
+            Entry<&'a Stack<D, Chip, Table>>,
             &'a HbmTensor<i32, Chip, Index>,
             Lengths<'a, Row, SpmTensor<i32, Chip, CountCluster, CountPe, Counts>, true>,
         ),

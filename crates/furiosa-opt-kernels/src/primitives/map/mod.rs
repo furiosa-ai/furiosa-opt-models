@@ -8,7 +8,7 @@ use super::hardware::layout::Packet as Flit;
 use super::hardware::ve::{
     Alone, Call, Eight, Eights, Fours, Lays, Order, Own, Packets, Plain, Quarter, Stages, read, run,
 };
-use crate::primitives::hardware::ve::VeOutput;
+use crate::primitives::hardware::ve::Sink;
 
 mod round;
 mod table;
@@ -38,7 +38,7 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Map(Fours(f, PhantomData), PhantomData)
+        Map(Fours::new(PhantomData, f), PhantomData)
     }
 
     /// `f` of an I32 source.
@@ -110,7 +110,7 @@ impl<const T: Tu, X: M, C: M, S: M, Elem: M> Map<VrfTensor<f32, X, C, S, Elem>, 
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Map(Fours(f, PhantomData), PhantomData)
+        Map(Fours::new(PhantomData, f), PhantomData)
     }
 }
 
@@ -201,7 +201,7 @@ impl<
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<Out, X, C, S, Elem, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,
@@ -333,7 +333,7 @@ impl<'a, const T: Tu, Args, K, R, In, Out, X, C, S, Source, Elem, Time, Packet, 
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<Out, X, C, S, Elem, Output = R>,
     In: MaterializableScalar + FetchCast<f32>,
     Out: MaterializableScalar,
     f32: CastEngineCast<Out>,

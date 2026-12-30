@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::{FP8_BYTES, FPo, K, OutSlice, Pk, Po, TrfRows};
-use crate::primitives::contract::layout::{Packet, Unsplit};
+use crate::primitives::contract::layout::{Unsplit, packet};
 use crate::primitives::contract::{DPE_CHUNK_BYTES, Operand};
 
 #[derive(Clone, Debug)]
@@ -14,7 +14,7 @@ struct SplitK<W, T>(PhantomData<fn() -> (W, T)>);
 impl<W: Operand<true>, T: Operand> AxisName for SplitK<W, T> {
     const NAME: Ident = Ident::new("SplitK");
     const SIZE: usize = {
-        let pk = Packet::<W, T, FP8_BYTES>::resolve().1;
+        let pk = packet::<W, T, FP8_BYTES>().1;
         if T::SPLIT > pk && T::SPLIT.is_multiple_of(pk) {
             T::SPLIT
         } else {

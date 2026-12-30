@@ -3,90 +3,299 @@
 
 use furiosa_opt_std::prelude::*;
 
+use super::Contract;
+use super::packets::{Epilogue, Nest, Summed};
+use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::ve::{Interleaved, Order};
+use crate::primitives::hardware::ve::{Interleaved, Lays, Order, Packets, Sink};
 
-/// The streamed operand under `BY`: a tensor, two read interleaved, or one with its route through
-/// the switch, which its packets leave on slices `S`.
-pub(super) trait Streams<'a, const BY: Transport, Stream, X: M, C: M, S: M> {
-    type Element: ContractionCast<Output = f32> + Cast<f32> + MaterializableScalar;
-    type Time: M;
-    type Packet: M;
-
-    fn stream<'l>(
-        self,
-        main: &'l mut TuContext<{ Tu::Main }>,
-    ) -> CollectTensor<'l, { Tu::Main }, Self::Element, X, C, S, Self::Time, Self::Packet>
-    where
-        'a: 'l;
-}
-
-impl<'a, D, X: M, C: M, S: M, Source: M, O> Streams<'a, { Transport::Direct(Tu::Main) }, O, X, C, S>
-    for DmTensorView<'a, D, X, C, S, Source>
+/// The streamed operand, the registers, and where the sums go: `()` for a tensor of their own.
+impl<
+    'a,
+    'b,
+    In,
+    D,
+    K,
+    R,
+    Out,
+    X,
+    C,
+    S,
+    To,
+    Source,
+    Lane,
+    Register,
+    Elem,
+    O,
+    Step,
+    StepPacket,
+    Added,
+    AddedPacket,
+    Sum,
+    SumPacket,
+    Kept,
+    Wide,
+    Fetch,
+    F,
+    Depth,
+    P,
+    Rows,
+>
+    Command<(
+        DmTensorView<'a, In, X, C, S, Source>,
+        &'b TrfTensor<D, X, C, S, Lane, Register>,
+        K,
+    )>
+    for Contract<
+        DmTensor<Out, X, C, To, Elem>,
+        { Transport::Direct(Tu::Main) },
+        Nest<
+            O,
+            Packets<Step, StepPacket>,
+            Packets<Added, AddedPacket>,
+            Packets<Sum, SumPacket, Kept, Wide, Fetch>,
+        >,
+        Epilogue<F, Depth>,
+    >
 where
-    D: MaterializableScalar,
-    O: Order<D, Element: ContractionCast<Output = f32> + Cast<f32>>,
+    In: MaterializableScalar,
+    D: Scalar + ContractionWeight<O::Element> + Cast<f32>,
+    O: Order<In, Element: ContractionCast<Output = f32> + Cast<f32>>,
+    K: Sink<Out, X, C, To, Elem, Output = R>,
+    Out: CommitScalar,
+    X: M,
+    C: M,
+    S: M,
+    To: M,
+    Source: M,
+    Lane: M,
+    Register: M,
+    Elem: M,
+    Step: M,
+    StepPacket: M,
+    Added: M,
+    AddedPacket: M,
+    Sum: M,
+    SumPacket: M,
+    Kept: Lays<Out, SumPacket>,
+    F: for<'l> Fn(
+        Summed<'l, X, C, S, Sum, SumPacket>,
+    ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
+    Depth: M,
+    P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
+    Rows: M,
 {
-    type Element = O::Element;
-    type Time = O::Time;
-    type Packet = O::Packet;
+    type Output = R;
 
-    fn stream<'l>(
+    fn execute(
         self,
-        main: &'l mut TuContext<{ Tu::Main }>,
-    ) -> CollectTensor<'l, { Tu::Main }, O::Element, X, C, S, O::Time, O::Packet>
-    where
-        'a: 'l,
-    {
-        O::fetch(main.begin(self)).collect()
+        device: &mut Device,
+        (input, held, sink): (
+            DmTensorView<'a, In, X, C, S, Source>,
+            &'b TrfTensor<D, X, C, S, Lane, Register>,
+            K,
+        ),
+    ) -> R {
+        let stream = O::fetch(device.main.begin(input)).collect::<O::Time, O::Packet>();
+        self.finish(stream, held, sink)
     }
 }
 
-impl<'a, D, X: M, C: M, S: M, Source: M, O, Axis: AxisName>
-    Streams<'a, { Transport::Direct(Tu::Main) }, Interleaved<Axis, O>, X, C, S>
-    for (
-        DmTensorView<'a, D, X, C, S, Source>,
-        DmTensorView<'a, D, X, C, S, Source>,
-    )
+/// Two tensors read interleaved along `Axis`.
+impl<
+    'a,
+    'b,
+    In,
+    D,
+    K,
+    R,
+    Out,
+    X,
+    C,
+    S,
+    To,
+    Source,
+    Lane,
+    Register,
+    Elem,
+    O,
+    Step,
+    StepPacket,
+    Added,
+    AddedPacket,
+    Sum,
+    SumPacket,
+    Kept,
+    Wide,
+    Fetch,
+    F,
+    Depth,
+    P,
+    Rows,
+    Axis,
+>
+    Command<(
+        (
+            DmTensorView<'a, In, X, C, S, Source>,
+            DmTensorView<'a, In, X, C, S, Source>,
+        ),
+        &'b TrfTensor<D, X, C, S, Lane, Register>,
+        K,
+    )>
+    for Contract<
+        DmTensor<Out, X, C, To, Elem>,
+        { Transport::Direct(Tu::Main) },
+        Nest<
+            Interleaved<Axis, O>,
+            Packets<Step, StepPacket>,
+            Packets<Added, AddedPacket>,
+            Packets<Sum, SumPacket, Kept, Wide, Fetch>,
+        >,
+        Epilogue<F, Depth>,
+    >
 where
-    D: MaterializableScalar,
-    O: Order<D, Element: ContractionCast<Output = f32> + Cast<f32>>,
+    In: MaterializableScalar,
+    D: Scalar + ContractionWeight<O::Element> + Cast<f32>,
+    O: Order<In, Element: ContractionCast<Output = f32> + Cast<f32>>,
+    K: Sink<Out, X, C, To, Elem, Output = R>,
+    Out: CommitScalar,
+    X: M,
+    C: M,
+    S: M,
+    To: M,
+    Source: M,
+    Lane: M,
+    Register: M,
+    Elem: M,
+    Step: M,
+    StepPacket: M,
+    Added: M,
+    AddedPacket: M,
+    Sum: M,
+    SumPacket: M,
+    Kept: Lays<Out, SumPacket>,
+    F: for<'l> Fn(
+        Summed<'l, X, C, S, Sum, SumPacket>,
+    ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
+    Depth: M,
+    P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
+    Rows: M,
+    Axis: AxisName,
 {
-    type Element = O::Element;
-    type Time = O::Time;
-    type Packet = O::Packet;
+    type Output = R;
 
-    fn stream<'l>(
+    fn execute(
         self,
-        main: &'l mut TuContext<{ Tu::Main }>,
-    ) -> CollectTensor<'l, { Tu::Main }, O::Element, X, C, S, O::Time, O::Packet>
-    where
-        'a: 'l,
-    {
-        O::fetch(main.begin_interleaved::<Axis, _, _, _, _, _>(self.0, self.1)).collect()
+        device: &mut Device,
+        (input, held, sink): (
+            (
+                DmTensorView<'a, In, X, C, S, Source>,
+                DmTensorView<'a, In, X, C, S, Source>,
+            ),
+            &'b TrfTensor<D, X, C, S, Lane, Register>,
+            K,
+        ),
+    ) -> R {
+        let begun = device
+            .main
+            .begin_interleaved::<Axis, _, _, _, _, _>(input.0, input.1);
+        let stream = O::fetch(begun).collect::<O::Time, O::Packet>();
+        self.finish(stream, held, sink)
     }
 }
 
-impl<'a, D, X: M, C: M, S: M, Source: M, O, From: M>
-    Streams<'a, { Transport::Switch(Tu::Main) }, O, X, C, S>
-    for (DmTensorView<'a, D, X, C, From, Source>, SwitchConfig)
+/// A tensor with its route through the switch, which its packets leave on slices `S`.
+impl<
+    'a,
+    'b,
+    In,
+    D,
+    K,
+    R,
+    Out,
+    X,
+    C,
+    S,
+    To,
+    Source,
+    Lane,
+    Register,
+    Elem,
+    O,
+    Step,
+    StepPacket,
+    Added,
+    AddedPacket,
+    Sum,
+    SumPacket,
+    Kept,
+    Wide,
+    Fetch,
+    F,
+    Depth,
+    P,
+    Rows,
+    From,
+>
+    Command<(
+        (DmTensorView<'a, In, X, C, From, Source>, SwitchConfig),
+        &'b TrfTensor<D, X, C, S, Lane, Register>,
+        K,
+    )>
+    for Contract<
+        DmTensor<Out, X, C, To, Elem>,
+        { Transport::Switch(Tu::Main) },
+        Nest<
+            O,
+            Packets<Step, StepPacket>,
+            Packets<Added, AddedPacket>,
+            Packets<Sum, SumPacket, Kept, Wide, Fetch>,
+        >,
+        Epilogue<F, Depth>,
+    >
 where
-    D: MaterializableScalar,
-    O: Order<D, Element: ContractionCast<Output = f32> + Cast<f32>>,
+    In: MaterializableScalar,
+    D: Scalar + ContractionWeight<O::Element> + Cast<f32>,
+    O: Order<In, Element: ContractionCast<Output = f32> + Cast<f32>>,
+    K: Sink<Out, X, C, To, Elem, Output = R>,
+    Out: CommitScalar,
+    X: M,
+    C: M,
+    S: M,
+    To: M,
+    Source: M,
+    Lane: M,
+    Register: M,
+    Elem: M,
+    Step: M,
+    StepPacket: M,
+    Added: M,
+    AddedPacket: M,
+    Sum: M,
+    SumPacket: M,
+    Kept: Lays<Out, SumPacket>,
+    F: for<'l> Fn(
+        Summed<'l, X, C, S, Sum, SumPacket>,
+    ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
+    Depth: M,
+    P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
+    Rows: M,
+    From: M,
 {
-    type Element = O::Element;
-    type Time = O::Time;
-    type Packet = O::Packet;
+    type Output = R;
 
-    fn stream<'l>(
+    fn execute(
         self,
-        main: &'l mut TuContext<{ Tu::Main }>,
-    ) -> CollectTensor<'l, { Tu::Main }, O::Element, X, C, S, O::Time, O::Packet>
-    where
-        'a: 'l,
-    {
-        O::fetch(main.begin(self.0))
-            .switch::<S, O::Switched>(self.1)
-            .collect()
+        device: &mut Device,
+        (input, held, sink): (
+            (DmTensorView<'a, In, X, C, From, Source>, SwitchConfig),
+            &'b TrfTensor<D, X, C, S, Lane, Register>,
+            K,
+        ),
+    ) -> R {
+        let stream = O::fetch(device.main.begin(input.0))
+            .switch::<S, O::Switched>(input.1)
+            .collect::<O::Time, O::Packet>();
+        self.finish(stream, held, sink)
     }
 }

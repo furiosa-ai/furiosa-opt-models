@@ -8,38 +8,40 @@ use furiosa_opt_std::prelude::stage::{
 use furiosa_opt_std::prelude::*;
 
 use super::stream::{Eight, Fetched, Stream};
-use super::{Alone, Beside, Lays, Order, VeOutput, read};
+use super::{Alone, Beside, Lays, Order, Sink, read};
 
 /// The comparisons that tag every value of a stream of `D`, if it takes any.
 pub(crate) type Tags<D> = Option<[Cmp<D>; 4]>;
 
-/// The stages of a pass that take four lanes, between the engine's own split and join.
-pub struct Fours<F, Operands>(pub(crate) F, pub(crate) PhantomData<Operands>);
-
-/// The stages of a pass that take eight lanes of `As`, under tags.
-pub struct Eights<F, Operands, As: VeScalar> {
-    pub(crate) f: F,
-    pub(crate) tags: Tags<As>,
-    pub(crate) operands: PhantomData<Operands>,
+/// A stage function `F` beside its `Operands`, and what opens the stream that it takes:
+///
+/// - the engine's own split, for four lanes ([`Fours`]);
+/// - the tags of its values, for eight of `As` ([`Eights`]);
+/// - nothing, for eight that it tags itself ([`Untagged`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Function<F, Operands, Opening> {
+    f: F,
+    opening: Opening,
+    operands: PhantomData<Operands>,
 }
 
-/// The stages of a pass that take eight lanes and tag them themselves.
-#[derive(Clone, Copy, Debug)]
-pub struct Untagged<F>(pub(crate) F);
+pub(crate) type Fours<F, Operands> = Function<F, Operands, PhantomData<Narrow>>;
+pub(crate) type Eights<F, Operands, As> = Function<F, Operands, Tags<As>>;
+pub(crate) type Untagged<F> = Function<F, Beside, ()>;
 
-/// The operands of a stage function that takes two streams, told apart by `Axis`, and what lies
-/// beside them.
-pub struct Halves<Axis>(PhantomData<Axis>);
-
-impl<F, Operands, As: VeScalar> Eights<F, Operands, As> {
-    pub(crate) const fn new(tags: Tags<As>, f: F) -> Self {
+impl<F, Operands, Opening> Function<F, Operands, Opening> {
+    pub(crate) const fn new(opening: Opening, f: F) -> Self {
         Self {
             f,
-            tags,
+            opening,
             operands: PhantomData,
         }
     }
 }
+
+/// The operands of a stage function that takes two streams, told apart by `Axis`, and what lies
+/// beside them.
+pub struct Halves<Axis>(PhantomData<Axis>);
 
 /// What a pass does between its fetch and its commit: from a stream of `As` to one of `D`, whose
 /// slices `To` hold `Rows` packets of `Lanes`, with the operands `Held` of the call.
@@ -101,7 +103,7 @@ where
         let stream = stream
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split();
-        (self.0)(stream).vector_widen_concat().vector_final()
+        (self.f)(stream).vector_widen_concat().vector_final()
     }
 }
 
@@ -137,7 +139,7 @@ where
         let stream = stream
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split();
-        (self.0)(stream, held).vector_widen_concat().vector_final()
+        (self.f)(stream, held).vector_widen_concat().vector_final()
     }
 }
 
@@ -205,7 +207,7 @@ where
         let halves = stream
             .vector_intra_slice_unzip::<Axis, Rounds<Outer, Inner, Elem, WIDTH>>()
             .vector_narrow_split();
-        (self.0)(halves, held).vector_widen_concat().vector_final()
+        (self.f)(halves, held).vector_widen_concat().vector_final()
     }
 }
 
@@ -259,7 +261,7 @@ where
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Packet>,
         (): (),
     ) -> VectorFinalTensor<'l, T, D, X, C, S, Time, Packet> {
-        (self.f)(stream.vector_intra_slice_tag(tagging(self.tags))).vector_final()
+        (self.f)(stream.vector_intra_slice_tag(tagging(self.opening))).vector_final()
     }
 }
 
@@ -282,7 +284,7 @@ where
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Packet>,
         held: Held,
     ) -> VectorFinalTensor<'l, T, D, X, C, S, Time, Packet> {
-        let stream = stream.vector_intra_slice_tag(tagging(self.tags));
+        let stream = stream.vector_intra_slice_tag(tagging(self.opening));
         (self.f)(stream, held).vector_final()
     }
 }
@@ -304,7 +306,7 @@ where
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         held: Held,
     ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
-        (self.0)(stream, held).vector_final()
+        (self.f)(stream, held).vector_final()
     }
 }
 
@@ -345,7 +347,7 @@ where
     O: Order<In>,
     Kept: Lays<Out, Lanes>,
     B: Stages<T, X, C, S, O::Time, O::Packet, To, Rows, Lanes, Out::Lane, Held>,
-    K: VeOutput<Elem> + CommitTarget<Out, X, C, To, <K as VeOutput<Elem>>::Element>,
+    K: Sink<Out, X, C, To, Elem>,
     In: MaterializableScalar + FetchCast<B::As>,
     Out: CommitScalar,
     X: M,

@@ -9,8 +9,8 @@ use furiosa_opt_std::prelude::*;
 use super::ZipWith;
 use crate::primitives::Command;
 use crate::primitives::hardware::ve::{
-    Alone, Both, Call, Eight, Eights, Fours, Halves, Joined, Packets, Quarters, Rounds, Split,
-    Stages, Twice, VeOutput, run,
+    Alone, Both, Call, Eight, Eights, Fours, Halves, Joined, Packets, Quarters, Rounds, Sink,
+    Split, Stages, Twice, run,
 };
 
 /// How two streams share a pass: `Inner` packets of the one, then as many of the other, `Outer`
@@ -84,7 +84,7 @@ impl<
             -> Joined<'l, T, Stage, X, C, S, Quarters<Outer, Inner, Elem, WIDTH>, Elem>,
         Stage: stage::Stage,
     {
-        ZipWith(Fours(f, PhantomData), PhantomData)
+        ZipWith(Fours::new(PhantomData, f), PhantomData)
     }
 
     /// `f` of two FP32 streams in packets of eight.
@@ -193,7 +193,7 @@ where
             ),
             Sink = K,
         >,
-    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<Out, X, C, S, Elem, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,
@@ -270,7 +270,7 @@ impl<
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<Out, X, C, S, Elem, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,

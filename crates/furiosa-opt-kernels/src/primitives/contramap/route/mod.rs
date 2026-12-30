@@ -7,7 +7,7 @@ use super::{Contramap, PktElem, PktTime};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 use crate::primitives::hardware::layout::{Packet, SizeOf, Switched};
-use crate::primitives::hardware::ve::{Beside, Call, Order, VeOutput};
+use crate::primitives::hardware::ve::{Beside, Call, Order, Sink};
 use layout::{Extent, Part, Route};
 
 mod broadcast;
@@ -63,7 +63,7 @@ impl<'a, Args, K, R, D, To: M, X: M, C: M, S: M, Source: M, Elem: M, O> Command<
     for Contramap<DmTensor<D, X, C, To, Elem>, { Transport::Switch(Tu::Main) }, O>
 where
     Args: Call<Beside, Inputs = (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig), Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<D, X, C, To, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<D, X, C, To, Elem, Output = R>,
     D: MaterializableScalar,
     O: Order<D, DmTensor<D, X, C, To, Elem>, Kept: M>,
 {
@@ -80,7 +80,7 @@ impl<'a, Args, K, R, D, To: M, X: M, C: M, S: M, Source: M, Elem: M, O> Command<
     for Contramap<DmTensor<D, X, C, To, Elem>, { Transport::Switch(Tu::Sub) }, O>
 where
     Args: Call<Beside, Inputs = (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig), Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<D, X, C, To, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<D, X, C, To, Elem, Output = R>,
     D: MaterializableScalar,
     O: Order<D, DmTensor<D, X, C, To, Elem>, Kept: M>,
 {
@@ -101,7 +101,7 @@ fn routed<const T: Tu, O, D, X: M, C: M, S: M, Source: M, To: M, Elem: M, K>(
 where
     O: Order<D, DmTensor<D, X, C, To, Elem>, Kept: M>,
     D: MaterializableScalar,
-    K: VeOutput<Elem> + CommitTarget<D, X, C, To, <K as VeOutput<Elem>>::Element>,
+    K: Sink<D, X, C, To, Elem>,
 {
     unit.begin(source)
         .fetch::<O::FetchTime, O::Fetch>()

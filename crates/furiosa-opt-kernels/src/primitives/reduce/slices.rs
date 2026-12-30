@@ -12,7 +12,7 @@ use super::intra::Left;
 use super::{Reduce, Span};
 use crate::primitives::Command;
 use crate::primitives::hardware::ve::{
-    Alone, Call, Eight, Four, Lays, Order, Packets, Past8, Stages, VeOutput, read, run,
+    Alone, Call, Eight, Four, Lays, Order, Packets, Past8, Sink, Stages, read, run,
 };
 
 /// An axis held a value a slice, read in `Order`: the slices that the destination does not tell
@@ -24,33 +24,45 @@ pub struct Slices<Order, Rows = ()>(PhantomData<fn() -> (Order, Rows)>);
 /// hold the others up in its float stage.
 pub struct Across<Owner, Over>(PhantomData<fn() -> (Owner, Over)>);
 
-/// The slices combined, then mapped by `F`, or as they are under `()`. `Of` is how many combine:
-/// all that the destination does not tell apart, or a [`Span`].
+/// The values of the slices mapped by `F`, combined, and mapped by `G`, where `()` maps nothing. `Of`
+/// is how many combine: all that the destination does not tell apart, or a [`Span`].
 #[derive(Clone, Copy, Debug)]
-pub struct Combine<const BY: ReduceOp, F, Of = ()>(F, Of);
+pub struct Combine<const BY: ReduceOp, F, G, Of = ()> {
+    f: F,
+    g: G,
+    of: Of,
+}
 
-/// The slices mapped by `F`, then combined.
-#[derive(Clone, Copy, Debug)]
-pub struct Before<const BY: ReduceOp, F>(F);
-
-/// The stage functions of a reduction of `D` over rows of several slices, before and after it.
-#[derive(Clone, Copy, Debug)]
-pub struct Rowwise<F, G>(F, G);
+impl<const BY: ReduceOp, F, G> Combine<BY, F, G> {
+    const fn new(f: F, g: G) -> Self {
+        Self { f, g, of: () }
+    }
+}
 
 impl<const BY: ReduceOp, const T: Tu, Dst, Time: M, Packet: M, Kept, Wide, Fetch, Rows>
     Reduce<BY, Dst, Slices<Packets<Time, Packet, Kept, Wide, Fetch>, Rows>, T>
 {
     /// Combines the slices' values as they are.
-    pub const fn new()
-    -> Reduce<BY, Dst, Slices<Packets<Time, Packet, Kept, Wide, Fetch>, Rows>, T, Combine<BY, ()>>
-    {
-        Reduce(Combine((), ()), PhantomData)
+    pub const fn new() -> Reduce<
+        BY,
+        Dst,
+        Slices<Packets<Time, Packet, Kept, Wide, Fetch>, Rows>,
+        T,
+        Combine<BY, (), ()>,
+    > {
+        Reduce(Combine::new((), ()), PhantomData)
     }
 
     /// Combines `f` of the slices' values.
     pub const fn on<X: M, C: M, S: M, F, Stage, Stashed>(
         f: F,
-    ) -> Reduce<BY, Dst, Slices<Packets<Time, Packet, Kept, Wide, Fetch>, Rows>, T, Before<BY, F>>
+    ) -> Reduce<
+        BY,
+        Dst,
+        Slices<Packets<Time, Packet, Kept, Wide, Fetch>, Rows>,
+        T,
+        Combine<BY, F, ()>,
+    >
     where
         F: for<'l> Fn(
             Eight<'l, T, Tag, X, C, S, Time, Packet>,
@@ -58,13 +70,19 @@ impl<const BY: ReduceOp, const T: Tu, Dst, Time: M, Packet: M, Kept, Wide, Fetch
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Reduce(Before(f), PhantomData)
+        Reduce(Combine::new(f, ()), PhantomData)
     }
 
     /// Combines the slices' values, then maps the result by `f`.
     pub const fn after<X: M, C: M, S: M, F, Stage, Stashed>(
         f: F,
-    ) -> Reduce<BY, Dst, Slices<Packets<Time, Packet, Kept, Wide, Fetch>, Rows>, T, Combine<BY, F>>
+    ) -> Reduce<
+        BY,
+        Dst,
+        Slices<Packets<Time, Packet, Kept, Wide, Fetch>, Rows>,
+        T,
+        Combine<BY, (), F>,
+    >
     where
         F: for<'l> Fn(
             Whole<'l, T, Tag, X, C, S, Time, Packet, Fresh>,
@@ -72,14 +90,15 @@ impl<const BY: ReduceOp, const T: Tu, Dst, Time: M, Packet: M, Kept, Wide, Fetch
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Reduce(Combine(f, ()), PhantomData)
+        Reduce(Combine::new((), f), PhantomData)
     }
 }
 
-impl<const BY: ReduceOp, const T: Tu, Dst, Over, F> Reduce<BY, Dst, Over, T, Combine<BY, F>> {
+impl<const BY: ReduceOp, const T: Tu, Dst, Over, G> Reduce<BY, Dst, Over, T, Combine<BY, (), G>> {
     /// Combines the slices of each run of `span`, and not all.
-    pub fn within(self, span: Span) -> Reduce<BY, Dst, Over, T, Combine<BY, F, Span>> {
-        Reduce(Combine(self.0.0, span), PhantomData)
+    pub fn within(self, span: Span) -> Reduce<BY, Dst, Over, T, Combine<BY, (), G, Span>> {
+        let Combine { f, g, .. } = self.0;
+        Reduce(Combine { f, g, of: span }, PhantomData)
     }
 }
 
@@ -113,7 +132,7 @@ impl<
     F,
     Stage,
     Stashed,
-> Stages<T, X, C, S, Time, Packet, To, Time, Packet, f32, ()> for Combine<BY, F, ()>
+> Stages<T, X, C, S, Time, Packet, To, Time, Packet, f32, ()> for Combine<BY, (), F>
 where
     F: for<'l> Fn(
         Whole<'l, T, Tag, X, C, To, Time, Packet, Fresh>,
@@ -129,12 +148,12 @@ where
         (): (),
     ) -> VectorFinalTensor<'l, T, f32, X, C, To, Time, Packet> {
         let whole: Past8<'_, _, _, _, _, To, Time, _, _, _, _> = stream.reduce_slices::<BY, _, _>();
-        (self.0)(whole.plain()).vector_final()
+        (self.g)(whole.plain()).vector_final()
     }
 }
 
 impl<const BY: ReduceOp, const T: Tu, X: M, C: M, S: M, Time: M, Packet: M>
-    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, ()> for Combine<BY, (), Span>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, ()> for Combine<BY, (), (), Span>
 {
     type As = f32;
 
@@ -143,12 +162,12 @@ impl<const BY: ReduceOp, const T: Tu, X: M, C: M, S: M, Time: M, Packet: M>
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         (): (),
     ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
-        stream.reduce_span::<BY>(self.1.0).vector_final()
+        stream.reduce_span::<BY>(self.of.0).vector_final()
     }
 }
 
 impl<const BY: ReduceOp, const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, F, Stage, Stashed>
-    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, ()> for Combine<BY, F, Span>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, ()> for Combine<BY, (), F, Span>
 where
     F: for<'l> Fn(
         Whole<'l, T, Tag, X, C, S, Time, Packet, Fresh>,
@@ -163,8 +182,8 @@ where
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         (): (),
     ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
-        let whole: Past8<'_, _, _, _, _, S, Time, _, _, _, _> = stream.reduce_span::<BY>(self.1.0);
-        (self.0)(whole.plain()).vector_final()
+        let whole: Past8<'_, _, _, _, _, S, Time, _, _, _, _> = stream.reduce_span::<BY>(self.of.0);
+        (self.g)(whole.plain()).vector_final()
     }
 }
 
@@ -181,7 +200,7 @@ impl<
     F,
     Stage,
     Stashed,
-> Stages<T, X, C, S, Time, Packet, To, Rows, Packet, f32, ()> for Before<BY, F>
+> Stages<T, X, C, S, Time, Packet, To, Rows, Packet, f32, ()> for Combine<BY, F, ()>
 where
     F: for<'l> Fn(
         Eight<'l, T, Tag, X, C, S, Time, Packet>,
@@ -196,7 +215,7 @@ where
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         (): (),
     ) -> VectorFinalTensor<'l, T, f32, X, C, To, Rows, Packet> {
-        (self.0)(stream.vector_intra_slice_tag(TagMode::Zero))
+        (self.f)(stream.vector_intra_slice_tag(TagMode::Zero))
             .reduce_slices::<BY, To, Rows>()
             .vector_final()
     }
@@ -207,7 +226,7 @@ impl<'a, const T: Tu, const BY: ReduceOp, Args, K, R, In, Out, X, C, S, To, Sour
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: VeOutput<Elem> + CommitTarget<Out, X, C, To, <K as VeOutput<Elem>>::Element, Output = R>,
+    K: Sink<Out, X, C, To, Elem, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,
@@ -274,7 +293,7 @@ impl<const BY: ReduceOp, const T: Tu, X: M, C: M, S: M, Row: M, Owner: M, Over: 
     pub const fn on<F, G, First, Last, Stashed>(
         f: F,
         g: G,
-    ) -> Reduce<BY, DmTensor<f32, X, C, S, Row>, Across<Owner, Over>, T, Rowwise<F, G>>
+    ) -> Reduce<BY, DmTensor<f32, X, C, S, Row>, Across<Owner, Over>, T, Combine<BY, F, G>>
     where
         F: for<'l> Fn(
             Rows<'l, T, Narrow, X, C, S, Row, Over, Fresh>,
@@ -286,7 +305,7 @@ impl<const BY: ReduceOp, const T: Tu, X: M, C: M, S: M, Row: M, Owner: M, Over: 
         Last: stage::Stage,
         Stashed: StashState,
     {
-        Reduce(Rowwise(f, g), PhantomData)
+        Reduce(Combine::new(f, g), PhantomData)
     }
 }
 
@@ -307,7 +326,7 @@ impl<
     Last,
     Stashed,
 > Command<DmTensorView<'a, f32, X, C, S, m![{ Owner }, { Row }, Over]>>
-    for Reduce<BY, DmTensor<f32, X, C, To, Row>, Across<Owner, Over>, T, Rowwise<F, G>>
+    for Reduce<BY, DmTensor<f32, X, C, To, Row>, Across<Owner, Over>, T, Combine<BY, F, G>>
 where
     Device: AsMut<TuContext<T>>,
     F: for<'l> Fn(
@@ -335,9 +354,9 @@ where
             .vector_init();
         let whole: Past8<'_, _, _, _, _, To, m![{ Row }, Over / 8], _, _, _, _> =
             stream.reduce_slices::<BY, _, _>();
-        let mapped = (self.0.0)(whole.plain().vector_narrow_split());
+        let mapped = (self.0.f)(whole.plain().vector_narrow_split());
         let rows = mapped.reduce::<BY, Over, Row, _>();
-        (self.0.1)(rows)
+        (self.0.g)(rows)
             .vector_final()
             .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
             .commit_trim::<m![{ Row } % 2]>()
