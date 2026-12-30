@@ -18,6 +18,7 @@ mod placement;
 mod rows;
 mod transfer;
 
+pub(crate) use bounds::Bounds;
 pub use dtype::Dtype;
 pub use placement::VisibleChips;
 pub(crate) use rows::Rows;
@@ -36,7 +37,6 @@ use furiosa_opt_std::prelude::{
 use furiosa_opt_std::runtime::Prepared;
 
 use crate::{Checkpoint, Error};
-use bounds::Bounds;
 use sealed::Backing;
 
 /// Memories the host reads.
@@ -455,6 +455,12 @@ impl Tensor<device::Dram> {
     /// Notes that the last write left I32 values of `0..end` here, or unknown ones.
     pub(crate) fn set_end(&self, end: Option<usize>) {
         self.buffer.bounds.write(self.span(), end);
+    }
+
+    /// The known ranges of the I32 values in this tensor's allocation, which a copy that does not
+    /// take the tensor itself notes what it wrote in.
+    pub(crate) fn bounds(&self) -> Bounds {
+        self.buffer.bounds.clone()
     }
 
     /// An `end` that the values, if they are I32, are known to lie below, from 0.

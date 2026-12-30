@@ -14,9 +14,10 @@
 //!   chips that hold it.
 
 use crate::Error;
-use crate::tensor::{Dtype, Tensor, device, share};
+use crate::tensor::{Bounds, Dtype, Running, Tensor, accepted, device, share};
 use furiosa_opt_kernels::tensor::cache::Block;
-use furiosa_opt_std::prelude::{AxisName, Chips, Device, HbmBuffer};
+use furiosa_opt_std::prelude::{AxisName, Chips, Device, HbmBuffer, HostBufferSlice};
+use furiosa_opt_std::runtime::{HbmBufferSlice, Submitted};
 use std::any::Any;
 use std::fmt;
 use std::ops::Range;
@@ -221,7 +222,9 @@ impl Cache {
     /// only [`Self::new`] makes.
     pub fn from_layers(spec: &Spec, layers: Vec<Tensor>) -> Result<Self, Error> {
         if matches!(spec, Spec::Partitioned { .. }) {
-            return Err(Error::invalid("a partitioned cache allocates its own storage"));
+            return Err(Error::invalid(
+                "a partitioned cache allocates its own storage",
+            ));
         }
         Self::build(spec, layers)
     }
@@ -309,7 +312,9 @@ impl Cache {
                 let lanes = self.layers.iter().map(|_| self.spec.entry_bytes());
                 Ok(Layout::plain(lanes, self.count, Copies::All))
             }
-            Spec::Paged { .. } | Spec::Recurrent { .. } => Err(Error::invalid("the cache has one table")),
+            Spec::Paged { .. } | Spec::Recurrent { .. } => {
+                Err(Error::invalid("the cache has one table"))
+            }
         }
     }
 
@@ -469,7 +474,7 @@ impl Layout {
 /// The blocks of one table in device memory, each a set of copies to or from one span of host
 /// bytes. A block's host bytes are its parts in turn, each part's bytes chip after chip.
 pub struct Pages {
-    lanes: Vec<HbmBuffer>,
+    lanes: Vec<(HbmBuffer, Bounds)>,
     layout: Layout,
     /// Chips of the device.
     chips: usize,
@@ -489,7 +494,11 @@ impl Pages {
         let (pages, copies) = match run {
             None => (held, Copies::All),
             Some(run) if (1..=held).contains(&run) => (run, Copies::One { run }),
-            Some(_) => return Err(Error::invalid("a chip's run of blocks is empty or passes a layer")),
+            Some(_) => {
+                return Err(Error::invalid(
+                    "a chip's run of blocks is empty or passes a layer",
+                ));
+            }
         };
         let layout = Layout::plain(layers.iter().map(|&(_, page)| page), pages, copies);
         Self::laid(layers.iter().map(|&(layer, _)| layer), layout)
@@ -498,7 +507,10 @@ impl Pages {
     /// The blocks `layout` places in `lanes`.
     fn laid<'a>(lanes: impl Iterator<Item = &'a Tensor>, layout: Layout) -> Result<Self, Error> {
         let (lanes, chips): (Vec<_>, Vec<_>) = lanes
-            .map(|lane| (share(lane.buffer()), lane.mapping().0.size()))
+            .map(|lane| {
+                let chips = lane.mapping().0.size();
+                ((share(lane.buffer()), lane.bounds()), chips)
+            })
             .unzip();
         match chips[..] {
             [chips, ref rest @ ..] if rest.iter().all(|&other| other == chips) => Ok(Self {
@@ -523,14 +535,18 @@ impl Pages {
     pub fn pieces(&self, block: usize) -> Result<Vec<Piece>, Error> {
         let chip = self.layout.chip(block);
         let parts = (self.layout.locate(block)).filter(|_| chip.is_none_or(|at| at < self.chips));
-        let parts = parts.ok_or_else(|| Error::invalid(format!("the table holds no block {block}")))?;
+        let parts =
+            parts.ok_or_else(|| Error::invalid(format!("the table holds no block {block}")))?;
         let copies = self.copies();
         parts
             .map(|(part, start)| {
+                let (lane, bounds) = &self.lanes[part.lane];
                 Ok(Piece {
-                    buffer: self.lanes[part.lane].alias(start..start + part.bytes)?,
+                    buffer: lane.alias(start..start + part.bytes)?,
                     chips: chip.map_or_else(|| (..).into(), Chips::from),
                     row: part.row * copies..(part.row + part.bytes) * copies,
+                    bounds: bounds.clone(),
+                    integers: false,
                 })
             })
             .collect()
@@ -548,9 +564,13 @@ impl Pages {
 /// One copy between device bytes and `row` of a block's host bytes.
 pub struct Piece {
     /// The bytes on each of `chips`.
-    pub buffer: HbmBuffer,
-    pub chips: Chips,
-    pub row: Range<usize>,
+    buffer: HbmBuffer,
+    chips: Chips,
+    row: Range<usize>,
+    /// Where a copy into the bytes notes the range of the values it wrote.
+    bounds: Bounds,
+    /// Whether the bytes are I32 values, on every chip.
+    integers: bool,
 }
 
 impl Piece {
@@ -561,8 +581,42 @@ impl Piece {
             chips: (..).into(),
             row: 0..buffer.size() * tensor.mapping().0.size(),
             buffer,
+            bounds: tensor.bounds(),
+            integers: tensor.dtype() == Dtype::I32,
         }
     }
+
+    /// The place of its copy in the block's host bytes.
+    pub fn row(&self) -> Range<usize> {
+        self.row.clone()
+    }
+
+    /// The device bytes on its chips, to copy to the host.
+    pub fn slice(&self) -> Result<HbmBufferSlice<'_>, Error> {
+        Ok(self.buffer.slice(self.chips, ..)?)
+    }
+}
+
+/// Fill each piece with the host bytes beside it, in one batch; return once the device accepted it.
+pub fn fill<'a>(
+    device: &mut Device,
+    pairs: impl IntoIterator<Item = (HostBufferSlice<'a>, &'a mut Piece)>,
+) -> Result<Submitted<Running<()>>, Error> {
+    let (mut copies, mut written) = (Vec::new(), Vec::new());
+    for (host, piece) in pairs {
+        let end = match piece.integers {
+            true => Some(Bounds::of(&host.bytes()?)),
+            false => None,
+        };
+        let start = piece.buffer.addr();
+        written.push((&piece.bounds, start..start + piece.buffer.size(), end));
+        copies.push((host, piece.buffer.slice_mut(piece.chips, ..)?));
+    }
+    let copy = accepted(Box::pin(device.pdma.to_hbm(copies).submit()))?;
+    for (bounds, span, end) in written {
+        bounds.write(span, end);
+    }
+    Ok(Submitted::new(copy))
 }
 
 fn unsupported(reason: &str) -> Error {
@@ -575,7 +629,7 @@ fn unsupported(reason: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_std::prelude::Topology;
+    use furiosa_opt_std::prelude::{HostBuffer, Topology};
 
     /// Pages of 16 positions and `block_bytes` bytes, over `layers`.
     fn paged(block_bytes: usize, layers: Range<usize>) -> Spec {
@@ -835,6 +889,34 @@ mod tests {
             (&[(layers[0].0, 12)], None),
         ] {
             assert!(Pages::new(layers, run).is_err());
+        }
+        Ok(())
+    }
+
+    /// A batch into I32 tensors notes the range of their new values, and one into blocks of their
+    /// memory forgets it, so no later call trusts the range of values it replaced.
+    #[tokio::test]
+    async fn notes_the_range_of_the_values_it_fills() -> Result<(), Error> {
+        let mut device = device();
+        let ids = Tensor::<device::Dram>::empty(&device, vec![2], Dtype::I32)?;
+        let bytes = |values: [i32; 2]| -> HostBuffer {
+            HostBuffer::from_vec(values.map(i32::to_le_bytes).concat())
+        };
+        let (small, large) = (bytes([1, 2]), bytes([3, 99]));
+        let pages = Pages::new(&[(&ids, 8)], None)?;
+        for (host, whole, outside) in [
+            (&small, true, None),
+            (&large, true, Some(99)),
+            (&small, true, None),
+            (&large, false, Some(99)),
+            (&small, false, None),
+        ] {
+            let mut pieces = match whole {
+                true => vec![Piece::whole(&ids)],
+                false => pages.pieces(0)?,
+            };
+            fill(&mut device, [(host.into(), &mut pieces[0])])?.await?;
+            assert_eq!(ids.outside(&mut device, 10)?, outside);
         }
         Ok(())
     }

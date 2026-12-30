@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Every tensor of the allocation shares them, and each copy into it tells them what it wrote, so
 /// they hold for whatever a later launch reads.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Bounds(Arc<Mutex<Known>>);
+pub(crate) struct Bounds(Arc<Mutex<Known>>);
 
 #[derive(Debug, Default)]
 struct Known {
@@ -20,7 +20,7 @@ struct Known {
 
 impl Bounds {
     /// `span` now holds I32 values of `0..end`, or unknown ones.
-    pub(super) fn write(&self, span: Range<usize>, end: Option<usize>) {
+    pub(crate) fn write(&self, span: Range<usize>, end: Option<usize>) {
         let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         known.spans = (known.spans.iter())
             .flat_map(|held| {
@@ -57,7 +57,7 @@ impl Bounds {
 
     /// The least `end` that the I32 values of little-endian `bytes` lie below, from 0; a negative
     /// one counts as its unsigned value, past every vocabulary.
-    pub(super) fn of(bytes: &[u8]) -> usize {
+    pub(crate) fn of(bytes: &[u8]) -> usize {
         let values = bytes.as_chunks::<4>().0.iter();
         (values.map(|&word| u32::from_le_bytes(word)).max()).map_or(0, |last| last as usize + 1)
     }

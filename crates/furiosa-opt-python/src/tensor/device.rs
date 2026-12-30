@@ -3,17 +3,25 @@
 use super::Tensor;
 use super::host::{HostAllocation, HostView, Submitted};
 use crate::Error;
-use furiosa_opt_models as models;
+use furiosa_opt_models::{self as models, decoder::cache};
 use furiosa_opt_std::prelude;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::collections::HashSet;
-use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::ops::{Deref, DerefMut, Range};
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::task::{self, Poll, Waker};
 use std::thread::{self, ThreadId};
 use tokio::runtime::Runtime;
+
+/// The copies a bulk batch submits before it lets foreground work on the device go ahead.
+const BULK_PAIRS: usize = 4096;
+
+/// A submitted transfer until it ends.
+type Running = Pin<Box<dyn Future<Output = Result<(), prelude::Error>> + Send>>;
 
 /// An opened device, which every transfer and call on it takes; its memory sizes are bytes per
 /// chip. No tensor or model keeps it, so its chips close once nothing refers to it.
@@ -25,7 +33,7 @@ use tokio::runtime::Runtime;
 pub(crate) struct Device {
     /// Lock order: this, then a model or metadata, then the GIL, so no thread waits for this or
     /// them while it holds the GIL.
-    device: Mutex<prelude::Device>,
+    device: PriorityLock<prelude::Device>,
     /// The thread that holds `device`.
     holder: Mutex<Option<ThreadId>>,
     /// Drives the transfers and calls of the thread that holds `device`.
@@ -51,12 +59,20 @@ impl Device {
     /// holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
     /// count.
     ///
+    /// Args:
+    ///     pairs: Host tensors with the device tensors each fills.
+    ///     bulk: Submit the batch in parts, each once no other call or copy waits for the device; a
+    ///         batch that raises may have copied some of them. Each part runs after the calls
+    ///         submitted before that part, also those other threads submit meanwhile, and checks for
+    ///         exports again, so one that begins between parts raises `BufferError`.
+    ///
     /// Raises:
     ///     TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
     ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
     ///     ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
     ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
     ///         later failure.
+    #[pyo3(signature = (pairs, *, bulk=false))]
     fn to_device(
         &self,
         py: Python<'_>,
@@ -65,31 +81,34 @@ impl Device {
             imports = ("collections.abc",)
         ))]
         pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+        bulk: bool,
     ) -> PyResult<Submitted> {
-        let (mut targets, hosts) = Self::moved(pairs.iter().map(|(host, target)| (target, host)))?;
+        let items = (pairs.iter())
+            .map(|(host, target)| Ok((target.as_device()?.clone(), host.as_host()?.0.clone())))
+            .collect::<PyResult<Vec<_>>>()?;
         drop(pairs);
-        if hosts.is_empty() {
-            return Ok(Submitted::ended());
-        }
-        let (owners, ranges) = Self::owners(&hosts);
-        let copy = self.block_on(py, async move |device| {
-            let guards = owners
-                .iter()
-                .map(|owner| owner.lend())
-                .collect::<PyResult<Vec<_>>>()?;
-            let slices = ranges
-                .iter()
-                .map(|(owner, range)| guards[*owner].slice(range.clone()))
+        let batch = py.detach(|| Batch::from_owned(items))?;
+        self.transfer_batch(py, batch, bulk, |device, hosts, pieces| {
+            let copies = (pieces.iter_mut())
+                .map(|piece| {
+                    let bytes = hosts[piece.owner].slice(piece.bytes.clone())?;
+                    Ok((bytes, &mut piece.placed))
+                })
                 .collect::<Result<Vec<_>, prelude::Error>>()?;
-            let pairs = slices.into_iter().zip(&mut targets);
-            Ok::<_, Error>(models::to_device(device, pairs)?)
-        })?;
-        Submitted::on(py, copy, &hosts)
+            Ok(Box::pin(cache::fill(device, copies)?))
+        })
     }
 
     /// Copy each `(source, host)` pair on this device in one batch; return once submitted. A `host`
     /// holds the bytes of its `source` on every chip in turn, so `source.nbytes` times the chip
     /// count.
+    ///
+    /// Args:
+    ///     pairs: Device tensors with the host tensors each fills.
+    ///     bulk: Submit the batch in parts, each once no other call or copy waits for the device; a
+    ///         batch that raises may have copied some of them. Each part runs after the calls
+    ///         submitted before that part, also those other threads submit meanwhile, and checks for
+    ///         exports again, so one that begins between parts raises `BufferError`.
     ///
     /// Raises:
     ///     TypeError: A `source` is not in `device.Dram`, or a `host` not in `host.Dram`.
@@ -98,6 +117,7 @@ impl Device {
     ///         or two host tensors overlap.
     ///     RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
     ///         the `Submitted` handle raises a later failure.
+    #[pyo3(signature = (pairs, *, bulk=false))]
     fn to_host(
         &self,
         py: Python<'_>,
@@ -106,47 +126,39 @@ impl Device {
             imports = ("collections.abc",)
         ))]
         pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+        bulk: bool,
     ) -> PyResult<Submitted> {
-        let (sources, hosts) = Self::moved(pairs.iter().map(|(source, host)| (source, host)))?;
+        let items = (pairs.iter())
+            .map(|(source, host)| Ok((source.as_device()?.clone(), host.as_host()?.0.clone())))
+            .collect::<PyResult<Vec<_>>>()?;
         drop(pairs);
-        if hosts.is_empty() {
-            return Ok(Submitted::ended());
-        }
-        let (owners, ranges) = Self::owners(&hosts);
-        let copy = self.block_on(py, async move |device| {
-            let mut guards = owners
-                .iter()
-                .map(|owner| owner.lend())
-                .collect::<PyResult<Vec<_>>>()?;
-            let mut slices: Vec<Option<prelude::HostBufferSliceMut<'_>>> =
-                ranges.iter().map(|_| None).collect();
-            for (owner, guard) in guards.iter_mut().enumerate() {
-                let mut entries: Vec<(usize, Range<usize>)> = ranges
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (held, _))| *held == owner)
-                    .map(|(index, (_, range))| (index, range.clone()))
-                    .collect();
-                entries.sort_by_key(|(_, range)| (range.start, range.end));
-                let mut rest = guard.slice_mut(..)?;
-                let mut cursor = 0;
-                for (index, range) in entries {
-                    if range.start < cursor {
-                        return Err(
-                            prelude::Error::Invalid("batched host destinations overlap").into()
-                        );
-                    }
-                    let (_, tail) = rest.split_at(range.start - cursor)?;
-                    let (piece, next) = tail.split_at(range.len())?;
-                    rest = next;
-                    cursor = range.end;
-                    slices[index] = Some(piece);
+        let batch = py.detach(|| {
+            let mut batch = Batch::from_owned(items)?;
+            (batch.pieces).sort_by_key(|piece| (piece.owner, piece.bytes.start, piece.bytes.end));
+            let overlap = |pair: &[Piece]| {
+                pair[0].owner == pair[1].owner && pair[1].bytes.start < pair[0].bytes.end
+            };
+            if batch.pieces.windows(2).any(overlap) {
+                return Err(prelude::Error::Invalid("batched host destinations overlap").into());
+            }
+            Ok::<_, Error>(batch)
+        })?;
+        self.transfer_batch(py, batch, bulk, |device, hosts, pieces| {
+            let mut copies = Vec::with_capacity(pieces.len());
+            // The pieces lie in the order of their owners, each of which holds one of them.
+            let runs = pieces.chunk_by(|one, next| one.owner == next.owner);
+            for (host, run) in hosts.iter_mut().zip(runs) {
+                let (mut cursor, end) = (run[0].bytes.start, run[run.len() - 1].bytes.end);
+                let mut rest = host.slice_mut(cursor..end)?;
+                for piece in run {
+                    let (_, tail) = rest.split_at(piece.bytes.start - cursor)?;
+                    let (bytes, tail) = tail.split_at(piece.bytes.len())?;
+                    copies.push((piece.placed.slice()?, bytes));
+                    (rest, cursor) = (tail, piece.bytes.end);
                 }
             }
-            let slices = (slices.into_iter()).map(|slice| slice.expect("every pair has a slice"));
-            Ok::<_, Error>(models::to_host(device, sources.iter().zip(slices))?)
-        })?;
-        Submitted::on(py, copy, &hosts)
+            Ok(Box::pin(device.pdma.to_host(copies).submit()))
+        })
     }
 
     /// Copy each `(source, target)` pair on this device as if in turn, without the host; return
@@ -217,30 +229,23 @@ impl Device {
             .enable_all()
             .build()?;
         Ok(Self {
-            device: Mutex::new(device),
+            device: PriorityLock::new(device),
             holder: Mutex::default(),
             runtime,
             placement,
         })
     }
 
-    /// Runs `task` on the device in its turn, without the GIL; refuses a thread that already holds
-    /// the device, which would wait for itself.
+    /// Runs `task` on the device in its turn, ahead of bulk copies, without the GIL.
     pub(crate) fn with<T: Send, E: Into<Error> + Send>(
         &self,
         py: Python<'_>,
         task: impl FnOnce(&mut prelude::Device) -> Result<T, E> + Send,
     ) -> Result<T, Error> {
-        let holder = *self.holder.lock().unwrap_or_else(PoisonError::into_inner);
-        if holder == Some(thread::current().id()) {
-            return Err(PyRuntimeError::new_err(
-                "cannot reenter a device while this thread runs a call on it",
-            )
-            .into());
-        }
+        self.refuse_reentry()?;
         let outcome = py.detach(|| {
             let _entered = self.runtime.enter();
-            task(&mut Guard::new(self).device)
+            task(&mut Guard::new(self.device.lock(), &self.holder).device)
         });
         outcome.map_err(Into::into)
     }
@@ -254,6 +259,17 @@ impl Device {
         self.with(py, |device| self.runtime.block_on(task(device)))
     }
 
+    /// Refuses a thread that already holds the device, which would wait for itself.
+    fn refuse_reentry(&self) -> PyResult<()> {
+        let holder = *self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        if holder == Some(thread::current().id()) {
+            return Err(PyRuntimeError::new_err(
+                "cannot reenter a device while this thread runs a call on it",
+            ));
+        }
+        Ok(())
+    }
+
     /// Why a call on a `kind` refuses `device`: one in host memory reads none, and one in
     /// `device.Dram` needs its own.
     pub(crate) fn refusal(device: Option<&Self>, kind: &str) -> PyErr {
@@ -263,46 +279,115 @@ impl Device {
         })
     }
 
-    /// The device and host tensors of a batch, without the pairs that move no bytes.
-    fn moved<'a, 'py: 'a>(
-        pairs: impl Iterator<Item = (&'a PyRef<'py, Tensor>, &'a PyRef<'py, Tensor>)>,
-    ) -> PyResult<(Vec<models::Tensor>, Vec<HostView>)> {
-        let pairs = pairs
-            .map(|(placed, host)| Ok((placed.as_device()?.clone(), host.as_host()?.0.clone())))
-            .collect::<PyResult<Vec<_>>>()?;
-        Ok((pairs.into_iter())
-            .filter(|(placed, host)| placed.nbytes() != 0 || host.len() != 0)
-            .unzip())
+    /// Runs `task`, which submits copies, on the device and the memory of `owners`, each once and in
+    /// address order, without the GIL; behind foreground work when `bulk`.
+    pub(super) fn transfer<T: Send>(
+        &self,
+        py: Python<'_>,
+        owners: &[Arc<HostAllocation>],
+        bulk: bool,
+        task: impl FnOnce(
+            &mut prelude::Device,
+            &mut [MutexGuard<'_, prelude::HostBuffer>],
+        ) -> Result<T, Error>
+        + Send,
+    ) -> Result<T, Error> {
+        self.refuse_reentry()?;
+        let lend = || {
+            let hosts = owners.iter().map(|owner| owner.lend());
+            hosts.collect::<PyResult<Vec<_>>>()
+        };
+        let submit = |device: Lease<'_, prelude::Device>, mut hosts: Vec<MutexGuard<'_, _>>| {
+            let _entered = self.runtime.enter();
+            task(&mut Guard::new(device, &self.holder).device, &mut hosts)
+        };
+        // A reader may hold host memory until a copy ends, so this waits for the memory without the
+        // device, and for the device without the memory, which its holder may wait for.
+        py.detach(|| {
+            if bulk {
+                loop {
+                    let hosts = lend()?;
+                    if let Some(device) = self.device.try_background() {
+                        return submit(device, hosts);
+                    }
+                    drop(hosts);
+                    self.device.wait_idle();
+                }
+            }
+            let mut reservation = self.device.reserve();
+            loop {
+                let hosts = lend()?;
+                match reservation.try_lock() {
+                    Ok(device) => return submit(device, hosts),
+                    Err(waiting) => reservation = waiting,
+                }
+                drop(hosts);
+                self.device.wait_free();
+            }
+        })
     }
 
-    /// The distinct allocations of `hosts` in address order, which every batch locks them in, and each
-    /// one's place among them and bytes of it.
-    fn owners(hosts: &[HostView]) -> (Vec<Arc<HostAllocation>>, Vec<(usize, Range<usize>)>) {
-        let address = |owner: &Arc<HostAllocation>| Arc::as_ptr(owner).addr();
-        let mut owners: Vec<_> = hosts.iter().map(|host| Arc::clone(&host.memory)).collect();
-        owners.sort_by_key(address);
-        owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        let ranges = (hosts.iter())
-            .map(|host| {
-                let owner = owners.binary_search_by_key(&address(&host.memory), address);
-                let owner = owner.expect("every host tensor's owner was collected");
-                (owner, host.bytes.clone())
-            })
-            .collect();
-        (owners, ranges)
+    /// Submits `batch` by `submit`: at once, or `BULK_PAIRS` copies at a time behind foreground work
+    /// when `bulk`. Once it refuses, no copy it submitted still runs.
+    fn transfer_batch(
+        &self,
+        py: Python<'_>,
+        mut batch: Batch,
+        bulk: bool,
+        submit: Submit,
+    ) -> PyResult<Submitted> {
+        if batch.hosts.is_empty() {
+            return Ok(Submitted::ended());
+        }
+        let size = match bulk {
+            true => BULK_PAIRS,
+            false => batch.pieces.len(),
+        };
+        let mut copies: Vec<Running> = Vec::new();
+        let submitted = batch.pieces.chunks_mut(size).try_for_each(|pieces| {
+            // A part takes only its own host memory, so it waits for no other part's.
+            let mut used: Vec<usize> = pieces.iter().map(|piece| piece.owner).collect();
+            used.sort_unstable();
+            used.dedup();
+            let owners: Vec<_> = (used.iter())
+                .map(|&owner| Arc::clone(&batch.owners[owner]))
+                .collect();
+            for piece in pieces.iter_mut() {
+                piece.owner = used.partition_point(|&owner| owner < piece.owner);
+            }
+            let mut copy = self.transfer(py, &owners, bulk, |device, hosts| {
+                submit(device, hosts, pieces)
+            })?;
+            // A copy that already failed raises before the next one is submitted.
+            match (copy.as_mut()).poll(&mut task::Context::from_waker(Waker::noop())) {
+                Poll::Ready(ended) => ended?,
+                Poll::Pending => copies.push(copy),
+            }
+            Ok::<_, Error>(())
+        });
+        let copies = async move {
+            let mut ended = Ok(());
+            for copy in copies {
+                ended = ended.and(copy.await);
+            }
+            ended
+        };
+        if let Err(error) = submitted {
+            let _ = Submitted::new(py, copies).and_then(|copies| copies.wait(py));
+            return Err(error.into());
+        }
+        Submitted::on(py, copies, &batch.hosts)
     }
 }
 
 /// The device while one thread holds it, whose ID `holder` names for as long.
 struct Guard<'a> {
-    device: MutexGuard<'a, prelude::Device>,
+    device: Lease<'a, prelude::Device>,
     holder: &'a Mutex<Option<ThreadId>>,
 }
 
 impl<'a> Guard<'a> {
-    fn new(Device { device, holder, .. }: &'a Device) -> Self {
-        // A panicked call leaves the device usable, so later calls still run.
-        let device = device.lock().unwrap_or_else(PoisonError::into_inner);
+    fn new(device: Lease<'a, prelude::Device>, holder: &'a Mutex<Option<ThreadId>>) -> Self {
         *holder.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread::current().id());
         Self { device, holder }
     }
@@ -412,6 +497,186 @@ impl Placement {
     }
 }
 
+/// The copies of one batched transfer.
+struct Batch {
+    hosts: Vec<HostView>,
+    /// Each allocation `hosts` lie in, once, by address: the order every batch locks them in.
+    owners: Vec<Arc<HostAllocation>>,
+    pieces: Vec<Piece>,
+}
+
+/// The copy between `placed` and `bytes` of the batch's allocation at index `owner`.
+struct Piece {
+    owner: usize,
+    bytes: Range<usize>,
+    placed: cache::Piece,
+}
+
+/// Submits the copies of `pieces` on a device, given the memory of each owner they name.
+type Submit = fn(
+    &mut prelude::Device,
+    &mut [MutexGuard<'_, prelude::HostBuffer>],
+    &mut [Piece],
+) -> Result<Running, Error>;
+
+impl Batch {
+    /// The copies of `pairs`, without those that move no bytes; refuses a pair of unequal lengths.
+    fn from_owned(pairs: Vec<(models::Tensor, HostView)>) -> Result<Self, Error> {
+        let mut moved = Vec::with_capacity(pairs.len());
+        for (placed, host) in pairs {
+            let piece = cache::Piece::whole(&placed);
+            if piece.row().len() != host.len() {
+                return Err(prelude::Error::Invalid(
+                    "the host bytes do not match the memory on its chips",
+                )
+                .into());
+            }
+            if host.len() != 0 {
+                moved.push((piece, host));
+            }
+        }
+        let hosts: Vec<_> = moved.iter().map(|(_, host)| host.clone()).collect();
+        let mut owners: Vec<_> = hosts.iter().map(|host| Arc::clone(&host.memory)).collect();
+        owners.sort_by_key(|owner| Arc::as_ptr(owner).addr());
+        owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let pieces = (moved.into_iter())
+            .map(|(piece, host)| {
+                let addr = Arc::as_ptr(&host.memory).addr();
+                let start = host.bytes.start;
+                Piece {
+                    owner: owners.partition_point(|owner| Arc::as_ptr(owner).addr() < addr),
+                    bytes: start + piece.row().start..start + piece.row().end,
+                    placed: piece,
+                }
+            })
+            .collect();
+        Ok(Self {
+            hosts,
+            owners,
+            pieces,
+        })
+    }
+}
+
+/// A lock that background callers take only while no foreground caller holds it or waits for it.
+struct PriorityLock<T> {
+    value: Mutex<T>,
+    /// The foreground callers that hold the value or wait for it.
+    foreground: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl<T> PriorityLock<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value: Mutex::new(value),
+            foreground: Mutex::default(),
+            idle: Condvar::new(),
+        }
+    }
+
+    /// The value for a foreground caller, once whoever holds it is done.
+    fn lock(&self) -> Lease<'_, T> {
+        let reservation = self.reserve();
+        Lease {
+            value: self.value.lock().unwrap_or_else(PoisonError::into_inner),
+            _reservation: Some(reservation),
+        }
+    }
+
+    /// A foreground caller's place ahead of every background caller.
+    fn reserve(&self) -> Reservation<'_, T> {
+        *self.count() += 1;
+        Reservation(self)
+    }
+
+    /// The value for a background caller, or `None` while another caller holds it or a foreground
+    /// caller waits for it.
+    fn try_background(&self) -> Option<Lease<'_, T>> {
+        let value = self.try_value()?;
+        (*self.count() == 0).then_some(Lease {
+            value,
+            _reservation: None,
+        })
+    }
+
+    /// Waits until no foreground caller holds the value or waits for it, and its holder is done.
+    fn wait_idle(&self) {
+        let busy = self
+            .idle
+            .wait_while(self.count(), |foreground| *foreground > 0);
+        drop(busy);
+        self.wait_free();
+    }
+
+    /// Waits until the value's holder is done.
+    fn wait_free(&self) {
+        drop(self.value.lock());
+    }
+
+    /// The value, or `None` while another caller holds it. A panicked call leaves the value usable,
+    /// so later calls still run.
+    fn try_value(&self) -> Option<MutexGuard<'_, T>> {
+        match self.value.try_lock() {
+            Ok(value) => Some(value),
+            Err(TryLockError::Poisoned(value)) => Some(value.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    fn count(&self) -> MutexGuard<'_, usize> {
+        self.foreground
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct Reservation<'a, T>(&'a PriorityLock<T>);
+
+impl<'a, T> Reservation<'a, T> {
+    /// The value, or this reservation again while another caller holds it.
+    fn try_lock(self) -> Result<Lease<'a, T>, Self> {
+        match self.0.try_value() {
+            Some(value) => Ok(Lease {
+                value,
+                _reservation: Some(self),
+            }),
+            None => Err(self),
+        }
+    }
+}
+
+impl<T> Drop for Reservation<'_, T> {
+    fn drop(&mut self) {
+        let mut foreground = self.0.count();
+        *foreground -= 1;
+        if *foreground == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+/// A caller's hold on the value; a foreground caller's keeps its reservation.
+struct Lease<'a, T> {
+    // Fields drop in order, so a background caller this wakes finds the value free.
+    value: MutexGuard<'a, T>,
+    _reservation: Option<Reservation<'a, T>>,
+}
+
+impl<T> Deref for Lease<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for Lease<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -472,6 +737,72 @@ else:
         );
     }
 
+    /// A bulk batch of more pairs than one part moves what the same batch moves at once, waits for a
+    /// foreground caller that holds the device, and refuses overlapping host bytes in any two parts.
+    #[test]
+    fn moves_bulk_batches_behind_foreground_work() {
+        run_on_device(
+            c"
+import threading
+count = 4200
+data = engine.Tensor(list(range(count)), dtype='int64')
+target = engine.Tensor.empty([count], 'int64', device=device)
+back = engine.Tensor.empty([count], 'int64')
+places = [(i, i * 11 % count) for i in range(count)]
+loads = [(data[a:a + 1], target[b:b + 1]) for a, b in places]
+stores = [(target[b:b + 1], back[a:a + 1]) for a, b in places]
+def move():
+    device.to_device(loads, bulk=True).wait()
+    device.to_host(stores, bulk=True).wait()
+mover = threading.Thread(target=move)
+mover.start()
+while mover.is_alive():
+    assert device.available > 0
+mover.join()
+assert bytes(back) == bytes(data)
+assert device.to_host([], bulk=True).done() and device.to_device([]).done()
+for bulk in (False, True):
+    try:
+        device.to_host([*stores, (target[:1], back[:1])], bulk=bulk)
+    except ValueError as error:
+        assert str(error) == 'invalid request: batched host destinations overlap', error
+    else:
+        raise AssertionError('overlapping host bytes must be refused')
+    try:
+        device.to_device([*loads, (data[:2], target[:1])], bulk=bulk)
+    except ValueError:
+        assert data.done()
+    else:
+        raise AssertionError('a pair of unequal lengths must be refused')
+",
+        );
+    }
+
+    /// A transfer that waits for its host memory leaves the device to other callers.
+    #[test]
+    fn waits_for_host_memory_without_the_device() {
+        Python::initialize();
+        let device = open();
+        let host = HostView::from(prelude::HostBuffer::from_vec(vec![0; 8]));
+        let busy = host.memory.lock();
+        thread::scope(|scope| {
+            let transfer = scope.spawn(|| {
+                Python::attach(|py| {
+                    let owners = std::slice::from_ref(&host.memory);
+                    device.transfer(py, owners, false, |_, _| Ok(()))
+                })
+            });
+            // The transfer started once its reservation keeps background callers out.
+            while device.device.try_background().is_some() {
+                thread::yield_now();
+            }
+            let free = device.device.reserve().try_lock().is_ok();
+            drop(busy);
+            transfer.join().unwrap().unwrap();
+            assert!(free);
+        });
+    }
+
     /// A thread that holds the device cannot take it again; another waits for its turn.
     #[test]
     fn refuses_reentry_until_call_ends() {
@@ -527,5 +858,32 @@ assert engine.Placement.PE_COUNT == 8 and whole == device.placement
             let error = placement.call1((vec![256usize], pes(0, 8, 1))).unwrap_err();
             assert!(error.is_instance_of::<PyOverflowError>(py), "{error}");
         });
+    }
+
+    /// A background caller is refused while a foreground one holds the value or waits for it, and
+    /// takes it once none does, also after a holder panicked.
+    #[test]
+    fn yields_to_foreground_callers() {
+        let lock = PriorityLock::new(0);
+        let held = lock.lock();
+        assert!(lock.try_background().is_none());
+        let waiting = lock.reserve().try_lock().err().unwrap();
+        drop(held);
+        assert!(lock.try_background().is_none());
+        thread::scope(|scope| {
+            let background = scope.spawn(|| {
+                lock.wait_idle();
+                *lock.try_background().unwrap()
+            });
+            *waiting.try_lock().ok().unwrap() = 1;
+            assert_eq!(background.join().unwrap(), 1);
+            let panicked = scope.spawn(|| {
+                let _held = lock.lock();
+                panic!("a holder panics");
+            });
+            assert!(panicked.join().is_err());
+        });
+        assert_eq!(*lock.try_background().unwrap(), 1);
+        assert_eq!(*lock.lock(), 1);
     }
 }
