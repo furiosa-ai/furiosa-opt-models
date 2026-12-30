@@ -257,7 +257,7 @@ type Replicated<In, Out, Rows, X = m![1]> =
 
 /// The inputs a transposed route spreads: all of them, or one packet's where none can take it.
 #[derive(Clone, Debug)]
-struct Routable<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+pub(crate) struct Routable<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
 
 impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Routable<In, Out, Rows> {
     const NAME: Ident = Ident::new("Routable");
@@ -269,7 +269,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Routable<In, Out,
 
 /// The inputs of a part on a transposed route.
 #[derive(Clone, Debug)]
-struct RoutedPart<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+pub(crate) struct RoutedPart<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
 
 impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for RoutedPart<In, Out, Rows> {
     const NAME: Ident = Ident::new("RoutedPart");
@@ -281,7 +281,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for RoutedPart<In, Ou
 
 /// A part's inputs rounded up to whole packets.
 #[derive(Clone, Debug)]
-struct Whole<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+pub(crate) struct Whole<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
 
 impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Whole<In, Out, Rows> {
     const NAME: Ident = Ident::new("Whole");
@@ -320,7 +320,8 @@ type ChunkRows<In, Out, Rows, X = m![1]> = DmTensor<
     m![1, Rows, { Chunked<In, Out> }],
 >;
 
-enum Staged<In: AxisName, Out: AxisName, Rows: AxisName, X: M = m![1]> {
+/// The rows of a projection, where its route starts.
+pub(crate) enum Staged<In: AxisName, Out: AxisName, Rows: AxisName, X: M = m![1]> {
     Replicated(Replicated<In, Out, Rows, X>),
     Transposed(Transposed<In, Out, Rows, X>),
     Ring(Ring<In, Out, Rows, X>),
@@ -460,6 +461,94 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X>
         }
     }
 }
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName> Staged<In, Out, Rows> {
+    /// The live rows, group `at` of eight read by `group(at)`.
+    pub(crate) fn of<U: Source<Chips = m![1]>>(
+        device: &mut Device,
+        live: Live<(), Rows>,
+        group: impl Fn(usize) -> U,
+    ) -> Self {
+        match const { Staged::<In, Out, Rows>::route::<layout::Lanes<Rows>>() } {
+            Routing::Replicated => {
+                let mut rows: Replicated<In, Out, Rows> = DmTensor::new();
+                for at in 0..live.count::<layout::Lanes<Rows>>() {
+                    group(at).copy(
+                        &mut *device,
+                        rows.view_mut().tile::<
+                            Layout<Rows>::Groups,
+                            1,
+                            Layout<Rows>::GroupMut<Chunked<In, Out>>,
+                        >(at),
+                    );
+                }
+                Staged::<In, Out, Rows>::Replicated(rows)
+            }
+            Routing::Transposed => {
+                let mut rows: Transposed<In, Out, Rows> = DmTensor::new();
+                for at in 0..live.count::<layout::Lanes<Rows>>() {
+                    group(at).copy(
+                        &mut *device,
+                        rows.view_mut().tile::<Layout<Rows>::Groups, 1, m![
+                            1,
+                            { Layout<Rows>::SelectedMut },
+                            { Packeted<In, Out, Rows> } % ({ Packet<Rows> })
+                        ]>(at),
+                    );
+                }
+                Staged::<In, Out, Rows>::Transposed(rows)
+            }
+            Routing::Ring => {
+                let mut rows: Ring<In, Out, Rows> = DmTensor::new();
+                for at in 0..live.count::<layout::Lanes<Rows>>() {
+                    group(at).copy(
+                        &mut *device,
+                        rows.view_mut().tile::<
+                            Layout<Rows>::Groups,
+                            1,
+                            m![1, { Layout<Rows>::GroupMut<m![In % 16]> }],
+                        >(at),
+                    );
+                }
+                Staged::<In, Out, Rows>::Ring(rows)
+            }
+            Routing::Chunk => {
+                let mut rows: ChunkRows<In, Out, Rows> = DmTensor::new();
+                for at in 0..live.count::<layout::Lanes<Rows>>() {
+                    group(at).copy(
+                        &mut *device,
+                        rows.view_mut().tile::<
+                            Layout<Rows>::Groups,
+                            1,
+                            m![1, { Layout<Rows>::GroupMut<Chunked<In, Out>> }],
+                        >(at),
+                    );
+                }
+                Staged::<In, Out, Rows>::Chunk(rows)
+            }
+        }
+    }
+
+    /// The rows as another projection of the same features reads them.
+    pub(crate) fn share<Other: AxisName>(self) -> Staged<In, Other, Rows> {
+        const {
+            assert!(
+                Contraction::<In, Out>::SIZE == Contraction::<In, Other>::SIZE,
+                "projections that share their rows hold the same part of them a slice"
+            )
+        };
+        match self {
+            // SAFETY: every slice of a part holds the same rows.
+            Self::Replicated(rows) => Staged::Replicated(unsafe { rows.reshape() }),
+            Self::Transposed(_) | Self::Ring(_) | Self::Chunk(_) => {
+                unreachable!("only replicated rows are shared")
+            }
+        }
+    }
+}
+
+/// The first weight slab of a projection.
+pub(crate) type Landed<In, Out> = Resident<In, Out>;
 
 /// How a contraction holds a weight tile: the clusters and slices it spreads over, the rows and
 /// inputs each slice keeps, and the restorations that scale those rows.
@@ -1062,6 +1151,41 @@ type Wide<In, Out, Rows, X = m![1]> = DmTensor<
     m![{ SlabIndex<In, Out> }, Rows, Out % ({ Block<In, Out> }) / 2, Out % 2],
 >;
 
+/// Issues the first slab of `weight`, before the rows it meets are ready.
+pub(crate) fn land<In: AxisName, Out: AxisName>(
+    device: &mut Device,
+    weight: &impl Matrix<In = In, Out = Out>,
+) -> Landed<In, Out> {
+    weight.tile::<Contraction<In, Out>>(device, 0)
+}
+
+/// The live rows of `staged` through `weight`, whose first slab has `landed`: each slab issues
+/// before the one before it contracts, so it arrives meanwhile.
+pub(crate) fn project_staged<In: AxisName, Out: AxisName, Rows: AxisName>(
+    device: &mut Device,
+    live: Live<(), Rows>,
+    weight: &impl Matrix<In = In, Out = Out>,
+    landed: Landed<In, Out>,
+    staged: &Staged<In, Out, Rows>,
+) -> Result<In, Out, Rows> {
+    let mut result = DmTensor::new();
+    let mut run = |device: &mut Device, weight: &Resident<In, Out>, slab: usize| {
+        for group in 0..live.count::<layout::Lanes<Rows>>() {
+            let lanes = staged.lanes::<layout::Lanes<Rows>>(device, group);
+            Rounded.store(&mut *device, (weight, &lanes), &mut result, (slab, group));
+        }
+    };
+    let mut next = landed;
+    #[unroll]
+    for slab in 1..<Passes<In, Out> as M>::SIZE {
+        let held = next;
+        next = weight.tile::<Contraction<In, Out>>(device, slab);
+        run(device, &held, slab - 1);
+    }
+    run(device, &next, const { <Passes<In, Out> as M>::SIZE - 1 });
+    result
+}
+
 /// The live row groups of `input` through the contraction, `group(at)` the rows of group `at`:
 /// every row at once when all are live, else each live group in its lanes.
 pub(crate) fn project_groups<In, Out, Rows, V, U, W, Group>(
@@ -1083,66 +1207,7 @@ where
     if live.count::<layout::Lanes<Rows>>() == <Groups<Rows> as M>::SIZE {
         return Contraction::<In, Out>::resident(device, weight, input, |_, _| Rounded);
     }
-    let rows = {
-        match const { Staged::<In, Out, Rows>::route::<layout::Lanes<Rows>>() } {
-            Routing::Replicated => {
-                let mut rows: Replicated<In, Out, Rows> = DmTensor::new();
-                for at in 0..live.count::<layout::Lanes<Rows>>() {
-                    group(at).copy(
-                            &mut *device,
-                            rows.view_mut().tile::<
-                                Layout<Rows>::Groups,
-                                1,
-                                Layout<Rows>::GroupMut<Chunked<In, Out>>,
-                            >(at),
-                        );
-                }
-                Staged::<In, Out, Rows>::Replicated(rows)
-            }
-            Routing::Transposed => {
-                let mut rows: Transposed<In, Out, Rows> = DmTensor::new();
-                for at in 0..live.count::<layout::Lanes<Rows>>() {
-                    group(at).copy(
-                        &mut *device,
-                        rows.view_mut().tile::<Layout<Rows>::Groups, 1, m![
-                            1,
-                            { Layout<Rows>::SelectedMut },
-                            { Packeted<In, Out, Rows> } % ({ Packet<Rows> })
-                        ]>(at),
-                    );
-                }
-                Staged::<In, Out, Rows>::Transposed(rows)
-            }
-            Routing::Ring => {
-                let mut rows: Ring<In, Out, Rows> = DmTensor::new();
-                for at in 0..live.count::<layout::Lanes<Rows>>() {
-                    group(at).copy(
-                            &mut *device,
-                            rows.view_mut().tile::<
-                                Layout<Rows>::Groups,
-                                1,
-                                m![1, { Layout<Rows>::GroupMut<m![In % 16]> }],
-                            >(at),
-                        );
-                }
-                Staged::<In, Out, Rows>::Ring(rows)
-            }
-            Routing::Chunk => {
-                let mut rows: ChunkRows<In, Out, Rows> = DmTensor::new();
-                for at in 0..live.count::<layout::Lanes<Rows>>() {
-                    group(at).copy(
-                            &mut *device,
-                            rows.view_mut().tile::<
-                                Layout<Rows>::Groups,
-                                1,
-                                m![1, { Layout<Rows>::GroupMut<Chunked<In, Out>> }],
-                            >(at),
-                        );
-                }
-                Staged::<In, Out, Rows>::Chunk(rows)
-            }
-        }
-    };
+    let rows = Staged::<In, Out, Rows>::of(device, live.with(()), group);
     let mut result = DmTensor::new();
     #[unroll]
     for slab in 0..<Passes<In, Out> as M>::SIZE {

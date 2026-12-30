@@ -76,7 +76,7 @@ struct Measured {
 ///
 /// TODO: replace them by a cost-model rule (row replication bytes, slab loads, routing)
 /// calibrated on their times, and delete the entries it matches within 1%.
-const MEASURED: [Measured; 43] = [
+const MEASURED: [Measured; 44] = [
     // Replicated
     Measured {
         input: 512,
@@ -319,6 +319,17 @@ const MEASURED: [Measured; 43] = [
         rows: 8,
         listed: Some(318),
         derived: Some(365),
+    },
+    Measured {
+        input: 5376,
+        output: 16384,
+        parts: 8,
+        blocks: 32,
+        passes: 4,
+        routing: Replicated,
+        rows: 8,
+        listed: None,
+        derived: None,
     },
     Measured {
         input: 6144,
