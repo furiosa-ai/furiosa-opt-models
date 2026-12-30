@@ -13,7 +13,7 @@ from support import refused
 from tests.integrations.inventory import INVENTORY
 from transformers import BambaConfig, MambaConfig, PretrainedConfig
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
+from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
@@ -42,7 +42,6 @@ def parallel_draft(directory: Path, settings: dict[str, object]) -> EngineArgs:
             "method": "draft_model",
             "model": str(directory),
             "num_speculative_tokens": 3,
-            "parallel_drafting": True,
         },
     )
 
@@ -55,18 +54,39 @@ def parallel_draft(directory: Path, settings: dict[str, object]) -> EngineArgs:
         {"pard_token": -1},
         {"ptd_token_id": VOCABULARY + 7},
         {"pard_token": True},
-        {},
     ],
-    ids=["past-vocabulary", "negative", "ptd-past-vocabulary", "bool", "none"],
+    ids=["past-vocabulary", "negative", "ptd-past-vocabulary", "bool"],
 )
 def test_refuses_mask_outside_vocabulary(tmp_path: Path, settings: dict[str, object]) -> None:
-    """The engine reads no token ID, so startup refuses parallel drafting unless the draft config
-    names a mask token in the draft vocabulary, before any weight loads."""
+    """The engine reads no token ID, so startup refuses a draft config that names a mask token
+    outside the draft vocabulary, before any weight loads."""
     error: Refused = refused(parallel_draft(tmp_path, settings))
-    assert error.option == "speculative_config.parallel_drafting"
+    assert error.option == "speculative_config.model"
     assert "draft vocabulary" in error.requirement
-    if settings:
-        assert repr(next(iter(settings.values()))) in error.requirement
+    assert repr(next(iter(settings.values()))) in error.requirement
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("settings", "options"),
+    [
+        ({}, {}),
+        ({"pard_token": 151670}, {"parallel_drafting": False}),
+        ({"pard_token": VOCABULARY}, {"parallel_drafting": False}),
+    ],
+    ids=["no-mask", "refused-mask", "refused-mask-past-vocabulary"],
+)
+def test_drafts_in_sequence(
+    tmp_path: Path, settings: dict[str, object], options: dict[str, object]
+) -> None:
+    """A draft model whose config names no mask token, or whose user turns parallel drafting off,
+    drafts each position from the one before."""
+    args = parallel_draft(tmp_path, settings)
+    assert args.speculative_config is not None
+    args.speculative_config |= options
+    draft = speculative(args.create_engine_config())
+    assert isinstance(draft, Draft)
+    assert draft.mask is None
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -130,13 +150,10 @@ def test_refuses_recurrent_draft(tmp_path: Path, recurrent: PretrainedConfig) ->
     ],
 )
 def test_reads_upstream_mask_token(tmp_path: Path, settings: dict[str, object]) -> None:
-    """Parallel drafting reads the mask token vLLM's own proposer reads of the draft config."""
+    """Parallel drafting reads the mask token vLLM's own speculators read of the draft config."""
     config = parallel_draft(tmp_path, settings).create_engine_config()
     draft = speculative(config)
     assert isinstance(draft, Draft)
     assert config.speculative_config is not None
-    upstream = SpecDecodeBaseProposer.__new__(SpecDecodeBaseProposer)
-    upstream.draft_model_config = config.speculative_config.draft_model_config
-    upstream.pass_hidden_states_to_model = False
-    _ = getattr(upstream, "_init_parallel_drafting_params")()  # noqa: B009
-    assert draft.mask == upstream.parallel_drafting_token_id
+    upstream = config.speculative_config.draft_model_config.hf_config
+    assert draft.mask == get_parallel_drafting_token_id(upstream)

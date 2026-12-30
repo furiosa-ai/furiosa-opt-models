@@ -1,9 +1,12 @@
-"""Load a draft model beside the target, and draft the requests of vLLM's batch with it."""
+"""The proposers of drafts for the requests of vLLM's batch: an ngram match in a request's own
+tokens, a suffix tree of every request's, and a draft model loaded beside the target."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, assert_never
+from typing import TYPE_CHECKING, assert_never, cast
+
+import numpy as np
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, refusing
@@ -18,10 +21,12 @@ from furiosa_opt_vllm.decoder.speculative.draft import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from vllm.config import ModelConfig
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+    from arctic_inference.suffix_decoding import SuffixDecodingCache  # type: ignore[import-untyped]
+    from numpy.typing import NDArray
+    from vllm.config import ModelConfig, VllmConfig
 
     from furiosa_opt_vllm.decoder.config import Root
+    from furiosa_opt_vllm.decoder.inputs import CachedRequestState, InputBatch
     from furiosa_opt_vllm.decoder.model import Decoder
     from furiosa_opt_vllm.decoder.runner import Tag
     from furiosa_opt_vllm.decoder.speculative import Draft
@@ -134,12 +139,13 @@ class Drafter:
         requests = {
             index: DraftRequest(
                 req_id,
-                batch.token_ids_cpu[index, : int(batch.num_tokens_no_spec[index])],
+                batch.token_ids_cpu[slot, : int(batch.num_tokens_no_spec[slot])],
                 tuple(map(tuple, self.requests[req_id].block_ids)),
                 count,
             )
             for index, (req_id, tokens) in enumerate(zip(batch.req_ids, sampled, strict=True))
             if tokens and count
+            for slot in (batch.req_id_to_index[req_id],)
         }
         model = self.decoder.active
         if self.session is None:
@@ -154,6 +160,96 @@ class Drafter:
         """Forget what the cache holds of `req_id`, whose blocks vLLM freed or replaced."""
         if self.session is not None:
             self.session.retire(req_id)
+
+
+class NgramProposer:
+    """Host n-gram match proposer over each request's token history."""
+
+    def __init__(self, config: VllmConfig) -> None:
+        spec = config.speculative_config
+        assert spec is not None
+        self.min_n: int = spec.prompt_lookup_min or 1
+        self.max_n: int = spec.prompt_lookup_max or 3
+
+    def propose(self, count: int, batch: InputBatch, sampled: list[list[int]]) -> list[list[int]]:
+        if count <= 0:
+            return [[] for _ in sampled]
+        drafts: list[list[int]] = []
+        for req_id, tokens in zip(batch.req_ids, sampled, strict=True):
+            if not tokens:
+                drafts.append([])
+                continue
+            slot = batch.req_id_to_index[req_id]
+            seq = batch.token_ids_cpu[slot, : int(batch.num_tokens_no_spec[slot])]
+            drafts.append(self._match(seq, count))
+        return drafts
+
+    def _match(self, seq: NDArray[np.int32], count: int) -> list[int]:
+        total = len(seq)
+        for n in range(min(self.max_n, total - 1), self.min_n - 1, -1):
+            matched = seq[: total - n] == seq[total - n]
+            for offset in range(1, n):
+                matched &= seq[offset : total - n + offset] == seq[total - n + offset]
+            starts = np.flatnonzero(matched)
+            if starts.size:
+                # The latest match that `count` tokens follow, or the one the most tokens follow.
+                full = starts[starts + n + count <= total]
+                start = int(full[-1] if full.size else starts[0]) + n
+                return cast("list[int]", seq[start : start + count].tolist())
+        return []
+
+
+class SuffixDecodingProposer:
+    """Suffix-tree draft proposer backed by Arctic Inference's `SuffixDecodingCache`."""
+
+    def __init__(self, config: VllmConfig) -> None:
+        try:
+            from arctic_inference.suffix_decoding import SuffixDecodingCache
+        except ImportError as error:
+            raise ImportError(
+                "suffix decoding requires arctic-inference (install furiosa-opt-vllm[suffix])"
+            ) from error
+        spec = config.speculative_config
+        assert spec is not None
+        self.max_depth: int = spec.suffix_decoding_max_tree_depth
+        self.max_spec_factor: float = spec.suffix_decoding_max_spec_factor
+        self.min_token_prob: float = spec.suffix_decoding_min_token_prob
+        self.cache: SuffixDecodingCache = SuffixDecodingCache(
+            max_tree_depth=self.max_depth,
+            max_cached_requests=spec.suffix_decoding_max_cached_requests,
+        )
+
+    def retire(self, req_id: str) -> None:
+        if req_id in self.cache.active_requests:
+            self.cache.stop_request(req_id)
+
+    def propose(self, count: int, batch: InputBatch, sampled: list[list[int]]) -> list[list[int]]:
+        drafts: list[list[int]] = []
+        for req_id, tokens in zip(batch.req_ids, sampled, strict=True):
+            slot = batch.req_id_to_index[req_id]
+            total = int(batch.num_tokens_no_spec[slot])
+            prompt_len = int(batch.num_prompt_tokens[slot])
+            if req_id not in self.cache.active_requests:
+                self.cache.start_request(req_id, batch.token_ids_cpu[slot, :prompt_len])
+                if total > prompt_len:
+                    self.cache.add_active_response(
+                        req_id, batch.token_ids_cpu[slot, prompt_len:total]
+                    )
+            elif tokens:
+                self.cache.add_active_response(req_id, tokens)
+            if count <= 0 or not tokens:
+                drafts.append([])
+                continue
+            start = max(0, total - self.max_depth)
+            result = self.cache.speculate(
+                req_id,
+                batch.token_ids_cpu[slot, start:total],
+                max_spec_tokens=count,
+                max_spec_factor=self.max_spec_factor,
+                min_token_prob=self.min_token_prob,
+            )
+            drafts.append(result.token_ids[:count])
+        return drafts
 
 
 def tokenizer_vocabulary(config: ModelConfig) -> Mapping[str, int]:

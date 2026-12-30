@@ -11,6 +11,7 @@ from typing_extensions import override
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.pool.metadata import PoolingMetadata
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.decoder.inputs import Step
@@ -21,8 +22,10 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.pooler.abstract import Pooler
     from vllm.tasks import PoolingTask
-    from vllm.v1.core.sched.output import GrammarOutput
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.outputs import PoolerOutput
+
+    from furiosa_opt_vllm.decoder.inputs import InputBatch
 
 
 TASKS: Final[tuple[PoolingTask, ...]] = ("embed", "classify", "token_embed", "token_classify")
@@ -69,6 +72,13 @@ class Pooling(Runner):
             )
 
     @override
+    def execute_model(self, scheduler: SchedulerOutput) -> ModelRunnerOutput | None:
+        for new in scheduler.scheduled_new_reqs:
+            if (params := new.pooling_params) is not None and params.task is not None:
+                self.pooler.get_pooling_updates(params.task).apply(params)
+        return super().execute_model(scheduler)
+
+    @override
     def forward(self, step: Step) -> ModelRunnerOutput:
         decoder, batch, scheduled = step.decoder, step.state.batch, step.scheduler
         # The columns of a call's rows: a classifier's labels, or every hidden value.
@@ -78,7 +88,7 @@ class Pooling(Runner):
         values = torch.as_tensor(output.to_host(decoder.device).numpy())[:, :width]
         for req_id, row in zip(kept, values, strict=True):
             features.setdefault(req_id, []).append(row)
-        ids, metadata = list(batch.req_ids), batch.get_pooling_metadata()
+        ids, metadata = list(batch.req_ids), pooling_metadata(batch)
         lengths = torch.tensor([step.state.requests[req_id].num_computed_tokens for req_id in ids])
         metadata.build_pooling_cursor(
             np.array([scheduled.num_scheduled_tokens[req_id] for req_id in ids], dtype=np.int32),
@@ -90,7 +100,6 @@ class Pooling(Runner):
         pooled = cast("PoolerOutput", self.pooler(hidden, metadata))
         return ModelRunnerOutput(
             req_ids=ids,
-            req_id_to_index={req_id: index for index, req_id in enumerate(ids)},
             pooler_output=[
                 pooled[index] if lengths[index] == metadata.prompt_lens[index] else None
                 for index in range(len(ids))
@@ -99,3 +108,24 @@ class Pooling(Runner):
 
     def sample_tokens(self, _grammar: GrammarOutput | None) -> NoReturn:
         raise RuntimeError("a pooling step samples nothing")
+
+
+def pooling_metadata(batch: InputBatch) -> PoolingMetadata:
+    """What vLLM's pooler reads of each scheduled request, with the prompts of those whose
+    parameters ask for token IDs."""
+    slots = [batch.req_id_to_index[req_id] for req_id in batch.req_ids]
+    params = [batch.pooling_params[slot] for slot in slots]
+    lengths, tokens = batch.req_states.prompt_len[slots], None
+    if any(asked.requires_token_ids for asked in params):
+        tokens = torch.zeros((len(slots), int(lengths.max())), dtype=torch.int64)
+        for row, (slot, asked) in enumerate(zip(slots, params, strict=True)):
+            if asked.requires_token_ids:
+                count = int(lengths[row])
+                tokens[row, :count] = batch.req_states.all_token_ids[slot, :count]
+    return PoolingMetadata(
+        prompt_lens=lengths,
+        prompt_token_ids=None,
+        prompt_token_ids_cpu=tokens,
+        pooling_params=params,
+        pooling_states=[batch.pooling_states[slot] for slot in slots],
+    )

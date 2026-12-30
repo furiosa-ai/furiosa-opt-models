@@ -81,9 +81,6 @@ class Platform(interface.Platform):
         # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive a
         # fork: a forked engine core would crash in its first parallel region.
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-        # Numba, which vLLM's ngram proposer imports, reads its thread count then and resizes that
-        # pool to it; its default of every CPU makes later sampling kernels wait for busy cores.
-        os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
         if vllm_config.speculative_config is not None:
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
@@ -101,7 +98,13 @@ class Platform(interface.Platform):
             _ = speculative(vllm_config)
         # One process drives every chip of a replica; vLLM would start a process per rank.
         parallel_config.distributed_executor_backend = "uni"
+        if not vllm_config.cache_config.user_specified_block_size:
+            # The engine's paged attention caches take 16 positions a block.
+            vllm_config.cache_config.block_size = 16
         if model_config:
+            if model_config.multimodal_config is not None:
+                # The engine's encoders take pixels the host's processor normalized.
+                model_config.multimodal_config.mm_device_do_normalize = False
             if model_config.hf_text_config.model_type in bindings.RECURRENT:
                 vllm_config.cache_config.mamba_cache_dtype = "float32"
                 vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"

@@ -52,7 +52,6 @@ def llm(request: pytest.FixtureRequest) -> Generator["LLM"]:
                 "model": draft,
                 "revision": draft_revision,
                 "num_speculative_tokens": 3,
-                "parallel_drafting": parallel,
             },
         )
         try:

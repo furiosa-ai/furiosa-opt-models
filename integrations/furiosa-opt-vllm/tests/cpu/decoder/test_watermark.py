@@ -3,24 +3,22 @@ and sampling masks."""
 
 import math
 from collections.abc import Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Final, Literal, Required, TypedDict
 
 import numpy as np
 import pytest
 import torch
-from support.batches import admitted, scheduled
+from support.batches import admitted, batch
 from vllm import SamplingParams
 from vllm.config import VllmConfig
 from vllm.config.model import LogprobsMode
 from vllm.config.watermarking import WatermarkConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.outputs import LogprobsLists
-from vllm.v1.sample.sampler import Sampler
 from vllm.v1.watermarking import DualKeyGumbelWatermarker, create_watermarker
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+from furiosa_opt_vllm.decoder.inputs import CachedRequestState, WatermarkSampler
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
 VOCAB: Final = 32
@@ -41,11 +39,21 @@ GUMBEL: Final = Watermark(key=7, context_width=WIDTH)
 
 
 def configured(
-    checkpoint: Path, watermark: Watermark, mode: LogprobsMode = "raw_logprobs"
+    checkpoint: Path,
+    watermark: Watermark,
+    mode: LogprobsMode = "raw_logprobs",
+    *,
+    masks: bool = False,
+    trace: bool = False,
 ) -> VllmConfig:
     """vLLM's configuration of the checkpoint in `checkpoint`, served with `watermark`."""
     config = EngineArgs(
-        model=str(checkpoint), dtype="bfloat16", skip_tokenizer_init=True, logprobs_mode=mode
+        model=str(checkpoint),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        logprobs_mode=mode,
+        return_sampling_mask=masks,
+        enable_trace_replay=trace,
     ).create_engine_config()
     # Startup refuses a watermark until a decoder call returns the scores it draws from.
     config.watermark_config = WatermarkConfig(**watermark)
@@ -58,19 +66,22 @@ def scores(rows: int) -> torch.Tensor:
 
 
 def drawn(
-    sampling: Sampling, requests: Sequence[CachedRequestState], logits: torch.Tensor
+    config: VllmConfig, requests: Sequence[CachedRequestState], logits: torch.Tensor
 ) -> tuple[list[int], LogprobsLists | None]:
-    """The token and logprobs `sampling` draws for each of `requests` from its row of `logits`."""
-    state = scheduled(requests, vocabulary=VOCAB)
-    tokens, logprobs, _ = sampling.sample(logits.clone(), state, set(range(len(requests))))
+    """The token and logprobs a server of `config` draws for each of `requests` from its row of
+    `logits`."""
+    live = batch(requests, vocabulary=VOCAB, config=config)
+    tokens, logprobs, _ = Sampling().sample(logits.clone(), live)
     return [token for (token,) in tokens], logprobs
 
 
 def unwatermarked(
     requests: Sequence[CachedRequestState], logits: torch.Tensor, mode: LogprobsMode
 ) -> tuple[list[int], LogprobsLists | None]:
-    """The token and logprobs vLLM's sampler draws for each of `requests` without a watermark."""
-    return drawn(Sampling(Sampler(logprobs_mode=mode)), requests, logits)
+    """The token and logprobs the host draws for each of `requests` without a watermark."""
+    live = batch(requests, vocabulary=VOCAB, logprobs_mode=mode)
+    tokens, logprobs, _ = Sampling().sample(logits.clone(), live)
+    return [token for (token,) in tokens], logprobs
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -103,9 +114,7 @@ def test_matches_watermark(watermark: Watermark, served: Path) -> None:
     expected = create_watermarker(config.watermark_config).sample(
         logits / torch.tensor(temperatures).unsqueeze(-1), torch.tensor(contexts)
     )
-    assert torch.equal(
-        torch.tensor(drawn(Sampling.parse(config), requests, logits)[0]), expected.token_ids
-    )
+    assert torch.equal(torch.tensor(drawn(config, requests, logits)[0]), expected.token_ids)
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -130,7 +139,7 @@ def test_honors_optout(mode: LogprobsMode, served: Path) -> None:
         ]
 
     logits = scores(2)
-    tokens, logprobs = drawn(Sampling.parse(configured(served, GUMBEL, mode)), requests(), logits)
+    tokens, logprobs = drawn(configured(served, GUMBEL, mode), requests(), logits)
     expected, reference = unwatermarked(requests(), logits, mode)
     assert tokens == expected
     assert logprobs is not None and reference is not None
@@ -141,7 +150,7 @@ def test_honors_optout(mode: LogprobsMode, served: Path) -> None:
 @pytest.mark.usefixtures("platform_env")
 def test_watermarks_eligible(served: Path) -> None:
     """Mixed batches watermark eligible rows while preserving greedy, opt-out and trace tokens."""
-    config = configured(served, GUMBEL)
+    config = configured(served, GUMBEL, trace=True)
 
     def requests() -> list[CachedRequestState]:
         traced = SamplingParams(temperature=0.8, seed=5, logprobs=0, trace_decode_token_ids=[3, 30])
@@ -163,7 +172,7 @@ def test_watermarks_eligible(served: Path) -> None:
         ]
 
     logits = scores(4)
-    tokens, logprobs = drawn(Sampling.parse(config), requests(), logits)
+    tokens, logprobs = drawn(config, requests(), logits)
     plain, _ = unwatermarked(requests(), logits, "raw_logprobs")
     assert config.watermark_config is not None
     marked = create_watermarker(config.watermark_config).sample(
@@ -177,7 +186,7 @@ def test_watermarks_eligible(served: Path) -> None:
 @pytest.mark.usefixtures("platform_env")
 def test_keeps_support(served: Path) -> None:
     """Watermarking changes token selection without changing the processed sampling support."""
-    config = configured(served, GUMBEL, "processed_logprobs")
+    config = configured(served, GUMBEL, "processed_logprobs", masks=True)
     requests = [
         admitted(
             f"r{index}",
@@ -188,9 +197,8 @@ def test_keeps_support(served: Path) -> None:
         for index in range(4)
     ]
     logits = scores(4)
-    state = scheduled(requests, vocabulary=VOCAB)
-    sampling = replace(Sampling.parse(config), masks=True)
-    tokens, _, masks = sampling.sample(logits.clone(), state, set(range(4)))
+    live = batch(requests, vocabulary=VOCAB, config=config)
+    tokens, _, masks = Sampling().sample(logits.clone(), live)
     kept = logits.topk(3).indices.sort().values
     assert masks is not None and masks.to_nested_list() == kept.numpy().tolist()
     assert config.watermark_config is not None
@@ -231,7 +239,7 @@ def test_skips_context(
         ]
 
     logits = scores(4)
-    tokens, _ = drawn(Sampling.parse(config), requests(), logits)
+    tokens, _ = drawn(config, requests(), logits)
     plain, _ = unwatermarked(requests(), logits, "raw_logprobs")
     assert config.watermark_config is not None
     marks = create_watermarker(config.watermark_config).sample(
@@ -258,7 +266,7 @@ def test_draws_keys(served: Path) -> None:
         ]
 
     logits = scores(8)
-    tokens = torch.tensor(drawn(Sampling.parse(config), requests(), logits)[0])
+    tokens = torch.tensor(drawn(config, requests(), logits)[0])
     keys = DualKeyGumbelWatermarker(7, WIDTH, alpha=0.5)
     contexts = torch.tensor([[-1, index] for index in range(8)])
     first = keys.draft_watermarker.sample(logits, contexts).token_ids
@@ -266,4 +274,22 @@ def test_draws_keys(served: Path) -> None:
     assert ((tokens == first) | (tokens == second)).all()
     assert ((tokens == first) & (first != second)).any()
     assert ((tokens == second) & (first != second)).any()
-    assert torch.equal(torch.tensor(drawn(Sampling.parse(config), requests(), logits)[0]), tokens)
+    assert torch.equal(torch.tensor(drawn(config, requests(), logits)[0]), tokens)
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_traces_without_watermark(served: Path) -> None:
+    """A request that replays a trace keeps no watermark, whatever it asks for."""
+    params = {
+        "eligible": SamplingParams(temperature=0.8),
+        "opted-out": SamplingParams(temperature=0.8, watermarking=False),
+        "traced": SamplingParams(temperature=0.8, trace_decode_token_ids=[3]),
+        "asked": SamplingParams(temperature=0.8, watermarking=True, trace_decode_token_ids=[4]),
+    }
+    requests = [admitted(name, [1, 2], asked) for name, asked in params.items()]
+    config = configured(served, GUMBEL, trace=True)
+    live = batch(requests, vocabulary=VOCAB, config=config)
+    assert isinstance(live.sampler, WatermarkSampler)
+    marks = live.sampler.watermarking_np
+    kept = {name for name in params if marks[live.req_id_to_index[name]]}
+    assert kept == {"eligible"}

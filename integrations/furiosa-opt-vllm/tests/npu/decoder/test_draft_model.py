@@ -18,11 +18,10 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PreTra
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.decoder.inputs import State
+from furiosa_opt_vllm.decoder.inputs import CachedRequestState, InputBatch, State
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
@@ -106,24 +105,9 @@ def test_proposes_greedy_drafts(
     """Drafts proposed together are each request's greedy drafts of its known tokens after rejected
     and accepted suffixes, retirement and reset with reassigned blocks, also when its known tokens
     take more than one launch's rows."""
-    spec = target.model.spec
-    assert spec.architecture == "Qwen3ForCausalLM"
-    (cache,) = spec.cache
-    assert isinstance(cache, engine.decoder.cache.Spec.Paged)
-    block = cache.block_size
+    assert target.model.spec.architecture == "Qwen3ForCausalLM"
     # The requests and batch of a runner, which a proposal reads and its sampled tokens extend.
-    state = State(
-        InputBatch(
-            max_num_reqs=2,
-            max_model_len=2048,
-            max_num_batched_tokens=32,
-            device=torch.device("cpu"),
-            vocab_size=151936,
-            block_sizes=[block],
-            kernel_block_sizes=[block],
-            max_num_blocks_per_req=[128],
-        )
-    )
+    state = State(InputBatch(max_num_reqs=2, max_model_len=2048, vocab_size=151936))
     drafter = Drafter.load(draft, target, config.model_config)
     assert drafter.decoder.placed is not None
     drafter.allocate(256, state.requests)
@@ -145,7 +129,6 @@ def test_proposes_greedy_drafts(
             prompt_token_ids=prompt,
             mm_features=[],
             sampling_params=SamplingParams(temperature=0),
-            generator=None,
             block_ids=(tables[req_id],),
             num_computed_tokens=0,
             output_token_ids=[],
@@ -194,25 +177,13 @@ def test_stops_at_request_block_table_end(
     assert isinstance(cache, engine.decoder.cache.Spec.Paged)
     block = cache.block_size
     capacity = 2 * block
-    state = State(
-        InputBatch(
-            max_num_reqs=1,
-            max_model_len=capacity,
-            max_num_batched_tokens=32,
-            device=torch.device("cpu"),
-            vocab_size=151936,
-            block_sizes=[block],
-            kernel_block_sizes=[block],
-            max_num_blocks_per_req=[2],
-        )
-    )
-    req_id = "near-block-boundary"
+    state = State(InputBatch(max_num_reqs=1, max_model_len=capacity, vocab_size=151936))
+    req_id, prompt = "near-block-boundary", [13] * (capacity - 2)
     request = CachedRequestState(
         req_id=req_id,
-        prompt_token_ids=[13] * (capacity - 2),
+        prompt_token_ids=prompt,
         mm_features=[],
         sampling_params=SamplingParams(temperature=0),
-        generator=None,
         block_ids=(list(range(2)),),
         num_computed_tokens=0,
         output_token_ids=[],
@@ -225,13 +196,13 @@ def test_stops_at_request_block_table_end(
     state.extend(request, [13])
     proposed = drafter.propose(state.batch, [[13]], 3)[0]
     assert len(proposed) == 2, proposed
-    known = [*request.prompt_token_ids, *request.output_token_ids]
+    known = [*prompt, *request.output_token_ids]
     Reference.verify_greedy(reference, known, proposed)
 
     state.extend(request, [13])
     proposed = drafter.propose(state.batch, [[13]], 3)[0]
     assert len(proposed) == 1, proposed
-    known = [*request.prompt_token_ids, *request.output_token_ids]
+    known = [*prompt, *request.output_token_ids]
     Reference.verify_greedy(reference, known, proposed)
 
 

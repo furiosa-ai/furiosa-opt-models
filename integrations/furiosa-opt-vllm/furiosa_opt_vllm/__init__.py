@@ -1,6 +1,6 @@
 """vLLM platform registration and the refusal startup and requests raise."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import final
 
@@ -23,7 +23,7 @@ class Refused(ValueError):
 
 
 @contextmanager
-def refusing(option: str) -> Iterator[None]:
+def refusing(option: str) -> Generator[None]:
     """Refuse `option` for the reason the engine or a check states in this context."""
     try:
         yield

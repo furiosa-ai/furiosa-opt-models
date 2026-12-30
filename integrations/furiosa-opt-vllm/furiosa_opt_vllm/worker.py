@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, cast, final
 
 from typing_extensions import override
 from vllm.distributed import (
@@ -35,12 +35,13 @@ from furiosa_opt_vllm.decoder.speculative import Speculation
 from furiosa_opt_vllm.encoder.runner import Encoder
 
 if TYPE_CHECKING:
+    from torch import nn
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
     from vllm.lora.request import LoRARequest
     from vllm.tasks import SupportedTask
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
     from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 
     from furiosa_opt_vllm.decoder.lora import Adapters
@@ -75,9 +76,11 @@ class Worker(WorkerBase):
         if (chips := self.parallel_config.assigned_physical_gpu_ids) is not None:
             set_assigned_physical_gpu_ids(chips)
         set_random_seed(self.model_config.seed)
-        if self.vllm_config.kv_transfer_config is not None:
-            # A KV connector reads its rank from vLLM's process groups: this process is rank 0
-            # of 1, holding every chip's cache.
+        if (
+            self.vllm_config.kv_transfer_config is not None
+            or self.vllm_config.ec_transfer_config is not None
+        ):
+            # Connectors read their rank from vLLM's process groups: this process is rank 0 of 1.
             init_distributed_environment(1, 0, self.distributed_init_method, 0, backend="gloo")
             ensure_model_parallel_initialized(1, 1)
         if self.vllm_config.is_mm_encoder_only:
@@ -85,6 +88,7 @@ class Worker(WorkerBase):
         else:
             runner = Pooling if self.model_config.runner_type == "pooling" else Causal
         self.runner = runner(self.vllm_config)
+        self.model_runner = cast("nn.Module", cast("object", self.runner))
         # The worker half of an encoder cache connector, when the config names one.
         ensure_ec_transfer_initialized(self.vllm_config)
 
@@ -96,6 +100,7 @@ class Worker(WorkerBase):
         finally:
             ensure_ec_transfer_shutdown()
             self.runner = None
+            self.model_runner = None
 
     def get_kv_connector_handshake_metadata(
         self,
@@ -119,13 +124,14 @@ class Worker(WorkerBase):
         runner, config = self._runner(), self.model_config
         if isinstance(runner, Pooling):
             return tuple(sorted(runner.pooler.get_supported_tasks()))
-        if ModelRegistry.is_transcription_only_model(config.architectures, config):
+        info, _ = ModelRegistry.inspect_model_cls(config.architectures, config)
+        if info.supports_transcription_only:
             return ("transcription",)
         return ("generate",)
 
     @override
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return self._runner().get_kv_cache_spec()
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return self._runner().get_kv_cache_layer_configs()
 
     @override
     def get_supported_kv_cache_layouts(self) -> list[str]:
@@ -138,7 +144,7 @@ class Worker(WorkerBase):
     def reset_encoder_cache(self) -> None:
         runner = self._runner()
         if isinstance(runner, Encoder):
-            runner.transfers.clear()
+            runner.reset()
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Take the context length vLLM fits to cache memory for `--max-model-len -1`, before the
@@ -202,10 +208,6 @@ class Worker(WorkerBase):
             # raises it, since its requests lack the tokens this one failed to sample.
             self.failure = error
             raise
-
-    @override
-    def get_cache_block_size_bytes(self) -> int:
-        return sum(spec.page_size_bytes for spec in self.get_kv_cache_spec().values())
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         runner = self._runner()

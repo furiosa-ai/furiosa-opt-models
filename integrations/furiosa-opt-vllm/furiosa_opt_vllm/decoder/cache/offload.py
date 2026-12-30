@@ -17,9 +17,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import islice, pairwise
 from time import monotonic
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, cast, final
 
 from typing_extensions import override
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -37,11 +40,67 @@ if TYPE_CHECKING:
 
     import torch
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+
+@final
+class _Worker(OffloadingConnectorWorker):
+    """Worker side of `RNGDOffloadingConnector` passing `GPULoadStoreSpec` straight to `Host`."""
+
+    def __init__(
+        self,
+        spec: CPUOffloadingSpec,
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
+        host: Host,
+    ) -> None:
+        super().__init__(spec, vllm_config, kv_cache_config)
+        self.host = host
+        self.worker = cast("OffloadingWorker", cast("object", host))
+
+    @override
+    def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata) -> None:
+        if kv_connector_metadata.jobs_to_flush:
+            for job_id in kv_connector_metadata.jobs_to_flush:
+                entry = kv_connector_metadata.store_jobs.pop(job_id, None)
+                if entry is not None:
+                    assert isinstance(entry.src_spec, GPULoadStoreSpec)
+                    self._unsubmitted_store_jobs.append((job_id, entry.src_spec, entry.dst_spec))
+        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
+            assert self.host.submit_store(job_id, src_spec, dst_spec)
+        self._unsubmitted_store_jobs.clear()
+        if kv_connector_metadata.jobs_to_flush:
+            self.host.wait(kv_connector_metadata.jobs_to_flush)
+
+    @override
+    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata) -> None:
+        if not metadata.offloading_enabled:
+            assert not metadata.store_jobs and not metadata.load_jobs
+        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
+            assert self.host.submit_store(job_id, src_spec, dst_spec)
+        self._unsubmitted_store_jobs.clear()
+        sync_job_ids: set[int] = set()
+        for job_id, entry in metadata.load_jobs.items():
+            assert isinstance(entry.dst_spec, GPULoadStoreSpec)
+            self._load_jobs[job_id] = None if entry.sync else entry.req_id
+            assert self.host.submit_load(job_id, entry.src_spec, entry.dst_spec)
+            if entry.sync:
+                sync_job_ids.add(job_id)
+        if sync_job_ids:
+            self.host.wait(sync_job_ids)
 
 
 @final
 class RNGDOffloadingConnector(OffloadingConnector):
     """vLLM's offloading connector over the engine cache that `register` gives its worker side."""
+
+    @property
+    @override
+    def supports_transfer_polling(self) -> bool:
+        return False
 
     def register(self, cache: engine.decoder.Cache, device: engine.Device) -> None:
         """Move the blocks of `cache`, which lies on `device`, from now on."""
@@ -50,7 +109,10 @@ class RNGDOffloadingConnector(OffloadingConnector):
         assert isinstance(spec, CPUOffloadingSpec), "the platform admits no other offloading spec"
         if spec.num_chunks == 0:
             raise ValueError("kv_offloading_size must hold at least one chunk of cache blocks")
-        self.connector_worker.worker = Host(cache, device, spec.num_chunks, spec.blocks_per_chunk)
+        host = Host(cache, device, spec.num_chunks, spec.blocks_per_chunk)
+        self.connector_worker = _Worker(
+            spec, self.connector_worker.vllm_config, self.connector_worker.kv_cache_config, host
+        )
 
     @override
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
@@ -65,7 +127,7 @@ class RNGDOffloadingConnector(OffloadingConnector):
 
 
 @final
-class Host(OffloadingWorker):
+class Host:
     """The host tier of `cache`, which lies on `device`: `chunks` chunks of `blocks` rows of every
     layer, and the jobs that copy blocks between them."""
 
@@ -80,7 +142,6 @@ class Host(OffloadingWorker):
         self.rows = [engine.Tensor.empty(shape, "uint8") for _ in self.layers]
         self.jobs = Jobs()
 
-    @override
     def submit_store(
         self, job_id: int, src_spec: GPULoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
@@ -89,22 +150,21 @@ class Host(OffloadingWorker):
         self.jobs.submit(job_id, transfers, sum(row.nbytes for _, row in pieces))
         return True
 
-    @override
     def submit_load(self, job_id: int, src_spec: LoadStoreSpec, dst_spec: GPULoadStoreSpec) -> bool:
         pieces = self.pieces(dst_spec, src_spec)
         transfers = (self.device.to_device([(row, block)]) for block, row in pieces)
         self.jobs.submit(job_id, transfers, sum(row.nbytes for _, row in pieces))
         return True
 
-    @override
     def get_finished(self) -> list[TransferResult]:
         return self.jobs.finished()
 
-    @override
     def wait(self, job_ids: set[int]) -> None:
         self.jobs.wait(job_ids)
 
-    @override
+    def is_ready(self) -> bool:
+        return True
+
     def shutdown(self) -> None:
         self.jobs.shutdown()
 

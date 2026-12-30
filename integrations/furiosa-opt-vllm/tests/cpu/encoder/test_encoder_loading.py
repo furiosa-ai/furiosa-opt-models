@@ -34,4 +34,4 @@ def test_keeps_no_encoder_of_a_failed_load(monkeypatch: pytest.MonkeyPatch) -> N
     )
     with pytest.raises(RuntimeError, match="out of device memory"):
         encoder.load_model()
-    assert (encoder.vision, encoder.audio, encoder.device) == (None, None, None)
+    assert (encoder.vision, encoder.audio, encoder.npu) == (None, None, None)

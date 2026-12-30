@@ -1,12 +1,16 @@
-"""vLLM's batch of requests as its runner holds one between steps."""
+"""The host's batch of requests as the runner holds one between steps."""
+
+from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
-import torch
-from vllm import SamplingParams
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+from furiosa_opt_vllm.decoder.inputs import CachedRequestState, InputBatch, State
 
-from furiosa_opt_vllm.decoder.inputs import State
+if TYPE_CHECKING:
+    from vllm import SamplingParams
+    from vllm.config import VllmConfig
+    from vllm.config.model import LogprobsMode
 
 
 def admitted(
@@ -18,7 +22,6 @@ def admitted(
         prompt_token_ids=prompt,
         mm_features=[],
         sampling_params=params,
-        generator=None if params.seed is None else torch.Generator().manual_seed(params.seed),
         block_ids=([0],),
         num_computed_tokens=len(prompt) + len(generated) if generated else 0,
         output_token_ids=list(generated),
@@ -30,33 +33,25 @@ def batch(
     drafts: Mapping[str, list[int]] | None = None,
     *,
     vocabulary: int = 8,
+    config: VllmConfig | None = None,
+    logprobs_mode: LogprobsMode | None = None,
 ) -> InputBatch:
-    """vLLM's batch of `requests` in order, each with the `drafts` vLLM schedules for it."""
+    """The batch of `requests` in order, each with the `drafts` vLLM schedules for it."""
     batch = InputBatch(
         max_num_reqs=max(len(requests), 2),
         max_model_len=16,
-        max_num_batched_tokens=8,
-        device=torch.device("cpu"),
         vocab_size=vocabulary,
-        block_sizes=[4],
-        kernel_block_sizes=[4],
-        max_num_blocks_per_req=[4],
-        num_spec_tokens=2,
-        logitsprocs_need_output_token_ids=True,
+        vllm_config=config,
+        logprobs_mode=logprobs_mode,
     )
     for request in requests:
         _ = batch.add_request(request)
         batch.update_req_spec_token_ids(request, dict(drafts or {}))
-    batch.refresh_metadata()
     return batch
 
 
 def scheduled(
-    requests: Sequence[CachedRequestState],
-    drafts: Mapping[str, list[int]] | None = None,
-    *,
-    vocabulary: int = 8,
+    requests: Sequence[CachedRequestState], drafts: Mapping[str, list[int]] | None = None
 ) -> State:
     """The host state of a step that schedules `requests` in order."""
-    live = {request.req_id: request for request in requests}
-    return State(batch(requests, drafts, vocabulary=vocabulary), live)
+    return State(batch(requests, drafts), {request.req_id: request for request in requests})

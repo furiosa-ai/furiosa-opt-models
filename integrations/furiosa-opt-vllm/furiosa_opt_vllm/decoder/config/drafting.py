@@ -23,12 +23,24 @@ SPECULATION: Final[tuple[Contract[SpeculativeConfig], ...]] = (
         lambda s: s.rejection_sample_method == "standard",
         "requires speculative_config.rejection_sample_method=standard",
     ),
-    Contract("speculative_config", lambda s: not recurrent(s.target_model_config), ROLLBACK),
-    # vLLM's suffix proposer drafts its configured count, which the schedule would shrink.
     Contract(
-        "speculative_config.num_speculative_tokens_per_batch_size",
-        lambda s: s.method != "suffix" or not s.uses_dynamic_speculative_decoding(),
-        "takes no num_speculative_tokens_per_batch_size for suffix decoding",
+        "speculative_config.enable_adaptive_verification",
+        lambda s: not s.enable_adaptive_verification,
+        "requires speculative_config.enable_adaptive_verification=false",
+    ),
+    Contract("speculative_config", lambda s: not recurrent(s.target_model_config), ROLLBACK),
+    *(
+        Contract(
+            option,
+            lambda s, option=option: not getattr(s.target_model_config, option),
+            f"does not support {option} with speculative decoding",
+        )
+        for option in ("return_sampling_mask", "enable_trace_replay")
+    ),
+    Contract(
+        "speculative_config.suffix_decoding_corpus_tokens",
+        lambda s: s.suffix_decoding_corpus_tokens == type(s).suffix_decoding_corpus_tokens,
+        "takes no suffix_decoding_corpus_tokens",
     ),
 )
 
@@ -40,11 +52,6 @@ DRAFT_MODEL: Final[tuple[Contract[SpeculativeConfig], ...]] = (
         "speculative_config.draft_sample_method",
         lambda s: s.draft_sample_method == "greedy",
         "speculative_config.draft_sample_method requires greedy drafting",
-    ),
-    Contract(
-        "speculative_config.use_heterogeneous_vocab",
-        lambda s: not s.use_heterogeneous_vocab,
-        "takes no use_heterogeneous_vocab; a draft model needs the target vocabulary",
     ),
     Contract(
         "speculative_config.draft_load_config",

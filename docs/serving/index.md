@@ -134,11 +134,11 @@ Each also takes a disjoint placement for it: vLLM through `additional_config.fur
 
 [vLLM options](vllm.md#options) and [SGLang options](sglang.md#speculative-decoding) list what the draft model shares with the target.
 
-For a checkpoint with a mask token, vLLM's `"parallel_drafting": true` and SGLang's `STANDALONE` algorithm enable parallel drafting. The option pages document tokenizer, context, placement, cache sizing and batching requirements.
+For a checkpoint with a mask token, vLLM's `draft_model` method and SGLang's `STANDALONE` algorithm draft in parallel. The option pages document tokenizer, context, placement, cache sizing and batching requirements.
 
 ```bash
 vllm serve Qwen/Qwen3-1.7B \
-  --speculative-config '{"method": "draft_model", "model": "amd/PARD-Qwen3-0.6B", "num_speculative_tokens": 4, "parallel_drafting": true}'
+  --speculative-config '{"method": "draft_model", "model": "amd/PARD-Qwen3-0.6B", "num_speculative_tokens": 4}'
 ```
 
 SGLang's framework-specific algorithm name is `STANDALONE`:

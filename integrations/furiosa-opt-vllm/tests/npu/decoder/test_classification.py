@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from support import Options
     from tests.integrations.inventory import Row
     from vllm import LLM
-    from vllm.entrypoints.pooling.scoring.typing import ScoreInput
+    from vllm.entrypoints.pooling.scoring.types import ScoreInput
 
 TASK = "classification"
 PROMPTS: Final = [

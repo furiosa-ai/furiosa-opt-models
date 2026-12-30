@@ -1,3 +1,4 @@
+# pyright: reportImportCycles=false
 """Compose a framework pipeline whose architecture modules compute through engine components."""
 
 from __future__ import annotations
@@ -51,12 +52,18 @@ class Runner(DiffusionModelRunner):
         memory_pool_context_fn: Callable[..., AbstractContextManager[object]] | None = None,
         load_format: str = "default",
         custom_pipeline_name: str | None = None,
+        initialize_lora: Callable[[], None] | None = None,
     ) -> None:
         if load_format != "default" or custom_pipeline_name is not None:
             raise ValueError(
                 "a pipeline loads through the engine, without a load format or custom pipeline"
             )
-        super().load_model(memory_pool_context_fn, "custom_pipeline", f"{__name__}.build")
+        super().load_model(
+            memory_pool_context_fn,
+            "custom_pipeline",
+            f"{__name__}.build",
+            initialize_lora=initialize_lora,
+        )
         if self.od_config.cache_backend == "tea_cache":
             from furiosa_opt_vllm.diffusion.teacache import adopt
 

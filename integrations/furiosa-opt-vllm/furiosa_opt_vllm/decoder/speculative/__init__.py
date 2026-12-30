@@ -1,3 +1,4 @@
+# pyright: reportImportCycles=false
 """Speculative decoding: the method vLLM's config asks for, and the step that accepts a draft prefix
 as vLLM's rejection does and proposes the next drafts.
 
@@ -8,17 +9,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from importlib.util import find_spec
 from itertools import accumulate
-from typing import TYPE_CHECKING, Literal, TypeAlias, assert_never
+from typing import TYPE_CHECKING, Literal, TypeAlias, assert_never, cast
 
 import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.sample.rejection_sampler import RejectionSampler
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
-from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
+from vllm.v1.worker.cpu.gumbel import gumbel_sample
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, refusing
@@ -26,20 +24,25 @@ from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.config import CACHE_DTYPES, Section
 from furiosa_opt_vllm.decoder.config import shared
 from furiosa_opt_vllm.decoder.inputs import Token
+from furiosa_opt_vllm.decoder.sampling import build_logprobs, process_logits
 from furiosa_opt_vllm.decoder.speculative.draft import mask_token
-from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
+from furiosa_opt_vllm.decoder.speculative.drafter import (
+    Drafter,
+    NgramProposer,
+    SuffixDecodingProposer,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Sequence
 
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
     from vllm.v1.outputs import LogprobsLists
-    from vllm.v1.worker.gpu_input_batch import InputBatch
 
     from furiosa_opt_vllm.config import Placement
     from furiosa_opt_vllm.decoder.config import Options
+    from furiosa_opt_vllm.decoder.inputs import InputBatch
 
-    # vLLM's ngram or suffix proposer, or a draft model.
+    # The ngram or suffix proposer, or a draft model.
     Speculative: TypeAlias = "Literal[Method.NGRAM, Method.SUFFIX] | Draft"
     Proposer: TypeAlias = NgramProposer | SuffixDecodingProposer | Drafter
 
@@ -51,7 +54,13 @@ def speculative(config: VllmConfig) -> Speculative | None:
     if settings is None:
         return None
     match method := Method.parse(settings.method):
-        case Method.NGRAM | Method.SUFFIX:
+        case Method.NGRAM:
+            return method
+        case Method.SUFFIX:
+            if find_spec("arctic_inference") is None:
+                raise ImportError(
+                    "suffix decoding requires arctic-inference (install furiosa-opt-vllm[suffix])"
+                )
             return method
         case Method.MODEL:
             return Draft.parse(config, settings)
@@ -61,18 +70,11 @@ def speculative(config: VllmConfig) -> Speculative | None:
 
 @dataclass(slots=True)
 class Speculation:
-    """vLLM's rejection of the scheduled drafts, beside the `proposer` of the next ones."""
+    """The rejection of the scheduled drafts, beside the `proposer` of the next ones."""
 
-    rejection: RejectionSampler
     proposer: Proposer
     # The drafts proposed after the last sampled step, until vLLM takes them.
     drafts: DraftTokenIds | None = None
-
-    @classmethod
-    def over(cls, proposer: Proposer, config: VllmConfig) -> Speculation:
-        """Rejection as `config` samples, of what `proposer` drafts."""
-        model = config.model_config
-        return cls(RejectionSampler(Sampler(model.logprobs_mode, model.use_fp64_gumbel)), proposer)
 
     @property
     def drafter(self) -> Drafter | None:
@@ -86,8 +88,8 @@ class Speculation:
         draft vLLM's `batch` holds for it and one more."""
         host = Token.read(tokens, device)
         return {
-            req_id: accepted(host[req_id], batch.spec_token_ids[index])
-            for index, req_id in enumerate(batch.req_ids)
+            req_id: accepted(host[req_id], batch.spec_token_ids[batch.req_id_to_index[req_id]])
+            for req_id in batch.req_ids
             if req_id in host
         }
 
@@ -95,47 +97,103 @@ class Speculation:
         self, logits: torch.Tensor, rows: Sequence[int], batch: InputBatch
     ) -> tuple[list[list[int]], LogprobsLists | None]:
         """Each request's tokens and their logprobs from its `rows` consecutive rows of
-        `logits`, in batch order: one row per draft vLLM's batch holds for it, then one more."""
-
-        def int32(values: Iterable[int]) -> torch.Tensor:
-            return torch.tensor(list(values), dtype=torch.int32)
-
-        # vLLM keeps more draft lists than the batch has requests.
-        drafts = batch.spec_token_ids[: len(rows)]
-        counts = [len(tokens) for tokens in drafts]
-        if list(rows) != [count + 1 for count in counts]:
+        `logits`, in batch order: one row per draft vLLM's batch holds for it, then one more. Keeps
+        its accepted draft prefix and draws the recovery or bonus token after it."""
+        drafts_all = [batch.spec_token_ids[batch.req_id_to_index[rid]] for rid in batch.req_ids]
+        if any(count != len(tokens) + 1 for count, tokens in zip(rows, drafts_all, strict=True)):
             raise RuntimeError("a request's sampled rows must number one more than its drafts")
-        ends = list(accumulate(rows))
-        bonus = [end - 1 for end in ends]
-        metadata = SpecDecodeMetadata(
-            draft_token_ids=int32(token for tokens in drafts for token in tokens),
-            num_draft_tokens=counts,
-            cu_num_draft_tokens=int32(accumulate(counts)),
-            cu_num_sampled_tokens=int32(ends),
-            target_logits_indices=int32(
-                index
-                for last, count in zip(bonus, counts, strict=True)
-                for index in range(last - count, last)
-            ),
-            bonus_logits_indices=int32(bonus),
-            logits_indices=torch.arange(ends[-1], dtype=torch.int32),
+        ctx = batch.step_context(rows)
+        processed = process_logits(batch, logits, ctx)
+        vocab = processed.shape[-1]
+        states = batch.sampler.sampling_states
+        is_greedy = states.temperature[ctx.expanded_idx] == 0.0
+        drafts_flat = torch.tensor(
+            [tok for tokens in drafts_all for tok in (*tokens, -1)], dtype=torch.int64
         )
-        result = self.rejection.forward(metadata, None, logits, batch.sampling_metadata)
-        return RejectionSampler.parse_output(
-            result.sampled_token_ids, batch.vocab_size, logprobs_tensors=result.logprobs_tensors
+        valid = (drafts_flat >= 0) & (drafts_flat < vocab)
+        safe = drafts_flat.clamp(0, vocab - 1)
+        probs = processed.softmax(dim=-1, dtype=torch.float32)
+        draft_probs = torch.where(valid, probs.gather(-1, safe.unsqueeze(-1)).squeeze(-1), 0.0)
+        mask = (~is_greedy) & valid & (draft_probs < 1.0)
+        recovery = processed.clone() if bool(mask.any()) else processed
+        if bool(mask.any()):
+            recovery[mask, safe[mask]] = -torch.inf
+        recovered = gumbel_sample(
+            recovery,
+            ctx.expanded_idx,
+            states.temperature,
+            states.seeds,
+            ctx.pos,
+            apply_temperature=False,
+            is_drafting=False,
+            use_fp64=batch.sampler.use_fp64_gumbel,
         )
+        uniform = torch.zeros(len(drafts_flat), dtype=torch.float32)
+        stochastic = (~is_greedy) & valid
+        if bool(stochastic.any()):
+            unseeded: list[int] = []
+            for row in cast("list[int]", stochastic.nonzero().flatten().tolist()):
+                slot = int(ctx.expanded_idx[row])
+                if states.seeds_set[slot]:
+                    seed = (int(states.seeds_np[slot]) ^ (int(ctx.pos[row]) * 0x9E3779B9)) & (
+                        (1 << 63) - 1
+                    )
+                    uniform[row] = float(
+                        torch.rand((), generator=torch.Generator().manual_seed(seed))
+                    )
+                else:
+                    unseeded.append(row)
+            if unseeded:
+                uniform[unseeded] = torch.rand(len(unseeded), dtype=torch.float32)
+        accept_row = torch.where(
+            is_greedy, recovered == drafts_flat, valid & (uniform < draft_probs)
+        )
+        starts = [0, *accumulate(rows)]
+        sampled = [
+            [*tokens[:kept], int(recovered[start + kept])]
+            for start, tokens in zip(starts[:-1], drafts_all, strict=True)
+            for kept in (
+                next(
+                    (k for k in range(len(tokens)) if not bool(accept_row[start + k])), len(tokens)
+                ),
+            )
+        ]
+        cu_gen = [0, *accumulate(map(len, sampled))]
+        kept_rows = torch.tensor(
+            [
+                r
+                for s, seq in zip(starts[:-1], sampled, strict=True)
+                for r in range(s, s + len(seq))
+            ],
+            dtype=torch.int64,
+        )
+        kept_tokens = torch.tensor([t for seq in sampled for t in seq], dtype=torch.int64)
+        logprobs = build_logprobs(
+            batch,
+            logits.index_select(0, kept_rows),
+            processed.index_select(0, kept_rows),
+            kept_tokens,
+            ctx,
+            expanded_idx=ctx.expanded_idx.index_select(0, kept_rows),
+            cu_num_logits=cu_gen,
+        )
+        return sampled, logprobs
+
+    def retire(self, req_id: str) -> None:
+        """Forget what a draft model's cache or the suffix tree holds of the live `req_id`."""
+        match self.proposer:
+            case NgramProposer():
+                pass
+            case SuffixDecodingProposer() | Drafter():
+                self.proposer.retire(req_id)
+            case _:
+                assert_never(self.proposer)
 
     def propose(self, batch: InputBatch, sampled: list[list[int]], count: int) -> None:
         """Draft up to `count` tokens after each request's `sampled` tokens, in batch order, from
         vLLM's batch rows, which hold the sampled tokens."""
         match self.proposer:
-            case NgramProposer():
-                drafts = self.proposer.propose(
-                    count, sampled, batch.num_tokens_no_spec, batch.token_ids_cpu
-                )
-            # Suffix decoding keys its cache by request ID: a request missing from the batch ends,
-            # and its response stays to draft for later requests.
-            case SuffixDecodingProposer():
+            case NgramProposer() | SuffixDecodingProposer():
                 drafts = self.proposer.propose(count, batch, sampled)
             case Drafter():
                 drafts = self.proposer.propose(batch, sampled, count)
@@ -168,14 +226,14 @@ class Draft:
     max_model_len: int
     # Disjoint draft cache fraction; a colocated draft uses the target's resolved block budget.
     memory_utilization: float
-    # Under parallel drafting, the token the draft model reads at each draft position after the
-    # first; `None` drafts each position from the draft before it.
+    # The token a parallel draft model reads at each draft position after the first; `None` drafts
+    # each position from the draft before it.
     mask: int | None
 
     @classmethod
     def parse(cls, config: VllmConfig, settings: SpeculativeConfig) -> Draft:
         """The draft model of the admitted `config`'s speculative `settings`, whose load config and
-        cache dtype default to the target's; refuses parallel drafting without a mask token, and a
+        cache dtype default to the target's; refuses a mask token outside its vocabulary, and a
         checkpoint the engine cannot load."""
         drafter, load = settings.draft_model_config, get_draft_load_config(config)
         draft = cls(
@@ -185,8 +243,9 @@ class Draft:
             download_dir=load.download_dir,
             cache_dtype=CACHE_DTYPES[settings.kv_cache_dtype or config.cache_config.cache_dtype],
             max_model_len=config.model_config.max_model_len,
-            memory_utilization=config.cache_config.gpu_memory_utilization,
-            mask=cls.parallel_mask(drafter) if settings.parallel_drafting else None,
+            memory_utilization=config.cache_config.resolved_gpu_memory_utilization,
+            # vLLM refuses `true` for a draft model, whose checkpoint decides unless it is false.
+            mask=None if settings.parallel_drafting is False else cls.parallel_mask(drafter),
         )
         with refusing("speculative_config.model"):
             _ = engine.CausalLM(draft.source.config(), **draft.options)
@@ -203,22 +262,20 @@ class Draft:
         return shared(self.parallel, self.cache_dtype)
 
     @staticmethod
-    def parallel_mask(model: ModelConfig) -> int:
-        """The mask token `model` reads at the positions it drafts in parallel. The engine reads no
-        token ID, so one past the vocabulary would read other memory."""
-        vocabulary, reason = model.get_vocab_size(), "the config names none"
+    def parallel_mask(model: ModelConfig) -> int | None:
+        """The mask token `model` reads at the positions it drafts in parallel, none if its config
+        names none. The engine reads no token ID, so one past the vocabulary would read other
+        memory."""
+        vocabulary = model.get_vocab_size()
         try:
-            mask = mask_token(model.hf_config.to_dict(), vocabulary)
+            return mask_token(model.hf_config.to_dict(), vocabulary)
         except ValueError as error:
-            mask, reason = None, str(error)
-        if mask is None:
             raise Refused(
-                "speculative_config.parallel_drafting",
+                "speculative_config.model",
                 "requires a draft config whose mask token (dflash_config.mask_token_id, "
                 + "mask_token_id, dspark_noise_token_id, pard_token or ptd_token_id) lies in "
-                + f"the draft vocabulary of {vocabulary} tokens: {reason}",
-            )
-        return mask
+                + f"the draft vocabulary of {vocabulary} tokens: {error}",
+            ) from None
 
 
 class Method(StrEnum):
