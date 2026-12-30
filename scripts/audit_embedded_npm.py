@@ -10,8 +10,6 @@ import tomllib
 from collections.abc import Callable
 from pathlib import PurePosixPath
 
-from audit_python_license_metadata import ROOT, expression_is_allowed, normalized
-
 
 def npm_license_expression(manifest: dict) -> str | None:
     """Read current or legacy npm license metadata without guessing unknown forms."""
@@ -111,6 +109,8 @@ def audit_npm_payload(
     is_license_material_name: Callable[[str], bool],
 ) -> tuple[list[dict], list[tuple[str, str, str, str]]]:
     """Audit named npm components embedded in the development Node.js wheel."""
+    from audit_python_license_metadata import ROOT, expression_is_allowed, normalized
+
     node_distributions = [
         distribution
         for distribution in installed_distributions
