@@ -4,19 +4,19 @@
 
 ## Shared signals
 
-`furiosa_opt_models::telemetry::replica_load` owns the shared load meanings and canonical metric names. The opt-serve exporter emits these contract series; vLLM and SGLang retain their native metric names, which adapters map to the same load concepts.
+`furiosa_opt_serve::telemetry::replica_load` owns opt-serve's load meanings and canonical metric names. vLLM and SGLang retain their native metric names, which llm-d adapters map to the same load concepts.
 
 The canonical series follow Prometheus naming guidance ([metric names and labels](https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels), [naming practices](https://prometheus.io/docs/practices/naming/)):
 
-- The shared names use the `furiosa_opt_models` contract prefix and underscore-separated components.
+- The opt-serve names use the `furiosa_opt_serve` prefix and underscore-separated components.
 - Colons are reserved for recording rules, so vLLM's native colon names stay at the adapter boundary instead of becoming names for this contract.
 
 | Signal | `opt-serve` | vLLM | SGLang |
 | --- | --- | --- | --- |
-| Queued requests | `furiosa_opt_models_replica_queued_requests` | `vllm:num_requests_waiting` | `sglang:num_queue_reqs` on `/metrics`; `sglang_num_waiting_reqs` on `/v1/loads` |
-| Running requests | `furiosa_opt_models_replica_running_requests` | `vllm:num_requests_running` | `sglang:num_running_reqs` on `/metrics`; `sglang_num_running_reqs` on `/v1/loads` |
-| Reserved tokens | `furiosa_opt_models_replica_reserved_tokens` | No gauge; KV events are a separate signal | No native reserved-token gauge |
-| KV-cache utilization | `furiosa_opt_models_kv_cache_usage_ratio` | `vllm:kv_cache_usage_perc` | `sglang:token_usage` on `/metrics`; `sglang_token_usage` on `/v1/loads` |
+| Queued requests | `furiosa_opt_serve_replica_queued_requests` | `vllm:num_requests_waiting` | `sglang:num_queue_reqs` on `/metrics`; `sglang_num_waiting_reqs` on `/v1/loads` |
+| Running requests | `furiosa_opt_serve_replica_running_requests` | `vllm:num_requests_running` | `sglang:num_running_reqs` on `/metrics`; `sglang_num_running_reqs` on `/v1/loads` |
+| Reserved tokens | `furiosa_opt_serve_replica_reserved_tokens` | No gauge; KV events are a separate signal | No native reserved-token gauge |
+| KV-cache utilization | `furiosa_opt_serve_kv_cache_usage_ratio` | `vllm:kv_cache_usage_perc` | `sglang:token_usage` on `/metrics`; `sglang_token_usage` on `/v1/loads` |
 
 The `opt-serve` gauges aggregate as follows:
 
@@ -49,12 +49,12 @@ plugins:
     parameters:
       engineConfigs:
         - name: furiosa-opt-serve
-          queuedRequestsSpec: furiosa_opt_models_replica_queued_requests
-          runningRequestsSpec: furiosa_opt_models_replica_running_requests
-          kvUsageSpec: furiosa_opt_models_kv_cache_usage_ratio
+          queuedRequestsSpec: furiosa_opt_serve_replica_queued_requests
+          runningRequestsSpec: furiosa_opt_serve_replica_running_requests
+          kvUsageSpec: furiosa_opt_serve_kv_cache_usage_ratio
           customMetrics:
             - attributeKey: opt_serve.reserved_tokens
-              metricSpec: furiosa_opt_models_replica_reserved_tokens
+              metricSpec: furiosa_opt_serve_replica_reserved_tokens
               aggregation: sum
   - type: inflight-load-producer
     name: backend-token-load
@@ -100,7 +100,7 @@ The included static resolver is suitable for fixed replica sets. Autoscaled depl
 
 Use the Ray routing path that matches each frontend:
 
-- `opt-serve` can use `furiosa-opt-serve-ray` to route from shared `furiosa_opt_models_*` metrics, including reserved-token load.
+- `opt-serve` can use `furiosa-opt-serve-ray` to route from its `furiosa_opt_serve_*` metrics, including reserved-token load.
 - vLLM can use Ray's built-in queue and prompt-prefix routing. Current Ray upstream also has the vLLM event-based `KVAwareRouter` for block-aware routing.
 - SGLang can use Ray's built-in queue and prompt-prefix routing with its `SGLangServer` engine integration; Ray documents community SGLang support as early development.
 

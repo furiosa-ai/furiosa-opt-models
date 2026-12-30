@@ -558,7 +558,6 @@ def test_every_integration_test_file_lives_under_known_root() -> None:
         Path("furiosa-opt-vllm/tests/npu"),
         Path("furiosa-opt-sglang/tests/cpu"),
         Path("furiosa-opt-sglang/tests/npu"),
-        Path("furiosa-opt-serve-ray/tests"),
     )
     stray = [
         rel.as_posix()

@@ -301,13 +301,13 @@ jobs:
 
           uv build crates/furiosa-opt-python --wheel --out-dir products
 
-      - name: Build and verify plugin wheels
+      - name: Build and verify framework and opt-serve routing wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
-          uv build integrations/furiosa-opt-ray --wheel --force-pep517 --out-dir products
+          uv build crates/furiosa-opt-serve/python --wheel --force-pep517 --out-dir products
 
-          for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang furiosa_opt_ray; do
+          for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang furiosa_opt_serve_ray; do
             test -s products/"$pkg"-*.whl
           done
 
@@ -318,7 +318,7 @@ jobs:
           uv pip install --no-deps products/*.whl
 
           python -m mypy.stubtest furiosa_opt_models
-          python -m pytest integrations/furiosa-opt-ray/tests
+          python -m pytest crates/furiosa-opt-serve/python/tests
 
       - name: Save kernels
         if: ${{ !cancelled() && steps.restore.outcome == 'success' }}

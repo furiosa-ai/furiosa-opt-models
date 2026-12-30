@@ -3,12 +3,30 @@
 from __future__ import annotations
 
 import math
+import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass
+from importlib.resources import files
 
 from prometheus_client.parser import text_string_to_metric_families
 
-from furiosa_opt_models.telemetry import replica_load_metric_names
+
+_METRIC_NAMES = tomllib.loads(
+    files("furiosa_opt_serve_ray").joinpath("replica_load_metrics.toml").read_text()
+)
+
+
+def _metric_name(name: str) -> str:
+    value = _METRIC_NAMES.get(name)
+    if not isinstance(value, str):
+        raise RuntimeError(f"missing string metric name {name!r}")
+    return value
+
+
+REPLICA_QUEUED_REQUESTS_METRIC = _metric_name("REPLICA_QUEUED_REQUESTS_METRIC")
+REPLICA_RUNNING_REQUESTS_METRIC = _metric_name("REPLICA_RUNNING_REQUESTS_METRIC")
+REPLICA_RESERVED_TOKENS_METRIC = _metric_name("REPLICA_RESERVED_TOKENS_METRIC")
+KV_CACHE_USAGE_RATIO_METRIC = _metric_name("KV_CACHE_USAGE_RATIO_METRIC")
 
 
 @dataclass(frozen=True)
@@ -19,14 +37,6 @@ class ReplicaMetrics:
     running_requests: int
     reserved_tokens: int | None
     kv_cache_usage_ratio: float
-
-
-(
-    REPLICA_QUEUED_REQUESTS_METRIC,
-    REPLICA_RUNNING_REQUESTS_METRIC,
-    REPLICA_RESERVED_TOKENS_METRIC,
-    KV_CACHE_USAGE_RATIO_METRIC,
-) = replica_load_metric_names()
 
 
 def _metric_values(exposition: str, *, model: str | None) -> dict[str, list[float]]:

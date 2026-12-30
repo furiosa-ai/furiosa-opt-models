@@ -55,5 +55,8 @@ furiosa-opt-kernels = { path = "../furiosa-opt-kernels", version = "0.1.0", feat
 tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
+[build-dependencies]
+toml = "0.8"
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(backend, values("npu"))'] }

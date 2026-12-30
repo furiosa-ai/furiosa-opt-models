@@ -1,12 +1,12 @@
 //! Recorder ownership and task observations shared by transports, service, and workers.
 
 use crate::ServeError;
-use furiosa_opt_models::telemetry::replica_load::{
-    KV_CACHE_BLOCKS_CAPACITY_HELP, KV_CACHE_BLOCKS_CAPACITY_METRIC,
-    KV_CACHE_BLOCKS_RESIDENT_HELP, KV_CACHE_BLOCKS_RESIDENT_METRIC, KV_CACHE_USAGE_RATIO_HELP,
-    KV_CACHE_USAGE_RATIO_METRIC, REPLICA_QUEUED_REQUESTS_HELP, REPLICA_QUEUED_REQUESTS_METRIC,
-    REPLICA_RESERVED_TOKENS_HELP, REPLICA_RESERVED_TOKENS_METRIC, REPLICA_RUNNING_REQUESTS_HELP,
-    REPLICA_RUNNING_REQUESTS_METRIC, ReplicaLoad,
+use crate::telemetry::replica_load::{
+    KV_CACHE_BLOCKS_CAPACITY_HELP, KV_CACHE_BLOCKS_CAPACITY_METRIC, KV_CACHE_BLOCKS_RESIDENT_HELP,
+    KV_CACHE_BLOCKS_RESIDENT_METRIC, KV_CACHE_USAGE_RATIO_HELP, KV_CACHE_USAGE_RATIO_METRIC,
+    REPLICA_QUEUED_REQUESTS_HELP, REPLICA_QUEUED_REQUESTS_METRIC, REPLICA_RESERVED_TOKENS_HELP,
+    REPLICA_RESERVED_TOKENS_METRIC, REPLICA_RUNNING_REQUESTS_HELP, REPLICA_RUNNING_REQUESTS_METRIC,
+    ReplicaLoad,
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use std::{
@@ -87,18 +87,12 @@ pub(crate) fn prometheus_handle() -> Result<PrometheusHandle, ServeError> {
             let handle = PrometheusBuilder::new()
                 .install_recorder()
                 .map_err(|error| error.to_string())?;
-            metrics::describe_gauge!(
-                REPLICA_QUEUED_REQUESTS_METRIC,
-                REPLICA_QUEUED_REQUESTS_HELP
-            );
+            metrics::describe_gauge!(REPLICA_QUEUED_REQUESTS_METRIC, REPLICA_QUEUED_REQUESTS_HELP);
             metrics::describe_gauge!(
                 REPLICA_RUNNING_REQUESTS_METRIC,
                 REPLICA_RUNNING_REQUESTS_HELP
             );
-            metrics::describe_gauge!(
-                REPLICA_RESERVED_TOKENS_METRIC,
-                REPLICA_RESERVED_TOKENS_HELP
-            );
+            metrics::describe_gauge!(REPLICA_RESERVED_TOKENS_METRIC, REPLICA_RESERVED_TOKENS_HELP);
             metrics::describe_gauge!(
                 KV_CACHE_BLOCKS_CAPACITY_METRIC,
                 KV_CACHE_BLOCKS_CAPACITY_HELP
@@ -107,10 +101,7 @@ pub(crate) fn prometheus_handle() -> Result<PrometheusHandle, ServeError> {
                 KV_CACHE_BLOCKS_RESIDENT_METRIC,
                 KV_CACHE_BLOCKS_RESIDENT_HELP
             );
-            metrics::describe_gauge!(
-                KV_CACHE_USAGE_RATIO_METRIC,
-                KV_CACHE_USAGE_RATIO_HELP
-            );
+            metrics::describe_gauge!(KV_CACHE_USAGE_RATIO_METRIC, KV_CACHE_USAGE_RATIO_HELP);
             refresh_replica_load_metrics();
             Ok(handle)
         })

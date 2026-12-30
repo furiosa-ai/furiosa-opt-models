@@ -14,7 +14,7 @@ use prefix::{PrefixHit, PrefixIndex};
 
 use crate::ServeError;
 use crate::request::MediaDigest;
-use furiosa_opt_models::telemetry::replica_load::{
+use crate::telemetry::replica_load::{
     KV_CACHE_BLOCKS_CAPACITY_METRIC, KV_CACHE_BLOCKS_RESIDENT_METRIC, KV_CACHE_USAGE_RATIO_METRIC,
     kv_cache_usage_ratio,
 };

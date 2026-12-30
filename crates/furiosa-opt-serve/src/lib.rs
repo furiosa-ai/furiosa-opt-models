@@ -24,6 +24,7 @@ mod request;
 mod scheduling;
 mod service;
 mod tasks;
+mod telemetry;
 mod topology;
 
 pub use api::http::{HttpServer, HttpServerConfig};

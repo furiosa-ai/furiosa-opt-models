@@ -32,7 +32,6 @@ use std::io::{self, ErrorKind};
 mod checkpoint;
 mod decoder_calls;
 mod models;
-mod telemetry;
 mod tensor;
 
 /// Registers the Python API.
@@ -62,7 +61,6 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodule(module, package, "host", tensor::memory::host::register)?;
     add_submodule(module, package, "device", tensor::memory::device::register)?;
     add_submodule(module, package, "checkpoint", checkpoint::register)?;
-    add_submodule(module, package, "telemetry", telemetry::register)?;
     add_submodule(module, package, "decoder_calls", decoder_calls::register)?;
     let decoder = add_submodule(module, package, "decoder", models::decoder::register)?;
     let parent = format!("{package}.decoder");

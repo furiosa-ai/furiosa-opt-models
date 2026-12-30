@@ -9,7 +9,7 @@ description = "Optional Ray Serve router for opt-serve replica telemetry"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"
-dependencies = ["furiosa-opt-models", "prometheus-client>=0.20"]
+dependencies = ["prometheus-client>=0.20"]
 
 [project.optional-dependencies]
 serve = ["ray[serve]>=2.49"]
@@ -17,6 +17,3 @@ test = ["pytest>=8,<9.2"]
 
 [tool.uv.build-backend]
 module-root = ""
-
-[tool.uv.sources]
-furiosa-opt-models = { path = "../../crates/furiosa-opt-python" }
