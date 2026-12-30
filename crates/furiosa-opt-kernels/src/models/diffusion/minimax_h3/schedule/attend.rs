@@ -83,8 +83,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             _,
         >(query.view(), self.place(tile));
         let tile = contramap::<TileHeads<Slots>, { Transport::Tdma }, (), _>(device, rows);
-        // SAFETY: `QueryGroup * QueryShare * QueryRow` rows follow in order.
-        unsafe { tile.reshape() }
+        tile.relabel()
     }
 
     /// Key span `k` of the heads of `tile`, a copy for each query slice group.
@@ -101,8 +100,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             _,
         >(key.view(), (self.place(tile).0, k % KeySpans::SIZE));
         let span = contramap::<SpanHeads<Slots, Copies>, { Transport::Tdma }, (), _>(device, span);
-        // SAFETY: slots by copies are `QueryGroup`, and a span is `KeyShare * KeyBlock` rows.
-        unsafe { span.reshape() }
+        span.relabel()
     }
 
     /// Value span `k` of the heads of `tile`, and its channels' place above eight copies of its
@@ -120,8 +118,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             _,
         >(value.view(), (k % KeySpans::SIZE, self.place(tile).0));
         let span = contramap::<SpanValues<Slots, Copies>, { Transport::Tdma }, (), _>(device, span);
-        // SAFETY: slots by copies are `QueryGroup`, and a span is `KeyShare * KeyBlock` rows.
-        let span: ValueSquares = unsafe { span.reshape() };
+        let span: ValueSquares = span.relabel();
         let mut staged = Values::new();
         let ones = staged
             .view_mut()
@@ -165,8 +162,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             ZipWith::<Means>::on(|sum, mass: &Vrf<_, _, _>| sum.div(mass)),
             (values, &mass),
         );
-        // SAFETY: `QueryRow == Row`, and a tile's slots and row groups lie in slice order.
-        let means: Dm<HeadCluster, TileSlice<Slots>, m![Row, Head]> = unsafe { means.reshape() };
+        let means: Dm<HeadCluster, TileSlice<Slots>, m![Row, Head]> = means.relabel();
         // Turned to 32 features by row, a slice's store is one run.
         let means = contramap::<
             Dm<_, _, m![Head / 32, Row, Head % 32]>,
@@ -311,8 +307,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
                 device,
                 &scored.peak,
             );
-            // SAFETY: every key slice of a query group holds the same copy.
-            let spread: PeakSpread = unsafe { spread.reshape() };
+            let spread: PeakSpread = spread.relabel();
             let factor = zip_with(
                 device,
                 ZipWith::<Peaks>::on(|peak, previous: &PeakRegister| peak.sub(previous).neg_exp()),

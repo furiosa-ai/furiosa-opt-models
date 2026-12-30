@@ -312,8 +312,7 @@ impl<'x, 's, R: AxisName>
             let place = output
                 .view_mut()
                 .tile::<m![R / Tile], 1, m![R / Tile = 1 #{!} (R / Tile), R % Tile, Text]>(at);
-            // SAFETY: a tile's rows by their place in it.
-            let place = unsafe { place.reshape::<Chip, m![1 #{!} (R / Tile), Tile, Text]>() };
+            let place = place.relabel::<Chip, m![1 #{!} (R / Tile), Tile, Text]>();
             contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), place));
         };
 
@@ -430,7 +429,6 @@ fn positions<R: AxisName>(
         .view()
         .tile::<m![R / Tile], 1, m![R / Tile = 1 # (R / Tile), R % Tile]>(at);
     contramap::<_, { Transport::Tdma }, (), _>(device, (offsets, index.view_mut()));
-    // SAFETY: a tile's rows by their place in it.
-    let index: HbmTensor<i32, Chip, m![Tile]> = unsafe { index.reshape() };
+    let index: HbmTensor<i32, Chip, m![Tile]> = index.relabel();
     flat_map::<EmbedRows, Keyed<m![Positions, Coordinates], m![Embed]>, _>(device, (table, &index))
 }

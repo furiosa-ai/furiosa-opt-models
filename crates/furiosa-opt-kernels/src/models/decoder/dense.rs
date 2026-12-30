@@ -622,8 +622,7 @@ pub(in crate::models::decoder) fn forward<
             let (q, k, v) = {
                 let key = &key;
                 let q: QProduct<C, R> = W::multiply(device, &query, &w_q);
-                // SAFETY: the projection leaves a head in the slices, and the order, the stores name.
-                let q: QStore<C, R> = unsafe { q.reshape() };
+                let q: QStore<C, R> = q.relabel();
                 let k: KvStore<C, R> = W::multiply(device, key, &w_k);
                 let v: KvStore<C, R> = W::multiply(device, key, &w_v);
                 let q = normalize::<_, _, EPSILON>(device, q, &gain_q);
@@ -656,10 +655,8 @@ pub(in crate::models::decoder) fn forward<
                 value: &v_hbm,
             };
             let (attended, w_o) = attend(device, &this, (&q_hbm, &history, work));
-            // SAFETY: a row's query heads in turn are its features.
-            let attended = unsafe {
-                attended.reshape::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>()
-            };
+            let attended =
+                attended.relabel::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>();
 
             // # Output projection
             let rows =
@@ -789,8 +786,7 @@ pub(in crate::models::decoder) fn forward<
             let (q, k, v) = {
                 let key = &key;
                 let q: QProduct<C, R> = W::multiply(device, &query, &w_q);
-                // SAFETY: the projection leaves a head in the slices, and the order, the stores name.
-                let q: QStore<C, R> = unsafe { q.reshape() };
+                let q: QStore<C, R> = q.relabel();
                 let k: KvStore<C, R> = W::multiply(device, key, &w_k);
                 let v: KvStore<C, R> = W::multiply(device, key, &w_v);
                 let q = normalize::<_, _, EPSILON>(device, q, &gain_q);
@@ -823,10 +819,8 @@ pub(in crate::models::decoder) fn forward<
                 value: &v_hbm,
             };
             let (attended, w_o) = attend(device, &this, (&q_hbm, &history, work));
-            // SAFETY: a row's query heads in turn are its features.
-            let attended = unsafe {
-                attended.reshape::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>()
-            };
+            let attended =
+                attended.relabel::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>();
 
             // # Output projection
             let rows =
@@ -974,8 +968,7 @@ pub(in crate::models::decoder) fn forward<
                 let (q, k, v) = {
                     let key = &key_trf;
                     let q: QProduct<C, Wide<C>> = W::multiply(device, &query_trf, &w_q);
-                    // SAFETY: the projection leaves a head in the slices, and the order, the stores name.
-                    let q: QStore<C, Wide<C>> = unsafe { q.reshape() };
+                    let q: QStore<C, Wide<C>> = q.relabel();
                     let k: KvStore<C, Wide<C>> = W::multiply(device, key, &w_k);
                     let v: KvStore<C, Wide<C>> = W::multiply(device, key, &w_v);
                     let q = normalize::<_, _, EPSILON>(device, q, &gain_q);
@@ -999,8 +992,7 @@ pub(in crate::models::decoder) fn forward<
             let (q, k, v) = {
                 let key = &key_trf;
                 let q: QProduct<C, Wide<C>> = W::multiply(device, &query_trf, &w_q);
-                // SAFETY: the projection leaves a head in the slices, and the order, the stores name.
-                let q: QStore<C, Wide<C>> = unsafe { q.reshape() };
+                let q: QStore<C, Wide<C>> = q.relabel();
                 let k: KvStore<C, Wide<C>> = W::multiply(device, key, &w_k);
                 let v: KvStore<C, Wide<C>> = W::multiply(device, key, &w_v);
                 let q = normalize::<_, _, EPSILON>(device, q, &gain_q);
@@ -1024,10 +1016,8 @@ pub(in crate::models::decoder) fn forward<
             let attended = PagedAttn::<C>::default()
                 .forward(device, (&cache, (&q_hbm, &k_hbm, &v_hbm), work, l));
             let w_o = early.unwrap_or_else(|| landed(device, &this));
-            // SAFETY: a row's query heads in turn are its features.
-            let attended = unsafe {
-                attended.reshape::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>()
-            };
+            let attended =
+                attended.relabel::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>();
 
             // # Output projection
             let gain = contramap::<NormGain<C, Wide<C>>, { Transport::Tdma }, (), _>(

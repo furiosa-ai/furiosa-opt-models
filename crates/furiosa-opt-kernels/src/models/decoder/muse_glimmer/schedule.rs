@@ -314,8 +314,7 @@ fn spread<W: AxisName>(device: &mut Device, live: Live<(), Batch>, rows: &Rows<W
 #[inline]
 fn whole<Count: AxisName, W: AxisName>(device: &mut Device, rows: &Rows<W>) -> Heads<Count> {
     const { assert!(Count::SIZE * Head::SIZE == W::SIZE) };
-    // SAFETY: a row's features are its heads' in order.
-    let rows = unsafe { rows.view().reshape::<Chip, m![Batch, Count, Head]>() };
+    let rows = rows.view().relabel::<Chip, m![Batch, Count, Head]>();
     contramap::<Heads<Count>, { Transport::Tdma }, (), _>(device, rows)
 }
 
@@ -327,8 +326,7 @@ fn stored(
 ) -> HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> {
     let mut rows: HbmTensor<bf16, Chip, m![Batch, Queries, Head]> = HbmTensor::new();
     contramap::<_, { Transport::Tdma }, (), _>(device, (heads.view(), rows.view_mut()));
-    // SAFETY: the query heads of each key head are consecutive.
-    unsafe { rows.reshape() }
+    rows.relabel()
 }
 
 /// Heads over their root mean square, each rounded, then times `scale` where the norm has one.
@@ -350,12 +348,9 @@ fn normalize<Count: AxisName>(
     let epsilon = scalar::register(device, &epsilon);
     // An FP32 sum depends on its order: this one adds chunk by chunk, as a norm whose slices split a
     // head does.
-    // SAFETY: a head is its chunks in order.
-    let parts = unsafe {
-        heads
-            .view()
-            .reshape::<Chip, HeadCluster, HeadSlices<Count>, m![Batch % 8, 1, Chunks, { Channels }]>()
-    };
+    let parts = heads
+        .view()
+        .relabel::<Chip, HeadCluster, HeadSlices<Count>, m![Batch % 8, 1, Chunks, { Channels }]>();
     let chunks = reduce(
         &mut *device,
         Reduce::<
@@ -428,8 +423,7 @@ fn write(
                 .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(0),
         ),
     );
-    // SAFETY: a row's features are its heads' in order.
-    let values = unsafe { values.view().reshape::<Chip, m![Batch, KvHeads, Head]>() };
+    let values = values.view().relabel::<Chip, m![Batch, KvHeads, Head]>();
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
@@ -452,11 +446,9 @@ fn gate_heads(
     gated: &mut Rows<Width>,
 ) {
     type Attended = tile::Heads<Batch, Pass, KvHeads, Groups, Head>;
-    // SAFETY: a row's features are its heads' in order.
-    let gate = unsafe {
-        gate.view()
-            .reshape::<Chip, m![Batch, KvHeads, Groups, Head]>()
-    };
+    let gate = gate
+        .view()
+        .relabel::<Chip, m![Batch, KvHeads, Groups, Head]>();
     let gate = contramap::<Attended, { Transport::Tdma }, (), _>(
         device,
         gate.tile::<m![Batch / 16], 1, m![
@@ -473,12 +465,9 @@ fn gate_heads(
         ZipWith::<Attended, Interleave<m![1, Groups], m![Head / 8]>>::on(|pair, ()| pair.zip_mul()),
         (heads.view(), gate.view(), ()),
     );
-    // SAFETY: as the gate.
-    let gated = unsafe {
-        gated
-            .view_mut()
-            .reshape::<Chip, m![Batch, KvHeads, Groups, Head]>()
-    };
+    let gated = gated
+        .view_mut()
+        .relabel::<Chip, m![Batch, KvHeads, Groups, Head]>();
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (

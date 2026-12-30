@@ -572,8 +572,7 @@ fn forward(
                     &mut attended,
                 ),
             );
-            // SAFETY: a row's query heads in turn are its features.
-            let attended = unsafe { attended.reshape::<Chip, m![{ Symbol<Reach> }, QWidth]>() };
+            let attended = attended.relabel::<Chip, m![{ Symbol<Reach> }, QWidth]>();
 
             // # Output projection
             let rows =
@@ -758,8 +757,7 @@ fn forward(
                     &mut attended,
                 ),
             );
-            // SAFETY: a row's query heads in turn are its features.
-            let attended = unsafe { attended.reshape::<Chip, m![{ Symbol<Reach> }, QWidth]>() };
+            let attended = attended.relabel::<Chip, m![{ Symbol<Reach> }, QWidth]>();
 
             // # Output projection
             let rows =
@@ -979,8 +977,7 @@ fn forward(
             cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
             let attended =
                 PagedAttn::default().forward(device, (&cache, (&q_hbm, &k_hbm, &v_hbm), work, l));
-            // SAFETY: a row's query heads in turn are its features.
-            let attended = unsafe { attended.reshape::<Chip, m![{ Symbol<Reach> }, QWidth]>() };
+            let attended = attended.relabel::<Chip, m![{ Symbol<Reach> }, QWidth]>();
 
             // # Output projection
             let gain = contramap::<NormGain<Wide>, { Transport::Tdma }, (), _>(
@@ -1339,8 +1336,7 @@ fn land_factors(device: &mut Device, stack: &BlockScaled<(Depth<DEPTH>, Dram)>) 
     land(Kind::Gate, &stack.mlp.gate_proj.extra.0);
     land(Kind::Up, &stack.mlp.up_proj.extra.0);
     land(Kind::Down, &stack.mlp.down_proj.extra.0);
-    // SAFETY: a kind's layers in turn are its entries.
-    unsafe { held.reshape() }
+    held.relabel()
 }
 
 /// The weights of a layer's query, key and value projections.
@@ -1433,12 +1429,11 @@ where
     E: M,
     B: M,
 {
-    // SAFETY: the contraction's names of a slice's weights follow the stored order.
     let (codes, scales) = {
         let (codes, scales) = (weights.codes.view(), weights.scales.view());
         (
-            unsafe { codes.reshape::<Chip, m![{ C }, { S }, { T }, { E }]>() },
-            unsafe { scales.reshape::<Chip, m![{ C }, { S }, { T }, { B }]>() },
+            codes.relabel::<Chip, m![{ C }, { S }, { T }, { E }]>(),
+            scales.relabel::<Chip, m![{ C }, { S }, { T }, { B }]>(),
         )
     };
     Staged {
@@ -1459,7 +1454,6 @@ fn factor<C: M, S: M>(
     factors: &Factors,
     entry: usize,
 ) -> DmTensorView<'_, f32, Chip, C, S, m![Entry = 1 # Entry, 1 # 8]> {
-    // SAFETY: every slice holds every scale.
-    let factors = unsafe { factors.view().reshape::<Chip, C, S, m![Entry, 1 # 8]>() };
+    let factors = factors.view().relabel::<Chip, C, S, m![Entry, 1 # 8]>();
     factors.tile::<m![Entry], 1, m![Entry = 1 # Entry, 1 # 8]>(entry)
 }

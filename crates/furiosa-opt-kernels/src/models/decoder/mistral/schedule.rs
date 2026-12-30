@@ -166,12 +166,9 @@ impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Scheduled<ForCausalLM> 
             let head = model.lm_head.to_dm(device);
             let chosen = head.forward(device, &rows);
             let chosen = Store.forward(device, &chosen);
-            // SAFETY: the destination's window supplies the outer offset of the window's rows.
-            let chosen = unsafe {
-                chosen
-                    .view()
-                    .reshape::<Chips, m![MaxRows % ({ Symbol<Window> })]>()
-            };
+            let chosen = chosen
+                .view()
+                .relabel::<Chips, m![MaxRows % ({ Symbol<Window> })]>();
             let window = tokens
                 .view_mut()
                 .tile::<m![MaxRows / ({ Symbol<Window> })], 1, m![
@@ -1028,11 +1025,9 @@ fn encode_all<T: TileSpec>(
     gain: &WideGainHbm,
     inv: &HbmTensor<f32, Chips, ScaleScalar>,
 ) -> (RowsAllDm<bf16, Wide>, RowsAllDm<f8e4m3, Wide>) {
-    // SAFETY: fill `f`'s row `r` is row `256 * f + r`, at the same place in both layouts.
-    let rows: NormDmT<bf16, T> = unsafe { all.reshape() };
+    let rows: NormDmT<bf16, T> = all.relabel();
     let coded = rms_norm_encode::<T>(device, &rows, gain, inv);
-    // SAFETY: inverse of the naming above.
-    (unsafe { rows.reshape() }, unsafe { coded.reshape() })
+    (rows.relabel(), coded.relabel())
 }
 
 /// A launch's queries by the key-value head they read.
@@ -1042,7 +1037,7 @@ fn by_head(
     // SAFETY: a key-value head's groups are consecutive query heads, which the caller only reads.
     unsafe {
         rows.view()
-            .reshape::<Chips, m![MaxRows, { Symbol<LocalKvHeads> }, Groups, Head]>()
+            .relabel::<Chips, m![MaxRows, { Symbol<LocalKvHeads> }, Groups, Head]>()
             .alias()
     }
 }
@@ -1052,7 +1047,7 @@ fn first_fill(rows: &QHbm<MaxRows>) -> QHbm<Wide> {
     // SAFETY: a fill is 256 consecutive rows, which the caller only reads.
     unsafe {
         rows.view()
-            .reshape::<Chips, m![Fills, Wide, LocalQHeads, Head]>()
+            .relabel::<Chips, m![Fills, Wide, LocalQHeads, Head]>()
             .tile::<m![Fills], 1, m![Fills = 1 # Fills, Wide, LocalQHeads, Head]>(0)
             .alias()
     }
@@ -1171,8 +1166,7 @@ fn land_hidden<C: M, B: M>(
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, (from, into));
         }
     }
-    // SAFETY: `Hidden / 80` is the chip's half, then the part within it.
-    unsafe { out.reshape() }
+    out.relabel()
 }
 
 #[inline]
@@ -2121,8 +2115,7 @@ fn lookup<Table: AxisName>(
         MaxRows % ({ T })
     ]>(at);
     contramap::<_, { Transport::Tdma }, (), _>(device, (named, window.view_mut()));
-    // SAFETY: a window's rows are whole packets of eight.
-    let window = unsafe { window.reshape() };
+    let window = window.relabel();
     let rows = Embedding::<Table, LocalHidden, Chips, _> {
         weight: table,
         features: PhantomData,

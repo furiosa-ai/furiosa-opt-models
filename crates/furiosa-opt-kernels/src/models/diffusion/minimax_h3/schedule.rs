@@ -126,29 +126,22 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             );
 
             // Spread over the row groups of the tiles that hold text or audio, and of a video tile.
-            // SAFETY: `ModRows` is four copies a timestep, and `FullMod == Modality * ModChunks *
-            // Width`.
-            let of_runs = unsafe {
-                mods.view().reshape::<Chip, m![
-                    1,
-                    ModRows / GroupRun,
-                    GroupTile % GroupRun,
-                    Modality,
-                    ModChunks,
-                    Width
-                ]>()
-            };
-            // SAFETY: as above, a group at a time.
-            let of_groups = unsafe {
-                mods.view().reshape::<Chip, m![
-                    1,
-                    ModRows / GroupOne,
-                    GroupTile % GroupOne,
-                    Modality,
-                    ModChunks,
-                    Width
-                ]>()
-            };
+            let of_runs = mods.view().relabel::<Chip, m![
+                1,
+                ModRows / GroupRun,
+                GroupTile % GroupRun,
+                Modality,
+                ModChunks,
+                Width
+            ]>();
+            let of_groups = mods.view().relabel::<Chip, m![
+                1,
+                ModRows / GroupOne,
+                GroupTile % GroupOne,
+                Modality,
+                ModChunks,
+                Width
+            ]>();
             let audio = text_groups.min(MAX_TEXT_GROUPS);
             let video_tile = (audio + AUDIO_GROUPS).div_ceil(GroupTile::SIZE);
             let mut tiles = ModulationTiles::new();
@@ -385,13 +378,15 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                          block: usize,
                          (query, key, _): &mut HeadStore| {
                 let part = turned.view().slice_tile::<m![QueryKey], 1, HeadsOf>(0);
-                // SAFETY: blocks of eight row groups are contiguous.
-                let into = unsafe { query.view_mut().reshape::<Chip, HeadBlocks<JoinedGroups>>() }
+                let into = query
+                    .view_mut()
+                    .relabel::<Chip, HeadBlocks<JoinedGroups>>()
                     .tile::<m![JoinedGroups / 8], 1, HeadBlock<JoinedGroups>>(block);
                 contramap::<_, { Transport::Tdma }, (), _>(device, (part, into));
                 let part = turned.view().slice_tile::<m![QueryKey], 1, HeadsOf>(1);
-                // SAFETY: as above.
-                let into = unsafe { key.view_mut().reshape::<Chip, HeadBlocks<KeyGroups>>() }
+                let into = key
+                    .view_mut()
+                    .relabel::<Chip, HeadBlocks<KeyGroups>>()
                     .tile::<m![KeyGroups / 8], 1, HeadBlock<KeyGroups>>(block);
                 contramap::<_, { Transport::Tdma }, (), _>(device, (part, into));
             };
@@ -402,12 +397,9 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                         block: usize,
                         value: &mut ValueHeads|
              -> PartHeads {
-                // SAFETY: `JointLanes == QueryKey * HeadPad * Kept` in the same order.
-                let lanes = unsafe {
-                    lanes
-                        .view()
-                        .reshape::<Chip, BlockCluster, PartSlice, m![Row % 8, Kept]>()
-                };
+                let lanes = lanes
+                    .view()
+                    .relabel::<Chip, BlockCluster, PartSlice, m![Row % 8, Kept]>();
                 let whole = lanes
                     .clone()
                     .tile::<m![Kept], 128, m![Row % 8, Kept = 128 # 168]>(0);
@@ -473,18 +465,15 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     .view_mut()
                     .tile::<m![KeyGroups / 8], 1, ValueBlock<m![ValueLanes / 8]>>(block)
                     .tile::<m![ValueLanes / 8], 32, ValueBlock<PairHeads>>(80);
-                // SAFETY: the next two slots are the pair, and `GroupBlock` is `KeyGroups % 8`.
-                let to = unsafe {
-                    to.reshape::<Chip, m![
-                        ValueHalf,
-                        1 #{!} 340,
-                        GroupBlock,
-                        Row / 8,
-                        [ValuePair, Head / 8] #{!} 128,
-                        Row % 8,
-                        Head % 8
-                    ]>()
-                };
+                let to = to.relabel::<Chip, m![
+                    ValueHalf,
+                    1 #{!} 340,
+                    GroupBlock,
+                    Row / 8,
+                    [ValuePair, Head / 8] #{!} 128,
+                    Row % 8,
+                    Head % 8
+                ]>();
                 contramap::<_, { Transport::Tdma }, (), _>(device, (whole, to));
 
                 heads
@@ -741,18 +730,16 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             // row maximum moves.
             let (query, mut key, mut value) = heads;
             let tiles = ChipAxis::SIZE * row_tiles;
-            // SAFETY: row tiles are contiguous.
-            let first = unsafe {
-                key.view()
-                    .reshape::<Chip, m![HeadPad, KeyGroups / GroupTile, GroupTile, Row, Head]>()
-            }
-            .tile::<m![KeyGroups / GroupTile], 1, m![
-                HeadPad,
-                KeyGroups / GroupTile = 1 # (KeyGroups / GroupTile),
-                GroupTile,
-                Row,
-                Head
-            ]>(0);
+            let first = key
+                .view()
+                .relabel::<Chip, m![HeadPad, KeyGroups / GroupTile, GroupTile, Row, Head]>()
+                .tile::<m![KeyGroups / GroupTile], 1, m![
+                    HeadPad,
+                    KeyGroups / GroupTile = 1 # (KeyGroups / GroupTile),
+                    GroupTile,
+                    Row,
+                    Head
+                ]>(0);
             let pad_key = contramap::<Strip, { Transport::Tdma }, (), _>(device, first);
             let pad_value: ValueTile = zero(device);
             for pad in
@@ -842,10 +829,9 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                             Row,
                             Head % 32
                         ]>(0);
-                    // SAFETY: `LocalAttended` is the seven heads by two clusters, and row groups
-                    // keep their order.
-                    let into = unsafe {
-                        owned.view_mut().reshape::<Chip, m![
+                    let into = owned
+                        .view_mut()
+                        .relabel::<Chip, m![
                             Source,
                             JoinedGroups % 16,
                             HeadSlot = 7,
@@ -854,16 +840,15 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                             Row,
                             Head % 32
                         ]>()
-                    }
-                    .tile::<m![Source], 1, m![
-                        Source = 1 #{!} 4,
-                        JoinedGroups % 16,
-                        HeadSlot = 7,
-                        { HeadCluster },
-                        Head / 32,
-                        Row,
-                        Head % 32
-                    ]>(peer);
+                        .tile::<m![Source], 1, m![
+                            Source = 1 #{!} 4,
+                            JoinedGroups % 16,
+                            HeadSlot = 7,
+                            { HeadCluster },
+                            Head / 32,
+                            Row,
+                            Head % 32
+                        ]>(peer);
                     contramap::<_, { Transport::Tdma }, (), _>(device, (rows, into));
                 }
                 owned
@@ -1306,8 +1291,7 @@ fn mean_square(device: &mut Device, rows: &Rows) -> RowsMean {
         ),
         rows.view(),
     );
-    // SAFETY: every slice of a row's group holds its mean.
-    unsafe { mean.reshape() }
+    mean.relabel()
 }
 
 /// The part of `source`, `[L, A, N, B, R]` in any grouping of its axes, at place `a` of axis `A`
@@ -1374,12 +1358,9 @@ fn group_tile<Groups: AxisName>(
     Chip,
     m![Groups / GroupTile = 1 # (Groups / GroupTile), GroupTile, Width / 168, Row, Width % 168],
 > {
-    // SAFETY: row tiles are contiguous.
-    unsafe {
-        rows.view()
-            .reshape::<Chip, m![Groups / GroupTile, GroupTile, Width / 168, Row, Width % 168]>()
-    }
-    .tile::<m![Groups / GroupTile], 1, _>(tile)
+    rows.view()
+        .relabel::<Chip, m![Groups / GroupTile, GroupTile, Width / 168, Row, Width % 168]>()
+        .tile::<m![Groups / GroupTile], 1, _>(tile)
 }
 
 /// Row tile `tile` of keys or values, `[Lead, KeyGroups, Rest]`, to write.
@@ -1392,11 +1373,8 @@ fn key_tile_mut<Lead: AxisName, Rest: M>(
     Chip,
     m![Lead, KeyGroups / GroupTile = 1 #{!} (KeyGroups / GroupTile), GroupTile, { Rest }],
 > {
-    // SAFETY: row tiles are contiguous.
-    unsafe {
-        heads
-            .view_mut()
-            .reshape::<Chip, m![Lead, KeyGroups / GroupTile, GroupTile, { Rest }]>()
-    }
-    .tile::<m![KeyGroups / GroupTile], 1, _>(tile)
+    heads
+        .view_mut()
+        .relabel::<Chip, m![Lead, KeyGroups / GroupTile, GroupTile, { Rest }]>()
+        .tile::<m![KeyGroups / GroupTile], 1, _>(tile)
 }

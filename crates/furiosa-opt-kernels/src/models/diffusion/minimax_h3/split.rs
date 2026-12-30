@@ -106,8 +106,7 @@ where
                 device,
                 bias.view(),
             );
-        // SAFETY: the tiles split the rows in order.
-        let sums = unsafe { sums.view().reshape::<X, Banded<R, Out>>() };
+        let sums = sums.view().relabel::<X, Banded<R, Out>>();
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
             let in_dm = contramap::<Sums<f32, Out, X>, { Transport::Tdma }, (), _>(
@@ -123,20 +122,17 @@ where
                 ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, bias| x.plain().plus(bias)),
                 (in_dm.view(), &bias),
             );
-            // SAFETY: the tiles split the rows in order; every cell keeps its address.
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     rounded.view(),
-                    unsafe { output.view_mut().reshape::<X, Banded<R, Out>>() }.tile::<m![
+                    output.view_mut().relabel::<X, Banded<R, Out>>().tile::<m![
                         { Symbol<Strips<R>> }
                     ], 1, m![
                         { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
                         Strip,
                         Out
-                    ]>(
-                        tile
-                    ),
+                    ]>(tile),
                 ),
             );
         }
@@ -205,12 +201,9 @@ where
                 device,
                 bias.view(),
             );
-        // SAFETY: a row's stacked sums are its high parts, then its low parts, and the tiles split
-        // the rows in order.
-        let sums = unsafe {
-            sums.view()
-                .reshape::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>()
-        };
+        let sums = sums
+            .view()
+            .relabel::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>();
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
             let part = |device: &mut Device, part: usize| -> Sums<Out, X> {
@@ -243,20 +236,17 @@ where
                 }),
                 (high.view(), (&low, &bias)),
             );
-            // SAFETY: the tiles split the rows in order; every cell keeps its address.
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     sum.view(),
-                    unsafe { output.view_mut().reshape::<X, Banded<R, Out>>() }.tile::<m![
+                    output.view_mut().relabel::<X, Banded<R, Out>>().tile::<m![
                         { Symbol<Strips<R>> }
                     ], 1, m![
                         { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
                         Strip,
                         Out
-                    ]>(
-                        tile
-                    ),
+                    ]>(tile),
                 ),
             );
         }
@@ -299,28 +289,25 @@ impl<In: AxisName, R: AxisName, S: M, E: M, X: M>
             (usize, usize),
         ),
     ) {
-        // SAFETY: the tiles split the rows in order; every cell keeps its address.
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 values.view(),
-                unsafe {
-                    parts
-                        .view_mut()
-                        .reshape::<X, m![{ Symbol<Strips<R>> }, Strip, Part, In]>()
-                }
-                .tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                    { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
-                    Strip,
-                    Part,
-                    In
-                ]>(at)
-                .tile::<m![Part], 1, m![
-                    { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
-                    Strip,
-                    Part = 1 #{!} 2,
-                    In
-                ]>(part),
+                parts
+                    .view_mut()
+                    .relabel::<X, m![{ Symbol<Strips<R>> }, Strip, Part, In]>()
+                    .tile::<m![{ Symbol<Strips<R>> }], 1, m![
+                        { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
+                        Strip,
+                        Part,
+                        In
+                    ]>(at)
+                    .tile::<m![Part], 1, m![
+                        { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
+                        Strip,
+                        Part = 1 #{!} 2,
+                        In
+                    ]>(part),
             ),
         );
     }
@@ -392,10 +379,11 @@ where
         // Each row's high and low parts, side by side.
         let mut parts: Rows<R, Sides<In>, X> = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            // SAFETY: the tiles split the rows in order.
             let rows = contramap::<DmTensor<f32, X, Half, Each, m![In]>, { Transport::Tdma }, (), _>(
                 device,
-                unsafe { input.view().reshape::<X, Banded<R, In>>() }
+                input
+                    .view()
+                    .relabel::<X, Banded<R, In>>()
                     .tile::<m![{ Symbol<Strips<R>> }], 1, m![
                         { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
                         Strip,
@@ -430,12 +418,9 @@ where
                 device,
                 bias.view(),
             );
-        // SAFETY: a row's stacked sums are its first sums, then its second, and the tiles split the
-        // rows in order.
-        let sums = unsafe {
-            sums.view()
-                .reshape::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>()
-        };
+        let sums = sums
+            .view()
+            .relabel::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>();
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
             let part = |device: &mut Device, part: usize| -> Wide<Out, X> {
@@ -658,12 +643,9 @@ where
                 device,
                 bias.view(),
             );
-        // SAFETY: a row's stacked sums are its first sums, then its second, and the tiles split the
-        // rows in order.
-        let sums = unsafe {
-            sums.view()
-                .reshape::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>()
-        };
+        let sums = sums
+            .view()
+            .relabel::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>();
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
             let part = |device: &mut Device, part: usize| -> Wide<Out, X> {
@@ -701,20 +683,17 @@ where
                 }),
                 (first.view(), (&second, &bias)),
             );
-            // SAFETY: the tiles split the rows in order; every cell keeps its address.
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     sum.view(),
-                    unsafe { output.view_mut().reshape::<X, Banded<R, Out>>() }.tile::<m![
+                    output.view_mut().relabel::<X, Banded<R, Out>>().tile::<m![
                         { Symbol<Strips<R>> }
                     ], 1, m![
                         { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
                         Strip,
                         Out
-                    ]>(
-                        tile
-                    ),
+                    ]>(tile),
                 ),
             );
         }
@@ -732,10 +711,11 @@ impl<In: AxisName, R: AxisName, X: M> Module<&HbmTensor<f32, X, m![R, In]>> for 
             DmTensor<D, X, Half, FeatureSlices<W>, m![Strip % 32, W % ({ C<W> })]>;
         let mut parts: Rows<R, Sides<In>, X> = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            // SAFETY: the tiles split the rows in order.
             let rows = contramap::<Values<f32, In, X>, { Transport::Tdma }, (), _>(
                 device,
-                unsafe { input.view().reshape::<X, Banded<R, In>>() }
+                input
+                    .view()
+                    .relabel::<X, Banded<R, In>>()
                     .tile::<m![{ Symbol<Strips<R>> }], 1, m![
                         { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
                         Strip,
@@ -847,19 +827,16 @@ where
             );
         let mut sinusoids: HbmTensor<f32, X, m![R, Sinusoid]> = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
-            // SAFETY: the tiles split the rows in order.
             let time =
                 contramap::<DmTensor<f32, X, Half, Each, m![1 # 8]>, { Transport::Tdma }, (), _>(
                     device,
-                    unsafe {
-                        time.view()
-                            .reshape::<X, m![{ Symbol<Strips<R>> }, Strip, 1 # 8]>()
-                    }
-                    .tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                        { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
-                        Strip,
-                        1 # 8
-                    ]>(tile),
+                    time.view()
+                        .relabel::<X, m![{ Symbol<Strips<R>> }, Strip, 1 # 8]>()
+                        .tile::<m![{ Symbol<Strips<R>> }], 1, m![
+                            { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
+                            Strip,
+                            1 # 8
+                        ]>(tile),
                 );
             let time: VrfTensor<f32, X, Half, Each, m![1 # 8]> =
                 contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -883,22 +860,19 @@ where
                         .view_mut()
                         .tile::<m![Part], 1, m![Part = 1 #{!} 2, Frequency]>(1),
                 ));
-            // SAFETY: the tiles split the rows in order; every cell keeps its address.
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     waves.view(),
-                    unsafe {
-                        sinusoids
-                            .view_mut()
-                            .reshape::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Frequency]>()
-                    }
-                    .tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                        { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
-                        Strip,
-                        Part,
-                        Frequency
-                    ]>(tile),
+                    sinusoids
+                        .view_mut()
+                        .relabel::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Frequency]>()
+                        .tile::<m![{ Symbol<Strips<R>> }], 1, m![
+                            { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
+                            Strip,
+                            Part,
+                            Frequency
+                        ]>(tile),
                 ),
             );
         }

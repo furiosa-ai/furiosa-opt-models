@@ -240,8 +240,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
     ) -> (QueryWeight<C, Self>, KeyWeight<C, Self>, KeyWeight<C, Self>) {
         let heads = &self.self_attn.qkv.projection.projection;
         let query = heads.query.weight.view();
-        // SAFETY: a query head is its group of its KV head, in the same order.
-        let query = unsafe { query.reshape::<Chip, QuerySource<C, m![{ Symbol<Hidden<C>> }]>>() };
+        let query = query.relabel::<Chip, QuerySource<C, m![{ Symbol<Hidden<C>> }]>>();
         (
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, query),
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
@@ -274,9 +273,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
     ) -> (GateWeight<C, Self>, GateWeight<C, Self>) {
         let mut term = |term: usize| -> GateWeight<C, Self> {
             let rows = self.mlp.up.affine.weight.view();
-            // SAFETY: the gate's output rows come first, then the up projection's.
-            let rows =
-                unsafe { rows.reshape::<Chip, GateUpSource<C, m![{ Symbol<Hidden<C>> }]>>() };
+            let rows = rows.relabel::<Chip, GateUpSource<C, m![{ Symbol<Hidden<C>> }]>>();
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
                 gate_up_tile::<C, _, _>(rows, term, tile),
@@ -341,24 +338,20 @@ impl<const C: Config> Stored<C> for ChannelScaled<C> {
         type Inputs<const C: Config> = m![{ Symbol<Hidden<C>> }];
         let heads = &self.self_attn.qkv.projection.projection;
         let (query, key, value) = (&heads.query.tensor, &heads.key.tensor, &heads.value.tensor);
-        // SAFETY: a query head is its group of its KV head, in the same order.
-        let query = unsafe {
+        let query = (
+            query
+                .codes
+                .view()
+                .relabel::<Chip, QuerySource<C, Inputs<C>>>(),
+            query
+                .scales
+                .view()
+                .relabel::<Chip, QuerySource<C, ScaleRow>>(),
+        );
+        let [key, value] = [key, value].map(|weight| {
             (
-                query
-                    .codes
-                    .view()
-                    .reshape::<Chip, QuerySource<C, Inputs<C>>>(),
-                query
-                    .scales
-                    .view()
-                    .reshape::<Chip, QuerySource<C, ScaleRow>>(),
-            )
-        };
-        // SAFETY: the features are the heads', in head order.
-        let [key, value] = [key, value].map(|weight| unsafe {
-            (
-                weight.codes.view().reshape::<Chip, KeySource<Inputs<C>>>(),
-                weight.scales.view().reshape::<Chip, KeySource<ScaleRow>>(),
+                weight.codes.view().relabel::<Chip, KeySource<Inputs<C>>>(),
+                weight.scales.view().relabel::<Chip, KeySource<ScaleRow>>(),
             )
         });
         (land(device, query), land(device, key), land(device, value))
@@ -390,19 +383,16 @@ impl<const C: Config> Stored<C> for ChannelScaled<C> {
     ) -> (GateWeight<C, Self>, GateWeight<C, Self>) {
         let mut term = |term: usize| -> GateWeight<C, Self> {
             let weight = &self.mlp.up.affine.weight;
-            // SAFETY: the gate's output rows come first, then the up projection's.
-            let (codes, scales) = unsafe {
-                (
-                    weight
-                        .codes
-                        .view()
-                        .reshape::<Chip, GateUpSource<C, m![{ Symbol<Hidden<C>> }]>>(),
-                    weight
-                        .scales
-                        .view()
-                        .reshape::<Chip, GateUpSource<C, ScaleRow>>(),
-                )
-            };
+            let (codes, scales) = (
+                weight
+                    .codes
+                    .view()
+                    .relabel::<Chip, GateUpSource<C, m![{ Symbol<Hidden<C>> }]>>(),
+                weight
+                    .scales
+                    .view()
+                    .relabel::<Chip, GateUpSource<C, ScaleRow>>(),
+            );
             let tiles = (
                 gate_up_tile::<C, _, _>(codes, term, tile),
                 gate_up_tile::<C, _, _>(scales, term, tile),

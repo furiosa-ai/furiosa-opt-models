@@ -153,24 +153,18 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<Gemma4ForCausalLM> {
                 _,
             >(
                 device,
-                // SAFETY: a tile is consecutive rows.
-                unsafe {
-                    normed
+                normed
                         .view()
                         .tile::<m![Batch / 32], 1, m![Batch / 32 = 1 # (Batch / 32), Batch % 32, Hidden]>(tile)
-                        .reshape::<Chip, m![1 # (Batch / 32), HeadRows, Hidden]>()
-                },
+                        .relabel::<Chip, m![1 # (Batch / 32), HeadRows, Hidden]>(),
             );
             let chosen = head.forward(&mut *device, &rows);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    // SAFETY: a tile is consecutive rows.
-                    unsafe {
-                        chosen
+                    chosen
                             .view()
-                            .reshape::<Chip, m![1 # 2], m![1 # 256], m![Batch % 32]>()
-                    },
+                            .relabel::<Chip, m![1 # 2], m![1 # 256], m![Batch % 32]>(),
                     tokens
                         .view_mut()
                         .tile::<m![Batch / 32], 1, m![Batch / 32 = 1 #{!} (Batch / 32), Batch % 32]>(tile),
@@ -354,9 +348,7 @@ where
     let Together(output) = &layer.self_attn.output;
     let landed = dense::land(device, &output.affine.weight);
     write(device, live, cache, context.slots, (&keys, &values));
-    // SAFETY: the query heads of each key head are consecutive.
-    let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> =
-        unsafe { queries.reshape() };
+    let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> = queries.relabel();
     let attended = tile::attend_rows::<_, _, _, _, _, _, UNSCALED>(
         device,
         live,
@@ -364,8 +356,7 @@ where
         cache,
         &context.history,
     );
-    // SAFETY: a row's heads are its features in order.
-    let attended: Rows<Width> = unsafe { attended.reshape() };
+    let attended: Rows<Width> = attended.relabel();
     let staged = stage(device, live, &attended);
     let branch = dense::project_staged(device, live, &output.affine.weight, landed, &staged);
     let branch = unstage::<Width, Hidden>(device, live, &branch);
@@ -499,8 +490,7 @@ fn whole<Count: AxisName, Width: AxisName, Head: AxisName>(
     wave: usize,
 ) -> Heads<Count, Head> {
     const { assert!(Count::SIZE * Head::SIZE == Width::SIZE) };
-    // SAFETY: a row's features are its heads' in order.
-    let heads = unsafe { rows.view().reshape::<Chip, m![Batch, Count, Head]>() };
+    let heads = rows.view().relabel::<Chip, m![Batch, Count, Head]>();
     contramap::<Heads<Count, Head>, { Transport::Tdma }, (), _>(
         device,
         heads
@@ -617,11 +607,9 @@ fn turns<Rotated: AxisName>(
 ) -> Turns<Rotated> {
     let mut turns = Turns::new();
     let mut land = |device: &mut Device, rows: &Rows<Rotated>, half: usize| {
-        // SAFETY: a coefficient row is its two output halves in order.
-        let rows = unsafe {
-            rows.view()
-                .reshape::<Chip, m![Batch, Turned, Rotated % (Rotated / 2)]>()
-        };
+        let rows = rows
+            .view()
+            .relabel::<Chip, m![Batch, Turned, Rotated % (Rotated / 2)]>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
@@ -674,12 +662,9 @@ fn turn<Count: AxisName, Head: AxisName, Rotated: AxisName>(
         Order<Rotated>,
         _,
     >(device, turns);
-    // SAFETY: a head is its two halves in order, each its rotated pairs and the rest.
-    let halves = unsafe {
-        heads
-            .view()
-            .reshape::<Chip, Clusters, Slices<Count>, Halves<Half, Head, Rotated>>()
-    };
+    let halves = heads
+        .view()
+        .relabel::<Chip, Clusters, Slices<Count>, Halves<Half, Head, Rotated>>();
     let products = map(
         device,
         Map::<DmTensor<bf16, Chip, Clusters, Slices<Count>, Pairs<Rotated>>, Order<Rotated>>::on(
@@ -689,12 +674,9 @@ fn turn<Count: AxisName, Head: AxisName, Rotated: AxisName>(
             Half, { Part<Head, Rotated> } = 1 # (Head / Rotated), { Angle<Rotated> }
         ]>(0),
     );
-    // SAFETY: as the view above.
-    let turned = unsafe {
-        heads
-            .view_mut()
-            .reshape::<Chip, Clusters, Slices<Count>, Halves<Turned, Head, Rotated>>()
-    };
+    let turned = heads
+        .view_mut()
+        .relabel::<Chip, Clusters, Slices<Count>, Halves<Turned, Head, Rotated>>();
     zip_with(
         device,
         ZipWith::<

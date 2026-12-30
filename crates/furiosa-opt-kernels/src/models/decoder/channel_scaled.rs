@@ -2663,8 +2663,7 @@ pub(in crate::models::decoder) fn forward<
         // Half `half` of a layer's query weights.
         let query_half = |device: &mut Device, layer: usize, half: usize| -> QWeightHalf<C> {
             let codes = Depth::layer(&weights.query.codes, layer);
-            // SAFETY: a pair of query groups, its first one in front.
-            let halves = unsafe { (codes.view()).reshape::<Chip, QWeightPairs<C>>() };
+            let halves = (codes.view()).relabel::<Chip, QWeightPairs<C>>();
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
                 halves.tile::<m![Pick], 1, QWeightPick<C>>(half),
@@ -2735,8 +2734,7 @@ pub(in crate::models::decoder) fn forward<
         let before = rows.div_ceil(R::SIZE) - 2;
         let mut ahead = {
             let staged = Staged::unwritten();
-            // SAFETY: a launch's rows are its waves' tiles' in order.
-            let waves = unsafe { x_hbm.view().reshape::<Chip, WaveRows<C>>() };
+            let waves = x_hbm.view().relabel::<Chip, WaveRows<C>>();
             let x = contramap::<NormRows<C>, { Transport::Tdma }, (), _>(
                 device,
                 waves.tile::<m![Wave], 1, OneWave<C>>(0),
@@ -2793,8 +2791,9 @@ pub(in crate::models::decoder) fn forward<
                 // A wave's rotations, for the queries' slices and for the keys'.
                 let turns = |device: &mut Device, wave: usize| {
                     let of = |device: &mut Device, table: &RotHbm| -> (QTurn, KTurn) {
-                        // SAFETY: a launch's rows are its waves' tiles' in order.
-                        let rows = unsafe { table.view().reshape::<Chip, TurnWaves>() }
+                        let rows = table
+                            .view()
+                            .relabel::<Chip, TurnWaves>()
                             .tile::<m![Wave], 1, TurnWave>(wave);
                         (
                             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
@@ -2817,12 +2816,9 @@ pub(in crate::models::decoder) fn forward<
                                    q: &QHalf<C>,
                                    wave: usize,
                                    half: usize| {
-                    // SAFETY: a tile's rows are HBM's in order.
-                    let rows = unsafe {
-                        (q_hbm.view_mut())
-                            .tile::<m![{ Symbol<Reach> }], 512, QWaveMut<C>>(wave * 512)
-                            .reshape::<Chip, QHalfRows<C>>()
-                    };
+                    let rows = (q_hbm.view_mut())
+                        .tile::<m![{ Symbol<Reach> }], 512, QWaveMut<C>>(wave * 512)
+                        .relabel::<Chip, QHalfRows<C>>();
                     contramap::<_, { Transport::Tdma }, (), _>(
                         device,
                         (q.view(), rows.tile::<m![Pick], 1, QHalfRow<C>>(half)),
@@ -2831,19 +2827,15 @@ pub(in crate::models::decoder) fn forward<
                 };
                 let store =
                     |device: &mut Device, mut hbm: KvRowsHbm, heads: &KvWhole, wave: usize| {
-                        // SAFETY: a tile's rows are HBM's in order.
-                        let rows = unsafe {
-                            (hbm.view_mut())
-                                .tile::<m![{ Symbol<Reach> }], 512, KvWaveMut>(wave * 512)
-                                .reshape::<Chip, KvWaveRows>()
-                        };
+                        let rows = (hbm.view_mut())
+                            .tile::<m![{ Symbol<Reach> }], 512, KvWaveMut>(wave * 512)
+                            .relabel::<Chip, KvWaveRows>();
                         contramap::<_, { Transport::Tdma }, (), _>(device, (heads.view(), rows));
                         hbm
                     };
 
                 let (codes, staged, w_low) = ahead;
-                // SAFETY: a launch's rows are its waves' tiles' in order.
-                let waves = unsafe { x_hbm.view().reshape::<Chip, WaveRows<C>>() };
+                let waves = x_hbm.view().relabel::<Chip, WaveRows<C>>();
                 let x = contramap::<NormRows<C>, { Transport::Tdma }, (), _>(
                     device,
                     waves.tile::<m![Wave], 1, OneWave<C>>(1),
@@ -3039,8 +3031,7 @@ pub(in crate::models::decoder) fn forward<
             let residual_last =
                 contramap::<pair::OutHidden<C>, { Transport::Tdma }, (), _>(device, (&x_hbm, LAST));
             // The feed-forward's first wave, beside the last two tiles.
-            // SAFETY: a launch's tiles are its waves' tiles in order.
-            let waves = unsafe { middle.view().reshape::<Chip, MiddleWaves<C>>() };
+            let waves = middle.view().relabel::<Chip, MiddleWaves<C>>();
             let m = contramap::<NormRows<C>, { Transport::Tdma }, (), _>(
                 device,
                 waves.tile::<m![Wave], 1, MiddleWave<C>>(0),
@@ -3137,10 +3128,9 @@ pub(in crate::models::decoder) fn forward<
                     let stored = contramap::<StoredMax, { Transport::Switch(Tu::Sub) }, (), _>(
                         device, &scales,
                     );
-                    // SAFETY: a launch's tiles are its waves' tiles in order.
                     let (codes_place, scales_place) = (
-                        unsafe { codes_hbm.view_mut().reshape::<Chip, PartWaves<C>>() },
-                        unsafe { scales_hbm.view_mut().reshape::<Chip, WaveScales>() },
+                        codes_hbm.view_mut().relabel::<Chip, PartWaves<C>>(),
+                        scales_hbm.view_mut().relabel::<Chip, WaveScales>(),
                     );
                     contramap::<_, { Transport::Tdma }, (), _>(
                         device,
@@ -3184,8 +3174,7 @@ pub(in crate::models::decoder) fn forward<
                     Contract::<InterSums<C>, { Transport::Switch(Tu::Main) }>::new(),
                     (&rows, &gate_low),
                 );
-                // SAFETY: a launch's tiles are its waves' tiles in order.
-                let waves = unsafe { middle.view().reshape::<Chip, MiddleWaves<C>>() };
+                let waves = middle.view().relabel::<Chip, MiddleWaves<C>>();
                 let x = contramap::<NormRows<C>, { Transport::Tdma }, (), _>(
                     device,
                     waves.tile::<m![Wave], 1, MiddleWave<C>>(1),
@@ -3338,8 +3327,7 @@ pub(in crate::models::decoder) fn forward<
             let residual_last =
                 contramap::<OutHidden<C, R>, { Transport::Tdma }, (), _>(device, (&middle, LAST));
             ahead = if l + 1 < DEPTH {
-                // SAFETY: a launch's rows are its waves' tiles' in order.
-                let waves = unsafe { x_hbm.view().reshape::<Chip, WaveRows<C>>() };
+                let waves = x_hbm.view().relabel::<Chip, WaveRows<C>>();
                 let x = contramap::<NormRows<C>, { Transport::Tdma }, (), _>(
                     device,
                     waves.tile::<m![Wave], 1, OneWave<C>>(0),
