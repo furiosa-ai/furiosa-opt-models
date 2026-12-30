@@ -167,7 +167,7 @@ fn scales(loader: &mut Loader<'_>, names: &[&str], leaf: &str) -> Result<Vec<f32
 
 /// `value` in the first of a slice word's elements, on both chips.
 fn scalar(value: f32) -> RawReader<f32> {
-    let mut word = vec![0.0; ScaleScalar::SIZE];
+    let mut word = [0.0; ScaleScalar::SIZE];
     word[0] = value;
     Reader::ready(word.repeat(Chips::SIZE))
 }
@@ -409,7 +409,6 @@ mod tests {
         let mut checkpoint = Checkpoint {
             configs: [("config.json".into(), config)].into(),
             tensors: stored(),
-            ..Default::default()
         };
         let load = |checkpoint: &Checkpoint| {
             load_at::<ForCausalLM<Storage>>(checkpoint.view(), "").map(drop)

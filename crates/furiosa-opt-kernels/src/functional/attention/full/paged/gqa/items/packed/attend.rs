@@ -173,7 +173,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         .view()
                         .tile::<m![Waves % 4], 1, m![1 # 4, Pack, 1 # 8]>(wave % 4),
                 );
-            self.attend::<m![Pack, Groups], m![Pack, Slot / 8], _, _, _, _, _, _, _, _>(
+            self.attend::<m![Pack, Groups], _, _, _, _, _, _, _, _>(
                 context,
                 ((&heads, &limit), (keys, in_dm)),
                 (shape.units, shape.depth),

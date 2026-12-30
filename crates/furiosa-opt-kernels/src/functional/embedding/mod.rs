@@ -148,7 +148,8 @@ pub(crate) fn gather_launch<
     // Rows per slice of a span's half: at least two, over a power-of-two slice count.
     const P: usize = {
         let mut slices = 1;
-        while slices < 256 && SPAN / 2 % (2 * slices) == 0 && SPAN / 2 / (2 * slices) >= 2 {
+        while slices < 256 && (SPAN / 2).is_multiple_of(2 * slices) && SPAN / 2 / (2 * slices) >= 2
+        {
             slices *= 2;
         }
         SPAN / 2 / slices
@@ -306,6 +307,10 @@ pub(crate) fn reorder<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
     // step is the smallest copy.
     let step = Lanes::<Rows>::SIZE * Clusters::<Rows>::SIZE;
     let mut output: Spread<Hidden, Rows, Chips> = DmTensor::new();
+    #[expect(
+        clippy::manual_div_ceil,
+        reason = "a loop over a sum is allocated for exactly the envelope's trips"
+    )]
     for serial in 0..(live.rows() + step - 1) / step {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,

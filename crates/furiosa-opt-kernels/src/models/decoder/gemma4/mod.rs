@@ -225,6 +225,10 @@ where
     ) -> X {
         const { assert!(S.is_multiple_of(F)) };
         let run = const { S / F };
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "a device loop runs over an index"
+        )]
         for period in 0..F {
             #[unroll]
             for offset in 0..run {

@@ -226,7 +226,6 @@ mod tests {
         let checkpoint = Checkpoint {
             configs: [("config.json".into(), config)].into(),
             tensors: stored(),
-            ..Default::default()
         };
         let model: Tree = load_at(checkpoint.view(), "").unwrap();
         let factor: &Source<f32, Chip, m![1 # 8]> = &model.0.0.body.embedding.scale.0;

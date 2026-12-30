@@ -1344,7 +1344,7 @@ mod tests {
         const VALUE: f32 = 0.375;
         // A shard holds 64 consecutive slots, so slot `at` sits in shard `at / 64`; row `r`
         // admits the first slot of each of the shards up to its own index, and none beyond.
-        let admits = |row: usize, at: usize| at % 64 == 0 && at / 64 <= row;
+        let admits = |row: usize, at: usize| at.is_multiple_of(64) && at / 64 <= row;
         let admitted = |row: usize| row + 1;
 
         let _lease = DEVICE.lock().await;

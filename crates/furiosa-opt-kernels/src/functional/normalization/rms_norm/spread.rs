@@ -8,7 +8,6 @@ use crate::functional::scalar;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
-use core::borrow::Borrow;
 use furiosa_opt_std::prelude::stage::Way::Way4;
 use furiosa_opt_std::prelude::*;
 
@@ -39,14 +38,13 @@ type Normalized<Width, Rows, Chips> = VeTensorShape<
 
 /// Rows of `D` normalized by their RMS and the learned weight, rounded once to BF16, a tile at a
 /// time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
-pub(crate) fn rms_norm<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>(
+pub(crate) fn rms_norm<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, m![R, Width]>,
     weight: &HbmTensor<bf16, Chips, m![Width]>,
 ) -> HbmTensor<bf16, Chips, m![R, Width]>
 where
     D: MaterializableScalar + FetchCast<f32>,
-    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
 {
     type T<Width> = Symbol<TileRows<Width, VECTORS>>;
     let tiles = const {

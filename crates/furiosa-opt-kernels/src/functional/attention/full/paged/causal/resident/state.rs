@@ -92,6 +92,10 @@ pub fn visible_exponents<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName
         top_of(device, 2),
         top_of(device, 3),
     ];
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "device unrolling requires indexed loops"
+    )]
     #[unroll]
     for at in 0..4 {
         zip_with(

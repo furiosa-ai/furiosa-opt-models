@@ -478,7 +478,7 @@ mod tests {
         let ties = [
             6.0, 0.5, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.75, -1.25, -1.75,
         ];
-        for input_scale in [0.03125, 0.3258928656578064] {
+        for input_scale in [0.03125, 0.325_892_87] {
             let linear =
                 linear::<Input, Output>(&mut device, &codes, &scales, input_scale, 1.0).await;
             let input: Vec<bf16> = noise(Eight::SIZE * Input::SIZE, 0x2545_f491_4f6c_dd1d)
@@ -547,7 +547,7 @@ mod tests {
         let scales: Vec<f8e4m3> = (0..O::SIZE * I::SIZE / 16)
             .map(|_| f8e4m3::from_f32(2f32.powf(6.0 * seeds.next().unwrap() + 2.0)))
             .collect();
-        let (input_scale, weight_scale_2) = (0.0424107164144516, 0.00017293295240961015);
+        let (input_scale, weight_scale_2) = (0.042_410_716, 0.000_172_932_95);
         let input: Vec<bf16> = seeds
             .by_ref()
             .take(R::SIZE * I::SIZE)
@@ -665,7 +665,7 @@ mod tests {
                 outputs(&row(0), &restored, weight_scale_2)[0],
                 outputs(&row(0), &early, 1.0)[0]
             ],
-            [-0.050048828125, -0.05029296875].map(|value| bf16::from_f32(value).to_bits())
+            [-205.0 / 4096.0, -206.0 / 4096.0].map(|value| bf16::from_f32(value).to_bits())
         );
         for live in [8, 3] {
             let (rows, count) = padded::<Input, Eight>(&mut device, &input, live).await;

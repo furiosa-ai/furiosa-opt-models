@@ -12,7 +12,7 @@ impl<R: AxisName, const N: usize> AxisName for Tile<R, N> {
     const NAME: Ident = Ident::new("Tile");
 
     const SIZE: usize = {
-        assert!(N >= 8 && N % 8 == 0);
+        assert!(N >= 8 && N.is_multiple_of(8));
         if R::SIZE <= N {
             R::SIZE
         } else if R::SIZE % N == 0 {

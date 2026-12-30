@@ -106,6 +106,9 @@ pub struct Prefix<Read, Sparse: M, Lengths> {
     pub sparse: PhantomData<Sparse>,
 }
 
+/// The rows of one span a head reads at once.
+pub(crate) type Span = live::Rows<512>;
+
 /// The rows of `input` at `offsets`, in the order of the offsets.
 pub fn gather_storage<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>(
     device: &mut Device,
@@ -275,9 +278,6 @@ pub fn gather_scratch<
         ),
     )
 }
-
-/// The rows of one span a head reads at once.
-pub(crate) type Span = live::Rows<512>;
 
 /// Tile `index` of `R` rows of the `rows` of `tile`, counted from its first row, among a launch's
 /// `hidden` rows, each at its blocked byte offset, in the feature slices a head reads.

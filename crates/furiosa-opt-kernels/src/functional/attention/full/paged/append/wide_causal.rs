@@ -389,8 +389,7 @@ fn score_single_tile<
         &VrfTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Cache]>,
     >,
     out: &mut WinScores<Tiles, KvHeads, Groups>,
-    t: usize,
-    p: usize,
+    (t, p): (usize, usize),
 ) {
     let dst = out
         .view_mut()
@@ -477,9 +476,7 @@ fn score_tail_tiles<
     k_trf: &fresh::Keys<KvHeads, Groups, Head>,
     scale: f32,
     out: &mut WinScores<Tiles, KvHeads, Groups>,
-    q_start: usize,
-    dst_start: usize,
-    p: usize,
+    (q_start, dst_start, p): (usize, usize, usize),
 ) {
     // SAFETY: `R` names the `N` tiles the window holds.
     let q_slice = unsafe {
@@ -581,8 +578,7 @@ fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         scale,
         Some(&diag_vrf),
         &mut scores,
-        0,
-        0,
+        (0, 0),
     );
     score_tail_tiles::<TilePair, Tail7, _, _, _, 7>(
         device,
@@ -590,9 +586,7 @@ fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         &k0,
         scale,
         &mut scores,
-        1,
-        1,
-        0,
+        (1, 1, 0),
     );
     drop(k0);
 
@@ -605,8 +599,7 @@ fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         scale,
         Some(&diag_vrf),
         &mut scores,
-        1,
-        1,
+        (1, 1),
     );
     score_tail_tiles::<TilePair, Tail6, _, _, _, 6>(
         device,
@@ -614,9 +607,7 @@ fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         &k1,
         scale,
         &mut scores,
-        2,
-        2,
-        1,
+        (2, 2, 1),
     );
     drop(k1);
 
@@ -630,8 +621,7 @@ fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         scale,
         Some(&diag_vrf),
         &mut scores,
-        2,
-        2,
+        (2, 2),
     );
     score_tail_tiles::<TilePair, Tail5, _, _, _, 5>(
         device,
@@ -639,9 +629,7 @@ fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         &k2,
         scale,
         &mut scores,
-        3,
-        3,
-        2,
+        (3, 3, 2),
     );
     drop(k2);
 
@@ -655,8 +643,7 @@ fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         scale,
         Some(&diag_vrf),
         &mut scores,
-        3,
-        3,
+        (3, 3),
     );
     score_tail_tiles::<TilePair, TileGroup, _, _, _, 4>(
         device,
@@ -664,9 +651,7 @@ fn score_causal_8<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         &k3,
         scale,
         &mut scores,
-        4,
-        4,
-        3,
+        (4, 4, 3),
     );
     drop(k3);
     drop(diag_vrf);
@@ -705,8 +690,7 @@ fn score_causal_4<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         scale,
         Some(&diag_vrf),
         &mut scores,
-        0,
-        0,
+        (0, 0),
     );
     score_tail_tiles::<TileGroup, Tail3, _, _, _, 3>(
         device,
@@ -714,9 +698,7 @@ fn score_causal_4<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         &k0,
         scale,
         &mut scores,
-        5,
-        1,
-        0,
+        (5, 1, 0),
     );
     drop(k0);
 
@@ -729,8 +711,7 @@ fn score_causal_4<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         scale,
         Some(&diag_vrf),
         &mut scores,
-        1,
-        1,
+        (1, 1),
     );
     score_tail_tiles::<TileGroup, Tail2, _, _, _, 2>(
         device,
@@ -738,9 +719,7 @@ fn score_causal_4<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         &k1,
         scale,
         &mut scores,
-        6,
-        2,
-        1,
+        (6, 2, 1),
     );
     drop(k1);
 
@@ -754,10 +733,9 @@ fn score_causal_4<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         scale,
         Some(&diag_vrf),
         &mut scores,
-        2,
-        2,
+        (2, 2),
     );
-    score_single_tile(device, q_t(3), &k2, scale, None, &mut scores, 3, 2);
+    score_single_tile(device, q_t(3), &k2, scale, None, &mut scores, (3, 2));
     drop(k2);
 
     fill_neginf_tile(device, diag_dm, &mut scores, 0, 3);
@@ -770,8 +748,7 @@ fn score_causal_4<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         scale,
         Some(&diag_vrf),
         &mut scores,
-        3,
-        3,
+        (3, 3),
     );
     drop(k3);
     drop(diag_vrf);

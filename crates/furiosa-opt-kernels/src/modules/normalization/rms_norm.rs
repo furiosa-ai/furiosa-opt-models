@@ -295,6 +295,6 @@ where
         device: &mut Device,
         input: &HbmTensor<D, Chips, m![R, Width]>,
     ) -> Self::Output {
-        spread::rms_norm::<D, Width, R, EPSILON, Chips, T>(device, input, self.weight.tensor())
+        spread::rms_norm::<D, Width, R, EPSILON, Chips>(device, input, self.weight.tensor())
     }
 }

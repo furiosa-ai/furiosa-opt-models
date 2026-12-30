@@ -219,9 +219,7 @@ mod tests {
             (vec![0], 0),
             (vec![0], DEFAULT_MAX_TEXT + 1),
         ] {
-            let error = Prepared::new(&tokens, capacity)
-                .err()
-                .expect("invalid text accepted");
+            let error = Prepared::new(&tokens, capacity).expect_err("invalid text accepted");
             assert!(matches!(error, Error::Invalid(_)));
         }
     }

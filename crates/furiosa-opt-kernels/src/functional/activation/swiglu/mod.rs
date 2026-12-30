@@ -76,7 +76,7 @@ pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M
     )
 }
 
-pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M, Narrow: M>(
+pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M>(
     device: &mut Device,
     (gate, up): (
         &DmTensor<bf16, Chips, Cluster, Slice, E>,

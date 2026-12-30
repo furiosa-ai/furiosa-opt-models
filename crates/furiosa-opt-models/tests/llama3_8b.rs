@@ -106,7 +106,7 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
+        let mut cache = Cache::new(&device, &model.spec().cache[0], 4).unwrap();
         let (mut selected, mut continued, mut steps) = (0, Vec::new(), Vec::new());
         for position in 0..prompt.len() + count - 1 {
             let input = prompt.get(position).copied().unwrap_or(selected);

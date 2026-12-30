@@ -17,6 +17,10 @@ where
 
     fn forward(&self, device: &mut Device, (mut hidden, ctx): (X, Ctx)) -> X {
         if N > 0 {
+            #[expect(
+                clippy::needless_range_loop,
+                reason = "a device loop runs over an index"
+            )]
             for index in 0..N {
                 hidden = self[index].forward(&mut *device, (hidden, ctx));
             }

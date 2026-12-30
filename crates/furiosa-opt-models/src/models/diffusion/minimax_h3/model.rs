@@ -22,6 +22,7 @@ use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+#[expect(clippy::large_enum_variant, reason = "a process holds one model")]
 pub(crate) enum Model {
     Storage(Checkpoint),
     Host(HostParameters),

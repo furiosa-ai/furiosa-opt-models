@@ -22,7 +22,6 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
         U: AxisName,
     {
         type Time<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> }) / 8];
-        type Narrow<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> }) / 4];
         self.run_prefix(
             device,
             rows,
@@ -46,11 +45,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
                     gate,
                 );
                 <() as Offset<I, O, R, Chips>>::contract(device, (up_weights, &()), register, up);
-                product_dm::<O, _, _, _, _, Time<I, O, R>, Narrow<I, O, R>>(
-                    device,
-                    (gate, up),
-                    product,
-                );
+                product_dm::<O, _, _, _, _, Time<I, O, R>>(device, (gate, up), product);
             },
         );
     }

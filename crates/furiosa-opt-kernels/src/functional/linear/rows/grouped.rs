@@ -99,6 +99,34 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     }
 }
 
+pub(super) trait Pending<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> {
+    fn store<Store>(self, device: &mut Device, store: &mut Store)
+    where
+        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize);
+}
+
+impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
+    for ()
+{
+    fn store<Store>(self, _: &mut Device, _: &mut Store)
+    where
+        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize),
+    {
+    }
+}
+
+impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
+    for (Result<D, I, O, R, Chips, E>, usize)
+{
+    fn store<Store>(self, device: &mut Device, store: &mut Store)
+    where
+        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize),
+    {
+        let (result, block) = self;
+        store(device, &result, block);
+    }
+}
+
 /// `rows` projected by the packed `weight`, block by block, into the rows of `output`.
 pub(crate) fn project<I, O, R, Chips, Out, SourceOrder, SinkOrder, S, T>(
     device: &mut Device,
@@ -140,34 +168,6 @@ pub(crate) fn project<I, O, R, Chips, Out, SourceOrder, SinkOrder, S, T>(
             &mut store,
         );
         store(device, &last, block);
-    }
-}
-
-pub(super) trait Pending<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> {
-    fn store<Store>(self, device: &mut Device, store: &mut Store)
-    where
-        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize);
-}
-
-impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
-    for ()
-{
-    fn store<Store>(self, _: &mut Device, _: &mut Store)
-    where
-        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize),
-    {
-    }
-}
-
-impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
-    for (Result<D, I, O, R, Chips, E>, usize)
-{
-    fn store<Store>(self, device: &mut Device, store: &mut Store)
-    where
-        Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize),
-    {
-        let (result, block) = self;
-        store(device, &result, block);
     }
 }
 

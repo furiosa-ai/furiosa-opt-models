@@ -192,7 +192,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     context,
                     limit.view(),
                 );
-            self.attend::<m![Groups], m![Time / 8], _, _, _, _, _, _, _, _>(
+            self.attend::<m![Groups], _, _, _, _, _, _, _, _>(
                 context,
                 ((&heads, &limit), (keys, in_dm)),
                 (shape.units, shape.depth),

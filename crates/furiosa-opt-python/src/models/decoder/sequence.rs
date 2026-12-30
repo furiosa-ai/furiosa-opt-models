@@ -48,6 +48,7 @@ impl Sequence {
     ///
     /// Raises:
     ///     TypeError: `adapter` is not in `device.Dram`.
+    #[expect(clippy::too_many_arguments, reason = "Python names each argument")]
     #[new]
     #[pyo3(signature = (
         len,

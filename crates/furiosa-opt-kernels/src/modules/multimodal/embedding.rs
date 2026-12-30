@@ -56,10 +56,6 @@ where
     fn forward(&self, device: &mut Device, (tokens, features): (K, &[(Y, S); N])) -> X {
         let mut hidden = self.tokens.forward(&mut *device, tokens);
         if N > 0 {
-            #[expect(
-                clippy::needless_range_loop,
-                reason = "device unrolling requires indexed loops"
-            )]
             #[unroll]
             for index in 0..N {
                 let (features, selection) = &features[index];

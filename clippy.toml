@@ -8,3 +8,6 @@ module-item-order-groupings = [
     ["items", ["extern_crate", "mod", "foreign_mod", "macro", "global_asm", "static", "const", "ty_alias", "enum", "struct", "union", "trait", "trait_alias", "impl"]],
     ["functions", ["fn"]],
 ]
+# A layout is one `m![...]` to its reader and hundreds of nested types to the lint, which counts the
+# macro's expansion: the default of 250 refuses a single tensor.
+type-complexity-threshold = 4000

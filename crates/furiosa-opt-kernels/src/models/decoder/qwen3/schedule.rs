@@ -2126,24 +2126,6 @@ pub(in crate::models::decoder) mod channel {
         m![{ Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 32)],
     >;
 
-    /// The output projection's weights, which a layer's attention loads once its last history read is
-    /// in flight: the scores that follow need no transfer.
-    #[inline]
-    fn land_output<const C: Config, const DEPTH: usize>(
-        device: &mut Device,
-        weight: &OWeight<C, (Depth<DEPTH>, Dram)>,
-        layer: usize,
-        place: &mut OWeightDm<C>,
-    ) {
-        let codes = Depth::layer(&weight.codes, layer);
-        contramap::<_, { Transport::Tdma }, (), _>(device, (codes.view(), place.codes.view_mut()));
-        let scales = Depth::layer(&weight.scales, layer);
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (scales.view(), place.scales.view_mut()),
-        );
-    }
-
     mod narrow {
         use super::*;
 
@@ -2828,6 +2810,24 @@ pub(in crate::models::decoder) mod channel {
             R,
             { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 64)
         ];
+    }
+
+    /// The output projection's weights, which a layer's attention loads once its last history read is
+    /// in flight: the scores that follow need no transfer.
+    #[inline]
+    fn land_output<const C: Config, const DEPTH: usize>(
+        device: &mut Device,
+        weight: &OWeight<C, (Depth<DEPTH>, Dram)>,
+        layer: usize,
+        place: &mut OWeightDm<C>,
+    ) {
+        let codes = Depth::layer(&weight.codes, layer);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (codes.view(), place.codes.view_mut()));
+        let scales = Depth::layer(&weight.scales, layer);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (scales.view(), place.scales.view_mut()),
+        );
     }
 
     /// What a tile of a slice's 128 features needs.

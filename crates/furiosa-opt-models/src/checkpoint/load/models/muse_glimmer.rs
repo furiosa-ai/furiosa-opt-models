@@ -169,7 +169,6 @@ mod tests {
         let mut checkpoint = Checkpoint {
             configs: [("config.json".into(), config)].into(),
             tensors: stored(),
-            ..Default::default()
         };
         let model: Tree = load_at(checkpoint.view(), "").unwrap();
         let Layers { sliding, full } = &model.0.0.body.body;

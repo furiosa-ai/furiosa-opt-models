@@ -34,14 +34,16 @@ pub(crate) type Table<R, Head, Chips> = (
 );
 
 /// Rotate one panel of already normalized heads without round-tripping through HBM.
-pub(crate) fn rotate_normalized_heads<Head: AxisName, Chips: M, N: AxisName, R: AxisName>(
+pub(crate) fn rotate_normalized_heads<
+    Head: AxisName,
+    Chips: M + 'static,
+    N: AxisName,
+    R: AxisName,
+>(
     device: &mut Device,
     input: &NormalizedHeads<N, R, Head, Chips>,
     rotation: &Rotation<Head, Chips, R>,
-) -> HbmTensor<bf16, Chips, m![R, N, Head]>
-where
-    Chips: 'static,
-{
+) -> HbmTensor<bf16, Chips, m![R, N, Head]> {
     type Groups<R> = m![R / (R / 2)];
     type Lanes<R, N> = m![R % (R / 2), N / ({ Symbol<HeadsPerSlice<N>> }) # 4];
     type Local<N> = m![N % ({ Symbol<HeadsPerSlice<N>> })];

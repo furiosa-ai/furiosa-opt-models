@@ -437,51 +437,6 @@ pub(crate) mod heads {
             );
         }
 
-        /// Every tile of `input` through `pass` into `output`, the next tile arriving while one
-        /// computes and the tile before it storing.
-        pub(crate) fn sweep<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M, Q: M, L>(
-            device: &mut Device,
-            pass: &impl Pass<Width, Head, Chips, Q>,
-            input: Live<&L, Count>,
-            output: &mut L,
-        ) where
-            L: Layout<Count, Width, Head, Chips, Order = Q>,
-        {
-            let (first_tile, tiles) = input.groups::<Strip<Width, Head>>();
-            if tiles == 0 {
-                return;
-            }
-            let (mut first, mut second): (
-                Tile<bf16, Width, Head, Chips, Q>,
-                Tile<bf16, Width, Head, Chips, Q>,
-            ) = (DmTensor::new(), DmTensor::new());
-            let (mut kept, mut held): (
-                Tile<bf16, Width, Head, Chips, Q>,
-                Tile<bf16, Width, Head, Chips, Q>,
-            ) = (DmTensor::new(), DmTensor::new());
-            input.value().to_dm(device, first_tile, &mut first);
-            if tiles > 1 {
-                input.value().to_dm(device, first_tile + 1, &mut second);
-            }
-            for pair in 0..tiles / 2 {
-                let at = 2 * pair;
-                pass.apply(device, &first, first_tile + at, &mut kept);
-                input
-                    .value()
-                    .to_dm(device, first_tile + (at + 2).min(tiles - 1), &mut first);
-                output.store(device, &kept, first_tile + at);
-                pass.apply(device, &second, first_tile + at + 1, &mut held);
-                input
-                    .value()
-                    .to_dm(device, first_tile + (at + 3).min(tiles - 1), &mut second);
-                output.store(device, &held, first_tile + at + 1);
-            }
-            if tiles % 2 == 1 {
-                pass.apply(device, &first, first_tile + tiles - 1, &mut kept);
-                output.store(device, &kept, first_tile + tiles - 1);
-            }
-        }
-
         /// One pass over the same tile of two row sequences, so what the tile's rows share writes
         /// once for both.
         pub(crate) trait Both<Width: AxisName, Head: AxisName, Chips: M, Q: M> {
@@ -499,79 +454,6 @@ pub(crate) mod heads {
                     &mut Tile<bf16, Width, Head, Chips, Q>,
                 ),
             );
-        }
-
-        /// [`sweep`] over both sequences, a tile of each in turn.
-        pub(crate) fn sweep_both<
-            Count: AxisName,
-            Width: AxisName,
-            Head: AxisName,
-            Chips: M,
-            Q: M,
-            L,
-        >(
-            device: &mut Device,
-            pass: &impl Both<Width, Head, Chips, Q>,
-            inputs: Live<(&L, &L), Count>,
-            outputs: (&mut L, &mut L),
-        ) where
-            L: Layout<Count, Width, Head, Chips, Order = Q>,
-        {
-            type Two<Width, Head, Chips, Q> = (
-                Tile<bf16, Width, Head, Chips, Q>,
-                Tile<bf16, Width, Head, Chips, Q>,
-            );
-            let (first_tile, tiles) = inputs.groups::<Strip<Width, Head>>();
-            if tiles == 0 {
-                return;
-            }
-            let both_to_dm =
-                |device: &mut Device, at: usize, both: &mut Two<Width, Head, Chips, Q>| {
-                    inputs.value().0.to_dm(device, first_tile + at, &mut both.0);
-                    inputs.value().1.to_dm(device, first_tile + at, &mut both.1);
-                };
-            let (first_out, second_out) = outputs;
-            let mut store_both =
-                |device: &mut Device, both: &Two<Width, Head, Chips, Q>, at: usize| {
-                    first_out.store(device, &both.0, first_tile + at);
-                    second_out.store(device, &both.1, first_tile + at);
-                };
-            let mut first: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
-            let mut second: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
-            let mut kept: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
-            let mut held: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
-            both_to_dm(device, 0, &mut first);
-            if tiles > 1 {
-                both_to_dm(device, 1, &mut second);
-            }
-            for pair in 0..tiles / 2 {
-                let at = 2 * pair;
-                pass.apply(
-                    device,
-                    (&first.0, &first.1),
-                    first_tile + at,
-                    (&mut kept.0, &mut kept.1),
-                );
-                both_to_dm(device, (at + 2).min(tiles - 1), &mut first);
-                store_both(device, &kept, at);
-                pass.apply(
-                    device,
-                    (&second.0, &second.1),
-                    first_tile + at + 1,
-                    (&mut held.0, &mut held.1),
-                );
-                both_to_dm(device, (at + 3).min(tiles - 1), &mut second);
-                store_both(device, &held, at + 1);
-            }
-            if tiles % 2 == 1 {
-                pass.apply(
-                    device,
-                    (&first.0, &first.1),
-                    first_tile + tiles - 1,
-                    (&mut kept.0, &mut kept.1),
-                );
-                store_both(device, &kept, tiles - 1);
-            }
         }
 
         /// The head norm's operands.
@@ -681,6 +563,124 @@ pub(crate) mod heads {
                     DmTensor<bf16, _, _, _, m![1]>,
                     Packets<m![{ Q }, Head / 8], m![Head % 8]>,
                 >::on(|x| x.narrow().mul(self.weight).div(&rms).widen()), (rows.view(), normalized.view_mut()));
+            }
+        }
+
+        /// Every tile of `input` through `pass` into `output`, the next tile arriving while one
+        /// computes and the tile before it storing.
+        pub(crate) fn sweep<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M, Q: M, L>(
+            device: &mut Device,
+            pass: &impl Pass<Width, Head, Chips, Q>,
+            input: Live<&L, Count>,
+            output: &mut L,
+        ) where
+            L: Layout<Count, Width, Head, Chips, Order = Q>,
+        {
+            let (first_tile, tiles) = input.groups::<Strip<Width, Head>>();
+            if tiles == 0 {
+                return;
+            }
+            let (mut first, mut second): (
+                Tile<bf16, Width, Head, Chips, Q>,
+                Tile<bf16, Width, Head, Chips, Q>,
+            ) = (DmTensor::new(), DmTensor::new());
+            let (mut kept, mut held): (
+                Tile<bf16, Width, Head, Chips, Q>,
+                Tile<bf16, Width, Head, Chips, Q>,
+            ) = (DmTensor::new(), DmTensor::new());
+            input.value().to_dm(device, first_tile, &mut first);
+            if tiles > 1 {
+                input.value().to_dm(device, first_tile + 1, &mut second);
+            }
+            for pair in 0..tiles / 2 {
+                let at = 2 * pair;
+                pass.apply(device, &first, first_tile + at, &mut kept);
+                input
+                    .value()
+                    .to_dm(device, first_tile + (at + 2).min(tiles - 1), &mut first);
+                output.store(device, &kept, first_tile + at);
+                pass.apply(device, &second, first_tile + at + 1, &mut held);
+                input
+                    .value()
+                    .to_dm(device, first_tile + (at + 3).min(tiles - 1), &mut second);
+                output.store(device, &held, first_tile + at + 1);
+            }
+            if tiles % 2 == 1 {
+                pass.apply(device, &first, first_tile + tiles - 1, &mut kept);
+                output.store(device, &kept, first_tile + tiles - 1);
+            }
+        }
+
+        /// [`sweep`] over both sequences, a tile of each in turn.
+        pub(crate) fn sweep_both<
+            Count: AxisName,
+            Width: AxisName,
+            Head: AxisName,
+            Chips: M,
+            Q: M,
+            L,
+        >(
+            device: &mut Device,
+            pass: &impl Both<Width, Head, Chips, Q>,
+            inputs: Live<(&L, &L), Count>,
+            outputs: (&mut L, &mut L),
+        ) where
+            L: Layout<Count, Width, Head, Chips, Order = Q>,
+        {
+            type Two<Width, Head, Chips, Q> = (
+                Tile<bf16, Width, Head, Chips, Q>,
+                Tile<bf16, Width, Head, Chips, Q>,
+            );
+            let (first_tile, tiles) = inputs.groups::<Strip<Width, Head>>();
+            if tiles == 0 {
+                return;
+            }
+            let both_to_dm =
+                |device: &mut Device, at: usize, both: &mut Two<Width, Head, Chips, Q>| {
+                    inputs.value().0.to_dm(device, first_tile + at, &mut both.0);
+                    inputs.value().1.to_dm(device, first_tile + at, &mut both.1);
+                };
+            let (first_out, second_out) = outputs;
+            let mut store_both =
+                |device: &mut Device, both: &Two<Width, Head, Chips, Q>, at: usize| {
+                    first_out.store(device, &both.0, first_tile + at);
+                    second_out.store(device, &both.1, first_tile + at);
+                };
+            let mut first: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
+            let mut second: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
+            let mut kept: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
+            let mut held: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
+            both_to_dm(device, 0, &mut first);
+            if tiles > 1 {
+                both_to_dm(device, 1, &mut second);
+            }
+            for pair in 0..tiles / 2 {
+                let at = 2 * pair;
+                pass.apply(
+                    device,
+                    (&first.0, &first.1),
+                    first_tile + at,
+                    (&mut kept.0, &mut kept.1),
+                );
+                both_to_dm(device, (at + 2).min(tiles - 1), &mut first);
+                store_both(device, &kept, at);
+                pass.apply(
+                    device,
+                    (&second.0, &second.1),
+                    first_tile + at + 1,
+                    (&mut held.0, &mut held.1),
+                );
+                both_to_dm(device, (at + 3).min(tiles - 1), &mut second);
+                store_both(device, &held, at + 1);
+            }
+            if tiles % 2 == 1 {
+                pass.apply(
+                    device,
+                    (&first.0, &first.1),
+                    first_tile + tiles - 1,
+                    (&mut kept.0, &mut kept.1),
+                );
+                store_both(device, &kept, tiles - 1);
             }
         }
 
@@ -797,7 +797,7 @@ pub(crate) mod heads {
         fill(device, input, 0, &mut current);
         fill(device, input, 1.min(last), &mut next);
         // An odd count's last pair normalizes the last tile twice.
-        for pair in 0..(tiles + 1) / 2 {
+        for pair in 0..tiles.div_ceil(2) {
             let at = 2 * pair;
             let first = inverse(device, &current, &epsilon);
             let second = inverse(device, &next, &epsilon);
@@ -846,6 +846,10 @@ pub(crate) mod heads {
             fill(device, input.value(), first_tile + 1.min(last), &mut next);
         }
         // An odd count's last pair normalizes the last tile twice.
+        #[expect(
+            clippy::manual_div_ceil,
+            reason = "a loop over a sum is allocated for exactly the envelope's trips"
+        )]
         for pair in 0..(tiles + 1) / 2 {
             let at = 2 * pair;
             let first = inverse(device, &current, &epsilon);
@@ -1164,7 +1168,7 @@ mod tests {
             let ordinary = launch(normalized_major, (&mut device, &norm, &major))
                 .await
                 .unwrap();
-            let outputs = vec![
+            let outputs = [
                 row_major,
                 ordinary
                     .to_host::<m![Count, Width]>(&mut device.pdma)

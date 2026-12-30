@@ -289,7 +289,7 @@ fn adapted_rows_match_merged_weights() {
         .map(|peft| base(&peft.merged(&checkpoint), &mut device))
         .collect();
     runtime().block_on(async {
-        let mut cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
+        let mut cache = Cache::new(&device, &model.spec().cache[0], 4).unwrap();
         let rows = run(
             &model,
             &mut device,

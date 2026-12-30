@@ -62,9 +62,7 @@ fn refuses_unsupported_cache_and_adapter_choices() {
             "the LlamaForCausalLM 8B implementation takes no adapter",
         ),
     ] {
-        match CausalLM::<host::Storage>::new(&source, options)
-            .err()
-            .expect("unsupported load choice")
+        match CausalLM::<host::Storage>::new(&source, options).expect_err("unsupported load choice")
         {
             Error::Unsupported { name, reason } => {
                 assert_eq!((name.as_str(), reason.as_str()), (field, expected))
@@ -80,8 +78,7 @@ fn incompatible_nvfp4_does_not_fall_back_to_bf16() {
     let mut document = config();
     document["intermediate_size"] = json!(12288);
     match CausalLM::<host::Storage>::new(&source(document), decoder::Options::new())
-        .err()
-        .expect("no compatible implementation")
+        .expect_err("no compatible implementation")
     {
         Error::InvalidData { name, reason } => {
             assert_eq!(name, "LlamaForCausalLM");

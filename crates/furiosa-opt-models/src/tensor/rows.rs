@@ -89,7 +89,7 @@ mod tests {
         for (rows, reason) in [
             (2..5, "rows exceed device storage"),
             (0..usize::MAX, "rows exceed device storage"),
-            (3..2, "rows end before they start"),
+            (Range { start: 3, end: 2 }, "rows end before they start"),
         ] {
             let error = Rows::<i32, m![1]>::new(&buffer, rows.clone())
                 .err()

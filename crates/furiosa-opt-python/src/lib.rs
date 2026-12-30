@@ -185,7 +185,7 @@ mod tests {
                 reason: "b".into(),
             };
             let device = furiosa_opt_models::Error::Device;
-            let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
+            let other = |source: Runtime| io::Error::other(source);
             let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 22] = [
                 (
                     furiosa_opt_models::Error::Missing(vec!["a".into()]).into(),

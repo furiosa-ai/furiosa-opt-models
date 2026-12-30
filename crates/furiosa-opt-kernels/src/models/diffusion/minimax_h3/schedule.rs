@@ -278,7 +278,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 // SAFETY: every lane and every feature part holds the same copy.
                 let keep: KeepRegister = unsafe { keep.reshape() };
                 let rows: Rows = {
-                    let squares = mean_square(device, &rows);
+                    let squares = mean_square(device, rows);
                     let inverse = map(
                         device,
                         Map::<RowsRoot, (), { Tu::Sub }>::on(|square| square.rsqrt()),

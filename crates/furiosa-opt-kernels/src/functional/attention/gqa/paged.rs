@@ -72,17 +72,14 @@ pub(crate) fn attend_blocks<
     Windows: AxisName,
     Queries: AxisName,
     const SCALE: usize,
-    D: MaterializableScalar + FetchCast<f32>,
+    D: MaterializableScalar + FetchCast<f32> + ConvertTo<bf16>,
     Chip: M,
 >(
     device: &mut Device,
     query: &Query<Queries, Head, Chip>,
     cache: &Blocks<Heads, Head, Block, D, Chip>,
     read: &Read<Windows, Chip>,
-) -> Query<Queries, Head, Chip>
-where
-    D: ConvertTo<bf16>,
-{
+) -> Query<Queries, Head, Chip> {
     const {
         assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE);
         assert!(Heads::SIZE > 0 && 16 % Heads::SIZE == 0);
@@ -285,8 +282,7 @@ mod tests {
                 rest: HostTensor::<i32, m![1]>::from_vec([((length - 1) / 512) as i32])
                     .to_hbm(&mut device.pdma)
                     .await
-                    .unwrap()
-                    .into(),
+                    .unwrap(),
             };
             let actual = launch(
                 forward,

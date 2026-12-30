@@ -109,6 +109,10 @@ where
             read: &bias,
         };
         let mut hidden = self.embedding.forward(&mut *device, &*tokens);
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "device unrolling requires indexed loops"
+        )]
         #[unroll]
         for index in 0..LAYERS {
             Store.forward(&mut *device, (&hidden, &mut features[index]));

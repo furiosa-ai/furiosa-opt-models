@@ -35,6 +35,10 @@ where
     ) -> Self::Output {
         let mut hidden = self.embedding.forward(&mut *device, input);
         if COUNT > 0 {
+            #[expect(
+                clippy::needless_range_loop,
+                reason = "device unrolling requires indexed loops"
+            )]
             #[unroll]
             for index in 0..COUNT {
                 Store.forward(&mut *device, (&hidden, &mut features[index]));
@@ -70,6 +74,10 @@ where
     ) -> Self::Output {
         let mut hidden = self.embedding.forward(&mut *device, input);
         if COUNT > 0 {
+            #[expect(
+                clippy::needless_range_loop,
+                reason = "device unrolling requires indexed loops"
+            )]
             #[unroll]
             for index in 0..COUNT {
                 Store.forward(&mut *device, (&hidden, &mut features[index]));
@@ -115,10 +123,6 @@ where
         let mut hidden = self.embedding.forward(&mut *device, input);
         if DEPTH > 0 {
             #[unroll]
-            #[expect(
-                clippy::needless_range_loop,
-                reason = "device unrolling requires index ranges"
-            )]
             for index in 0..DEPTH {
                 if COUNT > 0 {
                     #[unroll]

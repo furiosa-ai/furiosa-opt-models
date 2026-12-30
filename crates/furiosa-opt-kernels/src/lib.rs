@@ -8,6 +8,10 @@
 #![feature(const_cmp, const_trait_impl)]
 #![cfg_attr(test, feature(float_erf))]
 #![register_tool(furiosa_opt)]
+#![expect(
+    incomplete_features,
+    reason = "layouts are inherent associated types and slice const parameters"
+)]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(unreachable_pub)]
 

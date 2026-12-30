@@ -426,7 +426,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     /// below their `limit`, normalized over `2^depth` slices into `rounded`; returns what merges.
     pub(super) fn attend<
         L: M,
-        U: M,
         S: M,
         T: AxisName,
         R: M,

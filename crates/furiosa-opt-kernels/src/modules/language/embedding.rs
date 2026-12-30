@@ -219,7 +219,6 @@ impl<D: Scalar, Vocabulary: AxisName, Width: AxisName, Rows: AxisName, Chips: M 
 /// offsets, in FP32 and rounded once.
 impl<
     'x,
-    't,
     P: M,
     W: AxisName,
     R: AxisName,
@@ -229,7 +228,7 @@ impl<
     Module<(
         &'x HbmTensor<i32, Chips, m![R]>,
         &'x HbmTensor<i32, Chips, m![R]>,
-    )> for Factorized<&'t HbmTensor<D, Chips, m![{ P }, W]>>
+    )> for Factorized<&HbmTensor<D, Chips, m![{ P }, W]>>
 {
     type Output = HbmTensor<D, Chips, m![R, W]>;
 

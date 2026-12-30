@@ -454,16 +454,6 @@ impl AxisName for Places {
 
 type WidePlaces = m![Places];
 
-/// The output projection's weights, which the attention before it loads into their place once its
-/// last history read is in flight: the scores that follow need no transfer.
-#[inline]
-fn land_output(device: &mut Device, weight: &Output, place: &mut OutputWeight) {
-    let codes = weight.codes.view();
-    contramap::<_, { Transport::Tdma }, (), _>(device, (codes, place.codes.view_mut()));
-    let scales = weight.scales.view();
-    contramap::<_, { Transport::Tdma }, (), _>(device, (scales, place.scales.view_mut()));
-}
-
 impl<C: M, S: M, E: M, B: M> Staged<C, S, E, B> {
     #[inline]
     fn unwritten() -> Self {
@@ -472,6 +462,16 @@ impl<C: M, S: M, E: M, B: M> Staged<C, S, E, B> {
             scales: DmTensor::new(),
         }
     }
+}
+
+/// The output projection's weights, which the attention before it loads into their place once its
+/// last history read is in flight: the scores that follow need no transfer.
+#[inline]
+fn land_output(device: &mut Device, weight: &Output, place: &mut OutputWeight) {
+    let codes = weight.codes.view();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (codes, place.codes.view_mut()));
+    let scales = weight.scales.view();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (scales, place.scales.view_mut()));
 }
 
 /// Every layer over a launch's live rows: the last layer's rows.

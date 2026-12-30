@@ -1439,7 +1439,7 @@ mod tests {
         // A local: device code cannot read the constant that `&Scoring {..}` is promoted to.
         let attention = Scoring {
             heads: PhantomData,
-            scale: 0.08837890625f32,
+            scale: 181.0 / 2048.0,
         };
         super::attend(
             device,
@@ -1499,7 +1499,7 @@ mod tests {
         let blocks = 256;
         let physical = |logical: usize| (logical * 17 + 7) % blocks;
         let mut allocation = Blocks::<KvHeads, Head>::from_buffers([HbmBuffer::alloc(
-            &mut *context,
+            &*context,
             blocks * Blocks::<KvHeads, Head>::BLOCK_BYTES,
         )
         .unwrap()])

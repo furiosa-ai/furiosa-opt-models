@@ -33,7 +33,12 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> AxisName
 {
     const NAME: Ident = Ident::new("Span");
     const SIZE: usize = {
-        assert!(BLOCK % 8 == 0 && ROWS % BLOCK == 0 && ROWS / BLOCK <= 256 && LIVE <= ROWS);
+        assert!(
+            BLOCK.is_multiple_of(8)
+                && ROWS.is_multiple_of(BLOCK)
+                && ROWS / BLOCK <= 256
+                && LIVE <= ROWS
+        );
         ROWS
     };
 }

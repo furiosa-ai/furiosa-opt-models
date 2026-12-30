@@ -19,6 +19,10 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 /// Spatial KL autoencoder; defaults use RGB pixels and four-channel latents.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "device memory holds a model in place, behind no box"
+)]
 pub enum Model<
     I: AxisName = Channels<PIXELS>,
     O: AxisName = Channels<PIXELS>,

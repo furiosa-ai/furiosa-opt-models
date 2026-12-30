@@ -100,7 +100,7 @@ impl<'s, 'c, 'x, Q, D, K, V, R, Projection, Write, Read>
         _: &mut Device,
         ((query, _), (read, memory)): ((Q, &'x R), &'s mut (D, &'c (K, V))),
     ) -> Self::Output {
-        let (keys, values): &'c (K, V) = *memory;
+        let (keys, values): &'c (K, V) = memory;
         (query, History(keys, values, &*read))
     }
 }

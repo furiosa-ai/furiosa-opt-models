@@ -186,12 +186,20 @@ impl<X, R: AxisName, B: AxisName> Live<X, R, B> {
 
     /// The tiles of `T` rows holding live rows, the last possibly partial. Rounded up by addition,
     /// so a loop over them is allocated for exactly the envelope's tiles.
+    #[expect(
+        clippy::manual_div_ceil,
+        reason = "a loop over a sum is allocated for exactly the envelope's trips"
+    )]
     pub fn count<T: AxisName>(&self) -> usize {
         (self.rows + T::SIZE - 1) / T::SIZE
     }
 
     /// The groups of `L` envelope rows the live rows touch, as `(first, count)`; none for no rows.
     /// The count subtracts nothing, so a loop over it stays bounded for a runtime start.
+    #[expect(
+        clippy::manual_div_ceil,
+        reason = "a loop over a sum is allocated for exactly the envelope's trips"
+    )]
     pub fn groups<L: AxisName>(&self) -> (usize, usize) {
         const { assert!(L::SIZE > 0 && R::SIZE.is_multiple_of(L::SIZE)) };
         let count = if self.rows == 0 {

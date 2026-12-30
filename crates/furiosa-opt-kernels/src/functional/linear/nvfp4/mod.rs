@@ -324,7 +324,7 @@ pub(crate) mod tests {
             codes[row * Input::SIZE + row] = f4e2m1::from_bits(0b0010);
         }
         let scales = vec![f8e4m3::from_f32(1.0); Output::SIZE * Input::SIZE / 16];
-        for input_scale in [0.03125, 0.3258928656578064] {
+        for input_scale in [0.03125, 0.325_892_87] {
             let linear =
                 linear::<Input, Output>(&mut device, &codes, &scales, input_scale, 1.0).await;
             let ties = [
@@ -386,7 +386,7 @@ pub(crate) mod tests {
         let scales: Vec<f8e4m3> = (0..O::SIZE * I::SIZE / 16)
             .map(|_| f8e4m3::from_f32(2f32.powf(6.0 * seeds.next().unwrap() + 2.0)))
             .collect();
-        let (input_scale, weight_scale_2) = (0.0424107164144516, 0.00017293295240961015);
+        let (input_scale, weight_scale_2) = (0.042_410_716, 0.000_172_932_95);
         let input: Vec<bf16> = seeds
             .by_ref()
             .take(I::SIZE)

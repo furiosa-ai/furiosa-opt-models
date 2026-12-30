@@ -5,7 +5,6 @@ use crate::functional::activation::elementwise::cast::convert;
 use crate::functional::collective::{ChipMap, rounds};
 use crate::functional::linear::panels::Count;
 use crate::primitives::hardware::ve::Packets;
-use crate::primitives::zip_with::Term;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::{Live, Rows};
 use furiosa_opt_std::prelude::*;
@@ -21,8 +20,8 @@ type Passes<R> = Symbol<Count<R, Tile>>;
 type Clusters = m![Tile / 16];
 type Slices<W> = m![Tile % 16 / 4, W / 128 # 64];
 type Elements<W> = m![Tile % 4, W % 128];
-type Time<W> = m![Tile % 4, W % 128 / 8];
 type Lanes<W> = m![W % 8];
+type Time<W> = m![Tile % 4, W % 128 / 8];
 type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
 pub(crate) type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
 
@@ -100,7 +99,7 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
             residual.tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass),
         );
         let added: Packed<bf16, W, N> =
-            add_interleaved::<m![Tile % 4], m![W % 128 / 8], Lanes<W>, Term, _, _, _, _, _>(
+            add_interleaved::<m![Tile % 4], m![W % 128 / 8], _, _, _, _, _>(
                 device,
                 &residual,
                 &rounded,

@@ -15,19 +15,9 @@ type Elements<E> = m![{ Symbol<Flat<E>> }];
 /// The FP32 vectors of the features the add keeps in its registers: the gate and the residual.
 const VECTORS: usize = 2;
 
-/// `left + right` in FP32, rounded once to BF16, the terms read interleaved along `Inputs` in
-/// `Time` packets of `Run` runs of `Packet` values, stored into `sink`.
-pub(crate) fn add_interleaved<
-    Time: M,
-    Run: M,
-    Packet: M,
-    Inputs: AxisName,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Element: M,
-    Out,
->(
+/// `left + right` in FP32, rounded once to BF16, the terms read interleaved in `Time`
+/// packets of `Run` runs, stored into `sink`.
+pub(crate) fn add_interleaved<Time: M, Run: M, Chip: M, Cluster: M, Slice: M, Element: M, Out>(
     device: &mut Device,
     left: &DmTensor<bf16, Chip, Cluster, Slice, Element>,
     right: &DmTensor<bf16, Chip, Cluster, Slice, Element>,

@@ -362,7 +362,7 @@ mod tests {
                         .enumerate()
                         .map(move |(at, value)| {
                             let turn = (at + 5 * group + row) % GROUP;
-                            let sign = if hash(turn + group, 23) % 2 == 0 {
+                            let sign = if hash(turn + group, 23).is_multiple_of(2) {
                                 1.0
                             } else {
                                 -1.0

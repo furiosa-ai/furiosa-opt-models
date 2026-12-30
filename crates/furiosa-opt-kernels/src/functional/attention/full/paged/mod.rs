@@ -236,7 +236,7 @@ pub(crate) fn attend_retained<
 {
     let attention = Scoring {
         heads: PhantomData,
-        scale: scale,
+        scale,
     };
     attention.items(
         &mut *context,
@@ -280,7 +280,7 @@ pub(crate) fn attend_items<
 ) -> Live<Attended<R, Heads, Groups, Head>, R> {
     let attention = Scoring {
         heads: PhantomData,
-        scale: scale,
+        scale,
     };
     let mut rows = TileMajor::<R, Heads, Groups, Head>::new();
     contramap::<_, { Transport::Tdma }, (), _>(context, (query.value().view(), rows.view_mut()));

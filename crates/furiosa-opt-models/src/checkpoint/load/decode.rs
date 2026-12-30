@@ -242,11 +242,11 @@ impl TensorView<'_> {
                             );
                         };
                         for (cell, at) in iter.range(start, start + count).enumerate() {
-                            if let Some(prev) = &mut run {
-                                if at == Some(prev.src + prev.len) {
-                                    prev.len += 1;
-                                    continue;
-                                }
+                            if let Some(prev) = &mut run
+                                && at == Some(prev.src + prev.len)
+                            {
+                                prev.len += 1;
+                                continue;
                             }
                             if let Some(prev) = run {
                                 flush(slice, prev);

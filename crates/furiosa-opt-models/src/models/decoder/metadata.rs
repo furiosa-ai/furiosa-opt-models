@@ -957,7 +957,7 @@ mod tests {
             ),
             (masked(Mask::Full), "full visibility masks are not served"),
             (
-                masked(Mask::Spans(vec![0..1])),
+                masked(Mask::Spans(vec![Range { start: 0, end: 1 }])),
                 "span visibility masks are not served",
             ),
             (
@@ -1067,9 +1067,12 @@ mod tests {
             (writing(vec![]), written),
             (writing(vec![0, 1]), written),
             (keeping(0..8), kept),
-            (keeping(3..2), kept),
+            (keeping(Range { start: 3, end: 2 }), kept),
             (masking(Mask::Spans(vec![0..2, 6..8])), masked),
-            (masking(Mask::Spans(vec![3..2])), masked),
+            (
+                masking(Mask::Spans(vec![Range { start: 3, end: 2 }])),
+                masked,
+            ),
             (
                 masking(Mask::Custom(make(&[7, 7], Dtype::F32)?)),
                 "custom mask must have BOOL or U8 dtype",

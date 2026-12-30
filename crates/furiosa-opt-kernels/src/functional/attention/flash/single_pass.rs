@@ -430,36 +430,6 @@ struct Landed<Chips: M> {
     values: Key<Chips>,
 }
 
-/// Unit `unit` of the query rows from row `from`, its queries and its first two spans in flight.
-fn land<U: Unit<Pairs>, Chips: M, Q: AxisName, Spans: AxisName, Pairs: AxisName>(
-    device: &mut Device,
-    (query, key, value): (
-        &Queries<Q, Pairs, Chips>,
-        &Tokens<Spans, Pairs, Chips>,
-        &Tokens<Spans, Pairs, Chips>,
-    ),
-    from: usize,
-    unit: usize,
-) -> Landed<Chips> {
-    Landed {
-        rows: U::queries(device, query, from, unit),
-        keys: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, 0),
-        first: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, 0),
-        later: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-            device,
-            key,
-            unit,
-            1.min(Spans::SIZE - 1),
-        ),
-        values: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-            device,
-            value,
-            unit,
-            1.min(Spans::SIZE - 1),
-        ),
-    }
-}
-
 /// A unit ready for its first trip, all in data memory so it may cross a loop: its queries, its
 /// first span's scores, and its second span's keys and values; its first span's values are staged.
 struct Ready<Chips: M> {
@@ -547,6 +517,36 @@ impl<
     }
 }
 
+/// Unit `unit` of the query rows from row `from`, its queries and its first two spans in flight.
+fn land<U: Unit<Pairs>, Chips: M, Q: AxisName, Spans: AxisName, Pairs: AxisName>(
+    device: &mut Device,
+    (query, key, value): (
+        &Queries<Q, Pairs, Chips>,
+        &Tokens<Spans, Pairs, Chips>,
+        &Tokens<Spans, Pairs, Chips>,
+    ),
+    from: usize,
+    unit: usize,
+) -> Landed<Chips> {
+    Landed {
+        rows: U::queries(device, query, from, unit),
+        keys: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, 0),
+        first: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, 0),
+        later: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+            device,
+            key,
+            unit,
+            1.min(Spans::SIZE - 1),
+        ),
+        values: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+            device,
+            value,
+            unit,
+            1.min(Spans::SIZE - 1),
+        ),
+    }
+}
+
 /// `key` into the register file by `T`: a load by Main holds Sub too, while Sub can load under a
 /// running product.
 fn load_score<const T: Tu, Chips: M>(device: &mut Device, key: Key<Chips>) -> Score<Chips> {
@@ -588,6 +588,10 @@ pub(crate) fn single_pass<
         return interval.with(output);
     }
     let keys = spans.extent();
+    #[expect(
+        clippy::manual_div_ceil,
+        reason = "a loop over a sum is allocated for exactly the envelope's trips"
+    )]
     let live = (keys + Span::SIZE - 1) / Span::SIZE;
     // The last span's live keys within its first half take the half span's geometry.
     let short = V::PREFIX && keys - (live - 1) * Span::SIZE <= half::HalfSpan::SIZE;

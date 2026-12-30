@@ -105,7 +105,7 @@ pub(super) fn batches(rows: impl IntoIterator<Item = usize>, largest: usize) -> 
 
         let mut start = 0;
         while start < count {
-            if batches.last().map_or(true, |batch| batch.rows == largest) {
+            if batches.last().is_none_or(|batch| batch.rows == largest) {
                 batches.push(Batch {
                     items: Vec::new(),
                     rows: 0,

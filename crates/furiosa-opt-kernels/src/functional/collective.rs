@@ -382,7 +382,7 @@ pub(crate) mod tests {
         device: &mut Device,
         input: HbmTensor<f32, ChipMap<2>, m![Hidden]>,
     ) -> HbmTensor<f32, ChipMap<2>, m![Hidden]> {
-        AllReduce::<2>::default().forward(device, input)
+        AllReduce::<2>.forward(device, input)
     }
 
     #[device(chip = 4)]
@@ -390,7 +390,7 @@ pub(crate) mod tests {
         device: &mut Device,
         input: HbmTensor<bf16, ChipMap<4>, m![Hidden]>,
     ) -> HbmTensor<bf16, ChipMap<4>, m![Hidden]> {
-        AllReduce::<4>::default().forward(device, input)
+        AllReduce::<4>.forward(device, input)
     }
 
     #[tokio::test(flavor = "current_thread")]

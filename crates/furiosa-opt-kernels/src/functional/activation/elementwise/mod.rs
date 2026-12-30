@@ -187,7 +187,7 @@ const fn part(elements: usize) -> usize {
     );
     let minimum = elements.div_ceil(SLICES).next_multiple_of(8);
     let mut part = if minimum < PART { minimum } else { PART };
-    while elements % part != 0 {
+    while !elements.is_multiple_of(part) {
         part -= 8;
     }
     part
@@ -197,7 +197,7 @@ const fn part(elements: usize) -> usize {
 const fn window(elements: usize) -> usize {
     let parts = elements / part(elements);
     let mut lanes = if parts < SLICES { parts } else { SLICES };
-    while parts % lanes != 0 {
+    while !parts.is_multiple_of(lanes) {
         lanes -= 1;
     }
     lanes * part(elements)

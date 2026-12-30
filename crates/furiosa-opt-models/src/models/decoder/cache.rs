@@ -339,7 +339,7 @@ mod tests {
         let apart = "paged cache layers do not follow one another";
         for (layers, message) in [
             (vec![], missing),
-            (slices(&[0..2])?, missing),
+            (slices(&[Range { start: 0, end: 2 }])?, missing),
             (slices(&[0..2, 2..3])?, "cache layers have unequal sizes"),
             (vec![words.clone(), words], whole),
             (vec![partial.clone(), partial], whole),

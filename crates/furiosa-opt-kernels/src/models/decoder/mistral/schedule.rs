@@ -806,7 +806,7 @@ fn rms_norm_encode<T: TileSpec>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_tile_layer<'c, 'i, 'p, T: TileSpec, const L: usize>(
+fn run_tile_layer<'c, T: TileSpec, const L: usize>(
     device: &mut Device,
     rows: usize,
     causal_rows: usize,
@@ -819,9 +819,9 @@ fn run_tile_layer<'c, 'i, 'p, T: TileSpec, const L: usize>(
     rot_high: &RotRows,
     cache: CachePool<'c>,
     slots: &SlotTable,
-    items: &'i DecodeItems,
+    items: &DecodeItems,
     shape: &DecodeShape,
-    pages: &'p AttnPages,
+    pages: &AttnPages,
 ) -> (NormDmT<bf16, T>, NormDmT<f8e4m3, T>, CachePool<'c>)
 where
     T::RowElem: crate::functional::rotary::RowAxis,
@@ -964,7 +964,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_tile<'c, 'i, 'p, T: TileSpec, const L: usize>(
+fn run_tile<'c, T: TileSpec, const L: usize>(
     device: &mut Device,
     rows: usize,
     causal_rows: usize,
@@ -974,9 +974,9 @@ fn run_tile<'c, 'i, 'p, T: TileSpec, const L: usize>(
     rot_high: &RotRows,
     cache: CachePool<'c>,
     slots: &SlotTable,
-    items: &'i DecodeItems,
+    items: &DecodeItems,
     shape: &DecodeShape,
-    pages: &'p AttnPages,
+    pages: &AttnPages,
 ) -> (HalfRows, CachePool<'c>)
 where
     T::RowElem: crate::functional::rotary::RowAxis,
@@ -1293,13 +1293,11 @@ fn attend_streamed<const ROWS: usize, Beside>(
     } else {
         // Keys after the last live row hold whatever the cache held.
         let at = WIDTH - partial;
-        let shifted: Spaced<Chips, Kv> = land_positions::<streamed::Keys<Kv>, _, _, _, _, _>(
-            device,
-            &pages.positions,
-            at - at % 2,
-        );
+        let odd = at % 2;
+        let shifted: Spaced<Chips, Kv> =
+            land_positions::<streamed::Keys<Kv>, _, _, _, _, _>(device, &pages.positions, at - odd);
         let mut grid = Channelled::<Chips, Kv, Head>::new();
-        if at % 2 == 0 {
+        if odd == 0 {
             let distance = dead_distance::<LAST, _, _>(device, &shifted);
             dead_grid(device, &distance, &mut grid);
         } else {
@@ -1555,6 +1553,10 @@ fn attend_sampled(
     let scale = f32::from_bits(SCALE as u32);
     let mut weights = Weights::<Chips, LocalKvHeads, Groups>::new();
     let mut product = SpanProduct::new();
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "device unrolling requires indexed loops"
+    )]
     #[unroll]
     for head in 0..2 {
         let sample = register_sample(device, keys, head);

@@ -631,7 +631,11 @@ pub(crate) fn scatter_rows<
     const MEDIUM: usize = LENGTHS[1];
     const SHORT: usize = LENGTHS[2];
     const {
-        assert!(LONG % MEDIUM == 0 && MEDIUM % SHORT == 0 && SHORT % PACKET == 0);
+        assert!(
+            LONG.is_multiple_of(MEDIUM)
+                && MEDIUM.is_multiple_of(SHORT)
+                && SHORT.is_multiple_of(PACKET)
+        );
     };
     let (start, live) = (rows.rows.start(), rows.rows.rows());
     for tile in 0..live / LONG {
@@ -999,7 +1003,7 @@ mod tests {
         let canary = || vec![bf16::from_f32(3.0); TOKENS * width];
 
         let mut sequential = Blocks::from_rows(device, canary()).await;
-        for row in 0..live {
+        for (row, &slot) in slots.iter().enumerate().take(live) {
             let half = |kv: usize| {
                 HostTensor::<bf16, m![KvHeads, Head]>::from_vec(
                     (0..KvHeads::SIZE * Head::SIZE)
@@ -1008,7 +1012,7 @@ mod tests {
             };
             let key = half(0).to_hbm(&mut device.pdma).await.unwrap();
             let value = half(1).to_hbm(&mut device.pdma).await.unwrap();
-            let slot = HostTensor::<i32, m![1]>::from_vec([offset(slots[row])])
+            let slot = HostTensor::<i32, m![1]>::from_vec([offset(slot)])
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();

@@ -52,8 +52,7 @@ fn selects_native_fp8_with_bf16_cache() {
 fn a_different_geometry_does_not_select_the_native_fp8_kernel() {
     let source = source(|config| config["intermediate_size"] = json!(12288));
     let error = CausalLM::<host::Storage>::new(&source, decoder::Options::new())
-        .err()
-        .expect("wrong geometry");
+        .expect_err("wrong geometry");
     assert!(
         error
             .to_string()

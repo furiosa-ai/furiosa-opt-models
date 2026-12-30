@@ -174,7 +174,7 @@ fn new_gelu_rows<D: CommitScalar<Lane = f32> + FetchCast<f32>, X: M, C: M, S: M,
     let tanh = zip_with(
         &mut *device,
         ZipWith::<Values<f32, X, C, S, E>>::on(|x, source| {
-            x.mul(source).mul1(0.79788456_f32).tanh()
+            x.mul(source).mul1(0.797_884_6_f32).tanh()
         }),
         (square.view(), &source),
     );
