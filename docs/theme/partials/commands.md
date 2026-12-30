@@ -37,7 +37,7 @@ curl http://127.0.0.1:{{ port }}/v1/rerank -H 'Content-Type: application/json' \
 {%- endif -%}
 {%- endmacro -%}
 {%- macro kv_cache(row) -%}
-{%- if "serve" not in inventory.tasks[row.task] %}—{% else -%}
+{%- if "serve" not in inventory.tasks[row.task] %}n/a{% else -%}
 <span class="pill">BF16</span>{% if "fp8_e4m3" in row.serve | default([]) %} <span class="pill">FP8</span>{% endif %}
 {%- endif -%}
 {%- endmacro -%}

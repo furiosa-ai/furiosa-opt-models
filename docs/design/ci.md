@@ -50,7 +50,7 @@ The cost is wall time as an author sees it: until a pull request is green, and u
 - **A test that needs no chip runs without one.**
   `test / cpu` runs beside `test / npu` on a runner with no device, so a host-only test never waits for chips and a test that opens one there fails at once.
 - **Device tests run in one pass.**
-  Each test opens the chips its topology needs and waits until they are free, so single- and multi-chip tests — including vLLM and SGLang together — share the 8-chip runner through one host lock pool ([Hardware](testing.md#hardware)).
+  Each test opens the chips its topology needs and waits until they are free, so single- and multi-chip tests, including vLLM and SGLang together, share the 8-chip runner through one host lock pool ([Hardware](testing.md#hardware)).
   When Rust device tests fail, downstream Python suites stop immediately instead of holding the runner.
 - **A pull request tests one checkpoint per signature.**
   The nightly run tests every checkpoint ([Scope](testing.md#scope)).

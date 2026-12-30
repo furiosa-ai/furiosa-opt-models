@@ -96,10 +96,11 @@ A test is classified along independent axes, each stated in one place, so that n
 | Framework | `vllm`, `sglang` | The plugin that holds the test |
 | Model kind | `kind(name=...)` | The test's directory: `decoder/`, `encoder/` or `diffusion/` |
 | Serving feature | `feature(name=..., when=...)` | The test, by a row of the [feature table](../serving/index.md#feature-support) |
+| Checkpoint | `checkpoint(id=..., source=...)` | The test, by the inventory row it opens; `source` says where its weights come from |
 
-`tests/integrations/conftest.py` derives the first three at collection, so a test never writes them.
+The shared harness in `tests/integrations/` derives the first three at collection, so a test never writes them.
 A module that opens one fixed checkpoint names it with `checkpoint(id=...)` and takes the `checkpoint` fixture, which finds it through the model inventory; `source="local"` reads the copy that `--checkpoint` names and skips the test without one.
-Marks take keyword arguments, which `-m` selects by.
+Marks take keyword arguments, which `-m` selects by. They need pytest 8.3 or later, as each plugin's `test` extra requires.
 
 ### Hardware
 

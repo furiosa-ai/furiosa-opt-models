@@ -23,7 +23,7 @@ A gated checkpoint needs the token that `hf auth login` stores there.
 
 ## Run the framework tests
 
-Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict.
+Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict. The `test` extra installs pytest 8.3 or later, below 9.2.
 Feature-specific tests may require additional extras; install those documented for the feature.
 Each plugin splits chip-free unit tests (`tests/cpu`) from device tests (`tests/npu`); see [what the tests check](../design/testing.md).
 
@@ -40,7 +40,7 @@ On a multi-chip host, pass `-n <workers> --dist loadgroup` to run NPU tests conc
 By default, inventory-parametrized tests run representative witnesses; pass `--all-models` to run every inventory checkpoint as nightly CI does.
 See the feature's serving guide for any additional test setup and model-specific inputs.
 
-`-m` narrows a run along four [axes](../design/testing.md#marks), which combine:
+`-m` narrows a run by the [marks](../design/testing.md#marks), which combine:
 
 ```bash
 python -m pytest integrations/furiosa-opt-vllm/tests -m 'cpu and kind(name="diffusion")'
@@ -51,7 +51,7 @@ A test that compares with [reference outputs](#reference-outputs) reads them fro
 
 Shared test setup lives in `tests/integrations/`: chip leases, inventory and reference selection, checkpoints, and feature marks are common to both frameworks.
 Each plugin's `tests/` adds what starts its framework on leased chips and stops it: the `support` package for vLLM, with its typed `LLM` options, and `serving.py` for SGLang.
-Shared input contracts are tested in the furiosa-opt-models Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
+Shared input contracts are tested in the root `tests/` suite, which the `lint` stage runs. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 
 ## Reference outputs
 

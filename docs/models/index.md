@@ -4,7 +4,7 @@
 {#- A level's cell: measured on the row itself, on the checkpoint whose layers it shares, or not at all. -#}
 {%- macro anchor(m) %}{{ m.doc }}.md#{{ m.id | lower | replace("/", "--") | replace(".", "-") }}{% endmacro -%}
 {%- macro cell(model, measured, own) -%}
-{%- if not own %}—{% elif measured is sameas model %}✓{% else %}as [{{ measured.id.split("/")[1] }}]({{ anchor(measured) }}){% endif -%}
+{%- if not own %}n/a{% elif measured is sameas model %}✓{% else %}as [{{ measured.id.split("/")[1] }}]({{ anchor(measured) }}){% endif -%}
 {%- endmacro -%}
 # Models
 
@@ -57,7 +57,7 @@ From the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }} at [`{{ 
 | {{ k(w.input) }} in, {{ k(w.output) }} out | Concurrency | TTFT (ms) | TPOT (ms) | Output tokens/s |
 | --- | --- | --- | --- | --- |
 {% for r in measured | sort(attribute="concurrency") | sort(attribute="model") -%}
-| {% for m in inventory.models if m.id | lower == r.model %}[{{ m.id }}]({{ m.doc }}.md){% endfor %} | {{ r.concurrency }} | {{ "%.0f" | format(r.ttft_ms) }} | {{ "%.1f" | format(r.tpot_ms) }} | {{ "%.0f" | format(r.output_tokens_per_s) if r.output_tokens_per_s is not none else "—" }} |
+| {% for m in inventory.models if m.id | lower == r.model %}[{{ m.id }}]({{ m.doc }}.md){% endfor %} | {{ r.concurrency }} | {{ "%.0f" | format(r.ttft_ms) }} | {{ "%.1f" | format(r.tpot_ms) }} | {{ "%.0f" | format(r.output_tokens_per_s) if r.output_tokens_per_s is not none else "n/a" }} |
 {% endfor %}
 {%- endif %}
 {%- endfor %}
@@ -107,7 +107,7 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 | Family | Serving | Phase |
 | --- | --- | --- |
 | Text generation | Throughput against interactivity; TTFT and TPOT | Prefill and decode calls, by total time and device time |
-| Embedding & reranking | Throughput against request latency; request latency | — |
+| Embedding & reranking | Throughput against request latency; request latency | n/a |
 
 - **Trend charts** plot each measurement as its change from the commit measured before it, so one commit's effect reads the same at every scale. A level's budget is a dashed line. Hover a point for both values in milliseconds and the CI run; select it to open the commit. A commit on main shows its pull request's measurement of the same tree, so a pull request merged while behind main leaves no point; the nightly run adds points of main itself.
 - **Throughput charts** draw the latest four nightly commits, the newest in color, each a curve over the nightly concurrencies. Throughput is concurrency × 1000 / the median TPOT or request latency, a decode or request rate of the chip; for text it leaves out prompt processing. Interactivity is 1000 / median TPOT, the token rate one request sees. A point that moves down at the same concurrency is slower; a curve that flattens shows throughput stopped growing, not where the bottleneck is.
