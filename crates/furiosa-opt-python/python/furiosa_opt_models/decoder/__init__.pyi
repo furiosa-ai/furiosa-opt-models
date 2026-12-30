@@ -269,18 +269,6 @@ class Spec:
     r"""
     Capabilities and compiled limits of a `Decoder`, a `CausalLM` or a `Classifier`.
     """
-    def partition(self, sequences: collections.abc.Sequence[Sequence]) -> list[range]:
-        r"""
-        Partition the sequences in this step into flat row ranges within this model's row and
-        prompt-slot limits, using its cache geometry.
-        A call separates sequences whose physical cache blocks have a read/write or write/write
-        conflict, including partial blocks. Shared committed prefixes remain in one call.
-        The ranges preserve input order; the framework must order a prefix writer before a reader
-        that needs its new history.
-
-        Raises:
-            ValueError: A row limit or cache table is invalid.
-        """
     @property
     def architecture(self) -> builtins.str:
         r"""
@@ -337,6 +325,18 @@ class Spec:
         Labels a `Classifier` scores each kept row on, or `None` for another root.
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def partition(self, sequences: collections.abc.Sequence[Sequence]) -> list[range]:
+        r"""
+        Partition the sequences in this step into flat row ranges within this model's row and
+        prompt-slot limits, using its cache geometry.
+        A call separates sequences whose physical cache blocks have a read/write or write/write
+        conflict, including partial blocks. Shared committed prefixes remain in one call.
+        The ranges preserve input order; the framework must order a prefix writer before a reader
+        that needs its new history.
+
+        Raises:
+            ValueError: A row limit or cache table is invalid.
+        """
     def __repr__(self) -> builtins.str: ...
 
 def validate_token_ids(ids: collections.abc.Sequence[int], vocabulary: builtins.int) -> None:
