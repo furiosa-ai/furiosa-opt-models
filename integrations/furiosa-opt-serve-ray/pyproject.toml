@@ -3,9 +3,9 @@ requires = ["uv_build>=0.11,<0.12"]
 build-backend = "uv_build"
 
 [project]
-name = "furiosa-opt-ray"
+name = "furiosa-opt-serve-ray"
 version = "0.1.0"
-description = "Optional metrics-based Ray Serve router for Furiosa model frontends"
+description = "Optional Ray Serve router for opt-serve replica telemetry"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"

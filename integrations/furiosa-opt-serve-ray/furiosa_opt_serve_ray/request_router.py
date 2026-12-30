@@ -1,4 +1,4 @@
-"""An optional metrics-based Ray Serve RequestRouter for advanced replica selection."""
+"""An optional Ray Serve RequestRouter for opt-serve replica telemetry."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from .metrics import (
 
 try:
     from ray.serve.request_router import RequestRouter
-except ImportError:  # The parser and profile package can be used without installing Ray.
+except ImportError:  # The metrics parser can be used without installing Ray.
 
     class RequestRouter:
         """Import-time stub; deploys require the package's optional Ray dependency."""
@@ -43,10 +43,10 @@ def replica_key(replica: Any) -> str:
 
 
 class StaticMetricsEndpointResolver:
-    """Resolve replicas from an explicit ID-to-URL mapping.
+    """Resolve opt-serve replicas from an explicit ID-to-URL mapping.
 
     Autoscaled deployments should provide their own resolver that discovers
-    metrics endpoints as Ray replicas join and leave the deployment.
+    opt-serve metrics endpoints as Ray replicas join and leave the deployment.
     """
 
     def __init__(self, endpoints: Mapping[str, str]):
@@ -71,7 +71,7 @@ def _fetch_metrics(url: str, timeout_s: float) -> str:
         return response.read().decode("utf-8")
 
 
-class ReplicaMetricsRequestRouter(RequestRouter):
+class OptServeMetricsRequestRouter(RequestRouter):
     """Rank replicas using opt-serve's backend-owned load metrics.
 
     The endpoint resolver owns the mapping from Ray replica IDs to metrics URLs

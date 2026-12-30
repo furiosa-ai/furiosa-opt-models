@@ -4,9 +4,9 @@ from dataclasses import dataclass, field
 import pytest
 
 from furiosa_opt_models import telemetry
-from furiosa_opt_ray import request_router
-from furiosa_opt_ray.metrics import parse_replica_metrics
-from furiosa_opt_ray.request_router import ReplicaMetricsRequestRouter
+from furiosa_opt_serve_ray import request_router
+from furiosa_opt_serve_ray.metrics import parse_replica_metrics
+from furiosa_opt_serve_ray.request_router import OptServeMetricsRequestRouter
 
 OPT_SERVE_METRICS = """# TYPE furiosa_opt_models_replica_queued_requests gauge
 furiosa_opt_models_replica_queued_requests{model="Qwen/Qwen3-8B",dp_group="0"} 2
@@ -75,10 +75,10 @@ def test_ray_router_ranks_opt_serve_replicas_by_backend_metrics(
         lambda url, timeout_s: exposition_by_url[url],
     )
 
-    router = ReplicaMetricsRequestRouter()
+    router = OptServeMetricsRequestRouter()
     router.initialize_state(
         endpoint_resolver_class_path=(
-            "furiosa_opt_ray.request_router:StaticMetricsEndpointResolver"
+            "furiosa_opt_serve_ray.request_router:StaticMetricsEndpointResolver"
         ),
         endpoint_resolver_kwargs={
             "endpoints": {

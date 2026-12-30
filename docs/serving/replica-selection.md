@@ -70,7 +70,7 @@ llm-d EPP integrates with Envoy using ext-proc and owns endpoint scoring. Use it
 
 Ray Serve already balances requests using Ray's per-replica queue state. Ray Serve LLM also exposes the public `PrefixCacheAffinityRouter` (alpha in Ray 2.49), which combines queue length with prompt-text prefix history and works independently of whether the LLM engine is vLLM or SGLang. It does not scrape backend Prometheus metrics or KV events. Ray Serve LLM has a separate SGLang engine integration through `SGLangServer`; current Ray docs mark community SGLang support as early development. Current Ray upstream source also contains `KVAwareRouter`, which consumes vLLM KV events for block-aware routing.
 
-Ray's built-in queue and prefix routers cover common vLLM and SGLang deployments. The optional `furiosa-opt-ray` adapter is limited to `opt-serve`, whose backend-owned Prometheus metrics are not inputs to those Ray routers. It applies a configurable weighted score to opt-serve queued requests, running requests, reserved tokens, and cache utilization. It does not wrap a model server, consume KV events, or assign NPUs. Ray's router API does not define how to find a replica's metrics URL, so the deployment must provide an endpoint resolver:
+Ray's built-in queue and prefix routers cover common vLLM and SGLang deployments. The optional `furiosa-opt-serve-ray` adapter is limited to `opt-serve`, whose backend-owned Prometheus metrics are not inputs to those Ray routers. It applies a configurable weighted score to opt-serve queued requests, running requests, reserved tokens, and cache utilization. It does not wrap a model server, consume KV events, or assign NPUs. Ray's router API does not define how to find a replica's metrics URL, so the deployment must provide an endpoint resolver:
 
 ```python
 from ray import serve
@@ -78,10 +78,10 @@ from ray import serve
 
 @serve.deployment(
     request_router_config={
-        "request_router_class": ("furiosa_opt_ray.request_router.ReplicaMetricsRequestRouter"),
+        "request_router_class": ("furiosa_opt_serve_ray.request_router.OptServeMetricsRequestRouter"),
         "request_router_kwargs": {
             "endpoint_resolver_class_path": (
-                "furiosa_opt_ray.request_router:StaticMetricsEndpointResolver"
+                "furiosa_opt_serve_ray.request_router:StaticMetricsEndpointResolver"
             ),
             "endpoint_resolver_kwargs": {
                 "endpoints": {
@@ -100,7 +100,7 @@ The included static resolver is suitable for fixed replica sets. Autoscaled depl
 
 Use the Ray routing path that matches each frontend:
 
-- `opt-serve` can use `furiosa-opt-ray` to route from shared `furiosa_opt_models_*` metrics, including reserved-token load.
+- `opt-serve` can use `furiosa-opt-serve-ray` to route from shared `furiosa_opt_models_*` metrics, including reserved-token load.
 - vLLM can use Ray's built-in queue and prompt-prefix routing. Current Ray upstream also has the vLLM event-based `KVAwareRouter` for block-aware routing.
 - SGLang can use Ray's built-in queue and prompt-prefix routing with its `SGLangServer` engine integration; Ray documents community SGLang support as early development.
 
@@ -115,7 +115,7 @@ Ray LLM's built-in `KVAwareRouter` is a separate, vLLM-specific event path:
 
 - Requests need token IDs so `KVTokenTracker` can track request and replica state through the request lifecycle.
 - The vLLM deployment must publish ZeroMQ KV events and provide a replay endpoint.
-- Ray's SGLang engine integration does not supply this vLLM event protocol, and there is no opt-serve event adapter. `furiosa-opt-ray` does not implement KV-event routing.
+- Ray's SGLang engine integration does not supply this vLLM event protocol, and there is no opt-serve event adapter. `furiosa-opt-serve-ray` does not implement KV-event routing.
 
 References:
 
