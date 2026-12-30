@@ -297,145 +297,94 @@ type DownOwnTile<T> = HbmTensor<bf16, Chips, m![{ DownBlocks }, T / 8, T % 8, Hi
 type DownPeerTile<T> =
     HbmTensor<bf16, Chips, m![{ DownOwner }, { DownBlocks }, T / 8, T % 8, Hidden % 640]>;
 
-/// Hardware tile geometry for single-fill (`live <= 256`) paths; `Narrow16` keeps 2 row slices.
-trait TileSpec: AxisName + 'static {
-    type Cl: M + 'static;
-    type RowSlices: M + 'static;
-    type RowElem: M + 'static;
+/// The rows of one fill of `T`, whose fills a slice holds one after another.
+#[derive(Clone, Debug)]
+struct FillOf<T>(PhantomData<T>);
+
+impl<T: AxisName> AxisName for FillOf<T> {
+    const NAME: Ident = Ident::new("FillRows");
+    const SIZE: usize = if T::SIZE < Wide::SIZE {
+        T::SIZE
+    } else {
+        Wide::SIZE
+    };
 }
 
-impl TileSpec for Narrow16 {
-    type Cl = m![Narrow16 / 8];
-    type RowSlices = m![Narrow16 % 8 / 4 # 8];
-    type RowElem = m![Narrow16 % 4];
+/// The rows of a fill that one slice holds: eight slices of either cluster share a fill, unless that
+/// is fewer than four rows a slice.
+#[derive(Clone, Debug)]
+struct SliceRows<T>(PhantomData<T>);
+
+impl<T: AxisName> AxisName for SliceRows<T> {
+    const NAME: Ident = Ident::new("SliceRows");
+    const SIZE: usize = if FillOf::<T>::SIZE < 64 {
+        4
+    } else {
+        FillOf::<T>::SIZE / 16
+    };
 }
 
-impl TileSpec for Narrow32 {
-    type Cl = m![Narrow32 / 16];
-    type RowSlices = m![Narrow32 % 16 / 4 # 8];
-    type RowElem = m![Narrow32 % 4];
-}
-
-impl TileSpec for Narrow64 {
-    type Cl = m![Narrow64 / 32];
-    type RowSlices = m![Narrow64 % 32 / 4];
-    type RowElem = m![Narrow64 % 4];
-}
-
-impl TileSpec for Narrow128 {
-    type Cl = m![Narrow128 / 64];
-    type RowSlices = m![Narrow128 % 64 / 8];
-    type RowElem = m![Narrow128 % 8];
-}
-
-impl TileSpec for Wide {
-    type Cl = m![Wide / 128];
-    type RowSlices = m![Wide % 128 / 16];
-    type RowElem = m![Wide % 16];
-}
-
-/// Every fill of a prompt chunk at once: a slice holds 16 rows of each.
-impl TileSpec for MaxRows {
-    type Cl = m![MaxRows % 256 / 128];
-    type RowSlices = m![MaxRows % 128 / 16];
-    type RowElem = m![MaxRows / 256, MaxRows % 16];
-}
+type FillRows<T> = Symbol<FillOf<T>>;
+type RowCluster<T> = m![T % ({ FillRows<T> }) / ({ FillRows<T> } / 2)];
+type RowSlices<T> = m![T % ({ FillRows<T> } / 2) / ({ Symbol<SliceRows<T>> }) # 8];
+/// A slice's rows of every fill.
+type RowElem<T> = m![T / ({ FillRows<T> }), T % ({ Symbol<SliceRows<T>> })];
 
 type NormDmT<D, T> = DmTensor<
     D,
     Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, { HalfParts }],
-    m![{ <T as TileSpec>::RowElem }, Hidden % 80],
+    RowCluster<T>,
+    m![{ RowSlices<T> }, { HalfParts }],
+    m![{ RowElem<T> }, Hidden % 80],
 >;
 
 type NormVrfT<T> = VrfTensor<
     f32,
     Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, { HalfParts }],
-    m![{ <T as TileSpec>::RowElem }, Hidden % 80],
+    RowCluster<T>,
+    m![{ RowSlices<T> }, { HalfParts }],
+    m![{ RowElem<T> }, Hidden % 80],
 >;
 
-type RedDmT<T> = DmTensor<
-    f32,
-    Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, 1 # 32],
-    m![{ <T as TileSpec>::RowElem }, 1 # 8],
->;
+type RedDmT<T> =
+    DmTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 1 # 32], m![{ RowElem<T> }, 1 # 8]>;
 
-type BcastDmT<T> = DmTensor<
-    f32,
-    Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, 32],
-    m![{ <T as TileSpec>::RowElem }, 1 # 8],
->;
+type BcastDmT<T> =
+    DmTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 32], m![{ RowElem<T> }, 1 # 8]>;
 
 type InvRmsVrfT<T> = VrfTensor<
     f32,
     Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, { HalfParts }],
-    m![{ <T as TileSpec>::RowElem }, 1 # 8],
+    RowCluster<T>,
+    m![{ RowSlices<T> }, { HalfParts }],
+    m![{ RowElem<T> }, 1 # 8],
 >;
 
-type RedScaleDmT<T> = DmTensor<
-    f32,
-    Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, 1 # 32],
-    ScaleScalar,
->;
+type RedScaleDmT<T> =
+    DmTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 1 # 32], ScaleScalar>;
 
-type RedScaleVrfT<T> = VrfTensor<
-    f32,
-    Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, 1 # 32],
-    ScaleScalar,
->;
+type RedScaleVrfT<T> =
+    VrfTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 1 # 32], ScaleScalar>;
 
-type GainDmT<T> = DmTensor<
-    bf16,
-    Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, { HalfParts }],
-    m![Hidden % 80],
->;
+type GainDmT<T> =
+    DmTensor<bf16, Chips, RowCluster<T>, m![{ RowSlices<T> }, { HalfParts }], m![Hidden % 80]>;
 
-type GainVrfT<T> = VrfTensor<
-    f32,
-    Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, { HalfParts }],
-    m![Hidden % 80],
->;
+type GainVrfT<T> =
+    VrfTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, { HalfParts }], m![Hidden % 80]>;
 
 type AttnOutDmT<D, T> = DmTensor<
     D,
     Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, LocalQHeads, Head / 64],
-    m![{ <T as TileSpec>::RowElem }, Head % 64],
+    RowCluster<T>,
+    m![{ RowSlices<T> }, LocalQHeads, Head / 64],
+    m![{ RowElem<T> }, Head % 64],
 >;
 
-type AttnInvDmT<T> = DmTensor<
-    f32,
-    Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, LocalQHeads, Head / 64],
-    ScaleScalar,
->;
+type AttnInvDmT<T> =
+    DmTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, LocalQHeads, Head / 64], ScaleScalar>;
 
-type AttnInvVrfT<T> = VrfTensor<
-    f32,
-    Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, LocalQHeads, Head / 64],
-    ScaleScalar,
->;
+type AttnInvVrfT<T> =
+    VrfTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, LocalQHeads, Head / 64], ScaleScalar>;
 
 /// What a prompt chunk's step does besides its contractions, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,9 +405,9 @@ const WORK: StepWork = StepWork {
 type RowsAllDm<D, T> = DmTensor<
     D,
     Chips,
-    <T as TileSpec>::Cl,
-    m![{ <T as TileSpec>::RowSlices }, { HalfParts }],
-    m![Fills, { <T as TileSpec>::RowElem }, Hidden % 80],
+    RowCluster<T>,
+    m![{ RowSlices<T> }, { HalfParts }],
+    m![Fills, { RowElem<T> }, Hidden % 80],
 >;
 
 type AttendedAllHbm<T> =
@@ -775,11 +724,11 @@ where
     contramap::<Dst, { Transport::Direct(Tu::Sub) }, (), _>(device, args)
 }
 
-fn local_sq_tile<T: TileSpec>(device: &mut Device, res: &NormDmT<bf16, T>) -> RedDmT<T> {
+fn local_sq_tile<T: AxisName>(device: &mut Device, res: &NormDmT<bf16, T>) -> RedDmT<T> {
     square_sum::<Hidden, _, _, _, _, _, _>(device, res)
 }
 
-fn rms_norm_encode<T: TileSpec>(
+fn rms_norm_encode<T: AxisName>(
     device: &mut Device,
     res: &NormDmT<bf16, T>,
     gain_hbm: &WideGainHbm,
@@ -803,7 +752,7 @@ fn rms_norm_encode<T: TileSpec>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_tile_layer<'c, T: TileSpec, const L: usize>(
+fn run_tile_layer<'c, T: AxisName, const L: usize>(
     device: &mut Device,
     rows: usize,
     causal_rows: usize,
@@ -819,10 +768,7 @@ fn run_tile_layer<'c, T: TileSpec, const L: usize>(
     items: &DecodeItems,
     shape: &DecodeShape,
     pages: &AttnPages,
-) -> (NormDmT<bf16, T>, NormDmT<f8e4m3, T>, CachePool<'c>)
-where
-    T::RowElem: crate::kernels::rotary::RowAxis,
-{
+) -> (NormDmT<bf16, T>, NormDmT<f8e4m3, T>, CachePool<'c>) {
     let qkv_w_hbm = Depth::layer(&stack.qkv_codes, l);
     let qkv_sc_hbm = Depth::layer(&stack.qkv_scale, l);
     let qkv_spill = gather::<HiddenSpillTile<T>, _>(device, &coded);
@@ -961,7 +907,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_tile<'c, T: TileSpec, const L: usize>(
+fn run_tile<'c, T: AxisName, const L: usize>(
     device: &mut Device,
     rows: usize,
     causal_rows: usize,
@@ -974,10 +920,7 @@ fn run_tile<'c, T: TileSpec, const L: usize>(
     items: &DecodeItems,
     shape: &DecodeShape,
     pages: &AttnPages,
-) -> (HalfRows, CachePool<'c>)
-where
-    T::RowElem: crate::kernels::rotary::RowAxis,
-{
+) -> (HalfRows, CachePool<'c>) {
     let history = pages
         .history
         .extent::<m![{ Symbol<causal::Reach<AttnWindows>> }]>();
@@ -1019,7 +962,7 @@ where
 }
 
 /// Normalizes and encodes every fill of the running residual in one pass.
-fn encode_all<T: TileSpec>(
+fn encode_all<T: AxisName>(
     device: &mut Device,
     all: RowsAllDm<bf16, Wide>,
     gain: &WideGainHbm,
@@ -1054,7 +997,7 @@ fn first_fill(rows: &QHbm<MaxRows>) -> QHbm<Wide> {
 }
 
 /// Stores the half of the sums each chip keeps: chip `c` keeps cluster `c`.
-fn keep_half<T: TileSpec>(device: &mut Device, sums: &DownOutDm<T>) -> DownOwnTile<T> {
+fn keep_half<T: AxisName>(device: &mut Device, sums: &DownOutDm<T>) -> DownOwnTile<T> {
     let mut own = HbmTensor::new();
     // A call for each chip: the device compiler refuses these chip tiles in an unrolled loop.
     let mut copy = |chip: usize| {
@@ -1071,7 +1014,7 @@ fn keep_half<T: TileSpec>(device: &mut Device, sums: &DownOutDm<T>) -> DownOwnTi
 }
 
 /// Stores the half each chip gives away on both chips, in the slot of its sender.
-fn send_half<T: TileSpec>(device: &mut Device, sums: &DownOutDm<T>) -> DownPeerTile<T> {
+fn send_half<T: AxisName>(device: &mut Device, sums: &DownOutDm<T>) -> DownPeerTile<T> {
     let mut sent: DmTensor<bf16, Chips, m![1 # 2], DownRed<T>, m![T % 8, Hidden % 640]> =
         DmTensor::new();
     let mut copy = |chip: usize| {
@@ -1096,7 +1039,7 @@ fn send_half<T: TileSpec>(device: &mut Device, sums: &DownOutDm<T>) -> DownPeerT
 }
 
 /// Loads the half each chip's peer sent.
-fn land_half<T: TileSpec>(device: &mut Device, slots: &DownPeerTile<T>) -> NormDmT<bf16, T> {
+fn land_half<T: AxisName>(device: &mut Device, slots: &DownPeerTile<T>) -> NormDmT<bf16, T> {
     let mut landed = NormDmT::<bf16, T>::new();
     let mut copy = |chip: usize| {
         let from = slots
@@ -1976,7 +1919,7 @@ fn run_prefill<'c, const L: usize>(
 }
 
 /// Writes a fill of `silu(gate) * up` as the down projection's activation codes.
-fn activate<T: TileSpec>(
+fn activate<T: AxisName>(
     device: &mut Device,
     work: StepWork,
     products: MlpDownSpillFull,
