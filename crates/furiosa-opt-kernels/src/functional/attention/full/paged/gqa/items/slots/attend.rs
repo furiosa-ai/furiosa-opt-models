@@ -10,38 +10,18 @@ use crate::primitives::{
 };
 use crate::tensor::cache::Block;
 
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    QRows: AxisName,
-    ORows: AxisName,
-    D: ItemKvScalar,
-    T: AxisName,
-    J: AxisName,
-    Chips: M + 'static,
-    H,
-    S,
->
-    Module<(
-        (
-            &HeadRows<QRows, KvHeads, Groups, Head, Chips>,
-            &mut HeadRows<ORows, KvHeads, Groups, Head, Chips>,
-        ),
-        (
-            &Slots<KvHeads, Head, Waves, T, J, Chips>,
-            Shape,
-            Layer<&Blocks<KvHeads, Head, Block, D, Chips>>,
-        ),
-        ((&H, &mut S), usize),
-    )> for Attention<KvHeads, Groups, Head>
-where
-    H: for<'s> Module<&'s mut S, Output = ()>,
-{
-    type Output = ();
-
-    fn forward(
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
+    pub(crate) fn slots<
+        Waves: AxisName,
+        QRows: AxisName,
+        ORows: AxisName,
+        D: ItemKvScalar,
+        T: AxisName,
+        J: AxisName,
+        Chips: M + 'static,
+        H,
+        S,
+    >(
         &self,
         context: &mut Device,
         ((query, attended), (items, shape, pool), ((boundary, state), guests)): (
@@ -56,7 +36,9 @@ where
             ),
             ((&H, &mut S), usize),
         ),
-    ) {
+    ) where
+        H: for<'s> Module<&'s mut S, Output = ()>,
+    {
         const {
             assert!(
                 T::SIZE == Run::<KvHeads, D>::SIZE && J::SIZE == Slot::<KvHeads, D>::SIZE,
@@ -339,7 +321,7 @@ where
     }
 }
 
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     fn slots_state<J: AxisName, Chips: M>(
         &self,
     ) -> Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>> {

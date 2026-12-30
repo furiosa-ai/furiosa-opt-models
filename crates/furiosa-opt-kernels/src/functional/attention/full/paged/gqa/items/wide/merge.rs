@@ -7,7 +7,6 @@
 //! - A row of one item has no inputs and writes the spare row: its wave wrote its row.
 
 use super::*;
-use crate::Module;
 use crate::functional::attention::softmax::merge::merge;
 use crate::primitives::{
     Keyed, Lengths, Map, Transport, ZipWith, contramap, flat_map, map, zip_with,
@@ -18,30 +17,10 @@ type Values<Slices, T, Chips = Chip> = DmTensor<i32, Chips, m![1 # 2], Slices, m
 /// One value a job, or a job's input, every job on every slice.
 type Jobs<T, Chips = Chip> = Values<m![1 # 256], T, Chips>;
 
-/// Rows `8 tile .. 8 tile + 8` of `items`, each merged from its items' `partials` and `scales`
-/// into its row of `attended`.
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    Rows: AxisName,
-    Chips: M,
-    Time: AxisName,
->
-    Module<(
-        &Wide<KvHeads, Head, Waves, Chips, Time>,
-        (
-            &HbmTensor<f32, Chips, m![Columns, KvHeads, Groups, Head]>,
-            &HbmTensor<f32, Chips, m![Columns, KvHeads, Groups, Lane]>,
-        ),
-        usize,
-        HbmTensorViewMut<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
-    )> for Attention<KvHeads, Groups, Head>
-{
-    type Output = ();
-
-    fn forward(
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
+    /// Rows `8 tile .. 8 tile + 8` of `items`, each merged from its items' `partials` and `scales`
+    /// into its row of `attended`.
+    pub(crate) fn merge<Waves: AxisName, Rows: AxisName, Chips: M, Time: AxisName>(
         &self,
         context: &mut Device,
         (items, (partials, scales), tile, attended): (

@@ -261,7 +261,7 @@ fn block_entries<P: Panel, W: AxisName>(
 /// exponents, so a block's scores take at most 512 F32 keys a row however wide the block.
 fn probabilities<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>(
     context: &mut Device,
-    attention: &Attention<KvHeads, Groups, Head>,
+    attention: &Scoring<KvHeads, Groups, Head>,
     keys: &Staged<KvHeads, Head, P>,
     query: &Group<KvHeads, Groups, Head, T>,
     running: &state::Running<KvHeads, Groups, T>,
@@ -383,7 +383,7 @@ pub(crate) fn fold_block<
     W: AxisName,
 >(
     context: &mut Device,
-    attention: &Attention<KvHeads, Groups, Head>,
+    attention: &Scoring<KvHeads, Groups, Head>,
     input: (&Table<W>, Layer<&Blocks<KvHeads, Head>>),
     at: usize,
     query: &Group<KvHeads, Groups, Head, T>,
@@ -449,7 +449,7 @@ pub(crate) fn fold_block<
 /// key, so each contraction sums the whole block and no per-panel partials remain.
 pub(crate) fn fold_wide<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>(
     context: &mut Device,
-    attention: &Attention<KvHeads, Groups, Head>,
+    attention: &Scoring<KvHeads, Groups, Head>,
     in_dm: &InDm<KvHeads, Head, Wide>,
     query: &Group<KvHeads, Groups, Head, T>,
     state: (
@@ -615,7 +615,7 @@ pub(crate) fn score<
     Q: M,
 >(
     context: &mut Device,
-    attention: &Attention<KvHeads, Groups, Head>,
+    attention: &Scoring<KvHeads, Groups, Head>,
     query: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
     key: &fresh::Keys<KvHeads, Groups, Head>,
     scores: &mut PanelScores<KvHeads, Groups, P, T>,
@@ -642,7 +642,7 @@ pub(crate) fn score_tiles<
     E: M,
 >(
     context: &mut Device,
-    attention: &Attention<KvHeads, Groups, Head>,
+    attention: &Scoring<KvHeads, Groups, Head>,
     query: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
     key: &fresh::Keys<KvHeads, Groups, Head>,
     scores: DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,

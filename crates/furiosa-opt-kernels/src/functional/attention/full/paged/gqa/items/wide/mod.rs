@@ -169,7 +169,7 @@ impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M, Time: AxisNam
     dead_code,
     reason = "the lint misses uses of inherent associated types"
 )]
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     /// An item tensor on the token slices of a cluster's 16 columns, `E` its elements.
     pub(super) type WideDm<D: Scalar, E: M, Chips: M> =
         Self::ItemDm<ColumnSlices<m![Block]>, D, E, Chips>;

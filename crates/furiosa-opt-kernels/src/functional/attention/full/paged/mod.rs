@@ -41,7 +41,11 @@ mod gqa {
     pub(crate) mod items;
 }
 
-type Attention<Heads, Groups, Head> = attention::Attention<PhantomData<(Heads, Groups, Head)>, f32>;
+/// How a launch's heads score their keys: every pass over a row of them multiplies its scores alike.
+pub(crate) struct Scoring<Heads, Groups, Head> {
+    pub(crate) heads: PhantomData<(Heads, Groups, Head)>,
+    pub(crate) scale: f32,
+}
 
 /// The staged arrays of a launch, which the closure names one at a time.
 struct Arrays<F>(F);
@@ -219,11 +223,11 @@ where
             &mut Rows<Reach, Heads, Groups, Head>,
         ),
     ) {
-        let attention = attention::Attention {
+        let attention = Scoring {
             heads: self.heads,
             scale: self.scale.into(),
         };
-        attention.forward(
+        attention.items(
             &mut *context,
             (
                 query,
@@ -234,7 +238,7 @@ where
         );
         // The chunks run `boundary` only when no item did.
         let idle = (Reach::SIZE - work.items.rows()) / Reach::SIZE;
-        attention.forward(
+        attention.chunks(
             context,
             (
                 (query, history.key, history.value),
@@ -338,7 +342,7 @@ impl<
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
         ),
     ) -> Self::Output {
-        let attention = attention::Attention {
+        let attention = Scoring {
             heads: self.heads,
             scale: self.scale.into(),
         };
@@ -352,7 +356,7 @@ impl<
         let rows: Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head> =
             unsafe { rows.reshape() };
         let mut attended = Rows::<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>::new();
-        attention.forward(
+        attention.items(
             &mut *context,
             (
                 &rows,

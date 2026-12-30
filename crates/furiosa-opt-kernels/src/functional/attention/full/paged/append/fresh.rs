@@ -145,7 +145,7 @@ pub(crate) fn register_keys<Groups: AxisName, KvHeads: AxisName, Head: AxisName,
 /// row: a softmax rounds only its probabilities.
 pub(crate) fn fresh_scores<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Q: M, E: M>(
     context: &mut Device,
-    attention: &Attention<KvHeads, Groups, Head>,
+    attention: &Scoring<KvHeads, Groups, Head>,
     projected: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
     key: &Keys<KvHeads, Groups, Head>,
     output: DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,

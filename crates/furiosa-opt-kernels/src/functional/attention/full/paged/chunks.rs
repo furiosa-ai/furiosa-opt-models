@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use std::{fmt, io};
 
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
-use super::{Arrays, Attention};
+use super::{Arrays, Scoring};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::scalar::Value;
@@ -620,35 +620,10 @@ impl Run {
     }
 }
 
-/// Attends the `live` sequences of `invocation`, each from its start row of the batch `All`; with
-/// `keeps` 1 the first record of the first runs `boundary` on its state under its causal block.
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    All: AxisName,
-    Sequences: AxisName,
-    W: AxisName,
-    H,
-    S,
->
-    Module<(
-        (
-            &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
-            &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
-            &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
-        ),
-        (&Invocation<Sequences, W>, usize),
-        Layer<&Blocks<KvHeads, Head>>,
-        &mut append::Output<KvHeads, Groups, Head, All>,
-        ((&H, &mut S), usize),
-    )> for Attention<KvHeads, Groups, Head>
-where
-    H: for<'s> Module<&'s mut S, Output = ()>,
-{
-    type Output = ();
-
-    fn forward(
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
+    /// Attends the `live` sequences of `invocation`, each from its start row of the batch `All`; with
+    /// `keeps` 1 the first record of the first runs `boundary` on its state under its causal block.
+    pub(crate) fn chunks<All: AxisName, Sequences: AxisName, W: AxisName, H, S>(
         &self,
         context: &mut Device,
         ((query, key, value), (invocation, live), pool, attended, ((boundary, state), keeps)): (
@@ -662,7 +637,9 @@ where
             &mut append::Output<KvHeads, Groups, Head, All>,
             ((&H, &mut S), usize),
         ),
-    ) {
+    ) where
+        H: for<'s> Module<&'s mut S, Output = ()>,
+    {
         for sequence in 0..live {
             // SAFETY: each alias reads one immutable metadata element; the host bounds all counts.
             let (h, start): (Value, Value) = unsafe {

@@ -49,7 +49,7 @@ impl<KvHeads: AxisName, D: Scalar> AxisName for Run<KvHeads, D> {
 
 /// Host-packed slot tables for `Waves` waves of `T`-block runs and `J` slots per column.
 #[derive(DeviceSend)]
-pub struct Slots<
+pub(crate) struct Slots<
     KvHeads: AxisName,
     Head: AxisName,
     Waves: AxisName,
@@ -117,7 +117,7 @@ impl<
     dead_code,
     reason = "the lint misses uses of inherent associated types"
 )]
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     type SlotsDm<Chips: M, D: Scalar, E: M> =
         DmTensor<D, Chips, m![Half], ColumnSlices<m![Block]>, E>;
     type SlotsVrf<Chips: M, D: MaterializableScalar, E: M> =
@@ -197,7 +197,7 @@ pub(crate) trait Records: ItemKvScalar {
     fn last(wide: usize, slots: Self::Shape) -> [usize; 2];
 
     fn attend<KvHeads, Groups, Head, Waves, QRows, ORows, H, S, Chips>(
-        attention: &Attention<KvHeads, Groups, Head>,
+        attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
         input: Input<'_, KvHeads, Groups, Head, Waves, QRows, ORows, Self, H, S, Chips>,
     ) where
@@ -243,7 +243,7 @@ impl Records for bf16 {
     }
 
     fn attend<KvHeads, Groups, Head, Waves, QRows, ORows, H, S, Chips>(
-        _: &Attention<KvHeads, Groups, Head>,
+        _: &Scoring<KvHeads, Groups, Head>,
         _: &mut Device,
         _: Input<'_, KvHeads, Groups, Head, Waves, QRows, ORows, Self, H, S, Chips>,
     ) where
@@ -308,7 +308,7 @@ impl Records for f8e4m3 {
     }
 
     fn attend<KvHeads, Groups, Head, Waves, QRows, ORows, H, S, Chips>(
-        attention: &Attention<KvHeads, Groups, Head>,
+        attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
         input: Input<'_, KvHeads, Groups, Head, Waves, QRows, ORows, Self, H, S, Chips>,
     ) where
@@ -321,7 +321,7 @@ impl Records for f8e4m3 {
         Chips: M + 'static,
         H: for<'s> Module<&'s mut S, Output = ()>,
     {
-        attention.forward(context, input);
+        attention.slots(context, input);
     }
 }
 

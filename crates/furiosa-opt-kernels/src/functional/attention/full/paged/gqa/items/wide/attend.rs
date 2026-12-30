@@ -4,39 +4,19 @@ use crate::functional::embedding::gather::gather_prefix;
 use crate::primitives::{Keyed, Transport, ZipWith, contramap, flat_map, zip_with};
 use crate::tensor::cache::Block;
 
-/// Attends each wide row of `items` over its history in `pool` into `attended`, 16 columns a wave
-/// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    QRows: AxisName,
-    ORows: AxisName,
-    Chips: M + 'static,
-    Kv: attend::ItemKvScalar,
-    Time: AxisName,
-    H,
-    S,
->
-    Module<(
-        (
-            &HeadRows<QRows, KvHeads, Groups, Head, Chips>,
-            &mut HeadRows<ORows, KvHeads, Groups, Head, Chips>,
-        ),
-        (
-            &Wide<KvHeads, Head, Waves, Chips, Time>,
-            Shape,
-            Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
-        ),
-        ((&H, &mut S), usize),
-    )> for Attention<KvHeads, Groups, Head>
-where
-    H: for<'s> Module<&'s mut S, Output = ()>,
-{
-    type Output = ();
-
-    fn forward(
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
+    /// Attends each wide row of `items` over its history in `pool` into `attended`, 16 columns a wave
+    /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
+    pub(crate) fn wide<
+        Waves: AxisName,
+        QRows: AxisName,
+        ORows: AxisName,
+        Chips: M + 'static,
+        Kv: attend::ItemKvScalar,
+        Time: AxisName,
+        H,
+        S,
+    >(
         &self,
         context: &mut Device,
         ((query, attended), (items, shape, pool), ((boundary, state), guests)): (
@@ -51,7 +31,9 @@ where
             ),
             ((&H, &mut S), usize),
         ),
-    ) {
+    ) where
+        H: for<'s> Module<&'s mut S, Output = ()>,
+    {
         // Wave `wave`'s history, in flight.
         let history = |context: &mut Device, wave: usize| -> Self::WideInDm<Kv, Chips, Time> {
             let tables = &items.tables;
@@ -316,7 +298,7 @@ where
                 }
                 for tile in 0..shape.merges {
                     let merge = (&kept.0, &kept.1);
-                    self.forward(&mut *context, (items, merge, tile, attended.view_mut()));
+                    self.merge(&mut *context, (items, merge, tile, attended.view_mut()));
                 }
             }
         }

@@ -15,7 +15,6 @@
 
 use super::*;
 use crate::Module;
-use crate::functional::attention;
 use crate::tensor::scalar::Value;
 pub(crate) use attend::ItemKvScalar;
 use furiosa_opt_std::runtime::HbmBuffer;
@@ -168,43 +167,25 @@ type Local<KvHeads> = Symbol<LocalHeads<KvHeads>>;
     dead_code,
     reason = "the lint misses uses of inherent associated types"
 )]
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     /// The cluster of each KV head, the first one only for a single head.
     type ItemCluster = m![KvHeads / ({ Local<KvHeads> }) # 2];
 }
 
-/// Attends each decode row of `items` over its history in `pool` into `attended`, a group tile `Q`
-/// a query row; `boundary` runs once the last history is in flight.
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    QRows: AxisName,
-    ORows: AxisName,
-    Q: AxisName,
-    Chips: M + 'static,
-    Kv: Records,
-    Time: AxisName,
-    H,
-    S,
->
-    Module<(
-        &HeadRows<QRows, KvHeads, Q, Head, Chips>,
-        (
-            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-            Shape<Kv::Shape>,
-            Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
-        ),
-        &mut HeadRows<ORows, KvHeads, Q, Head, Chips>,
-        (&H, &mut S),
-    )> for Attention<KvHeads, Groups, Head>
-where
-    H: for<'s> Module<&'s mut S, Output = ()>,
-{
-    type Output = ();
-
-    fn forward(
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
+    /// Attends each decode row of `items` over its history in `pool` into `attended`, a group tile `Q`
+    /// a query row; `boundary` runs once the last history is in flight.
+    pub(crate) fn items<
+        Waves: AxisName,
+        QRows: AxisName,
+        ORows: AxisName,
+        Q: AxisName,
+        Chips: M + 'static,
+        Kv: Records,
+        Time: AxisName,
+        H,
+        S,
+    >(
         &self,
         context: &mut Device,
         (query, (items, shape, pool), attended, (boundary, state)): (
@@ -217,7 +198,9 @@ where
             &mut HeadRows<ORows, KvHeads, Q, Head, Chips>,
             (&H, &mut S),
         ),
-    ) {
+    ) where
+        H: for<'s> Module<&'s mut S, Output = ()>,
+    {
         const {
             assert!(
                 Groups::SIZE <= 4 || Groups::SIZE.is_multiple_of(4),
@@ -232,13 +215,13 @@ where
                 "a launch's KV heads fill the two clusters, two to four a cluster"
             );
         };
-        let tile: Attention<KvHeads, Q, Head> = attention::Attention {
+        let tile: Scoring<KvHeads, Q, Head> = Scoring {
             heads: PhantomData,
             scale: self.scale,
         };
         let [packed_guests, wide_guests] = Kv::last(shape.wide.waves, shape.slots);
         let packed = (&items.packed, shape.packed, pool);
-        tile.forward(
+        tile.packed(
             &mut *context,
             (
                 (query, &mut *attended),
@@ -247,7 +230,7 @@ where
             ),
         );
         let wide = (&items.wide, shape.wide, pool);
-        tile.forward(
+        tile.wide(
             &mut *context,
             (
                 (query, &mut *attended),
@@ -334,14 +317,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         };
         let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> =
             HbmTensor::new();
-        let att: Attention<KvHeads, Groups, Head> = attention::Attention {
+        let att: Scoring<KvHeads, Groups, Head> = Scoring {
             heads: PhantomData,
             scale: f32::from_bits(SCALE as u32),
         };
         let boundary = Idle;
         let mut bstate = ();
-        Module::forward(
-            &att,
+        att.items(
             device,
             (
                 &q_heads,
@@ -536,15 +518,14 @@ impl<
         };
         let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> =
             HbmTensor::new();
-        let att: Attention<KvHeads, Groups, Head> = attention::Attention {
+        let att: Scoring<KvHeads, Groups, Head> = Scoring {
             heads: PhantomData,
             scale: f32::from_bits(SCALE as u32),
         };
         let entry = layer * pool.stride;
         let boundary = Idle;
         let mut bstate = ();
-        Module::forward(
-            &att,
+        att.items(
             device,
             (
                 &q_heads,
@@ -684,7 +665,7 @@ pub(crate) mod tests {
         pool: &mut Pool<H>,
         attended: &mut Queries<H, G>,
     ) {
-        let attention: Attention<H, G, Head> = attention::Attention {
+        let attention: Scoring<H, G, Head> = Scoring {
             heads: PhantomData,
             scale: SCALE,
         };
@@ -695,8 +676,7 @@ pub(crate) mod tests {
                 entry: 0,
             };
             let input = (items, shape, layer);
-            Module::forward(
-                &attention,
+            attention.items(
                 &mut *device,
                 (query, input, &mut *attended, (&Idle, &mut ())),
             );

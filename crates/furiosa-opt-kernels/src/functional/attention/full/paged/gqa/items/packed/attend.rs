@@ -4,37 +4,17 @@ use crate::functional::embedding::gather::gather_prefix;
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
 use crate::tensor::cache::Block;
 
-/// Attends each packed row of `items` over its history in `pool` into `attended`, 64 columns a wave
-/// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    QRows: AxisName,
-    ORows: AxisName,
-    Chips: M + 'static,
-    Kv: attend::ItemKvScalar,
-    H,
-    S,
->
-    Module<(
-        (
-            &HeadRows<QRows, KvHeads, Groups, Head, Chips>,
-            &mut HeadRows<ORows, KvHeads, Groups, Head, Chips>,
-        ),
-        (
-            &Packed<KvHeads, Head, Chips>,
-            Shape,
-            Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
-        ),
-        ((&H, &mut S), usize),
-    )> for Attention<KvHeads, Groups, Head>
-where
-    H: for<'s> Module<&'s mut S, Output = ()>,
-{
-    type Output = ();
-
-    fn forward(
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
+    /// Attends each packed row of `items` over its history in `pool` into `attended`, 64 columns a wave
+    /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
+    pub(crate) fn packed<
+        QRows: AxisName,
+        ORows: AxisName,
+        Chips: M + 'static,
+        Kv: attend::ItemKvScalar,
+        H,
+        S,
+    >(
         &self,
         context: &mut Device,
         ((query, attended), (items, shape, pool), ((boundary, state), guests)): (
@@ -49,7 +29,9 @@ where
             ),
             ((&H, &mut S), usize),
         ),
-    ) {
+    ) where
+        H: for<'s> Module<&'s mut S, Output = ()>,
+    {
         // Wave `wave`'s history, in flight: a column's block rounds, each block's 16 tokens four
         // on each of its token slices.
         let history = |context: &mut Device, wave: usize| -> Self::PackedInDm<Kv, Chips> {

@@ -1,4 +1,4 @@
-use super::Attention;
+use super::Scoring;
 use super::chunks::{Cache, Chunks, Epoch, Query, Record, Run, Runs, SlotTable};
 use crate::Module;
 use crate::primitives::{Map, Transport, contramap, map};
@@ -39,7 +39,7 @@ trait Group<KvHeads: AxisName, Groups: AxisName, Head: AxisName>: AxisName + Siz
     ) -> history::Group<KvHeads, Groups, Head, Self>;
     /// The scaled scores of the group's causal block, whose first panel's keys are filled.
     fn scores(
-        attention: &Attention<KvHeads, Groups, Head>,
+        attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
         source: (
             &mut impl Source<KvHeads, Groups, Head, Self::Fresh>,
@@ -113,7 +113,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
     /// Panel s for the tiles from s on, the tiles that see it; the scores of a tile before a
     /// panel stay unwritten.
     fn scores(
-        attention: &Attention<KvHeads, Groups, Head>,
+        attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
         (source, first): (
             &mut impl Source<KvHeads, Groups, Head, Self::Fresh>,
@@ -338,7 +338,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         in_dm.relabel()
     }
     fn scores(
-        attention: &Attention<KvHeads, Groups, Head>,
+        attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
         source: (
             &mut impl Source<KvHeads, Groups, Head, Self::Fresh>,
@@ -583,7 +583,7 @@ pub(crate) struct Input<
     All: AxisName,
     W: AxisName,
 > {
-    pub attention: &'a Attention<KvHeads, Groups, Head>,
+    pub attention: &'a Scoring<KvHeads, Groups, Head>,
     pub query: &'a HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
     pub key: &'a HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
     pub value: &'a HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
@@ -808,7 +808,7 @@ fn tail_score<
     Q: QueryTiles<KvHeads, Groups, Head>,
 >(
     context: &mut Device,
-    attention: &Attention<KvHeads, Groups, Head>,
+    attention: &Scoring<KvHeads, Groups, Head>,
     queries: &Q,
     key: &fresh::Keys<KvHeads, Groups, Head>,
     scores: &mut history::PanelScores<KvHeads, Groups, Half, TileGroup>,
@@ -1271,7 +1271,7 @@ fn preceding<
     R: state::Tiles<KvHeads, Groups, Head>,
 >(
     context: &mut Device,
-    attention: &Attention<KvHeads, Groups, Head>,
+    attention: &Scoring<KvHeads, Groups, Head>,
     source: &mut S,
     queries: &Q,
     (carry, running): (&mut C, &mut R),
@@ -1327,7 +1327,7 @@ fn score_block<
     Q: QueryTiles<KvHeads, Groups, Head>,
 >(
     context: &mut Device,
-    attention: &Attention<KvHeads, Groups, Head>,
+    attention: &Scoring<KvHeads, Groups, Head>,
     (mut key, mut fill, first): (fresh::Keys<KvHeads, Groups, Head>, F, usize),
     queries: &Q,
     scores: &mut history::PanelScores<KvHeads, Groups, P, T>,
@@ -1440,8 +1440,8 @@ mod tests {
                 .reshape::<Chip, m![FixtureRows, KvHeads, G, Head]>()
                 .alias()
         };
-        // A local: device code cannot read the constant that `&Attention {..}` is promoted to.
-        let attention = Attention {
+        // A local: device code cannot read the constant that `&Scoring {..}` is promoted to.
+        let attention = Scoring {
             heads: PhantomData,
             scale: 0.08837890625f32,
         };

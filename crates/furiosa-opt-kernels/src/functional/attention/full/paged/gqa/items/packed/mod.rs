@@ -103,7 +103,7 @@ impl<KvHeads: AxisName, Head: AxisName, Chips: M> Packed<KvHeads, Head, Chips> {
     dead_code,
     reason = "the lint misses uses of inherent associated types"
 )]
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     /// An item tensor on the token slices of a cluster's 64 columns, `E` its elements.
     type PackedDm<D: Scalar, E: M, Chips: M> = Self::ItemDm<m![Column, Block / 4], D, E, Chips>;
     type PackedVrf<D: MaterializableScalar, E: M, Chips: M> =
