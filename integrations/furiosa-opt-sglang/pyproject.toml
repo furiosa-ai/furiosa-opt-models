@@ -12,6 +12,7 @@ requires-python = ">=3.11,<3.14"
 dependencies = [
     "furiosa-opt-models",
     "sglang==0.5.22",
+    "compressed-tensors==0.18.0",
     "huggingface-hub>=0.34",
     "typing-extensions>=4.12",
     "numpy>=1.26",
