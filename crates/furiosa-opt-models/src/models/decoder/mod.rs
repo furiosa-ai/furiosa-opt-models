@@ -10,6 +10,8 @@
 //!   framework packs and places a call while the device runs the one before it.
 //! - `metadata` refuses sequences that break a rule or that the decoder does not serve, and
 //!   `forward` an input that does not fit them.
+//! - A decoder whose calls wait for the launches of the call before may start a call in `prepare`
+//!   and wait in `settle`, which takes no device; both do nothing for the others.
 //! - A call takes one `Cache` for each `cache::Spec` its spec lists, and each request a
 //!   `cache::Table` for each; it borrows the views its decoder keeps of them.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
@@ -47,6 +49,7 @@ use std::any::Any;
 use std::marker::ConstParamTy;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::pin::Pin;
 
 /// The appended rows a call returns.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -82,6 +85,8 @@ pub(crate) struct Ops {
     pub(crate) pack: fn(&[Sequence], usize, usize, bool) -> Result<Vec<(Vec<Array>, Batch)>, Error>,
     /// How its parameters move, read by a prefix and a quantization.
     pub(crate) parameters: &'static parameters::Ops,
+    /// How a call starts before `forward`; none when `forward` waits for no earlier launch.
+    pub(crate) ahead: Option<Ahead>,
     /// Runs a call on its loaded parameters, its token IDs, its metadata and the caches its limits
     /// list, and returns the kept rows once the device accepted its launches.
     pub(crate) forward: fn(
@@ -91,6 +96,18 @@ pub(crate) struct Ops {
         &Metadata,
         &mut [&mut Cache],
     ) -> Result<Tensor, Error>,
+}
+
+/// What a decoder whose calls wait for the launches of the call before runs ahead of `forward`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ahead {
+    /// Starts what the call reads and no earlier launch writes, so it overlaps those launches; its
+    /// `forward` may follow at any time or never.
+    pub(crate) prepare:
+        fn(&dyn Any, &mut Device, &HbmBuffer, &Metadata, &mut [&mut Cache]) -> Result<(), Error>,
+    /// Waits for the launches that the next `forward` would wait for, without a device.
+    pub(crate) settle:
+        for<'a> fn(&'a dyn Any) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>,
 }
 
 /// What one call of a decoder may hold; a [`Spec`] states it flat.

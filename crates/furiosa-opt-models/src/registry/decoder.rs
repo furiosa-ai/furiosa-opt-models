@@ -383,6 +383,7 @@ where
             parameters: const {
                 &parameters::Ops::tree::<Scheduled<D>, paged::Masks<decoder::Windows<C>>>()
             },
+            ahead: None,
             forward: |parameters, device, ids, metadata, caches| {
                 let (decoder, masks) =
                     typed::<(Scheduled<D>, Arc<paged::Masks<decoder::Windows<C>>>)>(parameters);
@@ -487,6 +488,7 @@ where
             adapter: None,
             pack: paged::tp2::pack,
             parameters: const { &parameters::Ops::tree::<Scheduled<M>, ()>() },
+            ahead: None,
             forward: |parameters, device, ids, metadata, caches| {
                 let (kernel, _) = typed::<(Scheduled<M>, Arc<()>)>(parameters);
                 paged::tp2::forward(kernel, device, ids, metadata, caches)
@@ -522,6 +524,7 @@ where
             adapter: None,
             pack: windowed::muse_glimmer::pack,
             parameters: const { &parameters::Ops::tree::<Scheduled<M>, ()>() },
+            ahead: None,
             forward: |parameters, device, ids, metadata, caches| {
                 let (kernel, _) = typed::<(Scheduled<M>, Arc<()>)>(parameters);
                 windowed::muse_glimmer::forward(kernel, device, ids, metadata, caches)
@@ -557,6 +560,7 @@ where
             adapter: None,
             pack: windowed::gemma4::pack,
             parameters: const { &parameters::Ops::tree::<Scheduled<M>, ()>() },
+            ahead: None,
             forward: |parameters, device, ids, metadata, caches| {
                 let (kernel, _) = typed::<(Scheduled<M>, Arc<()>)>(parameters);
                 windowed::gemma4::forward(kernel, device, ids, metadata, caches)

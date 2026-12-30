@@ -39,6 +39,8 @@ pub(crate) struct Device {
     holder: Mutex<Option<ThreadId>>,
     /// Drives the transfers and calls of the thread that holds `device`.
     runtime: Runtime,
+    /// Drives waits for submitted work, which do not take `device`.
+    waiter: Runtime,
     placement: Placement,
 }
 
@@ -228,13 +230,16 @@ impl Device {
 
 impl Device {
     fn with_opened(device: prelude::Device, placement: Placement) -> Result<Self, Error> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let executor = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        };
         Ok(Self {
             device: PriorityLock::new(device),
             holder: Mutex::default(),
-            runtime,
+            runtime: executor()?,
+            waiter: executor()?,
             placement,
         })
     }
@@ -245,12 +250,35 @@ impl Device {
         py: Python<'_>,
         task: impl FnOnce(&mut prelude::Device) -> Result<T, E> + Send,
     ) -> Result<T, Error> {
-        self.refuse_reentry()?;
-        let outcome = py.detach(|| {
-            let _entered = self.runtime.enter();
-            task(&mut Guard::new(self.device.lock(), &self.holder).device)
-        });
-        outcome.map_err(Into::into)
+        self.detach(py, || self.hold(task))?.map_err(Into::into)
+    }
+
+    /// Runs `task`, which may `hold` the device, without the GIL; refuses a thread that already holds
+    /// it, which would wait for itself.
+    pub(crate) fn detach<T: Send>(
+        &self,
+        py: Python<'_>,
+        task: impl FnOnce() -> T + Send,
+    ) -> PyResult<T> {
+        let holder = *self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        if holder == Some(thread::current().id()) {
+            return Err(PyRuntimeError::new_err(
+                "cannot reenter a device while this thread runs a call on it",
+            ));
+        }
+        Ok(py.detach(task))
+    }
+
+    /// Runs `task` on the device in its turn, ahead of bulk copies, for a thread without the GIL.
+    pub(crate) fn hold<T>(&self, task: impl FnOnce(&mut prelude::Device) -> T) -> T {
+        let _entered = self.runtime.enter();
+        task(&mut Guard::new(self.device.lock(), &self.holder).device)
+    }
+
+    /// Waits for `work` submitted before, for a thread without the GIL, and leaves the device to
+    /// other threads meanwhile.
+    pub(crate) fn settle<T>(&self, work: impl Future<Output = T>) -> T {
+        self.waiter.block_on(work)
     }
 
     /// Runs `task` on the device as `with` does, to the end of what it awaits.
@@ -260,17 +288,6 @@ impl Device {
         task: impl AsyncFnOnce(&mut prelude::Device) -> Result<T, E> + Send,
     ) -> Result<T, Error> {
         self.with(py, |device| self.runtime.block_on(task(device)))
-    }
-
-    /// Refuses a thread that already holds the device, which would wait for itself.
-    fn refuse_reentry(&self) -> PyResult<()> {
-        let holder = *self.holder.lock().unwrap_or_else(PoisonError::into_inner);
-        if holder == Some(thread::current().id()) {
-            return Err(PyRuntimeError::new_err(
-                "cannot reenter a device while this thread runs a call on it",
-            ));
-        }
-        Ok(())
     }
 
     /// Why a call on a `kind` refuses `device`: one in host memory reads none, and one in
@@ -295,7 +312,6 @@ impl Device {
         ) -> Result<T, Error>
         + Send,
     ) -> Result<T, Error> {
-        self.refuse_reentry()?;
         let lend = || {
             let hosts = owners.iter().map(|owner| owner.lend());
             hosts.collect::<PyResult<Vec<_>>>()
@@ -306,7 +322,7 @@ impl Device {
         };
         // A reader may hold host memory until a copy ends, so this waits for the memory without the
         // device, and for the device without the memory, which its holder may wait for.
-        py.detach(|| {
+        self.detach(py, || {
             if bulk {
                 loop {
                     let hosts = lend()?;
@@ -327,7 +343,7 @@ impl Device {
                 drop(hosts);
                 self.device.wait_free();
             }
-        })
+        })?
     }
 
     /// Submits `batch` by `submit`: at once, or `BULK_PAIRS` copies at a time behind foreground work
@@ -717,6 +733,7 @@ pub(super) mod tests {
     use super::*;
     use pyo3::types::PyDict;
     use std::ffi::CStr;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// An opened one-chip device, for objects that need a device but run no entry.
     fn open() -> Device {
@@ -835,6 +852,32 @@ for bulk in (False, True):
             drop(busy);
             transfer.join().unwrap().unwrap();
             assert!(free);
+        });
+    }
+
+    /// A wait for submitted work leaves the device to the call of another thread.
+    #[test]
+    fn waits_for_submitted_work_without_the_device() {
+        Python::initialize();
+        let device = open();
+        let ran = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                Python::attach(|py| {
+                    let call = device.with(py, |_| {
+                        ran.store(true, Ordering::Release);
+                        Ok::<_, Error>(())
+                    });
+                    call.unwrap();
+                });
+            });
+            device.settle(std::future::poll_fn(|context| {
+                context.waker().wake_by_ref();
+                match ran.load(Ordering::Acquire) {
+                    true => Poll::Ready(()),
+                    false => Poll::Pending,
+                }
+            }));
         });
     }
 
