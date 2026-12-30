@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 from audit_embedded_npm import audit_npm_payload
+from audit_python_bundle_components import audit_bundled_components
 from audit_python_license_metadata import (
     ROOT,
     expression_is_allowed,
@@ -72,11 +73,22 @@ def audit_distribution(
     expression = distribution.metadata.get("License-Expression")
     clarification = clarifications.get(key)
     source_reviewed = False
+    legacy_expression = False
 
     if not expression:
         _, info, error = pypi_info(key[0], {f"{name} [installed environment]: =={version}"})
         if info:
             expression = info.get("license_expression")
+        if not expression:
+            legacy = distribution.metadata.get("License")
+            if legacy:
+                try:
+                    get_spdx_licensing().parse(legacy, validate=True)
+                except Exception:
+                    pass
+                else:
+                    expression = legacy
+                    legacy_expression = True
         if not expression and clarification:
             try:
                 verify_license_evidence(clarification)
@@ -100,6 +112,8 @@ def audit_distribution(
         return name, version, "SPDX mismatch", f"{expression} has no choice in deny.toml"
     status = "Source-reviewed" if source_reviewed else "SPDX match"
     detail = expression
+    if legacy_expression:
+        detail += "; source installed SPDX License metadata"
     if source_reviewed and clarification:
         detail += (
             f"; source {clarification['evidence-url']} (SHA-256 {clarification['evidence-sha256']})"
@@ -228,7 +242,11 @@ def write_license_artifacts(
         "profile": label,
         "packages": [],
         "embedded_components": embedded_components,
-        "embedded_tool_scope": EMBEDDED_TOOL_SCOPE if embedded_components else None,
+        "embedded_tool_scope": (
+            EMBEDDED_TOOL_SCOPE
+            if any(component.get("kind") == "npm" for component in embedded_components)
+            else None
+        ),
     }
     with zipfile.ZipFile(notices_path, "w", compression=zipfile.ZIP_DEFLATED) as notices:
         for package in package_rows:
@@ -265,13 +283,13 @@ def write_license_artifacts(
                     content = notices.read(item["bundle_path"])
                 except KeyError as error:
                     raise SystemExit(
-                        f"embedded npm license file is absent from notice archive: "
+                        f"embedded component license file is absent from notice archive: "
                         f"{item['bundle_path']}"
                     ) from error
                 actual_hash = hashlib.sha256(content).hexdigest()
                 if actual_hash != item["sha256"]:
                     raise SystemExit(
-                        f"embedded npm license file hash mismatch for {item['bundle_path']}: "
+                        f"embedded component license file hash mismatch for {item['bundle_path']}: "
                         f"expected {item['sha256']}, found {actual_hash}"
                     )
 
@@ -283,7 +301,11 @@ def write_license_artifacts(
         "platform": {"system": platform.system(), "machine": platform.machine()},
         "packages": package_rows,
         "embedded_components": embedded_components,
-        "embedded_tool_scope": EMBEDDED_TOOL_SCOPE if embedded_components else None,
+        "embedded_tool_scope": (
+            EMBEDDED_TOOL_SCOPE
+            if any(component.get("kind") == "npm" for component in embedded_components)
+            else None
+        ),
         "notices_archive": {
             "filename": notices_path.name,
             "size_bytes": notices_path.stat().st_size,
@@ -354,7 +376,12 @@ def main() -> int:
         requires_license_material,
         is_license_material_name,
     )
+    bundled_components, bundled_errors = audit_bundled_components(
+        installed_distributions, allowed, licensing, archive_path
+    )
+    embedded_components.extend(bundled_components)
     rows.extend(npm_errors)
+    rows.extend(bundled_errors)
     for package in installed_distributions:
         name = normalized(package.metadata["Name"])
         if name not in internal_projects:
@@ -501,7 +528,8 @@ def main() -> int:
         " clarifications.",
         "Unknown, invalid, stale, or disallowed expressions fail CI.",
         "",
-        f"Scanned {len(packages) + len(duplicates)} distributions; "
+        f"Scanned {len(packages) + len(duplicates)} distributions and "
+        f"{len(embedded_components)} embedded components; "
         f"{sum(status in {'Unresolved', 'SPDX mismatch'} for _, _, status, _ in rows)} "
         "unresolved or disallowed. "
         f"Verified {checked_notice_files}/{notice_files} upstream-declared license files; "
@@ -513,7 +541,8 @@ def main() -> int:
     for name, version, status, detail in rows:
         detail = re.sub(r"\s+", " ", detail).replace("|", "\\|")
         lines.append(f"| `{name}` | `{version}` | **{status}** | {detail} |")
-    if embedded_components:
+    npm_components = [item for item in embedded_components if item.get("kind") == "npm"]
+    if npm_components:
         lines.extend(
             [
                 "",
@@ -531,7 +560,7 @@ def main() -> int:
                 "|---|---:|---|---|---|",
             ]
         )
-        for component in embedded_components:
+        for component in npm_components:
             files = ", ".join(f"`{item['path']}`" for item in component["license_files"])
             files = files or component["license_material_status"]
             expression = component["license_expression"] or "Unresolved"
@@ -539,6 +568,30 @@ def main() -> int:
             lines.append(
                 f"| `{component['name']}` | `{component['version']}` | {expression} | "
                 f"{files} | {obligations} |"
+            )
+    bundled_components = [
+        item for item in embedded_components if item.get("kind") == "python-bundled"
+    ]
+    if bundled_components:
+        lines.extend(
+            [
+                "",
+                "## Libraries bundled inside Python wheels",
+                "",
+                "Bundled libraries are listed separately from their parent package license.",
+                "Missing component license texts and non-allowlisted terms fail the profile.",
+                "",
+                "| Parent package | Component | SPDX | Status | License material |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for component in bundled_components:
+            files = ", ".join(f"`{item['path']}`" for item in component["license_files"])
+            files = files or component["license_material_status"]
+            expression = component["license_expression"] or "Unresolved"
+            lines.append(
+                f"| `{component['parent_distribution']}=={component['parent_version']}` | "
+                f"`{component['name']}` | {expression} | {component['license_status']} | {files} |"
             )
     if without_license_metadata:
         lines.extend(

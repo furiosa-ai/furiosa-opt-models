@@ -137,6 +137,22 @@ evidence-url = "https://raw.githubusercontent.com/sgl-project/sglang/v0.5.22/LIC
 evidence-sha256 = "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747"
 
 [[clarification]]
+name = "soundfile"
+version = "0.13.1"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/bastibe/python-soundfile/0.13.1/LICENSE"
+evidence-sha256 = "0dd2e411fed553ba891845077e5a32c5b726d1bbc46ff31a2118ae1ccf816752"
+
+[[clarification]]
+name = "soundfile"
+version = "0.14.0"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/bastibe/python-soundfile/0.14.0/LICENSE"
+evidence-sha256 = "0dd2e411fed553ba891845077e5a32c5b726d1bbc46ff31a2118ae1ccf816752"
+
+[[clarification]]
 name = "torchvision"
 version = "0.28.0"
 expression = "BSD-3-Clause"

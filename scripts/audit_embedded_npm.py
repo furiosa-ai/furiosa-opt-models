@@ -305,6 +305,7 @@ def audit_npm_payload(
             if status in {"Unresolved", "SPDX mismatch"}:
                 errors.append((f"npm:{name}", version, status, detail))
             component = {
+                "kind": "npm",
                 "name": name,
                 "version": version,
                 "license_expression": expression,
