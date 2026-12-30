@@ -175,10 +175,6 @@ SERVED: Final = (
 # moves. SGLang resolves the memory fraction to none for an explicit size; its auto-sizing reads
 # only the device pools it builds itself.
 HOST_TIER: Final = (
-    Contract.off(
-        "hicache_storage_backend",
-        "keeps the hierarchical cache in host memory; omit --hicache-storage-backend",
-    ),
     Contract(
         "hicache_host_memory_mode",
         one_of("cache"),
@@ -199,8 +195,28 @@ HOST_TIER: Final = (
         "sizes the hierarchical cache by --hicache-ratio or --hicache-size",
     ),
 )
+
+
+def storage_backend(value: str | None) -> bool:
+    from furiosa_opt_sglang.decoder.cache.offload import _storage_backend_adapter
+
+    try:
+        _storage_backend_adapter(value)
+    except ValueError:
+        return False
+    return True
+
+
 HIERARCHICAL: Final = (
     *HOST_TIER,
+    Contract(
+        "hicache_storage_backend",
+        storage_backend,
+        (
+            "uses file, hf3fs, mooncake, mori, nixl, seaweedfs, sim or a compatible"
+            " dynamic page backend"
+        ),
+    ),
     # The memory saver resumes into new storage, while the host tier copies the storage it was
     # built over.
     Contract.off(

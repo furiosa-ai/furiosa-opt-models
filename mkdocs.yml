@@ -133,6 +133,7 @@ nav:
       - getting-started/quickstart.md
   - User guide:
       - serving/index.md
+      - serving/cache-storage.md
       - serving/diffusion.md
       - serving/python.md
       - concepts.md

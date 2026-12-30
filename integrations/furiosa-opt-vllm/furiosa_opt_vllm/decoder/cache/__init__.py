@@ -5,7 +5,7 @@ and the recurrent state layout of a hybrid checkpoint."""
 from __future__ import annotations
 
 from itertools import pairwise
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, final
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, TypedDict, final
 
 import torch
 from pydantic import BaseModel, ConfigDict
@@ -19,7 +19,12 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     SupportsMambaPrefixCaching,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import (
+    ChunkedLocalAttentionSpec,
+    FullAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import furiosa_opt_models as engine
@@ -40,6 +45,13 @@ LAYOUTS: Final = tuple(
 )
 
 
+class _AttentionOptions(TypedDict):
+    block_size: int
+    num_kv_heads: int
+    head_size: int
+    dtype: torch.dtype
+
+
 def describe(config: VllmConfig, decoder: Decoder) -> dict[str, KVCacheSpec]:
     """vLLM's spec of each layer `decoder` caches, whose blocks take the bytes the engine pages."""
     model, limits = config.model_config, decoder.model.spec
@@ -47,17 +59,28 @@ def describe(config: VllmConfig, decoder: Decoder) -> dict[str, KVCacheSpec]:
     specs: dict[str, KVCacheSpec] = {}
     for cache in limits.cache:
         match cache:
-            case engine.decoder.cache.Spec.Paged(
-                layers, block_size, page, engine.decoder.cache.Window.Full()
-            ):
-                spec = FullAttentionSpec(
+            case engine.decoder.cache.Spec.Paged(layers, block_size, page, window):
+                options: _AttentionOptions = dict(
                     block_size=block_size,
                     num_kv_heads=model.get_num_kv_heads(config.parallel_config),
                     head_size=model.get_head_size(),
                     dtype=dtype,
                 )
+                match window:
+                    case engine.decoder.cache.Window.Full():
+                        spec = FullAttentionSpec(**options)
+                    case engine.decoder.cache.Window.Sliding(width):
+                        if width <= 0:
+                            raise ValueError("a sliding cache window must be positive")
+                        spec = SlidingWindowSpec(**options, sliding_window=width)
+                    case engine.decoder.cache.Window.Chunked(width):
+                        if width <= 0:
+                            raise ValueError("a chunked cache window must be positive")
+                        spec = ChunkedLocalAttentionSpec(**options, attention_chunk_size=width)
+                    case _:
+                        raise NotImplementedError("unknown model cache window")
             case _:
-                raise NotImplementedError("the plugin pages only full-history attention caches")
+                raise NotImplementedError("the model's paged calls take only attention caches")
         if spec.page_size_bytes != page:
             raise ValueError(f"the engine pages {page} bytes a block, vLLM {spec.page_size_bytes}")
         specs |= {f"layers.{index}": spec for index in layers}
@@ -71,11 +94,9 @@ def allocate(
     `describe` gave it."""
     expected, caches = describe(config, decoder), decoder.model.spec.cache
     groups = assigned.kv_cache_groups
-    # A request names its blocks cache by cache, as vLLM's block tables list its groups.
-    if [set(group.layer_names) for group in groups] != [
-        {f"layers.{index}" for index in cache.layers} for cache in caches
-    ]:
-        raise ValueError("vLLM's cache groups differ from the loaded model's")
+    # Framework groups may reorder full and windowed caches; the runner maps request tables
+    # back to the model's spec order, while the offloader keeps the framework's group IDs.
+    group_indices(caches, groups)
     if assigned.num_blocks <= 0:
         raise ValueError("the scheduler must allocate at least one cache block")
     if any(
@@ -193,3 +214,34 @@ class Bamba(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching
     @override
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.mamba2_state_copy_func()
+
+
+def group_indices(
+    specs: Sequence[engine.decoder.cache.Spec], groups: Sequence[KVCacheGroupSpec]
+) -> dict[int, int]:
+    """Map model caches to native groups, including compatible caches vLLM merges."""
+    native = [set(group.layer_names) for group in groups]
+    if any(
+        not names or len(names) != len(group.layer_names)
+        for names, group in zip(native, groups, strict=True)
+    ):
+        raise ValueError("vLLM cache groups have empty or repeated layer names")
+    model = [{f"layers.{layer}" for layer in spec.layers} for spec in specs]
+    if any(
+        not names or len(names) != len(spec.layers)
+        for names, spec in zip(model, specs, strict=True)
+    ):
+        raise ValueError("model cache groups have empty or repeated layers")
+    if sum(map(len, native)) != len(set().union(*native)) or sum(map(len, model)) != len(
+        set().union(*model)
+    ):
+        raise ValueError("cache groups repeat a model layer")
+    if set().union(*native) != set().union(*model):
+        raise ValueError("engine and vLLM cache groups differ")
+    result = {}
+    for index, names in enumerate(model):
+        owners = [group for group, layers in enumerate(native) if names <= layers]
+        if len(owners) != 1:
+            raise ValueError("one model cache must retain one native group's block assignments")
+        result[index] = owners[0]
+    return result

@@ -200,6 +200,7 @@ class Ready:
     caches: list[engine.decoder.Cache]
     # vLLM's driver of the KV connector around each step, which does nothing without one.
     connector: KVConnector
+    cache_groups: tuple[int, ...] = ()
 
 
 class Runner(ABC):
@@ -286,14 +287,20 @@ class Runner(ABC):
         driver: KVConnector = NO_OP_KV_CONNECTOR
         if has_kv_transfer_group():
             connector = get_kv_transfer_group()
-            # The platform admits only the offloading connector, for a decoder whose layers share
-            # one cache.
+            # The platform admits the plugin's offloading connector over the model's caches.
             assert isinstance(connector, RNGDOffloadingConnector)
-            (offloaded,) = caches
-            connector.register(offloaded, loaded.decoder.device)
+            connector.register(caches, loaded.decoder.device)
             # vLLM's attention layers, which the engine replaces, hold no cache tensors to register.
             driver = get_kv_connector(self.vllm_config, {})
-        self.stage = Ready(loaded, state, config.num_blocks, caches, driver)
+        indices = cache.group_indices(loaded.decoder.model.spec.cache, config.kv_cache_groups)
+        self.stage = Ready(
+            loaded,
+            state,
+            config.num_blocks,
+            caches,
+            driver,
+            tuple(indices[index] for index in range(len(caches))),
+        )
 
     def execute_model(self, scheduler: SchedulerOutput) -> ModelRunnerOutput | None:
         ready = self.ready
@@ -307,7 +314,9 @@ class Runner(ABC):
         connector.pre_forward(scheduler)
         requests = [state.requests[req_id] for req_id in scheduled]
         adapters = {} if loaded.adapters is None else loaded.adapters.activate(requests)
-        output = self.forward(Step(loaded.decoder, ready.caches, adapters, state, scheduler))
+        output = self.forward(
+            Step(loaded.decoder, ready.caches, adapters, state, scheduler, ready.cache_groups)
+        )
         connector.finish_forward()
         if output is None:
             # Sampling reports the step's transfers with its tokens.

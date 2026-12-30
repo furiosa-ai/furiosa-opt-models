@@ -412,9 +412,12 @@ HOST_POOL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
     ("flags", "option", "requirement"),
     [
         (
-            ("--hicache-storage-backend", "file"),
+            ("--hicache-storage-backend", "shm"),
             "hicache_storage_backend",
-            "keeps the hierarchical cache in host memory; omit --hicache-storage-backend",
+            (
+                "uses file, hf3fs, mooncake, mori, nixl, seaweedfs, sim or a compatible"
+                " dynamic page backend"
+            ),
         ),
         (
             ("--hicache-host-memory-mode", "buffer_only"),

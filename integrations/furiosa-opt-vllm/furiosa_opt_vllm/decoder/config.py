@@ -434,22 +434,29 @@ CONNECTORS: Final[tuple[Contract[VllmConfig], ...]] = (
     ),
 )
 
+
 # What offloading through `CONNECTOR` asks of its transfer config, whose `kv_connector_extra_config`
 # keys are read as vLLM's offloading reads them.
+def supported_offloading_spec(transfer: KVTransferConfig) -> bool:
+    from furiosa_opt_vllm.offloading import Offloading
+
+    return Offloading.of(transfer).supported_spec
+
+
+def offloading_options(extra, budget):
+    from furiosa_opt_vllm.offloading import offloading_extra
+
+    return offloading_extra(extra, budget)
+
+
 TRANSFER: Final[tuple[Contract[KVTransferConfig], ...]] = (
     Contract(
         "kv_connector_extra_config",
-        lambda t: (
-            t.kv_connector_extra_config.get("spec_name", "CPUOffloadingSpec") == "CPUOffloadingSpec"
-            and "spec_module_path" not in t.kv_connector_extra_config
+        lambda t: supported_offloading_spec(t),
+        (
+            "uses CPUOffloadingSpec for host memory or TieringOffloadingSpec for "
+            "adapted secondary tiers"
         ),
-        "keeps offloaded blocks in host memory by vLLM's CPUOffloadingSpec, so it takes no other "
-        + "spec_name or spec_module_path",
-    ),
-    Contract(
-        "kv_connector_extra_config",
-        lambda t: not t.kv_connector_extra_config.get("canonical_layout"),
-        "keeps offloaded blocks in the device's order, so it takes no canonical_layout",
     ),
     # A failed copy poisons the blocks and host rows it touched, so no request reruns on them.
     Contract(
@@ -669,10 +676,9 @@ def offloading_transfer(config: VllmConfig) -> KVTransferConfig | None:
         kv_connector=CONNECTOR,
         kv_connector_module_path=CONNECTOR_MODULE,
         kv_role="kv_both",
-        kv_connector_extra_config={
-            **transfer.kv_connector_extra_config,
-            "cpu_bytes_to_use": size * (1 << 30),
-        },
+        kv_connector_extra_config=offloading_options(
+            transfer.kv_connector_extra_config, size * (1 << 30)
+        ),
     )
 
 

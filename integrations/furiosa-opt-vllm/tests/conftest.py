@@ -20,3 +20,5 @@ from integrations.vllm_test_support import (  # noqa: F401
     serving,
     tokenizer,
 )
+
+pytest_plugins = ("integrations.mooncake_contracts.fixtures",)

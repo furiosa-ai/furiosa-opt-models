@@ -29,7 +29,7 @@ The platform accepts these values:
 | `rope_parameters` or `rope_scaling` and `max_position_embeddings` in `--json-model-override-args` | A `rope_type` furiosa-opt-models computes, within the compiled window ([Extend the context](index.md#extend-the-context-past-the-trained-length)) |
 | `--mem-fraction-static` | Unset defaults to 0.9, leaving the headroom a model split over chips needs |
 | `--enable-deterministic-inference` | Off, or on to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) with the radix cache on |
-| `--enable-hierarchical-cache` | A model without recurrent state, with the host cache sized by `--hicache-ratio` or `--hicache-size` and kept in memory: `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first`, no `--hicache-storage-backend` and no memory saver |
+| `--enable-hierarchical-cache` | A model without recurrent state, with the host cache sized by `--hicache-ratio` or `--hicache-size` and kept in memory: `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first`, an [adapted storage backend](cache-storage.md#configure-sglang-storage) and no memory saver |
 | `--encoder-only` | Gemma 4 unified only; serves the media producer for SGLang encoder disaggregation and requires `--tp-size 1` |
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
@@ -112,3 +112,7 @@ The plugin answers a request that asks for any of these with HTTP 400 and the re
 - Sampling other than greedy decoding (`temperature` 0 or `top_k` 1), penalties, `min_new_tokens`, `logit_bias` (even an empty one), grammars (`regex`, `json_schema`, `ebnf`, `structural_tag`, and so a `tool_choice` of `required` or a named function), beam search, watermarks, logprobs, sampling masks and a request's own logit processor.
 - Input embeddings and embedding overrides (`input_embeds`, `positional_embed_overrides`, `embed_overrides`) in place of token IDs.
 - Images, video and audio.
+
+## KV cache storage
+
+The plugin adapts native storage backends over the model's KV pages. See [KV cache storage](cache-storage.md) for backend choices, launch commands, transfer ownership and supported scope.

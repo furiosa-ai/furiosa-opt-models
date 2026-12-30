@@ -2,7 +2,7 @@
 
 - `Decoder` keeps its weights in one state: `Active` on the device, or asleep, `Staged` in host
   memory under `--enable-weights-cpu-backup` and `Stored` in the checkpoint's files otherwise.
-- A served decoder caches every layer in one paged group of full-history attention, which SGLang's
+- A served decoder caches every layer in one token pool of paged attention groups, which SGLang's
   token pool pages as one pool.
 - `Module` is SGLang's model object over a `Decoder`. `Causal` generates with its greedy tokens, and
   `Pooling` pools the hidden rows or label scores its calls return.
@@ -66,6 +66,7 @@ from furiosa_opt_sglang.decoder.cache import (
     Pages,
     Requests,
     budget,
+    paged_spec,
 )
 from furiosa_opt_sglang.decoder.config import options, root, speculation
 from furiosa_opt_sglang.decoder.inputs import Inputs, Sampled, Token, forward
@@ -124,7 +125,7 @@ class Active:
 class Decoder:
     """The engine root on a checkpoint's files, where its weights are, the options and checkpoint
     it opens from, the device it runs on, the vocabulary its token IDs index, and the spec of its
-    one paged cache."""
+    common paged token pool."""
 
     model: Root[engine.host.Storage]
     weights: Stored | Staged | Active
@@ -147,17 +148,12 @@ class Decoder:
     ) -> Decoder:
         """`checkpoint` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
         by way of host memory that keeps the weights if `staged`. `options` are those `model` was
-        opened with, which waking and a reload open it again with. Refuses caches other than one
-        paged full-history one."""
-        match model.spec.cache:
-            case [
-                engine.decoder.cache.Spec.Paged(window=engine.decoder.cache.Window.Full()) as cache
-            ]:
-                weights = Staged(model.to_host()) if staged else Stored()
-                decoder = cls(model, weights, options, checkpoint, device, vocabulary, cache)
-                return decoder.wake() if staged else decoder.reload(model)
-            case _:
-                raise NotImplementedError("the plugin pages only one full-history attention cache")
+        opened with, which waking and a reload open it again with. Native full, sliding and
+        chunked cache specs keep their windows while SGLang shares their token assignments."""
+        cache = paged_spec(model.spec.cache)
+        weights = Staged(model.to_host()) if staged else Stored()
+        decoder = cls(model, weights, options, checkpoint, device, vocabulary, cache)
+        return decoder.wake() if staged else decoder.reload(model)
 
     def reopen(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
