@@ -10,13 +10,12 @@ from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
-from furiosa_opt_sglang import Refused
+from furiosa_opt_sglang.bindings import RECURRENT
 from furiosa_opt_sglang.decoder import config as decoder
 from furiosa_opt_sglang.decoder.config import refuse
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
-    from transformers import PretrainedConfig
 
 
 @final
@@ -70,6 +69,7 @@ class Platform(SRTPlatform):
         if server_args.encoder_only:
             encoder.verify(model_config)
         else:
+            decoder.verify_prefixes(server_args, model_config)
             loads = decoder.options(
                 model_config,
                 tensor,
@@ -80,19 +80,7 @@ class Platform(SRTPlatform):
             decoder.verify_checkpoint(model_config, loads, "model_path")
         if speculation == "STANDALONE":
             decoder.verify_draft(server_args, tensor)
-        hf_config: PretrainedConfig = model_config.hf_config
-        model_type = hf_config.model_type
-        quantization_config = getattr(hf_config, "quantization_config", None) or {}
-        if (
-            model_type == "llama"
-            and quantization_config.get("format") == "naive-quantized"
-            and not server_args.disable_radix_cache
-        ):
-            raise Refused(
-                "disable_radix_cache",
-                "requires --disable-radix-cache for Llama 3.1 FP8 dynamic",
-            )
-        state = model_type in ("mamba", "mamba2", "bamba")
+        state = model_config.hf_config.model_type in RECURRENT
         if state:
             refuse(decoder.RECURRENT, server_args)
         if server_args.enable_hierarchical_cache:

@@ -26,6 +26,7 @@ from vllm_omni.diffusion.registry import initialize_model
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm import Refused, bindings
 from furiosa_opt_vllm.diffusion.config import directory, fetch, verify
 from furiosa_opt_vllm.diffusion.inputs import FRAMES, Step
 
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
         | engine.diffusion.Denoiser[engine.device.Dram]
     )
 
-# The usual H3 mux batch, which bounds each transfer to the video encoder.
+# The frames vLLM-Omni usually muxes at once, which bound each transfer to the video encoder.
 CHUNK_FRAMES: Final = 17
 
 
@@ -62,14 +63,14 @@ class Runner(DiffusionModelRunner):
 
 
 def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
-    if od_config.model_class_name == "MiniMaxH3Pipeline":
+    if od_config.model_class_name == bindings.PIPELINE:
         verify(od_config)
     path = directory(od_config)
     configs = engine.checkpoint.configs(path)
     # Preserve the engine's architecture refusal before fetching weights.
     _ = engine.Diffusion(engine.Checkpoint(configs, {}))
-    if od_config.model_class_name != "MiniMaxH3Pipeline":
-        raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
+    if od_config.model_class_name != bindings.PIPELINE:
+        raise Refused("model_class_name", f"loads no {od_config.model_class_name}")
     fetch(od_config, path)
     model = engine.Diffusion(engine.Checkpoint(configs, engine.checkpoint.tensors(path)))
     served = [name for name in ADAPTERS if od_config.model_loaded.get(name, True)]
@@ -229,8 +230,7 @@ class Transformer(Adapter):
     def to_host(
         self, output: engine.diffusion.Output, step: Step
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if output.audio is None:
-            raise ValueError("H3 denoiser returned no audio velocity tensor")
+        assert output.audio is not None, "an audio and video step returns both velocities"
         video = torch.from_dlpack(output.video.to_host(self.npu))[step.selected]
         audio = torch.from_dlpack(output.audio.to_host(self.npu))
         return torch.where(step.video_mask[:, None], video, 0.0), torch.where(

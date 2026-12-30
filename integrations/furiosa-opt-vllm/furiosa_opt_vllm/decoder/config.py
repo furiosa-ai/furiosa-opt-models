@@ -33,6 +33,7 @@ from vllm import envs
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.bindings import CONVOLUTIONAL, RECURRENT
 from furiosa_opt_vllm.checkpoint import Source
 
 if TYPE_CHECKING:
@@ -134,8 +135,9 @@ PACKED: Final[Mapping[str, tuple[str, ...]]] = {
     "gate_up_proj": ("gate_proj", "up_proj"),
 }
 
-# The model types that keep recurrent state in vLLM's Mamba caches.
-RECURRENT: Final = ("mamba", "mamba2", "bamba")
+# The checkpoint format of FP8 activations quantized per token, under which each request keeps its
+# own cache.
+PER_TOKEN: Final = "naive-quantized"
 
 ROLLBACK: Final = (
     "speculative decoding requires an attention-cache rollback path; recurrent-state rollback "
@@ -305,16 +307,18 @@ SERVED: Final[tuple[Contract[VllmConfig], ...]] = (
         "enable_prefix_caching",
         lambda c: (
             not (c.model_config and c.cache_config.enable_prefix_caching)
-            or (text := c.model_config.hf_text_config.to_dict())["model_type"] != "llama"
-            or (text.get("quantization_config") or {}).get("format") != "naive-quantized"
+            or (c.model_config.hf_text_config.to_dict().get("quantization_config") or {}).get(
+                "format"
+            )
+            != PER_TOKEN
         ),
-        "requires --no-enable-prefix-caching for Llama 3.1 FP8 dynamic",
+        f"requires --no-enable-prefix-caching for a {PER_TOKEN} checkpoint",
     ),
     Contract(
         "VLLM_SSM_CONV_STATE_LAYOUT",
         lambda c: (
             not (m := c.model_config)
-            or m.hf_text_config.model_type not in ("mamba2", "bamba")
+            or m.hf_text_config.model_type not in CONVOLUTIONAL
             or envs.VLLM_SSM_CONV_STATE_LAYOUT != "DS"
         ),
         "reads recurrent state only in the SD convolution layout",

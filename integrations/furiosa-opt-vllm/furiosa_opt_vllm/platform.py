@@ -12,6 +12,7 @@ from typing_extensions import override
 from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physical_gpu_ids
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm import bindings
 from furiosa_opt_vllm.decoder import config
 
 if TYPE_CHECKING:
@@ -44,7 +45,7 @@ class FuriosaPlatform(Platform):
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
         from vllm.model_executor.models import ModelRegistry
 
-        ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.decoder.cache:Bamba")
+        ModelRegistry.register_model(bindings.HYBRID, "furiosa_opt_vllm.decoder.cache:Hybrid")
 
     @classmethod
     @override
@@ -99,7 +100,7 @@ class FuriosaPlatform(Platform):
         # One process drives every chip of a replica; vLLM would start a process per rank.
         parallel_config.distributed_executor_backend = "uni"
         if model_config:
-            if model_config.hf_text_config.model_type in config.RECURRENT:
+            if model_config.hf_text_config.model_type in bindings.RECURRENT:
                 vllm_config.cache_config.mamba_cache_dtype = "float32"
                 vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
             if vllm_config.is_mm_encoder_only:
@@ -116,7 +117,7 @@ class FuriosaPlatform(Platform):
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         if (
             vllm_config.model_config
-            and vllm_config.model_config.hf_text_config.model_type == "bamba"
+            and vllm_config.model_config.hf_text_config.model_type == bindings.HYBRID_TYPE
         ):
             from vllm.v1.attention.backend import AttentionBackend
 

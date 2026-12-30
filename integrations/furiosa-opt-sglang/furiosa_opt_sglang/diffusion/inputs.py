@@ -1,4 +1,4 @@
-"""The MiniMax H3 profile the engine serves, and its operands of SGLang's transformer call."""
+"""The one request shape the engine compiles, and its operands of SGLang's transformer call."""
 
 from __future__ import annotations
 

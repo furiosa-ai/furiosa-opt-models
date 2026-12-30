@@ -12,6 +12,7 @@ import torch
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
 import furiosa_opt_models as engine
+from furiosa_opt_sglang.bindings import POSITIONED, POSITIONED_TYPE
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -48,8 +49,8 @@ class Item:
 class Positioned:
     """A processor whose patch rows carry position IDs, -1 where a row is padding."""
 
-    architectures = ("Gemma4UnifiedForConditionalGeneration",)
-    model_types = ("gemma4_unified",)
+    architectures = (POSITIONED,)
+    model_types = (POSITIONED_TYPE,)
 
     async def preprocess(
         self, preprocessor: EncoderPreprocessor, items: Sequence[object], modality: Modality
@@ -173,7 +174,7 @@ def _audio(inputs: Mapping[str, object], feature: str) -> list[Item]:
 async def _process_videos(
     preprocessor: EncoderPreprocessor, items: Sequence[object]
 ) -> Mapping[str, object]:
-    """Use Gemma's SGLang frame sampling before its Hugging Face video processor."""
+    """Sample frames as SGLang's processor of this model does before its Hugging Face one."""
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
     processor = preprocessor.video_processor
@@ -195,7 +196,7 @@ async def _process_videos(
 
 
 def _sample_video(video: VideoDecoderWrapper, processor: object) -> torch.Tensor:
-    """Sample a SGLang video decoder as its Gemma 4 processor does."""
+    """The frames of `video` at the even steps `processor` counts."""
     total, count = len(video), getattr(processor, "num_frames", FRAMES)
     step = max(1.0, total / count)
     indices = torch.arange(0, total, step).int().tolist()

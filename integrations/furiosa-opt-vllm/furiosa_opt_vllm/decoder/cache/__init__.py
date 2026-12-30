@@ -5,7 +5,7 @@ and the recurrent state layout of a hybrid checkpoint."""
 from __future__ import annotations
 
 from itertools import pairwise
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, final
+from typing import TYPE_CHECKING, ClassVar, Final, NoReturn, final
 
 import torch
 from pydantic import BaseModel, ConfigDict
@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm.bindings import HybridType
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -128,12 +129,12 @@ def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int,
     ]
 
 
-class Hybrid(BaseModel):
-    """The fields of a Bamba config that size its recurrent state."""
+class Recurrence(BaseModel):
+    """The fields of a hybrid config that size its recurrent state."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
 
-    model_type: Literal["bamba"]
+    model_type: HybridType
     hidden_size: int
     mamba_expand: int
     mamba_n_groups: int
@@ -144,7 +145,7 @@ class Hybrid(BaseModel):
 
 
 @final
-class Bamba(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
+class Hybrid(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
     """vLLM's model class of a hybrid attention and Mamba-2 checkpoint, which the platform registers
     so that vLLM reads the checkpoint's recurrent state layout; vLLM builds no model of it."""
 
@@ -171,7 +172,7 @@ class Bamba(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching
         cls, vllm_config: VllmConfig
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
         """The convolution and recurrence state shapes of one tensor-parallel rank."""
-        config = Hybrid.model_validate(vllm_config.model_config.hf_text_config.to_dict())
+        config = Recurrence.model_validate(vllm_config.model_config.hf_text_config.to_dict())
         return MambaStateShapeCalculator.mamba2_state_shape(
             tp_world_size=vllm_config.parallel_config.tensor_parallel_size,
             intermediate_size=config.mamba_expand * config.hidden_size,

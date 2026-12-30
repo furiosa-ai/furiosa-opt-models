@@ -785,13 +785,15 @@ def test_keeps_quantization(named: QuantizationMethods | None, tmp_path: Path) -
     assert arguments.create_engine_config().model_config.quantization == "fp8"
 
 
+PER_TOKEN_FP8 = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic"
+
+
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize("shared", [True, False])
-def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Path) -> None:
-    """The native Llama launch is admitted only with per-request KV storage."""
+def test_per_token_fp8_requires_separate_prefixes(shared: bool, tmp_path: Path) -> None:
+    """Activations quantized per token are admitted only with per-request KV storage."""
     AutoConfig.from_pretrained(
-        "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
-        revision="442e7f522277df12f53d63e8384087af31fbfc4b",
+        PER_TOKEN_FP8, revision=INVENTORY.revisions[PER_TOKEN_FP8]
     ).save_pretrained(tmp_path)
     arguments = EngineArgs(
         model=str(tmp_path),
@@ -805,6 +807,23 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         assert refusal(arguments) == "enable_prefix_caching"
     else:
         assert arguments.create_engine_config().model_config.quantization == "compressed-tensors"
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_separate_prefixes_follow_the_format(tmp_path: Path) -> None:
+    """The checkpoint's quantization format decides, whichever model declares it."""
+    declared = AutoConfig.from_pretrained(
+        PER_TOKEN_FP8, revision=INVENTORY.revisions[PER_TOKEN_FP8]
+    )
+    config = AutoConfig.from_pretrained(
+        "Qwen/Qwen3-8B", revision=INVENTORY.revisions["Qwen/Qwen3-8B"]
+    )
+    config.quantization_config = declared.quantization_config
+    config.save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, enable_prefix_caching=True
+    )
+    assert refusal(arguments) == "enable_prefix_caching"
 
 
 # The pinned NVFP4 checkpoint declares W4A4; the operator names the W4A16 the engine runs.

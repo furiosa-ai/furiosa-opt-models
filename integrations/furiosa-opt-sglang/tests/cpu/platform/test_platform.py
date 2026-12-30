@@ -29,13 +29,14 @@ from furiosa_opt_sglang.decoder.config import (
 from furiosa_opt_sglang.encoder.config import ENCODER_ONLY
 from furiosa_opt_sglang.platform import Platform
 
+PER_TOKEN_FP8 = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic"
+
 
 @pytest.mark.parametrize("shared", [True, False])
-def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Path) -> None:
-    """Admission refuses shared prefixes before a scheduler starts this native FP8 model."""
+def test_per_token_fp8_requires_separate_prefixes(shared: bool, tmp_path: Path) -> None:
+    """Activations quantized per token are admitted only with per-request KV storage."""
     AutoConfig.from_pretrained(
-        "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
-        revision="442e7f522277df12f53d63e8384087af31fbfc4b",
+        PER_TOKEN_FP8, revision=INVENTORY.revisions[PER_TOKEN_FP8]
     ).save_pretrained(tmp_path)
     flags = [] if shared else ["--disable-radix-cache"]
     arguments = prepare_server_args(
@@ -55,6 +56,21 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         assert error.value.option == "disable_radix_cache"
     else:
         arguments.resolve_once()
+
+
+def test_separate_prefixes_follow_the_format(tmp_path: Path) -> None:
+    """The checkpoint's quantization format decides, whichever model declares it."""
+    declared = AutoConfig.from_pretrained(
+        PER_TOKEN_FP8, revision=INVENTORY.revisions[PER_TOKEN_FP8]
+    )
+    config = AutoConfig.from_pretrained(
+        "Qwen/Qwen3-8B", revision=INVENTORY.revisions["Qwen/Qwen3-8B"]
+    )
+    config.quantization_config = declared.quantization_config
+    config.save_pretrained(tmp_path)
+    with pytest.raises(Refused) as error:
+        prepare_server_args(["--model-path", str(tmp_path)]).resolve_once()
+    assert error.value.option == "disable_radix_cache"
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -553,6 +554,44 @@ def test_every_plugin_test_mirrors_the_plugin_source(framework: str) -> None:
     names = [path.name for path in found]
     repeated = sorted({name for name in names if names.count(name) > 1})
     assert not repeated, f"{framework} repeats test basenames: {repeated}"
+
+
+# A model family by name. Mamba is absent: the frameworks name a kind of layer and its options so.
+FAMILY = re.compile(
+    r"llama|qwen|mistral|gemma|minimax|bamba|(?<![0-9a-z])h3(?![0-9a-z])", re.IGNORECASE
+)
+BINDINGS = {
+    "vllm": {"bindings.py"},
+    # SGLang Diffusion is an optional extra, so its classes bind apart from the names alone.
+    "sglang": {"bindings.py", "diffusion/bindings.py"},
+}
+
+
+@pytest.mark.parametrize("framework", BINDINGS)
+def test_only_the_bindings_name_a_model(framework: str) -> None:
+    """The plugin selects by what a model does; the names its framework registers one under stay in
+    the binding modules."""
+    source = REPO_ROOT / f"integrations/furiosa-opt-{framework}/furiosa_opt_{framework}"
+    named = [
+        f"{path}:{number}: {line.strip()}"
+        for file in sorted(source.rglob("*.py"))
+        if (path := file.relative_to(source).as_posix()) not in BINDINGS[framework]
+        for number, line in enumerate(file.read_text().splitlines(), start=1)
+        if FAMILY.search(line)
+    ]
+    assert not named, "Name what the model does, or bind its name:\n" + "\n".join(named)
+    unused = [
+        path for path in BINDINGS[framework] if not FAMILY.search((source / path).read_text())
+    ]
+    assert not unused, f"binding modules that bind no name: {unused}"
+
+
+def test_the_guard_knows_every_served_family() -> None:
+    """A checkpoint of a new family extends `FAMILY`, or the guard would miss its name."""
+    models = [row["id"] for row in INVENTORY.models]
+    models += [entry["id"] for entry in INVENTORY.fixtures if entry.get("type") != "dataset"]
+    unknown = [name for name in models if not FAMILY.search(name) and "Mamba" not in name]
+    assert not unknown, f"FAMILY matches none of {unknown}"
 
 
 def test_integrations_holds_only_the_plugins() -> None:

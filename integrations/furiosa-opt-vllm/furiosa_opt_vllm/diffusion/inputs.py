@@ -1,4 +1,4 @@
-"""The MiniMax H3 profile and operands of vLLM-Omni's transformer call."""
+"""The one request shape the engine compiles, and its operands of vLLM-Omni's transformer call."""
 
 from __future__ import annotations
 

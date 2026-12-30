@@ -21,12 +21,12 @@ from sglang.srt.configs.mamba_utils import (
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator, paged
 from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
-from transformers import BambaConfig as TransformersBambaConfig
 from transformers import Mamba2Config as TransformersMamba2Config
 from transformers import MambaConfig as TransformersMambaConfig
 from typing_extensions import override
 
 import furiosa_opt_models as engine
+from furiosa_opt_sglang.bindings import Hybrid
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -332,7 +332,7 @@ class Mamba2Config(Attentionless, TransformersMamba2Config):
 
 
 @final
-class BambaConfig(TransformersBambaConfig):
+class HybridConfig(Hybrid):
     @property
     def full_attention_layer_ids(self) -> list[int]:
         return list(self.attn_layer_indices or [])

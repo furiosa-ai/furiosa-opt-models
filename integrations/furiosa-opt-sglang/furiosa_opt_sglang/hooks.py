@@ -65,8 +65,9 @@ def register() -> None:
     from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
     from transformers import AutoConfig
 
+    from furiosa_opt_sglang.bindings import HYBRID
     from furiosa_opt_sglang.decoder import speculative
-    from furiosa_opt_sglang.decoder.cache import BambaConfig, Mamba2Config, MambaConfig, assign
+    from furiosa_opt_sglang.decoder.cache import HybridConfig, Mamba2Config, MambaConfig, assign
     from furiosa_opt_sglang.decoder.cache.offload import Strategy
     from furiosa_opt_sglang.decoder.config import validate_request
     from furiosa_opt_sglang.decoder.inputs import Sampled
@@ -110,7 +111,7 @@ def register() -> None:
     for config, architecture in (
         (MambaConfig, "MambaForCausalLM"),
         (Mamba2Config, "Mamba2ForCausalLM"),
-        (BambaConfig, "BambaForCausalLM"),
+        (HybridConfig, HYBRID),
     ):
         AutoConfig.register(config.model_type, config, exist_ok=True)
         register_linear_attn_model(

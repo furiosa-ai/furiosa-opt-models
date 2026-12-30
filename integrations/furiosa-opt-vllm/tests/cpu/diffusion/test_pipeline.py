@@ -7,6 +7,7 @@ import pytest
 from tests.integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
+from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.diffusion.config import directory, fetch
 from furiosa_opt_vllm.diffusion.runner import build
 
@@ -76,35 +77,40 @@ def remote_checkpoint(
 
 
 @pytest.mark.parametrize(
-    ("overrides", "reason"),
+    ("overrides", "option", "reason"),
     [
+        ({"revision": "main"}, "revision", f"requires revision={REVISION}"),
         (
             {"parallel_config": {"tensor_parallel_size": 2}},
-            "one Omni worker drives the H3 pipeline's four RNGD chips",
+            "parallel_config",
+            "drives every chip of a pipeline from one Omni worker",
         ),
-        ({"enable_sleep_mode": True}, "H3 pipeline sleep/wake is not implemented"),
+        ({"enable_sleep_mode": True}, "enable_sleep_mode", "serves no pipeline in sleep mode"),
         (
             {"diffusion_offload_config": {"mode": "module", "components": ["dit"]}},
-            "the H3 engine owns encoder streaming and resident decoder weights",
+            "diffusion_offload_config",
+            "streams the text encoder itself and keeps every other weight on the device",
         ),
         (
             {"quantization_config": "fp8"},
-            "H3 loads its checkpoint precision without LoRA adapters",
+            "quantization_config",
+            "loads a pipeline in its checkpoint's precision",
         ),
-        (
-            {"lora_path": "test-org/adapter"},
-            "H3 loads its checkpoint precision without LoRA adapters",
-        ),
+        ({"lora_path": "test-org/adapter"}, "lora_path", "applies no LoRA to a pipeline"),
         (
             {"cache_backend": "cache_dit"},
-            "H3 cache backend 'cache_dit' is not implemented",
+            "cache_backend",
+            "caches denoising steps only with cache_backend=tea_cache",
         ),
-        ({"enforce_eager": False}, "the H3 engine requires enforce_eager=True"),
+        ({"enforce_eager": False}, "enforce_eager", "requires enforce_eager=True"),
     ],
-    ids=["workers", "sleep", "offload", "quantization", "lora", "cache", "eager"],
+    ids=["revision", "workers", "sleep", "offload", "quantization", "lora", "cache", "eager"],
 )
 def test_refuses_remote_options_before_weights(
-    remote_checkpoint: tuple[Path, Path, list[str]], overrides: dict[str, object], reason: str
+    remote_checkpoint: tuple[Path, Path, list[str]],
+    overrides: dict[str, object],
+    option: str,
+    reason: str,
 ) -> None:
     config = OmniDiffusionConfig(
         **{
@@ -115,9 +121,9 @@ def test_refuses_remote_options_before_weights(
             **overrides,
         }
     )
-    with pytest.raises(NotImplementedError) as refused:
+    with pytest.raises(Refused) as refused:
         build(od_config=config)
-    assert str(refused.value) == reason
+    assert (refused.value.option, refused.value.requirement) == (option, reason)
     _, _, transferred = remote_checkpoint
     assert not transferred  # Startup refusals must precede even metadata downloads.
 

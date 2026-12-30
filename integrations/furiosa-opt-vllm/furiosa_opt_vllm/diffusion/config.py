@@ -11,6 +11,8 @@ from typing_extensions import override
 from vllm.platforms.cpu import CpuPlatform
 from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
 
+from furiosa_opt_vllm import bindings
+from furiosa_opt_vllm.decoder.config import Contract, refuse
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
 if TYPE_CHECKING:
@@ -99,33 +101,51 @@ class Platform(OmniPlatform, CpuPlatform):
         return "vllm_omni.diffusion.attention.backends.sdpa.SDPABackend"
 
 
-def verify(od_config: OmniDiffusionConfig) -> None:
+def offloads(config: OmniDiffusionConfig) -> bool:
+    """Whether vLLM-Omni would move weights between the host and the device."""
     from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 
-    if od_config.revision not in (None, REVISION):
-        raise NotImplementedError(f"H3 requires revision={REVISION}")
-    od_config.revision = REVISION
-    if od_config.parallel_config.world_size != 1:
-        raise NotImplementedError("one Omni worker drives the H3 pipeline's four RNGD chips")
-    if od_config.enable_sleep_mode:
-        raise NotImplementedError("H3 pipeline sleep/wake is not implemented")
-    if resolve_offload(od_config).strategy is not OffloadStrategy.NONE:
-        raise NotImplementedError(
-            "the H3 engine owns encoder streaming and resident decoder weights"
-        )
-    if od_config.quantization_config is not None or od_config.lora_path:
-        raise NotImplementedError("H3 loads its checkpoint precision without LoRA adapters")
-    if od_config.cache_backend not in (None, "none", "tea_cache"):
-        raise NotImplementedError(
-            f"H3 cache backend {od_config.cache_backend!r} is not implemented"
-        )
-    if not od_config.enforce_eager:
-        raise NotImplementedError("the H3 engine requires enforce_eager=True")
+    return resolve_offload(config).strategy is not OffloadStrategy.NONE
+
+
+SERVED: Final[tuple[Contract[OmniDiffusionConfig], ...]] = (
+    Contract("revision", lambda c: c.revision in (None, REVISION), f"requires revision={REVISION}"),
+    Contract(
+        "parallel_config",
+        lambda c: c.parallel_config.world_size == 1,
+        "drives every chip of a pipeline from one Omni worker",
+    ),
+    Contract(
+        "enable_sleep_mode", lambda c: not c.enable_sleep_mode, "serves no pipeline in sleep mode"
+    ),
+    Contract(
+        "diffusion_offload_config",
+        lambda c: not offloads(c),
+        "streams the text encoder itself and keeps every other weight on the device",
+    ),
+    Contract(
+        "quantization_config",
+        lambda c: c.quantization_config is None,
+        "loads a pipeline in its checkpoint's precision",
+    ),
+    Contract("lora_path", lambda c: not c.lora_path, "applies no LoRA to a pipeline"),
+    Contract(
+        "cache_backend",
+        lambda c: c.cache_backend in (None, "none", "tea_cache"),
+        "caches denoising steps only with cache_backend=tea_cache",
+    ),
+    Contract("enforce_eager", lambda c: c.enforce_eager, "requires enforce_eager=True"),
+)
+
+
+def verify(config: OmniDiffusionConfig) -> None:
+    """Pin the served revision in `config`, and refuse the options a pipeline would ignore."""
+    refuse(SERVED, config)
+    config.revision = REVISION
 
 
 def directory(od_config: OmniDiffusionConfig) -> Path:
     from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-    from vllm_omni.model_executor.models.minimax_h3.checkpoint import resolve_minimax_h3_partition
 
     if od_config.model is None:
         raise ValueError("a pipeline checkpoint is required")
@@ -141,10 +161,10 @@ def directory(od_config: OmniDiffusionConfig) -> Path:
                 require_all=True,
             )
         )
-    if od_config.model_class_name != "MiniMaxH3Pipeline":
+    if od_config.model_class_name != bindings.PIPELINE:
         return path
     partitions = {"fl2va": "FL2VA", "ref2va": "Ref2VA"}
-    selected = resolve_minimax_h3_partition(str(path), od_config.task_type, auto_partition="fl2va")
+    selected = bindings.partition(str(path), od_config.task_type)
     root = path.parent if path.name in partitions.values() else path
     return root / partitions[selected]
 

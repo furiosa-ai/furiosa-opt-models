@@ -1,31 +1,94 @@
-"""The H3 options and requests the pipeline serves, and its checkpoint postprocessing."""
+"""The diffusion options and requests the plugin serves, and its checkpoint postprocessing."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
-from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import MiniMaxH3PipelineConfig
-from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import is_comfyui_mode
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
-    resolved_plan,
-)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from typing_extensions import override
 
+from furiosa_opt_sglang import Refused
+from furiosa_opt_sglang.decoder.config import Contract, one_of, refuse
+
+from . import bindings
 from .inputs import COMPONENTS, FPS, FRAMES, HEIGHT, REVISION, WIDTH
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.configs.models.base import ModelConfig
     from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 
-    from .runner import FuriosaMiniMaxH3Pipeline
+    from .runner import Pipeline
+
+STORED: Final = "takes only the weights of its pinned checkpoint, which the engine loads"
+
+SERVED: Final = (
+    *(
+        Contract(option, one_of(1), "requires one SGLang control worker")
+        for option in ("num_gpus", "dp_size", "nnodes")
+    ),
+    Contract("batching_max_size", one_of(1), "serves one active request at a time"),
+    *(
+        Contract.off(option, "runs without SGLang's compilation and Cache-DiT")
+        for option in ("enable_torch_compile", "regional_compile")
+    ),
+    Contract.absent("cache_dit_config", "runs without SGLang's compilation and Cache-DiT"),
+    Contract.off("comfyui_mode", "serves no ComfyUI execution"),
+    *(
+        Contract.absent(option, f"selects its checkpoint through model_path alone; omit {option}")
+        for option in ("model_variant", "model_subfolder")
+    ),
+    Contract("revision", one_of(None, REVISION), f"requires revision={REVISION}"),
+)
+
+# Weights and kernels of SGLang's own modules, which the engine's components replace.
+REPLACED: Final = (
+    Contract.off("transformer_weights_path", STORED),
+    Contract.off("quantization", STORED),
+    Contract.off("lora_path", "applies no LoRA to a pipeline"),
+    *(Contract.off(option, "computes AdaLN from the checkpoint") for option in bindings.ADALN),
+)
+
+UNSHARDED: Final = (
+    *(
+        Contract.off(option, "runs one unsharded SGLang worker")
+        for option in (
+            "use_fsdp_inference",
+            "enable_cfg_parallel",
+            "direct_gpu_weight_loading",
+            "enable_breakable_cuda_graph",
+        )
+    ),
+    *(
+        Contract(option, one_of(None, 1), f"requires {option}=1")
+        for option in ("tp_size", "sp_degree", "ring_degree", "ulysses_degree")
+    ),
+)
+
+# The options that name a value for each component.
+COMPONENT_OPTIONS: Final = (
+    "component_paths",
+    "component_weights_paths",
+    "component_quantizations",
+    "component_precisions",
+    "component_direct_gpu_weight_loading",
+)
+
+REQUEST: Final = (
+    Contract("num_outputs_per_prompt", one_of(1), "serves one output per prompt"),
+    Contract("quality", lambda value: value != "high", "serves no quality='high'"),
+    *(
+        Contract.off(option, "caches no step by SGLang's Cache-DiT or Spectrum")
+        for option in ("enable_cache_dit", "enable_spectrum")
+    ),
+    Contract.off("conditions", "serves task=t2va, which takes no conditioning media"),
+)
 
 
-class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
+class PipelineConfig(bindings.PipelineConfig):
     """SGLang's profile without an attention backend, as the engine runs the transformer's."""
 
     @override
@@ -45,95 +108,37 @@ class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
         } | {
             f"transformer.{role}": backend for role, backend in roles.get("transformer", {}).items()
         }
-        # SGLang's own default for the model resolves to one of these.
-        unserved = {
-            option: backend
-            for option, backend in selected.items()
-            if backend is not None
-            and str(getattr(backend, "name", backend)).strip().lower() not in ("fa", "fa2")
-        }
-        if unserved:
-            raise ValueError(
-                "Furiosa MiniMax H3 runs transformer attention in the engine; "
-                f"unsupported attention backends {unserved}"
-            )
+        for option, backend in selected.items():
+            name = str(getattr(backend, "name", backend)).strip().lower()
+            # SGLang's own default for the model resolves to `fa` or `fa2`.
+            if backend is not None and name not in ("fa", "fa2"):
+                raise Refused(option, f"runs transformer attention in the engine, not by {name!r}")
 
 
 def normalize_and_validate_options(server_args: ServerArgs) -> None:
     """Pin the served revision, and refuse options the engine's pipeline would ignore."""
     if not current_platform.is_cpu():
-        raise ValueError("Furiosa MiniMax H3 requires one SGLang CPU control worker")
-    if server_args.num_gpus != 1 or server_args.dp_size != 1 or server_args.nnodes != 1:
-        raise ValueError("Furiosa MiniMax H3 requires one SGLang control worker")
-    if server_args.batching_max_size != 1:
-        raise ValueError("Furiosa MiniMax H3 supports one active request")
-    if (
-        server_args.enable_torch_compile
-        or server_args.regional_compile
-        or server_args.cache_dit_config is not None
-    ):
-        raise NotImplementedError(
-            "Furiosa MiniMax H3 does not support SGLang compilation or Cache-DiT"
+        raise Refused(
+            "SGLANG_DIFFUSION_PLATFORM_OVERRIDE",
+            "keeps SGLang's control worker on the host, which requires "
+            + "SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu",
         )
-    if is_comfyui_mode(server_args):
-        raise NotImplementedError("Furiosa MiniMax H3 does not support ComfyUI execution")
-    selectors = [
-        name
-        for name in ("model_variant", "model_subfolder")
-        if getattr(server_args, name) is not None
-    ]
-    if selectors:
-        raise ValueError(
-            "Furiosa MiniMax H3 selects its fixed FL2VA profile through model_path; "
-            f"omit redundant selectors: {', '.join(selectors)}"
-        )
-    if server_args.revision not in (None, REVISION):
-        raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={REVISION}")
+    refuse(SERVED, server_args)
     server_args.revision = REVISION
-
-    overridden = [
-        f"{option}.{component}"
-        for option in (
-            "component_paths",
-            "component_weights_paths",
-            "component_quantizations",
-            "component_precisions",
-            "component_direct_gpu_weight_loading",
-        )
-        for component, value in getattr(server_args, option).items()
-        if component in COMPONENTS and value
-    ] + [
-        option
-        for option in ("transformer_weights_path", "quantization")
-        if getattr(server_args, option)
-    ]
-    if overridden:
-        raise NotImplementedError(
-            "Furiosa MiniMax H3 loads its pinned FL2VA weights through the engine; "
-            f"unsupported SGLang weight overrides: {', '.join(sorted(overridden))}"
-        )
-    if server_args.lora_path:
-        raise NotImplementedError("Furiosa MiniMax H3 does not support LoRA")
-    if server_args.minimax_h3_adaln_cache_path or server_args.minimax_h3_adaln_online:
-        raise NotImplementedError("Furiosa MiniMax H3 uses the engine's built-in AdaLN weights")
-    if any(
-        server_args.explicit_residency_mode(name) not in (None, "resident")
-        or server_args.is_explicit_layerwise_offload_component(name)
-        or server_args.should_cpu_offload_component(name)
-        or server_args.should_start_component_on_cpu(name)
-        for name in COMPONENTS
-    ):
-        raise NotImplementedError("Furiosa MiniMax H3 does not support SGLang component offloading")
-    if (
-        server_args.use_fsdp_inference
-        or server_args.enable_cfg_parallel
-        or server_args.direct_gpu_weight_loading
-        or server_args.enable_breakable_cuda_graph
-    ):
-        raise NotImplementedError("Furiosa MiniMax H3 supports one unsharded SGLang worker")
-    for name in ("tp_size", "sp_degree", "ring_degree", "ulysses_degree"):
-        if (degree := getattr(server_args, name)) not in (None, 1):
-            raise NotImplementedError(f"Furiosa MiniMax H3 does not support SGLang {name}={degree}")
+    for option in COMPONENT_OPTIONS:
+        for component, value in getattr(server_args, option).items():
+            if component in COMPONENTS and value:
+                raise Refused(f"{option}.{component}", STORED)
+    refuse(REPLACED, server_args)
+    for name in COMPONENTS:
+        if (
+            server_args.explicit_residency_mode(name) not in (None, "resident")
+            or server_args.is_explicit_layerwise_offload_component(name)
+            or server_args.should_cpu_offload_component(name)
+            or server_args.should_start_component_on_cpu(name)
+        ):
+            raise Refused(f"component_residency.{name}", "keeps every component on the device")
+    refuse(UNSHARDED, server_args)
     server_args.pipeline_config.resolve_transformer_attention_backend(server_args)
 
 
@@ -141,36 +146,21 @@ def admit(batch: Req) -> None:
     """Refuse a request other than text to video in the one shape the engine compiles."""
     params = batch.sampling_params
     if params.task != "t2va":
-        raise NotImplementedError(
-            f"Furiosa MiniMax H3 currently serves only task=t2va; got {params.task!r}"
-        )
-    if params.num_outputs_per_prompt != 1:
-        raise ValueError("Furiosa MiniMax H3 supports one output per prompt")
-    if params.quality == "high":
-        raise NotImplementedError("Furiosa MiniMax H3 does not support quality='high'")
-    if params.enable_cache_dit or params.enable_spectrum:
-        raise NotImplementedError(
-            "Furiosa MiniMax H3 does not support SGLang Cache-DiT or Spectrum"
-        )
-    if params.conditions:
-        raise NotImplementedError("Furiosa MiniMax H3 task=t2va does not accept conditioning media")
-    plan = resolved_plan.minimax_h3_plan_from_batch(batch)
-    if plan is None:
-        raise ValueError("Furiosa MiniMax H3 requires a resolved request plan")
+        raise Refused("task", f"serves only task=t2va; got {params.task!r}")
+    refuse(REQUEST, params)
+    plan = bindings.plan(batch)
+    assert plan is not None, "SGLang plans a request before it runs the pipeline"
     actual = tuple(plan.shape.get(name) for name in ("width", "height", "frame_count", "fps"))
     if actual != (WIDTH, HEIGHT, FRAMES, FPS):
-        raise NotImplementedError(
-            f"Furiosa MiniMax H3 requires {WIDTH}x{HEIGHT}, {FRAMES} frames at {FPS} FPS; "
-            f"got width, height, frames, FPS={actual}"
+        raise Refused(
+            "target",
+            f"serves only {WIDTH}x{HEIGHT}, {FRAMES} frames at {FPS} FPS; "
+            f"got width, height, frames, FPS={actual}",
         )
 
 
 def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) -> object:
-    """Build SGLang's tensor postprocessor from H3 config without loading VAE weights."""
-    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor import (
-        VAEProcessor,
-    )
-
+    """Build SGLang's tensor postprocessor from the config without loading VAE weights."""
     arch = server_args.pipeline_config.vae_config.arch_config
     ratio_t = arch.temporal_compression_ratio
     clip_length = arch.vae_clip_length
@@ -179,7 +169,7 @@ def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) ->
     # Complete a token chunk after dropping tokens, then subtract padded clip frames.
     token_overlap = (-token_drop) % tokens_chunk_size
     frame_overlap = max(token_overlap * ratio_t - (-clip_length) % ratio_t, 0)
-    return VAEProcessor(
+    return bindings.VAEProcessor(
         vae_ratio=arch.spatial_compression_ratio,
         vae_ratio_t=ratio_t,
         clip_length=clip_length,
@@ -194,7 +184,7 @@ def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) ->
     )
 
 
-def configure_vaes(pipeline: FuriosaMiniMaxH3Pipeline, server_args: ServerArgs) -> object:
+def configure_vaes(pipeline: Pipeline, server_args: ServerArgs) -> object:
     """Configure native VAE metadata and return its video postprocessor without loading weights."""
     from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
         get_diffusers_component_config,

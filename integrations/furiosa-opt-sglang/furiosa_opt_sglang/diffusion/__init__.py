@@ -1,27 +1,22 @@
-"""SGLang external registration entry point for the MiniMax H3 profile."""
+"""SGLang's external registration entry point for the diffusion pipeline the engine computes."""
 
-from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.registry import register_pipeline
 
-from .config import FuriosaMiniMaxH3PipelineConfig
-from .runner import FuriosaMiniMaxH3Pipeline
+from . import bindings
+from .config import PipelineConfig
+from .runner import Pipeline
 
-__all__ = ["FuriosaMiniMaxH3Pipeline", "FuriosaMiniMaxH3PipelineConfig", "register"]
-
-
-def _is_minimax_h3(model_path: str) -> bool:
-    normalized = model_path.lower().replace("-", "").replace("_", "")
-    return "minimaxh3" in normalized and "vdn" not in normalized
+__all__ = ["Pipeline", "PipelineConfig", "register"]
 
 
 def register() -> None:
-    """Register the model ID in the SGLang native Diffusion registry."""
+    """Replace SGLang's own pipeline of the checkpoint, which its registry keys by pipeline name."""
     register_pipeline(
-        FuriosaMiniMaxH3Pipeline,
-        sampling_param_cls=MiniMaxH3SamplingParams,
-        pipeline_config_cls=FuriosaMiniMaxH3PipelineConfig,
-        hf_model_paths=["MiniMaxAI/MiniMax-H3", "MiniMax/MiniMax-H3"],
-        model_detectors=[_is_minimax_h3],
+        Pipeline,
+        sampling_param_cls=bindings.Sampling,
+        pipeline_config_cls=PipelineConfig,
+        hf_model_paths=list(bindings.REPOSITORIES),
+        model_detectors=[bindings.detect],
         overwrite=True,
     )
 

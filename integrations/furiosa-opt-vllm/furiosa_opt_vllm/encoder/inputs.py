@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final, cast
 import torch
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm.bindings import POSITIONED
 
 if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -44,7 +45,7 @@ class Positioned:
         return engine.encoder.Clip(engine.Tensor.from_dlpack(rows).to_device(device))
 
 
-ADAPTERS: Final = {"Gemma4UnifiedForConditionalGeneration": Positioned}
+ADAPTERS: Final = {POSITIONED: Positioned}
 
 
 def adapter_for(architectures: Sequence[str]) -> Positioned:

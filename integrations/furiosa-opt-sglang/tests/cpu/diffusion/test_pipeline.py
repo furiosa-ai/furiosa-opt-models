@@ -18,6 +18,7 @@ from tests.integrations.conftest import Inventory
 from tests.integrations.diffusion import t2va_request
 
 import furiosa_opt_sglang.diffusion  # noqa: F401
+from furiosa_opt_sglang import Refused
 from furiosa_opt_sglang.diffusion.config import (
     admit,
     normalize_and_validate_options,
@@ -74,7 +75,7 @@ import sys
 from sglang.multimodal_gen.registry import get_model_info
 for path in sys.argv[1:]:
     info = get_model_info(path, backend="sglang")
-    print(info.pipeline_cls.__name__, info.pipeline_config_cls.__name__)
+    print(info.pipeline_cls.__module__, info.pipeline_config_cls.__module__)
 """
     paths = [MODEL, "MiniMax/MiniMax-H3", str(partition.parent if nested else partition)]
     result = subprocess.run(
@@ -85,7 +86,9 @@ for path in sys.argv[1:]:
     )
     assert result.returncode == 0, result.stderr
     found = result.stdout.splitlines()[-len(paths) :]
-    assert found == ["FuriosaMiniMaxH3Pipeline FuriosaMiniMaxH3PipelineConfig"] * len(paths)
+    assert found == [
+        "furiosa_opt_sglang.diffusion.runner furiosa_opt_sglang.diffusion.config"
+    ] * len(paths)
 
 
 def test_pins_the_served_revision() -> None:
@@ -95,49 +98,62 @@ def test_pins_the_served_revision() -> None:
 
 
 @pytest.mark.parametrize(
-    ("options", "reason"),
+    ("options", "option", "reason"),
     [
-        ({"tp_size": 2}, "one SGLang control worker"),
-        ({"batching_max_size": 2}, "one active request"),
-        ({"regional_compile": True}, "compilation"),
-        ({"model_variant": "fl2va"}, "omit redundant selectors: model_variant"),
-        ({"model_subfolder": "FL2VA"}, "omit redundant selectors: model_subfolder"),
-        ({"revision": "main"}, "requires revision"),
-        ({"quantization": "int8"}, "weight overrides: quantization"),
-        ({"transformer_weights_path": "/override"}, "weight overrides: transformer_weights_path"),
+        ({"tp_size": 2}, "num_gpus", "one SGLang control worker"),
+        ({"batching_max_size": 2}, "batching_max_size", "one active request"),
+        ({"regional_compile": True}, "regional_compile", "compilation"),
+        ({"model_variant": "fl2va"}, "model_variant", "through model_path alone"),
+        ({"model_subfolder": "FL2VA"}, "model_subfolder", "through model_path alone"),
+        ({"revision": "main"}, "revision", "requires revision"),
+        ({"quantization": "int8"}, "quantization", "the engine loads"),
+        (
+            {"transformer_weights_path": "/override"},
+            "transformer_weights_path",
+            "the engine loads",
+        ),
         (
             {"component_weights_paths": {"transformer": "/override"}},
-            "weight overrides: component_weights_paths.transformer",
+            "component_weights_paths.transformer",
+            "the engine loads",
         ),
-        ({"lora_path": "/adapter"}, "LoRA"),
-        ({"minimax_h3_adaln_online": True}, "built-in AdaLN"),
-        ({"text_encoder_cpu_offload": True}, "component offloading"),
-        ({"attention_backend": "torch_sdpa"}, "'--attention-backend': 'torch_sdpa'"),
+        ({"lora_path": "/adapter"}, "lora_path", "LoRA"),
+        ({"minimax_h3_adaln_online": True}, "minimax_h3_adaln_online", "AdaLN"),
+        ({"text_encoder_cpu_offload": True}, "component_residency.text_encoder", "on the device"),
+        (
+            {"attention_backend": "torch_sdpa"},
+            "--attention-backend",
+            "attention in the engine, not by 'torch_sdpa'",
+        ),
         (
             {"component_attention_backends": "transformer=torch_sdpa"},
-            "'transformer': 'torch_sdpa'",
+            "transformer",
+            "attention in the engine, not by 'torch_sdpa'",
         ),
     ],
     ids=lambda value: next(iter(value)) if isinstance(value, dict) else "",
 )
-def test_refuses_options(options: dict[str, object], reason: str) -> None:
+def test_refuses_options(options: dict[str, object], option: str, reason: str) -> None:
     """Startup refuses an option the engine's pipeline would ignore, by name."""
-    with pytest.raises((NotImplementedError, ValueError), match=reason):
+    with pytest.raises(Refused, match=reason) as refused:
         normalize_and_validate_options(arguments(**options))
+    assert refused.value.option == option
 
 
 @pytest.mark.parametrize(
-    ("change", "reason"),
+    ("change", "option", "reason"),
     [
-        ({"num_outputs_per_prompt": 2}, "one output per prompt"),
-        ({"quality": "high"}, "quality='high'"),
-        ({"enable_cache_dit": True}, "Cache-DiT or Spectrum"),
+        ({"num_outputs_per_prompt": 2}, "num_outputs_per_prompt", "one output per prompt"),
+        ({"quality": "high"}, "quality", "quality='high'"),
+        ({"enable_cache_dit": True}, "enable_cache_dit", "Cache-DiT or Spectrum"),
         (
             {"target": {"short_edge": 768, "aspect_ratio": "1:1", "duration_seconds": 5.0}},
+            "target",
             r"1344x768, 124 frames at 24 FPS; got .*\(768, 768, 124, 24\)",
         ),
         (
             {"target": {"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 6.0}},
+            "target",
             r"1344x768, 124 frames at 24 FPS; got .*\(1344, 768, 158, 24\)",
         ),
         (
@@ -147,16 +163,18 @@ def test_refuses_options(options: dict[str, object], reason: str) -> None:
                     {"type": "image", "role": "keyframe", "uri": "/first.png", "frame_index": 0}
                 ],
             },
+            "task",
             "only task=t2va; got 'fl2va'",
         ),
     ],
     ids=["outputs", "quality", "cache-dit", "shape", "duration", "task"],
 )
-def test_refuses_requests(change: dict[str, Any], reason: str) -> None:
+def test_refuses_requests(change: dict[str, Any], option: str, reason: str) -> None:
     """A request the engine compiled no call for is refused before its prompt is encoded."""
     request = MiniMaxH3SamplingParams(**(t2va_request() | change))
-    with pytest.raises((NotImplementedError, ValueError), match=reason):
+    with pytest.raises(Refused, match=reason) as refused:
         admit(prepare_request(arguments(), request))
+    assert refused.value.option == option
 
 
 def test_admits_the_served_request() -> None:

@@ -95,6 +95,10 @@ CACHE_DTYPES: Final[Mapping[str, str | None]] = {
     "fp8_e4m3": "float8_e4m3fn",
 }
 
+# The checkpoint format of FP8 activations quantized per token, under which each request keeps its
+# own cache.
+PER_TOKEN: Final = "naive-quantized"
+
 # The operator's choice of the options the platform pins or the engine replaces; SGLang's own
 # defaults for them stand.
 REQUESTED: Final = (
@@ -557,6 +561,16 @@ def options(
         # The engine validates the architecture when it constructs the decoder.
         loads["architecture"] = base
     return loads
+
+
+def verify_prefixes(server_args: ServerArgs, model_config: ModelConfig) -> None:
+    """Refuse sharing cached prefixes over a checkpoint under which each request keeps its own
+    cache."""
+    declared: dict[str, str] = getattr(model_config.hf_config, "quantization_config", None) or {}
+    if declared.get("format") == PER_TOKEN and not server_args.disable_radix_cache:
+        raise Refused(
+            "disable_radix_cache", f"requires --disable-radix-cache for a {PER_TOKEN} checkpoint"
+        )
 
 
 def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) -> None:
