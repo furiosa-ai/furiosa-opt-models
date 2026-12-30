@@ -11,22 +11,73 @@ pub(crate) async fn chat_completions(
     chat_completions_inner(engine, wire, None, None).await
 }
 
-/// Ray Serve LLM forwards the exact token IDs selected by its KV-aware router
-/// over its token channel. Keep that transport on a private route so the
-/// public OpenAI Chat Completions schema remains unchanged.
+/// The plain-Ray adapter forwards exact opt-serve-rendered token IDs on this
+/// private route so the public OpenAI Chat Completions schema remains unchanged.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RayChatCompletionRequest {
     request: ChatCompletionRequest,
     prompt_token_ids: Vec<u32>,
+    cache_salt: String,
+    selection_id: String,
 }
 
 pub(crate) async fn ray_chat_completions(
-    axum::extract::State(engine): axum::extract::State<ServeEngine>,
+    axum::extract::State(engine): axum::extract::State<ServingEngine>,
     request: Result<Json<RayChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
-    let wire = crate::api::http::parse_json(request)?;
-    chat_completions_inner(engine, wire.request, Some(wire.prompt_token_ids), None).await
+    let mut wire = crate::api::http::parse_json(request)?;
+    if wire.selection_id.is_empty() {
+        return Err(ServeError::InvalidRequest(
+            "Ray selection_id must not be empty".into(),
+        ));
+    }
+    if wire.request.stream != Some(true) {
+        return Err(ServeError::InvalidRequest(
+            "Ray KV-aware routing requires a streaming completion for token-load lifecycle tracking".into(),
+        ));
+    }
+    wire.request.request_id = Some(wire.selection_id);
+    chat_completions_inner(
+        engine,
+        wire.request,
+        Some(wire.prompt_token_ids),
+        Some(wire.cache_salt),
+    )
+    .await
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct RayTokenizedPrompt {
+    prompt_token_ids: Vec<u32>,
+    cache_salt: String,
+}
+
+/// Render plain text chat with the loaded Rust tokenizer so Ray and opt-serve
+/// score exactly the same token and cache-namespace inputs.
+pub(crate) async fn ray_tokenize_chat_completion(
+    axum::extract::State(engine): axum::extract::State<ServingEngine>,
+    request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<RayTokenizedPrompt>, ServeError> {
+    let body = crate::api::http::parse_json(request)?;
+    let wire: ChatCompletionRequest = serde_json::from_value(body)?;
+    if wire.adapter.is_some() || wire.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
+        return Err(ServeError::Unsupported(
+            "Ray cache-aware routing currently supports text chat without adapters or tools".into(),
+        ));
+    }
+    let prompt = prompt(wire.messages, None)?;
+    let sampling = SamplingConfig {
+        chat_template_kwargs: wire.chat_template_kwargs.unwrap_or_default(),
+        ..SamplingConfig::default()
+    };
+    let input = GenerateInput::new(prompt, 1, sampling)?;
+    let prompt_token_ids = engine.prepare_prompt(&wire.model, input).await?;
+    let cache_salt = engine.external_cache_salt(&wire.model, wire.user.as_deref(), None)?;
+    Ok(Json(RayTokenizedPrompt {
+        prompt_token_ids,
+        cache_salt,
+    }))
 }
 
 /// llm-d v1.1 sends request-side cache salt and exact rendered token IDs on this
@@ -34,7 +85,7 @@ pub(crate) async fn ray_chat_completions(
 /// public OpenAI request type; the executor validates the salt against its
 /// resolved checkpoint and tenant before probing native cache state.
 pub(crate) async fn llmd_chat_completions(
-    axum::extract::State(engine): axum::extract::State<ServeEngine>,
+    axum::extract::State(engine): axum::extract::State<ServingEngine>,
     request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let body = crate::api::http::parse_json(request)?;
@@ -84,7 +135,7 @@ fn parse_llmd_chat_completion(
 }
 
 async fn chat_completions_inner(
-    engine: ServeEngine,
+    engine: ServingEngine,
     wire: ChatCompletionRequest,
     prompt_token_ids: Option<Vec<u32>>,
     llmd_cache_salt: Option<String>,

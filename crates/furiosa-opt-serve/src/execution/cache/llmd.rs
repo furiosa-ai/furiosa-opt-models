@@ -7,8 +7,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
-    CacheEventIdentity, PrefixCacheEvent, PrefixEventBlock, PrefixEventSnapshot, ServeError,
-    events::PrefixEventBatch,
+    CacheEventIdentity, EventWireProfile, PrefixCacheEvent, PrefixEventBlock,
+    PrefixEventSnapshot, ServeError, events::PrefixEventBatch,
 };
 
 const EVENT_MEDIUM: &str = "GPU";
@@ -19,6 +19,7 @@ const CACHE_GROUP_INDEX: u64 = 0;
 /// The caller must use a topic whose suffix is the configured llm-d target
 /// model and whose prefix matches its `kv-events-source` topic filter.
 pub(crate) fn encode_live_message(
+    profile: EventWireProfile,
     topic: &str,
     batch: &PrefixEventBatch,
     data_parallel_rank: u32,
@@ -26,7 +27,13 @@ pub(crate) fn encode_live_message(
 ) -> Result<[Vec<u8>; 3], ServeError> {
     let model_name = topic.rsplit('@').next().unwrap_or_default();
     validate_model_identity(&batch.events, model_name)?;
-    let payload = encode_batch(timestamp(), &batch.events, data_parallel_rank, publisher_id)?;
+    let payload = encode_batch(
+        timestamp(),
+        &batch.events,
+        data_parallel_rank,
+        publisher_id,
+        profile,
+    )?;
     Ok([
         topic.as_bytes().to_vec(),
         batch.sequence.to_be_bytes().to_vec(),
@@ -69,6 +76,7 @@ pub(crate) fn encode_snapshot_reply(
             &snapshot_events,
             snapshot.data_parallel_rank,
             snapshot.publisher_id,
+            EventWireProfile::Llmd,
         )?);
     }
     Ok(frames)
@@ -86,7 +94,13 @@ pub(crate) fn encode_empty_reset_snapshot(
     Ok(vec![
         (-1i64).to_be_bytes().to_vec(),
         publisher_id.to_vec(),
-        encode_batch(timestamp(), &events, data_parallel_rank, publisher_id)?,
+        encode_batch(
+            timestamp(),
+            &events,
+            data_parallel_rank,
+            publisher_id,
+            EventWireProfile::Llmd,
+        )?,
     ])
 }
 
@@ -120,6 +134,7 @@ fn encode_batch(
     events: &[PrefixCacheEvent],
     data_parallel_rank: u32,
     publisher_id: [u8; 16],
+    profile: EventWireProfile,
 ) -> Result<Vec<u8>, ServeError> {
     let mut output = Vec::new();
     // llm-d v1.1 detects the publisher epoch from the 4-item array's last bin.
@@ -128,16 +143,20 @@ fn encode_batch(
     output.extend_from_slice(&timestamp.to_be_bytes());
     array(&mut output, events.len())?;
     for event in events {
-        encode_event(&mut output, event)?;
+        encode_event(&mut output, event, profile)?;
     }
     uint(&mut output, u64::from(data_parallel_rank));
     binary(&mut output, &publisher_id)?;
     Ok(output)
 }
 
-fn encode_event(output: &mut Vec<u8>, event: &PrefixCacheEvent) -> Result<(), ServeError> {
+fn encode_event(
+    output: &mut Vec<u8>,
+    event: &PrefixCacheEvent,
+    profile: EventWireProfile,
+) -> Result<(), ServeError> {
     match event {
-        PrefixCacheEvent::BlockStored(block) => encode_block_stored(output, block),
+        PrefixCacheEvent::BlockStored(block) => encode_block_stored(output, block, profile),
         PrefixCacheEvent::BlockRemoved { block_id, .. } => {
             map(output, 4)?;
             field_string(output, "type", "BlockRemoved")?;
@@ -156,7 +175,11 @@ fn encode_event(output: &mut Vec<u8>, event: &PrefixCacheEvent) -> Result<(), Se
     }
 }
 
-fn encode_block_stored(output: &mut Vec<u8>, block: &PrefixEventBlock) -> Result<(), ServeError> {
+fn encode_block_stored(
+    output: &mut Vec<u8>,
+    block: &PrefixEventBlock,
+    profile: EventWireProfile,
+) -> Result<(), ServeError> {
     let identity = block.namespace.event_identity().ok_or_else(|| {
         ServeError::Unsupported(
             "external KV events require a canonical model/tenant cache identity".into(),
@@ -165,7 +188,11 @@ fn encode_block_stored(output: &mut Vec<u8>, block: &PrefixEventBlock) -> Result
 
     // vLLM's tagged map schema. The first page of each native namespace carries
     // its cache salt; subsequent pages inherit it through the parent hash.
-    map(output, 11)?;
+    let fields = match profile {
+        EventWireProfile::Llmd => 11,
+        EventWireProfile::Dynamo => 12,
+    };
+    map(output, fields)?;
     field_string(output, "type", "BlockStored")?;
     field_key(output, "block_hashes")?;
     array(output, 1)?;
@@ -196,7 +223,10 @@ fn encode_block_stored(output: &mut Vec<u8>, block: &PrefixEventBlock) -> Result
     uint(output, CACHE_GROUP_INDEX);
     field_string(output, "kv_cache_spec_kind", "full_attention")?;
     field_key(output, "extra_keys")?;
-    encode_extra_keys(output, block, identity)?;
+    encode_extra_keys(output, block, identity, profile)?;
+    if matches!(profile, EventWireProfile::Dynamo) {
+        field_string(output, "cache_salt", &identity.llmd_cache_salt)?;
+    }
     Ok(())
 }
 
@@ -204,6 +234,7 @@ fn encode_extra_keys(
     output: &mut Vec<u8>,
     block: &PrefixEventBlock,
     identity: &CacheEventIdentity,
+    profile: EventWireProfile,
 ) -> Result<(), ServeError> {
     let has_lora = identity.llmd_lora_name.is_some();
     let has_salt = block.parent_block_id.is_none();
@@ -217,7 +248,13 @@ fn encode_extra_keys(
         string(output, lora_name)?;
     }
     if has_salt {
-        string(output, &identity.llmd_cache_salt)?;
+        match profile {
+            EventWireProfile::Llmd => string(output, &identity.llmd_cache_salt)?,
+            EventWireProfile::Dynamo => string(
+                output,
+                &format!("dynamo-cache-salt:{}", identity.llmd_cache_salt),
+            )?,
+        }
     }
     Ok(())
 }
@@ -413,7 +450,14 @@ mod tests {
             sequence: 0x0102,
             events: vec![PrefixCacheEvent::AllBlocksCleared],
         };
-        let frames = encode_live_message("kv@pod-a@model-alias", &batch, 0, [0x11; 16]).unwrap();
+        let frames = encode_live_message(
+            EventWireProfile::Llmd,
+            "kv@pod-a@model-alias",
+            &batch,
+            0,
+            [0x11; 16],
+        )
+        .unwrap();
         assert_eq!(frames[0], b"kv@pod-a@model-alias");
         assert_eq!(frames[1], 0x0102u64.to_be_bytes());
         assert_eq!(frames[2][0], 0x94);
@@ -448,9 +492,73 @@ mod tests {
             token_ids: vec![1, 2],
             block_size: 2,
         });
-        let encoded = encode_batch(1.5, &[event], 0, [0x5a; 16]).unwrap();
+        let encoded = encode_batch(
+            1.5,
+            &[event],
+            0,
+            [0x5a; 16],
+            EventWireProfile::Llmd,
+        )
+        .unwrap();
         let expected = decode_hex(include_str!("../../../testdata/llmd-v1.1-vllm-event.hex"));
         assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn dynamo_event_uses_its_tagged_salt_namespace_without_changing_llmd_wire() {
+        let event = PrefixCacheEvent::BlockStored(PrefixEventBlock {
+            block_id: 41,
+            parent_block_id: None,
+            namespace: CacheNamespace::new("native-scope").with_event_identity(
+                CacheEventIdentity {
+                    model_name: "model-alias".into(),
+                    llmd_cache_salt: "[\"rev-1\",\"tenant-a\"]".into(),
+                    llmd_lora_name: None,
+                },
+            ),
+            token_ids: vec![1, 2],
+            block_size: 2,
+        });
+        let batch = PrefixEventBatch {
+            sequence: 1,
+            events: vec![event],
+        };
+        let llmd = encode_live_message(
+            EventWireProfile::Llmd,
+            "kv@pod-a@model-alias",
+            &batch,
+            0,
+            [0x5a; 16],
+        )
+        .unwrap();
+        let dynamo = encode_live_message(
+            EventWireProfile::Dynamo,
+            "kv@pod-a@model-alias",
+            &batch,
+            0,
+            [0x5a; 16],
+        )
+        .unwrap();
+        assert!(
+            llmd[2]
+                .windows(b"dynamo-cache-salt:".len())
+                .all(|window| window != b"dynamo-cache-salt:")
+        );
+        assert!(
+            dynamo[2]
+                .windows(b"dynamo-cache-salt:[\"rev-1\",\"tenant-a\"]".len())
+                .any(|window| window == b"dynamo-cache-salt:[\"rev-1\",\"tenant-a\"]")
+        );
+        assert!(
+            dynamo[2]
+                .windows(b"cache_salt".len())
+                .any(|window| window == b"cache_salt")
+        );
+        assert!(
+            dynamo[2]
+                .windows(b"[\"rev-1\",\"tenant-a\"]".len())
+                .any(|window| window == b"[\"rev-1\",\"tenant-a\"]")
+        );
     }
 
     fn decode_hex(hex: &str) -> Vec<u8> {

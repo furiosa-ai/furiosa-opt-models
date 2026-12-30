@@ -71,7 +71,7 @@ pub_bind_address = "tcp://0.0.0.0:5557"
 snapshot_bind_address = "tcp://0.0.0.0:5558"
 ```
 
-For data-parallel rank `r`, opt-serve binds the live and snapshot sockets at the configured base port plus `r`. The llm-d `kv-events-source` discovers those per-pod sockets, decodes the standard event batches, and loads a full snapshot on attachment or recovery. It does not need a replay socket when snapshot recovery is enabled. The following fragment uses llm-d v1.1's plugin structure:
+For data-parallel rank `r`, opt-serve binds each event socket at its configured base port plus `r`. The llm-d `kv-events-source` discovers the llm-d live and snapshot sockets, decodes standard event batches, and loads a full snapshot on attachment or recovery. It does not use the Dynamo sockets. The Ray adapter consumes the separate Dynamo PUB stream and ROUTER replay socket. Its current supported profile requires data parallel size one. The following fragment uses llm-d v1.1's plugin structure:
 
 ```yaml
 plugins:
@@ -125,40 +125,59 @@ Opt-serve's native cache identity is `(model alias, CheckpointSnapshot.identity(
 
 Configure Envoy to forward the EPP-selected request to opt-serve's private `/internal/llm-d/v1/chat/completions` route. It removes `cache_salt` and `kv_transfer_params` before decoding the strict Chat Completions body, uses the forwarded token IDs as the engine prompt, and rejects a salt that does not match the resolved checkpoint identity and `user` tenant (`default` when absent). The ordinary `/v1/chat/completions` route continues to reject these integration fields. Protect the internal route with the existing API key or network policy and allow only the trusted EPP path to call it. The exact profile is text-only with no adapter; multimodal feature and LoRA request parity are not part of this contract.
 
-The event adapter preserves opt-serve's native prefix blocks and lets llm-d v1.1 own external replica indexing and scoring. Opt-serve's native `PagedCache::probe_prefix` and `DpRouter` remain responsible for local data-parallel group selection. The metrics-only path is usable independently when the trusted token and cache-salt fields are unavailable.
+The event adapter preserves opt-serve's native prefix blocks and lets llm-d v1.1 own external replica indexing and scoring. Opt-serve's native `PagedCache::probe_prefix` and `DpRouter` remain responsible for local data-parallel group selection. The metrics path remains usable independently when the trusted token and cache-salt fields are unavailable.
 
 ## Ray Serve
 
-Ray's public `PrefixCacheAffinityRouter` is available for plain Ray Serve deployments. It considers Ray's queue state and a router-maintained prompt-text prefix tree. Configure the built-in router directly:
+The optional `furiosa-opt-serve-ray` wheel connects plain Ray Serve to opt-serve's real cache events through NVIDIA AI-Dynamo's `SelectionService` 1.8.0. The adapter delegates block hashing, prefix-overlap plus active-token-load scoring, reservation, worker registration, and lifecycle updates to that upstream service. It does not add another score or prefix index.
 
-```python
-from ray import serve
-from ray.serve.config import RequestRouterConfig
-from ray.serve.llm.request_router import PrefixCacheAffinityRouter
+This adapter is a custom plain-Ray `RequestRouter`, not Ray's stock `KVAwareRouter`. Stock `KVAwareRouter` is a Ray Serve LLM integration that receives token IDs through Ray's token channel and subscribes to engine worker events through `KVTokenTracker`. Plain Serve does not expose that LLMServer protocol for an external opt-serve process. The adapter instead calls opt-serve's private tokenizer route and forwards its exact IDs to the selected replica. It reuses the same pinned Dynamo `SelectionService` scoring and reservation core used by Ray's `KVTokenTracker`.
 
+Ray's stock `PrefixCacheAffinityRouter` remains available for plain Serve, but it is a separate approximate policy: it keeps prompt-text history after dispatch and cannot observe engine eviction, the cache namespace, or whether the KV blocks still exist. It is not part of this exact event-backed adapter.
 
-@serve.deployment(
-    request_router_config=RequestRouterConfig(
-        request_router_class=PrefixCacheAffinityRouter,
-    ),
-)
-class OptServeDeployment:
-    async def __call__(self, request):
-        return await forward_to_opt_serve(request)
+Install the optional integration with Ray Serve 2.61.0 and AI-Dynamo 1.8.0:
+
+```sh
+pip install 'furiosa-opt-serve-ray[serve]'
 ```
 
-This is prompt-history affinity, not an exact read of opt-serve's KV cache. The router inserts request text after dispatch and cannot see opt-serve cache eviction or cache namespace state. Replica removal updates Ray's candidate set, while text history can still produce false cache-affinity predictions. Use this policy when prompt text commonly repeats and treat it as an affinity hint.
+### Request and cache identity
 
-Ray's public `KVAwareRouter` uses an established exact-overlap plus active token-load score for Ray Serve LLM deployments. Ray LLM tokenizes at ingress, consumes each engine's KV events, and stages tokens for the selected engine. Its current event path is vLLM-specific. A standalone opt-serve process cannot advertise Ray LLM's KV-event routing metadata or receive its staged token channel through the public plain Serve `RequestRouter` interface. Connecting `KVAwareRouter` to opt-serve would require a separate Ray LLM server/engine integration.
+Before selecting a replica, the router calls `/internal/ray/v1/tokenize` on an available candidate. The opt-serve tokenizer and chat template produce the exact prompt token IDs; the same request body, IDs, and salt are forwarded to `/internal/ray/v1/chat/completions` on the selected replica. The private request route strips the integration fields before applying the strict public Chat Completions parser. It leaves the public `/v1/chat/completions` schema unchanged.
 
-Ray Serve LLM also has a separate SGLang engine integration; that identifies an engine backend and does not add SGLang support to Ray's vLLM-specific `KVAwareRouter`. Ray's prompt-text affinity router can run without either engine-specific event path.
+The cache salt is opt-serve's canonical `[checkpoint identity, tenant]` namespace. The default tenant is `default`; deployments should use the authenticated standard Chat Completions `user` field for tenant isolation. The Ray event serializer tags this value as `dynamo-cache-salt:<salt>` in `extra_keys` and also emits Dynamo's top-level `cache_salt`. The llm-d serializer remains its own profile: it sends the raw salt in vLLM `extra_keys` and serves its snapshot protocol. Both profiles project the same native PrefixIndex journal without maintaining a second index.
+
+### Request lifecycle and supported profile
+
+Each live Serve replica registers its API URL, Dynamo KV PUB and replay endpoints, and a Dynamo `WorkerSequenceEventPublisher`. `OptServeKVRequestRouter` uses Ray's public candidate replica IDs to update the SelectionService worker set; removed replicas are deregistered and their indexed KV state is removed by the upstream service. The event PUB carries native block stores/removals, reset events, and the tagged cache namespace. The replay ROUTER provides ordered recovery after a sequence gap.
+
+Set the two optional Ray publisher fields only when enabling the Ray adapter:
+
+```toml
+[models.kv_event_publisher]
+pod_id = "opt-serve-replica-a"
+pub_bind_address = "tcp://0.0.0.0:5557"
+snapshot_bind_address = "tcp://0.0.0.0:5558"
+dynamo_pub_bind_address = "tcp://0.0.0.0:5560"
+replay_bind_address = "tcp://0.0.0.0:5561"
+```
+
+The Dynamo event pair is optional and must appear together. Keep the existing two-field llm-d config when only llm-d consumes events. Ray endpoints need to be reachable from the router and unique per replica.
+
+The proxy streams the private opt-serve response. `mark_prefill_completed_on_first_output` watches the first generated SSE delta and publishes Dynamo's worker prefill-complete lifecycle event. Ray Serve's public `RequestRouter.on_request_completed` callback frees the reservation. Requests must use streaming so SelectionService sees the same prefill-to-decode reservation transition as Ray's upstream `KVTokenTracker`. If a replica proxy skips the lifecycle helper, its reservation is held conservatively until completion and the request is outside this parity profile.
+
+The verified profile is Ray Serve 2.61.0, AI-Dynamo 1.8.0, one model revision and routing group, text Chat Completions, default tenant or authenticated `user`, no LoRA/adapters or tools, and data parallel size one. Multi-tenant namespaces are supported through the canonical salt. Tensor parallelism inside one opt-serve process remains supported. Multimodal, LoRA, session affinity, and opt-serve DP rank aggregation have not been validated for this adapter. AI-Dynamo is Apache-2.0 and brings a substantial base runtime, including `aiohttp`, `aisim`, Kubernetes clients, `msgspec`, `pyzmq`, Redis, Transformers, and `zstandard`; this optional wheel does not install `ray[llm]`, vLLM, or SGLang.
+
+Ray Serve LLM's SGLang engine support is a separate engine integration and does not make stock Ray `KVAwareRouter` accept SGLang or external opt-serve events. This PR's Ray adapter targets plain Ray Serve with opt-serve replicas only.
 
 ## Upstream references
 
-- [Ray Serve custom request routers](https://docs.ray.io/en/latest/serve/advanced-guides/custom-request-router.html)
-- [Ray Serve LLM `PrefixCacheAffinityRouter`](https://docs.ray.io/en/latest/serve/api/doc/ray.serve.llm.request_router.PrefixCacheAffinityRouter.html)
-- [Ray Serve LLM `KVAwareRouter`](https://docs.ray.io/en/latest/serve/llm/user-guides/kv-aware-routing.html)
-- [Ray Serve LLM SGLang integration](https://docs.ray.io/en/latest/serve/llm/user-guides/sglang.html)
+- [Ray Serve 2.61.0 custom request routers](https://docs.ray.io/en/releases-2.61.0/serve/advanced-guides/custom-request-router.html)
+- [Ray Serve LLM `PrefixCacheAffinityRouter`](https://docs.ray.io/en/releases-2.61.0/serve/api/doc/ray.serve.llm.request_router.PrefixCacheAffinityRouter.html)
+- [Ray Serve LLM `KVAwareRouter`](https://docs.ray.io/en/releases-2.61.0/serve/llm/user-guides/kv-aware-routing.html)
+- [Ray Serve LLM SGLang integration](https://docs.ray.io/en/releases-2.61.0/serve/llm/user-guides/sglang.html)
+- [AI-Dynamo 1.8.0 SelectionService](https://github.com/ai-dynamo/dynamo/tree/v1.8.0/lib/router/kv-router)
+- [Ray 2.61.0 KV token tracker](https://github.com/ray-project/ray/blob/ray-2.61.0/python/ray/llm/_internal/serve/routing_policies/kv_aware/kv_token_tracker.py)
 - [llm-d EPP metrics extractor](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md)
 - [llm-d KV-event adapters](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/kvevents/engineadapter/README.md)
 - [llm-d KV-event source recovery](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/datalayer/source/kvevents/README.md)

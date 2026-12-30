@@ -14,7 +14,9 @@ use crate::{
     RequestId,
     config::ChatToolParser,
     error::ServeError,
-    request::{GenerateInput, GenerationConstraint, RequestMetadata, ServiceRequest},
+    request::{
+        GenerateInput, GenerationConstraint, RequestMetadata, SamplingConfig, ServiceRequest,
+    },
     service::{GenerationStream, ServingEngine},
 };
 
@@ -33,6 +35,7 @@ mod routes;
 mod stream;
 pub(crate) use routes::{
     chat_completions, completions, llmd_chat_completions, ray_chat_completions,
+    ray_tokenize_chat_completion,
 };
 const VLLM_COMPLETION_DEFAULT_MAX_TOKENS: usize = 16;
 

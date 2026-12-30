@@ -114,14 +114,20 @@ impl DecoderGroupLoadPlan {
         let kv_event_publisher = self
             .kv_event_publisher
             .map(|config| {
-                let (pub_bind_address, snapshot_bind_address) =
-                    config.endpoints_for_rank(self.data_parallel_rank)?;
+                let (
+                    pub_bind_address,
+                    snapshot_bind_address,
+                    dynamo_pub_bind_address,
+                    replay_bind_address,
+                ) = config.endpoints_for_rank(self.data_parallel_rank)?;
                 crate::execution::cache::LlmdEventPublisher::start(
                     layout.cache.clone(),
                     config.pod_id,
                     self.model_alias.clone(),
                     pub_bind_address,
                     snapshot_bind_address,
+                    dynamo_pub_bind_address,
+                    replay_bind_address,
                 )
             })
             .transpose()?;

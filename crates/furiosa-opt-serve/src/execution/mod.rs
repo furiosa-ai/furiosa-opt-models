@@ -460,6 +460,36 @@ impl GenerationExecutor for DecoderExecutor {
         self.context_window
     }
 
+    async fn prepare_prompt(&self, request: GenerateInput) -> Result<Vec<u32>, ServeError> {
+        crate::scheduling::preflight_generation(&request, &self.limits.input)?;
+        let processor = Arc::clone(&self.processor);
+        let limits = self.limits.input.clone();
+        tokio::task::spawn_blocking(move || processor.prepare_prompt(&request, &limits))
+            .await
+            .map_err(|error| {
+                ServeError::Internal(format!("prompt tokenization task: {error}"))
+            })?
+    }
+
+    fn external_cache_salt(
+        &self,
+        tenant: Option<&str>,
+        adapter: Option<&str>,
+    ) -> Result<String, ServeError> {
+        let namespace = request_namespace(
+            &self.cache_namespace_prefix,
+            &self.model_alias,
+            tenant.unwrap_or("default"),
+            adapter,
+        );
+        namespace
+            .event_identity()
+            .map(|identity| identity.llmd_cache_salt.clone())
+            .ok_or_else(|| {
+                ServeError::Internal("loaded model has no external cache identity".into())
+            })
+    }
+
     fn supports_choice_fanout(&self) -> bool {
         true
     }

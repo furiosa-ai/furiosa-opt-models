@@ -89,6 +89,10 @@ impl HttpServer {
                 post(crate::api::openai::ray_chat_completions),
             )
             .route(
+                "/internal/ray/v1/tokenize",
+                post(crate::api::openai::ray_tokenize_chat_completion),
+            )
+            .route(
                 "/internal/llm-d/v1/chat/completions",
                 post(crate::api::openai::llmd_chat_completions),
             )
@@ -264,6 +268,7 @@ fn metrics_route(path: &str) -> &'static str {
         "/v1/models" => "models",
         "/v1/chat/completions" => "chat_completions",
         "/internal/ray/v1/chat/completions" => "chat_completions",
+        "/internal/ray/v1/tokenize" => "chat_completions",
         "/internal/llm-d/v1/chat/completions" => "chat_completions",
         "/v1/completions" => "completions",
         "/v1/responses" => "responses",

@@ -325,7 +325,7 @@ jobs:
 
           uv build crates/furiosa-opt-python --wheel --out-dir products
 
-      - name: Build and verify framework and opt-serve routing wheels
+      - name: Build and verify framework and Ray routing wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
@@ -338,8 +338,8 @@ jobs:
       - name: Check Python stubs against the wheel
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
-          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy pytest prometheus-client
-          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" 'ray[serve]>=2.49'
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy pytest
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" 'ray[serve]==2.61.0' 'ai-dynamo==1.8.0'
           uv pip install --no-deps products/*.whl
 
           python -m mypy.stubtest furiosa_opt_models

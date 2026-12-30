@@ -1,219 +1,368 @@
-"""An optional Ray Serve RequestRouter for opt-serve replica telemetry."""
+"""Ray Serve adapter for opt-serve's exact native KV prefix events."""
 
 from __future__ import annotations
 
 import asyncio
-import importlib
-import inspect
+import hashlib
+import json
 import logging
-import time
-from collections.abc import Awaitable, Mapping
-from typing import Any, Protocol
-from urllib.request import urlopen
-
-from .metrics import (
-    ReplicaMetrics,
-    parse_replica_metrics,
-    replica_load_score,
-)
+import urllib.request
+import warnings
+from collections import OrderedDict
+from collections.abc import Mapping
+from typing import Any
 
 try:
-    from ray.serve.request_router import RequestRouter
-except ImportError:  # The metrics parser can be used without installing Ray.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Using extra keyword arguments on `Field` is deprecated",
+        )
+        from ray.serve.request_router import RequestRouter
+except ImportError:  # Keep package metadata and parser imports usable without Ray.
 
     class RequestRouter:
-        """Import-time stub; deploys require the package's optional Ray dependency."""
+        """Import-time stub; deployments require the pinned optional Ray extra."""
 
 
 logger = logging.getLogger(__name__)
 
 
-class MetricsEndpointResolver(Protocol):
-    """Resolve a Ray candidate replica to its opt-serve Prometheus URL."""
-
-    def resolve(self, replica: Any) -> str | None | Awaitable[str | None]:
-        """Return a complete metrics URL or `None` when the replica is unknown."""
-
-
 def replica_key(replica: Any) -> str:
-    """Return the stable unique ID from Ray's candidate replica wrapper."""
+    """Return Ray's stable candidate replica identifier."""
 
     identifier = getattr(replica, "replica_id", None)
     return str(getattr(identifier, "unique_id", identifier))
 
 
-class StaticMetricsEndpointResolver:
-    """Resolve opt-serve replicas from an explicit ID-to-URL mapping.
+def selection_worker_id(replica_id: str) -> int:
+    """Map an incarnation ID to a stable Dynamo worker ID."""
 
-    Autoscaled deployments can use :class:`RayMetricsEndpointResolver` with
-    the lifecycle registry helpers, or provide another lifecycle-aware resolver.
-    """
-
-    def __init__(self, endpoints: Mapping[str, str]):
-        self._endpoints = dict(endpoints)
-
-    def resolve(self, replica: Any) -> str | None:
-        return self._endpoints.get(replica_key(replica))
+    digest = hashlib.blake2b(replica_id.encode(), digest_size=8).digest()
+    return int.from_bytes(digest, byteorder="big", signed=False)
 
 
-class RayMetricsEndpointResolver:
-    """Resolve URLs from the lifecycle registry shared by Ray replicas and router."""
-
-    def __init__(self, registry_name: str, namespace: str):
-        self._registry_name = registry_name
-        self._namespace = namespace
-        self._registry: Any | None = None
-
-    async def resolve(self, replica: Any) -> str | None:
-        import ray
-
-        if self._registry is None:
-            self._registry = ray.get_actor(self._registry_name, namespace=self._namespace)
-        try:
-            return await self._registry.resolve.remote(replica_key(replica))
-        except Exception:
-            self._registry = None
-            raise
-
-
-def _load_resolver(class_path: str, kwargs: Mapping[str, Any]) -> MetricsEndpointResolver:
-    module_name, separator, symbol_name = class_path.partition(":")
-    if not separator:
-        module_name, separator, symbol_name = class_path.rpartition(".")
-    if not module_name or not symbol_name:
-        raise ValueError("endpoint_resolver_class_path must identify a Python class")
-    resolver_class = getattr(importlib.import_module(module_name), symbol_name)
-    return resolver_class(**kwargs)
+def _post_json(
+    url: str,
+    payload: Mapping[str, Any],
+    timeout_s: float,
+    api_key: str | None,
+) -> dict[str, Any]:
+    headers = {"content-type": "application/json"}
+    if api_key:
+        headers["authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload, separators=(",", ":")).encode(),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+        value = json.loads(response.read())
+    if not isinstance(value, dict):
+        raise ValueError("opt-serve tokenization response must be an object")
+    return value
 
 
-def _fetch_metrics(url: str, timeout_s: float) -> str:
-    with urlopen(url, timeout=timeout_s) as response:
-        return response.read().decode("utf-8")
+def _cache_salt_identity(cache_salt: str) -> tuple[str, str]:
+    try:
+        value = json.loads(cache_salt)
+    except json.JSONDecodeError as error:
+        raise ValueError("opt-serve returned an invalid canonical cache salt") from error
+    if (
+        not isinstance(value, list)
+        or len(value) != 2
+        or any(not isinstance(part, str) for part in value)
+    ):
+        raise ValueError("opt-serve cache salt must encode checkpoint identity and tenant")
+    return value[0], value[1]
 
 
-class OptServeMetricsRequestRouter(RequestRouter):
-    """Rank replicas using opt-serve's backend-owned load metrics.
+class OptServeKVRequestRouter(RequestRouter):
+    """Route to opt-serve replicas through Dynamo's upstream SelectionService.
 
-    The endpoint resolver maps Ray replica IDs to metrics URLs. For autoscaled
-    deployments, use the lifecycle registry helpers or another resolver that
-    tracks replica startup and shutdown.
-    The router scores outside the model server, so routing policy never changes
-    backend execution or NPU placement.
+    This adapter supplies canonical token IDs and source lifecycle metadata;
+    Dynamo owns prefix hashing, overlap scoring, load scoring, and reservation.
+    The deployment passes one standard Chat Completions object as ``request``.
     """
 
     def initialize_state(
         self,
         *,
-        endpoint_resolver_class_path: str,
-        endpoint_resolver_kwargs: Mapping[str, Any] | None = None,
-        model: str | None = None,
-        scrape_ttl_s: float = 0.1,
-        scrape_timeout_s: float = 0.25,
-        stale_metrics_ttl_s: float = 1.0,
-        queued_request_weight: float = 1.0,
-        running_request_weight: float = 1.0,
-        reserved_token_weight: float = 1.0,
-        kv_cache_weight: float = 1.0,
-        reserved_token_unit: float = 1024.0,
+        registry_name: str,
+        registry_namespace: str,
+        model_name: str,
+        routing_group: str = "default",
+        indexer_threads: int = 4,
+        tokenization_timeout_s: float = 2.0,
+        api_key: str | None = None,
     ) -> None:
-        """Initialize the metrics source and score weights from Serve config."""
+        if indexer_threads <= 0 or tokenization_timeout_s <= 0:
+            raise ValueError("indexer thread count and timeout must be positive")
+        try:
+            from dynamo.llm import SelectionService
+        except ImportError as error:
+            raise RuntimeError(
+                "install furiosa-opt-serve-ray[serve] with ai-dynamo==1.8.0"
+            ) from error
+        import ray
 
-        if scrape_ttl_s < 0 or scrape_timeout_s <= 0 or stale_metrics_ttl_s < 0:
-            raise ValueError("scrape TTLs must be non-negative and timeout must be positive")
-        self._resolver = _load_resolver(
-            endpoint_resolver_class_path,
-            endpoint_resolver_kwargs or {},
+        self._service = SelectionService(indexer_threads=indexer_threads)
+        self._registry = ray.get_actor(registry_name, namespace=registry_namespace)
+        self._model_name = model_name
+        self._routing_group = routing_group
+        self._tokenization_timeout_s = tokenization_timeout_s
+        self._api_key = api_key
+        self._worker_ids: dict[str, int] = {}
+        self._worker_metadata: dict[str, dict[str, Any]] = {}
+        self._request_worker: dict[str, int] = {}
+        self._prepared: OrderedDict[str, tuple[tuple[int, ...], str, Mapping[str, Any]]] = (
+            OrderedDict()
         )
-        self._model = model
-        self._scrape_ttl_s = scrape_ttl_s
-        self._scrape_timeout_s = scrape_timeout_s
-        self._stale_metrics_ttl_s = stale_metrics_ttl_s
-        self._score_weights = {
-            "queued_request_weight": queued_request_weight,
-            "running_request_weight": running_request_weight,
-            "reserved_token_weight": reserved_token_weight,
-            "kv_cache_weight": kv_cache_weight,
-            "reserved_token_unit": reserved_token_unit,
+        self._membership_lock = asyncio.Lock()
+
+    async def _resolve_worker(self, replica: Any) -> dict[str, Any] | None:
+        return await self._registry.resolve.remote(replica_key(replica))
+
+    async def _sync_workers(self, candidates: list[Any]) -> dict[str, tuple[Any, dict[str, Any]]]:
+        resolved = await asyncio.gather(*(self._resolve_worker(replica) for replica in candidates))
+        current = {
+            replica_key(replica): (replica, metadata)
+            for replica, metadata in zip(candidates, resolved, strict=True)
+            if metadata is not None
         }
-        self._metrics_cache: dict[str, tuple[float, str, ReplicaMetrics]] = {}
-        self._metrics_locks: dict[str, asyncio.Lock] = {}
+        await self._registry.prune.remote(list(current))
+        if not current:
+            raise RuntimeError("no candidate opt-serve replicas have registered KV event sources")
+        for _, (_, metadata) in current.items():
+            if metadata["model_name"] != self._model_name:
+                raise RuntimeError("Ray candidates disagree with the configured opt-serve model")
+            if int(metadata["dp_rank"]) != 0:
+                raise RuntimeError("Ray KV-aware routing supports opt-serve data_parallel_size=1")
+        if len({metadata["checkpoint_identity"] for _, metadata in current.values()}) != 1:
+            raise RuntimeError("Ray candidates must serve the same pinned checkpoint identity")
 
-    async def _replica_metrics(self, replica: Any) -> ReplicaMetrics | None:
-        key = replica_key(replica)
-        lock = self._metrics_locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            try:
-                url = self._resolver.resolve(replica)
-                if inspect.isawaitable(url):
-                    url = await url
-            except Exception:
-                self._metrics_cache.pop(key, None)
-                logger.warning("failed to resolve metrics URL for %s", key, exc_info=True)
-                return None
-            if not url:
-                self._metrics_cache.pop(key, None)
-                return None
+        async with self._membership_lock:
+            stale = set(self._worker_ids) - set(current)
+            for replica_id in stale:
+                worker_id = self._worker_ids.pop(replica_id)
+                metadata = self._worker_metadata.pop(replica_id, None)
+                if metadata is not None:
+                    await self._service.deregister_worker_publisher(
+                        metadata["worker_sequence_endpoint"]
+                    )
+                await self._service.delete_worker(worker_id)
 
-            now = time.monotonic()
-            cached = self._metrics_cache.get(key)
-            if cached is not None and cached[1] == url and now - cached[0] <= self._scrape_ttl_s:
-                return cached[2]
-            try:
-                exposition = await asyncio.to_thread(
-                    _fetch_metrics,
-                    url,
-                    self._scrape_timeout_s,
+            ids: set[int] = set()
+            for replica_id, (_, metadata) in current.items():
+                worker_id = self._worker_ids.get(replica_id)
+                if worker_id is None:
+                    worker_id = selection_worker_id(replica_id)
+                    if worker_id in ids or worker_id in self._worker_ids.values():
+                        raise RuntimeError("Ray replica IDs produced a Dynamo worker ID collision")
+                    self._worker_ids[replica_id] = worker_id
+                ids.add(worker_id)
+                if self._worker_metadata.get(replica_id) == metadata:
+                    continue
+                if replica_id in self._worker_metadata:
+                    old_metadata = self._worker_metadata[replica_id]
+                    await self._service.deregister_worker_publisher(
+                        old_metadata["worker_sequence_endpoint"]
+                    )
+                    await self._service.delete_worker(worker_id)
+                await self._service.upsert_worker(
+                    {
+                        "worker_id": worker_id,
+                        "model_name": self._model_name,
+                        "routing_group": self._routing_group,
+                        "endpoint": f"ray://{replica_id}",
+                        "block_size": int(metadata["block_size"]),
+                        "max_num_batched_tokens": int(metadata["max_num_batched_tokens"]),
+                        "data_parallel_start_rank": 0,
+                        "data_parallel_size": 1,
+                        "kv_events_endpoints": {0: metadata["event_endpoint"]},
+                        "replay_endpoint": metadata["replay_endpoint"],
+                    }
                 )
-                parsed = parse_replica_metrics(exposition, model=self._model)
-                if parsed is None:
-                    return None
-                self._metrics_cache[key] = (time.monotonic(), url, parsed)
-                return parsed
-            except Exception:
-                logger.warning("failed to read replica metrics for %s", key, exc_info=True)
+                await self._service.register_worker_publisher(metadata["worker_sequence_endpoint"])
+                self._worker_metadata[replica_id] = dict(metadata)
+        return current
+
+    async def _prepared_prompt(
+        self,
+        request_id: str,
+        current: Mapping[str, tuple[Any, dict[str, Any]]],
+        pending_request: Any,
+    ) -> tuple[list[int], str, Mapping[str, Any]]:
+        cached = self._prepared.get(request_id)
+        if cached is not None:
+            self._prepared.move_to_end(request_id)
+            tokens, salt, body = cached
+            return list(tokens), salt, body
+
+        body = pending_request.kwargs.get("request")
+        if body is None and pending_request.args:
+            body = pending_request.args[0]
+        if not isinstance(body, Mapping):
+            raise ValueError(
+                "Ray opt-serve routing requires a Chat Completions mapping in `request`"
+            )
+        if body.get("stream") is not True:
+            raise ValueError(
+                "Ray opt-serve KV routing requires streaming responses for "
+                "token-load lifecycle tracking"
+            )
+
+        last_error: Exception | None = None
+        for replica_id, (_, metadata) in current.items():
+            url = f"{metadata['api_base_url'].rstrip('/')}/internal/ray/v1/tokenize"
+            try:
+                result = await asyncio.to_thread(
+                    _post_json,
+                    url,
+                    body,
+                    self._tokenization_timeout_s,
+                    self._api_key,
+                )
+                tokens = result.get("prompt_token_ids")
+                salt = result.get("cache_salt")
                 if (
-                    cached is not None
-                    and cached[1] == url
-                    and time.monotonic() - cached[0] <= self._stale_metrics_ttl_s
+                    not isinstance(tokens, list)
+                    or not tokens
+                    or any(not isinstance(token, int) or token < 0 for token in tokens)
                 ):
-                    return cached[2]
-                return None
+                    raise ValueError("opt-serve returned invalid prompt token IDs")
+                if not isinstance(salt, str) or not salt:
+                    raise ValueError("opt-serve returned an empty cache salt")
+                checkpoint_identity, tenant = _cache_salt_identity(salt)
+                if checkpoint_identity != metadata["checkpoint_identity"]:
+                    raise ValueError(
+                        "opt-serve cache salt disagrees with registered checkpoint identity"
+                    )
+                if any(
+                    worker["checkpoint_identity"] != checkpoint_identity
+                    for _, worker in current.values()
+                ):
+                    raise ValueError("Ray candidates do not share the rendered checkpoint identity")
+                request_tenant = body.get("user")
+                if request_tenant is None:
+                    request_tenant = "default"
+                if not isinstance(request_tenant, str) or tenant != request_tenant:
+                    raise ValueError("opt-serve cache salt disagrees with the request tenant")
+                self._prepared[request_id] = (tuple(tokens), salt, dict(body))
+                while len(self._prepared) > 4096:
+                    self._prepared.popitem(last=False)
+                return tokens, salt, dict(body)
+            except Exception as error:
+                last_error = error
+                logger.warning("opt-serve prompt renderer %s failed", replica_id, exc_info=True)
+        raise RuntimeError("no live opt-serve replica could render the request") from last_error
 
     async def choose_replicas(
         self,
         candidate_replicas: list[Any],
         pending_request: Any | None = None,
     ) -> list[list[Any]]:
-        """Return preferred singleton ranks followed by unmeasured fallbacks."""
-
         if not candidate_replicas:
             return []
-        if pending_request is not None:
-            pending_request.routing_context.should_backoff = True
+        if pending_request is None:
+            raise ValueError("KV-aware opt-serve routing requires a pending request")
 
-        snapshots = await asyncio.gather(
-            *(self._replica_metrics(replica) for replica in candidate_replicas)
-        )
-        measured = []
-        unmeasured = []
-        measured_keys: set[str] = set()
-        for replica, snapshot in zip(candidate_replicas, snapshots, strict=True):
-            if snapshot is None:
-                unmeasured.append(replica)
-                continue
-            measured_keys.add(replica_key(replica))
-            measured.append(
+        current = await self._sync_workers(candidate_replicas)
+        internal_id = str(pending_request.metadata.internal_request_id)
+        previous_worker = self._request_worker.get(internal_id)
+        if previous_worker is not None:
+            selected_replica_id = next(
                 (
-                    replica_load_score(snapshot, **self._score_weights),
-                    replica_key(replica),
-                    replica,
-                )
+                    replica_id
+                    for replica_id, worker_id in self._worker_ids.items()
+                    if worker_id == previous_worker and replica_id in current
+                ),
+                None,
             )
-        candidate_keys = {replica_key(replica) for replica in candidate_replicas}
-        for key, lock in tuple(self._metrics_locks.items()):
-            if (key not in candidate_keys or key not in measured_keys) and not lock.locked():
-                self._metrics_cache.pop(key, None)
-                self._metrics_locks.pop(key, None)
-        measured.sort(key=lambda item: (item[0], item[1]))
-        ranked = [replica for _, _, replica in measured] + unmeasured
-        return [[replica] for replica in ranked]
+            if selected_replica_id is not None:
+                token_ids, cache_salt, body = await self._prepared_prompt(
+                    internal_id,
+                    current,
+                    pending_request,
+                )
+                pending_request.kwargs["request_token_ids"] = token_ids
+                pending_request.kwargs["cache_salt"] = cache_salt
+                pending_request.kwargs["opt_serve_selection_id"] = internal_id
+                pending_request.kwargs["request"] = body
+                return [[current[selected_replica_id][0]]]
+            self._request_worker.pop(internal_id, None)
+            await self._service.free_reservation(internal_id)
+        token_ids, cache_salt, body = await self._prepared_prompt(
+            internal_id,
+            current,
+            pending_request,
+        )
+        eligible_ids = [
+            self._worker_ids[replica_id] for replica_id in current if replica_id in self._worker_ids
+        ]
+        expected_output_tokens = body.get("max_completion_tokens", body.get("max_tokens"))
+        selection_request = {
+            "model_name": self._model_name,
+            "routing_group": self._routing_group,
+            "selection_id": internal_id,
+            "token_ids": token_ids,
+            "cache_salt": cache_salt,
+            "allowed_worker_ids": eligible_ids,
+            "expected_output_tokens": expected_output_tokens,
+        }
+        reserve = asyncio.create_task(self._service.select_and_reserve(selection_request))
+        try:
+            selection = await asyncio.shield(reserve)
+        except asyncio.CancelledError:
+            asyncio.create_task(self._free_cancelled_reservation(internal_id, reserve))
+            raise
+        chosen_worker = int(selection["worker_id"])
+        self._request_worker[internal_id] = chosen_worker
+        chosen_replica_id = next(
+            replica_id
+            for replica_id, worker_id in self._worker_ids.items()
+            if worker_id == chosen_worker and replica_id in current
+        )
+        chosen_replica = current[chosen_replica_id][0]
+        # Ray passes RequestRouter kwargs to the selected Serve deployment. The
+        # backend wrapper consumes these only for the private opt-serve route.
+        pending_request.kwargs["request_token_ids"] = token_ids
+        pending_request.kwargs["cache_salt"] = cache_salt
+        pending_request.kwargs["opt_serve_selection_id"] = internal_id
+        pending_request.kwargs["request"] = body
+        return [[chosen_replica]]
+
+    async def _free_cancelled_reservation(
+        self,
+        request_id: str,
+        reserve: asyncio.Task[Any],
+    ) -> None:
+        try:
+            await reserve
+        except BaseException:
+            return
+        try:
+            await self._service.free_reservation(request_id)
+        except Exception:
+            logger.exception("could not free abandoned Dynamo reservation %s", request_id)
+
+    def on_request_completed(self, replica_id: Any, internal_request_id: str) -> None:
+        request_id = str(internal_request_id)
+        if self._request_worker.pop(request_id, None) is None:
+            return
+        self._prepared.pop(request_id, None)
+        try:
+            task = asyncio.get_running_loop().create_task(
+                self._service.free_reservation(request_id)
+            )
+            task.add_done_callback(_log_task_error)
+        except RuntimeError:
+            logger.exception("could not schedule Dynamo reservation cleanup")
+
+
+def _log_task_error(task: asyncio.Task[Any]) -> None:
+    try:
+        task.result()
+    except Exception:
+        logger.exception("Dynamo request reservation cleanup failed")

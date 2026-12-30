@@ -28,6 +28,12 @@ use crate::telemetry::replica_load::{
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SEQUENCE_LEASE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+pub(crate) enum EventWireProfile {
+    Llmd,
+    Dynamo,
+}
 static KV_CACHE_CAPACITY_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static KV_CACHE_RESIDENT_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
