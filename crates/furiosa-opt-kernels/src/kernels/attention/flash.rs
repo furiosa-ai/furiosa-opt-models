@@ -453,42 +453,34 @@ impl<W: AxisName> AxisName for HeadPairs<W> {
     };
 }
 
-/// What a unit's last span hands on: the next unit, its first span scored under the last span and
-/// its values staged after it; or nothing, after a call's last unit.
-trait Following<Chips: M, G: M, H: AxisName, C: AxisName> {
-    /// The next unit, ready for its sweep.
-    type Ready;
-    /// The next unit's first values, until they are staged.
-    type First;
-
-    /// The next unit with its first span scored, and its first values.
-    fn score(self, device: &mut Device) -> (Self::Ready, Self::First);
-
-    /// `first` laid out by `stage` into `transposed`.
-    fn stage<T>(
-        device: &mut Device,
-        first: Self::First,
-        stage: T,
-        transposed: &mut ChannelMajor<Chips, G, C>,
-    ) where
-        T: FnOnce(&mut Device, &Key<Chips, G, H>, &mut ChannelMajor<Chips, G, C>);
+/// A unit's queries in groups `G` of `GROUP` rows of `R`, `SLICE` a slice, its first span's keys
+/// and values of heads `H`, and `Second`, its second span's (none for a unit of one span).
+struct InDm<
+    Chips: M,
+    Second = (Key<Chips>, Key<Chips>),
+    G: M = Groups,
+    R: AxisName = Rows,
+    H: AxisName = Head,
+    const GROUP: usize = { GROUP_ROWS },
+    const SLICE: usize = { SLICE_ROWS },
+> {
+    rows: Query<Chips, G, R, H, GROUP, SLICE>,
+    keys: Key<Chips, G, H>,
+    first: Key<Chips, G, H>,
+    second: Second,
 }
 
-impl<
-    Chips: M,
-    Second,
-    G: M,
-    R: AxisName,
-    H: AxisName,
-    C: AxisName,
-    const GROUP: usize,
-    const SLICE: usize,
-> Following<Chips, G, H, C> for InDm<Chips, Second, G, R, H, GROUP, SLICE>
+impl<Chips: M, Second, G: M, R: AxisName, H: AxisName, const GROUP: usize, const SLICE: usize>
+    InDm<Chips, Second, G, R, H, GROUP, SLICE>
 {
-    type Ready = Ready<Chips, Second, G, R, H, GROUP, SLICE>;
-    type First = Key<Chips, G, H>;
-
-    fn score(self, device: &mut Device) -> (Self::Ready, Self::First) {
+    /// The unit with its first span scored, and its first values.
+    fn score(
+        self,
+        device: &mut Device,
+    ) -> (
+        Ready<Chips, Second, G, R, H, GROUP, SLICE>,
+        Key<Chips, G, H>,
+    ) {
         let InDm {
             rows,
             keys,
@@ -508,50 +500,6 @@ impl<
             first,
         )
     }
-
-    fn stage<T>(
-        device: &mut Device,
-        first: Self::First,
-        stage: T,
-        transposed: &mut ChannelMajor<Chips, G, C>,
-    ) where
-        T: FnOnce(&mut Device, &Key<Chips, G, H>, &mut ChannelMajor<Chips, G, C>),
-    {
-        let first = first;
-        stage(device, &first, transposed);
-    }
-}
-
-impl<Chips: M, G: M, H: AxisName, C: AxisName> Following<Chips, G, H, C> for () {
-    type Ready = ();
-    type First = ();
-
-    fn score(self, _: &mut Device) -> ((), ()) {
-        ((), ())
-    }
-
-    fn stage<T>(_: &mut Device, _: (), _: T, _: &mut ChannelMajor<Chips, G, C>)
-    where
-        T: FnOnce(&mut Device, &Key<Chips, G, H>, &mut ChannelMajor<Chips, G, C>),
-    {
-    }
-}
-
-/// A unit's queries in groups `G` of `GROUP` rows of `R`, `SLICE` a slice, its first span's keys
-/// and values of heads `H`, and `Second`, its second span's (none for a unit of one span).
-struct InDm<
-    Chips: M,
-    Second = (Key<Chips>, Key<Chips>),
-    G: M = Groups,
-    R: AxisName = Rows,
-    H: AxisName = Head,
-    const GROUP: usize = { GROUP_ROWS },
-    const SLICE: usize = { SLICE_ROWS },
-> {
-    rows: Query<Chips, G, R, H, GROUP, SLICE>,
-    keys: Key<Chips, G, H>,
-    first: Key<Chips, G, H>,
-    second: Second,
 }
 
 /// A unit ready for its first trip, all in data memory so it may cross a loop: its queries, its
@@ -627,7 +575,7 @@ type Seen<Chips = Chip, G = Groups, K = Span, const KEYS: usize = 64> =
 pub(crate) mod one {
     use super::super::single::{Channel, Head, Quad, Rows, Tokens, TokensView, Visible};
     use super::{
-        Cluster, Duo, Following, OnlineSoftmax, Seen, Span, SpanStep, clear, finish_trip, register,
+        Cluster, Duo, OnlineSoftmax, Seen, Span, SpanStep, clear, finish_trip, register,
         visible_values,
     };
 
@@ -676,13 +624,18 @@ pub(crate) mod one {
         }
 
         /// A trip of one span from `ready`, its values staged: weighed from the softmax's start, so
-        /// its empty sum's decay is a no-op, while the trip it hands on is scored; `store` takes rows.
-        fn trip<N: Following<Chips, Groups, Head, Channel>>(
+        /// its empty sum's decay is a no-op, while `score` scores the trip it hands on, whose first
+        /// values `stage` lays out; `store` takes rows.
+        fn trip<Next, First>(
             &self,
             device: &mut Device,
-            (ready, following, transposed): (Ready<Chips>, N, &mut ChannelMajor<Chips>),
+            (ready, transposed): (Ready<Chips>, &mut ChannelMajor<Chips>),
+            (score, stage): (
+                impl FnOnce(&mut Device) -> (Next, First),
+                impl FnOnce(&mut Device, First, &mut ChannelMajor<Chips>),
+            ),
             store: impl FnOnce(&mut Device, &Attended<Chips>),
-        ) -> N::Ready {
+        ) -> Next {
             let super::Ready {
                 rows,
                 scored,
@@ -690,7 +643,7 @@ pub(crate) mod one {
             } = ready;
             drop(rows);
             let (softmax, previous) = OnlineSoftmax::start(device);
-            finish_trip::<Head, { Head::SIZE }, _, _, _, _, _, _, _, _, _, _, _, _, _>(
+            finish_trip::<Head, { Head::SIZE }, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>(
                 device,
                 (softmax, (scored, previous), self.scale),
                 (
@@ -699,15 +652,7 @@ pub(crate) mod one {
                     },
                     (),
                 ),
-                (
-                    following,
-                    |device: &mut Device,
-                     values: &Key<Chips>,
-                     transposed: &mut ChannelMajor<Chips>| {
-                        self.stage(device, values, transposed)
-                    },
-                    transposed,
-                ),
+                (score, stage, transposed),
                 store,
             )
         }
@@ -770,10 +715,7 @@ pub(crate) mod one {
             }
         };
         let mut transposed = ChannelMajor::<Chips>::new();
-        let (mut ready, first) = <InDm<Chips> as Following<Chips, Groups, Head, Channel>>::score(
-            to_dm(device, 0),
-            device,
-        );
+        let (mut ready, first) = to_dm(device, 0).score(device);
         sweep.stage(device, &first, &mut transposed);
         drop(first);
         // Each trip scores the next one's span under its own; the last hands on nothing.
@@ -782,7 +724,15 @@ pub(crate) mod one {
             let following = to_dm(device, trip + 1);
             ready = sweep.trip(
                 device,
-                (ready, following, &mut transposed),
+                (ready, &mut transposed),
+                (
+                    |device: &mut Device| following.score(device),
+                    |device: &mut Device,
+                     first: Key<Chips>,
+                     transposed: &mut ChannelMajor<Chips>| {
+                        sweep.stage(device, &first, transposed)
+                    },
+                ),
                 |device: &mut Device, attended: &Attended<Chips>| {
                     let heads = output.view_mut().tile::<m![Trips], 1, m![
                         Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
@@ -794,7 +744,11 @@ pub(crate) mod one {
         let last = Trips::SIZE - 1;
         sweep.trip(
             device,
-            (ready, (), &mut transposed),
+            (ready, &mut transposed),
+            (
+                |_: &mut Device| ((), ()),
+                |_: &mut Device, (): (), _: &mut ChannelMajor<Chips>| {},
+            ),
             |device: &mut Device, attended: &Attended<Chips>| {
                 let heads = output.view_mut().tile::<m![Trips], 1, m![
                     Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
@@ -807,12 +761,14 @@ pub(crate) mod one {
 }
 
 /// A unit's last span weighed into its sum and its rows, heads `H` of `HEAD` channels, stored,
-/// while Main scores the first span of the unit it hands on: the whole sweep of a one-span unit.
+/// while `score` scores the first span of the unit it hands on in Main and `stage` lays out that
+/// unit's first values: the whole sweep of a one-span unit.
 fn finish_trip<
     H: AxisName,
     const HEAD: usize,
     Chips: M,
-    N: Following<Chips, G, H, C>,
+    Next,
+    First,
     G: M,
     R: AxisName,
     C: AxisName,
@@ -822,6 +778,7 @@ fn finish_trip<
     const KEYS: usize,
     F,
     P,
+    N,
     T,
     S,
 >(
@@ -835,20 +792,21 @@ fn finish_trip<
         f32,
     ),
     (register, retired): (F, P),
-    (following, stage, transposed): (N, T, &mut ChannelMajor<Chips, G, C>),
+    (score, stage, transposed): (N, T, &mut ChannelMajor<Chips, G, C>),
     store: S,
-) -> N::Ready
+) -> Next
 where
+    N: FnOnce(&mut Device) -> (Next, First),
     F: FnOnce(&mut Device, &ChannelMajor<Chips, G, C>) -> ValueRegister<Chips, G, C, K, KEYS>,
-    T: FnOnce(&mut Device, &Key<Chips, G, H>, &mut ChannelMajor<Chips, G, C>),
+    T: FnOnce(&mut Device, First, &mut ChannelMajor<Chips, G, C>),
     S: FnOnce(&mut Device, &Attended<Chips, G, R, H, GROUP, SLICE>),
 {
-    let (next, first) = following.score(device);
+    let (next, first) = score(device);
     let (weights, softmax) = weigh(device, softmax, (scored, previous), scale);
     let vreg = register(device, &*transposed);
     let mut product = Product::<Chips, G, R, C, GROUP, SLICE>::new();
     multiply(device, weights, vreg, &mut product);
-    N::stage(device, first, stage, transposed);
+    stage(device, first, transposed);
     let (finished, sum) = {
         let OnlineSoftmax {
             max: (held, top),

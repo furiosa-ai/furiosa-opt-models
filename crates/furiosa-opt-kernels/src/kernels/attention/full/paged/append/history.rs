@@ -277,7 +277,7 @@ fn probabilities<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisName, 
         // Each panel's fill is issued before the previous panel's contractions, so the two
         // overlap.
         let key = fill(context, first);
-        score_block::<P::Window, _, _, _, _, _, _>(
+        score_block::<P::Window, _, _, _, _, _>(
             context,
             attention,
             (key, &fill, first),

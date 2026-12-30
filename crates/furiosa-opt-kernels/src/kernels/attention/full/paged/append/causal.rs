@@ -17,7 +17,7 @@ pub(super) fn causal_block<
         fresh::Keys<KvHeads, Groups, Head>,
         &mut Load<'_, '_, KvHeads, Groups, Head, All, W, T::Fresh>,
     ),
-    queries: &impl QueryTiles<KvHeads, Groups, Head>,
+    queries: &history::Group<KvHeads, Groups, Head, T>,
     state: (
         &mut impl state::Tiles<KvHeads, Groups, Head>,
         &mut impl state::Tiles<KvHeads, Groups, Head>,

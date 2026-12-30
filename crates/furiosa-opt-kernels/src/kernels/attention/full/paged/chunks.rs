@@ -1,6 +1,6 @@
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
-use std::marker::PhantomData;
+use std::marker::{ConstParamTy, PhantomData};
 use std::{fmt, io};
 
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
@@ -148,27 +148,28 @@ impl<W: AxisName, const N: usize> AxisName for Begins<W, N> {
     const SIZE: usize = Field::largest(&Chunks::<W>::BEGINS, N);
 }
 
-/// A query domain: the records of a chunk whose tiles one `Self`-tile body attends, its count a
-/// field of the chunk's shape word and its records from a slot of the chunk's row.
-pub(crate) trait Domain: AxisName {
-    const COUNT: usize;
-    const SLOT: usize;
+/// The records of a chunk whose tiles one body attends together: their count is the field of the
+/// chunk's shape word that the domain numbers.
+#[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
+pub(crate) enum Domain {
+    Pair = 0,
+    Group = 1,
+    Single = 2,
 }
-impl Domain for TilePair {
-    const COUNT: usize = 0;
-    const SLOT: usize = 0;
-}
-impl Domain for TileGroup {
-    const COUNT: usize = 1;
-    const SLOT: usize = TilePair::SLOT + DOMAINS[TilePair::COUNT] - 1;
-}
-impl Domain for SingleTile {
-    const COUNT: usize = 2;
-    const SLOT: usize = TileGroup::SLOT + DOMAINS[TileGroup::COUNT] - 1;
+
+impl Domain {
+    /// The slot of the domain's first record in the chunk's row.
+    const fn slot(self) -> usize {
+        match self {
+            Self::Pair => 0,
+            Self::Group => Self::Pair.slot() + DOMAINS[Self::Pair as usize] - 1,
+            Self::Single => Self::Group.slot() + DOMAINS[Self::Group as usize] - 1,
+        }
+    }
 }
 /// The radices of the shape word's record counts, the same for every history.
 const DOMAINS: [usize; 3] = [2, 3, 3];
-const _: () = assert!(SingleTile::SLOT + DOMAINS[SingleTile::COUNT] - 1 == SLOTS);
+const _: () = assert!(Domain::Single.slot() + DOMAINS[Domain::Single as usize] - 1 == SLOTS);
 
 /// The words of the work table of `S` chunks over `W` windows, one row each.
 #[derive(Clone, Debug)]
@@ -293,7 +294,7 @@ impl<W: AxisName> Packing<W> {
                         )[0]
                     })
                 });
-                let slots = [TilePair::SLOT, TileGroup::SLOT, SingleTile::SLOT];
+                let slots = [Domain::Pair, Domain::Group, Domain::Single].map(Domain::slot);
                 let slots = domains
                     .iter()
                     .zip(slots)
@@ -432,8 +433,8 @@ impl<'a, Sequences: AxisName, W: AxisName> Epoch<'a, Sequences, W> {
     }
 
     /// The chunk's record `index` of query domain `D`.
-    pub(crate) fn record<D: Domain>(&self, index: usize) -> Record {
-        let at = self.row + 1 + const { Field::words(&Chunks::<W>::BEGINS) } + D::SLOT + index;
+    pub(crate) fn record<const D: Domain>(&self, index: usize) -> Record {
+        let at = self.row + 1 + const { Field::words(&Chunks::<W>::BEGINS) + D.slot() } + index;
         Record(Self::word::<Broadcast<{ Field::largest(&RECORD, 0) }>>(
             self.work, at,
         ))
@@ -478,8 +479,8 @@ impl<W> Copy for Runs<W> {}
 
 impl<W: AxisName> Runs<W> {
     /// The chunk's records in query domain `D`.
-    pub(crate) fn records<D: Domain>(&self) -> usize {
-        const { Field::new(&Chunks::<W>::SHAPE, D::COUNT) }.unpack(self.shape)
+    pub(crate) fn records<const D: Domain>(&self) -> usize {
+        const { Field::new(&Chunks::<W>::SHAPE, D as usize) }.unpack(self.shape)
     }
 
     /// A four-tile group's or single tile's 2048-key blocks.
@@ -731,16 +732,20 @@ mod tests {
                 history: PhantomData,
             };
             let domains = [
-                (runs.records::<TilePair>(), TilePair::SIZE, TilePair::SLOT),
                 (
-                    runs.records::<TileGroup>(),
-                    TileGroup::SIZE,
-                    TileGroup::SLOT,
+                    runs.records::<{ Domain::Pair }>(),
+                    TilePair::SIZE,
+                    Domain::Pair.slot(),
                 ),
                 (
-                    runs.records::<SingleTile>(),
+                    runs.records::<{ Domain::Group }>(),
+                    TileGroup::SIZE,
+                    Domain::Group.slot(),
+                ),
+                (
+                    runs.records::<{ Domain::Single }>(),
                     SingleTile::SIZE,
-                    SingleTile::SLOT,
+                    Domain::Single.slot(),
                 ),
             ];
             let mut records = Vec::new();

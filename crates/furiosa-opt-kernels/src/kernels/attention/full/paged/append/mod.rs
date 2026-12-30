@@ -1,5 +1,5 @@
 use super::Scoring;
-use super::chunks::{Cache, Chunks, Epoch, Query, Record, Run, Runs, SlotTable};
+use super::chunks::{Cache, Chunks, Domain, Epoch, Query, Record, Run, Runs, SlotTable};
 use crate::primitives::contramap::Fill;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
@@ -42,10 +42,10 @@ trait Group<KvHeads: AxisName, Groups: AxisName, Head: AxisName>: AxisName + Siz
         attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
         source: (
-            &mut impl Source<KvHeads, Groups, Head, Self::Fresh>,
+            &mut impl PanelSource<KvHeads, Groups, Head, Self::Fresh>,
             fresh::Keys<KvHeads, Groups, Head>,
         ),
-        queries: &impl QueryTiles<KvHeads, Groups, Head>,
+        queries: &history::Group<KvHeads, Groups, Head, Self>,
     ) -> history::PanelScores<KvHeads, Groups, Self::Fresh, Self>;
     /// Masks and normalizes the causal block's scores and seeds the group's state with the
     /// block's weighted values.
@@ -55,7 +55,7 @@ trait Group<KvHeads: AxisName, Groups: AxisName, Head: AxisName>: AxisName + Siz
             &history::PanelScores<KvHeads, Groups, Self::Fresh, Self>,
             &GroupMask<KvHeads, Groups, Head, Self>,
         ),
-        source: &mut impl Source<KvHeads, Groups, Head, Self::Fresh>,
+        source: &mut impl PanelSource<KvHeads, Groups, Head, Self::Fresh>,
         state: (
             &mut impl state::Tiles<KvHeads, Groups, Head>,
             &mut impl state::Tiles<KvHeads, Groups, Head>,
@@ -119,23 +119,23 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
         (source, first): (
-            &mut impl Source<KvHeads, Groups, Head, Self::Fresh>,
+            &mut impl PanelSource<KvHeads, Groups, Head, Self::Fresh>,
             fresh::Keys<KvHeads, Groups, Head>,
         ),
-        queries: &impl QueryTiles<KvHeads, Groups, Head>,
+        queries: &history::Group<KvHeads, Groups, Head, Self>,
     ) -> history::PanelScores<KvHeads, Groups, Self::Fresh, Self> {
         let mut scores = history::PanelScores::<KvHeads, Groups, Half, Self>::new();
         let second = source.key(context, 1);
         history::score::<Half, _, _, _, _, _>(
             context,
             attention,
-            queries.group(),
+            queries.view(),
             &first,
             &mut scores,
             0,
         );
         let third = source.key(context, 2);
-        tail_score::<Tail3, { Tail3::SIZE }, _, _, _, _>(
+        tail_score::<Tail3, { Tail3::SIZE }, _, _, _>(
             context,
             attention,
             queries,
@@ -144,7 +144,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             1,
         );
         let fourth = source.key(context, 3);
-        tail_score::<Tail2, { Tail2::SIZE }, _, _, _, _>(
+        tail_score::<Tail2, { Tail2::SIZE }, _, _, _>(
             context,
             attention,
             queries,
@@ -152,7 +152,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             &mut scores,
             2,
         );
-        tail_score::<SingleTile, { SingleTile::SIZE }, _, _, _, _>(
+        tail_score::<SingleTile, { SingleTile::SIZE }, _, _, _>(
             context,
             attention,
             queries,
@@ -169,7 +169,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             &history::PanelScores<KvHeads, Groups, Self::Fresh, Self>,
             &GroupMask<KvHeads, Groups, Head, Self>,
         ),
-        source: &mut impl Source<KvHeads, Groups, Head, Self::Fresh>,
+        source: &mut impl PanelSource<KvHeads, Groups, Head, Self::Fresh>,
         (carry, running): (
             &mut impl state::Tiles<KvHeads, Groups, Head>,
             &mut impl state::Tiles<KvHeads, Groups, Head>,
@@ -330,14 +330,14 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         attention: &Scoring<KvHeads, Groups, Head>,
         context: &mut Device,
         source: (
-            &mut impl Source<KvHeads, Groups, Head, Self::Fresh>,
+            &mut impl PanelSource<KvHeads, Groups, Head, Self::Fresh>,
             fresh::Keys<KvHeads, Groups, Head>,
         ),
-        queries: &impl QueryTiles<KvHeads, Groups, Head>,
+        queries: &history::Group<KvHeads, Groups, Head, Self>,
     ) -> history::PanelScores<KvHeads, Groups, Self::Fresh, Self> {
         let (source, first) = source;
         let mut scores = history::PanelScores::<KvHeads, Groups, Narrow, Self>::new();
-        score_block::<Narrow, _, _, _, _, _, _>(
+        score_block::<Narrow, _, _, _, _, _>(
             context,
             attention,
             (first, |context: &mut Device, s| source.key(context, s), 0),
@@ -352,7 +352,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             &history::PanelScores<KvHeads, Groups, Self::Fresh, Self>,
             &GroupMask<KvHeads, Groups, Head, Self>,
         ),
-        source: &mut impl Source<KvHeads, Groups, Head, Self::Fresh>,
+        source: &mut impl PanelSource<KvHeads, Groups, Head, Self::Fresh>,
         (carry, running): (
             &mut impl state::Tiles<KvHeads, Groups, Head>,
             &mut impl state::Tiles<KvHeads, Groups, Head>,
@@ -604,45 +604,6 @@ type HalfOf<E> = m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }), { Symbol<Tile
 type HalfSlot<E> = m![{ Symbol<Halves> } = 1 #{!} ({ Symbol<Halves> }), { Symbol<TileGroup> },
     Row % 8, { E }];
 
-/// A group's queries.
-trait QueryTiles<KvHeads: AxisName, Groups: AxisName, Head: AxisName> {
-    type Group: M;
-    type From<R: AxisName>: M;
-    fn group(
-        &self,
-    ) -> DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::Group>;
-    /// Tiles `s..s + N` as a run of `R`, `N` = `R::SIZE`.
-    fn from<R: AxisName, const N: usize>(
-        &self,
-        s: usize,
-    ) -> DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::From<R>>;
-}
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
-    QueryTiles<KvHeads, Groups, Head> for history::Group<KvHeads, Groups, Head, T>
-{
-    type Group = m![{ Symbol<T> }, Row % 8, Head];
-    type From<R: AxisName> = m![{ Symbol<R> } # ({ Symbol<T> }), Row % 8, Head];
-    fn group(
-        &self,
-    ) -> DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::Group> {
-        self.view()
-    }
-    fn from<R: AxisName, const N: usize>(
-        &self,
-        s: usize,
-    ) -> DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::From<R>> {
-        // SAFETY: the tiles from `s` keep their positions in the group's footprint.
-        unsafe {
-            self.view()
-            .tile::<
-                m![{ Symbol<T> }],
-                N,
-                m![{ Symbol<T> } = { N } # ({ Symbol<T> }), Row % 8, Head],
-            >(s).reshape()
-        }
-    }
-}
-
 impl Cache {
     /// The 128 fresh key or value rows from `row` as one cache panel.
     fn rows<KvHeads: AxisName, Head: AxisName, All: AxisName>(
@@ -677,7 +638,7 @@ type KeptPanel<P> = m![{ Symbol<<P as Panel>::Span> } = 1 # ({ Symbol<<P as Pane
 type KeptSlot<P> = m![{ Symbol<<P as Panel>::Span> } = 1 #{!} ({ Symbol<<P as Panel>::Span> })];
 
 /// Where a fresh block's panel `s` comes from, as one register-file fill of keys or values.
-trait Source<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> {
+trait PanelSource<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> {
     fn key(&mut self, context: &mut Device, s: usize) -> fresh::Keys<KvHeads, Groups, Head>;
     fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head>;
 }
@@ -702,7 +663,7 @@ struct Load<
     tile: usize,
 }
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: AxisName, P: Panel>
-    Source<KvHeads, Groups, Head, P> for Load<'_, '_, KvHeads, Groups, Head, All, W, P>
+    PanelSource<KvHeads, Groups, Head, P> for Load<'_, '_, KvHeads, Groups, Head, All, W, P>
 {
     fn key(&mut self, context: &mut Device, s: usize) -> fresh::Keys<KvHeads, Groups, Head> {
         let staged = contramap::<
@@ -758,8 +719,8 @@ struct Reuse<'a, KvHeads: AxisName, Head: AxisName, P: Panel>(
     usize,
     PhantomData<P>,
 );
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> Source<KvHeads, Groups, Head, P>
-    for Reuse<'_, KvHeads, Head, P>
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel>
+    PanelSource<KvHeads, Groups, Head, P> for Reuse<'_, KvHeads, Head, P>
 {
     fn key(&mut self, context: &mut Device, s: usize) -> fresh::Keys<KvHeads, Groups, Head> {
         fresh::register_keys::<Groups, _, _, _>(
@@ -785,17 +746,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> Source<KvHea
 
 /// Panel `s`'s scaled scores of a four-tile group's `R` tiles from `s` on, the tiles that see it;
 /// `N` is `R`'s size.
-fn tail_score<
-    R: AxisName,
-    const N: usize,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Q: QueryTiles<KvHeads, Groups, Head>,
->(
+fn tail_score<R: AxisName, const N: usize, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
     context: &mut Device,
     attention: &Scoring<KvHeads, Groups, Head>,
-    queries: &Q,
+    queries: &history::Group<KvHeads, Groups, Head, TileGroup>,
     key: &fresh::Keys<KvHeads, Groups, Head>,
     scores: &mut history::PanelScores<KvHeads, Groups, Half, TileGroup>,
     s: usize,
@@ -803,7 +757,17 @@ fn tail_score<
     history::score_tiles::<R, _, _, _, _, _>(
         context,
         attention,
-        queries.from::<R, N>(s),
+        // SAFETY: `R` names the `N` tiles the window holds.
+        unsafe {
+            queries
+                .view()
+                .tile::<
+                    m![{ Symbol<TileGroup> }],
+                    N,
+                    m![{ Symbol<TileGroup> } = { N } # ({ Symbol<TileGroup> }), Row % 8, Head],
+                >(s)
+                .reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ Symbol<R> } # ({ Symbol<TileGroup> }), Row % 8, Head]>()
+        },
         key,
         // SAFETY: `R` names the `N` tiles the window holds.
         unsafe {
@@ -924,12 +888,12 @@ pub(super) fn attend<
     // Pairs cover whole chunks with or without history: a pair stores its tiles after both
     // groups, so the second group's loads do not queue behind the first group's stores.
     const { assert!(All::SIZE >= TilePair::SIZE * Row::SIZE) };
-    for r in 0..runs.records::<TilePair>() {
+    for r in 0..runs.records::<{ Domain::Pair }>() {
         attend_pairs(
             context,
             &input,
             (pool, &mut *output),
-            (committed, epoch.record::<TilePair>(r)),
+            (committed, epoch.record::<{ Domain::Pair }>(r)),
             (&mut *boundary, keeps),
         );
     }
@@ -937,24 +901,24 @@ pub(super) fn attend<
     // is the first group's own fresh panels: each record keeps its fill layouts beside them.
     const _: () = assert!(Query::SIZE <= 2 * TileGroup::SIZE * Row::SIZE);
     let mut kept: Kept<KvHeads, Head> = (DmTensor::new(), DmTensor::new());
-    for r in 0..runs.records::<TileGroup>() {
+    for r in 0..runs.records::<{ Domain::Group }>() {
         grouped::<TileGroup, _, _, _, _, _, _>(
             context,
             &input,
             (pool, &mut *output),
             committed,
-            epoch.record::<TileGroup>(r),
+            epoch.record::<{ Domain::Group }>(r),
             (&mut *boundary, keeps),
             (&mut kept, r * TileGroup::SIZE),
         );
     }
-    for r in 0..runs.records::<SingleTile>() {
+    for r in 0..runs.records::<{ Domain::Single }>() {
         grouped::<SingleTile, _, _, _, _, _, _>(
             context,
             &input,
             (pool, &mut *output),
             committed,
-            epoch.record::<SingleTile>(r),
+            epoch.record::<{ Domain::Single }>(r),
             (&mut *boundary, keeps),
             (&mut kept, TileGroup::SIZE + r),
         );
@@ -1010,7 +974,7 @@ fn grouped<
     );
     // At most one block precedes a group's tiles: the previous group's panels.
     for _ in 0..record.preceding() {
-        preceding::<Half, T, _, _, _, _, _, _, _>(
+        preceding::<Half, T, _, _, _, _, _, _>(
             context,
             input.attention,
             &mut Reuse::<KvHeads, Head, _>(&*kept, 0, PhantomData),
@@ -1245,20 +1209,19 @@ fn preceding<
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
-    S: Source<KvHeads, Groups, Head, P>,
-    Q: QueryTiles<KvHeads, Groups, Head>,
+    S: PanelSource<KvHeads, Groups, Head, P>,
     C: state::Tiles<KvHeads, Groups, Head>,
     R: state::Tiles<KvHeads, Groups, Head>,
 >(
     context: &mut Device,
     attention: &Scoring<KvHeads, Groups, Head>,
     source: &mut S,
-    queries: &Q,
+    queries: &history::Group<KvHeads, Groups, Head, T>,
     (carry, running): (&mut C, &mut R),
 ) {
     let key = source.key(context, 0);
     let mut scores = history::PanelScores::<KvHeads, Groups, P, T>::new();
-    score_block::<P, _, _, _, _, _, _>(
+    score_block::<P, _, _, _, _, _>(
         context,
         attention,
         (key, |context: &mut Device, s| source.key(context, s), 0),
@@ -1301,12 +1264,11 @@ fn score_block<
     Head: AxisName,
     T: AxisName,
     F: FnMut(&mut Device, usize) -> fresh::Keys<KvHeads, Groups, Head>,
-    Q: QueryTiles<KvHeads, Groups, Head>,
 >(
     context: &mut Device,
     attention: &Scoring<KvHeads, Groups, Head>,
     (mut key, mut fill, first): (fresh::Keys<KvHeads, Groups, Head>, F, usize),
-    queries: &Q,
+    queries: &history::Group<KvHeads, Groups, Head, T>,
     scores: &mut history::PanelScores<KvHeads, Groups, P, T>,
 ) {
     #[unroll]
@@ -1315,7 +1277,7 @@ fn score_block<
         history::score::<P, _, _, _, _, _>(
             context,
             attention,
-            queries.group(),
+            queries.view(),
             &key,
             &mut *scores,
             s - 1,
@@ -1325,7 +1287,7 @@ fn score_block<
     history::score::<P, _, _, _, _, _>(
         context,
         attention,
-        queries.group(),
+        queries.view(),
         &key,
         scores,
         P::Span::SIZE - 1,
