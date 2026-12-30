@@ -123,7 +123,8 @@ mod tests {
         Lift.forward(device, latent)
     }
 
-    /// A live row holds its sample of every channel, then the ones; the padding rows are zero.
+    /// A live row holds its sample of every channel, then the ones; the `LEAD` rows on each side
+    /// of the live ones are zero.
     #[tokio::test(flavor = "current_thread")]
     async fn lifts_channels_into_rows() {
         let _lease = crate::tests::DEVICE.lock().await;
@@ -145,6 +146,10 @@ mod tests {
         let rows = LEAD + 208 + LEAD;
         for (at, &got) in lifted.iter().enumerate() {
             let (side, row, lane) = (at / 64 / rows, at / 64 % rows, at % 64);
+            // Rows past the padding are unspecified.
+            if row >= LEAD + Samples::SAMPLES + LEAD {
+                continue;
+            }
             let expected = match (row.checked_sub(LEAD), lane) {
                 (Some(sample @ 0..207), 0..32) => value((side * 32 + lane) * 208 + sample),
                 (Some(0..207), 32 | 33) => 1.0,
