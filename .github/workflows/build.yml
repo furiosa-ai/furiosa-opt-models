@@ -283,6 +283,18 @@ jobs:
         uses: ./.github/actions/cache/sccache
         with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.write }}'}
 
+      - name: Install cargo-about and verify wheel license notices
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-about/bin" "$RUNNER_TEMP/cargo-about/archive"
+          curl --fail --location --silent --show-error \
+            https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz \
+            --output "$RUNNER_TEMP/cargo-about.tar.gz"
+          echo '3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  '"$RUNNER_TEMP/cargo-about.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$RUNNER_TEMP/cargo-about.tar.gz" --directory "$RUNNER_TEMP/cargo-about/archive"
+          install -m 0755 "$RUNNER_TEMP/cargo-about/archive/cargo-about-0.9.3-x86_64-unknown-linux-musl/cargo-about" "$RUNNER_TEMP/cargo-about/bin/cargo-about"
+          echo "$RUNNER_TEMP/cargo-about/bin" >> "$GITHUB_PATH"
+          scripts/update-third-party-licenses.sh --check
+
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Build engine wheel
         timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 35 || 25 }}
@@ -305,6 +317,8 @@ jobs:
           for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang; do
             test -s products/"$pkg"-*.whl
           done
+
+          python scripts/check_wheel_licenses.py products
 
       - name: Check Python stubs against the wheel
         run: |

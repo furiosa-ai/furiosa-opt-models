@@ -20,7 +20,7 @@ env:
 jobs:
   source:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -36,8 +36,18 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
 
+      - name: Audit declared Python license metadata
+        run: uv run --only-group dev --with license-expression==30.4.4 python scripts/audit_python_license_metadata.py
+
       - name: Format Rust
         run: cargo fmt --all --check
+
+      - name: Check Rust dependency license policy
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features
+          command: check
+          command-arguments: licenses sources
 
       - name: Lint Python
         run: uv run --only-group dev ruff check .

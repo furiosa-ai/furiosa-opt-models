@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "vLLM platform plugin for FuriosaAI NPUs"
 readme = "README.md"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11,<3.15"
 dependencies = [
     "furiosa-opt-models",

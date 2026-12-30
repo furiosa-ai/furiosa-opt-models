@@ -167,6 +167,7 @@ nav:
       - design/testing.md
       - design/ci.md
   - Reference:
+      - reference/licensing.md
       - reference/models.md
       - reference/kernels.md
       - serving/vllm.md
