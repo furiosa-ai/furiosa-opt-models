@@ -141,23 +141,10 @@ pub type Upsampled<D, C, S, X = Chip> =
 /// `LEAD` padding rows of each stereo channel, as one value for every row.
 type Fill<D, C, X> = DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, PadAxis, C]>;
 
-/// A sample type with a zero to pad with.
-pub(crate) trait Sample: MaterializableScalar {
-    const ZERO: Self;
-}
-
-impl Sample for f32 {
-    const ZERO: Self = 0.0;
-}
-
-impl Sample for bf16 {
-    const ZERO: Self = bf16::from_f32(0.0);
-}
-
 /// What the padding rows of a frame hold, for the consumer of the frame.
 pub(crate) trait Pads {
     /// Writes the `LEAD` rows on each side of the `samples` live samples.
-    fn fill<D: Sample, C: AxisName, S: Window, X: M>(
+    fn fill<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
         device: &mut Device,
         frames: &mut Frames<D, C, S, X>,
         samples: usize,
@@ -169,7 +156,7 @@ pub(crate) trait Pads {
 pub struct Zero;
 
 impl Pads for Zero {
-    fn fill<D: Sample, C: AxisName, S: Window, X: M>(
+    fn fill<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
         device: &mut Device,
         frames: &mut Frames<D, C, S, X>,
         samples: usize,
@@ -189,7 +176,7 @@ impl Pads for Zero {
 pub struct Edge;
 
 impl Pads for Edge {
-    fn fill<D: Sample, C: AxisName, S: Window, X: M>(
+    fn fill<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
         device: &mut Device,
         frames: &mut Frames<D, C, S, X>,
         samples: usize,

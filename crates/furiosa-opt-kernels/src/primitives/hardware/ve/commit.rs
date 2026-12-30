@@ -24,8 +24,6 @@ pub(crate) trait Stored: MaterializableScalar + FetchCast<<Self as Stored>::Lane
     /// What the lanes of the pass hold.
     type Lane: Reduced;
 
-    const ZERO: Self;
-
     /// The values `Kept` of every packet, rounded.
     fn trim<'l, const T: Tu, P, X: M, C: M, S: M, Time: M, Pkt: M, Kept: M>(
         stream: TuTensor<'l, { T }, P, Self::Lane, X, C, S, Time, Pkt>,
@@ -67,8 +65,6 @@ pub(crate) trait Stored: MaterializableScalar + FetchCast<<Self as Stored>::Lane
 impl Stored for i32 {
     type Lane = i32;
 
-    const ZERO: Self = 0;
-
     fn trim<'l, const T: Tu, P, X: M, C: M, S: M, Time: M, Pkt: M, Kept: M>(
         stream: TuTensor<'l, { T }, P, i32, X, C, S, Time, Pkt>,
     ) -> CommitTrimTensor<'l, { T }, Self, X, C, S, Time, Kept>
@@ -99,8 +95,6 @@ impl Stored for i32 {
 
 impl Stored for f32 {
     type Lane = f32;
-
-    const ZERO: Self = 0.0;
 
     fn trim<'l, const T: Tu, P, X: M, C: M, S: M, Time: M, Pkt: M, Kept: M>(
         stream: TuTensor<'l, { T }, P, f32, X, C, S, Time, Pkt>,
@@ -133,8 +127,6 @@ impl Stored for f32 {
 impl Stored for bf16 {
     type Lane = f32;
 
-    const ZERO: Self = bf16::from_bits(0);
-
     fn trim<'l, const T: Tu, P, X: M, C: M, S: M, Time: M, Pkt: M, Kept: M>(
         stream: TuTensor<'l, { T }, P, f32, X, C, S, Time, Pkt>,
     ) -> CommitTrimTensor<'l, { T }, Self, X, C, S, Time, Kept>
@@ -161,8 +153,6 @@ impl Stored for bf16 {
 
 impl Stored for f8e4m3 {
     type Lane = f32;
-
-    const ZERO: Self = f8e4m3::from_f32(0.0);
 
     fn trim<'l, const T: Tu, P, X: M, C: M, S: M, Time: M, Pkt: M, Kept: M>(
         stream: TuTensor<'l, { T }, P, f32, X, C, S, Time, Pkt>,
