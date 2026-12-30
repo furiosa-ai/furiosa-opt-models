@@ -145,7 +145,8 @@ pub(super) async fn upload_requests(
         .calls
         .iter()
         .zip(&plan.calls)
-        .map(|(call, call_plan)| {
+        .enumerate()
+        .map(|(index, (call, call_plan))| {
             let rows = instance.rows_for_tokens(
                 request_cache,
                 call.lease.request_pages(),
