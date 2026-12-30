@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import time
 from contextlib import ExitStack
-from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -79,13 +78,8 @@ def _tier(
         engine_id,
         page.host_cache,
         (FilePageSegment(host_offset=0, page_bytes=PAGE_BYTES),),
-        PageLayout.of(
-            [
-                SimpleNamespace(
-                    spec=engine.decoder.cache.Spec.Paged([0], 1, PAGE_BYTES), count=page.slots
-                )
-            ],
-            1,
+        PageLayout.from_specs(
+            [engine.decoder.cache.Spec.Paged([0], 1, PAGE_BYTES)], [page.slots], 1
         ).fingerprint,
     )
     stack.callback(host_pools.unregister, engine_id, page.host_cache)

@@ -47,6 +47,8 @@ class _CompletionEvent:
         operation_done = self._operation.done()
         native_ready = self.native_event.query()
         ready = operation_done and native_ready
+        if ready:
+            self._operation.result.raise_if_failed()
         return ready
 
     def synchronize(self) -> None:

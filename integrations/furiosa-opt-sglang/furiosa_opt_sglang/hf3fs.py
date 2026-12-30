@@ -74,10 +74,9 @@ class FuriosaHiCacheHF3FS(HiCacheHF3FS):
         # Acquire in the same global order as Copier, then retain each page view in its tensor.
         # Native HF3FS waits for its v1 futures before returning these values.
         views = {}
-        for page in sorted(set(page_indices)):
-            views[page] = torch.from_dlpack(host_pool.host_cache.buffer(page).tensor).view(
-                host_pool.dtype
-            )
+        ordered = sorted(set(page_indices))
+        for page, buffer in zip(ordered, host_pool.host_cache.page_buffers(ordered), strict=True):
+            views[page] = torch.from_dlpack(buffer.tensor).view(host_pool.dtype)
         return [views[page] for page in page_indices]
 
     def batch_get_v1(self, *args, **kwargs):

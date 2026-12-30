@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -29,13 +28,8 @@ class _EngineHostPool:
         self.page_size = 1
         self.page_num = page.slots
         self.layout = "page_first"
-        self.storage_layout = PageLayout.of(
-            [
-                SimpleNamespace(
-                    spec=engine.decoder.cache.Spec.Paged([0], 1, PAGE_BYTES), count=page.slots
-                )
-            ],
-            1,
+        self.storage_layout = PageLayout.from_specs(
+            [engine.decoder.cache.Spec.Paged([0], 1, PAGE_BYTES)], [page.slots], 1
         )
         self.dtype = torch.bfloat16
         self.layer_num = 1

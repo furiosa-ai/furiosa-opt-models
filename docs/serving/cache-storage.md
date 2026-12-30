@@ -51,15 +51,17 @@ SGLang shares token assignments across the target's full, sliding and chunked pa
 
 ## Transfers and ownership
 
+The opt-models Rust page layout validates whole routes, including sparse layer IDs and independent entry counts per group, before any memory slice or transfer is submitted. It rejects repeated cache objects and overlapping destinations. The opt-python binding slices all host and device tensors inside one native batch call. Python serving I/O scopes batch page exports in allocation/page order and cache fixed region addresses.
+
 The bridge slices a continuous native host tensor into pages. Each page packs selected cache groups in group order, then layers in spec order, then chips in placement order. Native tensor exports guard storage I/O; native `Submitted` handles retain transfer completion. The bridge creates no copy-worker pool or Tokio runtime.
 
-Opaque Mooncake and OBJ keys include a fingerprint of the actual cache specs, ordered layers, byte ranges and chip count. Equal-size pages with different layer meaning cannot share entries.
+vLLM filesystem data lives under `<root_dir>/furiosa-layout-<fingerprint>`; lookup and payload I/O use that same namespace. Opaque Mooncake and OBJ keys include a fingerprint of the actual cache specs, ordered layers, byte ranges and chip count. Equal-size pages with different layer meaning cannot share entries.
 
 SGLang's persistent submission and completion lanes reserve host pages when work is queued, fence page reuse, and publish each layer's readiness after its copies complete. The decoder waits on the submitted load operation and its native finish event before reading the cache.
 
 The optional `coalescing` flag combines vLLM worker-step loads into one native batch and remains a compatibility flag for SGLang layer loads, which the native API already batches. It uses the current batched device API without an extra host scratch-copy implementation. No NPU benchmark establishes its net benefit.
 
-Host pages require page-locked memory and are capped at 64 MiB per complete page. Storage exports serialize with new DMA submissions across the shared host allocation. Payload I/O also serializes within one pool, including operations on different pages; configured storage workers can serve separate pools but do not establish parallel payload I/O in one pool. Reuse requires matching model weights, cache format and parallel layout. A failed transfer is raised through the framework lifecycle after outstanding work is drained.
+Host pages require page-locked memory and are capped at 64 MiB per complete page. Storage exports serialize with new DMA submissions across the shared host allocation. Payload I/O also serializes within one pool, including operations on different pages; configured storage workers can serve separate pools but do not establish parallel payload I/O in one pool. Reuse requires matching model weights, cache format and parallel layout. A failed transfer is raised through the framework lifecycle after outstanding work is drained. OBJ cleanup failures retain potentially registered resources and are raised by shutdown, including descriptor and manifest-memory cleanup failures. A setup interruption completes a job whose transfer has not started; an interruption after submission retains its exports until a terminal state is observed.
 
 ## Configure Mooncake
 

@@ -174,3 +174,21 @@ def test_completed_reservations_release_prior_request_history():
     gc.collect()
     assert all(reference() is None for reference in references[:-1])
     assert host._host_page_copies == [[(False, reservation)]]
+
+
+def test_completion_query_rechecks_failure_published_with_ready():
+    from types import SimpleNamespace
+
+    from furiosa_opt_sglang import transfer
+
+    result = transfer._TransferResult()
+
+    def completed():
+        result.fail(RuntimeError("published at completion"))
+        return True
+
+    operation = SimpleNamespace(result=result, done=completed)
+    event = transfer._CompletionEvent(SimpleNamespace(query=lambda: True), operation)
+    with pytest.raises(RuntimeError, match="cache DMA failed") as error:
+        event.query()
+    assert str(error.value.__cause__) == "published at completion"

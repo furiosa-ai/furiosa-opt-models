@@ -89,7 +89,7 @@ class _Job:
     metadata_handle: object | None = None
     phase: _Phase | None = None
     transfer_time: float = 0.0
-    cleanup_failure: Exception | None = None
+    cleanup_failure: BaseException | None = None
 
 
 class _ManifestLookup(AsyncLookupManager):
@@ -150,7 +150,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         self._load_job_keys: dict[JobId, list[OffloadKey]] = {}
         self._transfers: dict[JobId, _Job] = {}
         self._pending_results: list[JobResult] = []
-        self._cleanup_errors: list[Exception] = []
+        self._cleanup_errors: list[BaseException] = []
         self._next_obj_dev_id = 1
         self._blocks_per_chunk = int(offloading_spec.blocks_per_chunk)
         self._num_chunks = int(offloading_spec.num_chunks)
@@ -198,12 +198,13 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                 raise RuntimeError("NIXL failed to prepare engine host pages")
             self._probe_connectivity()
             self._lookup_manager = _ManifestLookup(self)
-        except BaseException:
+        except BaseException as setup_error:
             if self._dram_prepped_handle is not None:
                 try:
                     self._agent.release_dlist_handle(self._dram_prepped_handle)
                     self._dram_prepped_handle = None
-                except Exception as error:
+                except BaseException as error:
+                    setup_error.add_note(f"initial DRAM dlist cleanup also failed: {error!r}")
                     _quarantine_nixl_resources(
                         f"initial DRAM dlist release failed: {error}",
                         self._agent,
@@ -216,7 +217,10 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                 try:
                     self._agent.deregister_memory(self._host_registration)
                     self._host_registration = None
-                except Exception as error:
+                except BaseException as error:
+                    setup_error.add_note(
+                        f"initial host registration cleanup also failed: {error!r}"
+                    )
                     _quarantine_nixl_resources(
                         f"initial host registration release failed: {error}",
                         self._agent,
@@ -314,17 +318,25 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                     self._meta_handle(job),
                     stage="load_manifest",
                 )
-        except Exception as error:
+        except BaseException as error:
             if job is None:
-                leases.close()
+                try:
+                    leases.close()
+                except BaseException as cleanup_error:
+                    error.add_note(f"page lease cleanup also failed: {cleanup_error!r}")
                 raise
             logger.exception("object tier setup failed for job %d", job_id)
-            if job.phase is None:
-                self._fail_phase(job, None)
-            else:
-                # A transfer may have started before an API raised. Keep the
-                # job and its page leases until NIXL reports a terminal state.
-                logger.error("retaining object tier job %d after setup error: %s", job_id, error)
+            if self._transfers.get(job_id) is job:
+                if job.phase is None:
+                    self._fail_phase(job, None)
+                else:
+                    # Starting a transfer may have succeeded before raising. Its terminal state
+                    # must still be observed before its page exports can end.
+                    logger.error(
+                        "retaining object tier job %d after setup error: %s", job_id, error
+                    )
+            if not isinstance(error, Exception):
+                raise
 
     def _chunk_page(self, chunk: int, page: int) -> int:
         return chunk * self._blocks_per_chunk + page
@@ -342,7 +354,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
             job.metadata_registration = self._agent.register_memory(
                 [(address, len(metadata), NIXL_DEV_ID, "")], "DRAM"
             )
-        except Exception as error:
+        except BaseException as error:
             self._quarantine_job_metadata(job, f"manifest registration raised: {error}")
             raise
         if job.metadata_registration is None:
@@ -355,7 +367,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
             job.metadata_handle = self._agent.prep_xfer_dlist(
                 "NIXL_INIT_AGENT", descriptors, "DRAM"
             )
-        except Exception as error:
+        except BaseException as error:
             self._quarantine_job_metadata(job, f"manifest dlist setup raised: {error}")
             raise
         if not job.metadata_handle:
@@ -403,7 +415,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
             if not xfer_handle:
                 self._fail_phase(job, phase)
                 return
-        except Exception as error:
+        except BaseException as error:
             logger.warning("object tier phase setup failed for job %d: %s", job.job_id, error)
             self._quarantine_job_metadata(
                 job,
@@ -413,6 +425,8 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
             )
             job.phase = None
             self._complete(job, False)
+            if not isinstance(error, Exception):
+                raise
             return
 
         # Once transfer() is entered, an exception does not prove that NIXL
@@ -421,8 +435,10 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         job.phase = phase
         try:
             state = self._agent.transfer(xfer_handle)
-        except Exception as error:
+        except BaseException as error:
             logger.warning("NIXL transfer start raised for job %d: %s", job.job_id, error)
+            if not isinstance(error, Exception):
+                raise
             return
         if state == "ERR":
             self._fail_phase(job, phase)
@@ -436,7 +452,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         if release_xfer:
             try:
                 self._agent.release_xfer_handle(phase.xfer_handle)
-            except Exception as error:
+            except BaseException as error:
                 logger.warning("release_xfer_handle failed for job %d: %s", job.job_id, error)
                 # Callers have established a terminal state, or have not started the transfer.
                 # Retain handles and backing memory, but release the export and report failure.
@@ -455,15 +471,17 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         if phase.object_handle:
             try:
                 self._agent.release_dlist_handle(phase.object_handle)
-            except Exception as error:
+            except BaseException as error:
                 logger.warning("release_dlist_handle failed for job %d: %s", job.job_id, error)
+                self._cleanup_errors.append(error)
                 cleanup_errors = True
         if phase.object_desc is not None:
             if not cleanup_errors:
                 try:
                     self._agent.deregister_memory(phase.object_desc)
-                except Exception as error:
+                except BaseException as error:
                     logger.warning("deregister_memory failed for job %d: %s", job.job_id, error)
+                    self._cleanup_errors.append(error)
                     cleanup_errors = True
         job.phase = None
         if cleanup_errors:
@@ -489,7 +507,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         if handle:
             try:
                 self._agent.release_dlist_handle(handle)
-            except Exception as error:
+            except BaseException as error:
                 logger.warning("release manifest dlist failed for job %d: %s", job.job_id, error)
                 _quarantine_nixl_resources(
                     f"manifest dlist release failed for job {job.job_id}",
@@ -499,6 +517,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                     job.metadata,
                     self._host,
                 )
+                self._cleanup_errors.append(error)
                 job.metadata_handle = None
                 job.metadata_registration = None
                 job.metadata = None
@@ -508,7 +527,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         if registration is not None:
             try:
                 self._agent.deregister_memory(registration)
-            except Exception as error:
+            except BaseException as error:
                 logger.warning(
                     "deregister manifest memory failed for job %d: %s", job.job_id, error
                 )
@@ -519,6 +538,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                     job.metadata,
                     self._host,
                 )
+                self._cleanup_errors.append(error)
             job.metadata_registration = None
 
     def _quarantine_job_metadata(self, job: _Job, reason: str, *resources: object) -> None:
@@ -572,10 +592,12 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                     self._complete(job, True)
                 else:
                     raise RuntimeError(f"unknown object transfer phase {stage!r}")
-            except Exception as error:
+            except BaseException as error:
                 logger.warning("object tier next phase failed for job %d: %s", job.job_id, error)
-                if job.phase is None:
+                if self._transfers.get(job.job_id) is job and job.phase is None:
                     self._fail_phase(job, None)
+                if not isinstance(error, Exception):
+                    raise
 
     def _start_manifest_store(self, job: _Job) -> None:
         metadata = bytearray()
@@ -643,7 +665,11 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
             return
         self._release_meta(job)
         self._transfers.pop(job.job_id, None)
-        job.leases.close()
+        try:
+            job.leases.close()
+        except BaseException as error:
+            self._cleanup_errors.append(error)
+            success = False
         self._pending_results.append(
             JobResult(
                 job_id=job.job_id,
@@ -657,6 +683,13 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         self.drain_jobs()
         self._lookup_manager.shutdown()
         if self._cleanup_errors:
+            _quarantine_nixl_resources(
+                "shared host resources retained after object tier cleanup failure",
+                self._agent,
+                self._dram_prepped_handle,
+                self._host_registration,
+                self._host,
+            )
             # Failed transfer cleanup retained these shared resources too. Do not destroy
             # descriptors or registrations that an unreleased NIXL handle still references.
             self._dram_prepped_handle = None
@@ -666,7 +699,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
             try:
                 self._agent.release_dlist_handle(self._dram_prepped_handle)
                 self._dram_prepped_handle = None
-            except Exception as error:
+            except BaseException as error:
                 logger.warning("failed to release object tier host dlist: %s", error)
                 _quarantine_nixl_resources(
                     "object tier host dlist release failed",
@@ -684,7 +717,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
             try:
                 self._agent.deregister_memory(self._host_registration)
                 self._host_registration = None
-            except Exception as error:
+            except BaseException as error:
                 logger.warning("failed to release object tier host registration: %s", error)
                 _quarantine_nixl_resources(
                     "object tier host registration release failed",
@@ -699,4 +732,4 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
     def _raise_cleanup_errors(self) -> None:
         errors, self._cleanup_errors = self._cleanup_errors, []
         if errors:
-            raise ExceptionGroup("object tier terminal cleanup failed", errors)
+            raise BaseExceptionGroup("object tier terminal cleanup failed", errors)

@@ -110,6 +110,13 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         tier_type: str,
         **options: object,
     ) -> None:
+        registration = host_pool.get(offloading_spec.config.engine_id)
+        root = options.get("root_dir")
+        if not isinstance(root, str):
+            raise TypeError("filesystem root_dir must be a string")
+        options["root_dir"] = os.path.join(
+            root, f"furiosa-layout-{registration.layout_fingerprint}"
+        )
         super().__init__(offloading_spec, primary_kv_view, tier_type, **options)
         self._file_io = CacheFileIO(use_direct=self._use_o_direct)
         self._blocks_per_chunk = offloading_spec.blocks_per_chunk

@@ -1,163 +1,106 @@
-"""The storage bridge maps framework page routes onto the stable batched tensor API."""
+"""CPU contracts exercise native layout plans without allocating an NPU cache."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 from contextlib import contextmanager
-from dataclasses import dataclass
-from threading import RLock
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 import furiosa_opt_models as engine
 from furiosa_opt_models import cache_transfer as bridge
 
 
-def cache(layers: list[int], size: int, count: int = 4):
-    return SimpleNamespace(
-        spec=SimpleNamespace(layers=layers, entry_bytes=size),
-        count=count,
-        layers=[Span(f"layer.{layer}", 0, count) for layer in layers],
-    )
+def layout(specs=None, counts=None, chips=2):
+    if specs is None:
+        specs = [
+            engine.decoder.cache.Spec.Paged([3, 0], 2, 8),
+            engine.decoder.cache.Spec.Recurrent([2], 16),
+        ]
+    return bridge.PageLayout.from_specs(specs, counts or [4] * len(specs), chips)
 
 
-@dataclass(frozen=True)
-class Span:
-    name: str
-    start: int
-    stop: int
-
-    def __getitem__(self, part: slice) -> Span:
-        return Span(self.name, self.start + part.start, self.start + part.stop)
-
-
-class Copy:
-    def __init__(self) -> None:
-        self.ready = False
-
-    def done(self) -> bool:
-        return self.ready
-
-    def wait(self) -> None:
-        self.ready = True
-
-
-class Device:
-    placement = SimpleNamespace(chips=[0, 1])
-
-    def __init__(self) -> None:
-        self.submitted = []
-
-    def to_device(self, pairs):
-        copy = Copy()
-        self.submitted.append(("load", pairs, copy))
-        return copy
-
-    def to_host(self, pairs):
-        copy = Copy()
-        self.submitted.append(("store", pairs, copy))
-        return copy
-
-
-class Pool:
-    def __init__(self, page_bytes: int) -> None:
-        self.buffer_bytes = page_bytes
-        self._guard = RLock()
-
-    @contextmanager
-    def storage_access(self):
-        with self._guard:
-            yield
-
-    def buffer(self, index: int):
-        return SimpleNamespace(tensor=Span(f"host.{index}", 0, self.buffer_bytes))
-
-
-def test_layout_preserves_cache_layer_and_chip_order() -> None:
-    layout = bridge.PageLayout.of([cache([3, 0], 8), cache([2], 16)], 2)
-    assert layout.buffer_bytes == 64
-    assert layout.layer_ranges == (((0, 16), (16, 16)), ((32, 32),))
-
-
-@pytest.mark.parametrize("caches", [[cache([0, 0], 8)], [cache([0], 8), cache([1], 8, count=2)]])
-def test_layout_rejects_repeated_layers_and_different_counts(caches) -> None:
-    with pytest.raises(ValueError):
-        bridge.PageLayout.of(caches, 2)
-
-
-def test_layer_load_batches_routes_without_extra_workers() -> None:
-    device = Device()
-    copies = bridge.PageCopies([cache([3, 0], 8), cache([2], 16)], device)
-    host = Pool(64)
-    copy = copies.copy_in([(1, [(1, 2), (0, 3)])], host, coalesce=True, layer_id=2)
-    assert len(device.submitted) == 1
-    assert device.submitted[0][:2] == ("load", [(Span("host.1", 32, 64), Span("layer.2", 2, 3))])
-    copy.wait()
-    copies.shutdown()
-
-
-def test_same_device_entry_waits_for_previous_transfer() -> None:
-    device = Device()
-    copies = bridge.PageCopies([cache([0], 8)], device)
-    host = Pool(16)
-    previous = copies.copy_out([(0, [(0, 2)])], host)
-    with pytest.raises(BlockingIOError):
-        copies.copy_in([(1, [(0, 2)])], host)
-    assert len(device.submitted) == 1
-    previous.wait()
-    restored = copies.copy_in([(1, [(0, 2)])], host)
-    restored.wait()
-    copies.shutdown()
-
-
-def test_duplicate_load_destination_is_rejected_before_submission() -> None:
-    device = Device()
-    copies = bridge.PageCopies([cache([0], 8)], device)
-    with pytest.raises(ValueError, match="same layer entry twice"):
-        copies.copy_in([(0, [(0, 1)]), (1, [(0, 1)])], Pool(16))
-    assert device.submitted == []
-    copies.shutdown()
-
-
-def test_host_pages_share_one_continuous_tensor(monkeypatch) -> None:
-    class Memory(np.ndarray):
-        is_pinned = True
-
-    tensor = SimpleNamespace(empty=lambda shape, _dtype: np.zeros(shape, np.uint8).view(Memory))
-    monkeypatch.setattr(bridge.models, "Tensor", tensor)
-    pool = bridge.PagePool(16, 3)
-    with pytest.raises(AttributeError):
-        pool.buffer_bytes = 32
-    regions = pool.regions()
-    assert list(regions) == [(regions[0][0] + page * 16, 16) for page in range(3)]
-    with pool.buffer(1).access() as page:
-        page[:] = bytes(range(16))
-    assert pool._storage[16:32].tolist() == list(range(16))
-    assert pool._storage[:16].tolist() == [0] * 16
-
-
-def test_supplied_layout_cannot_swap_model_layers() -> None:
-    caches = [cache([0, 1], 8)]
-    malformed = bridge.PageLayout(tuple(caches), (((16, 16), (0, 16)),), 32, 2)
-    device = Device()
-    with pytest.raises(ValueError, match="differs from cache geometry"):
-        bridge.PageCopies(caches, device, layout=malformed)
-    assert device.submitted == []
-
-
-def test_different_cache_groups_can_name_the_same_model_layer() -> None:
-    device = Device()
-    copies = bridge.PageCopies([cache([0], 8), cache([0], 16)], device)
-    host = Pool(48)
-    copy = copies.copy_in([(0, [(0, 1), (1, 2)])], host, layer_id=0)
-    assert len(device.submitted) == 1
-    assert device.submitted[0][1] == [
-        (Span("host.0", 0, 16), Span("layer.0", 1, 2)),
-        (Span("host.0", 16, 48), Span("layer.0", 2, 3)),
+def test_native_layout_and_routes_preserve_group_layer_chip_page_order():
+    held = layout(counts=[2, 4])
+    assert held.buffer_bytes == 64
+    assert held.layer_ranges == (((0, 16), (16, 16)), ((32, 32),))
+    assert held.plan([(1, [(1, 3), (0, 1)])], 2) == [
+        (1, 0, 2, 3, 96, 32),
+        (0, 0, 3, 1, 64, 16),
+        (0, 1, 0, 1, 80, 16),
     ]
-    copy.wait()
-    copies.shutdown()
+    assert held.plan([(1, [(1, 3), (0, 1)])], 2, layer_id=0) == [(0, 1, 0, 1, 80, 16)]
+    with pytest.raises(ValueError, match="entry outside"):
+        held.plan([(0, [(0, 2)])], 2)
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        engine.decoder.cache.Window.Full(),
+        engine.decoder.cache.Window.Sliding(3),
+        engine.decoder.cache.Window.Chunked(3),
+    ],
+)
+def test_each_paged_window_and_recurrent_entry_has_the_same_route_contract(window):
+    held = layout(
+        [
+            engine.decoder.cache.Spec.Paged([3], 2, 8, window),
+            engine.decoder.cache.Spec.Recurrent([0], 8),
+        ],
+        [2, 4],
+        1,
+    )
+    assert held.plan([(1, [(1, 3), (0, 1)])], 2) == [(1, 0, 0, 3, 24, 8), (0, 0, 3, 1, 16, 8)]
+
+
+@pytest.mark.parametrize(
+    "pages,loading,layer",
+    [
+        ([(-1, [(0, 0)])], True, None),
+        ([(2, [(0, 0)])], True, None),
+        ([(0, [(-1, 0)])], True, None),
+        ([(0, [(1, 0)])], True, None),
+        ([(0, [(0, -1)])], True, None),
+        ([(0, [(0, 4)])], True, None),
+        ([(0, [])], True, None),
+        ([(0, [(0, 0), (0, 1)])], True, None),
+        ([(0, [(0, 1)]), (1, [(0, 1)])], True, None),
+        ([(0, [(0, 0)]), (0, [(0, 1)])], False, None),
+        ([(0, [(0, 0)])], True, 9),
+    ],
+    ids=[
+        "negative-page",
+        "outside-page",
+        "negative-group",
+        "unknown-group",
+        "negative-entry",
+        "outside-entry",
+        "empty-routes",
+        "repeated-group",
+        "repeated-device-write",
+        "repeated-host-write",
+        "unknown-layer",
+    ],
+)
+def test_invalid_routes_are_rejected_by_the_native_plan(pages, loading, layer):
+    held = layout([engine.decoder.cache.Spec.Paged([0], 2, 8)], [4])
+    with pytest.raises(ValueError):
+        held.plan(pages, 2, loading=loading, layer_id=layer)
+
+
+def test_different_groups_can_name_the_same_model_layer():
+    held = layout(
+        [engine.decoder.cache.Spec.Paged([0], 2, 8), engine.decoder.cache.Spec.Recurrent([0], 16)],
+        [2, 4],
+        1,
+    )
+    assert held.plan([(0, [(0, 1), (1, 3)])], 1, layer_id=0) == [
+        (0, 0, 0, 1, 0, 8),
+        (1, 0, 0, 3, 8, 16),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -172,24 +115,71 @@ def test_different_cache_groups_can_name_the_same_model_layer() -> None:
     ],
     ids=["layer-order", "groups", "block-size", "sliding", "chunked", "recurrent"],
 )
-def test_layout_fingerprint_distinguishes_equal_size_page_meanings(specs) -> None:
-    original = bridge.PageLayout.of(
-        [SimpleNamespace(spec=engine.decoder.cache.Spec.Paged([0, 1], 2, 8), count=4)], 1
-    )
-    different = bridge.PageLayout.of([SimpleNamespace(spec=spec, count=4) for spec in specs], 1)
+def test_fingerprint_distinguishes_equal_size_page_meanings(specs):
+    original = layout([engine.decoder.cache.Spec.Paged([0, 1], 2, 8)], [4], 1)
+    different = layout(specs, chips=1)
     assert original.buffer_bytes == different.buffer_bytes
     assert original.fingerprint != different.fingerprint
 
 
-def test_layout_fingerprint_is_stable_across_allocations_and_counts() -> None:
-    spec = engine.decoder.cache.Spec.Paged([0, 1], 2, 8)
-    first = bridge.PageLayout.of([SimpleNamespace(spec=spec, count=4)], 1)
-    second = bridge.PageLayout.of([SimpleNamespace(spec=spec, count=12)], 1)
-    assert first.fingerprint == second.fingerprint
+def test_native_fingerprint_preserves_the_documented_v1_storage_encoding():
+    held = layout()
+    signature = {
+        "format": 1,
+        "chips": 2,
+        "groups": [
+            {
+                "block_size": 2,
+                "entry_bytes": 8,
+                "window": "Full",
+                "window_width": None,
+                "layers": [(3, (0, 16)), (0, (16, 16))],
+            },
+            {
+                "block_size": None,
+                "entry_bytes": 16,
+                "window": None,
+                "window_width": None,
+                "layers": [(2, (32, 32))],
+            },
+        ],
+    }
     assert (
-        first.fingerprint
-        != bridge.PageLayout.of([SimpleNamespace(spec=spec, count=4)], 2).fingerprint
+        held.fingerprint
+        == hashlib.sha256(
+            json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()[:24]
     )
+    assert held.fingerprint == layout(counts=[2, 8]).fingerprint
+    assert held.fingerprint != layout(chips=1).fingerprint
+
+
+def test_page_storage_uses_one_native_buffer_batch_and_caches_regions(monkeypatch):
+    from furiosa_opt_models.serving import cache_io
+
+    calls = []
+
+    class Allocation:
+        tensor = object()
+
+        def __init__(self, *_args):
+            pass
+
+        def buffers(self, indices):
+            calls.append(("buffers", indices))
+            return [object() for _ in indices]
+
+        def regions(self):
+            calls.append(("regions",))
+            return [(100, 16), (116, 16)]
+
+    monkeypatch.setattr(cache_io, "_NativePagePool", Allocation)
+    host = bridge.PagePool(16, 2)
+    with pytest.raises(AttributeError):
+        host.buffer_bytes = 32
+    assert len(host.page_buffers([1, 0])) == 2
+    assert host.regions() == host.regions() == ((100, 16), (116, 16))
+    assert calls == [("buffers", [1, 0]), ("regions",)]
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -198,6 +188,9 @@ def test_page_leases_acquire_once_in_order_and_roll_back(fail: bool) -> None:
     active = set()
 
     class Pool:
+        def page_buffers(self, pages):
+            return [self.buffer(page) for page in pages]
+
         def buffer(self, page):
             @contextmanager
             def access():

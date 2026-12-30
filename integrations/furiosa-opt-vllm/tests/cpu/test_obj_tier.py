@@ -86,11 +86,18 @@ class _Agent:
         self.fail_deregister_size: int | None = None
         self.fail_register_size: int | None = None
         self.fail_release = False
+        self.interrupt_registration = None
+        self.fail_dlist_type = None
+        self.fail_object_deregister = False
+        self.fail_write_after = None
 
     def create_backend(self, *_args) -> None:
         pass
 
     def register_memory(self, descriptors, mem_type):
+        if self.interrupt_registration == mem_type:
+            self.interrupt_registration = None
+            raise KeyboardInterrupt("injected setup interruption")
         if (
             self.fail_register_size is not None
             and mem_type == "DRAM"
@@ -102,6 +109,8 @@ class _Agent:
         return _Registration(descriptors, mem_type)
 
     def deregister_memory(self, registration) -> None:
+        if self.fail_object_deregister and registration.memory_type == "OBJ":
+            raise RuntimeError("injected object registration cleanup failure")
         if (
             self.fail_deregister_size is not None
             and registration.memory_type == "DRAM"
@@ -116,6 +125,16 @@ class _Agent:
         return handle
 
     def release_dlist_handle(self, handle) -> None:
+        descriptors = self.dlists[handle]
+        object_list = bool(descriptors and len(descriptors[0]) == 4)
+        metadata_list = bool(descriptors and descriptors[0][1] == obj._MANIFEST.size)
+        if (
+            self.fail_dlist_type == "object"
+            and object_list
+            or self.fail_dlist_type == "manifest"
+            and metadata_list
+        ):
+            raise RuntimeError("injected descriptor cleanup failure")
         self.dlists.pop(handle, None)
 
     def query_memory(self, descriptors, *_args):
@@ -139,7 +158,12 @@ class _Agent:
             return "ERR"
         operation, local, local_indices, objects, object_indices = self.transfers[handle]
         keys = []
-        for local_index, object_index in zip(local_indices, object_indices, strict=True):
+        for index, (local_index, object_index) in enumerate(
+            zip(local_indices, object_indices, strict=True)
+        ):
+            if operation == "WRITE" and self.fail_write_after == index:
+                self.fail_write_after = None
+                return "ERR"
             local_desc = local[local_index]
             object_desc = objects[object_index]
             address, size, _device = local_desc[:3]
@@ -339,7 +363,9 @@ def test_obj_manifest_memory_is_quarantined_if_deregister_fails(monkeypatch) -> 
     )
     assert all(buffer.active == 0 for buffer in host.buffers)
     agent.fail_deregister_size = None
-    manager.shutdown()
+    with pytest.raises(ExceptionGroup, match="terminal cleanup") as error:
+        manager.shutdown()
+    assert any("registration cleanup failure" in str(item) for item in error.value.exceptions)
 
 
 def test_obj_manifest_start_failure_completes_job_and_quarantines_memory(monkeypatch) -> None:
@@ -482,3 +508,80 @@ def test_obj_equal_size_layouts_cannot_read_each_others_fragments(monkeypatch):
     assert list(second._lookup_manager.batch_lookup([key], ReqContext(req_id="lookup"))) == [False]
     first.shutdown()
     second.shutdown()
+
+
+@pytest.mark.parametrize(
+    "operation,stage", [("store", "initial"), ("load", "initial"), ("store", "next")]
+)
+def test_obj_setup_baseexception_completes_phase_less_jobs_once(operation, stage, monkeypatch):
+    host = _HostPool([b"page0001", b"page0002"])
+    agent = _Agent()
+    manager = _manager(monkeypatch, host, agent)
+    key = OffloadKey(b"interrupted")
+    if stage == "next":
+        manager.submit_store(_job(8, key))
+        agent.interrupt_registration = "DRAM"
+        with pytest.raises(KeyboardInterrupt, match="setup interruption"):
+            list(manager.get_finished_jobs())
+    else:
+        agent.interrupt_registration = "OBJ" if operation == "store" else "DRAM"
+        with pytest.raises(KeyboardInterrupt, match="setup interruption"):
+            getattr(manager, f"submit_{operation}")(_job(8, key))
+    assert manager._transfers == {}
+    result = list(manager.get_finished_jobs())
+    assert [(item.job_id, item.success) for item in result] == [(8, False)]
+    assert all(page.active == 0 for page in host.buffers)
+    assert list(manager.get_finished_jobs()) == []
+    manager.shutdown()
+
+
+@pytest.mark.parametrize("cleanup", ["object-dlist", "object-registration", "manifest-dlist"])
+def test_obj_every_terminal_cleanup_failure_is_surfaced_and_quarantined(cleanup, monkeypatch):
+    host = _HostPool([b"page0001", b"page0002"])
+    agent = _Agent()
+    manager = _manager(monkeypatch, host, agent)
+    before = len(obj._QUARANTINED_NIXL_RESOURCES)
+    manager.submit_store(_job(9, OffloadKey(b"cleanup-each-stage")))
+    if cleanup == "manifest-dlist":
+        assert list(manager.get_finished_jobs()) == []
+        agent.fail_dlist_type = "manifest"
+    elif cleanup == "object-dlist":
+        agent.fail_dlist_type = "object"
+    else:
+        agent.fail_object_deregister = True
+    result = []
+    for _ in range(3):
+        result.extend(manager.get_finished_jobs())
+    assert len(result) == 1
+    assert all(page.active == 0 for page in host.buffers)
+    assert len(obj._QUARANTINED_NIXL_RESOURCES) > before
+    with pytest.raises(ExceptionGroup, match="terminal cleanup") as error:
+        manager.shutdown()
+    assert any("cleanup failure" in str(item) for item in error.value.exceptions)
+
+
+def test_failed_obj_overwrite_preserves_previous_manifest_and_generation(monkeypatch):
+    host = _HostPool([b"page0001", b"page0002"])
+    agent = _Agent()
+    manager = _manager(monkeypatch, host, agent)
+    key = OffloadKey(b"overwrite")
+    manager.submit_store(_job(10, key))
+    assert list(manager.get_finished_jobs()) == []
+    assert list(manager.get_finished_jobs())[0].success
+    previous = dict(agent.objects)
+    manifest = manager._manifest_key(key)
+    host.buffers[0].data[:] = b"changed1"
+    host.buffers[1].data[:] = b"changed2"
+    agent.fail_write_after = 1
+    manager.submit_store(_job(11, key))
+    assert not list(manager.get_finished_jobs())[0].success
+    assert agent.objects[manifest] == previous[manifest]
+    assert all(agent.objects[name] == payload for name, payload in previous.items())
+    assert len(agent.objects) == len(previous) + 1  # A failed fresh generation may leave an orphan.
+    host.buffers[0].data[:] = b"00000000"
+    host.buffers[1].data[:] = b"00000000"
+    manager.submit_load(_job(12, key))
+    assert list(manager.get_finished_jobs()) == []
+    assert list(manager.get_finished_jobs())[0].success
+    assert [bytes(page.data) for page in host.buffers] == [b"page0001", b"page0002"]
+    manager.shutdown()

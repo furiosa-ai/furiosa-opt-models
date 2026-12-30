@@ -130,7 +130,7 @@ pub(crate) struct Device {
     context: Mutex<Context>,
     /// The thread that holds `context`.
     holder: Mutex<Option<ThreadId>>,
-    placement: Placement,
+    pub(super) placement: Placement,
 }
 
 impl Device {
@@ -313,6 +313,74 @@ impl Device {
     ) -> PyResult<Submitted> {
         let (sources, hosts) = moved(pairs.iter().map(|(source, host)| (source, host)))?;
         drop(pairs);
+        self.download_views(py, sources, hosts)
+    }
+
+    /// Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
+    /// holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
+    /// count.
+    ///
+    /// Raises:
+    ///     TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
+    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
+    ///     ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
+    ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
+    ///         later failure.
+    fn to_device(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+    ) -> PyResult<Submitted> {
+        let (targets, hosts) = moved(pairs.iter().map(|(host, target)| (target, host)))?;
+        drop(pairs);
+        self.upload_views(py, targets, hosts)
+    }
+
+    /// Copy each `(source, target)` pair on this device as if in turn, without the host; return
+    /// once submitted.
+    ///
+    /// Raises:
+    ///     TypeError: A tensor is not in `device.Dram`.
+    ///     ValueError: A tensor lies on another device, a pair has unequal lengths, or a target
+    ///         overlaps its own source.
+    ///     RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
+    ///         failure.
+    fn copy(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[device.Dram]]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+    ) -> PyResult<Submitted> {
+        let mut items = pairs
+            .iter()
+            .map(|(source, target)| Ok((source.as_device()?.clone(), target.as_device()?.clone())))
+            .collect::<PyResult<Vec<_>>>()?;
+        drop(pairs);
+        if items.is_empty() {
+            return Ok(Submitted::ended());
+        }
+        let copy = self.run(py, |context| {
+            let pairs = items.iter_mut().map(|(source, target)| (&*source, target));
+            models::copy(&mut context.device, pairs)
+        })?;
+        Submitted::new(py, copy)
+    }
+}
+
+impl Device {
+    pub(crate) fn download_views(
+        &self,
+        py: Python<'_>,
+        sources: Vec<models::Tensor>,
+        hosts: Vec<HostView>,
+    ) -> PyResult<Submitted> {
         if hosts.is_empty() {
             return Ok(Submitted::ended());
         }
@@ -357,27 +425,12 @@ impl Device {
         Submitted::on(py, copy, &hosts)
     }
 
-    /// Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
-    /// holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
-    /// count.
-    ///
-    /// Raises:
-    ///     TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
-    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
-    ///     ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
-    ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
-    ///         later failure.
-    fn to_device(
+    pub(crate) fn upload_views(
         &self,
         py: Python<'_>,
-        #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]",
-            imports = ("collections.abc",)
-        ))]
-        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+        mut targets: Vec<models::Tensor>,
+        hosts: Vec<HostView>,
     ) -> PyResult<Submitted> {
-        let (mut targets, hosts) = moved(pairs.iter().map(|(host, target)| (target, host)))?;
-        drop(pairs);
         if hosts.is_empty() {
             return Ok(Submitted::ended());
         }
@@ -399,39 +452,6 @@ impl Device {
             Ok::<_, Error>(models::to_device(device, pairs)?)
         })?;
         Submitted::on(py, copy, &hosts)
-    }
-
-    /// Copy each `(source, target)` pair on this device as if in turn, without the host; return
-    /// once submitted.
-    ///
-    /// Raises:
-    ///     TypeError: A tensor is not in `device.Dram`.
-    ///     ValueError: A tensor lies on another device, a pair has unequal lengths, or a target
-    ///         overlaps its own source.
-    ///     RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
-    ///         failure.
-    fn copy(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[device.Dram]]]",
-            imports = ("collections.abc",)
-        ))]
-        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
-    ) -> PyResult<Submitted> {
-        let mut items = pairs
-            .iter()
-            .map(|(source, target)| Ok((source.as_device()?.clone(), target.as_device()?.clone())))
-            .collect::<PyResult<Vec<_>>>()?;
-        drop(pairs);
-        if items.is_empty() {
-            return Ok(Submitted::ended());
-        }
-        let copy = self.run(py, |context| {
-            let pairs = items.iter_mut().map(|(source, target)| (&*source, target));
-            models::copy(&mut context.device, pairs)
-        })?;
-        Submitted::new(py, copy)
     }
 }
 

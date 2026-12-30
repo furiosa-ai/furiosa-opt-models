@@ -187,8 +187,8 @@ def _registration_backend() -> tuple[FuriosaHiCacheMooncake, _HostPool, _Store]:
     backend._page_format = None
     backend.storage_config = SimpleNamespace(tp_size=1, pp_size=1, attn_cp_size=1)
     host_pool.layout = "page_first"
-    host_pool.storage_layout = PageLayout.of(
-        [SimpleNamespace(spec=engine.decoder.cache.Spec.Paged([0], 2, 8), count=4)], 1
+    host_pool.storage_layout = PageLayout.from_specs(
+        [engine.decoder.cache.Spec.Paged([0], 2, 8)], [4], 1
     )
     host_pool.layer_num = 1
     host_pool.dtype = "bf16"
@@ -215,8 +215,8 @@ def test_registration_keys_distinguish_equal_size_layer_order():
         pool.host_cache.buffer_bytes = 24
         pool.layer_num = 3
         pool.end_layer = 2
-        pool.storage_layout = PageLayout.of(
-            [SimpleNamespace(spec=engine.decoder.cache.Spec.Paged(layers, 2, 8), count=4)], 1
+        pool.storage_layout = PageLayout.from_specs(
+            [engine.decoder.cache.Spec.Paged(layers, 2, 8)], [4], 1
         )
         backend._register_host_pool(pool)
     key = first._keys(["same-model-and-block"])[0]

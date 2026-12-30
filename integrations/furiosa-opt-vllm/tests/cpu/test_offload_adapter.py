@@ -253,11 +253,18 @@ def test_vllm_host_requires_budget_for_every_offload_page(
         assert shutdowns == ["copier"]
 
 
-def test_vllm_tiering_uses_engine_owned_primary_layout(tmp_path) -> None:
+def test_vllm_tiering_uses_engine_owned_primary_layout(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+
+    from vllm.v1.kv_offload.base import OffloadKey, ReqContext
     from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 
     from furiosa_opt_vllm.decoder.cache.offload.spec import _PinnedPrimaryTier
     from furiosa_opt_vllm.decoder.cache.offload.storage import FuriosaFileSystemTierManager
+
+    monkeypatch.setattr(
+        worker.host_pool, "get", lambda _engine: SimpleNamespace(layout_fingerprint="a")
+    )
 
     config = SimpleNamespace(
         canonical_layout=False,
@@ -295,6 +302,8 @@ def test_vllm_tiering_uses_engine_owned_primary_layout(tmp_path) -> None:
             view,
             "fs",
             root_dir=str(tmp_path),
+            n_read_threads=1,
+            n_write_threads=1,
         )
         manager = TieringOffloadingManager(primary, [storage])
 
@@ -302,6 +311,23 @@ def test_vllm_tiering_uses_engine_owned_primary_layout(tmp_path) -> None:
         assert storage._primary_kv_view is view
         assert storage.block_size_bytes == 4096
         assert storage._file_io._use_direct is storage._use_o_direct
+        key = OffloadKey(b"same-cache-block" + bytes(4))
+        old_path = Path(storage.file_mapper.get_file_name(key))
+        old_path.parent.mkdir(parents=True)
+        old_path.write_bytes(b"other-layout")
+        monkeypatch.setattr(
+            worker.host_pool, "get", lambda _engine: SimpleNamespace(layout_fingerprint="b")
+        )
+        second = FuriosaFileSystemTierManager(
+            spec, view, "fs", root_dir=str(tmp_path), n_read_threads=1, n_write_threads=1
+        )
+        try:
+            assert second.file_mapper.get_file_name(key) != str(old_path)
+            assert list(
+                second._lookup_manager.batch_lookup([key], ReqContext(req_id="lookup"))
+            ) == [False]
+        finally:
+            second.shutdown()
     finally:
         if storage is not None:
             storage.shutdown()

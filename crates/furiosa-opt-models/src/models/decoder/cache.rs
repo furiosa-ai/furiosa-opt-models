@@ -15,6 +15,8 @@ use furiosa_opt_std::prelude::Device;
 use std::any::Any;
 use std::fmt;
 
+pub mod transfer;
+
 /// The bytes of a layer that a device table's I32 byte offsets reach.
 const REACH: usize = 1 << 31;
 

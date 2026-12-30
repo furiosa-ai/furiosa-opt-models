@@ -1170,6 +1170,9 @@ def test_nixl_uses_page_descriptors_and_holds_leases_to_completion(monkeypatch) 
         def buffer(self, index):
             return Buffer()
 
+        def page_buffers(self, indices):
+            return [self.buffer(index) for index in indices]
+
     host = Host.__new__(Host)
     host.layout = "page_first"
     host.page_size = 4
@@ -1296,13 +1299,12 @@ def test_hf3fs_uses_native_factory_and_keeps_flat_page_keys(monkeypatch) -> None
 
         def buffer(self, page):
             self.access_order.append(page)
-            return self
-
-        @property
-        def tensor(self):
-            return torch.frombuffer(
-                backing[self.access_order[-1] * self.page_size], dtype=torch.uint8
+            return SimpleNamespace(
+                tensor=torch.frombuffer(backing[page * self.page_size], dtype=torch.uint8)
             )
+
+        def page_buffers(self, indices):
+            return [self.buffer(index) for index in indices]
 
         def _page_index(self, offset):
             return offset // self.page_size
@@ -1392,6 +1394,9 @@ def test_umbp_pointer_batch_holds_engine_page_access_until_completion() -> None:
 
         def buffer(self, index):
             return Buffer(self.state)
+
+        def page_buffers(self, indices):
+            return [self.buffer(index) for index in indices]
 
         def regions(self):
             return [(0x1000, 16), (0x2000, 16)]

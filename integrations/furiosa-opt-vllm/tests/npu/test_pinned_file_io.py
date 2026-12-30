@@ -111,3 +111,67 @@ def test_storage_pages_round_trip_multiple_native_cache_structures() -> None:
                 assert bytes(page) == expected
         finally:
             copies.shutdown()
+
+
+@pytest.mark.feature("KV cache offloading")
+def test_native_page_routes_preserve_asymmetric_chip_layer_and_page_order() -> None:
+    from integrations.conftest import Device
+
+    import furiosa_opt_models as engine
+    from furiosa_opt_models.cache_transfer import PageCopies, PagePool
+
+    if len(Device.installed()) < 2:
+        pytest.skip("asymmetric chip-order contract needs two RNGD chips")
+    with Device.open(2) as lease:
+        device = engine.Device(engine.Placement(lease.chips, range(8)))
+        caches = [
+            engine.decoder.Cache(engine.decoder.cache.Spec.Paged([3, 0], 1, 16), device, 4),
+            engine.decoder.Cache(engine.decoder.cache.Spec.Recurrent([2], 16), device, 5),
+        ]
+        copies = PageCopies(caches, device)
+        with pytest.raises(ValueError, match="distinct cache objects"):
+            PageCopies([caches[0], caches[0]], device)
+        host = PagePool(copies.layout.buffer_bytes, 4)
+        routes = [(2, [(1, 4), (0, 3)]), (0, [(0, 1), (1, 2)])]
+        expected = {}
+        try:
+            for page_index, groups in routes:
+                with host.buffer(page_index).access() as page:
+                    for group, entry in groups:
+                        for layer, (start, size) in zip(
+                            caches[group].spec.layers,
+                            copies.layout.layer_ranges[group],
+                            strict=True,
+                        ):
+                            value = bytes(
+                                (page_index * 67 + layer * 19 + chip * 41 + byte) % 251
+                                for chip in range(2)
+                                for byte in range(16)
+                            )
+                            page[start : start + size] = value
+                            expected[group, layer, entry] = value
+            copies.copy_in(routes, host, coalesce=True).wait()
+            # Read each device entry independently: a symmetric round trip could hide a
+            # swapped chip/layer order in both the upload and download planner.
+            witness = PagePool(32, 1)
+            for (group, layer, entry), value in expected.items():
+                tensor = caches[group].layer(layer)
+                assert tensor is not None
+                device.to_host([(tensor[entry : entry + 1], witness.buffer(0).tensor)]).wait()
+                with witness.buffer(0).access() as actual:
+                    assert bytes(actual) == value
+            restore = [(1, [(1, 2), (0, 1)]), (3, [(0, 3), (1, 4)])]
+            copies.copy_out(restore, host).wait()
+            for page_index, groups in restore:
+                with host.buffer(page_index).access() as page:
+                    for group, entry in groups:
+                        for layer, (start, size) in zip(
+                            caches[group].spec.layers,
+                            copies.layout.layer_ranges[group],
+                            strict=True,
+                        ):
+                            assert (
+                                bytes(page[start : start + size]) == expected[group, layer, entry]
+                            )
+        finally:
+            copies.shutdown()

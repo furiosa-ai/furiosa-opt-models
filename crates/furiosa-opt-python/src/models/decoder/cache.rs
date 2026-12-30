@@ -20,6 +20,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Window>()?;
     module.add_class::<Table>()?;
     module.add_class::<Cache>()?;
+    crate::tensor::pages::register(module)?;
     Ok(())
 }
 
@@ -224,7 +225,7 @@ impl Window {
 /// framework assigns the entries to sequences.
 #[gen_stub_pyclass]
 #[pyclass(module = "furiosa_opt_models.decoder.cache")]
-pub(crate) struct Cache(pub(super) cache::Cache);
+pub(crate) struct Cache(pub(crate) cache::Cache);
 
 #[gen_stub_pymethods]
 #[pymethods]
