@@ -59,10 +59,17 @@ def main() -> None:
     rows = []
     for framework in arguments.framework or ("vllm", "sglang"):
         path = ROOT / f"integrations/furiosa-opt-{framework}/pyproject.toml"
-        requirement = tomllib.loads(path.read_text())["project"]["requires-python"]
+        project = tomllib.loads(path.read_text())["project"]
+        versions = python_versions(project["requires-python"])
+        optional_dependencies = project.get("optional-dependencies", {})
+        runtime_profiles = ["base", *sorted(set(optional_dependencies) - {"test"})]
         rows.extend(
-            {"framework": framework, "python": version} for version in python_versions(requirement)
+            {"framework": framework, "python": version, "profile": profile}
+            for profile in [*runtime_profiles, "deployment"]
+            for version in versions
         )
+        if "test" in optional_dependencies and "3.11" in versions:
+            rows.append({"framework": framework, "python": "3.11", "profile": "test"})
     print(json.dumps({"include": rows}, separators=(",", ":")))
 
 

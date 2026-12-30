@@ -93,7 +93,7 @@ def check_wheels(products: Path) -> None:
         print(f"{wheel_files[0]} leaves {framework} to the documented {profile['profile']} profile")
 
 
-def check_environment(framework: str) -> None:
+def check_environment(framework: str, *, product_profile: bool) -> None:
     project_data = manifests()
     if framework not in project_data:
         raise SystemExit(f"unsupported framework environment: {framework}")
@@ -104,11 +104,12 @@ def check_environment(framework: str) -> None:
     }
     forbidden = sorted(name for name in installed if is_vendor_runtime(name))
     if forbidden:
-        raise SystemExit(f"framework test environment contains vendor runtimes: {forbidden}")
+        scope = "plugin runtime profile" if product_profile else "framework test environment"
+        raise SystemExit(f"{scope} contains vendor runtimes: {forbidden}")
 
     torch = installed.get("torch")
     if torch is None:
-        raise SystemExit("framework test environment has no PyTorch installation")
+        raise SystemExit("profile has no PyTorch installation")
     torch_version = Version(torch.version)
     if torch_version.public != "2.13.0" or torch_version.local != "cpu":
         raise SystemExit(f"expected CPU PyTorch 2.13.0+cpu, found {torch.version}")
@@ -130,13 +131,14 @@ def check_environment(framework: str) -> None:
         raise SystemExit("CPU PyTorch SLEEF license differs from the reviewed BSL-1.0 text")
 
     config = project_data[framework]["tool"]["furiosa-opt"]["framework"]
-    distribution = installed.get(framework)
-    if distribution is None or distribution.version != config["version"]:
-        found = None if distribution is None else distribution.version
-        raise SystemExit(
-            f"expected {framework} {config['version']} from its {config['profile']} profile; "
-            f"found {found}"
-        )
+    if not product_profile:
+        distribution = installed.get(framework)
+        if distribution is None or distribution.version != config["version"]:
+            found = None if distribution is None else distribution.version
+            raise SystemExit(
+                f"expected {framework} {config['version']} from its {config['profile']} profile; "
+                f"found {found}"
+            )
     xgrammar = installed.get("xgrammar")
     if framework == "sglang" and (xgrammar is None or xgrammar.version != "0.2.7"):
         raise SystemExit("SGLang plugin environment must include xgrammar==0.2.7")
@@ -152,21 +154,28 @@ def check_environment(framework: str) -> None:
         )
     plugin_name = canonicalize_name(project_data[framework]["project"]["name"])
     if plugin_name not in installed:
-        raise SystemExit(f"{plugin_name} is missing in the {framework} environment")
-    print(f"{framework} environment uses CPU PyTorch and no CUDA/NVIDIA/Intel runtime")
+        raise SystemExit(f"{plugin_name} is missing in the {framework} profile")
+    if product_profile:
+        print(f"{framework} plugin runtime profile uses CPU PyTorch and no vendor runtime")
+    else:
+        print(f"{framework} integration profile uses CPU PyTorch and no vendor runtime")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("products", nargs="?", type=Path)
-    parser.add_argument("--environment", choices=("vllm", "sglang"))
+    environments = parser.add_mutually_exclusive_group()
+    environments.add_argument("--environment", choices=("vllm", "sglang"))
+    environments.add_argument("--product-environment", choices=("vllm", "sglang"))
     args = parser.parse_args()
     if args.products is not None:
         check_wheels(args.products)
     if args.environment is not None:
-        check_environment(args.environment)
-    if args.products is None and args.environment is None:
-        parser.error("provide a wheel directory or --environment")
+        check_environment(args.environment, product_profile=False)
+    if args.product_environment is not None:
+        check_environment(args.product_environment, product_profile=True)
+    if args.products is None and args.environment is None and args.product_environment is None:
+        parser.error("provide a wheel directory or an environment profile")
     return 0
 
 

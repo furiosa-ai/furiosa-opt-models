@@ -248,19 +248,20 @@ jobs:
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
 
-      - name: Install and audit ${{ matrix.framework }} Python ${{ matrix.python }} profile
+      - name: Install and audit ${{ matrix.framework }} ${{ matrix.profile }} Python ${{ matrix.python }} profile
         uses: ./.github/actions/setup/python-suite
         timeout-minutes: 170
         with:
           framework: ${{ matrix.framework }}
           suite: license
           python-version: ${{ matrix.python }}
+          license-profile: ${{ matrix.profile }}
 
       - name: Verify dependency report and notices archive
         if: always()
         env:
-          AUDIT_DIR: ${{ runner.temp }}/python-license-audit/${{ matrix.framework }}-py${{ matrix.python }}
-          EXPECTED_PROFILE: ${{ matrix.framework }}-cpython-${{ matrix.python }}-linux-x86_64
+          AUDIT_DIR: ${{ runner.temp }}/python-license-audit/${{ matrix.framework }}-${{ matrix.profile }}-py${{ matrix.python }}
+          EXPECTED_PROFILE: ${{ matrix.framework }}-${{ matrix.profile }}-cpython-${{ matrix.python }}-linux-x86_64
         run: |
           python3 - "$AUDIT_DIR" "$EXPECTED_PROFILE" <<'PY'
           import hashlib
@@ -360,8 +361,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: python-license-${{ matrix.framework }}-py${{ matrix.python }}
-          path: ${{ runner.temp }}/python-license-audit/${{ matrix.framework }}-py${{ matrix.python }}/
+          name: python-license-${{ matrix.framework }}-${{ matrix.profile }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/python-license-audit/${{ matrix.framework }}-${{ matrix.profile }}-py${{ matrix.python }}/
           if-no-files-found: error
           compression-level: 6
           retention-days: 90

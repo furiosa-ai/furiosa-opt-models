@@ -48,13 +48,17 @@ Run the install commands of the next sections from the repository root.
 
 <!-- --8<-- [start:vllm] -->
 ```bash
+uv pip install --torch-backend cpu \
+  "cmake>=3.26.1" ninja "packaging>=24.2" "setuptools>=77,<81" \
+  "setuptools-scm>=8.0" "setuptools-rust>=1.9.0" "torch==2.13.0" wheel jinja2
 VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE={{ vllm_version }} \
-  uv pip install --torch-backend cpu --no-binary vllm "vllm=={{ vllm_version }}"
+  uv pip install --torch-backend cpu --no-build-isolation --no-binary vllm \
+    "vllm=={{ vllm_version }}"
 CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furiosa-opt-vllm
 ```
 <!-- --8<-- [end:vllm] -->
 
-The source build uses vLLM's `empty` target, which installs its framework code without the CPU backend dependency set that includes Intel OpenMP. `--torch-backend cpu` installs CPU PyTorch for framework-side tensors; the plugin package does not declare vLLM, so its installation cannot replace this build with another framework wheel. Installation registers the platform plugin with vLLM.
+The source build uses vLLM's `empty` target. Its dynamic requirements select the common profile rather than CPU or CUDA backend dependencies; the build runs in the target environment so `VLLM_TARGET_DEVICE=empty` and CPU PyTorch govern that selection. This avoids Intel OpenMP and NVIDIA runtime packages. The plugin package does not declare vLLM, so its installation cannot replace this separately built framework. Installation registers the platform plugin with vLLM.
 The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, installs vLLM-Omni for [diffusion serving](../serving/diffusion.md).
 
 ### SGLang
@@ -63,12 +67,13 @@ The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, installs vLLM-Omni fo
 ```bash
 git clone --depth 1 --branch v{{ sglang_version }} https://github.com/sgl-project/sglang.git /tmp/sglang
 cp /tmp/sglang/python/pyproject_other.toml /tmp/sglang/python/pyproject.toml
-uv pip install --torch-backend cpu -e "/tmp/sglang/python[srt_empty]"
+rustup toolchain install 1.92.0
+RUSTUP_TOOLCHAIN=1.92.0 uv pip install --torch-backend cpu -e "/tmp/sglang/python[srt_empty]"
 CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furiosa-opt-sglang
 ```
 <!-- --8<-- [end:sglang] -->
 
-SGLang's upstream `srt_empty` profile omits CUDA runtime dependencies and `xgrammar`; it follows the device-agnostic profile used for out-of-tree plugins such as [SGLang TorchTPU](https://github.com/sgl-project/sglang-torchtpu). The Furiosa plugin adds CPU PyTorch, `compressed-tensors`, and XGrammar as base dependencies. XGrammar is present in the default installation for the required structured-output implementation, but this plugin currently refuses structured-output options and sets the grammar backend to `none`; the feature remains unsupported. The plugin package does not declare SGLang, so its installation cannot replace the separately installed framework profile. Installation registers the platform and worker through SGLang's plugin entry points; furiosa-opt-models owns RNGD execution and memory.
+The `srt_empty` source profile compiles a native SGLang extension, so this install requires Cargo from Rust 1.92.0. The profile omits CUDA runtime dependencies and `xgrammar`; it follows the device-agnostic profile used for out-of-tree plugins such as [SGLang TorchTPU](https://github.com/sgl-project/sglang-torchtpu). The Furiosa plugin adds CPU PyTorch, `compressed-tensors`, and XGrammar as base dependencies. XGrammar is present in the default installation for the required structured-output implementation, but this plugin currently refuses structured-output options and leaves the grammar backend at SGLang's default; the feature remains unsupported. The plugin package does not declare SGLang, so its installation cannot replace the separately installed framework profile. Installation registers the platform and worker through SGLang's plugin entry points; furiosa-opt-models owns RNGD execution and memory.
 
 Both plugins use the CPU PyTorch 2.13.0 wheel selected by `--torch-backend cpu`. Its wheel metadata has no CUDA or NVIDIA runtime dependencies. The wheel includes the BSL-1.0 license for SLEEF; its complete license file stays in the PyTorch wheel and must be preserved if that wheel is redistributed.
 The `diffusion` extra installs SGLang's native [diffusion serving](../serving/diffusion.md) APIs:
