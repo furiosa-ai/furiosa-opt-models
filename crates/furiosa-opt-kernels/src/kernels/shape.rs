@@ -31,17 +31,7 @@ where
     DS: M,
     DE: M,
 {
-    const {
-        assert!(
-            SX::SIZE == DX::SIZE
-                && SC::SIZE == DC::SIZE
-                && SS::SIZE == DS::SIZE
-                && SE::SIZE == DE::SIZE,
-            "DM Reshape must preserve chip, cluster, slice, and element counts"
-        );
-    }
-    // SAFETY: chip, cluster, slice, and element sizes match; storage layout is unchanged.
-    unsafe { input.reshape() }
+    input.relabel()
 }
 
 /// The same HBM cells under other axis names.
@@ -49,8 +39,7 @@ pub fn reshape_owned<D: Scalar, Chips: M, Input: M, Output: M>(
     _: &mut Device,
     input: HbmTensor<D, Chips, Input>,
 ) -> HbmTensor<D, Chips, Output> {
-    // SAFETY: only contiguous element coordinates change; reshape checks the size.
-    unsafe { input.reshape() }
+    input.relabel()
 }
 
 /// A copy of `input` under other axis names.
@@ -59,13 +48,9 @@ pub fn reshape<D: MaterializableScalar, Chip: M, Input: M, Output: M>(
     input: &HbmTensor<D, Chip, Input>,
 ) -> HbmTensor<D, Chip, Output> {
     let mut output = HbmTensor::new();
-    // SAFETY: contiguous coordinates change without changing size or chip placement.
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
-        (
-            unsafe { input.view().reshape::<Chip, Output>() },
-            output.view_mut(),
-        ),
+        (input.view().relabel::<Chip, Output>(), output.view_mut()),
     );
     output
 }
