@@ -135,7 +135,7 @@ Pure device computation, with no checkpoint, host staging, serving or Python dep
   - `primitives` holds the seven atomic operations (`contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`), with `Fill`, `upload` and `Sink`. They are the only code that runs a pass of a Tensor Unit.
   - `kernels` holds the tiled device programs over the primitives, with no raw device unit.
   - `functional` re-exports those kernels under their `torch.nn.functional` names, with no register, transport or `unsafe`.
-  - `modules` mirrors `torch.nn.Module`, and names no `crate::kernels`.
+  - `modules` mirrors `torch.nn.Module`, and its shipped code names no `crate::kernels` (inline tests may).
   - `models` holds the sized models: one `<model_kind>/<model_type>/` each, with its `mod.rs` and `schedule.rs`.
 - **`Module<Args>` is the only public device trait.** Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chips and PEs it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **Execution order is apart from the model tree.** A model runs as a `Sequential` walk of its tree or as a `Scheduled` flat program from its own `schedule.rs`, and `registry/` picks the form ([Execution order](../develop/compose.md#execution-order)).

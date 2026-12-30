@@ -35,7 +35,7 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 | `primitives` | The seven atomic operations (`contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`), with `Fill`, `upload` and `Sink`; the only code that runs a pass of a Tensor Unit |
 | `kernels` | Tiled device programs over the primitives, with no raw device unit |
 | `functional` | The `torch.nn.functional` names of `kernels`: re-exports only, with no register, transport or `unsafe` |
-| `modules` | `torch.nn.Module` mirrors that several models compose: no `crate::kernels`, no model constants |
+| `modules` | `torch.nn.Module` mirrors that several models compose: no `crate::kernels` in shipped code, no model constants |
 | `models` | Sized models |
 
 ### Where the file goes
