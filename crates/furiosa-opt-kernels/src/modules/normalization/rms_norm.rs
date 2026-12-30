@@ -295,6 +295,12 @@ where
 {
     type Output = HbmTensor<bf16, Chips, m![R, Width]>;
 
+    // The rows' chip mapping decides how many chips a launch of the norm runs on.
+    const TOPOLOGY: Topology = Topology {
+        chips: Chips::SIZE as u8,
+        pes: 8,
+    };
+
     fn forward(
         &self,
         device: &mut Device,
