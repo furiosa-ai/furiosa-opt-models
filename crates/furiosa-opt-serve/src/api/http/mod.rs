@@ -6,4 +6,4 @@ mod server;
 pub(crate) use routes::{
     default_max_tokens, no_cache_response, parse_json, relay_generation_stream,
 };
-use routes::{encode_media, health, model_control, native_generate, ready};
+use routes::{encode, health, model_control, native_generate, ready};

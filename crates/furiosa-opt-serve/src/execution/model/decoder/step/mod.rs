@@ -18,7 +18,7 @@ use furiosa_opt_std::prelude::Device;
 use prepare::{reserve_cache, upload_requests, validate_batch};
 use std::time::Instant;
 
-/// A completed local decoder call whose KV leases have not advanced yet.
+/// Accepted decoder work retaining its inputs and KV leases until completion.
 pub(crate) struct PendingDecoderStep {
     batch: DecoderBatch,
     plan: prepare::StepPlan,

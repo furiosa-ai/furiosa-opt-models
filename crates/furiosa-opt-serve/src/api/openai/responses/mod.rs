@@ -12,11 +12,13 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ChatToolParser, OpenAiSamplingOptions, RequestedToolChoice, StopParam, ToolResponseContext,
     collect::{CollectedGeneration, collect_generations},
-    input::{chat_tools, requested_tool_choice},
-    parse_request_id, unix_seconds,
+    generation::{
+        OpenAiSamplingOptions, RequestedToolChoice, StopParam, ToolResponseContext,
+        parse_request_id, unix_seconds,
+    },
 };
+use crate::config::ChatToolParser;
 use crate::{
     ServeError,
     request::{GenerateInput, RequestMetadata, ServiceRequest},
@@ -84,7 +86,7 @@ struct ResponseSettings {
 }
 
 impl ResponsesRequest {
-    async fn into_generation(
+    fn into_generation(
         self,
         parser: Option<ChatToolParser>,
     ) -> Result<(ServiceRequest<GenerateInput>, ResponseSettings), ServeError> {
@@ -110,7 +112,7 @@ impl ResponsesRequest {
             ));
         }
         let tool_values = self.tools.unwrap_or_default();
-        let tools = chat_tools(Some(input::function_tools(&tool_values)?))?;
+        let tools = input::function_tools(&tool_values)?;
         let tool_choice = match self.tool_choice.as_ref() {
             None => "auto",
             Some(Value::String(choice)) if matches!(choice.as_str(), "none" | "auto") => choice,
@@ -121,7 +123,11 @@ impl ResponsesRequest {
             }
         }
         .to_owned();
-        let choice = requested_tool_choice(Some(&json!(tool_choice)), &tools)?;
+        let choice = if tool_choice == "none" || tools.is_empty() {
+            RequestedToolChoice::None
+        } else {
+            RequestedToolChoice::Auto
+        };
         let parallel_tool_calls = self.parallel_tool_calls.unwrap_or(true);
         let tool_context = if !tools.is_empty() && choice != RequestedToolChoice::None {
             Some(ToolResponseContext {
@@ -203,13 +209,10 @@ impl ResponsesRequest {
         sampling.chat_template_kwargs = self.chat_template_kwargs.unwrap_or_default();
         sampling.validate()?;
         let messages = input::messages(self.input, self.instructions.as_deref())?;
-        let prompt = super::input::prompt(
+        let prompt = super::input::conversation_prompt(
             messages,
             tool_context.as_ref().map(|context| context.tools.clone()),
-            0,
-            None,
-        )
-        .await?;
+        )?;
         let max_output_tokens = self
             .max_output_tokens
             .unwrap_or_else(crate::api::http::default_max_tokens);
@@ -240,7 +243,7 @@ impl ResponsesRequest {
     }
 }
 
-pub(crate) async fn create_response(
+pub(crate) async fn responses(
     State(engine): State<ServeEngine>,
     request: Result<Json<ResponsesRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
@@ -256,7 +259,7 @@ pub(crate) async fn create_response(
     if !thinking_disabled && engine.reasoning_parser(&wire.model)?.is_some() {
         return Err(ServeError::Unsupported("Responses reasoning profiles require reasoning-token usage that the generation API does not expose; use Chat Completions".into()));
     }
-    let (request, settings) = wire.into_generation(parser).await?;
+    let (request, settings) = wire.into_generation(parser)?;
     let created = unix_seconds();
     let cancel = CancellationToken::new();
     // Cancellation also covers an interrupted admission future, before a stream is returned.
@@ -374,8 +377,8 @@ impl ResponseSettings {
         response.status = status;
         response.incomplete_details =
             (status == "incomplete").then(|| json!({"reason": "max_output_tokens"}));
-        let choice = super::collect::assistant_choice(choice, self.tool_context.as_ref())?;
-        if let Some(text) = choice.message.content {
+        let choice = super::collect::parse_assistant(choice, self.tool_context.as_ref())?;
+        if let Some(text) = choice.content {
             response.output.push(json!(OutputMessage {
                 id: format!("msg_{}", generated.id.as_str()),
                 kind: "message",
@@ -384,7 +387,7 @@ impl ResponseSettings {
                 content: vec![json!({"type": "output_text", "text": text, "annotations": []})],
             }));
         }
-        for call in choice.message.tool_calls {
+        for call in choice.tool_calls {
             response.output.push(
                 json!({"id":format!("fc_{}",call.id),"type":"function_call","status":status,
                 "call_id":call.id,"name":call.function.name,"arguments":call.function.arguments}),

@@ -807,7 +807,7 @@ impl GenerateInput {
 
 /// Parsed greedy-generation options and stopping controls; the service owns choice fan-out.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SamplingConfig {
     #[serde(flatten)]
     pub sampler: SamplingOptions,

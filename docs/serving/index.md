@@ -299,11 +299,11 @@ The override replaces the checkpoint's whole `rope_parameters`, so it repeats `r
 A checkpoint whose own config names the scaling serves the same way, without an override; one that keeps its `max_position_embeddings`, as Qwen's model card edits it, serves a longer context under the context length options of [Serve long contexts](#serve-long-contexts).
 furiosa-opt-models turns each rotary pair as Transformers does for the same configuration, and the context the server takes depends on the rope type:
 
-| `rope_type` | Not supported | Context | Also set |
-| --- | --- | --- | --- |
-| `linear` | Not supported | `factor` x `max_position_embeddings` | |
-| `yarn` | Not supported | `max_position_embeddings` | `max_position_embeddings` and `original_max_position_embeddings` |
-| `llama3` | Not supported | `max_position_embeddings` | as the checkpoint writes it |
+| `rope_type` | Context | Also set |
+| --- | --- | --- |
+| `linear` | `factor` x `max_position_embeddings` | |
+| `yarn` | `max_position_embeddings` | `max_position_embeddings` and `original_max_position_embeddings` |
+| `llama3` | `max_position_embeddings` | as the checkpoint writes it |
 
 With SGLang, a `yarn` override without `original_max_position_embeddings` takes `factor` x `max_position_embeddings`, which `--context-length` brings within the compiled window.
 YaRN scales every rotation by its attention factor, the one the parameters give or the one `factor` and `mscale` imply.

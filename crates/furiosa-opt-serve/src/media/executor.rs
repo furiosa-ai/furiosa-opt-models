@@ -62,8 +62,8 @@ struct EncodeCommand {
 }
 
 struct MediaWorkerState {
-    device: Device,
     encoder: Box<Encoder>,
+    device: Device,
 }
 
 impl MediaGroupHandle {

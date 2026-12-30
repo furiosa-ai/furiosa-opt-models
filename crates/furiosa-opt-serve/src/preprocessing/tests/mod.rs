@@ -10,15 +10,12 @@ use crate::{
     checkpoint::CheckpointSnapshot,
     config::InputLimits,
     request::{
-        ChatMessage, ContentPart, GenerateInput, Modality, Prompt, RerankPairTemplate,
-        SamplingConfig,
+        ChatMessage, ContentPart, GenerateInput, Prompt, RerankPairTemplate, SamplingConfig,
     },
 };
 use serde::Deserialize;
 
-use super::{ProcessedMedia, Processor};
-
-mod media_fixture;
+use super::Processor;
 
 const GEMMA4_REPOSITORY: &str = "unsloth/gemma-4-12b-it-NVFP4";
 
@@ -333,65 +330,77 @@ fn qwen3_rerank_pair_matches_transformers() {
 }
 
 #[test]
-fn gemma4_media_spans_preserve_modality_and_frame_order() {
+fn gemma4_encoder_preserves_image_audio_and_video_frame_order() {
+    use super::{Gemma4MediaProcessor, ProcessedMedia};
+    use crate::{EncodeInput, EncodeItem, MediaInput, VideoFrame};
     let inventory: serde_json::Value = serde_json::from_str(INVENTORY).unwrap();
     let checkpoint = inventory["fixtures"]
         .as_array()
         .unwrap()
         .iter()
         .find(|row| row["id"] == GEMMA4_REPOSITORY)
-        .expect("the inventory pins the Gemma4 preprocessing checkpoint");
-    let processor = processor(
+        .unwrap();
+    let snapshot = Published::from_owned(
         GEMMA4_REPOSITORY.to_owned(),
         checkpoint["revision"].as_str().unwrap().to_owned(),
-    );
-    let input = media_fixture::generation_input();
-    let prepared = processor
-        .prepare_generation(&input, &InputLimits::default(), 256)
-        .expect("native processor accepts all pinned media parts");
-    let (token_ids, segments, _) = prepared.into_parts();
-    assert_eq!(
-        segments
-            .iter()
-            .map(|segment| segment.modality())
-            .collect::<Vec<_>>(),
-        [
-            Modality::Image,
-            Modality::Audio,
-            Modality::Video,
-            Modality::Audio,
-            Modality::Video,
-            Modality::Video,
-        ],
-        "each image, audio track, timestamped frame, and MP4 frame has a feature segment"
-    );
-    let video_features = segments
-        .iter()
-        .filter(|segment| segment.modality() == Modality::Video)
-        .map(|segment| match segment.media() {
-            ProcessedMedia::Image { values, .. } => values.as_slice(),
-            ProcessedMedia::Audio { .. } => unreachable!("video uses image features"),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(video_features.len(), 3);
-    assert_eq!(video_features[1].len(), video_features[2].len());
-    let mean = |features: &[f32]| {
-        features.iter().map(|&value| f64::from(value)).sum::<f64>() / features.len() as f64
+    )
+    .tokenizer_snapshot();
+    let snapshot = CheckpointSnapshot::resolve(snapshot, None).unwrap();
+    let encoder = Gemma4MediaProcessor::load(&snapshot).unwrap();
+    let image = MediaInput {
+        bytes: include_bytes!("../../../../../docs/assets/favicon-64.png").to_vec(),
+        mime_type: "image/png".into(),
     };
+    let audio = MediaInput {
+        bytes: include_bytes!("../../../tests/fixtures/gemma4/mono-16khz-pcm16-657-samples.wav")
+            .to_vec(),
+        mime_type: "audio/wav".into(),
+    };
+    let frames = [(1, 32), (2, 224)]
+        .map(|(seconds, brightness)| {
+            let pixels = image::RgbImage::from_pixel(64, 64, image::Rgb([brightness; 3]));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(pixels)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            VideoFrame {
+                timestamp: std::time::Duration::from_secs(seconds),
+                image: MediaInput {
+                    bytes: bytes.into_inner(),
+                    mime_type: "image/png".into(),
+                },
+            }
+        })
+        .to_vec();
+    let input = EncodeInput::new(vec![
+        EncodeItem::Image { input: image },
+        EncodeItem::Audio { input: audio },
+        EncodeItem::Video { frames },
+    ])
+    .unwrap();
+    let output = encoder.process(input, &InputLimits::default()).unwrap();
+    assert_eq!(output.len(), 4);
     assert!(
-        mean(video_features[1]) < mean(video_features[2]),
-        "same-shape MP4 feature rows preserve dark-then-bright frame order"
+        matches!(&output[0], ProcessedMedia::Image { timestamp: None, shape, .. } if shape[0] > 0)
     );
-    for segment in &segments {
-        let atomic = segment.atomic_token_span();
-        let feature = segment.feature_token_span();
-        let rows = match segment.media() {
-            ProcessedMedia::Image { shape, .. } | ProcessedMedia::Audio { shape, .. } => shape[0],
+    assert!(matches!(&output[1], ProcessedMedia::Audio { shape, .. } if shape[0] > 0));
+    for (index, seconds, brightness) in [(2, 1, 32.0), (3, 2, 224.0)] {
+        let ProcessedMedia::Image {
+            timestamp,
+            shape,
+            values,
+            ..
+        } = &output[index]
+        else {
+            panic!("video frames must produce image features");
         };
-        assert!(rows > 0, "processed media has feature rows");
-        assert_eq!(feature.end - feature.start, rows);
-        assert_eq!(feature.start, atomic.start + 1);
-        assert_eq!(feature.end + 1, atomic.end);
-        assert!(atomic.end <= token_ids.len());
+        assert_eq!(*timestamp, Some(std::time::Duration::from_secs(seconds)));
+        assert!(shape[0] > 0);
+        assert!(
+            values
+                .iter()
+                .all(|value| (*value - brightness / 255.0).abs() < 1e-6),
+            "frame payloads must follow their own timestamps"
+        );
     }
 }

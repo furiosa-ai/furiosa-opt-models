@@ -92,7 +92,7 @@ fn completed(reason: FinishReason) -> Arc<Probe> {
 }
 
 async fn call(engine: ServeEngine, body: Value) -> Result<Response, ServeError> {
-    create_response(
+    responses(
         State(engine),
         Ok(Json(serde_json::from_value(body).unwrap())),
     )
@@ -172,7 +172,7 @@ async fn message_history_maps_text_parts_in_order_and_uses_the_shared_default_li
         {"role":"user","content":"Continue"},
     ]);
     let wire: ResponsesRequest = serde_json::from_value(wire).unwrap();
-    let (request, _) = wire.into_generation(None).await.unwrap();
+    let (request, _) = wire.into_generation(None).unwrap();
     let (_, _, input) = request.into_parts();
     assert_eq!(
         input.max_output_tokens(),
@@ -291,6 +291,7 @@ async fn malformed_text_requests_are_rejected_and_inert_defaults_are_accepted() 
         ),
         ("temperature", json!(-1)),
         ("top_p", json!(2)),
+        ("min_p", json!(-0.1)),
     ] {
         let mut wire = request();
         wire[field] = value;

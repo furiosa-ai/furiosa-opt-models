@@ -11,9 +11,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::super::{
-    CompletionUsage,
     collect::{CollectedChoice, CollectedGeneration},
-    finish_reason_name,
+    generation::{CompletionUsage, finish_reason_name},
 };
 use super::{OutputMessage, ResponseSettings};
 use crate::{

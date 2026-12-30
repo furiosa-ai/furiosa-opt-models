@@ -81,6 +81,11 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
         Err(furiosa_opt_serve::ServeError::NotFound(_))
     ));
     let expected = generate(&baseline, PROMPT.to_vec()).await.0;
+    assert_eq!(
+        expected.len(),
+        4,
+        "the greedy baseline must emit the requested token count"
+    );
     baseline.shutdown().await.unwrap();
     drop(baseline);
     config.scheduler.step_token_budget = 4;

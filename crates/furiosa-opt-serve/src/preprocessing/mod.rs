@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs, ops::Range, path::Path, time::Duration};
+use std::{collections::HashSet, fs, path::Path, time::Duration};
 
 use minijinja::{Environment, Error, ErrorKind};
 use sentencepiece_rust::{PieceType, SentencePieceProcessor};
@@ -6,12 +6,10 @@ use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 mod gemma4;
-mod video;
 
 pub(crate) use gemma4::Gemma4MediaProcessor;
 #[cfg(test)]
 use gemma4::Gemma4MediaProfile;
-use gemma4::MediaTokenIds;
 
 use crate::config::InputLimits;
 use crate::{
@@ -19,21 +17,17 @@ use crate::{
     checkpoint::CheckpointSnapshot,
     request::{
         ChatConversationMessage, ChatMessage, ChatToolDefinition, ContentPart, EncodeInput,
-        EncodeItem, GenerateInput, ImageDetail, MediaDigest, MediaInput, Modality, Prompt,
-        RerankPairTemplate,
+        EncodeItem, GenerateInput, Prompt, RerankPairTemplate,
     },
     scheduling::{preflight_encode_input, preflight_generation, preflight_texts},
 };
-use video::decode_h264_mp4;
 
 #[cfg(test)]
 mod tests;
 
-/// Text and model-specific media preprocessing selected from checkpoint metadata.
+/// Text tokenization and chat templates selected from checkpoint metadata.
 pub struct Processor {
     tokenizer: TokenizerBackend,
-    media_processor: Option<Gemma4MediaProcessor>,
-    media_token_ids: Option<MediaTokenIds>,
     chat_template: Option<String>,
     tool_chat_template: Option<String>,
     bos_token: Option<String>,
@@ -73,54 +67,6 @@ impl TokenizerBackend {
                 usize::try_from(id).is_ok_and(|index| index < processor.vocab().len())
             }
         }
-    }
-}
-
-/// Checkpoint-native image, audio, and video-frame preprocessing for a media task.
-
-/// A request after checkpoint tokenization and media preprocessing, before device execution.
-#[derive(Debug)]
-pub struct PreparedPrompt {
-    token_ids: Vec<u32>,
-    media: Vec<PreparedMediaSegment>,
-    media_digest: Option<MediaDigest>,
-}
-
-impl PreparedPrompt {
-    /// Consume prepared input into token IDs, media spans, and cache identity.
-    pub fn into_parts(self) -> (Vec<u32>, Vec<PreparedMediaSegment>, Option<MediaDigest>) {
-        (self.token_ids, self.media, self.media_digest)
-    }
-}
-
-/// Preprocessed feature rows aligned to token positions in one prepared prompt.
-#[derive(Debug)]
-pub struct PreparedMediaSegment {
-    modality: Modality,
-    atomic_token_span: Range<usize>,
-    feature_token_span: Range<usize>,
-    media: ProcessedMedia,
-}
-
-impl PreparedMediaSegment {
-    /// Image, audio, or video-frame modality represented by these feature rows.
-    pub const fn modality(&self) -> Modality {
-        self.modality
-    }
-
-    /// Full marker and feature span. Prefill must not split this model-declared media unit.
-    pub fn atomic_token_span(&self) -> Range<usize> {
-        self.atomic_token_span.clone()
-    }
-
-    /// Placeholder token span replaced by feature rows at the decoder embedding boundary.
-    pub fn feature_token_span(&self) -> Range<usize> {
-        self.feature_token_span.clone()
-    }
-
-    /// Checkpoint-preprocessed host media rows and geometry.
-    pub const fn media(&self) -> &ProcessedMedia {
-        &self.media
     }
 }
 
@@ -168,11 +114,6 @@ impl Processor {
             Value::Null
         };
         let tokenizer = load_tokenizer(checkpoint, &config)?;
-        let media_processor = Gemma4MediaProcessor::load_optional(snapshot)?;
-        let media_token_ids = media_processor
-            .as_ref()
-            .map(|processor| processor.token_ids(&tokenizer))
-            .transpose()?;
         let chat_template = match select_chat_template(config.get("chat_template"))? {
             Some(template) => Some(template),
             None => {
@@ -227,8 +168,6 @@ impl Processor {
         eos_token_ids.dedup();
         Ok(Self {
             tokenizer,
-            media_processor,
-            media_token_ids,
             chat_template,
             tool_chat_template,
             bos_token: special_token(&config, "bos_token"),
@@ -361,7 +300,6 @@ impl Processor {
     }
 
     /// Validate and prepare a full request before a frontend admits it to device work.
-    #[cfg(test)]
     pub fn prepare_prompt(
         &self,
         request: &GenerateInput,

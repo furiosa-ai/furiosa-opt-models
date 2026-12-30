@@ -457,18 +457,8 @@ impl PagedCache {
                     "request page table does not match paged-cache pool count".into(),
                 ));
             }
-            if counts
-                .iter()
-                .zip(&pages.by_pool)
-                .any(|(target, current)| target < &current.len())
-            {
-                cache.release_pages(added.iter().flatten().flatten().copied());
-                return Err(ServeError::InvalidRequest(
-                    "request page targets cannot shrink allocated pools".into(),
-                ));
-            }
             for (pool_index, (&target, current)) in counts.iter().zip(&pages.by_pool).enumerate() {
-                let missing = target - current.len();
+                let missing = target.saturating_sub(current.len());
                 match cache.allocate_with_eviction(pool_index, missing) {
                     Ok(new_pages) => added[request_index][pool_index] = new_pages,
                     Err(error) => {
@@ -624,20 +614,11 @@ impl PagedCacheInner {
                 "request page table does not match paged-cache pool count".into(),
             ));
         }
-        if counts_by_pool
-            .iter()
-            .zip(&pages.by_pool)
-            .any(|(target, current)| target < &current.len())
-        {
-            return Err(ServeError::InvalidRequest(
-                "request page targets cannot shrink allocated pools".into(),
-            ));
-        }
         let mut added_by_pool = vec![Vec::new(); self.pool_count()];
         for (pool_index, (&target, current)) in
             counts_by_pool.iter().zip(&pages.by_pool).enumerate()
         {
-            let missing = target - current.len();
+            let missing = target.saturating_sub(current.len());
             match self.allocate_with_eviction(pool_index, missing) {
                 Ok(added) => added_by_pool[pool_index] = added,
                 Err(error) => {
@@ -731,6 +712,27 @@ impl Drop for PagedCacheInner {
 mod tests {
     use super::*;
     use crate::request::{ContentPart, MediaInput, Prompt};
+
+    #[test]
+    fn smaller_actual_batches_keep_lookahead_reservations_and_prefix_probe_leaves_one_token() {
+        let cache = PagedCache::new(vec![PagedPoolConfig::new(4, 16).unwrap()]).unwrap();
+        let mut first = cache.allocate_for_tokens(13).unwrap();
+        let mut second = cache.allocate_for_tokens(9).unwrap();
+        cache.grow_for_tokens(&mut first, 12).unwrap();
+        cache
+            .grow_batch_for_tokens([(&mut first, 12), (&mut second, 8)])
+            .unwrap();
+        assert_eq!(first.counts_by_pool(), [4]);
+        assert_eq!(second.counts_by_pool(), [3]);
+        let cache = PagedCache::new(vec![PagedPoolConfig::new(2, 4).unwrap()]).unwrap();
+        let namespace = CacheNamespace::new("revision");
+        let pages = cache.allocate_for_tokens(2).unwrap();
+        cache
+            .insert_prompt_prefix(&namespace, &[1, 2], &pages)
+            .unwrap();
+        assert_eq!(cache.probe_prefix(&namespace, &[1, 2, 3]), 2);
+        assert_eq!(cache.probe_prefix(&namespace, &[1, 2]), 0);
+    }
 
     fn media_namespace(bytes: &[u8]) -> CacheNamespace {
         let prompt = Prompt::Media(vec![ContentPart::Image(MediaInput {

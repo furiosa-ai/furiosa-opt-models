@@ -125,11 +125,12 @@ pub(super) async fn native_generate(
     let input = GenerateInput::new(wire.prompt, wire.max_output_tokens, wire.sampling)?;
     let request = ServiceRequest::new(wire.model, input)?
         .with_metadata(crate::RequestMetadata::default().with_adapter(wire.adapter));
+    let cancel_on_drop = cancel.clone().drop_guard();
     let stream = engine.generate(request, cancel.clone()).await?;
-    Ok(stream_response(stream, cancel))
+    Ok(stream_response(stream, cancel_on_drop.disarm()))
 }
 
-pub(super) async fn encode_media(
+pub(super) async fn encode(
     State(engine): State<ServeEngine>,
     request: Result<Json<NativeEncodeRequest>, JsonRejection>,
 ) -> Result<Json<ServiceResponse<EncodeResponse>>, ServeError> {
@@ -258,8 +259,9 @@ pub(crate) fn relay_generation_stream(
         }
     });
 
+    let cancel_on_drop = cancel.drop_guard();
     let events = async_stream::stream! {
-        let _cancel_on_drop = cancel.drop_guard();
+        let _cancel_on_drop = cancel_on_drop;
         while let Some(event) = event_receiver.recv().await {
             yield event;
         }
@@ -284,4 +286,78 @@ pub(super) async fn model_control(
         )
         .await?;
     Ok(axum::Json(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[derive(Default)]
+    struct PendingAdmission {
+        started: tokio::sync::Notify,
+        cancel: std::sync::Mutex<Option<CancellationToken>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::ports::Executor for PendingAdmission {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        async fn shutdown(&self) -> Result<(), ServeError> {
+            Ok(())
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::ports::GenerationExecutor for PendingAdmission {
+        fn context_window(&self) -> usize {
+            1024
+        }
+        async fn generate(
+            &self,
+            _: GenerateInput,
+            _: crate::RequestContext,
+            cancel: CancellationToken,
+        ) -> Result<GenerationStream, ServeError> {
+            *self.cancel.lock().unwrap() = Some(cancel);
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+    #[tokio::test]
+    async fn dropping_native_admission_cancels_the_accepted_request() {
+        let probe = std::sync::Arc::new(PendingAdmission::default());
+        let engine =
+            crate::service::test_support::engine(crate::ServeConfig::default(), probe.clone());
+        let task = tokio::spawn(native_generate(
+            State(engine),
+            Ok(Json(NativeGenerateRequest {
+                model: "transport-fixture".into(),
+                adapter: None,
+                prompt: Prompt::Text("hello".into()),
+                max_output_tokens: 1,
+                sampling: SamplingConfig::default(),
+            })),
+        ));
+        probe.started.notified().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            probe
+                .cancel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_cancelled()
+        );
+    }
+
+    #[test]
+    fn native_sampling_rejects_unknown_fields_and_preserves_flat_controls() {
+        let mut wire = serde_json::json!({"model":"fixture", "prompt":{"type":"text","value":"hello"}, "sampling":{"temperature_typo":1}});
+        assert!(serde_json::from_value::<SamplingConfig>(wire["sampling"].clone()).is_err());
+        wire["sampling"] = serde_json::json!({"temperature":0, "top_p":1, "stop":["end"], "skip_special_tokens":false, "chat_template_kwargs":{"enable_thinking":false}});
+        let sampling: SamplingConfig = serde_json::from_value(wire["sampling"].clone()).unwrap();
+        assert_eq!(sampling.stop, ["end"]);
+        assert!(!sampling.skip_special_tokens);
+        assert_eq!(sampling.sampler.temperature, 0.0);
+    }
 }

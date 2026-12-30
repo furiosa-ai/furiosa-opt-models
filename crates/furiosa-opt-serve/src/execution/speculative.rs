@@ -26,18 +26,39 @@ impl Speculation {
         matches!(self.config, Some(SpeculationConfig::DraftModel { .. }))
     }
     pub(super) fn propose(&self, history: &[u32], count: usize) -> Vec<u32> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut comparison_budget = 65_536usize;
         match self.config {
             Some(SpeculationConfig::Ngram {
                 min_ngram,
                 max_ngram,
                 ..
-            }) => continuation(history, history, min_ngram, max_ngram, count),
+            }) => continuation(
+                history,
+                history,
+                min_ngram,
+                max_ngram,
+                count,
+                &mut comparison_budget,
+            ),
             Some(SpeculationConfig::Suffix { .. }) => {
                 for width in (1..=history.len()).rev() {
                     for corpus in
                         std::iter::once(history).chain(self.corpus.iter().rev().map(Vec::as_slice))
                     {
-                        let candidate = continuation(history, corpus, width, width, count);
+                        let candidate = continuation(
+                            history,
+                            corpus,
+                            width,
+                            width,
+                            count,
+                            &mut comparison_budget,
+                        );
+                        if comparison_budget == 0 {
+                            return Vec::new();
+                        }
                         if !candidate.is_empty() {
                             return candidate;
                         }
@@ -47,6 +68,9 @@ impl Speculation {
             }
             _ => Vec::new(),
         }
+    }
+    pub(super) fn remembers_history(&self) -> bool {
+        matches!(self.config, Some(SpeculationConfig::Suffix { .. }))
     }
     pub(super) fn remember(&mut self, history: Vec<u32>) {
         let Some(SpeculationConfig::Suffix {
@@ -70,13 +94,25 @@ impl Speculation {
     }
 }
 
-fn continuation(history: &[u32], corpus: &[u32], min: usize, max: usize, count: usize) -> Vec<u32> {
+fn continuation(
+    history: &[u32],
+    corpus: &[u32],
+    min: usize,
+    max: usize,
+    count: usize,
+    comparison_budget: &mut usize,
+) -> Vec<u32> {
     if count == 0 || min > history.len() {
         return Vec::new();
     }
     for width in (min..=max.min(history.len()).min(corpus.len())).rev() {
         let suffix = &history[history.len() - width..];
         for start in 0..corpus.len().saturating_sub(width) {
+            if *comparison_budget < width {
+                *comparison_budget = 0;
+                return Vec::new();
+            }
+            *comparison_budget -= width;
             if &corpus[start..start + width] == suffix {
                 let end = (start + width + count).min(corpus.len());
                 return corpus[start + width..end].to_vec();
@@ -100,6 +136,18 @@ pub(crate) fn accepted(targets: &[i32], drafts: &[u32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adversarial_suffix_search_has_a_bounded_fallback() {
+        let suffix = Speculation::new(Some(SpeculationConfig::Suffix {
+            max_tokens: 3,
+            max_corpus_tokens: 4096,
+        }));
+        let mut history = vec![1; 4095];
+        history.push(2);
+        assert!(suffix.propose(&history, 3).is_empty());
+        assert!(suffix.propose(&history, 0).is_empty());
+    }
+
     #[test]
     fn rejection_keeps_only_verified_prefix_and_bonus() {
         assert_eq!(accepted(&[4, 5, 6], &[4, 5]), 3);

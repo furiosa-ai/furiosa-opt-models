@@ -12,7 +12,6 @@ mod execution;
 mod lifecycle;
 mod media;
 mod metrics;
-mod origins;
 mod placement;
 mod ports;
 mod preprocessing;

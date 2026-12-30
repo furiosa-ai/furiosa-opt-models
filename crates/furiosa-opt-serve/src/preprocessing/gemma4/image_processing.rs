@@ -127,8 +127,7 @@ pub(super) fn process_image_rgb(
             }
         }
     }
-    let cell = profile.patch_size * profile.pooling_kernel;
-    let shape = [positions.len(), cell * cell * 3];
+    let shape = [positions.len(), patch_values];
     Ok(ProcessedMedia::Image {
         values,
         shape,

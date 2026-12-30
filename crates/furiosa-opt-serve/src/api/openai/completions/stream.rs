@@ -15,9 +15,8 @@ use crate::{
     service::GenerationStream,
 };
 
-use super::{
-    ToolResponseContext, chat_id, completion_id, finish_reason_name, input::parse_tool_output,
-};
+use super::super::input::parse_tool_output;
+use super::{ToolResponseContext, chat_id, completion_id, finish_reason_name};
 
 pub(super) trait StreamFormat: Send + 'static {
     fn started(&mut self, id: &RequestId) -> Option<Value>;
@@ -439,7 +438,7 @@ mod lifecycle_tests {
             vec![started, finished, usage.clone(), usage],
         ];
         for events in cases {
-            let collected = super::super::collect::collect_response(
+            let collected = super::super::collect_response(
                 Box::pin(futures_util::stream::iter(
                     events.clone().into_iter().map(Ok),
                 )),

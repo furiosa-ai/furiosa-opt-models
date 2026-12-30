@@ -197,13 +197,8 @@ impl DecoderBatch {
                     ),
                 });
             }
-            if kept_rows(call.keep.clone(), call.token_ids.len()) == usize::MAX {
-                return Err(DecoderBatchBuildError {
-                    calls,
-                    cause: ServeError::InvalidRequest(
-                        "decoder output selection is outside appended rows".into(),
-                    ),
-                });
+            if let Err(cause) = kept_rows(call.keep.clone(), call.token_ids.len()) {
+                return Err(DecoderBatchBuildError { calls, cause });
             }
             if call.input_start.checked_add(call.token_ids.len()).is_none() {
                 return Err(DecoderBatchBuildError {
@@ -332,16 +327,20 @@ impl DecoderStepError {
     }
 }
 
-pub(super) fn kept_rows(keep: decoder::Keep, token_count: usize) -> usize {
-    match keep {
+pub(super) fn kept_rows(keep: decoder::Keep, token_count: usize) -> Result<usize, ServeError> {
+    Ok(match keep {
         decoder::Keep::None => 0,
         decoder::Keep::Last => 1,
         decoder::Keep::All => token_count,
         decoder::Keep::Range(range) if range.start < range.end && range.end <= token_count => {
             range.len()
         }
-        decoder::Keep::Range(_) => usize::MAX,
-    }
+        decoder::Keep::Range(_) => {
+            return Err(ServeError::InvalidRequest(
+                "decoder output selection is outside appended rows".into(),
+            ));
+        }
+    })
 }
 
 fn rollback_batch_reservations<'a>(

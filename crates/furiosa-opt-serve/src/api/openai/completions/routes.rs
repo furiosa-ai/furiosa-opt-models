@@ -116,17 +116,13 @@ pub(crate) async fn chat_completions(
             "structured generation is unsupported by this greedy frontend".into(),
         ));
     }
-    let media_url_fetcher = engine.media_url_fetcher(&wire.model)?;
     let prompt = prompt(
         wire.messages,
         tool_context
             .as_ref()
             .filter(|context| !context.tools.is_empty())
             .map(|context| context.tools.clone()),
-        engine.max_media_bytes(),
-        media_url_fetcher.as_ref(),
-    )
-    .await?;
+    )?;
     let max_output_tokens = match (wire.max_tokens, wire.max_completion_tokens) {
         (Some(old), Some(new)) if old != new => {
             return Err(ServeError::InvalidRequest(

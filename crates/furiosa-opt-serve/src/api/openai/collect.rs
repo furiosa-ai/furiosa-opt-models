@@ -5,8 +5,7 @@ use futures_util::StreamExt;
 use crate::{RequestId, error::ServeError, request::GenerationEvent, service::GenerationStream};
 
 use super::{
-    AssistantMessage, ChatCompletion, ChatCompletionChoice, CompletionUsage, TextCompletion,
-    TextCompletionChoice, ToolResponseContext, chat_id, completion_id, finish_reason_name,
+    generation::{CompletionUsage, ToolResponseContext, finish_reason_name},
     input::parse_tool_output,
 };
 
@@ -29,33 +28,17 @@ struct ChoiceAccumulator {
     finish_reason: Option<&'static str>,
 }
 
-pub(super) async fn collect_response(
-    stream: GenerationStream,
-    model: String,
-    created: u64,
-    choice_count: usize,
-    tool_context: Option<&ToolResponseContext>,
-) -> Result<ChatCompletion, ServeError> {
-    let generated = collect_generations(stream, choice_count).await?;
-    let choices = generated
-        .choices
-        .into_iter()
-        .map(|choice| assistant_choice(choice, tool_context))
-        .collect::<Result<Vec<_>, ServeError>>()?;
-    Ok(ChatCompletion {
-        id: chat_id(&generated.id),
-        object: "chat.completion",
-        created,
-        model,
-        usage: generated.usage,
-        choices,
-    })
+pub(super) struct ParsedAssistant {
+    pub(super) reasoning_content: Option<String>,
+    pub(super) content: Option<String>,
+    pub(super) tool_calls: Vec<super::AssistantToolCall>,
+    pub(super) finish_reason: &'static str,
 }
 
-pub(super) fn assistant_choice(
+pub(super) fn parse_assistant(
     choice: CollectedChoice,
     tool_context: Option<&ToolResponseContext>,
-) -> Result<ChatCompletionChoice, ServeError> {
+) -> Result<ParsedAssistant, ServeError> {
     let (reasoning_content, text) = match tool_context.and_then(|context| context.reasoning) {
         Some(parser) => {
             let (reasoning, content) = parser.split(&choice.text, true);
@@ -72,43 +55,11 @@ pub(super) fn assistant_choice(
         ),
         None => (Some(text), Vec::new(), choice.finish_reason),
     };
-    Ok(ChatCompletionChoice {
-        index: choice.index,
-        message: AssistantMessage {
-            role: "assistant",
-            reasoning_content,
-            content,
-            tool_calls,
-        },
-        logprobs: None,
+    Ok(ParsedAssistant {
+        reasoning_content,
+        content,
+        tool_calls,
         finish_reason,
-    })
-}
-
-pub(super) async fn collect_text_completion(
-    stream: GenerationStream,
-    model: String,
-    created: u64,
-    choice_count: usize,
-) -> Result<TextCompletion, ServeError> {
-    let generated = collect_generations(stream, choice_count).await?;
-    let choices = generated
-        .choices
-        .into_iter()
-        .map(|choice| TextCompletionChoice {
-            index: choice.index,
-            text: choice.text,
-            logprobs: None,
-            finish_reason: choice.finish_reason,
-        })
-        .collect();
-    Ok(TextCompletion {
-        id: completion_id(&generated.id),
-        object: "text_completion",
-        created,
-        model,
-        usage: generated.usage,
-        choices,
     })
 }
 

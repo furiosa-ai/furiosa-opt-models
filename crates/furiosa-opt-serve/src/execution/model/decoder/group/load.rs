@@ -91,18 +91,6 @@ impl DecoderGroupLoadPlan {
             })
             .map_err(|error| ServeError::Device(format!("open decoder group device: {error}")))?;
         let model = self.decoder.load_served(&mut device, self.keep_host)?;
-        let limits = model.model.spec();
-        let required = DecoderInstance::required_cache_bytes(
-            limits,
-            limits.chips,
-            self.cache_budget.blocks.get(),
-        )?;
-        if required > self.cache_budget.max_bytes.get() {
-            return Err(ServeError::Config(format!(
-                "decoder group KV cache needs {required} bytes; configured limit is {}",
-                self.cache_budget.max_bytes.get(),
-            )));
-        }
         let mut decoder = DecoderInstance::from_decoder(&device, model, self.cache_budget)?;
         let profile = DecoderGroupProfile {
             topology: self.topology,

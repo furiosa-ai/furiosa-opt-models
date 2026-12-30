@@ -371,7 +371,7 @@ fn run_video_group(
                     let result = run_video_request(&pipeline, &command).await;
                     let _ = command.reply.send(result);
                 }
-                VideoCommand::Shutdown => break,
+                VideoCommand::Shutdown => commands.close(),
             }
         }
     });

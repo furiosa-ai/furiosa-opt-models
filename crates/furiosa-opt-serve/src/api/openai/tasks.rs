@@ -324,7 +324,7 @@ pub(crate) async fn classify(
     Ok(Json(openai_classification_response(
         id,
         model.as_str().to_owned(),
-        super::unix_seconds(),
+        super::generation::unix_seconds(),
         response,
     )?))
 }
@@ -371,7 +371,7 @@ fn openai_classification_response(
     })
 }
 
-pub(crate) async fn generate_video(
+pub(crate) async fn videos_sync(
     State(engine): State<ServeEngine>,
     request: Result<Json<OpenAiVideoGenerationRequest>, JsonRejection>,
 ) -> Result<Response, ServeError> {
@@ -535,7 +535,10 @@ mod wire_conformance_fixtures {
         )
         .unwrap();
 
-        assert_eq!(serde_json::to_value(response).unwrap(), fixture["response"]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&serde_json::to_vec(&response).unwrap()).unwrap(),
+            fixture["response"]
+        );
     }
 
     #[test]
@@ -596,7 +599,10 @@ mod wire_conformance_fixtures {
         )
         .unwrap();
 
-        assert_eq!(serde_json::to_value(response).unwrap(), fixture["response"]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&serde_json::to_vec(&response).unwrap()).unwrap(),
+            fixture["response"]
+        );
     }
 
     #[test]

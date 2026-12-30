@@ -80,7 +80,7 @@ impl H3DenoiseSchedule {
         })
     }
 
-    /// Return current sigma/timestep values, or `None` after all 50 denoiser calls.
+    /// Return the next sigma pair, or `None` when the configured schedule is exhausted.
     fn current(&self) -> Option<H3DenoiseStep> {
         (self.index + 1 < self.video_sigmas.len()).then(|| H3DenoiseStep {
             video_sigma: self.video_sigmas[self.index],
@@ -212,7 +212,11 @@ fn sigma_steps(shift: f32, steps: usize) -> Result<Vec<f32>, ServeError> {
     let base_step = -1.0_f32 / steps as f32;
     for point in 0..=steps {
         // torch.linspace(1, 0, N + 1, dtype=float32) uses start + index * step.
-        let base = 1.0_f32 + point as f32 * base_step;
+        let base = if point == steps {
+            0.0
+        } else {
+            1.0_f32 + point as f32 * base_step
+        };
         let sigma = shift * base / (1.0 + (shift - 1.0) * base);
         if !sigma.is_finite() || !(0.0..=1.0).contains(&sigma) {
             return Err(ServeError::Config(
@@ -276,6 +280,15 @@ fn euler_eta0(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn non_power_of_two_step_counts_keep_exact_schedule_endpoints() {
+        let sigmas = sigma_steps(3.0, 41).unwrap();
+        assert_eq!(sigmas.len(), 42);
+        assert_eq!(sigmas.first(), Some(&1.0));
+        assert_eq!(sigmas.last(), Some(&0.0));
+        assert!(sigmas.windows(2).all(|pair| pair[0] > pair[1]));
+    }
+
     #[test]
     fn request_steps_preserve_shifted_endpoints_and_atomic_euler_updates() {
         let sigmas = sigma_steps(3.0, 4).unwrap();

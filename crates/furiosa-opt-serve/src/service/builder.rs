@@ -5,14 +5,12 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use tokio::sync::Semaphore;
-
 use crate::{
     config::ServeConfig,
     error::ServeError,
     execution::EngineExecutor,
     execution::inspect_checkpoint_async,
-    media::{H3VideoExecutor, MediaEncoderExecutor, MediaUrlFetcher},
+    media::{H3VideoExecutor, MediaEncoderExecutor},
     tasks::TaskKind,
 };
 
@@ -48,16 +46,6 @@ impl ServeEngineBuilder {
     pub async fn build(self) -> Result<ServeEngine, ServeError> {
         let ServeEngineBuilder { config, devices } = self;
         config.validate()?;
-        let media_fetch_slots = Arc::new(Semaphore::new(config.limits.media_workers));
-        let media_url_fetchers = config
-            .models
-            .iter()
-            .filter(|model| !model.media_url_origins.is_empty())
-            .map(|model| {
-                MediaUrlFetcher::new(&model.media_url_origins, media_fetch_slots.clone())
-                    .map(|fetcher| (model.alias.clone(), fetcher))
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
         let mut executors = BTreeMap::<String, TaskExecutors>::new();
         let mut inspected_models = BTreeMap::new();
         for model in &config.models {
@@ -154,7 +142,6 @@ impl ServeEngineBuilder {
                 config,
                 model_info,
                 executors,
-                media_url_fetchers,
                 accepting: AtomicBool::new(true),
                 shutdown_complete: tokio::sync::Mutex::new(false),
             }),

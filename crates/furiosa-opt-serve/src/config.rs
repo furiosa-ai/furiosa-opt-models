@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::profiles::ChatToolParser;
 use crate::topology::ModelTopology;
-use crate::{error::ServeError, origins::validate_origins, placement::ModelPlacement};
+use crate::{error::ServeError, placement::ModelPlacement};
 
 use crate::profiles::ScoringTaskProfile;
 
@@ -62,7 +62,7 @@ impl ServeConfig {
 
     /// Validate listener authentication before starting the HTTP frontend.
     pub fn validate_http(&self) -> Result<(), ServeError> {
-        validate_http_auth(self.bind, self.api_key_env.as_deref())
+        http_api_key(self.bind, self.api_key_env.as_deref()).map(|_| ())
     }
 
     pub fn validate(&self) -> Result<(), ServeError> {
@@ -82,16 +82,19 @@ impl ServeConfig {
     }
 }
 
-fn validate_http_auth(bind: SocketAddr, api_key_env: Option<&str>) -> Result<(), ServeError> {
+pub(crate) fn http_api_key(
+    bind: SocketAddr,
+    api_key_env: Option<&str>,
+) -> Result<Option<String>, ServeError> {
     let Some(name) = api_key_env else {
         if !bind.ip().is_loopback() {
             return Err(ServeError::Config(
                 "non-loopback bind requires api_key_env".into(),
             ));
         }
-        return Ok(());
+        return Ok(None);
     };
-    read_api_key(name).map(|_| ())
+    read_api_key(name).map(Some)
 }
 
 pub(crate) fn read_api_key(name: &str) -> Result<String, ServeError> {
@@ -155,9 +158,6 @@ pub struct ModelConfig {
     pub adapters: Vec<crate::profiles::AdapterConfig>,
     #[serde(default)]
     pub speculation: Option<crate::profiles::SpeculationConfig>,
-    /// Exact HTTP(S) origins allowed for this model's `image_url`, `audio_url`, and `video_url` parts.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub media_url_origins: Vec<String>,
     /// Full 40-character Hub commit SHA; local directories must omit this field.
     #[serde(default)]
     pub revision: Option<String>,
@@ -238,7 +238,6 @@ impl ModelConfig {
                 self.alias
             )));
         }
-        validate_origins(&self.media_url_origins)?;
         if self.execution == ModelExecution::MediaEncoder
             && self.decoder_output != DecoderOutputMode::Auto
         {

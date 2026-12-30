@@ -260,7 +260,6 @@ mod tests {
                 config: ServeConfig::default(),
                 model_info: BTreeMap::new(),
                 executors: BTreeMap::from([("m".into(), tasks)]),
-                media_url_fetchers: BTreeMap::new(),
                 accepting: AtomicBool::new(true),
                 shutdown_complete: tokio::sync::Mutex::new(false),
             }),

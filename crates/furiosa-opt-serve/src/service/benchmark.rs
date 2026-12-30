@@ -174,7 +174,7 @@ struct RequestResult {
     ttft_ms: Option<f64>,
     tpot_ms: Option<f64>,
     end_to_end_ms: f64,
-    finish_reason: Option<FinishReason>,
+    finish_reason: FinishReason,
 }
 
 #[derive(Default)]
@@ -272,15 +272,15 @@ impl ServeEngine {
         let end_to_end_ms =
             summarize_latencies(requests.iter().map(|request| request.end_to_end_ms))
                 .expect("a valid benchmark has at least one measured request");
-        let finish_reasons = requests
-            .iter()
-            .filter_map(|request| request.finish_reason.as_ref())
-            .fold(BTreeMap::new(), |mut counts, reason| {
+        let finish_reasons = requests.iter().map(|request| &request.finish_reason).fold(
+            BTreeMap::new(),
+            |mut counts, reason| {
                 *counts
                     .entry(finish_reason_name(reason).to_owned())
                     .or_insert(0) += 1;
                 counts
-            });
+            },
+        );
 
         Ok(BenchmarkReport {
             model,
@@ -550,9 +550,13 @@ async fn run_request(
     input: GenerateInput,
 ) -> Result<RequestResult, ServeError> {
     let started = Instant::now();
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
     let mut stream = engine
-        .generate(ServiceRequest::new(model, input)?, CancellationToken::new())
+        .generate(ServiceRequest::new(model, input)?, cancel)
         .await?;
+    let mut emitted_started = false;
+    let mut emitted_usage = false;
     let mut output_tokens = 0;
     let mut prompt_tokens = 0;
     let mut cached_tokens = 0;
@@ -564,7 +568,24 @@ async fn run_request(
     let mut single_token_deltas = true;
     while let Some(event) = stream.next().await {
         match event? {
-            GenerationEvent::Delta { token_ids, .. } if !token_ids.is_empty() => {
+            GenerationEvent::Started { .. } => {
+                if std::mem::replace(&mut emitted_started, true) {
+                    return Err(ServeError::Internal(
+                        "benchmark generation started more than once".into(),
+                    ));
+                }
+            }
+            GenerationEvent::Delta {
+                choice, token_ids, ..
+            } => {
+                if !emitted_started || finish_reason.is_some() || emitted_usage || choice != 0 {
+                    return Err(ServeError::Internal(
+                        "benchmark generation emitted output out of order".into(),
+                    ));
+                }
+                if token_ids.is_empty() {
+                    continue;
+                }
                 let now = Instant::now();
                 first_token_at.get_or_insert(now);
                 last_token_at = Some(now);
@@ -578,15 +599,40 @@ async fn run_request(
                 cached_tokens: cached,
                 completion_tokens,
             } => {
+                if !emitted_started
+                    || finish_reason.is_none()
+                    || std::mem::replace(&mut emitted_usage, true)
+                {
+                    return Err(ServeError::Internal(
+                        "benchmark generation emitted usage out of order".into(),
+                    ));
+                }
                 prompt_tokens = prompt;
                 cached_tokens = cached;
                 output_tokens = completion_tokens;
             }
-            GenerationEvent::Finished { reason, .. } => finish_reason = Some(reason),
-            GenerationEvent::Delta { .. }
-            | GenerationEvent::Started { .. }
-            | GenerationEvent::MediaDelta { .. } => {}
+            GenerationEvent::Finished { choice, reason } => {
+                if !emitted_started
+                    || emitted_usage
+                    || choice != 0
+                    || finish_reason.replace(reason).is_some()
+                {
+                    return Err(ServeError::Internal(
+                        "benchmark generation finished out of order".into(),
+                    ));
+                }
+            }
+            GenerationEvent::MediaDelta { .. } => {
+                return Err(ServeError::Unsupported(
+                    "token benchmarks do not support media output".into(),
+                ));
+            }
         }
+    }
+    if !emitted_started || finish_reason.is_none() || !emitted_usage {
+        return Err(ServeError::Internal(
+            "benchmark generation ended without start, finish and usage".into(),
+        ));
     }
     let end_to_end = started.elapsed();
     let ttft_ms =
@@ -605,7 +651,9 @@ async fn run_request(
         ttft_ms,
         tpot_ms,
         end_to_end_ms: end_to_end.as_secs_f64() * 1000.0,
-        finish_reason,
+        finish_reason: finish_reason.ok_or_else(|| {
+            ServeError::Internal("benchmark generation ended without finish".into())
+        })?,
     })
 }
 
@@ -683,5 +731,60 @@ fn finish_reason_name(reason: &FinishReason) -> &'static str {
         FinishReason::Stop => "stop",
         FinishReason::Length => "length",
         FinishReason::ToolCalls => "tool_calls",
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    struct Truncated {
+        started: bool,
+    }
+    #[async_trait::async_trait]
+    impl crate::ports::Executor for Truncated {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        async fn shutdown(&self) -> Result<(), ServeError> {
+            Ok(())
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::ports::GenerationExecutor for Truncated {
+        fn context_window(&self) -> usize {
+            1024
+        }
+        async fn generate(
+            &self,
+            _: GenerateInput,
+            _: crate::RequestContext,
+            _: CancellationToken,
+        ) -> Result<crate::GenerationStream, ServeError> {
+            let events = self.started.then(|| {
+                Ok(GenerationEvent::Started {
+                    id: crate::RequestId::new(),
+                })
+            });
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+    #[tokio::test]
+    async fn empty_and_truncated_generations_never_become_successful_benchmarks() {
+        for started in [false, true] {
+            let engine = crate::service::test_support::engine(
+                crate::ServeConfig::default(),
+                std::sync::Arc::new(Truncated { started }),
+            );
+            let input = GenerateInput::new(
+                crate::Prompt::Text("hello".into()),
+                1,
+                crate::SamplingConfig::default(),
+            )
+            .unwrap();
+            assert!(matches!(
+                run_request(&engine, "transport-fixture", input).await,
+                Err(ServeError::Internal(_))
+            ));
+        }
     }
 }

@@ -43,7 +43,7 @@ impl ModelPlacement {
         })
     }
 
-    /// Validate a pipeline's physical chips when its engine manifest owns the group width.
+    /// Validate physical chips for a pipeline whose native root declares its width.
     pub(crate) fn engine_declared(chips: Vec<u8>, alias: &str) -> Result<Self, ServeError> {
         if chips.is_empty() {
             return Err(ServeError::Config(format!(

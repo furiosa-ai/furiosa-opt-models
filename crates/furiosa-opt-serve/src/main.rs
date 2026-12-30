@@ -98,7 +98,10 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
             .with_ignore_eos(ignore_eos);
             let config = ServeConfig::load(&config)?;
             let engine = ServeEngine::builder(config).build().await?;
-            let report = engine.benchmark(plan).await?;
+            let report = engine.benchmark(plan).await;
+            let shutdown = engine.shutdown().await;
+            let report = report?;
+            shutdown?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }

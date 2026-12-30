@@ -1,0 +1,351 @@
+//! Pinned Completions wire contracts and early unsupported-input refusal.
+
+use super::*;
+use crate::RequestId;
+use crate::{
+    request::{ContentPart, FinishReason, GenerationEvent, Prompt},
+    service::GenerationStream,
+};
+use axum::http::header;
+use serde_json::{Value, json};
+
+const CHAT_REQUEST: &str = include_str!("../../../../fixtures/http/chat-completions.request.json");
+const CHAT_RESPONSE: &str =
+    include_str!("../../../../fixtures/http/chat-completions.response.json");
+const CHAT_STREAM: &str = include_str!("../../../../fixtures/http/chat-completions.sse.json");
+const COMPLETION_REQUEST: &str = include_str!("../../../../fixtures/http/completions.request.json");
+const COMPLETION_RESPONSE: &str =
+    include_str!("../../../../fixtures/http/completions.response.json");
+const COMPLETION_STREAM: &str = include_str!("../../../../fixtures/http/completions.sse.json");
+
+#[test]
+fn decoder_media_is_rejected_before_payload_decoding_or_network_io() {
+    for part in [
+        json!({"type":"image_url","image_url":{"url":"https://127.0.0.1:1/image.png"}}),
+        json!({"type":"input_audio","input_audio":{"data":"invalid base64", "format":"wav"}}),
+        json!({"type":"video_url","video_url":{"url":"data:video/mp4;base64,invalid"}}),
+        json!({"type":"video", "frames":[]}),
+    ] {
+        assert!(matches!(
+            super::super::input::chat_text_content_part(&part),
+            Err(ServeError::Unsupported(_))
+        ));
+    }
+    assert_eq!(
+        super::super::input::chat_text_content_part(&json!({"type":"text", "text":"hello"}))
+            .unwrap(),
+        "hello"
+    );
+}
+
+#[tokio::test]
+async fn pinned_chat_request_fixture_maps_wire_fields_to_shared_generation_input() {
+    let fixture: Value = serde_json::from_str(CHAT_REQUEST).unwrap();
+    let request: ChatCompletionRequest =
+        serde_json::from_value(fixture["request"].clone()).unwrap();
+    let expected = &fixture["expected"];
+
+    assert_eq!(request.model, expected["model"].as_str().unwrap());
+    assert_eq!(requested_choices(request.n).unwrap(), 2);
+    assert_eq!(request.max_tokens, Some(8));
+    assert_eq!(request.max_completion_tokens, Some(8));
+    assert_eq!(request.stream, Some(true));
+    assert_eq!(
+        request.stream_options.as_ref().unwrap().include_usage,
+        Some(true)
+    );
+    assert_eq!(request.user.as_deref(), Some("tenant-a"));
+    assert!(request.tools.as_ref().unwrap().is_empty());
+    assert_eq!(request.tool_choice, Some(json!("none")));
+
+    let prompt = prompt(request.messages, None).unwrap();
+    let Prompt::Chat(messages) = prompt else {
+        panic!("chat request did not produce chat prompt");
+    };
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].role, "system");
+    assert_eq!(messages[1].role, "user");
+    assert!(matches!(&messages[0].content[0], ContentPart::Text(text) if text == "Be concise."));
+    assert!(matches!(&messages[1].content[0], ContentPart::Text(text) if text == "Hello."));
+
+    let result = OpenAiSamplingOptions {
+        temperature: request.temperature,
+        top_p: request.top_p,
+        top_k: request.top_k,
+        min_p: request.min_p,
+        seed: request.seed,
+        stop: request.stop,
+        include_stop_str_in_output: request.include_stop_str_in_output,
+        stop_token_ids: request.stop_token_ids,
+        min_tokens: request.min_tokens,
+        repetition_penalty: request.repetition_penalty,
+        presence_penalty: request.presence_penalty,
+        frequency_penalty: request.frequency_penalty,
+        logit_bias: request.logit_bias,
+        allowed_token_ids: request.allowed_token_ids,
+        prompt_logprobs: request.prompt_logprobs,
+    }
+    .into_engine_config();
+    assert!(matches!(result, Err(ServeError::Unsupported(_))));
+}
+
+#[test]
+fn chat_request_fixture_rejects_unknown_fields() {
+    let fixture: Value = serde_json::from_str(CHAT_REQUEST).unwrap();
+    let mut request = fixture["request"].clone();
+    request["future_field"] = json!(true);
+    assert!(serde_json::from_value::<ChatCompletionRequest>(request).is_err());
+}
+
+#[test]
+fn pinned_completion_request_fixture_maps_fields_to_shared_generation_input() {
+    let fixture: Value = serde_json::from_str(COMPLETION_REQUEST).unwrap();
+    let request: CompletionRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
+    let expected = &fixture["expected"];
+
+    assert_eq!(request.model, expected["model"].as_str().unwrap());
+    assert_eq!(request.max_tokens, Some(4));
+    assert_eq!(requested_choices(request.n).unwrap(), 2);
+    assert_eq!(request.stream, Some(true));
+    assert_eq!(
+        request.stream_options.as_ref().unwrap().include_usage,
+        Some(true)
+    );
+    assert_eq!(request.user.as_deref(), Some("tenant-a"));
+    assert!(matches!(request.prompt, CompletionPrompt::TokenIds(ref ids) if ids == &[11, 12]));
+
+    let result = OpenAiSamplingOptions {
+        temperature: request.temperature,
+        top_p: request.top_p,
+        top_k: request.top_k,
+        min_p: request.min_p,
+        seed: request.seed,
+        stop: request.stop,
+        include_stop_str_in_output: request.include_stop_str_in_output,
+        stop_token_ids: request.stop_token_ids,
+        min_tokens: request.min_tokens,
+        repetition_penalty: request.repetition_penalty,
+        presence_penalty: request.presence_penalty,
+        frequency_penalty: request.frequency_penalty,
+        logit_bias: request.logit_bias,
+        allowed_token_ids: request.allowed_token_ids,
+        prompt_logprobs: request.prompt_logprobs,
+    }
+    .into_engine_config();
+    assert!(matches!(result, Err(ServeError::Unsupported(_))));
+}
+
+#[test]
+fn completion_request_fixture_rejects_unknown_fields() {
+    let fixture: Value = serde_json::from_str(COMPLETION_REQUEST).unwrap();
+    let mut request = fixture["request"].clone();
+    request["future_field"] = json!(true);
+    assert!(serde_json::from_value::<CompletionRequest>(request).is_err());
+}
+
+#[tokio::test]
+async fn pinned_chat_response_fixture_matches_non_streaming_response() {
+    let fixture: Value = serde_json::from_str(CHAT_RESPONSE).unwrap();
+    let request_id = RequestId::new();
+    let events = vec![
+        Ok(GenerationEvent::Started { id: request_id }),
+        Ok(GenerationEvent::Delta {
+            choice: 0,
+            token_ids: vec![17],
+            text: "Hello".into(),
+        }),
+        Ok(GenerationEvent::Finished {
+            choice: 0,
+            reason: FinishReason::Stop,
+        }),
+        Ok(GenerationEvent::Usage {
+            prompt_tokens: 3,
+            cached_tokens: 0,
+            completion_tokens: 1,
+        }),
+    ];
+    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let response = collect_response(stream, "fixture-model".into(), 1, 1, None)
+        .await
+        .unwrap();
+    let mut actual = serde_json::to_value(response).unwrap();
+    assert!(actual["id"].as_str().unwrap().starts_with("chatcmpl-"));
+    actual["id"] = Value::String("chatcmpl-<request-id>".into());
+    assert_eq!(actual, fixture["response"]);
+}
+
+#[tokio::test]
+async fn pinned_chat_sse_fixture_matches_chunks_usage_and_terminal_frame() {
+    let fixture: Value = serde_json::from_str(CHAT_STREAM).unwrap();
+    let events = vec![
+        Ok(GenerationEvent::Started {
+            id: RequestId::new(),
+        }),
+        Ok(GenerationEvent::Delta {
+            choice: 0,
+            token_ids: vec![17],
+            text: "Hello".into(),
+        }),
+        Ok(GenerationEvent::Finished {
+            choice: 0,
+            reason: FinishReason::Stop,
+        }),
+        Ok(GenerationEvent::Usage {
+            prompt_tokens: 3,
+            cached_tokens: 0,
+            completion_tokens: 1,
+        }),
+    ];
+    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let response = stream_response(
+        stream,
+        CancellationToken::new(),
+        ChatCompletionStream::new("fixture-model".into(), 1, 1, None, None),
+        true,
+        1,
+    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let mut actual = Vec::new();
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim_start();
+        if data == "[DONE]" {
+            actual.push(Value::String(data.to_owned()));
+        } else {
+            let mut value: Value = serde_json::from_str(data).unwrap();
+            if let Some(id) = value.get("id").and_then(Value::as_str) {
+                assert!(id.starts_with("chatcmpl-"));
+                value["id"] = Value::String("<request-id>".into());
+            }
+            actual.push(value);
+        }
+    }
+    assert_eq!(
+        actual.as_slice(),
+        fixture["events"].as_array().unwrap().as_slice()
+    );
+}
+
+#[tokio::test]
+async fn pinned_completion_response_fixture_matches_non_streaming_choices() {
+    let fixture: Value = serde_json::from_str(COMPLETION_RESPONSE).unwrap();
+    let events = vec![
+        Ok(GenerationEvent::Started {
+            id: RequestId::new(),
+        }),
+        Ok(GenerationEvent::Delta {
+            choice: 0,
+            token_ids: vec![17],
+            text: "Hello".into(),
+        }),
+        Ok(GenerationEvent::Delta {
+            choice: 1,
+            token_ids: vec![18],
+            text: "Hi".into(),
+        }),
+        Ok(GenerationEvent::Finished {
+            choice: 0,
+            reason: FinishReason::Stop,
+        }),
+        Ok(GenerationEvent::Finished {
+            choice: 1,
+            reason: FinishReason::Stop,
+        }),
+        Ok(GenerationEvent::Usage {
+            prompt_tokens: 3,
+            cached_tokens: 0,
+            completion_tokens: 2,
+        }),
+    ];
+    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let response = collect_text_completion(stream, "fixture-model".into(), 1, 2)
+        .await
+        .unwrap();
+    let mut actual = serde_json::to_value(response).unwrap();
+    assert!(actual["id"].as_str().unwrap().starts_with("cmpl-"));
+    actual["id"] = Value::String("cmpl-<request-id>".into());
+    assert_eq!(actual, fixture["response"]);
+}
+
+#[tokio::test]
+async fn pinned_completion_sse_fixture_matches_choice_order_and_usage() {
+    let fixture: Value = serde_json::from_str(COMPLETION_STREAM).unwrap();
+    let events = vec![
+        Ok(GenerationEvent::Started {
+            id: RequestId::new(),
+        }),
+        Ok(GenerationEvent::Delta {
+            choice: 0,
+            token_ids: vec![17],
+            text: "Hello".into(),
+        }),
+        Ok(GenerationEvent::Delta {
+            choice: 1,
+            token_ids: vec![18],
+            text: "Hi".into(),
+        }),
+        Ok(GenerationEvent::Finished {
+            choice: 0,
+            reason: FinishReason::Stop,
+        }),
+        Ok(GenerationEvent::Finished {
+            choice: 1,
+            reason: FinishReason::Stop,
+        }),
+        Ok(GenerationEvent::Usage {
+            prompt_tokens: 3,
+            cached_tokens: 0,
+            completion_tokens: 2,
+        }),
+    ];
+    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let response = stream_response(
+        stream,
+        CancellationToken::new(),
+        TextCompletionStream::new("fixture-model".into(), 1, 1, vec![None]),
+        true,
+        2,
+    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let mut actual = Vec::new();
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim_start();
+        if data == "[DONE]" {
+            actual.push(Value::String(data.to_owned()));
+        } else {
+            let mut value: Value = serde_json::from_str(data).unwrap();
+            if let Some(id) = value.get("id").and_then(Value::as_str) {
+                assert!(id.starts_with("cmpl-"));
+                value["id"] = Value::String("cmpl-<request-id>".into());
+            }
+            actual.push(value);
+        }
+    }
+    assert_eq!(
+        actual.as_slice(),
+        fixture["events"].as_array().unwrap().as_slice()
+    );
+}

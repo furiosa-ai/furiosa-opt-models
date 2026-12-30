@@ -22,7 +22,6 @@ use crate::{
     RequestId,
     config::ChatToolParser,
     error::ServeError,
-    media::MediaUrlFetcher,
     request::{
         ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
         EncodeInput, EncodeResponse, GenerateInput, GenerationEvent, RequestMetadata, RerankInput,
@@ -106,20 +105,21 @@ impl ServeEngine {
         let engine = self.clone();
         let child_cancel = cancel.clone();
         tokio::spawn(async move {
-            merge_choice_streams(
+            let merged = merge_choice_streams(
                 engine,
                 requests,
                 (0..choices).collect(),
                 (0..choices).collect(),
                 vec![0; choices],
                 response_id,
-                child_cancel,
+                child_cancel.clone(),
                 sender,
-            )
-            .await;
+            );
+            tokio::select! { biased; _ = child_cancel.cancelled() => {}, _ = merged => {} }
         });
+        let cancel_on_drop = cancel.drop_guard();
         let stream = async_stream::stream! {
-            let _cancel_on_drop = cancel.drop_guard();
+            let _cancel_on_drop = cancel_on_drop;
             let mut receiver = receiver;
             while let Some(event) = receiver.recv().await {
                 yield event;
@@ -224,20 +224,21 @@ impl ServeEngine {
         let engine = self.clone();
         let child_cancel = cancel.clone();
         tokio::spawn(async move {
-            merge_choice_streams(
+            let merged = merge_choice_streams(
                 engine,
                 requests,
                 expected_choice_by_request,
                 output_choice_by_request,
                 prompt_group_by_request,
                 response_id,
-                child_cancel,
+                child_cancel.clone(),
                 sender,
-            )
-            .await;
+            );
+            tokio::select! { biased; _ = child_cancel.cancelled() => {}, _ = merged => {} }
         });
+        let cancel_on_drop = cancel.drop_guard();
         let stream = async_stream::stream! {
-            let _cancel_on_drop = cancel.drop_guard();
+            let _cancel_on_drop = cancel_on_drop;
             let mut receiver = receiver;
             while let Some(event) = receiver.recv().await {
                 yield event;
@@ -432,26 +433,6 @@ impl ServeEngine {
         self.inner.executors.keys().map(String::as_str)
     }
 
-    pub(crate) fn max_media_bytes(&self) -> usize {
-        self.inner.config.limits.input.max_media_bytes
-    }
-
-    pub(crate) fn media_url_fetcher(
-        &self,
-        alias: &str,
-    ) -> Result<Option<MediaUrlFetcher>, ServeError> {
-        if !self
-            .inner
-            .config
-            .models
-            .iter()
-            .any(|model| model.alias == alias)
-        {
-            return Err(ServeError::NotFound(alias.to_owned()));
-        }
-        Ok(self.inner.media_url_fetchers.get(alias).cloned())
-    }
-
     pub(crate) fn chat_tool_parser(
         &self,
         alias: &str,
@@ -538,7 +519,7 @@ async fn merge_choice_streams(
         return;
     }
     let mut tasks = JoinSet::new();
-    let started = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(tokio::sync::OnceCell::new());
     let submit_slots = Arc::new(Semaphore::new(crate::execution::GROUP_QUEUE_CAP));
     let request_count = requests.len();
     for (request_index, request) in requests.into_iter().enumerate() {
@@ -576,14 +557,10 @@ async fn merge_choice_streams(
                                 "request {request_index} emitted started out of order"
                             )));
                         }
-                        if !started.swap(true, Ordering::AcqRel) {
-                            events
-                                .send(Ok(GenerationEvent::Started {
-                                    id: response_id.clone(),
-                                }))
-                                .await
-                                .map_err(|_| ServeError::Cancelled)?;
-                        }
+                        started.get_or_try_init(|| async {
+                            events.send(Ok(GenerationEvent::Started { id: response_id.clone() }))
+                                .await.map_err(|_| ServeError::Cancelled)
+                        }).await?;
                     }
                     GenerationEvent::Usage {
                         prompt_tokens,
@@ -783,6 +760,75 @@ mod choice_fanout_tests {
             let context = metadata.into_context();
             assert_eq!(context.choice_index(), expected_index);
             assert_eq!(context.id().as_str(), expected_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    struct Pending;
+    #[async_trait::async_trait]
+    impl crate::ports::Executor for Pending {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        async fn shutdown(&self) -> Result<(), ServeError> {
+            Ok(())
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::ports::GenerationExecutor for Pending {
+        fn context_window(&self) -> usize {
+            1024
+        }
+        fn supports_choice_fanout(&self) -> bool {
+            true
+        }
+        async fn generate(
+            &self,
+            _: GenerateInput,
+            _: crate::RequestContext,
+            _: CancellationToken,
+        ) -> Result<GenerationStream, ServeError> {
+            std::future::pending().await
+        }
+    }
+    #[tokio::test]
+    async fn dropping_unpolled_choice_and_prompt_batch_streams_cancels_the_parent() {
+        let engine =
+            crate::service::test_support::engine(crate::ServeConfig::default(), Arc::new(Pending));
+        for batch in [false, true] {
+            let cancel = CancellationToken::new();
+            let input = GenerateInput::new(
+                crate::Prompt::Text("hello".into()),
+                1,
+                crate::SamplingConfig::default(),
+            )
+            .unwrap();
+            let stream = if batch {
+                engine
+                    .generate_prompt_batch(
+                        "transport-fixture".into(),
+                        vec![input],
+                        RequestMetadata::default(),
+                        2,
+                        cancel.clone(),
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                engine
+                    .generate_choices(
+                        ServiceRequest::new("transport-fixture", input).unwrap(),
+                        2,
+                        cancel.clone(),
+                    )
+                    .await
+                    .unwrap()
+            };
+            drop(stream);
+            assert!(cancel.is_cancelled());
         }
     }
 }

@@ -5,10 +5,13 @@ use std::collections::{BTreeMap, HashSet};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::super::{
-    AssistantFunctionCallInput, AssistantToolCallInput, ChatCompletionMessage, MessageContent,
+use crate::{
+    ServeError,
+    request::{
+        ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition, ChatToolCall,
+        ChatToolDefinition, ContentPart,
+    },
 };
-use crate::ServeError;
 
 #[derive(Deserialize)]
 struct InputMessage {
@@ -40,19 +43,36 @@ struct FunctionTool {
     kind: String,
     name: String,
     description: Option<String>,
-    #[serde(default = "super::super::default_tool_parameters")]
+    #[serde(default = "super::super::generation::default_tool_parameters")]
     parameters: Value,
     strict: Option<bool>,
 }
 
-pub(super) fn function_tools(values: &[Value]) -> Result<Vec<Value>, ServeError> {
-    values.iter().map(|value| {
-        let kind = value.get("type").and_then(Value::as_str).ok_or_else(||ServeError::InvalidRequest("Responses tools require a string type".into()))?;
-        if kind != "function" { return Err(ServeError::Unsupported("Responses supports only function tools".into())); }
-        let tool: FunctionTool = serde_json::from_value(value.clone()).map_err(|error|ServeError::InvalidRequest(format!("invalid Responses function tool: {error}")))?;
-        Ok(serde_json::json!({"type":tool.kind,"function":{"name":tool.name,"description":tool.description,
-            "parameters":tool.parameters,"strict":tool.strict}}))
-    }).collect()
+pub(super) fn function_tools(values: &[Value]) -> Result<Vec<ChatToolDefinition>, ServeError> {
+    let functions = values
+        .iter()
+        .map(|value| {
+            let kind = value.get("type").and_then(Value::as_str).ok_or_else(|| {
+                ServeError::InvalidRequest("Responses tools require a string type".into())
+            })?;
+            if kind != "function" {
+                return Err(ServeError::Unsupported(
+                    "Responses supports only function tools".into(),
+                ));
+            }
+            let tool: FunctionTool = serde_json::from_value(value.clone()).map_err(|error| {
+                ServeError::InvalidRequest(format!("invalid Responses function tool: {error}"))
+            })?;
+            let _ = tool.kind;
+            Ok(ChatFunctionDefinition {
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.parameters,
+                strict: tool.strict,
+            })
+        })
+        .collect::<Result<Vec<_>, ServeError>>()?;
+    super::super::input::function_tools(functions)
 }
 
 #[derive(Deserialize)]
@@ -94,7 +114,7 @@ fn item_metadata(id: Option<&str>, status: Option<&str>) -> Result<(), ServeErro
 pub(super) fn messages(
     input: Value,
     instructions: Option<&str>,
-) -> Result<Vec<ChatCompletionMessage>, ServeError> {
+) -> Result<Vec<ChatConversationMessage>, ServeError> {
     let mut messages = Vec::new();
     let mut calls = HashSet::new();
     let mut outputs = HashSet::new();
@@ -124,12 +144,17 @@ pub(super) fn messages(
                                     .into(),
                             ));
                         }
-                        let call = AssistantToolCallInput {
+                        let call = ChatToolCall {
                             id: call.call_id,
-                            kind: "function".into(),
-                            function: AssistantFunctionCallInput {
+                            function: ChatFunctionCall {
                                 name: call.name,
-                                arguments: call.arguments,
+                                arguments: serde_json::from_str(&call.arguments).map_err(
+                                    |error| {
+                                        ServeError::InvalidRequest(format!(
+                                            "tool call arguments must be valid JSON: {error}"
+                                        ))
+                                    },
+                                )?,
                             },
                         };
                         if let Some(last) = messages
@@ -138,9 +163,9 @@ pub(super) fn messages(
                         {
                             last.tool_calls.push(call);
                         } else {
-                            messages.push(ChatCompletionMessage {
+                            messages.push(ChatConversationMessage {
                                 role: "assistant".into(),
-                                content: None,
+                                content: Vec::new(),
                                 name: None,
                                 tool_call_id: None,
                                 tool_calls: vec![call],
@@ -167,9 +192,9 @@ pub(super) fn messages(
                             return Err(ServeError::InvalidRequest("Responses function outputs require one preceding call with the same call_id in input history".into()));
                         }
                         let content = text_content(output.output)?;
-                        messages.push(ChatCompletionMessage {
+                        messages.push(ChatConversationMessage {
                             role: "tool".into(),
-                            content: Some(content),
+                            content,
                             name: None,
                             tool_call_id: Some(output.call_id),
                             tool_calls: Vec::new(),
@@ -198,9 +223,9 @@ pub(super) fn messages(
                     return Err(ServeError::Unsupported("Responses input message fields, tool messages, and item references are unsupported".into()));
                 }
                 let content = text_content(item.content)?;
-                messages.push(ChatCompletionMessage {
+                messages.push(ChatConversationMessage {
                     role: item.role,
-                    content: Some(content),
+                    content,
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
@@ -216,19 +241,19 @@ pub(super) fn messages(
     Ok(messages)
 }
 
-fn message(role: String, text: String) -> ChatCompletionMessage {
-    ChatCompletionMessage {
+fn message(role: String, text: String) -> ChatConversationMessage {
+    ChatConversationMessage {
         role,
-        content: Some(MessageContent::Text(text)),
+        content: vec![ContentPart::Text(text)],
         name: None,
         tool_call_id: None,
         tool_calls: Vec::new(),
     }
 }
 
-fn text_content(content: Value) -> Result<MessageContent, ServeError> {
+fn text_content(content: Value) -> Result<Vec<ContentPart>, ServeError> {
     Ok(match content {
-        Value::String(text) => MessageContent::Text(text),
+        Value::String(text) => vec![ContentPart::Text(text)],
         Value::Array(parts) if !parts.is_empty() => {
             let mut text_parts = Vec::with_capacity(parts.len());
             for part in parts {
@@ -260,9 +285,9 @@ fn text_content(content: Value) -> Result<MessageContent, ServeError> {
                         "Responses text-part extensions are unsupported".into(),
                     ));
                 }
-                text_parts.push(serde_json::json!({"type": "text", "text": part.text}));
+                text_parts.push(ContentPart::Text(part.text));
             }
-            MessageContent::Parts(text_parts)
+            text_parts
         }
         _ => {
             return Err(ServeError::InvalidRequest(

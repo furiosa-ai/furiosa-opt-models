@@ -75,6 +75,13 @@ impl ModelController for EngineExecutor {
                 .all(|status| status.as_ref().is_ok_and(|status| status.ready)),
             Ordering::Release,
         );
-        Ok(ModelControlResponse { groups: operated? })
+        let groups = operated?;
+        resumed.into_iter().collect::<Result<Vec<_>, _>>()?;
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(ServeError::ModelUnavailable(
+                "model admission did not resume after control".into(),
+            ));
+        }
+        Ok(ModelControlResponse { groups })
     }
 }

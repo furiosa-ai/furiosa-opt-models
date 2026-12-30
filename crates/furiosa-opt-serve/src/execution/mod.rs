@@ -82,7 +82,6 @@ pub(crate) struct EngineExecutor {
     router: Arc<Mutex<DpRouter>>,
     context_window: usize,
     output_width: Option<usize>,
-    step_row_budget: usize,
     output: DecoderOutput,
     task: TaskKind,
     scoring_profile: Option<ScoringTaskProfile>,
@@ -266,7 +265,6 @@ impl EngineExecutor {
         }
         let router = DpRouter::new(router_profile, route_states)?;
         let info = common_info.expect("positive DP degree has at least one group");
-        let step_row_budget = scheduler.step_token_budget.min(info.rows);
         let preprocessing = Arc::new(Semaphore::new(limits.media_workers));
         Ok(Arc::new(Self {
             workers,
@@ -278,7 +276,6 @@ impl EngineExecutor {
             router: Arc::new(Mutex::new(router)),
             context_window: info.window,
             output_width: info.output_width,
-            step_row_budget,
             output: info.output,
             task,
             scoring_profile,
@@ -445,18 +442,16 @@ impl GenerationExecutor for EngineExecutor {
         .map_err(|_| ServeError::Internal("generation preprocessing pool is closed".into()))?;
         let processor = self.processor.clone();
         let limits = self.limits.input.clone();
-        let step_row_budget = self.step_row_budget;
         let preprocess = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let prepared = processor.prepare_generation(&request, &limits, step_row_budget)?;
-            Ok::<_, ServeError>((prepared, request))
+            let token_ids = processor.prepare_prompt(&request, &limits)?;
+            Ok::<_, ServeError>((token_ids, request))
         });
-        let (prepared, request) = wait_with_lifecycle(preprocess, &cancel, deadline)
+        let (token_ids, request) = wait_with_lifecycle(preprocess, &cancel, deadline)
             .await?
             .map_err(|error| {
                 ServeError::Internal(format!("generation preprocessing task: {error}"))
             })??;
-        let (token_ids, _, _) = prepared.into_parts();
         if token_ids.is_empty() {
             return Err(ServeError::InvalidRequest(
                 "tokenizer produced an empty prompt".into(),

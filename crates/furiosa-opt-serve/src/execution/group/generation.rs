@@ -3,6 +3,7 @@
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use furiosa_opt_models::decoder::Keep;
+use tokio::sync::mpsc;
 
 use crate::execution::{GenerationStopMatcher, StopConditions, StopReason};
 use crate::{
@@ -119,10 +120,7 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
             return;
         }
     };
-    let id = match state
-        .scheduler
-        .enqueue_with_atomic_spans(prompt_tokens.len(), &[])
-    {
+    let id = match state.scheduler.enqueue(prompt_tokens.len()) {
         Ok(id) => id,
         Err(error) => {
             drop(lease);
@@ -159,14 +157,14 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
     let _ = accepted.send(Ok(()));
 }
 
-pub(super) async fn cancel_finished(state: &mut WorkerState) {
+pub(super) fn cancel_finished(state: &mut WorkerState) {
     let cancelled: Vec<_> = state
         .sequences
         .iter()
         .filter_map(|(id, sequence)| sequence.cancel.is_cancelled().then_some(*id))
         .collect();
     for id in cancelled {
-        finish_sequence(state, id, Some(Err(ServeError::Cancelled))).await;
+        finish_sequence(state, id, Some(Err(ServeError::Cancelled)));
     }
 }
 
@@ -226,7 +224,11 @@ pub(super) async fn execute_step(
             }
         };
         let mut verifying = false;
-        if matches!(item.kind(), WorkKind::Decode) && spare_rows > 0 && prompt_slots > 0 {
+        if matches!(item.kind(), WorkKind::Decode)
+            && spare_rows > 0
+            && prompt_slots > 0
+            && state.speculation.width() > 0
+        {
             let mut history = sequence.initial_prompt_tokens.to_vec();
             history.extend_from_slice(&sequence.generated_tokens);
             let count = spare_rows
@@ -310,7 +312,7 @@ pub(super) async fn execute_step(
                 .get(&sequence_id)
                 .and_then(|sequence| check_lifecycle(&sequence.cancel, sequence.deadline).err());
             if let Some(error) = lifecycle_error {
-                finish_sequence(state, sequence_id, Some(Err(error.into()))).await;
+                finish_sequence(state, sequence_id, Some(Err(error.into())));
             }
         }
         return Ok(());
@@ -371,7 +373,7 @@ pub(super) async fn execute_step(
                     0 => ServeError::Capacity(message.clone()),
                     _ => ServeError::InvalidRequest(message.clone()),
                 };
-                finish_sequence(state, item.sequence(), Some(Err(error))).await;
+                finish_sequence(state, item.sequence(), Some(Err(error)));
             }
             return Ok(());
         }
@@ -474,10 +476,10 @@ pub(super) async fn execute_step(
                 break;
             };
             if let Err(error) = check_lifecycle(&sequence.cancel, sequence.deadline) {
-                finish_sequence(state, sequence_id, Some(Err(error.into()))).await;
+                finish_sequence(state, sequence_id, Some(Err(error.into())));
                 break;
             }
-            emit_token(state, sequence_id, token).await?;
+            emit_token(state, sequence_id, token)?;
         }
     }
     Ok(())
@@ -532,7 +534,7 @@ fn restore_completed_sequences(
     Ok(())
 }
 
-async fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Result<(), ServeError> {
+fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Result<(), ServeError> {
     let processor = state.processor.clone();
     let (event_sender, events, finish) = {
         let sequence = state
@@ -562,7 +564,7 @@ async fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Resu
             sequence.generated_tokens.push(token);
             sequence.pending_deltas.push_back(PendingDelta {
                 choice_index: sequence.choice_index,
-                token_id: token,
+                token_id: Some(token),
                 text: decoded_delta,
             });
             sequence.visible_text = full_text;
@@ -603,17 +605,33 @@ async fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Resu
         (sequence.events.clone(), events, finish)
     };
     for event in events {
-        if event_sender.send(Ok(event)).await.is_err() {
-            if let Some(sequence) = state.sequences.get(&id) {
-                sequence.cancel.cancel();
-            }
+        if let Err(error) = send_delta(&event_sender, event) {
+            finish_sequence(state, id, Some(Err(error)));
             return Ok(());
         }
     }
     if let Some(reason) = finish {
-        finish_sequence(state, id, Some(Ok(reason))).await;
+        finish_sequence(state, id, Some(Ok(reason)));
     }
     Ok(())
+}
+
+fn send_delta(
+    sender: &mpsc::Sender<Result<GenerationEvent, ServeError>>,
+    event: GenerationEvent,
+) -> Result<(), ServeError> {
+    // Keep both terminal events deliverable without blocking the NPU worker on the client.
+    if sender.capacity() <= 2 {
+        return Err(ServeError::Capacity(
+            "generation client is too slow to consume events".into(),
+        ));
+    }
+    sender.try_send(Ok(event)).map_err(|error| match error {
+        mpsc::error::TrySendError::Closed(_) => ServeError::Cancelled,
+        mpsc::error::TrySendError::Full(_) => {
+            ServeError::Capacity("generation client is too slow to consume events".into())
+        }
+    })
 }
 
 fn release_pending_deltas(
@@ -651,10 +669,14 @@ fn release_pending_deltas(
             safe_text_bytes -= visible_bytes;
             (delta, visible_text)
         } else {
-            let delta = pending.front_mut().expect("front exists");
-            let hidden_text = delta.text.split_off(visible_bytes);
-            let visible_text = std::mem::replace(&mut delta.text, hidden_text);
-            let delta = pending.pop_front().expect("front exists");
+            let front = pending.front_mut().expect("front exists");
+            let hidden_text = front.text.split_off(visible_bytes);
+            let visible_text = std::mem::replace(&mut front.text, hidden_text);
+            let delta = PendingDelta {
+                choice_index: front.choice_index,
+                token_id: front.token_id.take(),
+                text: String::new(),
+            };
             safe_text_bytes = 0;
             (delta, visible_text)
         };
@@ -672,7 +694,7 @@ fn release_pending_deltas(
 fn generation_delta(delta: PendingDelta, text: String) -> GenerationEvent {
     GenerationEvent::Delta {
         choice: delta.choice_index,
-        token_ids: vec![delta.token_id],
+        token_ids: delta.token_id.into_iter().collect(),
         text,
     }
 }
@@ -682,7 +704,7 @@ fn checked_output_token(token: i32) -> Result<u32, ServeError> {
         .map_err(|_| ServeError::Device(format!("engine returned invalid token ID {token}")))
 }
 
-async fn finish_sequence(
+fn finish_sequence(
     state: &mut WorkerState,
     id: SequenceId,
     terminal: Option<Result<FinishReason, ServeError>>,
@@ -696,7 +718,7 @@ async fn finish_sequence(
     if state.pressure_sequence == Some(id) {
         state.pressure_sequence = None;
     }
-    if terminal.as_ref().is_some_and(Result::is_ok) {
+    if terminal.as_ref().is_some_and(Result::is_ok) && state.speculation.remembers_history() {
         let mut history = sequence.initial_prompt_tokens.to_vec();
         history.extend_from_slice(&sequence.generated_tokens);
         state.speculation.remember(history);
@@ -717,25 +739,105 @@ async fn finish_sequence(
     }
     match terminal {
         Some(Ok(reason)) => {
-            let _ = sequence
-                .events
-                .send(Ok(GenerationEvent::Finished {
-                    choice: sequence.choice_index,
-                    reason,
-                }))
-                .await;
-            let _ = sequence
-                .events
-                .send(Ok(GenerationEvent::Usage {
-                    prompt_tokens: sequence.initial_prompt_tokens.len(),
-                    cached_tokens: sequence.cached_prompt_tokens,
-                    completion_tokens: sequence.generated_tokens.len(),
-                }))
-                .await;
+            let _ = sequence.events.try_send(Ok(GenerationEvent::Finished {
+                choice: sequence.choice_index,
+                reason,
+            }));
+            let _ = sequence.events.try_send(Ok(GenerationEvent::Usage {
+                prompt_tokens: sequence.initial_prompt_tokens.len(),
+                cached_tokens: sequence.cached_prompt_tokens,
+                completion_tokens: sequence.generated_tokens.len(),
+            }));
         }
         Some(Err(error)) => {
-            let _ = sequence.events.send(Err(error)).await;
+            let _ = sequence.events.try_send(Err(error));
         }
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[tokio::test]
+    async fn a_retained_slow_stream_leaves_capacity_for_terminal_delivery() {
+        let (sender, mut receiver) = mpsc::channel(16);
+        for _ in 0..14 {
+            send_delta(
+                &sender,
+                GenerationEvent::Delta {
+                    choice: 0,
+                    text: "x".into(),
+                    token_ids: vec![1],
+                },
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            send_delta(
+                &sender,
+                GenerationEvent::Delta {
+                    choice: 0,
+                    text: "x".into(),
+                    token_ids: vec![1]
+                }
+            ),
+            Err(ServeError::Capacity(_))
+        ));
+        sender
+            .try_send(Ok(GenerationEvent::Finished {
+                choice: 0,
+                reason: FinishReason::Length,
+            }))
+            .unwrap();
+        sender
+            .try_send(Ok(GenerationEvent::Usage {
+                prompt_tokens: 1,
+                cached_tokens: 0,
+                completion_tokens: 14,
+            }))
+            .unwrap();
+        drop(sender);
+        let mut events = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            events.push(event.unwrap());
+        }
+        assert!(matches!(&events[14], GenerationEvent::Finished { .. }));
+        assert!(matches!(&events[15], GenerationEvent::Usage { .. }));
+    }
+
+    #[test]
+    fn a_partial_stop_prefix_keeps_text_and_emits_each_token_id_once() {
+        let mut pending = VecDeque::from([PendingDelta {
+            choice_index: 0,
+            token_id: Some(1),
+            text: "hello E".into(),
+        }]);
+        let first = release_pending_deltas(&mut pending, 6, 1, false);
+        assert!(
+            matches!(&first[0], GenerationEvent::Delta { text, token_ids, .. } if text == "hello " && token_ids == &[1])
+        );
+        pending.push_back(PendingDelta {
+            choice_index: 0,
+            token_id: Some(2),
+            text: "X".into(),
+        });
+        let rest = release_pending_deltas(&mut pending, 2, 0, false);
+        let mut text = String::new();
+        let mut ids = Vec::new();
+        for event in first.into_iter().chain(rest) {
+            if let GenerationEvent::Delta {
+                text: delta,
+                token_ids,
+                ..
+            } = event
+            {
+                text.push_str(&delta);
+                ids.extend(token_ids);
+            }
+        }
+        assert_eq!(text, "hello EX");
+        assert_eq!(ids, [1, 2]);
+        assert!(pending.is_empty());
     }
 }

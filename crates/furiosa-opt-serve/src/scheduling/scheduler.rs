@@ -1,13 +1,12 @@
 //! Per-group scheduler for token-budgeted continuous batching.
 //!
 //! It tracks prompt progress and ready decode rows in one step model, chunks prefill to fit the
-//! remaining budget, keeps atomic media spans intact, and reserves a profile-selected share for
+//! remaining budget and reserves a profile-selected share for
 //! decode. Queue, sequence, prefill, and per-step limits are validated before admission.
 
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
-    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -24,12 +23,11 @@ struct QueuedSequence {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SequenceReadiness<'a> {
+pub enum SequenceReadiness {
     Prefill {
         sequence_id: SequenceId,
         prompt_start: usize,
         prompt_rows_remaining: NonZeroUsize,
-        atomic_spans: &'a [Range<usize>],
     },
     Decode {
         sequence_id: SequenceId,
@@ -39,7 +37,7 @@ pub enum SequenceReadiness<'a> {
     },
 }
 
-impl<'a> SequenceReadiness<'a> {
+impl SequenceReadiness {
     const fn sequence_id(self) -> SequenceId {
         match self {
             Self::Prefill { sequence_id, .. }
@@ -62,13 +60,6 @@ impl<'a> SequenceReadiness<'a> {
                 ..
             } => prompt_rows_remaining.get(),
             Self::Decode { .. } | Self::Idle { .. } => 0,
-        }
-    }
-
-    const fn atomic_spans(self) -> &'a [Range<usize>] {
-        match self {
-            Self::Prefill { atomic_spans, .. } => atomic_spans,
-            Self::Decode { .. } | Self::Idle { .. } => &[],
         }
     }
 
@@ -182,23 +173,13 @@ impl Scheduler {
         self
     }
 
-    /// Enqueue a prompt whose declared atomic spans must fit within one scheduler step.
-    pub fn enqueue_with_atomic_spans(
-        &mut self,
-        prompt_tokens: usize,
-        atomic_spans: &[Range<usize>],
-    ) -> Result<SequenceId, ServeError> {
+    /// Enqueue one text prompt within the configured request and token budgets.
+    pub fn enqueue(&mut self, prompt_tokens: usize) -> Result<SequenceId, ServeError> {
         if prompt_tokens == 0 {
             return Err(ServeError::InvalidRequest(
                 "queued prompt token count must be positive".into(),
             ));
         }
-        validate_atomic_spans(
-            0,
-            prompt_tokens,
-            atomic_spans,
-            self.config.step_token_budget,
-        )?;
         if self.waiting.len() >= self.config.max_queued_requests {
             return Err(ServeError::Capacity("scheduler queue is full".into()));
         }
@@ -226,7 +207,7 @@ impl Scheduler {
     /// Plan one row-budgeted step without changing queues or fairness cursors.
     pub fn plan_step(
         &mut self,
-        readiness: &[SequenceReadiness<'_>],
+        readiness: &[SequenceReadiness],
     ) -> Result<Option<StepPlan>, ServeError> {
         if self.outstanding_plan.is_some() {
             return Err(ServeError::Internal(
@@ -241,16 +222,9 @@ impl Scheduler {
                     "sequence readiness contains a duplicate sequence".into(),
                 ));
             }
-            let prompt_end = item
-                .prompt_start()
+            item.prompt_start()
                 .checked_add(item.prompt_rows_remaining())
                 .ok_or_else(|| ServeError::InvalidRequest("prompt extent overflows".into()))?;
-            validate_atomic_spans(
-                item.prompt_start(),
-                prompt_end,
-                item.atomic_spans(),
-                self.config.step_token_budget,
-            )?;
         }
         for id in self
             .active
@@ -319,7 +293,6 @@ impl Scheduler {
             }
             let total_capacity = prefill_remaining.saturating_add(decode_remaining);
             let count = prefill_count(
-                item.prompt_start(),
                 remaining,
                 prefill_remaining,
                 total_capacity,
@@ -328,8 +301,6 @@ impl Scheduler {
                 } else {
                     self.config.prefill_chunk_tokens
                 },
-                item.atomic_spans(),
-                prefill_remaining > 0 || budget > 1,
             );
             if count == 0 {
                 continue;
@@ -394,9 +365,7 @@ impl Scheduler {
                 })
                 .unwrap_or(0);
             let remaining = prompt_remaining.saturating_sub(already);
-            let start = item.prompt_start().saturating_add(already);
             let count = prefill_count(
-                start,
                 remaining,
                 decode_remaining,
                 decode_remaining,
@@ -405,8 +374,6 @@ impl Scheduler {
                 } else {
                     self.config.prefill_chunk_tokens.saturating_sub(already)
                 },
-                item.atomic_spans(),
-                already == 0,
             );
             if count > 0 {
                 prompt_count += usize::from(already <= 1 && already + count > 1);
@@ -563,79 +530,16 @@ impl DecodeProfile {
     }
 }
 
-fn validate_atomic_spans(
-    prompt_start: usize,
-    prompt_end: usize,
-    atomic_spans: &[Range<usize>],
-    step_token_budget: usize,
-) -> Result<(), ServeError> {
-    let mut previous_end = 0;
-    for span in atomic_spans {
-        let width = span.end.saturating_sub(span.start);
-        if span.start >= span.end || span.end > prompt_end || span.start < previous_end {
-            return Err(ServeError::InvalidRequest(
-                "atomic prefill spans must be ordered, non-empty, and within the prompt".into(),
-            ));
-        }
-        if width > step_token_budget {
-            return Err(ServeError::InvalidRequest(format!(
-                "atomic prefill span has {width} tokens; scheduler step budget is {step_token_budget}"
-            )));
-        }
-        if span.start < prompt_start && prompt_start < span.end {
-            return Err(ServeError::InvalidRequest(
-                "cached prefix ends inside an atomic prefill span".into(),
-            ));
-        }
-        previous_end = span.end;
-    }
-    Ok(())
-}
-
-/// Select a prefill prefix without ending inside a model-declared atomic span.
 fn prefill_count(
-    prompt_start: usize,
     prompt_rows_remaining: usize,
     preferred_capacity: usize,
     total_capacity: usize,
     chunk_capacity: usize,
-    atomic_spans: &[Range<usize>],
-    allow_atomic_overflow: bool,
 ) -> usize {
-    let mut count = prompt_rows_remaining
+    prompt_rows_remaining
         .min(preferred_capacity)
         .min(total_capacity)
-        .min(chunk_capacity);
-    for span in atomic_spans {
-        if span.end <= prompt_start {
-            continue;
-        }
-        if span.start < prompt_start {
-            return 0;
-        }
-        if span.start == prompt_start {
-            let width = span.end - span.start;
-            if width > count {
-                if !allow_atomic_overflow || width > prompt_rows_remaining || width > total_capacity
-                {
-                    return 0;
-                }
-                count = width;
-            }
-            continue;
-        }
-        let Some(candidate_end) = prompt_start.checked_add(count) else {
-            return 0;
-        };
-        if span.start >= candidate_end {
-            break;
-        }
-        if candidate_end < span.end {
-            count = span.start - prompt_start;
-            break;
-        }
-    }
-    count
+        .min(chunk_capacity)
 }
 
 #[cfg(test)]
@@ -653,15 +557,14 @@ mod tests {
             .unwrap()
             .with_prompt_slots(Some(slots));
             let ids = [
-                scheduler.enqueue_with_atomic_spans(3, &[]).unwrap(),
-                scheduler.enqueue_with_atomic_spans(3, &[]).unwrap(),
-                scheduler.enqueue_with_atomic_spans(3, &[]).unwrap(),
+                scheduler.enqueue(3).unwrap(),
+                scheduler.enqueue(3).unwrap(),
+                scheduler.enqueue(3).unwrap(),
             ];
             let ready = ids.map(|sequence_id| SequenceReadiness::Prefill {
                 sequence_id,
                 prompt_start: 0,
                 prompt_rows_remaining: NonZeroUsize::new(3).unwrap(),
-                atomic_spans: &[],
             });
             let plan = scheduler.plan_step(&ready).unwrap().unwrap();
             assert_eq!(plan.work().len(), 3);
@@ -678,21 +581,20 @@ mod tests {
         })
         .unwrap()
         .with_prompt_slots(Some(1));
-        let decode = scheduler.enqueue_with_atomic_spans(1, &[]).unwrap();
+        let decode = scheduler.enqueue(1).unwrap();
         let initial = scheduler
             .plan_step(&[SequenceReadiness::Prefill {
                 sequence_id: decode,
                 prompt_start: 0,
                 prompt_rows_remaining: NonZeroUsize::new(1).unwrap(),
-                atomic_spans: &[],
             }])
             .unwrap()
             .unwrap();
         scheduler.commit_step(initial).unwrap();
         let prompts = [
-            scheduler.enqueue_with_atomic_spans(4, &[]).unwrap(),
-            scheduler.enqueue_with_atomic_spans(3, &[]).unwrap(),
-            scheduler.enqueue_with_atomic_spans(3, &[]).unwrap(),
+            scheduler.enqueue(4).unwrap(),
+            scheduler.enqueue(3).unwrap(),
+            scheduler.enqueue(3).unwrap(),
         ];
         let ready = [
             SequenceReadiness::Decode {
@@ -702,19 +604,16 @@ mod tests {
                 sequence_id: prompts[0],
                 prompt_start: 0,
                 prompt_rows_remaining: NonZeroUsize::new(4).unwrap(),
-                atomic_spans: &[],
             },
             SequenceReadiness::Prefill {
                 sequence_id: prompts[1],
                 prompt_start: 0,
                 prompt_rows_remaining: NonZeroUsize::new(3).unwrap(),
-                atomic_spans: &[],
             },
             SequenceReadiness::Prefill {
                 sequence_id: prompts[2],
                 prompt_start: 0,
                 prompt_rows_remaining: NonZeroUsize::new(3).unwrap(),
-                atomic_spans: &[],
             },
         ];
         let plan = scheduler.plan_step(&ready).unwrap().unwrap();
@@ -742,19 +641,18 @@ mod tests {
             ..SchedulerConfig::default()
         })
         .unwrap();
-        let decode = scheduler.enqueue_with_atomic_spans(1, &[]).unwrap();
+        let decode = scheduler.enqueue(1).unwrap();
         let first = scheduler
             .plan_step(&[SequenceReadiness::Prefill {
                 sequence_id: decode,
                 prompt_start: 0,
                 prompt_rows_remaining: NonZeroUsize::new(1).unwrap(),
-                atomic_spans: &[],
             }])
             .unwrap()
             .unwrap();
         scheduler.commit_step(first).unwrap();
 
-        let prefill = scheduler.enqueue_with_atomic_spans(3, &[]).unwrap();
+        let prefill = scheduler.enqueue(3).unwrap();
         let plan = scheduler
             .plan_step(&[
                 SequenceReadiness::Decode {
@@ -764,7 +662,6 @@ mod tests {
                     sequence_id: prefill,
                     prompt_start: 0,
                     prompt_rows_remaining: NonZeroUsize::new(3).unwrap(),
-                    atomic_spans: &[],
                 },
             ])
             .unwrap()

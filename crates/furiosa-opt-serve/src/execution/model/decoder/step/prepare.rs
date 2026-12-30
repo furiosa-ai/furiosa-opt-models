@@ -101,13 +101,7 @@ pub(super) fn validate_batch(
                 ))
             })?;
 
-        let selected = kept_rows(call.keep.clone(), call.token_ids.len());
-        if selected == usize::MAX {
-            return Err(ServeError::InvalidRequest(
-                "decoder output selection is outside appended rows".into(),
-            ));
-        }
-        let kept = selected;
+        let kept = kept_rows(call.keep.clone(), call.token_ids.len())?;
         expected_output_rows = expected_output_rows.checked_add(kept).ok_or_else(|| {
             ServeError::InvalidRequest("decoder output row count overflows".into())
         })?;

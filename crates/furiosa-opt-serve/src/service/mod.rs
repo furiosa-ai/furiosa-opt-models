@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use crate::{config::ServeConfig, execution::ModelInfo, media::MediaUrlFetcher};
+use crate::{config::ServeConfig, execution::ModelInfo};
 
 mod benchmark;
 mod builder;
@@ -39,7 +39,6 @@ struct ServeInner {
     config: ServeConfig,
     model_info: BTreeMap<String, ModelInfo>,
     executors: BTreeMap<String, TaskExecutors>,
-    media_url_fetchers: BTreeMap<String, MediaUrlFetcher>,
     accepting: AtomicBool,
     shutdown_complete: tokio::sync::Mutex<bool>,
 }
@@ -79,7 +78,6 @@ pub(crate) mod test_support {
                 config,
                 model_info: BTreeMap::new(),
                 executors: BTreeMap::from([("transport-fixture".into(), tasks)]),
-                media_url_fetchers: BTreeMap::new(),
                 accepting: AtomicBool::new(true),
                 shutdown_complete: tokio::sync::Mutex::new(false),
             }),

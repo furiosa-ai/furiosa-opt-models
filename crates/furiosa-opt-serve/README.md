@@ -87,15 +87,15 @@ The source boundaries follow the request's transformation and resource ownership
 | Typed service inputs and outputs | `request/` | `ServiceRequest`, `GenerateInput`, `GenerationEvent`, task results |
 | Executor contracts | `ports.rs` | Worker lifecycle plus typed generation, embedding, scoring, encoding, and video tasks |
 | Composition and orchestration | `service/` | `ServeEngine`, builder, registered executors, dispatch, model inspection, benchmark |
-| Wire protocols | `api/http/`, `api/openai/` | HTTP server, native handlers, OpenAI DTOs, collection and streaming |
-| Input preparation | `preprocessing/` | `Processor`, Gemma4 media processor, prepared media and token spans |
+| Wire protocols | `api/http/`, `api/openai/` | HTTP server, native handlers, Protocol-specific Completions/Responses DTOs and streams, shared typed normalization |
+| Input preparation | `preprocessing/` | Text tokenizer/chat templates and standalone Gemma4 image/audio/frame transforms |
 | Admission and scheduling | `scheduling/` | Input preflight, `Scheduler`, `DpRouter`, route leases |
 | Accepted decoder requests | `execution/`, `execution/group/` | `EngineExecutor`, scheduler worker state, generation/score execution, stop matching |
 | Cache leases and reuse | `execution/cache/` | `PagedCache`, sequence leases, prefix index, page pools |
 | Native model execution | `execution/model/` | `decoder` load/steps/group cache, `encoder` load/operands, `diffusion/minimax_h3` pipeline/layout; inspection and shared readback |
-| Media orchestration and packaging | `media/` | Encoding/video workers, URL fetching, H3 denoising schedule and MP4 packaging |
+| Media orchestration and packaging | `media/` | Encoding/video workers, H3 denoising schedule and MP4 packaging |
 
-`checkpoint.rs` owns resolved model identity, `topology.rs` and `placement.rs` own logical and physical placement, and `devices.rs` owns the preopened-device handoff. `origins.rs` owns remote-origin policy. `lifecycle.rs`, `metrics.rs`, and `error.rs` provide shared cancellation, observation, and error contracts; transports and implementations consume them.
+`checkpoint.rs` owns resolved model identity, `topology.rs` and `placement.rs` own logical and physical placement, and `devices.rs` owns the preopened-device handoff. `lifecycle.rs`, `metrics.rs`, and `error.rs` provide shared cancellation, observation, and error contracts; transports and implementations consume them.
 
 ## Scheduling and cache
 

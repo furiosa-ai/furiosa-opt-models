@@ -70,15 +70,15 @@ struct RuntimeSequence {
 
 struct PendingDelta {
     choice_index: usize,
-    token_id: u32,
+    token_id: Option<u32>,
     text: String,
 }
 
 struct WorkerState {
+    sequences: BTreeMap<SequenceId, RuntimeSequence>,
     group: DecoderGroupInstance,
     scheduler: Scheduler,
     processor: Arc<Processor>,
-    sequences: BTreeMap<SequenceId, RuntimeSequence>,
     cache_namespace_prefix: String,
     model_config: ModelConfig,
     snapshot: CheckpointSnapshot,
@@ -151,8 +151,13 @@ impl DecoderGroupHandle {
         };
         self.commands
             .try_send(WorkerMessage::Submit(command))
-            .map_err(|_| {
-                ServeError::Capacity("model-group command queue is full or closed".into())
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    ServeError::Capacity("model-group command queue is full".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    ServeError::ModelUnavailable("model-group command queue is closed".into())
+                }
             })?;
         match acceptance.await {
             Ok(Ok(())) => Ok(ReceiverStream::new(receiver)),
@@ -433,7 +438,7 @@ async fn run_worker(
             Err(mpsc::error::TryRecvError::Empty) => {}
             Err(mpsc::error::TryRecvError::Disconnected) => commands_closed = true,
         }
-        cancel_finished(state).await;
+        cancel_finished(state);
         if commands_closed
             && commands.is_empty()
             && state.scheduler.active_len() == 0
@@ -474,7 +479,6 @@ async fn run_worker(
                         sequence_id: *id,
                         prompt_start,
                         prompt_rows_remaining,
-                        atomic_spans: &[],
                     }),
                     (None, true) => Ok(SequenceReadiness::Decode { sequence_id: *id }),
                     (None, false) => Ok(SequenceReadiness::Idle { sequence_id: *id }),
@@ -484,7 +488,7 @@ async fn run_worker(
         let readiness = match readiness {
             Ok(readiness) => readiness,
             Err(error) => {
-                fail_worker(state, healthy, error.to_string()).await;
+                fail_worker(state, healthy, error.to_string());
                 return;
             }
         };
@@ -531,12 +535,12 @@ async fn run_worker(
                 continue;
             }
             Err(error) => {
-                fail_worker(state, healthy, error.to_string()).await;
+                fail_worker(state, healthy, error.to_string());
                 return;
             }
         };
         if let Err(error) = execute_step(state, plan).await {
-            fail_worker(state, healthy, error.to_string()).await;
+            fail_worker(state, healthy, error.to_string());
             return;
         }
     }
@@ -599,7 +603,7 @@ async fn handle_message(
             };
             let _ = reply.send(result);
             if let Some(message) = failure {
-                fail_worker(state, healthy, message).await;
+                fail_worker(state, healthy, message);
                 true
             } else {
                 false
@@ -608,14 +612,13 @@ async fn handle_message(
     }
 }
 
-async fn fail_worker(state: &mut WorkerState, healthy: &AtomicBool, message: String) {
+fn fail_worker(state: &mut WorkerState, healthy: &AtomicBool, message: String) {
     healthy.store(false, Ordering::Release);
     state.group.retire_cache();
     for (_, sequence) in std::mem::take(&mut state.sequences) {
         let _ = sequence
             .events
-            .send(Err(ServeError::Device(message.clone())))
-            .await;
+            .try_send(Err(ServeError::Device(message.clone())));
     }
 }
 

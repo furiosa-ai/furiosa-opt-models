@@ -25,11 +25,11 @@ use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
 use crate::{
-    config::read_api_key, error::ServeError, metrics::prometheus_handle, service::ServeEngine,
+    config::http_api_key, error::ServeError, metrics::prometheus_handle, service::ServeEngine,
 };
 
-use super::{encode_media, health, native_generate, ready};
-use crate::api::openai::{classify, embeddings, generate_video, models, rerank};
+use super::{encode, health, native_generate, ready};
+use crate::api::openai::{classify, embeddings, models, rerank, videos_sync};
 
 pub(crate) struct HttpServerConfig {
     pub(crate) bind: SocketAddr,
@@ -93,13 +93,13 @@ impl ServeEngine {
                 post(crate::api::openai::chat_completions),
             )
             .route("/v1/completions", post(crate::api::openai::completions))
-            .route("/v1/responses", post(crate::api::openai::create_response))
+            .route("/v1/responses", post(crate::api::openai::responses))
             .route("/v1/native/generate", post(native_generate))
             .route("/v1/embeddings", post(embeddings))
             .route("/v1/rerank", post(rerank))
             .route("/classify", post(classify))
-            .route("/v1/videos/sync", post(generate_video))
-            .route("/v1/encode", post(encode_media))
+            .route("/v1/videos/sync", post(videos_sync))
+            .route("/v1/encode", post(encode))
             .layer(DefaultBodyLimit::max(config.max_request_bytes))
             .layer(TraceLayer::new_for_http())
             .layer(middleware::from_fn_with_state(auth, authenticate))
@@ -156,17 +156,9 @@ async fn shutdown_signal() {
 }
 
 pub(super) fn auth_state(config: &HttpServerConfig) -> Result<AuthState, ServeError> {
-    let Some(name) = config.api_key_env.as_deref() else {
-        if !config.bind.ip().is_loopback() {
-            return Err(ServeError::Config(
-                "non-loopback bind requires api_key_env".into(),
-            ));
-        }
-        return Ok(AuthState { api_key_hash: None });
-    };
-    let key = read_api_key(name)?;
+    let key = http_api_key(config.bind, config.api_key_env.as_deref())?;
     Ok(AuthState {
-        api_key_hash: Some(Sha256::digest(key.as_bytes()).into()),
+        api_key_hash: key.map(|key| Sha256::digest(key.as_bytes()).into()),
     })
 }
 
