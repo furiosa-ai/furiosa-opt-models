@@ -57,8 +57,8 @@ pub(crate) fn write_span<
     let rows = packed
         .view_mut()
         .tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) #{!} R, W]>(at);
-    // SAFETY: the tile's rows are the span's in order; only the row axis is renamed.
-    let rows = unsafe { rows.reshape::<Chips, m![{ SpanRows<LIVE, ROWS> } #{!} R, W]>() };
+    // The tile's rows are the span's in order; only the row axis is renamed.
+    let rows = rows.relabel::<Chips, m![{ SpanRows<LIVE, ROWS> } #{!} R, W]>();
     contramap::<_, { Transport::Tdma }, (), _>(device, (span.view(), rows));
 }
 
@@ -77,8 +77,8 @@ pub(crate) fn read_span<
     let rows = packed
         .view()
         .tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) # R, W]>(at);
-    // SAFETY: the tile's rows are the span's in order; only the row axis is renamed.
-    let rows = unsafe { rows.reshape::<Chips, m![{ SpanRows<LIVE, ROWS> } # R, W]>() };
+    // The tile's rows are the span's in order; only the row axis is renamed.
+    let rows = rows.relabel::<Chips, m![{ SpanRows<LIVE, ROWS> } # R, W]>();
     let mut span = HbmTensor::new();
     contramap::<_, { Transport::Tdma }, (), _>(device, (rows, span.view_mut()));
     span
@@ -94,8 +94,8 @@ pub fn trim<R: AxisName, W: AxisName, Chips: M>(
     let rows = embedded
         .view()
         .tile::<m![R], { Timestep::SIZE }, m![R = (Timestep) # R, W]>(0);
-    // SAFETY: the tile is the leading rows in order; only the row axis is renamed.
-    let rows = unsafe { rows.reshape::<Chips, m![Timestep # R, W]>() };
+    // The tile is the leading rows in order; only the row axis is renamed.
+    let rows = rows.relabel::<Chips, m![Timestep # R, W]>();
     contramap::<_, { Transport::Tdma }, (), _>(device, (rows, time.view_mut()));
     time
 }

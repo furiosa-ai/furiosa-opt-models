@@ -488,8 +488,8 @@ pub fn append_registers<W: AxisName, R: AxisName, const AT: usize, const N: usiz
     let target = stream
         .view_mut()
         .tile::<m![R], N, m![R = ({ L<N> }) #{!} R, W]>(AT);
-    // SAFETY: the tile's rows are the run's in order; only the row axis is renamed.
-    let target = unsafe { target.reshape::<Chips, m![{ L<N> } #{!} R, W]>() };
+    // The tile's rows are the run's in order; only the row axis is renamed.
+    let target = target.relabel::<Chips, m![{ L<N> } #{!} R, W]>();
     let rows: &HbmTensor<f32, Chips, m![{ L<N> }, W]> = rows;
     contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
     stream

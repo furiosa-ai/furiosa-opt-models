@@ -79,17 +79,17 @@ impl<
                 .view()
                 .tile::<m![Spans], 1, m![Spans = 1 # Spans, Span]>(live - 1)
                 .tile::<m![Span], { HalfSpan::SIZE }, m![Spans = 1 # Spans, Span = 1024 # Span]>(0);
-            // SAFETY: the tile's keys are the span's first half in order; only the axis is renamed.
-            let seen = unsafe { seen.reshape::<Chips, m![Spans = 1 # Spans, HalfSpan # Span]>() };
+            // The tile's keys are the span's first half in order; only the axis is renamed.
+            let seen = seen.relabel::<Chips, m![Spans = 1 # Spans, HalfSpan # Span]>();
             let seen = contramap::<
                 DmTensor<bf16, Chips, m![2], Copies<HalfSpan, 32>, m![HalfSpan % 32]>,
                 { Transport::Tdma },
                 (),
                 _,
             >(device, seen);
-            // SAFETY: both clusters and every query group hold the same visibility; only broadcast
+            // Both clusters and every query group hold the same visibility; only broadcast
             // axes are named.
-            unsafe { seen.reshape() }
+            seen.relabel()
         };
         let Landed {
             rows: next_rows,

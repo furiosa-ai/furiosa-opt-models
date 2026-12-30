@@ -119,8 +119,8 @@ where
         for copy in 0..TileRows::SIZE / ROWS {
             packed::write_span(device, query, &mut tile, copy * ROWS);
         }
-        // SAFETY: a row is its heads in order, two a pair.
-        let tile: flash::Queries<TileRows, HeadPairs<W>, Chips> = unsafe { tile.reshape() };
+        // A row is its heads in order, two a pair.
+        let tile: flash::Queries<TileRows, HeadPairs<W>, Chips> = tile.relabel();
         let tokens = |device: &mut Device, rows: &Rows<bf16, Text<LIVE, ROWS>, W, Chips>| {
             let mut tokens = HbmTensor::new();
             for copy in 0..K::SIZE * flash::Span::SIZE / ROWS {
@@ -133,8 +133,8 @@ where
             &mut *device,
             (&tile, &keys, &values, (&flash::Scattered(visible), live)),
         );
-        // SAFETY: a row is its heads in order, two a pair.
-        let output: Rows<bf16, TileRows, W, Chips> = unsafe { output.reshape() };
+        // A row is its heads in order, two a pair.
+        let output: Rows<bf16, TileRows, W, Chips> = output.relabel();
         packed::read_span(device, &output, 0)
     }
 }
@@ -1245,26 +1245,25 @@ fn copy_tokens<Spans: AxisName, const N: usize, R: AxisName, W: AxisName, Chips:
     type P<W> = Symbol<HeadPairs<W>>;
     type K<Spans> = Symbol<KeyRows<Spans>>;
     type L<const N: usize> = Symbol<Run<N>>;
-    // SAFETY: a row is its heads in order, two a pair.
-    let source = unsafe { rows.view().reshape::<Chips, m![R, { P<W> }, Duo, Head]>() }
+    // A row is its heads in order, two a pair.
+    let source = rows
+        .view()
+        .relabel::<Chips, m![R, { P<W> }, Duo, Head]>()
         .tile::<m![R], N, m![R = ({ L<N> }) # R, { P<W> }, Duo, Head]>(from);
-    // SAFETY: the tile's rows are the run's in order; only the row axis is renamed.
-    let source = unsafe { source.reshape::<Chips, m![{ L<N> } # R, { P<W> }, Duo, Head]>() };
-    // SAFETY: a head's keys of every span are its keys in order.
-    let target = unsafe {
-        tokens
-            .view_mut()
-            .reshape::<Chips, m![{ P<W> }, Duo, { K<Spans> }, Head]>()
-    }
-    .tile::<m![{ K<Spans> }], N, m![
-        { P<W> },
-        Duo,
-        { K<Spans> } = ({ L<N> }) #{!} ({ K<Spans> }),
-        Head
-    ]>(to);
-    // SAFETY: the tile's keys are the run's in order; only the key axis is renamed.
-    let target =
-        unsafe { target.reshape::<Chips, m![{ P<W> }, Duo, { L<N> } #{!} ({ K<Spans> }), Head]>() };
+    // The tile's rows are the run's in order; only the row axis is renamed.
+    let source = source.relabel::<Chips, m![{ L<N> } # R, { P<W> }, Duo, Head]>();
+    // A head's keys of every span are its keys in order.
+    let target = tokens
+        .view_mut()
+        .relabel::<Chips, m![{ P<W> }, Duo, { K<Spans> }, Head]>()
+        .tile::<m![{ K<Spans> }], N, m![
+            { P<W> },
+            Duo,
+            { K<Spans> } = ({ L<N> }) #{!} ({ K<Spans> }),
+            Head
+        ]>(to);
+    // The tile's keys are the run's in order; only the key axis is renamed.
+    let target = target.relabel::<Chips, m![{ P<W> }, Duo, { L<N> } #{!} ({ K<Spans> }), Head]>();
     contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
 }
 

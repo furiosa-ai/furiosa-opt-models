@@ -429,9 +429,9 @@ pub(super) fn clear<R: AxisName, W: AxisName, C: M>(
             let target = output
                 .view_mut()
                 .tile::<m![R], 1, m![R = 1 #{!} R, W]>(first + row);
-            // SAFETY: retain the single row and its allocation padding as a row axis.
+            // Retain the single row and its allocation padding as a row axis.
             // Flattening that padding into W would change the requested feature view.
-            let target = unsafe { target.reshape::<C, m![{ Symbol<Batch<1>> } #{!} R, W]>() };
+            let target = target.relabel::<C, m![{ Symbol<Batch<1>> } #{!} R, W]>();
             contramap::<_, { Transport::Tdma }, (), _>(device, (zero.view(), target));
         }
     }

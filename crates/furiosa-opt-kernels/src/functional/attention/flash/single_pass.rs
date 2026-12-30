@@ -752,8 +752,8 @@ fn raise<Chips: M, K: AxisName, const KEYS: usize>(
     held: AgreedTop<Chips>,
     scale: f32,
 ) -> Peak<Chips> {
-    // SAFETY: a group's key slices hold the same running maximum; only the slice axis is renamed.
-    let held: Top<Chips, Groups, Rows, 512, K, KEYS> = unsafe { held.reshape() };
+    // A group's key slices hold the same running maximum; only the slice axis is renamed.
+    let held: Top<Chips, Groups, Rows, 512, K, KEYS> = held.relabel();
     let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> = reduce(
         device,
         Reduce::<
@@ -776,8 +776,8 @@ fn raise<Chips: M, K: AxisName, const KEYS: usize>(
         >::on(|x| x.narrow().mul(scale), |m| m.pad().max(&held)),
         scores.view(),
     );
-    // SAFETY: every key slice of a group received the same maximum.
-    unsafe { raised.reshape() }
+    // Every key slice of a group received the same maximum.
+    raised.relabel()
 }
 
 fn weigh<Chips: M, K: AxisName, const KEYS: usize>(
@@ -790,11 +790,10 @@ fn weigh<Chips: M, K: AxisName, const KEYS: usize>(
     OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
 ) {
     let values = {
-        // SAFETY: a group's key slices hold the same maximum; only the slice axis is renamed.
-        let peak = unsafe {
-            top.view()
-                .reshape::<Chips, Cluster, Slices<Groups, K, KEYS>, m![Rows % 512]>()
-        };
+        // A group's key slices hold the same maximum; only the slice axis is renamed.
+        let peak = top
+            .view()
+            .relabel::<Chips, Cluster, Slices<Groups, K, KEYS>, m![Rows % 512]>();
         let operand: Top<Chips, Groups, Rows, 512, K, KEYS> =
             contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device, peak,
