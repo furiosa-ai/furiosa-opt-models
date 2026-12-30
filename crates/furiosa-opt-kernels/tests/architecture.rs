@@ -33,28 +33,17 @@ const PRIMITIVES: &str = "src/primitives/";
 const FUNCTIONS: &str = "src/functional/";
 const MODULES: &str = "src/modules/";
 
-/// The kernels a module still names itself, as a register is in their signature.
-const MODULE_KERNELS: &[(&str, &[&str])] = &[
-    (
-        "src/modules/normalization/final_norm.rs",
-        &[
-            "crate::kernels::normalization::adaptive::Operand",
-            "crate::kernels::normalization::adaptive::widened",
-        ],
-    ),
-    (
-        "src/modules/normalization/rms_norm.rs",
-        &["crate::kernels::normalization::Learned"],
-    ),
-    (
-        "src/modules/rotary/mod.rs",
-        &["crate::kernels::rotary::rotate_vrf"],
-    ),
+/// The modules that one model takes so far: a schedule or a checkpoint's loader names them here, or
+/// they hold a weight format that any model may be stored in.
+const ONE_MODEL: &[&str] = &[
+    "src/modules/attention/items.rs",
+    "src/modules/convolution/transpose.rs",
+    "src/modules/linear/joint.rs",
+    "src/modules/linear/scaled.rs",
 ];
 
 /// The parts of a model, beside its schedule, that still compose passes themselves.
 const MODEL_PASSES: &[&str] = &[
-    "src/models/diffusion/guidance.rs",
     "src/models/diffusion/minimax_h3/audio/latent.rs",
     "src/models/diffusion/minimax_h3/audio/snake.rs",
     "src/models/diffusion/minimax_h3/audio/waveform.rs",
@@ -69,14 +58,7 @@ const PROGRAMS: &[&str] = &[
 ];
 
 /// What a folder of models holds beside a model.
-const SHARED: &[&str] = &[
-    "channel_scaled",
-    "dense",
-    "guidance",
-    "launch",
-    "mod",
-    "rows",
-];
+const SHARED: &[&str] = &["channel_scaled", "dense", "launch", "mod", "rows"];
 
 /// What the crate and its operations hold, and nothing beside them.
 const TREE: &[(&str, &[&str])] = &[
@@ -274,6 +256,13 @@ fn computes(code: &str) -> bool {
         .contains("primitives")
 }
 
+/// The module that the file at `path` is.
+fn module(path: &str) -> String {
+    let path = path.trim_end_matches(".rs");
+    let path = path.trim_end_matches("/mod").trim_end_matches("/lib");
+    path.replacen("src", "crate", 1).replace('/', "::")
+}
+
 /// The shipped text of every module of the crate by its path, without comments. A module written in
 /// its parent's file is one of its own.
 fn modules() -> BTreeMap<String, String> {
@@ -298,9 +287,7 @@ fn modules() -> BTreeMap<String, String> {
     }
     let mut modules = BTreeMap::new();
     for (path, text) in sources("src") {
-        let path = path.trim_end_matches(".rs");
-        let path = path.trim_end_matches("/mod").trim_end_matches("/lib");
-        let name = path.replacen("src", "crate", 1).replace('/', "::");
+        let name = module(&path);
         let text: String = (shipped(&text).lines())
             .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
             .flat_map(|line| [line.trim_end(), "\n"])
@@ -546,28 +533,87 @@ fn functions_expose_no_register() {
 /// A module calls functions, not the kernels that run them.
 #[test]
 fn modules_name_no_kernel() {
-    let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (path, text) in sources(MODULES) {
-        let text = shipped(&text);
-        let kernels = (imports(text).into_iter().map(|(_, path)| path))
-            .filter(|path| path.starts_with("crate::kernels"));
-        let inline = (text.lines())
-            .filter(|line| !line.starts_with("use ") && !line.trim_start().starts_with("//"))
-            .flat_map(paths)
-            .filter(|path| path.starts_with("crate::kernels"))
-            .map(str::to_owned);
-        let kernels: BTreeSet<_> = kernels.chain(inline).collect();
-        if !kernels.is_empty() {
-            named.insert(path, kernels);
+    let named: Vec<_> = sources(MODULES)
+        .into_iter()
+        .filter(|(_, text)| code(shipped(text)).contains("crate::kernels"))
+        .map(|(path, _)| path)
+        .collect();
+    assert!(named.is_empty(), "import `functional` instead: {named:#?}");
+}
+
+/// A file of `modules` serves several models, whether they name it or a module that does. What one
+/// model takes is a part of that model.
+#[test]
+fn a_module_serves_several_models() {
+    let modules = modules();
+    let files: BTreeMap<_, _> = sources("src")
+        .into_iter()
+        .map(|(path, _)| (module(&path), path))
+        .collect();
+    // A module written in its parent's file belongs to that file.
+    let file = |module: &str| {
+        let mut module = module;
+        while !files.contains_key(module) {
+            module = module.rsplit_once("::").unwrap().0;
+        }
+        files[module].as_str()
+    };
+    let mut callers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (name, text) in &modules {
+        let caller = file(name);
+        let named = (imports(text).into_iter().map(|(_, path)| path)).chain(
+            paths(text)
+                .filter(|path| path.contains("::"))
+                .map(str::to_owned),
+        );
+        for (declaring, _) in named.filter_map(|path| resolve(&modules, name, &path)) {
+            let declaring = file(&declaring);
+            // A folder names what it re-exports, which is no use of it.
+            let folder = caller.strip_suffix("mod.rs");
+            if declaring != caller && folder.is_none_or(|folder| !declaring.starts_with(folder)) {
+                callers.entry(declaring).or_default().insert(caller);
+            }
         }
     }
-    let listed = (MODULE_KERNELS.iter())
-        .map(|(path, kernels)| {
-            let kernels = kernels.iter().map(|kernel| (*kernel).to_owned());
-            ((*path).to_owned(), kernels.collect())
+    let single: Vec<_> = (sources(MODULES).iter())
+        .filter(|(_, text)| {
+            shipped(text)
+                .lines()
+                .any(|line| line.starts_with("pub struct "))
+        })
+        .filter_map(|(path, _)| {
+            let mut open = vec![path.as_str()];
+            let (mut seen, mut models) = (BTreeSet::new(), BTreeSet::new());
+            while let Some(path) = open.pop() {
+                for caller in callers.get(path).into_iter().flatten() {
+                    if caller.starts_with("src/models/") {
+                        models.insert(model(caller));
+                    } else if seen.insert(caller) {
+                        open.push(caller);
+                    }
+                }
+            }
+            // What the decoders share serves each of them.
+            (models.len() < 2 && !models.contains(&None)).then(|| path.clone())
         })
         .collect();
-    assert_eq!(named, listed, "import `functional` instead");
+    assert_eq!(single, ONE_MODEL, "move into its model");
+}
+
+/// An operation without a program yet is a leaf of the catalog: a module, or a part of a model's
+/// tree. No kernel, primitive or schedule stops at one.
+#[test]
+fn todo_stays_in_the_catalog() {
+    let stopping: Vec<_> = sources("src")
+        .into_iter()
+        .filter(|(path, text)| {
+            let catalog =
+                path.starts_with(MODULES) || path.starts_with("src/models/") && !schedules(path);
+            !catalog && code(text).contains("todo!(")
+        })
+        .map(|(path, _)| path)
+        .collect();
+    assert!(stopping.is_empty(), "write its program: {stopping:#?}");
 }
 
 /// A tensor is data: whatever moves or computes one is an op.
