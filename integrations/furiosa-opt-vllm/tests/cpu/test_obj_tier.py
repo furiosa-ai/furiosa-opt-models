@@ -405,8 +405,6 @@ def test_obj_schedule_hook_releases_exports_before_same_thread_device_submission
     from vllm.v1.kv_offload.base import ScheduleEndContext
     from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 
-    from furiosa_opt_models.cache_transfer import PageCopies
-
     host = _HostPool([b"page0001", b"page0002", bytes(8), bytes(8)])
     agent = _Agent()
     manager = _manager(monkeypatch, host, agent)
@@ -415,7 +413,6 @@ def test_obj_schedule_hook_releases_exports_before_same_thread_device_submission
     assert [buffer.active for buffer in host.buffers] == [1, 1, 0, 0]
 
     class Device:
-        placement = SimpleNamespace(chips=[0])
         submitted = 0
 
         def to_host(self, pairs):
@@ -427,23 +424,10 @@ def test_obj_schedule_hook_releases_exports_before_same_thread_device_submission
             self.submitted += 1
             return SimpleNamespace(done=lambda: True, wait=lambda: None)
 
-    class Layer:
-        def __init__(self):
-            self.data = bytearray(32)
-            self.data[16:24] = b"device02"
-
-        def __getitem__(self, entries):
-            return memoryview(self.data)[entries.start * 8 : entries.stop * 8]
-
     device = Device()
-    cache = SimpleNamespace(
-        spec=SimpleNamespace(layers=[0], entry_bytes=8),
-        count=4,
-        layers=[Layer()],
-    )
-    copies = PageCopies([cache], device)
+    pairs = [(memoryview(b"device02"), host.buffer(2).tensor)]
     with pytest.raises(BufferError, match="exported pages"):
-        copies.copy_out([(2, [(0, 2)])], host)
+        device.to_host(pairs)
     order = []
 
     def cascade():
@@ -467,12 +451,11 @@ def test_obj_schedule_hook_releases_exports_before_same_thread_device_submission
     policy.on_schedule_end(ScheduleEndContext(new_req_ids=(), preempted_req_ids=()))
     assert order == ["poll", "external", "promotions", "cascades", "lookup"]
     assert all(buffer.active == 0 for buffer in host.buffers)
-    copies.copy_out([(2, [(0, 2)])], host).wait()
+    device.to_host(pairs).wait()
     assert device.submitted == 1
     assert bytes(host.buffers[2].data) == b"device02"
     results = list(manager.get_finished_jobs())
     assert len(results) == 2 and all(result.success for result in results)
-    copies.shutdown()
     manager.shutdown()
 
 

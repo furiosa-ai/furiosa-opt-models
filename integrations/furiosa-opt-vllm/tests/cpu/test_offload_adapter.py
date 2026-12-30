@@ -9,7 +9,21 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
 
+from furiosa_opt_models.decoder.cache import PageLayout, Spec
 from furiosa_opt_vllm.decoder.cache.offload import worker
+
+
+def _metadata_page_layout(caches: list[SimpleNamespace], chips: int) -> SimpleNamespace:
+    """Compute native geometry for framework tests whose device caches are metadata doubles."""
+    geometry = PageLayout.from_specs(
+        [cache.spec for cache in caches], [cache.count for cache in caches], chips
+    )
+    return SimpleNamespace(
+        caches=tuple(caches),
+        buffer_bytes=geometry.buffer_bytes,
+        layer_ranges=geometry.layer_ranges,
+        fingerprint=geometry.fingerprint,
+    )
 
 
 def test_vllm_routes_preserve_transfer_page_order() -> None:
@@ -90,9 +104,6 @@ def test_canonical_mapping_uses_stable_cache_metadata() -> None:
 
 def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None:
     class FakeCopier:
-        buffer_bytes = 8
-        layer_ranges = [[(0, 8)]]
-
         def __init__(
             self, _cache: object, _device: object, *, layout: object | None = None
         ) -> None:
@@ -111,6 +122,7 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
 
     monkeypatch.setattr(worker, "PageCopies", FakeCopier)
     monkeypatch.setattr(worker, "PagePool", FakeHostBufferPool)
+    monkeypatch.setattr(worker, "PageLayout", SimpleNamespace(of=_metadata_page_layout))
     monkeypatch.setattr(worker.host_pool, "register", lambda *_args: None)
     monkeypatch.setattr(worker.host_pool, "unregister", lambda *_args: None)
 
@@ -127,11 +139,7 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
     cache = SimpleNamespace(
         count=4,
         layers=[bytearray(32)],
-        layout=lambda logical_groups=None: SimpleNamespace(
-            buffer_bytes=8,
-            layer_ranges=[[(0, 8)]],
-        ),
-        spec=SimpleNamespace(layers=[0], entry_bytes=8),
+        spec=Spec.Paged([0], 2, 8),
     )
     spec = SimpleNamespace(
         blocks_per_chunk=2,
@@ -208,6 +216,7 @@ def test_vllm_host_requires_budget_for_every_offload_page(
 
     monkeypatch.setattr(worker, "PageCopies", Copier, raising=False)
     monkeypatch.setattr(worker, "PagePool", HostBufferPool, raising=False)
+    monkeypatch.setattr(worker, "PageLayout", SimpleNamespace(of=_metadata_page_layout))
     monkeypatch.setattr(worker.host_pool, "register", lambda *_args: None)
     monkeypatch.setattr(worker.host_pool, "unregister", lambda *_args: None)
 
@@ -221,13 +230,10 @@ def test_vllm_host_requires_budget_for_every_offload_page(
         ),
     )
     cache_config = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group])
-    cache_spec = SimpleNamespace(layers=[0], entry_bytes=8)
-    layout = SimpleNamespace(buffer_bytes=8, layer_ranges=[[(0, 8)]])
     cache = SimpleNamespace(
         count=4,
         layers=[bytearray(32)],
-        spec=cache_spec,
-        layout=lambda _groups: layout,
+        spec=Spec.Paged([0], 2, 8),
     )
     config = SimpleNamespace(
         canonical_layout=False,

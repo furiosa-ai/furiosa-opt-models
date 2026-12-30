@@ -793,17 +793,16 @@ def test_sglang_layout_does_not_replace_engine_storage_layout(monkeypatch) -> No
     import torch
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
+    from furiosa_opt_models.decoder.cache import Spec
     from furiosa_opt_sglang.decoder.cache.offload import adapter
     from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
-    storage_layout = SimpleNamespace(layer_ranges=[[(0, 64)]], buffer_bytes=64)
+    storage_spec = Spec.Paged([0], 16, 64)
+    storage_layout = adapter.PageLayout.from_specs([storage_spec], [2], 1)
 
     class Storage:
-        spec = SimpleNamespace(layers=[0], entry_bytes=64)
+        spec = storage_spec
         count = 2
-
-        def layout(self):
-            return storage_layout
 
     class Cache:
         storage = Storage()
@@ -818,7 +817,7 @@ def test_sglang_layout_does_not_replace_engine_storage_layout(monkeypatch) -> No
 
     class Copier:
         def __init__(self, _storage, _device, *, layout):
-            pass
+            assert layout is storage_layout
 
     class HostBufferPool:
         @staticmethod
@@ -827,13 +826,22 @@ def test_sglang_layout_does_not_replace_engine_storage_layout(monkeypatch) -> No
 
     monkeypatch.setattr(adapter, "PageCopies", Copier)
     monkeypatch.setattr(adapter, "PagePool", HostBufferPool)
+    layout_calls = []
+
+    def layout_of(caches, chips):
+        layout_calls.append((caches, chips))
+        return storage_layout
+
+    monkeypatch.setattr(adapter, "PageLayout", SimpleNamespace(of=layout_of))
     monkeypatch.setattr(HostKVCache, "_allocate_host_buffer", lambda _self: None)
 
     host = Host(Cache(), ratio=0.5, size=0, page_size=16)
 
     assert host.layout == "page_first"
-    assert host.storage_layout.buffer_bytes == storage_layout.buffer_bytes
-    assert host.storage_layout.layer_ranges == ((tuple(storage_layout.layer_ranges[0])),)
+    assert layout_calls == [(Cache.storages, 1)]
+    assert host.storage_layout is storage_layout
+    assert host.storage_layout.buffer_bytes == 64
+    assert host.storage_layout.layer_ranges == (((0, 64),),)
 
 
 @pytest.mark.parametrize(
