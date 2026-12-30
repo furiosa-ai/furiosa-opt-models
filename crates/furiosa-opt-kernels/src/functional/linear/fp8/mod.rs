@@ -1,13 +1,7 @@
 //! E4M3 projections, named by the granularity of their scales.
 
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Reduced, Slices};
-use crate::Module;
 use crate::functional::activation::elementwise::cast::convert;
 use crate::functional::scalar;
 use crate::primitives::hardware::ve::{Packets, Turned};
@@ -15,6 +9,7 @@ use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with}
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::quantization::{Quantization, Scaled};
+use furiosa_opt_std::prelude::*;
 
 /// FP32 tensor scale in the first lane of an eight-element padded vector.
 pub type Scale<Chips = Chip> = HbmTensor<f32, Chips, m![1 # 8]>;
@@ -35,238 +30,163 @@ pub(crate) type ChannelScaled<In, Out, X = Dram> = Scaled<
     <X as Memory>::Tensor<f32, Chip, m![Out, 1 # 8]>,
     { Quantization::Fp8Channel },
 >;
-
-/// Static per-tensor activation and weight scales: its checkpoint's `weight`, `weight_scale` and
-/// `input_scale`, the coefficients held as `W` and the scales as `S`, owned or borrowed.
-#[derive(DeviceSend)]
-pub struct TensorScaled<
-    In: AxisName,
-    Out: AxisName,
-    D: Scalar = bf16,
-    Chips: M = Chip,
-    W = HbmTensor<f8e4m3, Chips, m![Out, In]>,
-    S = Scale<Chips>,
-> {
-    /// Compile-time output dtype; the final projection casts its FP32 result to D.
-    pub output: PhantomData<D>,
-    /// E4M3 coefficients in [output, input] order.
-    pub weight: W,
-    /// Multiply the contracted result by this scale to restore weight units.
-    pub weight_scale: S,
-    /// Divide BF16 activations before E4M3 quantization, then multiply the result by this scale.
-    pub input_scale: S,
-    pub shape: PhantomData<fn() -> (In, Out, Chips)>,
-}
-
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.
-impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M, W, S>
-    Module<HbmTensorView<'_, bf16, Chips, m![I]>> for TensorScaled<I, Out, D, Chips, W, S>
+pub fn row<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>(
+    device: &mut Device,
+    input: HbmTensorView<'_, bf16, Chips, m![I]>,
+    weight: &HbmTensor<f8e4m3, Chips, m![Out, I]>,
+    weight_scale: &Scale<Chips>,
+    input_scale: &Scale<Chips>,
+) -> Vector<Out, D, Chips>
 where
     f32: CastEngineCast<D>,
-    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
-    S: Borrow<Scale<Chips>>,
 {
-    type Output = Vector<Out, D, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: HbmTensorView<'_, bf16, Chips, m![I]>,
-    ) -> Self::Output {
-        if const { D::BITS != 8 } {
-            self.tiled::<D, 4>(device, input)
-        } else if const { Out::SIZE.is_multiple_of(64 * 8) } {
-            self.tiled::<D, 8>(device, input)
-        } else {
-            // Too few rows per slice for eight-byte tiles of 8-bit values: narrow after the fact.
-            let output = self.tiled::<bf16, 4>(device, input);
-            let wide = contramap::<
-                DmTensor<bf16, Chips, Cluster, m![1 # 256], m![Out]>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(device, &output);
-            let output = convert(device, wide);
-            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &output)
-        }
+    if const { D::BITS != 8 } {
+        tiled::<_, _, _, D, 4>(device, input, weight, weight_scale, input_scale)
+    } else if const { Out::SIZE.is_multiple_of(64 * 8) } {
+        tiled::<_, _, _, D, 8>(device, input, weight, weight_scale, input_scale)
+    } else {
+        // Too few rows per slice for eight-byte tiles of 8-bit values: narrow after the fact.
+        let output = tiled::<_, _, _, bf16, 4>(device, input, weight, weight_scale, input_scale);
+        let wide = contramap::<
+            DmTensor<bf16, Chips, Cluster, m![1 # 256], m![Out]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, &output);
+        let output = convert(device, wide);
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &output)
     }
 }
 
-impl<I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S>
-    TensorScaled<I, Out, D, Chips, W, S>
+/// The projection in tiles of `ROWS` outputs of `T` per slice.
+fn tiled<I, Out, Chips, T, const ROWS: usize>(
+    device: &mut Device,
+    input: HbmTensorView<'_, bf16, Chips, m![I]>,
+    weight: &HbmTensor<f8e4m3, Chips, m![Out, I]>,
+    weight_scale: &Scale<Chips>,
+    input_scale: &Scale<Chips>,
+) -> Vector<Out, T, Chips>
 where
-    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
-    S: Borrow<Scale<Chips>>,
-{
-    /// The projection in tiles of `ROWS` outputs of `T` per slice; the forward picks the tiling.
-    fn tiled<T: CommitScalar<Lane = f32> + FetchCast<f32>, const ROWS: usize>(
-        &self,
-        device: &mut Device,
-        input: HbmTensorView<'_, bf16, Chips, m![I]>,
-    ) -> Vector<Out, T, Chips>
-    where
-        f32: CastEngineCast<T>,
-    {
-        const {
-            assert!(
-                Out::SIZE == 256
-                    || I::SIZE > 0
-                        && Out::SIZE > 0
-                        && I::SIZE.is_multiple_of(256)
-                        && Out::SIZE.is_multiple_of(64 * ROWS)
-                        && ROWS * T::BITS >= 64
-            );
-        }
-        let (weight, weight_scale, input_scale): (
-            &HbmTensor<f8e4m3, Chips, m![Out, I]>,
-            &Scale<Chips>,
-            &Scale<Chips>,
-        ) = (
-            self.weight.borrow(),
-            self.weight_scale.borrow(),
-            self.input_scale.borrow(),
-        );
-        let input = contramap::<
-            DmTensor<bf16, Chips, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, input);
-        // SAFETY: every slice holds a copy, renamed after the outputs it projects.
-        let input: Input<I, Out, bf16, Chips> = unsafe { input.reshape() };
-        let scale = contramap::<
-            DmTensor<f32, Chips, Cluster, Slices<I, Out>, m![1 # 8]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, input_scale);
-        let scale = scalar::register(device, &scale);
-        let input: Input<I, Out, f8e4m3, Chips> = zip_with(
-            device,
-            ZipWith::<DmTensor<f8e4m3, _, _, _, _>>::on(|x, scale| x.div(scale)),
-            (input.view(), &scale),
-        );
-        let input: TrfTensor<f8e4m3, Chips, Cluster, Slices<I, Out>, m![1], m![1, I % (I / 2)]> =
-            contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device,
-                input.view(),
-            );
-        let input_scale = contramap::<
-            DmTensor<f32, Chips, Cluster, Reduced<Out>, m![1 # 8]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, input_scale);
-        let input_scale = scalar::register(device, &input_scale);
-        let weight_scale = contramap::<
-            DmTensor<f32, Chips, Cluster, Reduced<Out>, m![1 # 8]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, weight_scale);
-        let weight_scale = scalar::register(device, &weight_scale);
-        let mut output: DmTensor<T, Chips, Cluster, Reduced<Out>, m![Out % ({ Block<Out> })]> =
-            DmTensor::new();
-        for index in 0..(Out::SIZE / (64 * ROWS)) {
-            let index = if const { Out::SIZE == 64 * ROWS } {
-                0
-            } else {
-                ROWS * index
-            };
-            let weight = contramap::<Tile<
-                I,
-                Out,
-                ROWS,
-                Chips,
-            >, { Transport::Tdma }, (), _>(device, weight.view().tile::<
-                m![Out % ({ Block<Out> })],
-                ROWS,
-                m![Out / ({ Block<Out> }), { Elements<Out, ROWS> } # ({ Block<Out> }), I],
-            >(index));
-            let partial: DmTensor<
-                f32,
-                Chips,
-                Cluster,
-                Slices<I, Out>,
-                m![{ Elements<Out, ROWS> }, 1 # 8],
-            > = Contraction::<I, Out>::contract(&mut *device, (&weight, &input), ());
-            let value: DmTensor<T, Chips, Cluster, Reduced<Out>, Elements<Out, ROWS>> = reduce(
-                device,
-                Reduce::<
-                    { ReduceOp::Sum },
-                    DmTensor<_, _, _, _, Elements<Out, ROWS>>,
-                    reduce::Slices<
-                        Packets<Elements<Out, ROWS>, m![1 # 8], Turned<m![1], Elements<Out, ROWS>>>,
-                    >,
-                >::after(|x| x.first().mul(&input_scale).mul1(&weight_scale).pad()),
-                partial.view(),
-            );
-            contramap::<_, { Transport::Tdma }, (), _>(device, (value.view(), output
-                    .view_mut()
-                    .tile::<
-                        m![Out % ({ Block<Out> })],
-                        ROWS,
-                        m![{ Elements<Out, ROWS> } #{!} ({ Block<Out> })],
-                    >(
-                        index,
-                    )));
-        }
-        contramap::<Vector<Out, T, Chips>, { Transport::Tdma }, (), _>(device, &output)
-    }
-}
-
-impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M, W, S>
-    Module<&Vector<I, bf16, Chips>> for TensorScaled<I, Out, D, Chips, W, S>
-where
-    f32: CastEngineCast<D>,
-    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
-    S: Borrow<Scale<Chips>>,
-{
-    type Output = Vector<Out, D, Chips>;
-
-    fn forward(&self, device: &mut Device, input: &Vector<I, bf16, Chips>) -> Self::Output {
-        self.forward(device, input.view())
-    }
-}
-
-impl<
     I: AxisName,
     Out: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,
-    W,
-    S,
-> Module<&HbmTensor<bf16, Chips, m![Heads, Head]>> for TensorScaled<I, Out, D, Chips, W, S>
-where
-    f32: CastEngineCast<D>,
-    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
-    S: Borrow<Scale<Chips>>,
+    T: CommitScalar<Lane = f32> + FetchCast<f32>,
+    f32: CastEngineCast<T>,
 {
-    type Output = Vector<Out, D, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chips, m![Heads, Head]>,
-    ) -> Self::Output {
-        const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
-        let input: HbmTensorView<'_, bf16, Chips, m![I]> = input.view().relabel();
-        self.forward(device, input)
+    const {
+        assert!(
+            Out::SIZE == 256
+                || I::SIZE > 0
+                    && Out::SIZE > 0
+                    && I::SIZE.is_multiple_of(256)
+                    && Out::SIZE.is_multiple_of(64 * ROWS)
+                    && ROWS * T::BITS >= 64
+        );
     }
+    let input = contramap::<
+        DmTensor<bf16, Chips, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, input);
+    // SAFETY: every slice holds a copy, renamed after the outputs it projects.
+    let input: Input<I, Out, bf16, Chips> = unsafe { input.reshape() };
+    let scale = contramap::<
+        DmTensor<f32, Chips, Cluster, Slices<I, Out>, m![1 # 8]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, input_scale);
+    let scale = scalar::register(device, &scale);
+    let input: Input<I, Out, f8e4m3, Chips> = zip_with(
+        device,
+        ZipWith::<DmTensor<f8e4m3, _, _, _, _>>::on(|x, scale| x.div(scale)),
+        (input.view(), &scale),
+    );
+    let input: TrfTensor<f8e4m3, Chips, Cluster, Slices<I, Out>, m![1], m![1, I % (I / 2)]> =
+        contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            input.view(),
+        );
+    let input_scale = contramap::<
+        DmTensor<f32, Chips, Cluster, Reduced<Out>, m![1 # 8]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, input_scale);
+    let input_scale = scalar::register(device, &input_scale);
+    let weight_scale = contramap::<
+        DmTensor<f32, Chips, Cluster, Reduced<Out>, m![1 # 8]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, weight_scale);
+    let weight_scale = scalar::register(device, &weight_scale);
+    let mut output: DmTensor<T, Chips, Cluster, Reduced<Out>, m![Out % ({ Block<Out> })]> =
+        DmTensor::new();
+    for index in 0..(Out::SIZE / (64 * ROWS)) {
+        let index = if const { Out::SIZE == 64 * ROWS } {
+            0
+        } else {
+            ROWS * index
+        };
+        let weight = contramap::<Tile<
+            I,
+            Out,
+            ROWS,
+            Chips,
+        >, { Transport::Tdma }, (), _>(device, weight.view().tile::<
+            m![Out % ({ Block<Out> })],
+            ROWS,
+            m![Out / ({ Block<Out> }), { Elements<Out, ROWS> } # ({ Block<Out> }), I],
+        >(index));
+        let partial: DmTensor<
+            f32,
+            Chips,
+            Cluster,
+            Slices<I, Out>,
+            m![{ Elements<Out, ROWS> }, 1 # 8],
+        > = Contraction::<I, Out>::contract(&mut *device, (&weight, &input), ());
+        let value: DmTensor<T, Chips, Cluster, Reduced<Out>, Elements<Out, ROWS>> = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                DmTensor<_, _, _, _, Elements<Out, ROWS>>,
+                reduce::Slices<
+                    Packets<Elements<Out, ROWS>, m![1 # 8], Turned<m![1], Elements<Out, ROWS>>>,
+                >,
+            >::after(|x| x.first().mul(&input_scale).mul1(&weight_scale).pad()),
+            partial.view(),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(device, (value.view(), output
+                .view_mut()
+                .tile::<
+                    m![Out % ({ Block<Out> })],
+                    ROWS,
+                    m![{ Elements<Out, ROWS> } #{!} ({ Block<Out> })],
+                >(
+                    index,
+                )));
+    }
+    contramap::<Vector<Out, T, Chips>, { Transport::Tdma }, (), _>(device, &output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::activation::swiglu;
     use crate::functional::attention::geometry;
-    use crate::functional::normalization::{RowMajor, Spread, tests::random};
+    use crate::functional::normalization::tests::random;
+    use crate::functional::normalization::{RowMajor, Spread};
+    use crate::modules::linear::scaled::TensorScaled;
     use crate::primitives::hardware::layout::Sixteen;
     use crate::tensor::live::Live;
-    use crate::tensor::{live::tests::count, scalar::Value};
+    use crate::tensor::live::tests::count;
+    use crate::tensor::scalar::Value;
     use std::iter;
+    use std::marker::PhantomData;
 
     axes![Input = 256, Output = 256];
 
@@ -552,6 +472,6 @@ mod tests {
     }
 }
 
-mod block;
+pub(crate) mod block;
 pub(crate) mod descale;
 mod rows;

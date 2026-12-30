@@ -2,8 +2,11 @@
 //! features of the embedding and layer norms, and half of the heads and output rows, or of the down
 //! projection's inputs.
 
-use furiosa_opt_kernels::functional::linear::Affine;
-use furiosa_opt_kernels::functional::linear::argmax::Argmax;
+use crate::checkpoint::load::ops::norm_attn::embedding_table;
+use crate::checkpoint::load::{RawReader, Target};
+use crate::checkpoint::{Children, Load, Loader, Reader};
+use crate::tensor::TensorView;
+use crate::{Dtype, Error};
 use furiosa_opt_kernels::functional::normalization::RmsNorm;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
     Chips, DownSlabs, EPSILON, ForCausalLM, HalfHidden, Layers, LocalHidden, MlpSlabs, OSlabs,
@@ -12,16 +15,11 @@ use furiosa_opt_kernels::models::decoder::mistral::nemo::{
 use furiosa_opt_kernels::models::decoder::mistral::{
     Head, Hidden, Intermediate, KvWidth, QueryWidth, Vocabulary,
 };
-use furiosa_opt_kernels::modules::language::Greedy;
+use furiosa_opt_kernels::modules::language::{Argmax, Greedy};
+use furiosa_opt_kernels::modules::linear::Affine;
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
-
-use crate::checkpoint::load::ops::norm_attn::embedding_table;
-use crate::checkpoint::load::{RawReader, Target};
-use crate::checkpoint::{Children, Load, Loader, Reader};
-use crate::tensor::TensorView;
-use crate::{Dtype, Error};
 
 const HIDDEN: usize = Hidden::SIZE;
 const INNER: usize = Intermediate::SIZE;
@@ -350,13 +348,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use furiosa_opt_kernels::models::decoder::mistral::nemo::DEPTH;
-
     use super::*;
     use crate::checkpoint::{Checkpoint, Storage, load_at};
     use crate::tensor::Tensor;
+    use furiosa_opt_kernels::models::decoder::mistral::nemo::DEPTH;
+    use std::collections::BTreeMap;
 
     /// The tensors the published checkpoint stores: ones for scales, and zeros no load reads.
     fn stored() -> BTreeMap<String, Tensor<crate::tensor::host::Storage>> {

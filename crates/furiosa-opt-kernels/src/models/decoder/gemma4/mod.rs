@@ -5,21 +5,18 @@
 //!   and every default are the served checkpoint's.
 
 use crate::Module;
-use crate::functional::activation::NewGelu;
-use crate::functional::activation::Tanh;
-use crate::functional::activation::elementwise::add;
-use crate::functional::activation::elementwise::multiply;
-use crate::functional::activation::swiglu;
+use crate::functional::activation::elementwise::{add, multiply};
+use crate::functional::activation::{NewGelu, Tanh, swiglu};
 use crate::functional::attention::geometry;
 use crate::functional::attention::table::History;
 use crate::functional::embedding;
 use crate::functional::embedding::scatter::Scatter;
-use crate::functional::linear::{Affine, fp8::ChannelScaled};
+use crate::functional::linear::fp8::ChannelScaled;
 use crate::functional::normalization::{RmsNorm, UnitRmsNorm};
 use crate::functional::rotary::Rotary;
 use crate::models::decoder;
-use crate::modules::attention;
-use crate::modules::{language, transformer};
+use crate::modules::linear::Affine;
+use crate::modules::{attention, language, transformer};
 use crate::tensor::cache::Blocks;
 use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{

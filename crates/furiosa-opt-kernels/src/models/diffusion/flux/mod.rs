@@ -2,24 +2,22 @@
 //!
 //! - Checkpoints share the transformer and differ in `GUIDED`: a guidance-distilled one, which
 //!   declares `guidance_embeds`, embeds the guidance scale; a timestep-distilled one has none.
+pub use super::dit::Width;
 use crate::Module;
 use crate::functional::activation::{NewGelu, Silu};
-use crate::functional::attention::Attention;
-use crate::functional::attention::{full, sequence};
+use crate::functional::attention::{Attention, sequence};
 use crate::functional::convolution::image;
-use crate::functional::linear::Coefficients;
-use crate::functional::linear::modulation::{ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::functional::normalization::adaptive::gated;
 use crate::functional::rotary;
-use crate::modules::diffusion::AdaptiveNorm;
+use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
+use crate::modules::linear::Coefficients;
+use crate::modules::normalization::head::HeadNorm;
 use crate::modules::{attention, diffusion, feedforward};
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::backend::Runtime;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
-
-pub use super::dit::Width;
 
 pub mod pipeline;
 
@@ -181,8 +179,8 @@ pub type FeedForward =
 
 pub type Projection = attention::NormalizedQkv<
     attention::Projection<Linear<Width<3072>, Width<3072>>>,
-    full::HeadNorm<Head>,
-    full::HeadNorm<Head>,
+    HeadNorm<Head>,
+    HeadNorm<Head>,
 >;
 
 /// Concatenates matching query, key, and value streams along their row axes.

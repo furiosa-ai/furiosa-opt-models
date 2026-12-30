@@ -1,32 +1,18 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::{InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source};
-use crate::Module;
-use crate::functional::linear::Affine;
 use crate::functional::linear::panels::{Count, FeatureBlock, FeaturePanels, read};
-use crate::functional::linear::sharded::Sharded;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
-use crate::tensor::memory::{Memory, Transfer};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// Store projected panel rows in contiguous feature blocks of width `Block`.
-#[derive(DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct Blocked<L, Block> {
-    pub operation: L,
-    pub block: PhantomData<fn() -> Block>,
-}
-
-type Block<T> = Symbol<RowBlock<T>>;
+pub(crate) type Block<T> = Symbol<RowBlock<T>>;
 type N<R, T> = Symbol<Count<R, T>>;
 type Write<R, T> = m![{ N<R, T> } = 1 #{!} ({ N<R, T> }), { Block<T> }];
 type BlockedPanel<W, H, T, C> = HbmTensor<bf16, C, FeatureBlock<W, H, T>>;
-type PromptRows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
+pub(crate) type PromptRows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type RowPanel<T, W, C> = HbmTensor<bf16, C, m![T, W]>;
 
 impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Source<I, O, T, C>
@@ -51,7 +37,7 @@ struct Input<'a, R: AxisName, I: AxisName, T: AxisName, C: M>(
     &'a PromptRows<R, I, C>,
     core::marker::PhantomData<T>,
 );
-struct Output<'a, R: AxisName, O: AxisName, T: AxisName, C: M>(
+pub(crate) struct Output<'a, R: AxisName, O: AxisName, T: AxisName, C: M>(
     &'a mut PromptRows<R, O, C>,
     core::marker::PhantomData<T>,
 );
@@ -184,102 +170,31 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sink
     }
 }
 
-impl<I, O, WholeI, WholeO, H, R, T, C, X> Module<&Live<FeaturePanels<I, H, R, T, C>, R, T>>
-    for Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>
+/// The live rows, each its heads in order, through `weight`.
+pub(crate) fn project_heads<I, O, Heads, Head, R, T, C>(
+    device: &mut Device,
+    input: &Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
+    weight: &HbmTensor<bf16, C, m![O, I]>,
+) -> Live<PromptRows<R, O, C>, R, T>
 where
     I: AxisName,
     O: AxisName,
-    WholeI: AxisName,
-    WholeO: AxisName,
-    H: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M + 'static,
-    X: Memory,
-    X::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
-{
-    type Output = Live<PromptRows<R, O, C>, R, T>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &Live<FeaturePanels<I, H, R, T, C>, R, T>,
-    ) -> Self::Output {
-        input.with(linear_from(
-            device,
-            self.weight.tensor(),
-            input.value(),
-            &input.with(()),
-        ))
-    }
-}
-
-impl<I, O, WholeI, WholeO, Heads, Head, R, T, C, X>
-    Module<&Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>>
-    for Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>
-where
-    I: AxisName,
-    O: AxisName,
-    WholeI: AxisName,
-    WholeO: AxisName,
     Heads: AxisName,
     Head: AxisName,
     R: AxisName,
     T: AxisName,
     C: M + 'static,
-    X: Memory,
-    X::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
 {
-    type Output = Live<PromptRows<R, O, C>, R, T>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
-    ) -> Self::Output {
-        const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
-        // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
-        let flat: PromptRows<R, I, C> =
-            unsafe { input.value().view().relabel::<C, m![R, I]>().alias() };
-        input.with(linear_from::<I, O, R, T, C, _>(
-            device,
-            self.weight.tensor(),
-            &Input(&flat, PhantomData::<T>),
-            &input.with(()),
-        ))
-    }
-}
-
-impl<I, O, WholeI, WholeO, H, OutBlock, R, T, C, X>
-    Module<&Live<FeaturePanels<I, H, R, T, C>, R, T>>
-    for Blocked<Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>, OutBlock>
-where
-    I: AxisName,
-    O: AxisName,
-    WholeI: AxisName,
-    WholeO: AxisName,
-    H: AxisName,
-    OutBlock: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M + 'static,
-    X: Memory,
-    X::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
-{
-    type Output = Live<FeaturePanels<O, OutBlock, R, T, C>, R, T>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &Live<FeaturePanels<I, H, R, T, C>, R, T>,
-    ) -> Self::Output {
-        input.with(blocked(
-            device,
-            self.operation.weight.tensor(),
-            input.value(),
-            &input.with(()),
-        ))
-    }
+    const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
+    // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
+    let flat: PromptRows<R, I, C> =
+        unsafe { input.value().view().relabel::<C, m![R, I]>().alias() };
+    input.with(linear_from::<I, O, R, T, C, _>(
+        device,
+        weight,
+        &Input(&flat, PhantomData::<T>),
+        &input.with(()),
+    ))
 }
 
 pub(crate) fn blocked<I, O, H, R, T, C, X>(
@@ -302,7 +217,7 @@ where
     output
 }
 
-pub(super) fn linear_from<
+pub(crate) fn linear_from<
     I: AxisName,
     O: AxisName,
     R: AxisName,

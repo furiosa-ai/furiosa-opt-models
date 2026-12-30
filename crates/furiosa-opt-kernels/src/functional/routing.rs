@@ -6,10 +6,6 @@
 //! - Probabilities and the weighted sums are FP32, a sum in choice order; a BF16 sum rounds once.
 //! - Every op is generic over the chips its tensors lie on, each chip routing its own rows.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::functional::linear::collective::{AllReduce, ChipMap};
 use crate::functional::linear::experts::{Indices, Rows};
 use crate::functional::normalization::{Chunk, FeatureSlices};
@@ -21,6 +17,8 @@ use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use crate::{Module, primitives};
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 /// Each row's FP32 probabilities, paired with its selected experts, each in the first word of an
 /// eight-byte pair.
@@ -392,9 +390,9 @@ mod tests {
     use super::*;
     use crate::functional::activation::Silu;
     use crate::functional::activation::elementwise::multiply::Multiply;
-    use crate::functional::linear::experts::Experts as Bank;
     use crate::functional::normalization::tests::random;
     use crate::modules::feedforward::ExpertMlp;
+    use crate::modules::feedforward::experts::Experts as Bank;
     use crate::tensor::live;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

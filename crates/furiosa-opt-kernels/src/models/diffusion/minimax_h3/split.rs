@@ -8,23 +8,21 @@
 //! - Coefficients stack their parts as output features ([`Stacked`]); rows put theirs side by side
 //!   as input features ([`Sides`]), against coefficients `[high | high]` and `[low | 0]`.
 
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
 use crate::functional::attention::packed::Rows;
-use crate::functional::linear::Linear;
 use crate::functional::normalization::adaptive::{
-    self, Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
+    Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
 };
-use crate::functional::normalization::{Chunk, FeatureSlices};
+use crate::functional::normalization::{Chunk, FeatureSlices, adaptive};
+use crate::modules::linear::Linear;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, ZipWith, contract, contramap, map, zip_with};
 use crate::tensor::Parameter;
 use crate::tensor::memory::Transfer;
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// Two features per output feature: its BF16 high part, then its BF16 low part.
 pub struct Stacked<Out>(PhantomData<Out>);

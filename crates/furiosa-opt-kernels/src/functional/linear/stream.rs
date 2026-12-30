@@ -7,21 +7,18 @@
 //! - Every row of the input's envelope is projected. Candidates stage the rows' lanes once a
 //!   call; scores stage a 32-row tile's lanes each pass, the most a transposition takes.
 
-use core::marker::PhantomData;
-use std::borrow::Borrow;
-
-use furiosa_opt_std::prelude::*;
-
-use crate::Module;
 use crate::functional::embedding::gather;
 use crate::functional::linear::argmax::Candidates;
-use crate::functional::linear::{Affine, Groups, kernel};
+use crate::functional::linear::{Groups, kernel};
 use crate::functional::normalization;
 use crate::functional::normalization::{FeatureSlices, Spread};
 use crate::primitives::hardware::layout::{RowGroups as Layout, Tile};
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
+use std::borrow::Borrow;
 
 /// A slice's data memory is sixteen pages of 32 KiB.
 const PAGE: usize = 32 * 1024;
@@ -152,152 +149,137 @@ pub(crate) type Column<Hidden, V> = m![
 ];
 
 /// Every row's logits into `candidates`, pass by pass while each pass is live.
-impl<'c, Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>
-    Module<(
-        &Spread<Hidden, Rows, Chips>,
-        &mut Candidates<'c, Hidden, V, Rows, Chips>,
-    )> for Affine<Matrix, Offset>
-where
+pub(crate) fn rank<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
+    device: &mut Device,
+    input: &Spread<Hidden, Rows, Chips>,
+    candidates: &mut Candidates<'_, Hidden, V, Rows, Chips>,
+    weight: &Matrix,
+    bias: &Offset,
+) where
     Hidden: AxisName,
     V: AxisName,
     Rows: AxisName,
     Matrix: Borrow<HbmTensor<bf16, Chips, m![V, Hidden]>>,
     Offset: Borrow<Columns<Hidden, V, f32, Chips>>,
 {
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, candidates): (
-            &Spread<Hidden, Rows, Chips>,
-            &mut Candidates<'c, Hidden, V, Rows, Chips>,
-        ),
-    ) {
-        let bias = self.bias.borrow();
-        let lanes = stage::<Hidden, V, Rows, Groups<Rows>, _, _>(device, input.view());
-        stream(device, self.weight.borrow(), |device, weight, pass| {
-            let bias = offsets(device, bias, pass);
-            let logits: Logits<Hidden, V, Rows, Chips> =
-                kernel::Contraction::<Hidden, V>::contract_then::<
-                    m![{ Layout<Rows>::Lanes } # 8],
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                >(
-                    &mut *device,
-                    (weight, &lanes),
-                    |x| {
-                        x.reduce_slices::<{ ReduceOp::Sum }, _, m![
-                            V % ({ PassRows<Hidden, V> }),
-                            { Groups<Rows> }
-                        ]>()
-                        .plain()
-                        .narrow()
-                        .add(&bias)
-                        .widen()
-                    },
-                    (),
-                );
-            candidates.push(device, &logits, pass);
-        });
-    }
+    let bias = bias.borrow();
+    let lanes = stage::<Hidden, V, Rows, Groups<Rows>, _, _>(device, input.view());
+    stream(device, weight.borrow(), |device, weight, pass| {
+        let bias = offsets(device, bias, pass);
+        let logits: Logits<Hidden, V, Rows, Chips> =
+            kernel::Contraction::<Hidden, V>::contract_then::<
+                m![{ Layout<Rows>::Lanes } # 8],
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                &mut *device,
+                (weight, &lanes),
+                |x| {
+                    x.reduce_slices::<{ ReduceOp::Sum }, _, m![
+                        V % ({ PassRows<Hidden, V> }),
+                        { Groups<Rows> }
+                    ]>()
+                    .plain()
+                    .narrow()
+                    .add(&bias)
+                    .widen()
+                },
+                (),
+            );
+        candidates.push(device, &logits, pass);
+    });
 }
 
 /// Every row's scores into `scores`, a pass's columns while the pass is live.
-impl<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>
-    Module<(
-        &Spread<Hidden, Rows, Chips>,
-        &mut HbmTensor<f32, Chips, m![Rows, V]>,
-    )> for Affine<Matrix, Offset>
-where
+pub(crate) fn score<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
+    device: &mut Device,
+    input: &Spread<Hidden, Rows, Chips>,
+    scores: &mut HbmTensor<f32, Chips, m![Rows, V]>,
+    weight: &Matrix,
+    bias: &Offset,
+) where
     Hidden: AxisName,
     V: AxisName,
     Rows: AxisName,
     Matrix: Borrow<HbmTensor<bf16, Chips, m![V, Hidden]>>,
     Offset: Borrow<Columns<Hidden, V, f32, Chips>>,
 {
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, scores): (
-            &Spread<Hidden, Rows, Chips>,
-            &mut HbmTensor<f32, Chips, m![Rows, V]>,
-        ),
-    ) {
-        let bias = self.bias.borrow();
-        stream(device, self.weight.borrow(), |device, weight, pass| {
-            for tile in 0..<m![Rows / ({ RowTile<Rows> })] as M>::SIZE {
-                let input = input.view().tile::<m![Rows / ({ RowTile<Rows> })], 1, m![
-                    Rows / ({ RowTile<Rows> }) = 1 # (Rows / ({ RowTile<Rows> })),
-                    Rows % ({ RowTile<Rows> }),
-                    Hidden % ({ Feature<Hidden> })
-                ]>(tile);
-                let lanes = stage::<Hidden, V, Rows, m![Rows % ({ RowTile<Rows> }) / 8], _, _>(
-                    &mut *device,
-                    input,
-                );
-                let bias = offsets(&mut *device, bias, pass);
-                let logits: DmTensor<
-                    f32,
-                    Chips,
-                    Cluster<V>,
-                    Reduced<Hidden, V>,
-                    m![Rows % ({ RowTile<Rows> }), V % ({ PassRows<Hidden, V> })],
-                > = kernel::Contraction::<Hidden, V>::contract_then::<
-                    Turned<
-                        m![V % ({ PassRows<Hidden, V> }) / 2, Rows % ({ RowTile<Rows> })],
-                        m![V % 2],
-                    >,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                >(
-                    &mut *device,
-                    (weight, &lanes),
-                    |x| {
-                        x.reduce_slices::<{ ReduceOp::Sum }, _, m![
-                            V % ({ PassRows<Hidden, V> }),
-                            Rows % ({ RowTile<Rows> }) / 8
-                        ]>()
-                        .plain()
-                        .narrow()
-                        .add(&bias)
-                        .widen()
-                    },
-                    (),
-                );
-                contramap::<_, { Transport::Tdma }, (), _>(device, (logits.view(), scores
+    let bias = bias.borrow();
+    stream(device, weight.borrow(), |device, weight, pass| {
+        for tile in 0..<m![Rows / ({ RowTile<Rows> })] as M>::SIZE {
+            let input = input.view().tile::<m![Rows / ({ RowTile<Rows> })], 1, m![
+                Rows / ({ RowTile<Rows> }) = 1 # (Rows / ({ RowTile<Rows> })),
+                Rows % ({ RowTile<Rows> }),
+                Hidden % ({ Feature<Hidden> })
+            ]>(tile);
+            let lanes = stage::<Hidden, V, Rows, m![Rows % ({ RowTile<Rows> }) / 8], _, _>(
+                &mut *device,
+                input,
+            );
+            let bias = offsets(&mut *device, bias, pass);
+            let logits: DmTensor<
+                f32,
+                Chips,
+                Cluster<V>,
+                Reduced<Hidden, V>,
+                m![Rows % ({ RowTile<Rows> }), V % ({ PassRows<Hidden, V> })],
+            > = kernel::Contraction::<Hidden, V>::contract_then::<
+                Turned<
+                    m![V % ({ PassRows<Hidden, V> }) / 2, Rows % ({ RowTile<Rows> })],
+                    m![V % 2],
+                >,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                &mut *device,
+                (weight, &lanes),
+                |x| {
+                    x.reduce_slices::<{ ReduceOp::Sum }, _, m![
+                        V % ({ PassRows<Hidden, V> }),
+                        Rows % ({ RowTile<Rows> }) / 8
+                    ]>()
+                    .plain()
+                    .narrow()
+                    .add(&bias)
+                    .widen()
+                },
+                (),
+            );
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    logits.view(),
+                    scores
                         .view_mut()
                         .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
                             Rows,
@@ -311,30 +293,26 @@ where
                             V / ({ Block<Hidden, V> }),
                             1 #{!} ({ Passes<Hidden, V> }),
                             V % ({ PassRows<Hidden, V> })
-                        ]>(tile)));
-            }
-        });
-    }
+                        ]>(tile),
+                ),
+            );
+        }
+    });
 }
 
 /// Each row's scores of the padded vocabulary, as a borrowed tree's head projects them; every row
 /// of the envelope is projected.
-impl<'w, H: AxisName, V: AxisName, R: AxisName> Module<&mut gather::Rows<'_, bf16, H, R>>
-    for Affine<&'w HbmTensor<bf16, Chip, m![V, H]>, &'w HbmTensor<f32, Chip, m![V]>>
-{
-    type Output = HbmTensor<f32, Chip, m![R, V]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &mut gather::Rows<'_, bf16, H, R>,
-    ) -> Self::Output {
-        let hidden = land_rows(device, &*input);
-        let bias = land_columns::<H, _, _, _>(device, self.bias);
-        let mut scores = HbmTensor::new();
-        Affine::new(self.weight, bias).forward(device, (&hidden, &mut scores));
-        scores
-    }
+pub(crate) fn score_rows<'w, H: AxisName, V: AxisName, R: AxisName>(
+    device: &mut Device,
+    input: &mut gather::Rows<'_, bf16, H, R>,
+    weight: &'w HbmTensor<bf16, Chip, m![V, H]>,
+    bias: &'w HbmTensor<f32, Chip, m![V]>,
+) -> HbmTensor<f32, Chip, m![R, V]> {
+    let hidden = land_rows(device, &*input);
+    let bias = land_columns::<H, _, _, _>(device, bias);
+    let mut scores = HbmTensor::new();
+    score(device, &hidden, &mut scores, weight, &bias);
+    scores
 }
 
 /// Writes a per-vocabulary vector in DM as columns.
@@ -360,7 +338,7 @@ pub(crate) fn land_rows<Hidden: AxisName, R: AxisName, Chips: M + 'static>(
 }
 
 /// Runs `pass` on each pass's written weights, pass `p + 1`'s weights issued before pass `p` runs.
-fn stream<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
+pub(crate) fn stream<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
     device: &mut Device,
     weight: &HbmTensor<bf16, Chips, m![V, Hidden]>,
     mut pass: impl FnMut(&mut Device, &Weights<Chips, Hidden, V>, usize),
@@ -572,8 +550,9 @@ const fn pass(block: usize, most: usize, step: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::attention::geometry::Hidden;
-    use crate::functional::linear::Biased;
+    use crate::modules::linear::{Affine, Biased};
     use crate::tensor::live::Rows;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

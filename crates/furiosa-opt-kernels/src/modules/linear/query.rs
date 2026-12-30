@@ -3,13 +3,17 @@
 //! rows' scales; each period's live rows read where the launch stored them, and each output moved
 //! through HBM into the slices its head norm and rotation read.
 
-use super::group::{Group, TilePair};
-use super::launch::{Launch, Next, Normalized};
-use super::{Cluster, Output, PairLocal, Pairs, Queries, QueryLocal, QuerySpread, Reduced, Tile};
 use crate::Module;
 use crate::functional::Begin;
-use crate::functional::linear::lora::Term;
-use crate::functional::linear::{Affine, Matrix, fp8, lora};
+use crate::functional::linear::affine::query::group::{Group, TilePair};
+use crate::functional::linear::affine::query::launch::Normalized;
+use crate::functional::linear::affine::query::{
+    Cluster, Output, PairLocal, Pairs, Queries, QueryLocal, QuerySpread, Reduced, Tile,
+};
+use crate::functional::linear::{Matrix, fp8};
+use crate::modules::linear::Affine;
+use crate::modules::lora;
+use crate::modules::lora::Term;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Dram;
@@ -393,4 +397,52 @@ where
         let lines = rows.adapt(&mut *device, adapters, lines);
         Period::<Hidden, G, All>::land::<Heads, Head, G::Copies, PairLocal<Heads>>(device, lines)
     }
+}
+
+/// A launch's live rows, whose periods the value projection begins.
+pub struct Launch<Hidden: AxisName, All: AxisName> {
+    live: Live<(), All>,
+    hidden: PhantomData<Hidden>,
+}
+
+impl<Hidden: AxisName, All: AxisName> Launch<Hidden, All> {
+    /// The launch's live rows, before any period.
+    pub(crate) fn new(live: Live<(), All>) -> Self {
+        Self {
+            live,
+            hidden: PhantomData,
+        }
+    }
+
+    /// Period `at` of group `G` over the launch's spans that `rows` stores.
+    pub(crate) fn period<'l, G>(
+        &self,
+        rows: &'l Normalized<Hidden, All>,
+        at: usize,
+    ) -> Next<'l, G, Hidden, All> {
+        Next {
+            rows,
+            live: self.live,
+            at,
+            group: PhantomData,
+        }
+    }
+}
+
+/// Period `at` of a launch's pairs of tiles, or its last single tile, with `G` the period's
+/// group: the launch's stored rows and its live rows.
+pub(crate) struct Next<'l, G, Hidden: AxisName, All: AxisName> {
+    pub(crate) rows: &'l Normalized<Hidden, All>,
+    pub(crate) live: Live<(), All>,
+    pub(crate) at: usize,
+    pub(crate) group: PhantomData<G>,
+}
+
+/// A form that keeps nothing between periods begins its pairs with nothing.
+impl<W, Hidden: AxisName, All: AxisName>
+    Module<(Begin<Next<'_, TilePair, Hidden, All>>, Live<(), All>)> for Affine<W, ()>
+{
+    type Output = ();
+
+    fn forward(&self, _: &mut Device, _: (Begin<Next<'_, TilePair, Hidden, All>>, Live<(), All>)) {}
 }

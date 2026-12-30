@@ -1,8 +1,8 @@
 //! [`Load`] implementations for convolution, reduction, and index functional.
 
-use std::f64::consts::PI;
-use std::marker::PhantomData;
-
+use crate::Error;
+use crate::checkpoint::load::{HostReader, RawReader, Target};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use furiosa_opt_kernels::functional::convolution::activation::Snake;
 use furiosa_opt_kernels::functional::convolution::output::{Band, Lag, Lane, Term, Waveform};
 use furiosa_opt_kernels::functional::convolution::transpose::{
@@ -10,12 +10,10 @@ use furiosa_opt_kernels::functional::convolution::transpose::{
 };
 use furiosa_opt_kernels::functional::convolution::{Coefficients, Convolution};
 use furiosa_opt_kernels::functional::embedding::scatter::{RegisterShape, Registers};
-use furiosa_opt_kernels::functional::linear::argmax::Argmax;
+use furiosa_opt_kernels::modules::language::Argmax;
 use furiosa_opt_std::prelude::*;
-
-use crate::Error;
-use crate::checkpoint::load::{HostReader, RawReader, Target};
-use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
+use std::f64::consts::PI;
+use std::marker::PhantomData;
 
 impl Loader<'_> {
     pub(in crate::checkpoint::load) fn normed(

@@ -9,8 +9,8 @@
 //!   152064 rows.
 
 use crate::functional::F32;
+use crate::functional::activation::SwiGlu;
 use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::swiglu;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::full;
 use crate::functional::attention::full::head::Replicated;
@@ -19,7 +19,7 @@ use crate::functional::attention::geometry::scale;
 use crate::functional::embedding::Embedding;
 use crate::functional::embedding::gather::Gather;
 use crate::functional::embedding::scatter::Scatter;
-use crate::functional::linear::{Affine, Linear, fp8, output, query};
+use crate::functional::linear::fp8;
 use crate::functional::normalization::RmsNorm;
 use crate::functional::rotary::Rotary;
 use crate::models::decoder;
@@ -28,15 +28,17 @@ use crate::models::decoder::{
     Windows,
 };
 use crate::modules::attention::NormalizedQkv;
+use crate::modules::feedforward::Mlp;
 use crate::modules::language::Greedy;
+use crate::modules::linear::{Affine, Linear, output, query};
+use crate::modules::normalization::head;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
 use crate::tensor::memory::{Depth, Dram, Transfer};
 use crate::tensor::{Chip, Parameter};
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
-
 pub use schedule::RowScaled;
+use std::marker::PhantomData;
 
 mod schedule;
 
@@ -74,7 +76,7 @@ pub type Layer<const C: Config, Query, Key, Value, Output, GateUp, Down, H, cons
             full::Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
             Output,
         >,
-        swiglu::Mlp<Hidden<C>, Intermediate<C>, GateUp, Down>,
+        Mlp<GateUp, SwiGlu, Down>,
         RmsNorm<Hidden<C>, E, Chip>,
         Add,
     >;
@@ -95,10 +97,10 @@ pub type Dense<const C: Config, H = HeadNorm, const E: usize = EPSILON> = Layer<
 /// The layer of E4M3 weights with one FP32 scale per output channel.
 pub type ChannelScaled<const C: Config> = Layer<
     C,
-    query::matrix::ChannelScaled<Hidden<C>, QueryHeads<C>, Head>,
-    query::matrix::ChannelScaled<Hidden<C>, KvHeads, Head>,
-    query::matrix::ChannelScaled<Hidden<C>, KvHeads, Head>,
-    output::matrix::ChannelScaled<QueryWidth<C>, Hidden<C>>,
+    query::ChannelScaled<Hidden<C>, QueryHeads<C>, Head>,
+    query::ChannelScaled<Hidden<C>, KvHeads, Head>,
+    query::ChannelScaled<Hidden<C>, KvHeads, Head>,
+    output::ChannelScaled<QueryWidth<C>, Hidden<C>>,
     Linear<
         Hidden<C>,
         GateUp<Intermediate<C>>,
@@ -115,7 +117,7 @@ pub type ChannelScaled<const C: Config> = Layer<
 pub type LmHead<const C: Config> = Greedy<Hidden<C>, Vocabulary<C>>;
 
 /// The norm of each query and key head, its gain replicated over the slices.
-pub type HeadNorm = full::HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<EPSILON>>;
+pub type HeadNorm = head::HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<EPSILON>>;
 
 pub const QWEN3_0_6B: Config = Config {
     hidden: 1024,

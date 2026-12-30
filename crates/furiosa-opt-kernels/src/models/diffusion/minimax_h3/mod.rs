@@ -17,6 +17,7 @@ pub mod denoiser;
 pub mod embeddings;
 pub mod geometry;
 mod schedule;
+pub mod split;
 pub mod text;
 pub mod transformer;
 pub mod video;

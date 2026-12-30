@@ -1,15 +1,16 @@
 //! Language model structure: embeddings, context-bearing bodies, final normalization and heads.
 
+use crate::Module;
+use crate::tensor::Chip;
+use crate::tensor::memory::Transfer;
+use crate::tensor::scalar::Value;
 pub use backbone::Backbone;
 pub use embedding::{ConditionedEmbedding, Embeddings};
+use furiosa_opt_std::prelude::*;
+pub use head::argmax::{Argmax, ScatterMax};
 pub use head::{
     Classifier, FeatureHead, Greedy, MaskedHead, Pooler, Readout, SelectRow, Selected, SequenceHead,
 };
-
-use crate::Module;
-use crate::tensor::memory::Transfer;
-use crate::tensor::{Chip, scalar::Value};
-use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 mod backbone;

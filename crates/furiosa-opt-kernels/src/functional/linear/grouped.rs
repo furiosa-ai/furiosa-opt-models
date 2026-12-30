@@ -1,8 +1,6 @@
 //! K-grouped BF16 coefficients and row projections whose Linear retains them.
 
-use super::Linear;
 use crate::Module;
-
 use crate::tensor::Parameter;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
@@ -60,120 +58,59 @@ where
     }
 }
 
-impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
-    Module<(
-        &'x HbmTensor<bf16, Chips, m![R, In]>,
-        &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
-where
+/// Rows in HBM through the packed `weight` into the caller's rows.
+pub fn project<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>(
+    device: &mut Device,
+    input: &HbmTensor<bf16, Chips, m![R, In]>,
+    output: &mut HbmTensor<bf16, Chips, m![R, Out]>,
+    weight: &Grouped<In, Out, Chips, X>,
+) where
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            &'x HbmTensor<bf16, Chips, m![R, In]>,
-            &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-        ),
-    ) {
-        let weight = super::rows::grouped::Packed(self.affine.weight.tensor());
-        super::rows::LiveProjection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
-            .forward(device, (input, &mut super::rows::grouped::Output(output)));
-    }
-}
-
-impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
-    Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
-    for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
-where
-    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
-{
-    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![R, In]>,
-    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
-        let mut output = HbmTensor::new();
-        self.forward(device, (input, &mut output));
-        output
-    }
+    let weight = super::rows::grouped::Packed(weight.tensor());
+    super::rows::LiveProjection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
+        .forward(device, (input, &mut super::rows::grouped::Output(output)));
 }
 
 /// Project a checked prefix into caller-owned storage. The grouped coefficient layout always
 /// uses 256-row blocks; a different block size fails at compilation. Rows outside the returned
 /// interval are untouched, and an empty prefix issues no row or coefficient transfer.
-impl<
-    'x,
-    'r,
-    'o,
+pub fn project_prefix<
     In: AxisName,
     Out: AxisName,
     R: AxisName,
     B: AxisName,
     Chips: M + 'static,
     X: Memory,
->
-    Module<(
-        &'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
-        &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
+>(
+    device: &mut Device,
+    input: &Live<&HbmTensor<bf16, Chips, m![R, In]>, R, B>,
+    output: &mut HbmTensor<bf16, Chips, m![R, Out]>,
+    weight: &Grouped<In, Out, Chips, X>,
+) -> Live<(), R>
 where
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
-    type Output = Live<(), R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            &'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
-            &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-        ),
-    ) -> Live<(), R> {
-        const {
-            assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
-            assert!(R::SIZE.is_multiple_of(256));
-        }
-        let weight = super::rows::grouped::Packed(self.affine.weight.tensor());
-        super::rows::LiveProjection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
-            .prefix::<bf16, _, _, _, _, B>(
-                device,
-                *input.value(),
-                input.with(()),
-                &mut super::rows::grouped::Output(output),
-            );
-        input.interval()
+    const {
+        assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
+        assert!(R::SIZE.is_multiple_of(256));
     }
-}
-
-/// Allocate the usual row envelope and initialize only its checked work prefix. The owned result
-/// carries that interval; allocation rows outside it are not initialized or exposed as work.
-impl<'x, 'r, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M + 'static, X: Memory>
-    Module<&'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
-    for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
-where
-    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
-{
-    type Output = Live<HbmTensor<bf16, Chips, m![R, Out]>, R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
-    ) -> Live<HbmTensor<bf16, Chips, m![R, Out]>, R> {
-        let mut output = HbmTensor::new();
-        self.forward(device, (input, &mut output)).with(output)
-    }
+    let weight = super::rows::grouped::Packed(weight.tensor());
+    super::rows::LiveProjection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
+        .prefix::<bf16, _, _, _, _, B>(
+            device,
+            *input.value(),
+            input.with(()),
+            &mut super::rows::grouped::Output(output),
+        );
+    input.interval()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::functional::attention::geometry::{Hidden, ProjectionWidth};
+    use crate::modules::linear::Linear;
     use crate::tensor::Parameter;
     use crate::tensor::live::Rows;
 
@@ -257,7 +194,7 @@ mod prefix_tests {
     use super::{Grouped, Layout};
     use crate::Module;
     use crate::functional::attention::geometry::{Hidden, ProjectionWidth};
-    use crate::functional::linear::Linear;
+    use crate::modules::linear::Linear;
     use crate::tensor::Parameter;
     use crate::tensor::live::{Live, Rows};
     use crate::tensor::memory::Dram;

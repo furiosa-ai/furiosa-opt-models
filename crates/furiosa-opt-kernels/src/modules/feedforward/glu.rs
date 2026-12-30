@@ -1,17 +1,16 @@
 //! The gated MLP: `down(activation(gate(x)) * up(x))`, three linears around an activation and a
 //! product.
 
-use core::borrow::Borrow;
-
 use crate::Module;
 use crate::functional::activation::Silu;
 use crate::functional::activation::elementwise::multiply::Multiply;
-use crate::functional::linear::Affine;
 use crate::functional::linear::panels::FeaturePanels;
 use crate::functional::linear::rows::{KeptOutputs, panels};
 use crate::functional::linear::sharded::Sharded;
+use crate::modules::linear::Affine;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
+use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 /// Computes `down(activation(gate(x)) * up(x))`; the linears are its checkpoint's `gate_proj`,
@@ -107,9 +106,10 @@ mod tests {
     use crate::functional::attention::geometry::Hidden;
     use crate::functional::linear::Groups;
     use crate::functional::normalization::Spread;
+    use crate::tensor::Chip;
     use crate::tensor::live::tests::count;
     use crate::tensor::live::{Live, Rows};
-    use crate::tensor::{Chip, scalar::Value};
+    use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

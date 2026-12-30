@@ -3,11 +3,12 @@
 use crate::Module;
 use crate::functional::embedding::gather::Rows;
 use crate::functional::embedding::scatter::Store;
-use crate::functional::linear::argmax::Argmax;
 use crate::functional::linear::stream::{Columns, land_columns, land_rows};
-use crate::functional::linear::{Affine, Biased, affine, argmax};
+use crate::functional::linear::{self, affine};
 use crate::functional::normalization::span::Span;
 use crate::functional::normalization::{Blocked, Spread};
+use crate::modules::language::Argmax;
+use crate::modules::linear::{Affine, Biased};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
@@ -17,6 +18,7 @@ pub use readout::Selected;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 
+pub(super) mod argmax;
 mod readout;
 
 /// Applies a head to borrowed body output and returns only the head output; the body and the head
@@ -249,7 +251,7 @@ where
 impl<H: AxisName, V: AxisName, R: AxisName, Chips: M + 'static> Module<&Spread<H, R, Chips>>
     for InDm<'_, H, V, Chips>
 {
-    type Output = argmax::Selected<R, Chips>;
+    type Output = linear::argmax::Selected<R, Chips>;
 
     fn forward(&self, device: &mut Device, input: &Spread<H, R, Chips>) -> Self::Output {
         let mut candidates = self.argmax.candidates::<R>();

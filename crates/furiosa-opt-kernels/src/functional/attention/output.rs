@@ -1,11 +1,5 @@
-use core::marker::PhantomData;
-use std::borrow::Borrow;
-
-use furiosa_opt_std::prelude::*;
-
 use super::{geometry, gqa};
-use crate::Module;
-use crate::functional::linear::{Groups, Linear};
+use crate::functional::linear::{Groups, kernel};
 use crate::functional::normalization::Spread;
 use crate::functional::{linear, normalization};
 use crate::primitives::contract::Nest;
@@ -17,7 +11,10 @@ use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Contract, Transport, ZipWith, contract, contramap, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
-use crate::tensor::quantization::{GroupScales, Quantization, Scaled};
+use crate::tensor::quantization::{Quantization, Scaled};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
+use std::borrow::Borrow;
 
 type Hidden = geometry::Hidden<4096>;
 type QWidth = geometry::QueryWidth<4096>;
@@ -52,12 +49,12 @@ type Staging<Rows> = m![Hidden / 2048, QWidth % 2048 / 32, Rows / ({ Symbol<Part
 type Input<Rows> =
     DmTensor<bf16, Chip, Cluster, Staging<Rows>, m![Rows % ({ Symbol<Part<Rows>> }), QWidth % 32]>;
 
-type Output<Rows> = DmTensor<bf16, Chip, Cluster, Reduced, m![Rows, Hidden % 16]>;
+pub(crate) type Output<Rows> = DmTensor<bf16, Chip, Cluster, Reduced, m![Rows, Hidden % 16]>;
 
 /// Which tile a lane group of the staged input belongs to: a slice holds one of every tile.
 type Tiles<Rows> = m![Rows % ({ Symbol<Part<Rows>> }) / ({ Symbol<Lane<Rows>> })];
 
-type Read<'x, Width, Rows, KvHeads> = DmTensorView<
+pub(crate) type Read<'x, Width, Rows, KvHeads> = DmTensorView<
     'x,
     bf16,
     Chip,
@@ -68,8 +65,7 @@ type Read<'x, Width, Rows, KvHeads> = DmTensorView<
 
 /// The output projection of every live row's attention, each row read as one row of `QWidth`:
 /// its heads' values in head order.
-impl<
-    'x,
+pub(crate) fn project_dense<
     Hidden: AxisName,
     QWidth: AxisName,
     Rows: AxisName,
@@ -77,273 +73,224 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     Matrix,
-> Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>> for linear::Affine<Matrix, ()>
+>(
+    device: &mut Device,
+    input: &Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
+    weight: &Matrix,
+) -> Live<Spread<Hidden, Rows>, Rows>
 where
     Matrix: linear::Matrix<Chip, In = QWidth, Out = Hidden>
         + Borrow<HbmTensor<bf16, Chip, m![Hidden, QWidth]>>,
 {
-    type Output = Live<Spread<Hidden, Rows>, Rows>;
+    let (live, rows) = read::<QWidth, _, _, _, _>(input);
+    // This output kernel uses a shape-specific contraction and cluster reduction.
+    if const { Hidden::SIZE == 4096 && QWidth::SIZE == 4096 } {
+        type Width = geometry::Hidden<4096>;
+        type InputWidth = geometry::QueryWidth<4096>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
-    ) -> Self::Output {
-        let (live, rows) = read::<QWidth, _, _, _, _>(input);
-        // This output kernel uses a shape-specific contraction and cluster reduction.
-        if const { Hidden::SIZE == 4096 && QWidth::SIZE == 4096 } {
-            type Width = geometry::Hidden<4096>;
-            type InputWidth = geometry::QueryWidth<4096>;
-
-            let weight = self
-                .weight
-                .borrow()
-                .view()
-                .relabel::<Chip, m![Width, InputWidth]>();
-            let rows = rows.relabel::<Chip,
+        let weight = weight
+            .borrow()
+            .view()
+            .relabel::<Chip, m![Width, InputWidth]>();
+        let rows = rows.relabel::<Chip,
                 gqa::Cluster<Rows>,
                 m![InputWidth / (QWidth / KvHeads), { Layout<Rows>::Lanes } # 8 % 4, 1 # 8],
                 m![{ linear::Groups<Rows> }, InputWidth % (QWidth / KvHeads)],>();
-            // Every live row through the projection; a tile holding no live row is not contracted.
-            let result: Spread<Width, Rows> = {
-                let input = rows;
-                // Contracts tile `tile` of the staged rows with the weight into its cells of
-                // `partial`.
-                let contract = |device: &mut Device,
-                                weight: &Weight,
-                                rows: &Input<Rows>,
-                                partial: &mut Output<Rows>,
-                                tile: usize| {
-                    let input = rows.view().tile::<Tiles<Rows>, 1, m![
-                        { Tiles<Rows> } = 1 # ({ Tiles<Rows> }),
-                        Rows % ({ Symbol<Lane<Rows>> }), InputWidth % 32,
-                    ]>(tile);
-                    // SAFETY: spatial row groups and the selected lane prefix keep their physical
-                    // cells.
-                    let input = unsafe {
-                        input.reshape::<Chip, Cluster, m![
-                            Width / 2048,
-                            InputWidth % 2048 / 32,
-                            { linear::Groups<Tile<Rows>> } # 2
-                        ], m![
-                            { Layout<Tile<Rows>>::Lanes } # ({ Symbol<Part<Rows>> }),
-                            InputWidth % 32
-                        ]>()
-                    }
-                    .unpad::<m![{ Layout<Tile<Rows>>::Lanes }, InputWidth % 32]>();
-                    let lanes: TrfTensor<
-                        bf16,
-                        Chip,
-                        Cluster,
-                        ProjectionSlices,
-                        m![{ Layout<Tile<Rows>>::Lanes }],
+        // Every live row through the projection; a tile holding no live row is not contracted.
+        let result: Spread<Width, Rows> = {
+            let input = rows;
+            // Contracts tile `tile` of the staged rows with the weight into its cells of
+            // `partial`.
+            let contract = |device: &mut Device,
+                            weight: &Weight,
+                            rows: &Input<Rows>,
+                            partial: &mut Output<Rows>,
+                            tile: usize| {
+                let input = rows.view().tile::<Tiles<Rows>, 1, m![
+                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }),
+                    Rows % ({ Symbol<Lane<Rows>> }), InputWidth % 32,
+                ]>(tile);
+                // SAFETY: spatial row groups and the selected lane prefix keep their physical
+                // cells.
+                let input = unsafe {
+                    input.reshape::<Chip, Cluster, m![
+                        Width / 2048,
+                        InputWidth % 2048 / 32,
+                        { linear::Groups<Tile<Rows>> } # 2
+                    ], m![
+                        { Layout<Tile<Rows>>::Lanes } # ({ Symbol<Part<Rows>> }),
+                        InputWidth % 32
+                    ]>()
+                }
+                .unpad::<m![{ Layout<Tile<Rows>>::Lanes }, InputWidth % 32]>();
+                let lanes: TrfTensor<
+                    bf16,
+                    Chip,
+                    Cluster,
+                    ProjectionSlices,
+                    m![{ Layout<Tile<Rows>>::Lanes }],
+                    m![
+                        InputWidth % 1024 / 32,
+                        { linear::Groups<Tile<Rows>> } # 2,
+                        InputWidth % 32
+                    ],
+                > = contramap::<
+                    TrfTensor<_, _, _, ProjectionSlices, _, _>,
+                    { Transport::Switch(Tu::Sub) },
+                    Routed<
                         m![
+                            { Layout<Tile<Rows>>::Lanes },
                             InputWidth % 1024 / 32,
-                            { linear::Groups<Tile<Rows>> } # 2,
-                            InputWidth % 32
+                            { linear::Groups<Tile<Rows>> } # 2
                         ],
-                    > = contramap::<
-                        TrfTensor<_, _, _, ProjectionSlices, _, _>,
-                        { Transport::Switch(Tu::Sub) },
-                        Routed<
+                        Packets<
                             m![
                                 { Layout<Tile<Rows>>::Lanes },
                                 InputWidth % 1024 / 32,
-                                { linear::Groups<Tile<Rows>> } # 2
+                                { linear::Groups<Tile<Rows>> } # 2,
+                                InputWidth % 32 / 16
                             ],
-                            Packets<
-                                m![
-                                    { Layout<Tile<Rows>>::Lanes },
-                                    InputWidth % 1024 / 32,
-                                    { linear::Groups<Tile<Rows>> } # 2,
-                                    InputWidth % 32 / 16
-                                ],
-                                m![InputWidth % 16],
-                                m![InputWidth % 16],
-                                m![{ Layout<Tile<Rows>>::Lanes }],
-                                m![InputWidth % 32],
-                            >,
+                            m![InputWidth % 16],
+                            m![InputWidth % 16],
+                            m![{ Layout<Tile<Rows>>::Lanes }],
+                            m![InputWidth % 32],
                         >,
-                        _,
-                    >(
-                        &mut *device,
-                        (
-                            input,
-                            SwitchConfig::TransposedBroadcast1 {
-                                slice1: 2,
-                                slice0: 64,
-                            },
-                        ),
-                    );
-                    let output = partial.view_mut().tile::<Tiles<Rows>, 1, m![
-                        Rows / ({ Symbol<Part<Rows>> }),
-                        { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }),
-                        Rows % ({ Symbol<Lane<Rows>> }), Width % 16,
-                    ]>(tile);
-                    // SAFETY: each group writes the selected lanes while preserving the owner's row
-                    // stride.
-                    let output = unsafe {
-                        output.reshape::<Chip, Cluster, Reduced, m![
-                            { linear::Groups<Tile<Rows>> },
-                            { Layout<Tile<Rows>>::Lanes } #{!} ({ Symbol<Part<Rows>> }),
-                            Width % 16,
-                        ]>()
-                    };
-                    type Stream<Width, InputWidth> = Packets<
-                        m![Width % 16, InputWidth % 1024 / 16, Width % 32 / 16],
-                        m![InputWidth % 16],
-                        m![InputWidth % 16],
-                        m![Width % 16, InputWidth % 1024 / 16],
-                        m![Width % 32 / 16, InputWidth % 16],
-                    >;
-                    type Products<Width, InputWidth, Rows> = Packets<
-                        m![
-                            Width % 16,
-                            InputWidth % 1024 / 16,
-                            { linear::Groups<Tile<Rows>> }
-                        ],
-                        m![Width % 32 / 16, InputWidth % 16],
-                    >;
-                    type Each<Width, Rows> = m![Width % 16, { linear::Groups<Tile<Rows>> }];
-                    type Sums<Width, Rows> = Packets<
-                        m![{ Each<Width, Rows> }, Width % 32 / 16],
-                        m![{ Layout<Tile<Rows>>::Lanes } # 8],
-                        Turned<
-                            m![
-                                Width % 16 / 4,
-                                { linear::Groups<Tile<Rows>> },
-                                { Layout<Tile<Rows>>::Lanes }
-                            ],
-                            m![Width % 4],
-                        >,
-                    >;
-                    contract(
-                        &mut *device,
-                        Contract::<
-                            DmTensor<bf16, _, _, Reduced, m![1]>,
-                            { Transport::Direct(Tu::Main) },
-                            Nest<
-                                Stream<Width, InputWidth>,
-                                Products<Width, InputWidth, Rows>,
-                                Packets<Each<Width, Rows>, m![Width % 32 / 16]>,
-                                Sums<Width, Rows>,
-                            >,
-                        >::then(LaneMode::Interleaved, |x| {
-                            x.reduce_slices::<{ ReduceOp::Sum }, _, Each<Width, Rows>>()
-                        }),
-                        (weight.view(), &lanes, output),
-                    );
-                };
-                let weight = contramap::<Weight, { Transport::Tdma }, (), _>(device, weight);
-                let mut rows: Input<Rows> = DmTensor::new();
-                contramap::<_, { Transport::Tdma }, (), _>(device, (input, rows.view_mut()));
-                let mut partial: Output<Rows> = DmTensor::new();
-                // Live row group `k` is written in tile `k`: fewer live groups than tiles leave the
-                // later tiles out.
-                if <Tiles<Rows> as M>::SIZE <= live.count::<Lanes<Rows>>() {
-                    #[unroll]
-                    for tile in 0..<Tiles<Rows> as M>::SIZE {
-                        contract(device, &weight, &rows, &mut partial, tile);
-                    }
-                } else {
-                    for tile in 0..live.count::<Lanes<Rows>>() % <Tiles<Rows> as M>::SIZE {
-                        contract(device, &weight, &rows, &mut partial, tile);
-                    }
-                }
-                let exchanged =
-                    contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, ClusterSwap, _>(
-                        device, &partial,
-                    );
-                let result: Output<Rows> = zip_with(
-                    device,
-                    ZipWith::<
-                        Output<Rows>,
-                        Interleave<
-                            linear::Groups<Rows>,
-                            m![{ Layout<Rows>::Lanes }, Width % 16 / 8],
-                        >,
-                    >::on(|pair, ()| pair.zip_add()),
-                    (partial.view(), exchanged.view(), ()),
+                    >,
+                    _,
+                >(
+                    &mut *device,
+                    (
+                        input,
+                        SwitchConfig::TransposedBroadcast1 {
+                            slice1: 2,
+                            slice0: 64,
+                        },
+                    ),
                 );
-                // SAFETY: both clusters now contain the complete sum in the same row-major cells.
-                unsafe { result.reshape() }
+                let output = partial.view_mut().tile::<Tiles<Rows>, 1, m![
+                    Rows / ({ Symbol<Part<Rows>> }),
+                    { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }),
+                    Rows % ({ Symbol<Lane<Rows>> }), Width % 16,
+                ]>(tile);
+                // SAFETY: each group writes the selected lanes while preserving the owner's row
+                // stride.
+                let output = unsafe {
+                    output.reshape::<Chip, Cluster, Reduced, m![
+                        { linear::Groups<Tile<Rows>> },
+                        { Layout<Tile<Rows>>::Lanes } #{!} ({ Symbol<Part<Rows>> }),
+                        Width % 16,
+                    ]>()
+                };
+                type Stream<Width, InputWidth> = Packets<
+                    m![Width % 16, InputWidth % 1024 / 16, Width % 32 / 16],
+                    m![InputWidth % 16],
+                    m![InputWidth % 16],
+                    m![Width % 16, InputWidth % 1024 / 16],
+                    m![Width % 32 / 16, InputWidth % 16],
+                >;
+                type Products<Width, InputWidth, Rows> = Packets<
+                    m![
+                        Width % 16,
+                        InputWidth % 1024 / 16,
+                        { linear::Groups<Tile<Rows>> }
+                    ],
+                    m![Width % 32 / 16, InputWidth % 16],
+                >;
+                type Each<Width, Rows> = m![Width % 16, { linear::Groups<Tile<Rows>> }];
+                type Sums<Width, Rows> = Packets<
+                    m![{ Each<Width, Rows> }, Width % 32 / 16],
+                    m![{ Layout<Tile<Rows>>::Lanes } # 8],
+                    Turned<
+                        m![
+                            Width % 16 / 4,
+                            { linear::Groups<Tile<Rows>> },
+                            { Layout<Tile<Rows>>::Lanes }
+                        ],
+                        m![Width % 4],
+                    >,
+                >;
+                contract(
+                    &mut *device,
+                    Contract::<
+                        DmTensor<bf16, _, _, Reduced, m![1]>,
+                        { Transport::Direct(Tu::Main) },
+                        Nest<
+                            Stream<Width, InputWidth>,
+                            Products<Width, InputWidth, Rows>,
+                            Packets<Each<Width, Rows>, m![Width % 32 / 16]>,
+                            Sums<Width, Rows>,
+                        >,
+                    >::then(LaneMode::Interleaved, |x| {
+                        x.reduce_slices::<{ ReduceOp::Sum }, _, Each<Width, Rows>>()
+                    }),
+                    (weight.view(), &lanes, output),
+                );
             };
-            return live.with(result.relabel());
-        }
-        project(self, device, (live, rows))
+            let weight = contramap::<Weight, { Transport::Tdma }, (), _>(device, weight);
+            let mut rows: Input<Rows> = DmTensor::new();
+            contramap::<_, { Transport::Tdma }, (), _>(device, (input, rows.view_mut()));
+            let mut partial: Output<Rows> = DmTensor::new();
+            // Live row group `k` is written in tile `k`: fewer live groups than tiles leave the
+            // later tiles out.
+            if <Tiles<Rows> as M>::SIZE <= live.count::<Lanes<Rows>>() {
+                #[unroll]
+                for tile in 0..<Tiles<Rows> as M>::SIZE {
+                    contract(device, &weight, &rows, &mut partial, tile);
+                }
+            } else {
+                for tile in 0..live.count::<Lanes<Rows>>() % <Tiles<Rows> as M>::SIZE {
+                    contract(device, &weight, &rows, &mut partial, tile);
+                }
+            }
+            let exchanged = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, ClusterSwap, _>(
+                device, &partial,
+            );
+            let result: Output<Rows> = zip_with(
+                device,
+                ZipWith::<
+                    Output<Rows>,
+                    Interleave<linear::Groups<Rows>, m![{ Layout<Rows>::Lanes }, Width % 16 / 8]>,
+                >::on(|pair, ()| pair.zip_add()),
+                (partial.view(), exchanged.view(), ()),
+            );
+            // SAFETY: both clusters now contain the complete sum in the same row-major cells.
+            unsafe { result.reshape() }
+        };
+        return live.with(result.relabel());
     }
+    project(device, (live, rows), weight)
 }
 
 /// The channel-scaled output projection of every live row's attention, its codes restored to the
 /// BF16 tiles the general BF16 projection contracts.
-impl<
-    'x,
+pub(crate) fn project_scaled<
     Hidden: AxisName,
     QWidth: AxisName,
     Rows: AxisName,
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
-> Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for Scaled<
+>(
+    device: &mut Device,
+    input: &Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
+    weight: &Scaled<
         HbmTensor<f8e4m3, Chip, m![Hidden, QWidth]>,
         HbmTensor<f32, Chip, m![Hidden, 1 # 8]>,
         { Quantization::Fp8Channel },
-    >
-{
-    type Output = Live<Spread<Hidden, Rows>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
-    ) -> Self::Output {
-        let rows = read::<QWidth, _, _, _, _>(input);
-        project(&linear::Affine::new(self, ()), device, rows)
-    }
+    >,
+) -> Live<Spread<Hidden, Rows>, Rows> {
+    let rows = read::<QWidth, _, _, _, _>(input);
+    project(device, rows, weight)
 }
 
-/// The block-scaled output projection of every live row's attention, each row read as one row of
-/// `QWidth` as the BF16 projection reads it.
-impl<
-    'x,
-    Hidden: AxisName,
-    QWidth: AxisName,
+/// The live rows and each row's attention as one row of `Width`: its heads' values in head order.
+pub(crate) fn read<
+    Width: AxisName,
     Rows: AxisName,
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
-    const Q: Quantization,
-    Extra,
-> Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for Scaled<
-        HbmTensor<f4e2m1, Chip, m![Hidden, QWidth]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<QWidth, Hidden>>,
-        Q,
-        Extra,
-    >
-where
-    Self: Module<
-            (
-                Live<PhantomData<Rows>, Rows>,
-                Read<'x, QWidth, Rows, KvHeads>,
-            ),
-            Output = Live<Spread<Hidden, Rows>, Rows>,
-        >,
-{
-    type Output = Live<Spread<Hidden, Rows>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
-    ) -> Self::Output {
-        self.forward(device, read::<QWidth, _, _, _, _>(input))
-    }
-}
-
-/// The live rows and each row's attention as one row of `Width`: its heads' values in head order.
-fn read<Width: AxisName, Rows: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
+>(
     input: &Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
 ) -> (
     Live<PhantomData<Rows>, Rows>,
@@ -357,15 +304,15 @@ fn read<Width: AxisName, Rows: AxisName, KvHeads: AxisName, Groups: AxisName, He
     })
 }
 
-/// Every live row's attention, read as `rows`, through `projection`'s contraction of BF16 tiles,
+/// Every live row's attention, read as `rows`, through the contraction of `weight`'s BF16 tiles,
 /// written to the feature slices the next projection reads.
 fn project<'x, Hidden, QWidth, Rows, KvHeads, Matrix>(
-    projection: &linear::Affine<Matrix, ()>,
     device: &mut Device,
     (live, rows): (
         Live<PhantomData<Rows>, Rows>,
         Read<'x, QWidth, Rows, KvHeads>,
     ),
+    weight: &Matrix,
 ) -> Live<Spread<Hidden, Rows>, Rows>
 where
     Hidden: AxisName,
@@ -380,7 +327,7 @@ where
             QWidth % (QWidth / KvHeads)
         ]>(at)
     };
-    let projected = projection.forward(&mut *device, (live, rows.clone(), group));
+    let projected = kernel::project_groups(&mut *device, live, rows.clone(), group, weight);
     let mut output: Spread<Hidden, Rows> = DmTensor::new();
     live.cover::<Lanes<Rows>, _>(
         &mut (device, &mut output),
@@ -390,7 +337,7 @@ where
                     .view(), output.view_mut()))
             },
             |(device, output), packet| {
-                contramap::<_, { Transport::Tdma }, (), _>(device, (Linear::<QWidth, Hidden>::group(&projected, packet), output
+                contramap::<_, { Transport::Tdma }, (), _>(device, (kernel::group(&projected, packet), output
                         .view_mut()
                         .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::GroupMut<
                             m![Hidden % ({ Symbol<normalization::Chunk<Hidden>> })],
@@ -416,10 +363,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::attention::tests::{Head, KvHeads};
     use crate::functional::linear::nvfp4::tests::projection;
     use crate::functional::normalization::RowMajor;
     use crate::functional::normalization::tests::random;
+    use crate::modules::linear::Affine;
     use crate::primitives::hardware::layout::Sixteen;
     use crate::tensor::live::tests::count;
     use crate::tensor::quantization::{Activations, ScalePoint};
@@ -461,7 +410,7 @@ mod tests {
         let live = count(LIVE).to_hbm(&mut device.pdma).await.unwrap();
         let attended = random(Sixteen::SIZE * Q::SIZE, 0x3f84_d5b5);
         let weight = random(H::SIZE * Q::SIZE, 0xb547_0917);
-        let output = linear::Affine::new(
+        let output = Affine::new(
             HostTensor::<bf16, m![H, Q]>::from_vec(weight.clone())
                 .to_hbm::<Chip, m![H, Q]>(&mut device.pdma)
                 .await

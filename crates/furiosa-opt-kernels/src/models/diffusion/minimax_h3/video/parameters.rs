@@ -2,10 +2,9 @@
 
 use super::{EPSILON, Hidden};
 use crate::Module;
-use crate::functional::linear;
-use crate::functional::linear::Unrounded;
 use crate::functional::normalization::LayerNorm;
 use crate::functional::normalization::adaptive::gated;
+use crate::modules::linear::{Affine, Unrounded};
 use crate::primitives::hardware::layout::Single;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use core::borrow::Borrow;
@@ -29,7 +28,7 @@ impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> fmt::Debug for Dens
 }
 
 type Borrowed<'a, In, Out, C> =
-    linear::Affine<&'a HbmTensor<bf16, C, m![Out, In]>, &'a HbmTensor<f32, C, m![Out]>>;
+    Affine<&'a HbmTensor<bf16, C, m![Out, In]>, &'a HbmTensor<f32, C, m![Out]>>;
 
 impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Dense<In, Out, C, X>
 where
@@ -38,7 +37,7 @@ where
 {
     /// Lend the exact ordinary affine form used by both row-major and head-major projections.
     pub fn view(&self) -> Borrowed<'_, In, Out, C> {
-        linear::Affine::new(self.weight.borrow(), self.bias.borrow())
+        Affine::new(self.weight.borrow(), self.bias.borrow())
     }
 }
 

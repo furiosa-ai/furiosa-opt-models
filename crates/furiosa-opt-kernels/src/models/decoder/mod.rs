@@ -8,22 +8,21 @@
 
 use crate::functional::F32;
 use crate::functional::activation::elementwise::multiply::Multiply;
-use crate::functional::activation::swiglu;
 use crate::functional::attention::Strategy;
 #[doc(inline)]
 pub use crate::functional::attention::full::paged::{Tiling, chunks::Masks};
 #[doc(inline)]
 pub use crate::functional::attention::table::{BlockIndex, FIELDS};
-use crate::functional::linear;
 #[doc(inline)]
 pub use crate::functional::linear::affine::{COLUMNS, Columns};
-#[doc(inline)]
-pub use crate::functional::linear::lora::{RANK, Rank};
 use crate::functional::shape::Reshape;
 #[doc(inline)]
 use crate::modules::feedforward::glu::Glu;
+use crate::modules::linear::Affine;
 #[doc(inline)]
 pub use crate::modules::lora::States;
+#[doc(inline)]
+pub use crate::modules::lora::{RANK, Rank};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use crate::{Module, functional};
@@ -108,11 +107,6 @@ pub struct Intermediate<const C: Config>;
 
 impl<const C: Config> AxisName for Intermediate<C> {
     const NAME: Ident = Ident::new("Intermediate");
-    const SIZE: usize = C.intermediate;
-}
-
-impl<const C: Config> AxisName for swiglu::Down<Intermediate<C>> {
-    const NAME: Ident = Intermediate::<C>::NAME;
     const SIZE: usize = C.intermediate;
 }
 
@@ -247,8 +241,7 @@ impl<const C: Config, Model: fmt::Debug, Score: fmt::Debug> fmt::Debug
 }
 
 /// Each row's scores of the `Vocabulary` tokens.
-pub type Logits<Hidden, Vocabulary> =
-    linear::Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>;
+pub type Logits<Hidden, Vocabulary> = Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>;
 
 /// Projects rows and views their contiguous features as `View`.
 #[derive(DeviceSend, Transfer)]

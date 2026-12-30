@@ -10,10 +10,6 @@
 //! - A slice restores each weight tile once and contracts it with every live batch; the parts'
 //!   FP32 sums add before the output scale, once, as for one row.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
 use crate::functional::linear::decode::Coded;
 use crate::functional::linear::kernel::Contraction;
@@ -24,14 +20,14 @@ use crate::primitives::hardware::engine::VRF;
 use crate::primitives::hardware::layout::Tile;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
-use crate::tensor::Chip;
 use crate::tensor::live::Live;
-use crate::tensor::quantization::{
-    self, GroupScales, InputScales, ScalePoint, Scaled, TensorScale,
-};
+use crate::tensor::quantization::{GroupScales, InputScales, ScalePoint, Scaled, TensorScale};
+use crate::tensor::{Chip, quantization};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// A launch's rows, each one contiguous feature vector.
-type Rows<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
+pub(crate) type Rows<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 
 /// The rows one contraction carries as its eight lanes.
 type Batch<R> = Tile<R, 8>;
@@ -39,7 +35,7 @@ type Batch<R> = Tile<R, 8>;
 /// Inputs of a row one slice holds: the largest part, at most half a row, whose eight rows fill
 /// at most the slice's tensor registers.
 #[derive(Clone, Debug)]
-struct Chunk<I>(PhantomData<I>);
+pub(crate) struct Chunk<I>(PhantomData<I>);
 
 impl<I: AxisName> AxisName for Chunk<I> {
     const NAME: Ident = Ident::new("Chunk");
@@ -48,7 +44,7 @@ impl<I: AxisName> AxisName for Chunk<I> {
 
 /// Output rows one slice owns: its cluster's half of the output over the cluster's owners.
 #[derive(Clone, Debug)]
-struct Owned<I, O>(PhantomData<(I, O)>);
+pub(crate) struct Owned<I, O>(PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for Owned<I, O> {
     const NAME: Ident = Ident::new("Owned");
@@ -87,7 +83,8 @@ type Operand<I, O, R> =
     TrfTensor<bf16, Chip, Clusters<O>, Owners<I, O>, Lanes<R>, m![1, { Part<I> }]>;
 type Sums<I, O, R> = DmTensor<f32, Chip, Clusters<O>, Owners<I, O>, m![O % ({ Block<I, O> }), R]>;
 
-type Staged<I, O, R> = DmTensor<bf16, Chip, Clusters<O>, Owners<I, O>, m![R, { Blocks<I> }, Group]>;
+pub(crate) type Staged<I, O, R> =
+    DmTensor<bf16, Chip, Clusters<O>, Owners<I, O>, m![R, { Blocks<I> }, Group]>;
 type Selected<R, I> = m![{ Index<R> } = 1 # ({ Index<R> }), { Lanes<R> }, { Blocks<I> }, Group];
 type SelectedMut<R, I> =
     m![{ Index<R> } = 1 #{!} ({ Index<R> }), { Lanes<R> }, { Blocks<I> }, Group];
@@ -154,106 +151,23 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization>
-    Module<(Live<(), R>, &Rows<R, I>)>
-    for Scaled<
+pub(crate) fn rows<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization>(
+    device: &mut Device,
+    live: Live<(), R>,
+    input: &Rows<R, I>,
+    weight: &Scaled<
         HbmTensor<f4e2m1, Chip, m![O, I]>,
         HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
         Q,
         (TensorScale, A),
-    >
+    >,
+) -> Rows<R, O>
 where
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
-    type Output = Rows<R, O>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (live, input): (Live<(), R>, &Rows<R, I>),
-    ) -> Self::Output {
-        let staged =
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input);
-        let projected = self.project(device, live, staged);
-        contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &projected)
-    }
-}
-
-/// The live rows of a launch on chip through one projection, into the feature slices the next
-/// projection reads; the projected rows keep the launch's live rows.
-impl<
-    'x,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    A,
-    C: M,
-    S: M,
-    F: M,
-    const Q: quantization::Quantization,
-> Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
-    for Scaled<
-        HbmTensor<f4e2m1, Chip, m![O, I]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
-        Q,
-        (TensorScale, A),
-    >
-where
-    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
-{
-    type Output = Live<Spread<O, R>, R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>,
-    ) -> Self::Output {
-        let staged =
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input.value());
-        self.spread(device, input.with(()), staged)
-    }
-}
-
-/// The live rows of a launch read in place from any on-chip placement through one projection,
-/// into the feature slices the next projection reads.
-impl<
-    'v,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    A,
-    C: M,
-    S: M,
-    E: M,
-    const Q: quantization::Quantization,
->
-    Module<(
-        Live<PhantomData<R>, R>,
-        DmTensorView<'v, bf16, Chip, C, S, E>,
-    )>
-    for Scaled<
-        HbmTensor<f4e2m1, Chip, m![O, I]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
-        Q,
-        (TensorScale, A),
-    >
-where
-    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
-{
-    type Output = Live<Spread<O, R>, R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (live, input): (
-            Live<PhantomData<R>, R>,
-            DmTensorView<'v, bf16, Chip, C, S, E>,
-        ),
-    ) -> Self::Output {
-        let mut staged = DmTensor::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (input, staged.view_mut()));
-        self.spread(device, live.with(()), staged)
-    }
+    let staged = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input);
+    let projected = weight.project(device, live, staged);
+    contramap::<Rows<R, O>, { Transport::Tdma }, (), _>(device, &projected)
 }
 
 impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
@@ -418,7 +332,8 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
         )
     }
 
-    fn spread<R: AxisName>(
+    /// The live rows of `staged` projected into the feature slices the next projection reads.
+    pub(crate) fn spread<R: AxisName>(
         &self,
         device: &mut Device,
         live: Live<(), R>,
@@ -466,11 +381,10 @@ mod tests {
     use super::super::tests::{linear, noise, projection, quantized};
     use super::*;
     use crate::primitives::hardware::layout::{Eight, Sixteen};
+    use crate::tensor::live::Live;
+    use crate::tensor::live::tests::count;
     use crate::tensor::quantization::{Activations, Quantization};
-    use crate::tensor::{
-        live::{Live, tests::count},
-        scalar::Value,
-    };
+    use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

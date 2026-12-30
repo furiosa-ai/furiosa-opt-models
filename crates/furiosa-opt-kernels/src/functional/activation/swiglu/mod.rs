@@ -6,23 +6,16 @@
 //!   projections, the SwiGLU, and the down projection, which takes its product in two steps
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
-use crate::functional::Begin;
 use crate::functional::activation::SwiGlu;
 use crate::functional::activation::elementwise::Flat;
-use crate::functional::normalization::span::Owned;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 mod rows;
-pub mod spans;
 
 /// Intermediate feature axis shared by dense feed-forward implementations.
 #[derive(Clone, Debug)]
@@ -42,107 +35,8 @@ impl<I: AxisName> AxisName for GateUp<I> {
     const SIZE: usize = I::SIZE * 2;
 }
 
-/// Storage width of the down projection, including its kernel's zero padding.
-#[derive(Debug, Clone)]
-pub struct Down<I>(PhantomData<I>);
-
-impl<const N: usize, const PADDED: usize> AxisName for Down<Intermediate<N, PADDED>> {
-    const NAME: Ident = Intermediate::<N, PADDED>::NAME;
-    const SIZE: usize = {
-        assert!(PADDED >= N);
-        PADDED
-    };
-}
-
-/// A packed gate/up projection and a down projection, in a weight form each.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct Mlp<Hidden: AxisName, Intermediate: AxisName, GateUpProjection, DownProjection>
-where
-    Down<Intermediate>: AxisName,
-{
-    pub gate_up: GateUpProjection,
-    pub down: DownProjection,
-    pub features: PhantomData<(Hidden, Intermediate)>,
-}
-
-impl<Hidden: AxisName, Intermediate: AxisName, GateUpProjection, DownProjection>
-    Mlp<Hidden, Intermediate, GateUpProjection, DownProjection>
-where
-    Down<Intermediate>: AxisName,
-{
-    pub const fn new(gate_up: GateUpProjection, down: DownProjection) -> Self {
-        Self {
-            gate_up,
-            down,
-            features: PhantomData,
-        }
-    }
-
-    /// The gate/up and down projections [`Self::new`] took.
-    pub fn into_parts(self) -> (GateUpProjection, DownProjection) {
-        (self.gate_up, self.down)
-    }
-
-    /// The gate/up and down projections, borrowed.
-    pub fn parts(&self) -> (&GateUpProjection, &DownProjection) {
-        (&self.gate_up, &self.down)
-    }
-}
-
 // Gate then up in the packed projection.
 axes![Term = 2];
-
-/// Rows in HBM: the gate/up projection, its SwiGLU and the down projection, each over rows.
-impl<'x, H: AxisName, I: AxisName, R: AxisName, X: M, F, D, Y, Z, O>
-    Module<&'x HbmTensor<bf16, X, m![R, H]>> for Mlp<H, I, F, D>
-where
-    Down<I>: AxisName,
-    F: Module<&'x HbmTensor<bf16, X, m![R, H]>, Output = Y>,
-    SwiGlu: for<'a> Module<&'a Y, Output = Z>,
-    D: for<'a> Module<&'a Z, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: &'x HbmTensor<bf16, X, m![R, H]>) -> O {
-        let projected = self.gate_up.forward(&mut *device, input);
-        let product = Module::forward(&SwiGlu, &mut *device, &projected);
-        self.down.forward(device, &product)
-    }
-}
-
-/// A span's rows on chip: the three stages, one after another.
-impl<'x, H, I, Rows, Capacity, F, D, A, B, G, P, C> Module<&'x Live<Owned<H, Rows>, Capacity>>
-    for Mlp<H, I, F, D>
-where
-    H: AxisName,
-    I: AxisName,
-    Rows: AxisName,
-    Capacity: AxisName,
-    Down<I>: AxisName,
-    F: Module<Begin<()>, Output = A>,
-    F: Module<Begin<(A, Live<&'x Owned<H, Rows>, Capacity>)>, Output = B>,
-    F: for<'s> Module<((B, Live<&'x Owned<H, Rows>, Capacity>), &'s mut ()), Output = G>,
-    SwiGlu: Module<Live<G, Capacity>, Output = P>,
-    D: Module<Begin<Live<P, Capacity>>, Output = C>,
-    D: for<'s> Module<(Live<C, Capacity>, &'s mut ()), Output = Owned<H, Rows>>,
-{
-    type Output = Live<Owned<H, Rows>, Capacity>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        normalized: &'x Live<Owned<H, Rows>, Capacity>,
-    ) -> Self::Output {
-        let (tile, rows) = (normalized.with(()), normalized.with(normalized.value()));
-        let weights = self.gate_up.forward(&mut *device, Begin(()));
-        let begun = self.gate_up.forward(&mut *device, Begin((weights, rows)));
-        let projected = self.gate_up.forward(&mut *device, ((begun, rows), &mut ()));
-        let product = Module::forward(&SwiGlu, &mut *device, tile.with(projected));
-        let staged = self.down.forward(&mut *device, Begin(tile.with(product)));
-        tile.with(self.down.forward(device, (tile.with(staged), &mut ())))
-    }
-}
 
 /// Rows in HBM, a tile of rows at a time; as for rows on chip, the SiLU of the gate rounds to
 /// BF16 before it multiplies the up half.
@@ -386,21 +280,20 @@ where
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::Module;
-    use furiosa_opt_std::runtime::launch;
-
     use super::*;
+    use crate::Module;
     use crate::functional::attention::geometry::Hidden;
-    use crate::functional::linear::Linear;
     use crate::functional::normalization;
-    use crate::tensor::Chip;
-    use crate::tensor::Parameter;
+    use crate::modules::feedforward::Mlp;
+    use crate::modules::linear::Linear;
     use crate::tensor::live::Rows;
+    use crate::tensor::{Chip, Parameter};
     use crate::tests::DEVICE;
+    use furiosa_opt_std::runtime::launch;
 
     struct Fixture;
 
-    type RowsMlp<H, I> = Mlp<H, I, Linear<H, GateUp<I>>, Linear<I, H>>;
+    type RowsMlp<H, I> = Mlp<Linear<H, GateUp<I>>, SwiGlu, Linear<I, H>>;
 
     impl Fixture {
         fn silu(x: f64) -> f64 {
@@ -479,7 +372,11 @@ pub(crate) mod tests {
                     .await
                     .unwrap(),
             ));
-            let mlp: RowsMlp<H, I> = Mlp::new(up, down);
+            let mlp: RowsMlp<H, I> = Mlp {
+                up,
+                activation: SwiGlu,
+                down,
+            };
             let input = HostTensor::<bf16, m![R, H]>::from_vec(inputs)
                 .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
                 .await
@@ -524,10 +421,7 @@ pub(crate) mod tests {
     /// The MLP over `R` rows in HBM with the gated MLP oracle's sparse weights: every row matches
     /// the oracle within 3 % and one BF16 ulp of every summed term.
     impl Fixture {
-        async fn oracle_matches<H: AxisName, I: AxisName, R: AxisName>()
-        where
-            Down<I>: AxisName,
-        {
+        async fn oracle_matches<H: AxisName, I: AxisName, R: AxisName>() {
             let _lease = DEVICE.lock().await;
             let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let [gate, up, down] = weights(H::SIZE, I::SIZE);
@@ -540,10 +434,11 @@ pub(crate) mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
-            let mlp: RowsMlp<H, I> = Mlp::new(
-                Linear::new(Parameter::new(up)),
-                Linear::new(Parameter::new(down)),
-            );
+            let mlp: RowsMlp<H, I> = Mlp {
+                up: Linear::new(Parameter::new(up)),
+                activation: SwiGlu,
+                down: Linear::new(Parameter::new(down)),
+            };
             let inputs = inputs(R::SIZE, H::SIZE);
             let expected = oracle(&inputs, H::SIZE, I::SIZE);
             let input = HostTensor::<bf16, m![R, H]>::from_vec(inputs)
@@ -671,10 +566,7 @@ pub(crate) mod tests {
         device: &mut Device,
         mlp: &RowsMlp<H, I>,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
-    ) -> HbmTensor<bf16, Chip, m![R, H]>
-    where
-        Down<I>: AxisName,
-    {
+    ) -> HbmTensor<bf16, Chip, m![R, H]> {
         mlp.forward(device, input)
     }
     /// Rows in HBM take `bf16(bf16(silu(gate)) * up)` of their two halves, the SiLU rounded first.

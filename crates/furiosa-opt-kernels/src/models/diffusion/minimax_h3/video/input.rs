@@ -7,7 +7,7 @@
 //! Register and class-token rows belong to the parent tree.
 
 use crate::Module;
-use crate::functional::linear::{Affine, Unrounded};
+use crate::modules::linear::{Affine, Unrounded};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use core::borrow::Borrow;

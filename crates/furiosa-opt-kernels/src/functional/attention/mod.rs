@@ -17,7 +17,7 @@ pub mod flash;
 pub mod full;
 pub mod gqa;
 pub mod latent;
-mod output;
+pub(crate) mod output;
 pub mod packed;
 pub mod sequence;
 pub mod single;
@@ -55,7 +55,7 @@ impl<Heads, const BITS: usize, const STRATEGY: Strategy, const FLASH: Flash> Def
     }
 }
 
-type Rows<D, Count, Width, Chips = m![1]> = HbmTensor<D, Chips, m![Count, Width]>;
+pub(crate) type Rows<D, Count, Width, Chips = m![1]> = HbmTensor<D, Chips, m![Count, Width]>;
 type Scale = HbmTensor<f32, m![1], m![1]>;
 
 impl<

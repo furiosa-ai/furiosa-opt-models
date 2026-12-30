@@ -1,17 +1,20 @@
 //! [`Load`] implementations for MiniMax H3 video decoder structs.
 
-use furiosa_opt_kernels::tensor::memory::Memory;
-use std::marker::PhantomData;
-
-use furiosa_opt_kernels::functional::linear::{Affine, PerHead};
+use crate::Error;
+use crate::checkpoint::load::decode::convert;
+use crate::checkpoint::load::ops::linear::split;
+use crate::checkpoint::load::quantization::round_f32;
+use crate::checkpoint::load::{HostReader, RawReader, Target};
+use crate::checkpoint::{Children, Load, Loader, Reader};
+use crate::tensor::{Dtype, TensorView};
+use furiosa_opt_kernels::functional::activation::SwiGlu;
 use furiosa_opt_kernels::functional::normalization::LayerNorm;
 use furiosa_opt_kernels::functional::rotary::Rotary;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
     BiasLayout as InputBiasLayout, Folded, Layout as InputLayout,
 };
-use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16Rounded;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::{
-    Dense, FinalNorm, Gate, Readout, Scale,
+    Bf16Rounded, Dense, FinalNorm, Gate, Readout, Scale,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::qkv::{
     BiasLayout as QkvBiasLayout, Fused, WeightLayout as QkvWeightLayout,
@@ -21,16 +24,12 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     VideoEmbedding, VideoLayer,
 };
 use furiosa_opt_kernels::modules::attention;
+use furiosa_opt_kernels::modules::feedforward::Mlp;
+use furiosa_opt_kernels::modules::linear::{Affine, PerHead};
+use furiosa_opt_kernels::tensor::memory::{Build, Memory};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
-
-use crate::Error;
-use crate::checkpoint::load::decode::convert;
-use crate::checkpoint::load::ops::linear::split;
-use crate::checkpoint::load::quantization::round_f32;
-use crate::checkpoint::load::{HostReader, RawReader, Target};
-use crate::checkpoint::{Children, Load, Loader, Reader};
-use crate::tensor::{Dtype, TensorView};
+use std::marker::PhantomData;
 
 const CHANNELS: usize = 24;
 
@@ -52,6 +51,31 @@ impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
 impl<Input: Load, Registers: Load> Load for VideoEmbedding<Input, Registers> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.rename(&[("registers", "decoder.register_tokens")], Self::build)
+    }
+}
+
+/// The checkpoint packs the gate and up projections as one.
+impl<In, GateUp, Product, Out, C, X> Load
+    for Mlp<Dense<In, GateUp, C, X>, SwiGlu, Dense<Product, Out, C, X>>
+where
+    In: AxisName,
+    GateUp: AxisName,
+    Product: AxisName,
+    Out: AxisName,
+    C: M + 'static,
+    X: Memory,
+    Dense<In, GateUp, C, X>: Load,
+    Dense<Product, Out, C, X>: Load,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.rename(&[("up", "fc1"), ("down", "fc2")], |loader| {
+            let (up, down) = (loader.child("up"), loader.child("down"));
+            Some(Self {
+                up: up?,
+                activation: SwiGlu,
+                down: down?,
+            })
+        })
     }
 }
 

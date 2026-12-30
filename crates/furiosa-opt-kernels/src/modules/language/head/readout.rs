@@ -133,9 +133,9 @@ impl<Width: AxisName, V: AxisName, Capacity: AxisName> Reader<'_, Width, V, Capa
 mod tests {
     use super::super::Greedy;
     use super::*;
-    use crate::functional::linear::Affine;
-    use crate::functional::linear::argmax::Argmax;
     use crate::functional::normalization::tests::blocked;
+    use crate::modules::language::Argmax;
+    use crate::modules::linear::Affine;
     use crate::tests::DEVICE;
 
     axes![Hidden = 4096, Padded = 152064];

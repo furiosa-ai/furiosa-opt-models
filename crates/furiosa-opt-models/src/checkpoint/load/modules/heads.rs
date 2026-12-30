@@ -1,22 +1,18 @@
 //! [`Load`] implementations for custom-load head, LoRA, and MoE routing modules.
 
-use std::borrow::Cow;
-
-use furiosa_opt_kernels::functional::linear::Affine;
-use furiosa_opt_kernels::functional::linear::affine::COLUMNS;
-use furiosa_opt_kernels::functional::linear::argmax::Argmax;
-use furiosa_opt_kernels::functional::linear::lora::{GateUp, RANK, Term};
-use furiosa_opt_kernels::modules::feedforward::moe::TopK;
-use furiosa_opt_kernels::modules::language::{Classifier, Greedy};
-use furiosa_opt_kernels::modules::lora::Layer;
-use furiosa_opt_kernels::tensor::Chip;
-use furiosa_opt_std::prelude::*;
-
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::transfer::{Delta, Source, Storage};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
+use furiosa_opt_kernels::functional::linear::affine::COLUMNS;
+use furiosa_opt_kernels::modules::feedforward::moe::TopK;
+use furiosa_opt_kernels::modules::language::{Argmax, Classifier, Greedy};
+use furiosa_opt_kernels::modules::linear::Affine;
+use furiosa_opt_kernels::modules::lora::{GateUp, Layer, RANK, Term};
+use furiosa_opt_kernels::tensor::Chip;
+use furiosa_opt_std::prelude::*;
+use std::borrow::Cow;
 
 const LORA_FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 

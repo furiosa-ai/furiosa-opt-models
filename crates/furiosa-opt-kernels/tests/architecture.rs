@@ -344,15 +344,16 @@ fn only_primitives_run_a_pass() {
     );
 }
 
-/// A module composes functions, as `torch.nn` does. It may move a tensor itself, which computes
-/// nothing.
+/// A module composes functions, as `torch.nn` does. It may name a layout and move a tensor itself,
+/// which compute nothing.
 #[test]
 fn modules_compute_only_through_functions() {
     let direct: Vec<_> = sources(MODULES)
         .into_iter()
         .filter(|(_, text)| {
-            code(text)
+            code(shipped(text))
                 .replace("primitives::{Transport,contramap}", "")
+                .replace("primitives::hardware::layout", "")
                 .contains("primitives")
         })
         .map(|(path, _)| path)

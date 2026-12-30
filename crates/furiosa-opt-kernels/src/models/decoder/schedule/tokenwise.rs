@@ -30,14 +30,13 @@ use super::launch::Slots;
 use crate::Module;
 use crate::functional::activation::SwiGlu;
 use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::swiglu::Mlp;
 use crate::functional::attention::full::paged::Retained;
 use crate::functional::embedding::gather::Gather;
 use crate::functional::embedding::scatter::Scatter;
 use crate::functional::linear::query;
 use crate::functional::linear::query::Tile;
 use crate::functional::linear::query::group::{Group, TilePair, Tiles};
-use crate::functional::linear::query::launch::{Launch, Next, Normalized};
+use crate::functional::linear::query::launch::Normalized;
 use crate::functional::normalization::span::{Fill, Owned, Scale, Span, Spill, stage_gain};
 use crate::functional::normalization::{Blocked, RmsNorm};
 use crate::functional::rotary::group::{land_rotation, load_key_rotation, load_rotation};
@@ -47,10 +46,12 @@ use crate::models::decoder;
 use crate::models::decoder::qwen3::LmHead;
 use crate::models::decoder::{
     Capacity, Config, ForCausalLM, ForSequenceClassification, Groups, Head, Hidden as Width,
-    Intermediate, KvHeads, QueryHeads, Reach, Sequences, qwen3,
+    KvHeads, QueryHeads, Reach, Sequences, qwen3,
 };
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
+use crate::modules::feedforward::Mlp;
 use crate::modules::language::{Backbone, Call, Classifier, Selected};
+use crate::modules::linear::query::{Launch, Next};
 use crate::modules::lora::States;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
@@ -78,7 +79,7 @@ type Layer<const C: Config, Q, K, V, QN, KN, A, O, G, D, const E: usize> = PreNo
         A,
         O,
     >,
-    Mlp<Width<C>, Intermediate<C>, G, D>,
+    Mlp<G, SwiGlu, D>,
     Norm<C, E>,
     Add,
 >;
@@ -574,7 +575,9 @@ where
             ..
         } = self;
         let Attention { output, .. } = attention;
-        let (gate_up, down) = mlp.parts();
+        let Mlp {
+            up: gate_up, down, ..
+        } = mlp;
         let tile = input.with(());
         let gain = stage_gain(device, norm);
         let rows = attended.with(&attended.value().0);
@@ -606,7 +609,7 @@ where
 
     fn exchange(&self, device: &mut Device, staged: Self::Staged, first: &DF) -> Self::Exchanging {
         let PreNorm { mlp, .. } = self;
-        let (_, down) = mlp.parts();
+        let Mlp { down, .. } = mlp;
         let Staged { ready, attended } = staged;
         let tile = attended.with(());
         let ready = down.forward(device, Begin(tile.with((ready, first))));
@@ -622,7 +625,7 @@ where
         let PreNorm {
             mlp, mlp_add: sum, ..
         } = self;
-        let (_, down) = mlp.parts();
+        let Mlp { down, .. } = mlp;
         let Staged { ready, attended } = exchanging;
         let tile = attended.with(());
         let fed = tile.with(down.forward(&mut *device, (tile.with(ready), adapters.down())));
@@ -834,7 +837,7 @@ where
                 attend,
                 ..
             } = attention;
-            let (_, down) = mlp.parts();
+            let Mlp { down, .. } = mlp;
             let context = &call.context.0;
             let operands = (&context.write, &context.read);
             let deferred = stage.forward(

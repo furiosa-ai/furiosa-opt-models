@@ -9,11 +9,10 @@ use crate::functional::attention::full::paged::causal::CausalChunkPages;
 use crate::functional::attention::full::paged::{
     Items, ItemsShape, LayerPool, Records, Waves, WideTime128,
 };
-use crate::functional::linear::Affine;
-use crate::functional::linear::argmax::Argmax;
 use crate::functional::linear::collective::{Part, Shard};
 use crate::functional::normalization::RmsNorm;
-use crate::modules::language::Greedy;
+use crate::modules::language::{Argmax, Greedy};
+use crate::modules::linear::Affine;
 use crate::tensor::Parameter;
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::memory::{Depth, Dram, Memory, Transfer};

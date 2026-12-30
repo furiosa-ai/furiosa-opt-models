@@ -1,23 +1,22 @@
 //! Self-attention decoding interleaved with gated reads of cached image features.
-use super::encoder;
-use super::*;
+use super::{encoder, *};
 use crate::Module;
 use crate::functional::activation::elementwise::add::Add;
 use crate::functional::activation::elementwise::cast::Convert;
 use crate::functional::activation::elementwise::multiply::{Multiply, RowScale};
 use crate::functional::activation::{Silu, Tanh};
 use crate::functional::attention::Attention;
-use crate::functional::attention::full;
 use crate::functional::attention::table::{KeyValue, Read, Selection};
 use crate::functional::embedding::Lookup;
 use crate::functional::embedding::gather::RowStorage;
 use crate::functional::embedding::scatter::Scatter;
-use crate::functional::linear::Affine;
 use crate::functional::normalization::Rms;
 use crate::functional::normalization::adaptive::gated;
 use crate::functional::rotary;
-use crate::modules::attention;
-use crate::modules::{feedforward::glu::Glu, language, multimodal, residual, transformer};
+use crate::modules::feedforward::glu::Glu;
+use crate::modules::linear::Affine;
+use crate::modules::normalization::head::Untiled;
+use crate::modules::{attention, language, multimodal, residual, transformer};
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
 use std::marker::PhantomData;
@@ -189,13 +188,13 @@ where
 #[derive(DeviceSend)]
 pub struct NormalizedProjection<Out: AxisName> {
     pub linear: Linear<Hidden, Out>,
-    pub norm: full::Untiled<Head>,
+    pub norm: Untiled<Head>,
 }
 
 impl<I, Projected, Res, Out: AxisName> Module<I> for NormalizedProjection<Out>
 where
     Linear<Hidden, Out>: Module<I, Output = Projected>,
-    full::Untiled<Head>: for<'x> Module<&'x Projected, Output = Res>,
+    Untiled<Head>: for<'x> Module<&'x Projected, Output = Res>,
 {
     type Output = Res;
 

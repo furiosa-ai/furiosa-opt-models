@@ -21,11 +21,6 @@
 
 // Public types are bounded by traits that only this crate implements.
 #![allow(private_bounds, private_interfaces)]
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
 use crate::functional::convolution::image::{Grid, Image};
 use crate::functional::linear;
@@ -35,7 +30,10 @@ use crate::primitives::hardware::ve::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::memory::Transfer;
 use crate::tensor::{Chip, Parameter, memory};
+use core::borrow::Borrow;
+use core::marker::PhantomData;
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
+use furiosa_opt_std::prelude::*;
 use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 
 pub mod activation;
@@ -347,8 +345,8 @@ pub type Spatial<In, Out, Kernel> = HbmTensor<
     f32,
     m![1],
     m![
-        { Symbol<linear::Outputs<Out>> },
-        { Symbol<linear::Inputs<In>> },
+        { Symbol<linear::affine::Outputs<Out>> },
+        { Symbol<linear::affine::Inputs<In>> },
         { Symbol<KernelRows<Kernel>> },
         { Symbol<KernelColumns<Kernel>> }
     ],

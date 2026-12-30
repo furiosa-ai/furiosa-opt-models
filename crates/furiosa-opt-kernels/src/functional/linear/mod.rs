@@ -1,22 +1,10 @@
 //! BF16 row projections and affine parameter forms.
 
-use crate::Module;
-use crate::functional::normalization::Spread;
-use crate::primitives::hardware::layout;
 use crate::primitives::hardware::layout::Lanes;
-use crate::primitives::{Transport, contramap};
-use crate::tensor::Parameter;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
-pub use affine::{Affine, Bias, output, query};
-pub(crate) use affine::{Coefficients, Inputs, Outputs};
-use core::borrow::Borrow;
-use core::marker::PhantomData;
+pub use affine::{Bias, query};
 pub(crate) use decode::Matrix;
-pub use experts::Experts;
 use furiosa_opt_std::prelude::*;
 pub(crate) use rows::Projection;
-pub use rows::panels::Blocked;
 
 pub mod affine;
 pub mod argmax;
@@ -26,54 +14,18 @@ pub(crate) mod experts;
 pub mod fp8;
 pub mod grouped;
 pub(crate) mod kernel;
-pub mod lora;
 pub mod modulation;
 pub mod nvfp4;
 pub mod panels;
-mod projection;
+pub(crate) mod projection;
 mod quantize;
 pub(crate) mod register;
 pub mod restore;
 pub(crate) mod rows;
 pub mod scale;
 pub mod sharded;
-pub mod split;
 pub(crate) mod stream;
 pub(crate) mod tiling;
-
-/// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
-/// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.
-#[derive(DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct Linear<
-    In: AxisName,
-    Out: AxisName,
-    Chips: M = m![1],
-    T = HbmTensor<bf16, Chips, m![Out, In]>,
-> {
-    pub affine: Affine<T, ()>,
-    pub shape: PhantomData<fn() -> (In, Out, Chips)>,
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
-    /// Retain the BF16 [Out, In] coefficients in their storage form without copying them.
-    pub fn new(weight: Parameter<m![Out, In], Chips, T>) -> Self {
-        Self {
-            affine: Affine::new(weight.into_tensor(), ()),
-            shape: PhantomData,
-        }
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T>
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-{
-    /// Borrow the contiguous [Out, In] weight matrix on each chip, owned or borrowed by the tree.
-    pub fn tensor(&self) -> &HbmTensor<bf16, Chips, m![Out, In]> {
-        self.affine.weight.borrow()
-    }
-}
 
 /// The lane groups of `Rows`, spelled as a mapping so that a row type naming them names `Rows`.
 pub(crate) type Groups<Rows> = m![Rows / ({ Symbol<Lanes<Rows>> })];
@@ -83,328 +35,21 @@ pub(crate) type Projected<In, Out, Rows> = kernel::Result<In, Out, Rows>;
 
 // Rows stay explicit while the feature partition belongs to the input tensor. A consumer does
 // not require the producer's hidden width or a particular cluster/slice placement.
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Module<&'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
-where
-    T: Matrix<In = In, Out = Out>,
-{
-    type Output = Projected<In, Out, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-    ) -> Projected<In, Out, Rows> {
-        self.affine.forward(
-            device,
-            (Live::all().with(PhantomData), input.view(), |at| {
-                layout::RowGroups::<Rows>::group(input.view(), at)
-            }),
-        )
-    }
-}
-
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Module<(
-        Live<(), Rows>,
-        &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-    )> for Linear<In, Out, m![1], T>
-where
-    T: Matrix<In = In, Out = Out>,
-{
-    type Output = Projected<In, Out, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (live, input): (
-            Live<(), Rows>,
-            &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-        ),
-    ) -> Projected<In, Out, Rows> {
-        self.affine.forward(
-            device,
-            (live.with(PhantomData), input.view(), |at| {
-                layout::RowGroups::<Rows>::group(input.view(), at)
-            }),
-        )
-    }
-}
-
-/// Rows in HBM, too many for data memory, project block by block into the caller's rows.
-impl<'x, 'o, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
-    Module<(
-        &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-        &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
-    )> for Linear<In, Out, Chips, T>
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-            &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
-        ),
-    ) {
-        rows::Projection::new(self.tensor(), &()).forward(device, (input, output));
-    }
-}
-
-/// Rows a composition moves in project as borrowed rows do.
-impl<'o, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
-    Module<(
-        HbmTensor<bf16, Chips, m![Rows, In]>,
-        &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
-    )> for Linear<In, Out, Chips, T>
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            HbmTensor<bf16, Chips, m![Rows, In]>,
-            &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
-        ),
-    ) {
-        self.forward(device, (&input, output));
-    }
-}
-
-/// Rows in HBM project into new rows.
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
-    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Linear<In, Out, Chips, T>
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-    ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
-        let mut output = HbmTensor::new();
-        self.forward(device, (input, &mut output));
-        output
-    }
-}
-
-/// BF16 coefficients with an FP32 bias whose FP32 sums come out unrounded: its checkpoint's
-/// `weight` and `bias`, held as `W` and `B`, the HBM tensors or borrows of them.
-#[derive(DeviceSend)]
-pub struct Unrounded<
-    In: AxisName,
-    Out: AxisName,
-    Chips: M = m![1],
-    W = HbmTensor<bf16, Chips, m![Out, In]>,
-    B = HbmTensor<f32, Chips, m![Out]>,
->(pub Affine<W, B>, pub PhantomData<fn() -> (In, Out, Chips)>);
-
-/// Rows in HBM project block by block into FP32 rows in HBM, each output's bias added to its sum.
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, W, B>
-    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Unrounded<In, Out, Chips, W, B>
-where
-    W: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-    B: Borrow<HbmTensor<f32, Chips, m![Out]>>,
-{
-    type Output = HbmTensor<f32, Chips, m![Rows, Out]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-    ) -> HbmTensor<f32, Chips, m![Rows, Out]> {
-        let mut output = HbmTensor::new();
-        let (weight, bias): (
-            &HbmTensor<bf16, Chips, m![Out, In]>,
-            &HbmTensor<f32, Chips, m![Out]>,
-        ) = (self.0.weight.borrow(), self.0.bias.borrow());
-        rows::Projection::new(weight, bias).forward(device, (input, &mut output));
-        output
-    }
-}
-
-/// A biased projection whose output rows come out head-major, each head's `H` features in order,
-/// from its checkpoint's `weight` and `bias` held as `W` and `B`, owned or borrowed.
-#[derive(DeviceSend, Transfer)]
-pub struct PerHead<
-    In: AxisName,
-    Out: AxisName,
-    H: AxisName,
-    Chips: M = m![1],
-    W = HbmTensor<bf16, Chips, m![Out, In]>,
-    B = HbmTensor<f32, Chips, m![Out]>,
->(
-    pub Affine<W, B>,
-    pub PhantomData<fn() -> (In, Out, H, Chips)>,
-);
-
-/// Rows in HBM project block by block into head-major rows in HBM.
-impl<'x, In: AxisName, Out: AxisName, H: AxisName, Rows: AxisName, Chips: M, W, B>
-    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for PerHead<In, Out, H, Chips, W, B>
-where
-    W: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-    B: Borrow<HbmTensor<f32, Chips, m![Out]>>,
-{
-    type Output = HbmTensor<bf16, Chips, m![Out / ({ Symbol<H> }), Rows, Out % ({ Symbol<H> })]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-    ) -> Self::Output {
-        let mut output = HbmTensor::new();
-        let (weight, bias): (
-            &HbmTensor<bf16, Chips, m![Out, In]>,
-            &HbmTensor<f32, Chips, m![Out]>,
-        ) = (self.0.weight.borrow(), self.0.bias.borrow());
-        rows::Projection::new(weight, bias).forward(device, (input, &mut output));
-        output
-    }
-}
-
-/// Head-major rows in HBM, each head's rows in order, project block by block into HBM; the owned
-/// projection runs as its borrowed view.
-impl<'x, In: AxisName, Out: AxisName, H: AxisName, Rows: AxisName, Chips: M>
-    Module<&'x HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), Rows, In % ({ Symbol<H> })]>>
-    for Biased<In, Out, Chips>
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), Rows, In % ({ Symbol<H> })]>,
-    ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
-        Affine::new(&self.weight, &self.bias).forward(device, input)
-    }
-}
-
-impl<'x, 'w, In: AxisName, Out: AxisName, H: AxisName, Rows: AxisName, Chips: M>
-    Module<&'x HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), Rows, In % ({ Symbol<H> })]>>
-    for Affine<&'w HbmTensor<bf16, Chips, m![Out, In]>, &'w HbmTensor<f32, Chips, m![Out]>>
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), Rows, In % ({ Symbol<H> })]>,
-    ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
-        let mut output = HbmTensor::new();
-        rows::Projection::new(self.weight, self.bias).forward(device, (input, &mut output));
-        output
-    }
-}
-
-/// BF16 coefficients with an FP32 bias.
-pub type Biased<In, Out, Chips = m![1]> =
-    Affine<HbmTensor<bf16, Chips, m![Out, In]>, HbmTensor<f32, Chips, m![Out]>>;
-
-/// Rows in HBM project block by block into HBM, each output's bias added to its FP32 sum before
-/// the one rounding; the owned projection runs as its borrowed view.
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M>
-    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Biased<In, Out, Chips>
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-    ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
-        Affine::new(&self.weight, &self.bias).forward(device, input)
-    }
-}
-
-impl<'x, 'w, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M>
-    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>>
-    for Affine<&'w HbmTensor<bf16, Chips, m![Out, In]>, &'w HbmTensor<f32, Chips, m![Out]>>
-{
-    type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-    ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
-        let mut output = HbmTensor::new();
-        rows::Projection::new(self.weight, self.bias).forward(device, (input, &mut output));
-        output
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Module<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
-where
-    T: Matrix<In = In, Out = Out>,
-{
-    type Output = Projected<In, Out, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-    ) -> Projected<In, Out, Rows> {
-        self.affine.forward(
-            device,
-            (Live::all().with(PhantomData), input.view(), |at| {
-                layout::RowGroups::<Rows>::group(input.view(), at)
-            }),
-        )
-    }
-}
-
-/// The live row groups of a launch's rows projected by the dense contraction, in the feature
-/// slices the next projection reads; the projected rows keep the launch's live rows.
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, W>
-    Module<&'x Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>> for Affine<W, ()>
-where
-    W: Matrix<In = In, Out = Out>,
-{
-    type Output = Live<Spread<Out, Rows>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>,
-    ) -> Self::Output {
-        let mut output = DmTensor::new();
-        let projected = self.forward(
-            &mut *device,
-            (
-                input.with(PhantomData::<Rows>),
-                input.value().view(),
-                |at| layout::RowGroups::<Rows>::group(input.value().view(), at),
-            ),
-        );
-        contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), output.view_mut()));
-        input.with(output)
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::Module;
     use crate::functional::attention::geometry;
     use crate::functional::linear;
-    use crate::functional::linear::Linear;
-    use crate::functional::linear::kernel::Input;
+    use crate::functional::linear::kernel::Chunk;
     use crate::functional::normalization::RowMajor;
     use crate::functional::normalization::tests::{blocked, random as values};
+    use crate::modules::linear::Linear;
     use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;
     use crate::tensor::{Parameter, live};
     use crate::tests::DEVICE;
+    use crate::{Module, modules};
     use core::marker::PhantomData;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -414,6 +59,7 @@ pub(crate) mod tests {
     type Hidden = geometry::Hidden<2048>;
     type QkvWidth = geometry::ProjectionWidth<4096>;
     type Chip = m![1];
+    type Input<In, Out, Rows> = m![In / ({ Chunk<In, Out> }), Rows, In % ({ Chunk<In, Out> })];
     type Rows<In, Out, Count> = HbmTensor<bf16, Chip, Input<In, Out, Count>>;
     type Projected<Out, Count> = HbmTensor<bf16, Chip, RowMajor<Out, Count>>;
 
@@ -482,7 +128,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|v| v.to_f32() * 4.0)
                 .collect();
-            let linear = linear::Biased::<In, Out>::new(
+            let linear = modules::linear::Biased::<In, Out>::new(
                 HostTensor::<bf16, m![Out, In]>::from_vec(weight.clone())
                     .to_hbm(&mut device.pdma)
                     .await
@@ -523,7 +169,7 @@ pub(crate) mod tests {
 
     /// The input chunk a slice of the projection reads, in elements.
     const fn chunk<In: AxisName, Out: AxisName>() -> usize {
-        <Linear<In, Out>::Chunk as M>::SIZE
+        <linear::kernel::Chunk<In, Out> as M>::SIZE
     }
 
     /// `rows x In` times `Out x In` transposed, accumulated in f32 row by row as the reference.
@@ -564,7 +210,7 @@ pub(crate) mod tests {
     fn project_rows<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
         rows: &Value,
-        dense: &linear::Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()>,
+        dense: &modules::linear::Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()>,
         input: &Rows<In, Out, R>,
     ) -> Projected<Out, R> {
         let value: DmTensor<bf16, Chip, m![2], m![1 # 256], m![R, In]> =
@@ -583,27 +229,26 @@ pub(crate) mod tests {
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(Count::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
         let expected = oracle(&inputs, &weight, In::SIZE);
-        let qkv = linear::Affine::new(
+        let qkv = modules::linear::Affine::new(
             HostTensor::<bf16, m![Out, In]>::from_vec(weight)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
             (),
         );
-        let rows_hbm = HostTensor::<bf16, Linear<In, Out>::Input<Count>>::from_vec(blocked(
+        let rows_hbm = HostTensor::<bf16, Input<In, Out, Count>>::from_vec(blocked(
             &inputs,
             In::SIZE,
             chunk::<In, Out>(),
         ))
-        .to_hbm::<Chip, Linear<In, Out>::Input<Count>>(&mut device.pdma)
+        .to_hbm::<Chip, Input<In, Out, Count>>(&mut device.pdma)
         .await
         .unwrap();
-        let row_hbm = HostTensor::<bf16, Linear<In, Out>::Input<Single>>::from_vec(
-            inputs[..In::SIZE].to_vec(),
-        )
-        .to_hbm::<Chip, Linear<In, Out>::Input<Single>>(&mut device.pdma)
-        .await
-        .unwrap();
+        let row_hbm =
+            HostTensor::<bf16, Input<In, Out, Single>>::from_vec(inputs[..In::SIZE].to_vec())
+                .to_hbm::<Chip, Input<In, Out, Single>>(&mut device.pdma)
+                .await
+                .unwrap();
 
         let every = count(Count::SIZE).to_hbm(&mut device.pdma).await.unwrap();
         let one = count(1).to_hbm(&mut device.pdma).await.unwrap();
@@ -657,7 +302,7 @@ pub(crate) mod tests {
     async fn counts_groups<In: AxisName, Out: AxisName>() {
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
-        let qkv = linear::Affine::new(
+        let qkv = modules::linear::Affine::new(
             HostTensor::<bf16, m![Out, In]>::from_vec(weight)
                 .to_hbm(&mut device.pdma)
                 .await
@@ -668,12 +313,12 @@ pub(crate) mod tests {
         for seed in [0x2545_f491_4f6c_dd1d, 0x0123_4567_89ab_cdef] {
             let inputs = values(Sixteen::SIZE * In::SIZE, seed);
             rows.push(
-                HostTensor::<bf16, Linear<In, Out>::Input<Sixteen>>::from_vec(blocked(
+                HostTensor::<bf16, Input<In, Out, Sixteen>>::from_vec(blocked(
                     &inputs,
                     In::SIZE,
                     chunk::<In, Out>(),
                 ))
-                .to_hbm::<Chip, Linear<In, Out>::Input<Sixteen>>(&mut device.pdma)
+                .to_hbm::<Chip, Input<In, Out, Sixteen>>(&mut device.pdma)
                 .await
                 .unwrap(),
             );
@@ -804,7 +449,7 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn project_biased<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &linear::Biased<In, Out>,
+        linear: &modules::linear::Biased<In, Out>,
         input: &HbmTensor<bf16, Chip, m![R, In]>,
     ) -> HbmTensor<bf16, Chip, m![R, Out]> {
         linear.forward(device, input)
@@ -812,7 +457,7 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn project_unrounded<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &linear::Unrounded<In, Out>,
+        linear: &modules::linear::Unrounded<In, Out>,
         input: &HbmTensor<bf16, Chip, m![R, In]>,
     ) -> HbmTensor<f32, Chip, m![R, Out]> {
         linear.forward(device, input)
@@ -833,8 +478,8 @@ pub(crate) mod tests {
             .iter()
             .map(|v| v.to_f32() * 4.0)
             .collect();
-        let linear = linear::Unrounded::<In, Out>(
-            linear::Biased::new(
+        let linear = modules::linear::Unrounded::<In, Out>(
+            modules::linear::Biased::new(
                 HostTensor::<bf16, m![Out, In]>::from_vec(weight.clone())
                     .to_hbm(&mut device.pdma)
                     .await

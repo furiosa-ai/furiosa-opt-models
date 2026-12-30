@@ -1,11 +1,6 @@
 //! Rotary position embedding: each head's channel pairs rotated by the angles of its row's
 //! position.
 
-use core::fmt;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
 use crate::functional::activation::elementwise::Flat;
 use crate::functional::activation::elementwise::cast::Convert;
@@ -24,6 +19,9 @@ use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
+use core::fmt;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 pub(crate) use normalized_heads::NormalizedHeads;
 
 mod ahead;
@@ -88,8 +86,8 @@ mod tests {
         //! Bounded HBM head normalization and rotary, checked with synthetic inputs and an FP64 oracle.
 
         use crate::Module;
-        use crate::functional::attention::full::HeadNorm;
         use crate::functional::rotary::{Rotary, Rotation};
+        use crate::modules::normalization::head::HeadNorm;
         use crate::tensor::live::{Live, Rows};
         use crate::tensor::scalar::Value;
         use crate::tests::DEVICE;
@@ -134,8 +132,20 @@ mod tests {
                 (query, key, positions): (&Data, &Data, &Positions),
                 (nq, nk, rq, rk): &mut Outputs,
             ) {
-                self.query.write_live(device, interval.with(query), nq);
-                self.key.write_live(device, interval.with(key), nk);
+                crate::functional::attention::full::heads::normalize_live(
+                    device,
+                    interval.with(query),
+                    nq,
+                    &self.query.weight,
+                    &self.query.epsilon,
+                );
+                crate::functional::attention::full::heads::normalize_live(
+                    device,
+                    interval.with(key),
+                    nk,
+                    &self.key.weight,
+                    &self.key.epsilon,
+                );
                 Rotary::<Head, Head, bf16, Chips>::new().write_live(
                     device,
                     (interval.with((&*nq, &*nk)), positions),

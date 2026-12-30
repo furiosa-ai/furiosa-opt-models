@@ -12,16 +12,15 @@
 //! - [`Encoder`] is what a load of the media encoder alone reads: `model.vision_embedder.*`,
 //!   `model.embed_vision.*`, `model.embed_audio.*`, the language model ignored.
 
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
 use crate::functional::activation::elementwise::add::Add;
 use crate::functional::embedding::Factorized;
-use crate::functional::linear::{Affine, Linear};
 use crate::functional::normalization::{LayerNorm, UnitRmsNorm};
+use crate::modules::linear::{Affine, Linear};
 use crate::modules::multimodal::{self, Coordinate};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Rows, Transfer};
+use furiosa_opt_std::prelude::*;
 
 axes![
     Patch = 6912,

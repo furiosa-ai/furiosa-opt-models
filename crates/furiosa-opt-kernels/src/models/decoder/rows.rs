@@ -12,13 +12,11 @@ use crate::functional::attention::table::{BlockIndex, ByteOffset};
 use crate::functional::embedding::gather::Gather;
 use crate::functional::embedding::scatter::{Scatter, Store};
 use crate::functional::embedding::{Embedding, Ids};
-use crate::functional::linear::argmax::Argmax;
-use crate::functional::linear::{Affine, Linear};
 use crate::functional::normalization::Spread;
 use crate::functional::rotary::{Rotary, Rotation};
 use crate::modules::attention;
-use crate::modules::language::Greedy;
-
+use crate::modules::language::{Argmax, Greedy};
+use crate::modules::linear::{Affine, Linear};
 use crate::primitives::hardware::layout::{Eight, Single};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;

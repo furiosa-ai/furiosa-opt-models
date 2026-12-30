@@ -1,10 +1,6 @@
 //! BF16 weights as the family stores them, an output row at a time: how each reaches the slices
 //! that multiply it.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::layer::rows::{
     DownTrf, GateTrf, KeyTrf, KvStore, Lowered, MlpOut, OutputTrf, Projected, QProduct, QueryTrf,
 };
@@ -12,8 +8,6 @@ use super::{
     ClInter, ClO, ClQ, DownE, DownWS, Few, GateE, GateS, Groups, HeadGainDm, Hidden, Intermediate,
     KeyE, KeyS, Many, Mode, Multiply, OutputE, OutputS, QueryE, QueryS, Spec,
 };
-use crate::Module;
-use crate::Scheduled;
 use crate::functional::attention::full::head::Scale;
 use crate::functional::normalization::{Blocked, RmsNorm};
 use crate::models::decoder::schedule::serve;
@@ -26,6 +20,9 @@ use crate::modules::language::Selected;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
+use crate::{Module, Scheduled};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 axes![Term = 2];
 
@@ -322,7 +319,7 @@ where
         layer: &Self::Layer,
         tile: usize,
     ) -> (Self::StagedGate, Self::StagedGate) {
-        let (weights, _) = layer.mlp.parts();
+        let weights = &layer.mlp.up;
         let mut term = |term: usize| -> Self::StagedGate {
             // SAFETY: the gate's output rows come first, then the up projection's.
             let weights = {
@@ -355,7 +352,7 @@ where
 
     #[inline]
     fn stage_down(device: &mut Device, layer: &Self::Layer, tile: usize) -> Self::StagedDown {
-        let (_, down) = layer.mlp.parts();
+        let down = &layer.mlp.down;
         contramap::<Self::StagedDown, { Transport::Tdma }, (), _>(device, down.affine
             .weight
             .view()

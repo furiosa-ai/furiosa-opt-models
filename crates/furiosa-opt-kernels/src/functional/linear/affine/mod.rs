@@ -1,36 +1,15 @@
 //! Rows times transposed projection weights, with an optional per-output bias.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use crate::Module;
 use crate::functional::embedding::gather;
 use crate::functional::normalization;
 use crate::functional::normalization::{Cluster, FeatureSlices};
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
-use crate::tensor::memory::Transfer;
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
-pub mod output;
 pub mod query;
-
-/// Projection coefficients in the device form a projection computes with.
-#[derive(Clone, DeviceSend, Transfer)]
-pub struct Affine<Matrix, Offset> {
-    /// Projection weights in [output, input] order, or a quantized weight/scale tuple.
-    pub weight: Matrix,
-    /// Per-output offsets; the chosen weight form determines the no-bias representation.
-    pub bias: Offset,
-}
-
-impl<Matrix, Offset> Affine<Matrix, Offset> {
-    /// Retain the weight and bias representations for the selected projection form.
-    pub fn new(weight: Matrix, bias: Offset) -> Self {
-        Self { weight, bias }
-    }
-}
 
 /// Relabel a feature axis as the projection's input coordinate.
 #[derive(Clone, Debug)]
@@ -48,49 +27,6 @@ pub struct Outputs<A>(PhantomData<A>);
 impl<A: AxisName> AxisName for Outputs<A> {
     const NAME: Ident = Ident::new("Outputs");
     const SIZE: usize = A::SIZE;
-}
-
-/// Dense [output, input] coefficients with zero or one per-output bias tensor.
-pub(crate) type Coefficients<D, In, Out, const BIAS: usize> = Affine<
-    HbmTensor<D, m![1], m![{ Symbol<Outputs<Out>> }, { Symbol<Inputs<In>> }]>,
-    [HbmTensor<D, m![1], m![{ Symbol<Outputs<Out>> }]>; BIAS],
->;
-
-impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
-    Module<&HbmTensor<D, m![1], m![Rows, In]>> for Coefficients<W, In, Out, BIAS>
-{
-    type Output = HbmTensor<D, m![1], m![Rows, Out]>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<D, m![1], m![Rows, In]>) -> Self::Output {
-        const { assert!(BIAS <= 1) };
-        todo!("NPU affine projection over contiguous rows")
-    }
-}
-
-impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
-    Module<HbmTensor<D, m![1], m![Rows, In]>> for Coefficients<W, In, Out, BIAS>
-{
-    type Output = HbmTensor<D, m![1], m![Rows, Out]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: HbmTensor<D, m![1], m![Rows, In]>,
-    ) -> Self::Output {
-        self.forward(device, &input)
-    }
-}
-
-impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
-    Module<&HbmTensor<D, m![1], m![Rows, In]>>
-    for Affine<HbmTensor<W, m![1], m![Out, In]>, [HbmTensor<W, m![1], m![Out]>; BIAS]>
-{
-    type Output = HbmTensor<D, m![1], m![Rows, Out]>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<D, m![1], m![Rows, In]>) -> Self::Output {
-        const { assert!(BIAS <= 1) };
-        todo!("NPU affine projection over contiguous rows")
-    }
 }
 
 /// One contiguous input-width FP32 weight row for each runtime output column.
@@ -119,101 +55,86 @@ type Sums<Rows> = DmTensor<f32, m![1], Cluster, m![256], m![Rows, 1 # 8]>;
 
 /// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
 /// is not empty, in FP32; columns past the weight rows are left as they were.
-impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
-    Module<(
-        &HbmTensor<X, m![1], m![Rows, In]>,
-        &mut HbmTensor<f32, m![1], m![Rows, Columns]>,
-    )> for Affine<Weights<In>, Bias>
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            &HbmTensor<X, m![1], m![Rows, In]>,
-            &mut HbmTensor<f32, m![1], m![Rows, Columns]>,
-        ),
-    ) {
-        type Chunk<In> = Symbol<normalization::Chunk<In>>;
-        let input = contramap::<
-            DmTensor<X, m![1], Cluster, FeatureSlices<In>, m![Rows, In % ({ Chunk<In> })]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, input);
-        let store = |device: &mut Device,
-                     sums: Sums<Rows>,
-                     column: HbmTensorViewMut<'_, f32, m![1], Column<Rows>>| {
-            // SAFETY: every slice of both clusters holds the same sums; the transfer reads one.
-            let sums: DmTensor<f32, m![1], m![1 # 2], m![1 # 256], m![Rows, 1 # 8]> =
-                unsafe { sums.reshape() };
-            let padded =
-                contramap::<HbmTensor<f32, m![1], m![Rows, 1 # 4]>, { Transport::Tdma }, (), _>(
-                    device, &sums,
-                );
-            contramap::<_, { Transport::Tdma }, (), _>(device, (padded.view(), column));
-        };
-        for index in 0..COLUMNS {
-            if index < self.weight.len() {
-                let weight = contramap::<
-                    DmTensor<f32, m![1], Cluster, FeatureSlices<In>, m![In % ({ Chunk<In> })]>,
+pub fn columns<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>(
+    device: &mut Device,
+    input: &HbmTensor<X, m![1], m![Rows, In]>,
+    output: &mut HbmTensor<f32, m![1], m![Rows, Columns]>,
+    weight: &Weights<In>,
+    bias: &Bias,
+) {
+    type Chunk<In> = Symbol<normalization::Chunk<In>>;
+    let input = contramap::<
+        DmTensor<X, m![1], Cluster, FeatureSlices<In>, m![Rows, In % ({ Chunk<In> })]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, input);
+    let store = |device: &mut Device,
+                 sums: Sums<Rows>,
+                 column: HbmTensorViewMut<'_, f32, m![1], Column<Rows>>| {
+        // SAFETY: every slice of both clusters holds the same sums; the transfer reads one.
+        let sums: DmTensor<f32, m![1], m![1 # 2], m![1 # 256], m![Rows, 1 # 8]> =
+            unsafe { sums.reshape() };
+        let padded = contramap::<HbmTensor<f32, m![1], m![Rows, 1 # 4]>, { Transport::Tdma }, (), _>(
+            device, &sums,
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(device, (padded.view(), column));
+    };
+    for index in 0..COLUMNS {
+        if index < weight.len() {
+            let weight = contramap::<
+                DmTensor<f32, m![1], Cluster, FeatureSlices<In>, m![In % ({ Chunk<In> })]>,
+                { Transport::Tdma },
+                (),
+                _,
+            >(device, &weight[index]);
+            let weight: VrfTensor<
+                f32,
+                m![1],
+                Cluster,
+                FeatureSlices<In>,
+                m![In % ({ Chunk<In> })],
+            > = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                weight.view(),
+            );
+            type Order<In, Rows> = Packets<m![Rows, In % ({ Chunk<In> }) / 8], m![In % 8]>;
+            let sums: Sums<Rows> = reduce(
+                device,
+                Reduce::<
+                    { ReduceOp::Sum },
+                    Sums<Rows>,
+                    Along<In, Order<In, Rows>, m![Rows], m![1 # 8], Everywhere>,
+                >::on(|x| x.narrow().mul(&weight), |sum| sum.pad()),
+                input.view(),
+            );
+            let column = output
+                .view_mut()
+                .tile::<m![Columns], 1, Column<Rows>>(index);
+            if index < bias.len() {
+                // SAFETY: a bias row holds its value at element zero and zeros after it.
+                let bias = unsafe { bias[index].view().reshape::<m![1], m![1 # 4]>() };
+                let bias = contramap::<
+                    DmTensor<f32, m![1], Cluster, m![256], m![1 # 4]>,
                     { Transport::Tdma },
                     (),
                     _,
-                >(device, &self.weight[index]);
-                let weight: VrfTensor<
-                    f32,
-                    m![1],
-                    Cluster,
-                    FeatureSlices<In>,
-                    m![In % ({ Chunk<In> })],
-                > = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                    device,
-                    weight.view(),
-                );
-                type Order<In, Rows> = Packets<m![Rows, In % ({ Chunk<In> }) / 8], m![In % 8]>;
-                let sums: Sums<Rows> = reduce(
-                    device,
-                    Reduce::<
-                        { ReduceOp::Sum },
-                        Sums<Rows>,
-                        Along<In, Order<In, Rows>, m![Rows], m![1 # 8], Everywhere>,
-                    >::on(|x| x.narrow().mul(&weight), |sum| sum.pad()),
-                    input.view(),
-                );
-                let column = output
-                    .view_mut()
-                    .tile::<m![Columns], 1, Column<Rows>>(index);
-                if index < self.bias.len() {
-                    // SAFETY: a bias row holds its value at element zero and zeros after it.
-                    let bias = unsafe { self.bias[index].view().reshape::<m![1], m![1 # 4]>() };
-                    let bias = contramap::<
-                        DmTensor<f32, m![1], Cluster, m![256], m![1 # 4]>,
-                        { Transport::Tdma },
-                        (),
-                        _,
-                    >(device, bias);
-                    let bias: VrfTensor<f32, m![1], Cluster, m![256], m![1 # 8]> = contramap::<
-                        VrfTensor<_, _, _, _, _>,
-                        { Transport::Direct(Tu::Sub) },
-                        (),
-                        _,
-                    >(
+                >(device, bias);
+                let bias: VrfTensor<f32, m![1], Cluster, m![256], m![1 # 8]> =
+                    contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                         device,
                         bias.view(),
                     );
-                    let biased: Sums<Rows> = zip_with(
-                        device,
-                        ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, bias| {
-                            x.plain().first().add(bias).pad()
-                        }),
-                        (sums.view(), &bias),
-                    );
-                    store(device, biased, column);
-                } else {
-                    store(device, sums, column);
-                }
+                let biased: Sums<Rows> = zip_with(
+                    device,
+                    ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, bias| {
+                        x.plain().first().add(bias).pad()
+                    }),
+                    (sums.view(), &bias),
+                );
+                store(device, biased, column);
+            } else {
+                store(device, sums, column);
             }
         }
     }
@@ -228,39 +149,13 @@ pub struct Context<'a, D: Scalar, In: AxisName, Rows: AxisName> {
     pub output: HbmTensor<f32, m![1], m![Rows, Columns]>,
 }
 
-impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
-    Module<&mut Context<'_, X, In, Rows>> for Affine<Weights<In>, Bias>
-{
-    type Output = ();
-
-    fn forward(&self, device: &mut Device, context: &mut Context<'_, X, In, Rows>) {
-        let (input, _) = context.input.stage(device);
-        self.forward(device, (&input, &mut context.output));
-    }
-}
-
-impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
-    Module<HbmTensor<D, m![1], m![Rows, In]>>
-    for Affine<HbmTensor<W, m![1], m![Out, In]>, [HbmTensor<W, m![1], m![Out]>; BIAS]>
-{
-    type Output = HbmTensor<D, m![1], m![Rows, Out]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: HbmTensor<D, m![1], m![Rows, In]>,
-    ) -> Self::Output {
-        self.forward(device, &input)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::functional::embedding::gather::{RowStorage, Rows};
+    use crate::modules::linear::Affine;
     use crate::tensor::live;
-    use crate::tests::DEVICE;
-    use crate::tests::forward;
+    use crate::tests::{DEVICE, forward};
     use furiosa_opt_std::runtime::{HbmBuffer, HostBufferSlice, launch};
     use std::any;
 

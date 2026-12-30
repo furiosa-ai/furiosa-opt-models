@@ -1,19 +1,14 @@
 //! Dense attention over caller-supplied visible keys.
 
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::{Flash, Rows, Scale, Strategy, flash};
 use crate::Module;
 use crate::functional::attention::packed;
 use crate::functional::attention::table::{KeyValue, Read};
 use crate::functional::embedding::gather::RowStorage;
-use crate::functional::linear::Linear;
-use crate::functional::{F32, linear, normalization};
+use crate::functional::{F32, linear};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::memory::Transfer;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
@@ -30,41 +25,20 @@ impl<W: AxisName> AxisName for Joint<W> {
     const SIZE: usize = 3 * W::SIZE;
 }
 
-/// Rows projected once into query, key and value columns, each returned as rows; a load orders the
-/// head-major `weight` by part, pairing query and key features by `Rotated`, each chip its heads.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct Projection<L, Head, Rotated = Head>(pub L, pub PhantomData<fn() -> (Head, Rotated)>);
-
-impl<L, Head, Rotated> Projection<L, Head, Rotated> {
-    pub const fn new(projection: L) -> Self {
-        Self(projection, PhantomData)
-    }
-}
-
-impl<'x, In: AxisName, W: AxisName, R: AxisName, Chips: M, T, Head, Rotated>
-    Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
-    for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<Joint<W>> }, In]>>,
-{
-    type Output = (
-        HbmTensor<bf16, Chips, m![R, W]>,
-        HbmTensor<bf16, Chips, m![R, W]>,
-        HbmTensor<bf16, Chips, m![R, W]>,
-    );
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![R, In]>,
-    ) -> Self::Output {
-        let (mut query, mut key, mut value) =
-            (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
-        linear::Projection::<In, Joint<W>, R, Chips, ()>::new(self.0.tensor(), &())
-            .forward(&mut *device, (input, (&mut query, &mut key, &mut value)));
-        (query, key, value)
-    }
+/// Rows projected once by the joint `weight`, each of its query, key and value columns as rows.
+pub fn project_joint<In: AxisName, W: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<bf16, Chips, m![R, In]>,
+    weight: &HbmTensor<bf16, Chips, m![{ Symbol<Joint<W>> }, In]>,
+) -> (
+    HbmTensor<bf16, Chips, m![R, W]>,
+    HbmTensor<bf16, Chips, m![R, W]>,
+    HbmTensor<bf16, Chips, m![R, W]>,
+) {
+    let (mut query, mut key, mut value) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
+    linear::Projection::<In, Joint<W>, R, Chips, ()>::new(weight, &())
+        .forward(&mut *device, (input, (&mut query, &mut key, &mut value)));
+    (query, key, value)
 }
 
 #[derive(Clone, Debug)]
@@ -212,62 +186,6 @@ where
     }
 }
 
-/// Each head normalized alone over flattened feature columns, its `weight` gain in the order the
-/// `Rotated` rotation pairs the features; `EPSILON` holds epsilon's FP32 bits, which a load places.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct HeadNorm<
-    Head: AxisName,
-    Chips: M = m![1],
-    Parameter = HbmTensor<f32, Chips, m![Head]>,
-    Epsilon = HbmTensor<f32, Chips, m![1]>,
-    const EPSILON: usize = { normalization::EPSILON },
-    Rotated = Head,
-> {
-    pub weight: Parameter,
-    pub epsilon: Epsilon,
-    pub head: PhantomData<(Head, Chips, Rotated)>,
-}
-
-/// Head-major RMS normalization with a fixed epsilon and no stored gain.
-#[derive(DeviceSend, Transfer)]
-pub struct UnitDivision<Head: AxisName, const EPSILON: usize>(pub PhantomData<fn() -> Head>);
-
-impl<Head: AxisName, const EPSILON: usize> Clone for UnitDivision<Head, EPSILON> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Head: AxisName, const EPSILON: usize> core::marker::Copy for UnitDivision<Head, EPSILON> {}
-
-impl<Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<f32, Count, Width>>
-    for HeadNorm<Head>
-{
-    type Output = Rows<f32, Count, Width>;
-
-    fn forward(&self, _: &mut Device, _: &Rows<f32, Count, Width>) -> Self::Output {
-        const { assert!(Head::SIZE > 0 && Width::SIZE % Head::SIZE == 0) };
-        todo!("NPU per-head RMS normalization with shared head-width weight and FP32 statistics")
-    }
-}
-
-/// [`HeadNorm`] over rows that come in no whole norm tile, such as one decoded row: a typed
-/// contract without a kernel.
-#[derive(DeviceSend)]
-pub struct Untiled<Head: AxisName>(pub HeadNorm<Head>);
-
-impl<D: Scalar, Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<D, Count, Width>>
-    for Untiled<Head>
-{
-    type Output = Rows<D, Count, Width>;
-
-    fn forward(&self, _: &mut Device, _: &Rows<D, Count, Width>) -> Self::Output {
-        const { assert!(Head::SIZE > 0 && Width::SIZE % Head::SIZE == 0) };
-        todo!("NPU per-head RMS normalization of rows that come in no whole norm tile")
-    }
-}
-
 /// Head rows of a row sequence in HBM.
 pub(crate) mod heads {
 
@@ -394,165 +312,119 @@ pub(crate) mod heads {
         m![{ B<C, W, Head> } % ({ L<C, W, Head> }), 1 # 8],
     >;
 
-    impl<
+    /// Every row of `input`, each head by its RMS and the shared gain `weight`.
+    pub(crate) fn normalize<
         Head: AxisName,
         Width: AxisName,
         Count: AxisName,
         Chips: M,
         Parameter,
         Epsilon,
-        const EPSILON: usize,
-        Rotated,
-    > crate::Module<&HbmTensor<bf16, Chips, m![Count, Width]>>
-        for super::HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
+    >(
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![Count, Width]>,
+        weight: &Parameter,
+        epsilon: &Epsilon,
+    ) -> HbmTensor<bf16, Chips, m![Count, Width]>
     where
         Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
         Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
     {
-        type Output = HbmTensor<bf16, Chips, m![Count, Width]>;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            input: &HbmTensor<bf16, Chips, m![Count, Width]>,
-        ) -> Self::Output {
-            let (weight, epsilon) = operands::<Count, Width, Head, Chips>(
-                device,
-                self.weight.borrow(),
-                self.epsilon.borrow(),
-            );
-            let tiles = <Bs<Count, Width, Head> as M>::SIZE;
-            let last = tiles - 1;
-            let mut output = HbmTensor::new();
-            let (mut current, mut next): (
-                Part<Count, Width, Head, Chips>,
-                Part<Count, Width, Head, Chips>,
-            ) = (DmTensor::new(), DmTensor::new());
-            let (mut kept, mut held): (
-                Part<Count, Width, Head, Chips>,
-                Part<Count, Width, Head, Chips>,
-            ) = (DmTensor::new(), DmTensor::new());
-            fill(device, input, 0, &mut current);
-            fill(device, input, 1.min(last), &mut next);
-            // An odd count's last pair normalizes the last tile twice.
-            for pair in 0..(tiles + 1) / 2 {
-                let at = 2 * pair;
-                let first = inverse(device, &current, &epsilon);
-                let second = inverse(device, &next, &epsilon);
-                scale(device, &current, (&weight, &first), &mut kept);
-                fill(device, input, (at + 2).min(last), &mut current);
-                drain(device, &kept, &mut output, at);
-                scale(device, &next, (&weight, &second), &mut held);
-                fill(device, input, (at + 3).min(last), &mut next);
-                drain(device, &held, &mut output, (at + 1).min(last));
-            }
-            output
+        let (weight, epsilon) =
+            operands::<Count, Width, Head, Chips>(device, weight.borrow(), epsilon.borrow());
+        let tiles = <Bs<Count, Width, Head> as M>::SIZE;
+        let last = tiles - 1;
+        let mut output = HbmTensor::new();
+        let (mut current, mut next): (
+            Part<Count, Width, Head, Chips>,
+            Part<Count, Width, Head, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        let (mut kept, mut held): (
+            Part<Count, Width, Head, Chips>,
+            Part<Count, Width, Head, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        fill(device, input, 0, &mut current);
+        fill(device, input, 1.min(last), &mut next);
+        // An odd count's last pair normalizes the last tile twice.
+        for pair in 0..(tiles + 1) / 2 {
+            let at = 2 * pair;
+            let first = inverse(device, &current, &epsilon);
+            let second = inverse(device, &next, &epsilon);
+            scale(device, &current, (&weight, &first), &mut kept);
+            fill(device, input, (at + 2).min(last), &mut current);
+            drain(device, &kept, &mut output, at);
+            scale(device, &next, (&weight, &second), &mut held);
+            fill(device, input, (at + 3).min(last), &mut next);
+            drain(device, &held, &mut output, (at + 1).min(last));
         }
+        output
     }
 
-    impl<
-        Head: AxisName,
-        Width: AxisName,
-        Count: AxisName,
-        Chips: M,
-        Parameter,
-        Epsilon,
-        const EPSILON: usize,
-        Rotated,
-    > crate::Module<Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>>
-        for super::HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-    where
-        Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
-        Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
-    {
-        type Output = Live<HbmTensor<bf16, Chips, m![Count, Width]>, Count>;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            input: Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>,
-        ) -> Self::Output {
-            let mut output = HbmTensor::new();
-            self.write_live(device, input.with(*input.value()), &mut output);
-            input.with(output)
+    /// Normalize the whole norm tiles intersecting `input`, preserving all other output rows.
+    ///
+    /// Each tile contains `2 * (256 / padded_heads) * lanes` rows, where `padded_heads` is
+    /// the next power of two of `Width / Head`, and `lanes` starts at 32 and halves until
+    /// the capacity is divisible by the tile size. Partial edge tiles must be initialized
+    /// in the input too; the returned interval does not grant access to that padding.
+    /// Aligned intervals read and write exactly their rows. Gains and epsilon stage once even
+    /// for empty work, but empty work reads no input rows and writes no output rows.
+    /// Allocation capacity never becomes initialized work.
+    pub(crate) fn normalize_live<Head: AxisName, Count: AxisName, Width: AxisName, Chips: M>(
+        device: &mut Device,
+        input: Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>,
+        output: &mut HbmTensor<bf16, Chips, m![Count, Width]>,
+        weight: &HbmTensor<f32, Chips, m![Head]>,
+        epsilon: &HbmTensor<f32, Chips, m![1]>,
+    ) -> Live<(), Count> {
+        let (first_tile, tiles) = input.groups::<Block<Count, Width, Head>>();
+        let input = input.with(*input.value());
+        let (weight, epsilon) = operands::<Count, Width, Head, Chips>(device, weight, epsilon);
+        let last = tiles.max(1) - 1;
+        let (mut current, mut next): (
+            Part<Count, Width, Head, Chips>,
+            Part<Count, Width, Head, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        let (mut kept, mut held): (
+            Part<Count, Width, Head, Chips>,
+            Part<Count, Width, Head, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        // Keep only row DMA conditional: staged VRF parameters remain outside runtime
+        // control flow, including for empty work, as in the ordinary full-capacity path.
+        for _ in 0..tiles.min(1) {
+            fill(device, input.value(), first_tile, &mut current);
+            fill(device, input.value(), first_tile + 1.min(last), &mut next);
         }
-    }
-
-    impl<Head: AxisName, Chips: M, Parameter, Epsilon, const EPSILON: usize, Rotated>
-        super::HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-    where
-        Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
-        Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
-    {
-        /// Normalize the whole norm tiles intersecting `input`, preserving all other output rows.
-        ///
-        /// Each tile contains `2 * (256 / padded_heads) * lanes` rows, where `padded_heads` is
-        /// the next power of two of `Width / Head`, and `lanes` starts at 32 and halves until
-        /// the capacity is divisible by the tile size. Partial edge tiles must be initialized
-        /// in the input too; the returned interval does not grant access to that padding.
-        /// Aligned intervals read and write exactly their rows. Gains and epsilon stage once even
-        /// for empty work, but empty work reads no input rows and writes no output rows.
-        /// Allocation capacity never becomes initialized work.
-        pub fn write_live<Count: AxisName, Width: AxisName>(
-            &self,
-            device: &mut Device,
-            input: Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>,
-            output: &mut HbmTensor<bf16, Chips, m![Count, Width]>,
-        ) -> Live<(), Count> {
-            let (first_tile, tiles) = input.groups::<Block<Count, Width, Head>>();
-            let input = input.with(*input.value());
-            let (weight, epsilon) = operands::<Count, Width, Head, Chips>(
+        // An odd count's last pair normalizes the last tile twice.
+        for pair in 0..(tiles + 1) / 2 {
+            let at = 2 * pair;
+            let first = inverse(device, &current, &epsilon);
+            let second = inverse(device, &next, &epsilon);
+            scale(device, &current, (&weight, &first), &mut kept);
+            fill(
                 device,
-                self.weight.borrow(),
-                self.epsilon.borrow(),
+                input.value(),
+                first_tile + (at + 2).min(last),
+                &mut current,
             );
-            let last = tiles.max(1) - 1;
-            let (mut current, mut next): (
-                Part<Count, Width, Head, Chips>,
-                Part<Count, Width, Head, Chips>,
-            ) = (DmTensor::new(), DmTensor::new());
-            let (mut kept, mut held): (
-                Part<Count, Width, Head, Chips>,
-                Part<Count, Width, Head, Chips>,
-            ) = (DmTensor::new(), DmTensor::new());
-            // Keep only row DMA conditional: staged VRF parameters remain outside runtime
-            // control flow, including for empty work, as in the ordinary full-capacity path.
-            for _ in 0..tiles.min(1) {
-                fill(device, input.value(), first_tile, &mut current);
-                fill(device, input.value(), first_tile + 1.min(last), &mut next);
-            }
-            // An odd count's last pair normalizes the last tile twice.
-            for pair in 0..(tiles + 1) / 2 {
-                let at = 2 * pair;
-                let first = inverse(device, &current, &epsilon);
-                let second = inverse(device, &next, &epsilon);
-                scale(device, &current, (&weight, &first), &mut kept);
-                fill(
-                    device,
-                    input.value(),
-                    first_tile + (at + 2).min(last),
-                    &mut current,
-                );
-                drain(device, &kept, output, first_tile + at);
-                scale(device, &next, (&weight, &second), &mut held);
-                fill(
-                    device,
-                    input.value(),
-                    first_tile + (at + 3).min(last),
-                    &mut next,
-                );
-                drain(device, &held, output, first_tile + (at + 1).min(last));
-            }
-            input.with(())
+            drain(device, &kept, output, first_tile + at);
+            scale(device, &next, (&weight, &second), &mut held);
+            fill(
+                device,
+                input.value(),
+                first_tile + (at + 3).min(last),
+                &mut next,
+            );
+            drain(device, &held, output, first_tile + (at + 1).min(last));
         }
+        input.with(())
     }
 
     /// Head rows a tile at a time, row-major or head-major, each slice 512 bytes of a row; the
     /// next tile arrives, and the last one stores, while the current one computes.
     pub(crate) mod tiles {
 
-        use super::super::{HeadNorm, UnitDivision};
         use super::H;
+        use crate::Module;
         use crate::primitives::hardware::ve::Packets;
         use crate::primitives::reduce::Along;
         use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
@@ -1041,62 +913,56 @@ pub(crate) mod heads {
         }
 
         /// Every head row of `input` normalized by its RMS and the shared head weight.
-        impl<
+        /// Every head row of `input` by its RMS and the shared gain `weight`.
+        pub(crate) fn normalize<
             Head: AxisName,
             Width: AxisName,
             Count: AxisName,
             Chips: M,
             Parameter,
             Epsilon,
-            const EPSILON: usize,
-            Rotated,
-        > crate::Module<&Major<Count, Width, Head, Chips>>
-            for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
+        >(
+            device: &mut Device,
+            input: &Major<Count, Width, Head, Chips>,
+            weight: &Parameter,
+            epsilon: &Epsilon,
+        ) -> Major<Count, Width, Head, Chips>
         where
             Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
             Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
         {
-            type Output = Major<Count, Width, Head, Chips>;
-
-            fn forward(
-                &self,
-                device: &mut Device,
-                input: &Major<Count, Width, Head, Chips>,
-            ) -> Self::Output {
-                let (weight, epsilon): (
-                    &HbmTensor<f32, Chips, m![Head]>,
-                    &HbmTensor<f32, Chips, m![1]>,
-                ) = (self.weight.borrow(), self.epsilon.borrow());
-                let weight = contramap::<
-                    DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]>,
-                    { Transport::Tdma },
-                    (),
-                    _,
-                >(device, weight);
-                let weight =
-                    contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                        device,
-                        weight.view(),
-                    );
-                let epsilon = contramap::<
-                    DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
-                    { Transport::Tdma },
-                    (),
-                    _,
-                >(device, epsilon.view().pad::<m![1 # 8]>());
-                let epsilon =
-                    contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                        device,
-                        epsilon.view(),
-                    );
-                let mut output = HbmTensor::new();
-                Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
-                    PhantomData,
-                    Normalize { weight, epsilon },
-                )
-                .forward(device, (input, &mut output));
-                output
-            }
+            let (weight, epsilon): (
+                &HbmTensor<f32, Chips, m![Head]>,
+                &HbmTensor<f32, Chips, m![1]>,
+            ) = (weight.borrow(), epsilon.borrow());
+            let weight = contramap::<
+                DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]>,
+                { Transport::Tdma },
+                (),
+                _,
+            >(device, weight);
+            let weight = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                weight.view(),
+            );
+            let epsilon = contramap::<
+                DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
+                { Transport::Tdma },
+                (),
+                _,
+            >(device, epsilon.view().pad::<m![1 # 8]>());
+            let epsilon =
+                contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                    device,
+                    epsilon.view(),
+                );
+            let mut output = HbmTensor::new();
+            Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
+                PhantomData,
+                Normalize { weight, epsilon },
+            )
+            .forward(device, (input, &mut output));
+            output
         }
 
         /// Gain-then-divide normalization for head-major rows.
@@ -1164,27 +1030,27 @@ pub(crate) mod heads {
             }
         }
 
-        impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: usize>
-            crate::Module<&Major<Count, Width, Head, Chips>> for UnitDivision<Head, EPSILON>
-        {
-            type Output = Major<Count, Width, Head, Chips>;
-
-            fn forward(
-                &self,
-                device: &mut Device,
-                input: &Major<Count, Width, Head, Chips>,
-            ) -> Self::Output {
-                let mut output = HbmTensor::new();
-                Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
-                    PhantomData,
-                    Divide {
-                        weight: 1.0_f32,
-                        epsilon: f32::from(crate::functional::F32::<EPSILON>),
-                    },
-                )
-                .forward(device, (Live::<(), Count>::all().with(input), &mut output));
-                output
-            }
+        /// Every head row of `input` divided by its RMS, `EPSILON` the bits of the FP32 epsilon.
+        pub(crate) fn divide<
+            Head: AxisName,
+            Width: AxisName,
+            Count: AxisName,
+            Chips: M,
+            const EPSILON: usize,
+        >(
+            device: &mut Device,
+            input: &Major<Count, Width, Head, Chips>,
+        ) -> Major<Count, Width, Head, Chips> {
+            let mut output = HbmTensor::new();
+            Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
+                PhantomData,
+                Divide {
+                    weight: 1.0_f32,
+                    epsilon: f32::from(crate::functional::F32::<EPSILON>),
+                },
+            )
+            .forward(device, (Live::<(), Count>::all().with(input), &mut output));
+            output
         }
     }
 
@@ -1406,8 +1272,10 @@ fn copy_tokens<Spans: AxisName, const N: usize, R: AxisName, W: AxisName, Chips:
 mod tests {
     use super::*;
     use crate::functional::attention::flash::{KeyCount, Span as KeySpan, Visible};
-    use crate::functional::linear::Linear;
     use crate::functional::normalization::tests::random;
+    use crate::modules::linear::Linear;
+    use crate::modules::linear::joint::Projection;
+    use crate::modules::normalization::head::HeadNorm;
     use crate::tensor::Parameter;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

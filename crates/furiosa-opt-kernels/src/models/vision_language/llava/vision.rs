@@ -5,9 +5,10 @@ use crate::Module;
 use crate::functional::activation::Gelu;
 use crate::functional::activation::elementwise::cast::Convert as Cast;
 use crate::functional::embedding::gather::Gather;
-use crate::functional::linear::Affine;
 use crate::models::encoder::clip::vision;
-use crate::modules::{feedforward::Mlp, language::SelectRow};
+use crate::modules::feedforward::Mlp;
+use crate::modules::language::SelectRow;
+use crate::modules::linear::Affine;
 use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 

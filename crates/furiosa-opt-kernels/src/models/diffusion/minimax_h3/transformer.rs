@@ -10,9 +10,11 @@ use crate::functional::activation::SwiGlu;
 use crate::functional::activation::elementwise::add::Add;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::{Attention, Flash, Strategy, flash, full, geometry};
-use crate::functional::linear::Linear;
 use crate::functional::normalization::RmsNorm;
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
+use crate::modules::linear::Linear;
+use crate::modules::linear::joint::Projection;
+use crate::modules::normalization::head;
 use crate::modules::{attention, feedforward};
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
@@ -93,7 +95,7 @@ pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Dram> =
 pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Full<
     Unpositioned<
         attention::NormalizedQkv<
-            full::Projection<Dense<W, full::Joint<A>, X>, flash::Head, Unrotated>,
+            Projection<Dense<W, full::Joint<A>, X>, flash::Head, Unrotated>,
             HeadNorm<Unrotated, X>,
             HeadNorm<Unrotated, X>,
         >,
@@ -109,7 +111,7 @@ pub type RefinerFeedForward<W = Width, F = Expanded, X = Dram> =
     feedforward::Mlp<Dense<W, GateUp<F>, X>, SwiGlu, Dense<F, W, X>>;
 
 /// The gain is FP32, reordered with Q/K, and epsilon is generated on every chip during loading.
-pub type HeadNorm<R = Rotated, X = Dram> = full::HeadNorm<
+pub type HeadNorm<R = Rotated, X = Dram> = head::HeadNorm<
     flash::Head,
     Chips,
     <X as Memory>::Tensor<f32, Chips, m![{ Symbol<flash::Head> }]>,

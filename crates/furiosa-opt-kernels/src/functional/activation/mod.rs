@@ -1,8 +1,6 @@
 //! Activation functions, each one function of one element, the gated MLP's SwiGLU, and the
 //! elementwise arithmetic they share.
 
-use furiosa_opt_std::prelude::*;
-
 use crate::Module;
 use crate::functional::attention::packed::Timestep;
 use crate::functional::normalization::Spread;
@@ -10,6 +8,7 @@ use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use elementwise::{Flat, Registers, Rows, Window};
+use furiosa_opt_std::prelude::*;
 pub use softplus::Softplus;
 
 pub mod elementwise;
@@ -18,6 +17,7 @@ pub mod swiglu;
 
 /// `silu(gate) * up` of rows packed as their gate features followed by their up features.
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct SwiGlu;
 
 /// Elementwise activation selected by a model's configuration.
@@ -269,7 +269,8 @@ mod tests {
     use super::{Gelu, NewGelu, QuickGelu, Sigmoid, Tanh};
     use crate::Module;
     use crate::tests::DEVICE;
-    use furiosa_opt_std::{prelude::*, runtime::launch};
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
 
     axes![Gates = 4096, Rows = 8, Expanded = 15360];
 

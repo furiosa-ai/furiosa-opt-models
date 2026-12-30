@@ -2,8 +2,8 @@
 
 use super::{AttentionWidth, Chips, HeadWidth, Hidden, Major, Normalized};
 use crate::Module;
-use crate::functional::linear::PerHead;
 use crate::modules::attention;
+use crate::modules::linear::PerHead;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use core::borrow::Borrow;
 use core::fmt;

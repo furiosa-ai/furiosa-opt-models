@@ -1,11 +1,9 @@
-use crate::tensor::Chip;
-use crate::tensor::live;
+use crate::tensor::{Chip, live};
 use furiosa_opt_std::prelude::*;
 use group::Group;
 
 pub(crate) mod group;
 pub(crate) mod launch;
-pub mod matrix;
 mod sink;
 
 pub(crate) type Tile = live::Rows<128>;
@@ -55,24 +53,21 @@ pub(crate) type Pairs<G, Heads, Head> =
 mod tests {
     use super::group::{TilePair, Tiles};
     use super::launch::Normalized;
-    use super::matrix::Dense;
     use super::*;
     use crate::Module;
-    use crate::functional::Begin;
     use crate::functional::attention::full::head;
     use crate::functional::attention::geometry::Hidden;
-    use crate::functional::linear::Affine;
-    use crate::functional::normalization;
-    use crate::functional::normalization::span::{Fill, Spill};
+    use crate::functional::normalization::Blocked;
+    use crate::functional::normalization::span::{Fill, Span, Spill};
     use crate::functional::normalization::tests::random;
-    use crate::functional::normalization::{Blocked, span::Span};
     use crate::functional::rotary::group::{
         InputHalf, OutputHalf, Rotation, land_rotation, load_key_rotation, load_rotation,
     };
     use crate::functional::rotary::{Rotary, Row, SplitHalf};
+    use crate::functional::{Begin, F32, normalization};
+    use crate::modules::linear::Affine;
+    use crate::modules::linear::query::Dense;
     use crate::tensor::Parameter;
-
-    use crate::functional::F32;
     use crate::tensor::live::{self, Live};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
@@ -231,7 +226,7 @@ mod tests {
     type Half = Row<Head>;
     /// Each wave's rotation: `[out, in, pair]` coefficients for each of its rows.
     type Rotations = SplitHalf<Head, Rotation<Waves, Half>>;
-    type Norm = head::Stored<Head, EPSILON>;
+    type Norm = crate::modules::normalization::head::Stored<Head, EPSILON>;
     /// The dense projections of `Q` query heads over the key and value heads.
     type Heads<Q> = Projection<
         Affine<Dense<Narrow, Q, Head>, ()>,
@@ -240,7 +235,7 @@ mod tests {
     >;
     /// A launch's queries, `G` for each key and value head, as attention reads them.
     type Grouped<G> = HbmTensor<bf16, Chip, m![All, KvHeads, G, Head]>;
-    type Period<Hidden, G> = super::matrix::Period<Hidden, G, All>;
+    type Period<Hidden, G> = crate::modules::linear::query::Period<Hidden, G, All>;
 
     /// A period's output rows from row `start` into the launch's rows in HBM, `Local` of a
     /// slice's run of heads in each slice and the rest spread over `Spread`.

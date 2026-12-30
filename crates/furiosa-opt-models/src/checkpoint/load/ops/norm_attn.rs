@@ -1,21 +1,21 @@
 //! [`Load`] implementations for normalization, embedding, and attention functional.
 
-use std::borrow::Cow;
-use std::marker::PhantomData;
-
-use furiosa_opt_kernels::functional::attention::full::{HeadNorm, Joint, Projection, head};
-use furiosa_opt_kernels::functional::embedding::Embedding;
-use furiosa_opt_kernels::functional::linear::Linear;
-use furiosa_opt_kernels::functional::normalization::{LayerNorm, RmsNorm, UnitRmsNorm};
-use furiosa_opt_kernels::functional::rotary::Rotary;
-use furiosa_opt_kernels::tensor::Parameter;
-use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HostBuffer;
-
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Layers, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
+use furiosa_opt_kernels::functional::attention::full::{Joint, head};
+use furiosa_opt_kernels::functional::embedding::Embedding;
+use furiosa_opt_kernels::functional::normalization::{LayerNorm, RmsNorm, UnitRmsNorm};
+use furiosa_opt_kernels::functional::rotary::Rotary;
+use furiosa_opt_kernels::modules::linear::Linear;
+use furiosa_opt_kernels::modules::linear::joint::Projection;
+use furiosa_opt_kernels::modules::normalization::head::HeadNorm;
+use furiosa_opt_kernels::tensor::Parameter;
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::HostBuffer;
+use std::borrow::Cow;
+use std::marker::PhantomData;
 
 // UnitRmsNorm
 

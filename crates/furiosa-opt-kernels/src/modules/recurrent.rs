@@ -1,11 +1,10 @@
 //! Recurrent mixers with caller-owned convolution windows and recurrence state, and the projection,
 //! causal convolution and gating around their selective scan.
 
-use core::marker::PhantomData;
-
 use crate::Module;
-use crate::functional::linear::Affine;
+use crate::modules::linear::Affine;
 use crate::tensor::memory::Rows;
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// Only the leading live rows advance either recurrent history.

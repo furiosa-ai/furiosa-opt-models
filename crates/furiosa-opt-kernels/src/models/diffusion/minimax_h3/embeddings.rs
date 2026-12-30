@@ -8,10 +8,13 @@
 //! return FP32 results.
 
 use crate::functional::linear::collective::ChipMap;
-use crate::functional::linear::split::{Sides, Stacked};
-use crate::functional::linear::{Linear, modulation, split};
+use crate::functional::linear::modulation;
 use crate::functional::normalization::adaptive;
+use crate::models::diffusion::minimax_h3::split;
+use crate::models::diffusion::minimax_h3::split::{Sides, Stacked};
 use crate::modules::diffusion;
+use crate::modules::diffusion::HeadModulation;
+use crate::modules::linear::Linear;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 
@@ -101,15 +104,14 @@ pub type AudioHead<W = Width, T = Time, O = Latent, C = Chips, X = Dram> =
 /// One timestep's final shift/scale: FP32 SiLU, BF16 rounding, biased BF16 projection, BF16 result.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Modulation<const STEP: usize, In = Time, W = Width, C = Chips, X = Dram> =
-    modulation::HeadModulation<
-        In,
-        W,
-        STEP,
-        C,
-        <X as Memory>::Tensor<bf16, C, m![{ Symbol<modulation::ShiftScale<W>> }, In]>,
-        <X as Memory>::Tensor<f32, C, m![{ Symbol<modulation::ShiftScale<W>> }, 1 # 8]>,
-    >;
+pub type Modulation<const STEP: usize, In = Time, W = Width, C = Chips, X = Dram> = HeadModulation<
+    In,
+    W,
+    STEP,
+    C,
+    <X as Memory>::Tensor<bf16, C, m![{ Symbol<modulation::ShiftScale<W>> }, In]>,
+    <X as Memory>::Tensor<f32, C, m![{ Symbol<modulation::ShiftScale<W>> }, 1 # 8]>,
+>;
 
 /// RMS normalization rounds to BF16 before shift/scale modulation, which rounds again.
 pub type Norm<W = Width, C = Chips, X = Dram> =

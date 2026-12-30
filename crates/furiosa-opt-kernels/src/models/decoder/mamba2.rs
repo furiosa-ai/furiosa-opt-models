@@ -11,8 +11,8 @@ use crate::functional::activation::elementwise::add::Add;
 use crate::functional::activation::elementwise::clamp::Clamp;
 use crate::functional::activation::softplus::Softplus;
 use crate::functional::embedding::Lookup;
-use crate::functional::linear::Affine;
 use crate::functional::normalization::Rms;
+use crate::modules::linear::Affine;
 use crate::modules::recurrent::{
     Channels, Convolution, ConvolutionWindow, InputProjection, Projected, RmsNormGated,
     SelectiveScan,

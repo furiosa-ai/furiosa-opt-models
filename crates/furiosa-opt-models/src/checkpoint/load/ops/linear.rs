@@ -1,26 +1,25 @@
 //! [`Load`] implementations for linear, split, modulation, tiled NVFP4, and SwiGLU functional.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_kernels::functional::activation::swiglu;
-use furiosa_opt_kernels::functional::linear::modulation::{HeadModulation, ShiftScale};
-use furiosa_opt_kernels::functional::linear::split::{
-    Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
-};
-use furiosa_opt_kernels::functional::linear::{Affine, Linear};
-use furiosa_opt_kernels::tensor::Chip;
-use furiosa_opt_kernels::tensor::Parameter;
-use furiosa_opt_kernels::tensor::quantization::{
-    Activations, ProjectionPart, Quantization, ScalePoint, Scaled, Shape,
-};
-use furiosa_opt_std::prelude::*;
-
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target, quantization};
 use crate::checkpoint::quantization::{nvfp4_codes, nvfp4_scales};
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
+use furiosa_opt_kernels::functional::activation::SwiGlu;
+use furiosa_opt_kernels::functional::linear::modulation::ShiftScale;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::split::{
+    Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
+};
+use furiosa_opt_kernels::modules::diffusion::HeadModulation;
+use furiosa_opt_kernels::modules::feedforward::Mlp;
+use furiosa_opt_kernels::modules::linear::{Affine, Linear};
+use furiosa_opt_kernels::tensor::quantization::{
+    Activations, ProjectionPart, Quantization, ScalePoint, Scaled, Shape,
+};
+use furiosa_opt_kernels::tensor::{Chip, Parameter};
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 pub(in crate::checkpoint::load) fn split(value: f32) -> (bf16, bf16) {
     let high = bf16::from_f32(value);
@@ -244,7 +243,7 @@ where
     }
 }
 
-// swiglu::Mlp
+// feedforward::Mlp around SwiGlu
 
 fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
     loader: &mut Loader<'_>,
@@ -297,35 +296,32 @@ where
         })
 }
 
-fn load_swiglu<H, I, F, D>(
+fn load_swiglu<F, D>(
     loader: &mut Loader<'_>,
     gate_up: impl FnOnce(&mut Loader<'_>) -> Result<F, Error>,
     down: impl FnOnce(&mut Loader<'_>) -> Result<D, Error>,
-) -> Result<swiglu::Mlp<H, I, F, D>, Error>
-where
-    H: AxisName,
-    I: AxisName,
-    swiglu::Down<I>: AxisName,
-{
+) -> Result<Mlp<F, SwiGlu, D>, Error> {
     loader.strict(|l| {
         let mut children = Children::default();
         let gate_up = children.ask(l.field("gate_up", "", gate_up))?;
         let down = children.ask(l.field("down", "", down))?;
         let (gate_up, down) = children.node(gate_up.zip(down))?;
-        Ok(swiglu::Mlp::new(gate_up, down))
+        Ok(Mlp {
+            up: gate_up,
+            activation: SwiGlu,
+            down,
+        })
     })
 }
 
-fn load_bf16_mlp<H, I, G, DIn, Chips, TF, TD>(
+fn load_bf16_mlp<H, G, DIn, Chips, TF, TD>(
     loader: &mut Loader<'_>,
-) -> Result<swiglu::Mlp<H, I, Linear<H, G, Chips, TF>, Linear<DIn, H, Chips, TD>>, Error>
+) -> Result<Mlp<Linear<H, G, Chips, TF>, SwiGlu, Linear<DIn, H, Chips, TD>>, Error>
 where
     H: AxisName,
-    I: AxisName,
     G: AxisName,
     DIn: AxisName,
     Chips: M + 'static,
-    swiglu::Down<I>: AxisName,
     TF: Target<HostReader<bf16, m![{ Chips }, { m![G, H] }]>>,
     TD: Target<HostReader<bf16, m![{ Chips }, { m![H, DIn] }]>>,
 {
@@ -336,62 +332,39 @@ where
     )
 }
 
-impl<
-    H: AxisName,
-    I: AxisName,
-    G: AxisName,
-    DIn: AxisName,
-    Chips: M + 'static,
-    SF: M + 'static,
-    SD: M + 'static,
-> Load
-    for swiglu::Mlp<
-        H,
-        I,
+impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M + 'static, SD: M + 'static>
+    Load
+    for Mlp<
         Linear<H, G, Chips, Source<bf16, Chips, SF>>,
+        SwiGlu,
         Linear<DIn, H, Chips, Source<bf16, Chips, SD>>,
     >
-where
-    swiglu::Down<I>: AxisName,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_bf16_mlp(loader)
     }
 }
 
-impl<
-    H: AxisName,
-    I: AxisName,
-    G: AxisName,
-    DIn: AxisName,
-    Chips: M + 'static,
-    SF: M + 'static,
-    SD: M + 'static,
-> Load
-    for swiglu::Mlp<
-        H,
-        I,
+impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M + 'static, SD: M + 'static>
+    Load
+    for Mlp<
         Linear<H, G, Chips, Option<Source<bf16, Chips, SF>>>,
+        SwiGlu,
         Linear<DIn, H, Chips, Option<Source<bf16, Chips, SD>>>,
     >
-where
-    swiglu::Down<I>: AxisName,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_bf16_mlp(loader)
     }
 }
 
-impl<H: AxisName, I: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M, SD: M, TF, TD>
-    Load
-    for swiglu::Mlp<
-        H,
-        I,
+impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M, SD: M, TF, TD> Load
+    for Mlp<
         Linear<H, G, Chips, Parameter<SF, Chips, TF>>,
+        SwiGlu,
         Linear<DIn, H, Chips, Parameter<SD, Chips, TD>>,
     >
 where
-    swiglu::Down<I>: AxisName,
     TF: Target<HostReader<bf16, m![{ Chips }, { m![G, H] }]>>,
     TD: Target<HostReader<bf16, m![{ Chips }, { m![H, DIn] }]>>,
 {
@@ -400,15 +373,13 @@ where
     }
 }
 
-impl<H: AxisName, I: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, CG, SG, CD, SD> Load
-    for swiglu::Mlp<
-        H,
-        I,
+impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, CG, SG, CD, SD> Load
+    for Mlp<
         Linear<H, G, Chips, Scaled<CG, SG, { Quantization::Fp8Channel }>>,
+        SwiGlu,
         Linear<DIn, H, Chips, Scaled<CD, SD, { Quantization::Fp8Channel }>>,
     >
 where
-    swiglu::Down<I>: AxisName,
     (CG, SG): Target<(
         HostReader<f8e4m3, m![{ Chips }, { m![G, H] }]>,
         HostReader<f32, m![{ Chips }, { m![G, 1 # 8] }]>,

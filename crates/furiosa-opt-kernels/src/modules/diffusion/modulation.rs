@@ -2,8 +2,15 @@
 //! and the norm and the splits of the condition it reads.
 
 use crate::Module;
+use crate::functional::attention::packed::Timestep;
 use crate::functional::convolution::image::Vector;
+use crate::functional::linear::modulation;
+use crate::functional::linear::modulation::ShiftScale;
+use crate::functional::normalization::Shift;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
+use std::borrow::Borrow;
+use std::marker::PhantomData;
 
 /// A gated residual: normalizes with the modulation, runs the branch and gates its output in.
 #[derive(DeviceSend)]
@@ -84,6 +91,81 @@ pub type Gates<Width> = (
 pub struct AdaptiveNorm {
     /// Stabilizer added to the normalization variance.
     pub epsilon: HbmTensor<f32, m![1], m![1]>,
+}
+
+/// projected with an FP32 bias by `weight` and `bias`, rounded once, the shift features first.
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct HeadModulation<
+    In: AxisName,
+    W: AxisName,
+    const TIMESTEP: usize,
+    Chips: M = m![1],
+    T = HbmTensor<bf16, Chips, m![{ Symbol<ShiftScale<W>> }, In]>,
+    B = HbmTensor<f32, Chips, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>,
+> {
+    pub weight: T,
+    pub bias: B,
+    pub shape: PhantomData<fn() -> (In, W, Chips)>,
+}
+
+impl<'x, In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T, B>
+    Module<&'x HbmTensor<f32, Chips, m![Timestep, In]>>
+    for HeadModulation<In, W, TIMESTEP, Chips, T, B>
+where
+    T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<ShiftScale<W>> }, In]>>,
+    B: Borrow<HbmTensor<f32, Chips, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>>,
+{
+    type Output = Shift<W, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        time: &'x HbmTensor<f32, Chips, m![Timestep, In]>,
+    ) -> Self::Output {
+        modulation::shift_scale::<In, W, TIMESTEP, Chips, T, B>(
+            device,
+            time,
+            &self.weight,
+            &self.bias,
+        )
+    }
+}
+
+/// Split attention shift/scale/gate followed by feed-forward shift/scale/gate.
+#[derive(DeviceSend)]
+pub struct SplitGates<Width>(pub PhantomData<Width>);
+
+impl<Width> Default for SplitGates<Width> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// A conditioning payload packs a modulation's shift, then its scale.
+pub struct ShiftFirst;
+
+/// A conditioning payload packs a modulation's scale, then its shift.
+pub struct ScaleFirst;
+
+/// Split conditioning packed in `Order` into `(shift, scale)`.
+#[derive(DeviceSend)]
+pub struct SplitModulation<Width, Order = ShiftFirst>(pub PhantomData<(Width, Order)>);
+
+impl<Width, Order> Default for SplitModulation<Width, Order> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Split conditioning into normalization shift, scale and residual gate.
+#[derive(DeviceSend)]
+pub struct SplitGate<Width>(pub PhantomData<Width>);
+
+impl<Width> Default for SplitGate<Width> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
 }
 
 #[cfg(test)]
