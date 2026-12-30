@@ -9,7 +9,7 @@
 
 use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
-pub use rows::{RowInputs, RowLayout, join_into, join_rows};
+pub use rows::{RowInputs, RowLayout, cat_into, cat_rows};
 
 mod rows;
 
@@ -102,7 +102,7 @@ mod row_tests {
     //! their previous values. Head outputs initialize their aligned extensions.
 
     use crate::kernels::collective::Shard;
-    use crate::kernels::shape::packed::{RowInputs, RowLayout, Rows, join_into, join_rows};
+    use crate::kernels::shape::packed::{RowInputs, RowLayout, Rows, cat_into, cat_rows};
     use crate::tensor::live;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -129,7 +129,7 @@ mod row_tests {
         output: &mut Rows<R, Width, Chips>,
     ) {
         let layout = header.read();
-        join_into(device, (text, &media.1, &media.0), output, &layout);
+        cat_into(device, (text, &media.1, &media.0), output, &layout);
     }
 
     #[device(chip = 4)]
@@ -140,7 +140,7 @@ mod row_tests {
         header: &Header<R, T, A, V>,
     ) -> Rows<R, Width, Chips> {
         let layout = header.read();
-        join_rows(device, (text, &media.1, &media.0), &layout).into_value()
+        cat_rows(device, (text, &media.1, &media.0), &layout).into_value()
     }
 
     #[device(chip = 4)]

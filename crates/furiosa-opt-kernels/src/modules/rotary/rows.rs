@@ -3,7 +3,7 @@
 use super::Rotary;
 use crate::Module;
 use crate::functional::attention::full::heads::tiles;
-use crate::functional::elementwise::cast::ConvertTo;
+use crate::functional::elementwise::cast::CastTo;
 use crate::functional::rotary::{Rotation, rotate_heads, rotate_pair, rotate_rows};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
@@ -193,7 +193,7 @@ impl<
         &Rotation<Rotated, Chip>,
     )> for Rotary<Head, Rotated, D, Chip>
 where
-    bf16: ConvertTo<D>,
+    bf16: CastTo<D>,
 {
     type Output = (
         HbmTensor<bf16, Chip, m![{ Q }, Head]>,

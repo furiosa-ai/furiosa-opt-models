@@ -144,7 +144,7 @@ pub fn mass<Chips: M + 'static, C: M, S: M, R1: M, R2: M, Head: AxisName, const 
 }
 
 /// Divides value channels by softmax mass and encodes each row with `inv` to FP8.
-pub fn normalize_coded<
+pub fn divide_coded<
     Chips: M + 'static,
     C: M,
     S: M,

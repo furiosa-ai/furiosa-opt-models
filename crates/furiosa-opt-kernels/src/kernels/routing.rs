@@ -54,7 +54,7 @@ impl<R: AxisName, K: AxisName> AxisName for Selections<R, K> {
 }
 
 /// Each row's `Selected` most likely experts and their probabilities.
-pub fn top_k<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
+pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
     device: &mut Device,
     logits: &HbmTensor<bf16, C, m![R, Experts]>,
     ranks: &HbmTensor<i32, C, m![Experts]>,
@@ -210,7 +210,7 @@ pub fn top_k<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
 }
 
 /// Each row's probabilities divided by their sum.
-pub fn normalize<R: AxisName, K: AxisName, C: M>(
+pub fn normalize_l1<R: AxisName, K: AxisName, C: M>(
     device: &mut Device,
     probabilities: Probabilities<R, K, C>,
 ) -> Probabilities<R, K, C> {
@@ -236,7 +236,7 @@ pub fn normalize<R: AxisName, K: AxisName, C: M>(
 }
 
 /// Each row's selected rows, summed over the chips and weighted by their probabilities.
-pub fn combine<R: AxisName, K: AxisName, W: AxisName, const N: usize>(
+pub fn reduce_experts<R: AxisName, K: AxisName, W: AxisName, const N: usize>(
     device: &mut Device,
     rows: &Rows<R, K, W, ChipMap<N>>,
     probabilities: &Probabilities<R, K, ChipMap<N>>,
@@ -248,12 +248,12 @@ pub fn combine<R: AxisName, K: AxisName, W: AxisName, const N: usize>(
     let flat = all_reduce_matrix(&mut *device, flat);
     // SAFETY: as above, back to the rows' selections.
     let rows: Rows<R, K, W, ChipMap<N>> = unsafe { flat.view().alias() };
-    fold(device, &rows, probabilities)
+    combine_experts(device, &rows, probabilities)
 }
 
 /// Each row's selected rows weighted by their probabilities, folded in FP32 in choice order and
 /// rounded once, on every chip of `C` its own rows.
-pub(crate) fn fold<R: AxisName, K: AxisName, W: AxisName, C: M>(
+pub(crate) fn combine_experts<R: AxisName, K: AxisName, W: AxisName, C: M>(
     device: &mut Device,
     rows: &Rows<R, K, W, C>,
     probabilities: &Probabilities<R, K, C>,

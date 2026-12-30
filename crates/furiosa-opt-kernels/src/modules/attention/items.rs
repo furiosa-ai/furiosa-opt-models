@@ -4,7 +4,9 @@
 
 use crate::Module;
 use crate::functional::attention::full::paged::gqa::items;
-use crate::functional::attention::full::paged::gqa::items::{Items, Shape, run_items};
+use crate::functional::attention::full::paged::gqa::items::{
+    Items, Shape, scaled_dot_product_attention,
+};
 use crate::functional::attention::full::paged::{LayerPool, Records};
 use crate::tensor::cache::{Block, Blocks, Layer};
 use furiosa_opt_std::prelude::*;
@@ -68,7 +70,7 @@ impl<
         ),
     ) -> Self::Output {
         let shape = items.shape();
-        run_items::<_, _, _, _, _, _, _, _, _, SCALE>(
+        scaled_dot_product_attention::<_, _, _, _, _, _, _, _, _, SCALE>(
             device,
             query,
             Layer { blocks, entry: 0 },
@@ -109,7 +111,7 @@ impl<
             &Shape<Kv::Shape>,
         ),
     ) -> Self::Output {
-        run_items::<_, _, _, _, _, _, _, _, _, SCALE>(
+        scaled_dot_product_attention::<_, _, _, _, _, _, _, _, _, SCALE>(
             device,
             query,
             Layer { blocks, entry: 0 },
@@ -159,7 +161,7 @@ impl<
         ),
     ) -> Self::Output {
         let entry = layer * pool.stride;
-        run_items::<_, _, _, _, _, _, _, _, _, SCALE>(
+        scaled_dot_product_attention::<_, _, _, _, _, _, _, _, _, SCALE>(
             device,
             query,
             Layer {
@@ -211,8 +213,17 @@ impl<
             usize,
         ),
     ) -> Self::Output {
-        items::attend_heads::<KvHeads, Groups, Head, Waves, Rows, LocalQ, Chips, Kv, Time, SCALE>(
-            device, query, pool, work, layer,
-        )
+        items::scaled_dot_product_attention_heads::<
+            KvHeads,
+            Groups,
+            Head,
+            Waves,
+            Rows,
+            LocalQ,
+            Chips,
+            Kv,
+            Time,
+            SCALE,
+        >(device, query, pool, work, layer)
     }
 }

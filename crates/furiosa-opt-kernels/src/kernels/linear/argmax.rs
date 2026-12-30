@@ -262,7 +262,7 @@ impl<V: AxisName> AxisName for Extent<V> {
 
 /// First maximum of a finite vocabulary vector, by `indices`, the reversed token IDs
 /// `V::SIZE - 1 - token`: the largest rank among the tied is the lowest index.
-pub fn first<V: AxisName, Chip: M>(
+pub fn argmax<V: AxisName, Chip: M>(
     device: &mut Device,
     logits: &HbmTensor<bf16, Chip, m![V]>,
     indices: &HbmTensor<i32, Chip, m![V]>,
@@ -325,7 +325,7 @@ pub fn first<V: AxisName, Chip: M>(
 }
 
 /// Each row's first maximum over every pass's candidates.
-pub fn first_candidates<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>(
+pub fn argmax_candidates<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>(
     context: &mut Device,
     candidates: Candidates<'_, Hidden, V, Rows, Chips>,
 ) -> Selected<Rows, Chips> {

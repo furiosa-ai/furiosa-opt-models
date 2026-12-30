@@ -167,7 +167,7 @@ pub(crate) type Column<Hidden, V> = m![
 ];
 
 /// Every row's logits into `candidates`, pass by pass while each pass is live.
-pub(crate) fn rank<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
+pub(crate) fn linear_argmax<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
     device: &mut Device,
     input: &Spread<Hidden, Rows, Chips>,
     candidates: &mut Candidates<'_, Hidden, V, Rows, Chips>,
@@ -224,7 +224,7 @@ pub(crate) fn rank<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
 }
 
 /// Every row's scores into `scores`, a pass's columns while the pass is live.
-pub(crate) fn score<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
+pub(crate) fn linear<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
     device: &mut Device,
     input: &Spread<Hidden, Rows, Chips>,
     scores: &mut HbmTensor<f32, Chips, m![Rows, V]>,

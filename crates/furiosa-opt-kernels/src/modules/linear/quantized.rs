@@ -15,7 +15,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, &Rows<R, I>)> f
     type Output = Rows<R, O>;
 
     fn forward(&self, device: &mut Device, (live, rows): (Live<(), R>, &Rows<R, I>)) -> Rows<R, O> {
-        fp8::rows::project_live(device, live, self, rows)
+        fp8::rows::linear(device, live, self, rows)
     }
 }
 

@@ -44,7 +44,7 @@ impl<I: AxisName, O: AxisName> Tiling<I, O> for OneRow<I, O> {
 }
 
 /// Project one contiguous BF16 input row; both widths must be positive multiples of 256.
-pub(crate) fn project_row<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>(
+pub(crate) fn linear<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>(
     device: &mut Device,
     input: HbmTensorView<'_, bf16, Chip, m![I]>,
     weight: &W,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::kernels::embedding::gather::gather_prefix;
+use crate::kernels::embedding::gather::embedding_prefix;
 use crate::primitives::{Keyed, Transport, ZipWith, contramap, flat_map, zip_with};
 use crate::tensor::cache::Block;
 
@@ -48,7 +48,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 offset: 0,
                 sparse: PhantomData::<m![Time]>,
             };
-            gather_prefix(&mut *context, prefix)
+            embedding_prefix(&mut *context, prefix)
         };
         // Pair `pair`'s queries written in their half of `queries`: a column's query puts one
         // (head, group) row on a token slice, which its chain spreads over the column on chip.

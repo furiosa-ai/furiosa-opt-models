@@ -1,7 +1,7 @@
 //! The expert matrices of a routed feed-forward, evaluated at the router's indices.
 
 use crate::Module;
-use crate::functional::linear::experts::{Indices, Rows, experts};
+use crate::functional::linear::experts::{Indices, Rows, linear};
 use crate::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 
@@ -25,7 +25,7 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
         device: &mut Device,
         (input, indices): (&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>),
     ) -> Self::Output {
-        experts(
+        linear(
             device,
             |r, _| input.view().tile::<m![R], 1, m![R = 1 # R, I]>(r),
             indices,
@@ -45,7 +45,7 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
         device: &mut Device,
         (input, indices): (&Rows<R, K, I, C>, &Indices<R, K, C>),
     ) -> Self::Output {
-        experts(
+        linear(
             device,
             |r, k| {
                 input

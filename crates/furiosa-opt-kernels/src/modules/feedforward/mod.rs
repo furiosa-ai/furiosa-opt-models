@@ -130,6 +130,6 @@ impl<I: AxisName, O: AxisName, R: AxisName, const Q: Quantization>
     type Output = Rows<R, O>;
 
     fn forward(&self, device: &mut Device, input: (Live<(), R>, &Rows<R, I>)) -> Rows<R, O> {
-        panels::forward(device, self, input)
+        panels::linear(device, self, input)
     }
 }

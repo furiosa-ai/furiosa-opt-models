@@ -34,7 +34,7 @@ impl<const N: usize> AxisName for Run<N> {
 }
 
 /// The same data-memory cells under other axis names.
-pub fn reshape_on_chip<D, SX, SC, SS, SE, DX, DC, DS, DE>(
+pub fn reshape_tile<D, SX, SC, SS, SE, DX, DC, DS, DE>(
     _: &mut Device,
     input: DmTensor<D, SX, SC, SS, SE>,
 ) -> DmTensor<D, DX, DC, DS, DE>

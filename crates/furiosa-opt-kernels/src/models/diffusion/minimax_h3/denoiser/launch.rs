@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::attention::flash;
 use crate::functional::embedding::gather::RowStorage;
-use crate::functional::shape::packed::{RowInputs, Span, Timestep, join_rows, trim};
+use crate::functional::shape::packed::{RowInputs, Span, Timestep, cat_rows, trim};
 use crate::models::diffusion::minimax_h3::{
     denoiser,
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
@@ -97,7 +97,7 @@ impl<'i, 'e, R: AxisName, T: AxisName, A: AxisName, V: AxisName>
         let time = trim(device, &embedded);
         let video = self.video.forward(device, video);
         let audio = self.audio.forward(device, audio);
-        let hidden = join_rows(device, (text, &audio, &video), &rows.read()).into_value();
+        let hidden = cat_rows(device, (text, &audio, &video), &rows.read()).into_value();
         (hidden, time)
     }
 }

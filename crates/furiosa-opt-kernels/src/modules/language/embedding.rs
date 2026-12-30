@@ -131,7 +131,7 @@ where
     type Output = HbmTensor<bf16, Chips, m![Hidden]>;
 
     fn forward(&self, device: &mut Device, offset: &Offset<Chips>) -> Self::Output {
-        embedding::gather_at(device, offset, self.weight.borrow())
+        embedding::embedding_at(device, offset, self.weight.borrow())
     }
 }
 
@@ -161,7 +161,7 @@ where
         device: &mut Device,
         ids: &'x HbmTensor<i32, Chips, Packets<Rows>>,
     ) -> Self::Output {
-        embedding::gather_ids(device, ids, self.weight.borrow())
+        embedding::embedding(device, ids, self.weight.borrow())
     }
 }
 
@@ -191,7 +191,7 @@ where
     type Output = ();
 
     fn forward(&self, device: &mut Device, input: Launch<'_, Hidden, Capacity, Chips>) {
-        embedding::gather_launch(device, input, self.weight.borrow())
+        embedding::embedding_live(device, input, self.weight.borrow())
     }
 }
 

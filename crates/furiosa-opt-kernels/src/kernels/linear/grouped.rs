@@ -58,7 +58,7 @@ where
 }
 
 /// Rows in HBM through the packed `weight` into the caller's rows.
-pub fn project<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>(
+pub fn linear<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>(
     device: &mut Device,
     input: &HbmTensor<bf16, Chips, m![R, In]>,
     output: &mut HbmTensor<bf16, Chips, m![R, Out]>,
@@ -67,7 +67,7 @@ pub fn project<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: 
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     let weight = super::rows::grouped::Packed(weight.tensor());
-    super::rows::grouped::project(
+    super::rows::grouped::linear(
         device,
         &weight,
         input,
@@ -78,7 +78,7 @@ pub fn project<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: 
 /// Project a checked prefix into caller-owned storage. The grouped coefficient layout always
 /// uses 256-row blocks; a different block size fails at compilation. Rows outside the returned
 /// interval are untouched, and an empty prefix issues no row or coefficient transfer.
-pub fn project_prefix<
+pub fn linear_prefix<
     In: AxisName,
     Out: AxisName,
     R: AxisName,

@@ -4,7 +4,7 @@ use crate::Module;
 use crate::functional::collective::ChipMap;
 use crate::functional::linear::experts::{Indices, Rows};
 use crate::functional::routing;
-use crate::functional::routing::{Probabilities, fold};
+use crate::functional::routing::{Probabilities, combine_experts};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -52,7 +52,7 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
         device: &mut Device,
         logits: &HbmTensor<bf16, C, m![R, Experts]>,
     ) -> Self::Output {
-        routing::top_k::<Experts, Selected, R, C>(device, logits, &self.ranks)
+        routing::topk::<Experts, Selected, R, C>(device, logits, &self.ranks)
     }
 }
 
@@ -60,7 +60,7 @@ impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Renormal
     type Output = Probabilities<R, K, C>;
 
     fn forward(&self, device: &mut Device, probabilities: Probabilities<R, K, C>) -> Self::Output {
-        routing::normalize(device, probabilities)
+        routing::normalize_l1(device, probabilities)
     }
 }
 
@@ -74,7 +74,7 @@ impl<R: AxisName, K: AxisName, W: AxisName>
         device: &mut Device,
         (rows, probabilities): (&Rows<R, K, W, m![1]>, &Probabilities<R, K, m![1]>),
     ) -> Self::Output {
-        fold(device, rows, probabilities)
+        combine_experts(device, rows, probabilities)
     }
 }
 
@@ -88,6 +88,6 @@ impl<R: AxisName, K: AxisName, W: AxisName, const N: usize>
         device: &mut Device,
         (rows, probabilities): (&Rows<R, K, W, ChipMap<N>>, &Probabilities<R, K, ChipMap<N>>),
     ) -> Self::Output {
-        routing::combine(device, rows, probabilities)
+        routing::reduce_experts(device, rows, probabilities)
     }
 }

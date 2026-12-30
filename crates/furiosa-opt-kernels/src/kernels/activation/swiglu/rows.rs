@@ -10,7 +10,7 @@
 //! - The next tile arrives while the current one computes, and a tile's product is stored while the
 //!   next tile computes.
 
-use super::{GateUp, Term, silu_dm};
+use super::{GateUp, Term, silu_tile};
 use crate::kernels::linear::rows::RowBlock;
 use crate::kernels::linear::tiling::BAND;
 use crate::kernels::shape::Tiles;
@@ -52,7 +52,7 @@ type Tiled<'a, I, R, U, Chips> =
     HbmTensorView<'a, bf16, Chips, m![{ Ts<R, U> }, { T<R, U> }, Term, I]>;
 
 /// `bf16(bf16(silu(gate)) * up)` of every row of `input` into `output`.
-pub(crate) fn gate_rows<I: AxisName, R: AxisName, Chips: M>(
+pub(crate) fn swiglu<I: AxisName, R: AxisName, Chips: M>(
     device: &mut Device,
     input: &HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
     output: &mut HbmTensor<bf16, Chips, m![R, I]>,
@@ -97,7 +97,7 @@ pub(crate) fn gate_rows<I: AxisName, R: AxisName, Chips: M>(
 
 /// `bf16(bf16(silu(gate)) * up)` of the tiles of `input` that hold the live rows `live`, into the
 /// same tiles of `output`; the later tiles are left as they were.
-pub(crate) fn gate_live_rows<I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>(
+pub(crate) fn swiglu_live<I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>(
     device: &mut Device,
     input: &HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
     output: &mut HbmTensor<bf16, Chips, m![R, I]>,
@@ -125,7 +125,7 @@ pub(crate) fn gate_live_rows<I: AxisName, R: AxisName, Chips: M, Capacity: AxisN
 
 /// `bf16(bf16(silu(gate)) * up)` over a checked 256-row-block prefix. The allocation's
 /// tile geometry stays fixed, and the destination outside the returned interval is untouched.
-pub(crate) fn gate_prefix<I: AxisName, R: AxisName, B: AxisName, Chips: M>(
+pub(crate) fn swiglu_prefix<I: AxisName, R: AxisName, B: AxisName, Chips: M>(
     device: &mut Device,
     input: &Live<&HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
     output: &mut HbmTensor<bf16, Chips, m![R, I]>,
@@ -211,7 +211,7 @@ fn multiply<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
     (gate, up): (&Part<I, R, U, Chips>, &Part<I, R, U, Chips>),
     product: &mut Part<I, R, U, Chips>,
 ) {
-    let activated = silu_dm::<I, _, _, _, _, m![I % ({ F<I, R, U> }) / 8]>(&mut *device, gate);
+    let activated = silu_tile::<I, _, _, _, _, m![I % ({ F<I, R, U> }) / 8]>(&mut *device, gate);
     zip_with(device, ZipWith::<Part<I, R, U, Chips>, Interleave<m![I % ({ F<I, R, U> }) / 64], m![I % 64 / 8]>>::on(
         |pair, ()| pair.zip_mul(),
     ), (activated.view(), up.view(), (), product.view_mut()));

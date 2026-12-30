@@ -33,6 +33,6 @@ where
         device: &mut Device,
         (input, shift): (&'x Rows<R, Width, X>, &'s Shift<Width, X>),
     ) -> Self::Output {
-        adaptive::modulated_norm::<R, Width, EPSILON, X>(device, input, shift, self.weight.tensor())
+        adaptive::rms_norm::<R, Width, EPSILON, X>(device, input, shift, self.weight.tensor())
     }
 }

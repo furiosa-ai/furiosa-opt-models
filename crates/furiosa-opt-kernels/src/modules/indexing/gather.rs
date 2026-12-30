@@ -23,7 +23,7 @@ impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
         device: &mut Device,
         (input, offsets): (&RowStorage<W, D, Chips>, &HbmTensor<i32, Chips, m![R]>),
     ) -> Self::Output {
-        gather::gather_storage(device, input, offsets)
+        gather::embedding_list(device, input, offsets)
     }
 }
 
@@ -57,7 +57,7 @@ impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static
             &HbmTensor<i32, Chips, m![C]>,
         ),
     ) -> Self::Output {
-        gather::gather(device, input, offsets)
+        gather::embedding(device, input, offsets)
     }
 }
 
@@ -144,7 +144,7 @@ impl<
         device: &mut Device,
         input: Read<'_, Heads, Head, C, S, E, I, Chips, D>,
     ) -> Self::Output {
-        gather::gather_heads(device, input)
+        gather::embedding_heads(device, input)
     }
 }
 
@@ -173,7 +173,7 @@ impl<
             &HbmTensor<i32, Chips, L>,
         >,
     ) -> Self::Output {
-        gather::gather_prefix(device, input)
+        gather::embedding_prefix(device, input)
     }
 }
 
@@ -210,6 +210,6 @@ impl<
             &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
         >,
     ) -> Self::Output {
-        gather::gather_scratch(device, input)
+        gather::embedding_scratch(device, input)
     }
 }

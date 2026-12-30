@@ -673,7 +673,7 @@ pub(crate) mod heads {
 
         /// Every head row of `input` normalized by its RMS and the shared head weight.
         /// Every head row of `input` by its RMS and the shared gain `weight`.
-        pub(crate) fn normalize<
+        pub(crate) fn rms_norm<
             Head: AxisName,
             Width: AxisName,
             Count: AxisName,
@@ -726,7 +726,7 @@ pub(crate) mod heads {
         }
 
         /// Every head row of `input` divided by its RMS, `EPSILON` the bits of the FP32 epsilon.
-        pub(crate) fn divide<
+        pub(crate) fn rms_norm_unweighted<
             Head: AxisName,
             Width: AxisName,
             Count: AxisName,
@@ -751,7 +751,7 @@ pub(crate) mod heads {
     }
 
     /// Every row of `input`, each head by its RMS and the shared gain `weight`.
-    pub(crate) fn normalize<
+    pub(crate) fn rms_norm<
         Head: AxisName,
         Width: AxisName,
         Count: AxisName,
@@ -807,7 +807,7 @@ pub(crate) mod heads {
     /// Aligned intervals read and write exactly their rows. Gains and epsilon stage once even
     /// for empty work, but empty work reads no input rows and writes no output rows.
     /// Allocation capacity never becomes initialized work.
-    pub(crate) fn normalize_live<Head: AxisName, Count: AxisName, Width: AxisName, Chips: M>(
+    pub(crate) fn rms_norm_live<Head: AxisName, Count: AxisName, Width: AxisName, Chips: M>(
         device: &mut Device,
         input: Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>,
         output: &mut HbmTensor<bf16, Chips, m![Count, Width]>,
@@ -979,7 +979,7 @@ pub(crate) mod heads {
 }
 
 /// Rows projected once by the joint `weight`, each of its query, key and value columns as rows.
-pub fn project_joint<In: AxisName, W: AxisName, R: AxisName, Chips: M>(
+pub fn linear_joint<In: AxisName, W: AxisName, R: AxisName, Chips: M>(
     device: &mut Device,
     input: &HbmTensor<bf16, Chips, m![R, In]>,
     weight: &HbmTensor<bf16, Chips, m![{ Symbol<Joint<W>> }, In]>,
@@ -989,7 +989,7 @@ pub fn project_joint<In: AxisName, W: AxisName, R: AxisName, Chips: M>(
     HbmTensor<bf16, Chips, m![R, W]>,
 ) {
     let (mut query, mut key, mut value) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
-    linear::project_parts(device, weight, input, (&mut query, &mut key, &mut value));
+    linear::linear_parts(device, weight, input, (&mut query, &mut key, &mut value));
     (query, key, value)
 }
 

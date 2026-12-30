@@ -30,14 +30,14 @@ type Order<D, E> = Packets<
 >;
 
 /// A scalar a data-memory tile converts to `Out`; converting to itself moves nothing.
-pub(crate) trait ConvertTo<Out: Scalar>: Scalar {
+pub(crate) trait CastTo<Out: Scalar>: Scalar {
     fn convert_to<Chips: M, K: M, S: M, E: M + 'static>(
         device: &mut Device,
         input: DmTensor<Self, Chips, K, S, E>,
     ) -> DmTensor<Out, Chips, K, S, E>;
 }
 
-impl<D: Scalar> ConvertTo<D> for D {
+impl<D: Scalar> CastTo<D> for D {
     fn convert_to<Chips: M, K: M, S: M, E: M + 'static>(
         _: &mut Device,
         input: DmTensor<D, Chips, K, S, E>,
@@ -46,26 +46,26 @@ impl<D: Scalar> ConvertTo<D> for D {
     }
 }
 
-impl ConvertTo<bf16> for f8e4m3 {
+impl CastTo<bf16> for f8e4m3 {
     fn convert_to<Chips: M, K: M, S: M, E: M + 'static>(
         device: &mut Device,
         input: DmTensor<f8e4m3, Chips, K, S, E>,
     ) -> DmTensor<bf16, Chips, K, S, E> {
-        convert(device, input)
+        cast_codes(device, input)
     }
 }
 
-impl ConvertTo<f8e4m3> for bf16 {
+impl CastTo<f8e4m3> for bf16 {
     fn convert_to<Chips: M, K: M, S: M, E: M + 'static>(
         device: &mut Device,
         input: DmTensor<bf16, Chips, K, S, E>,
     ) -> DmTensor<f8e4m3, Chips, K, S, E> {
-        convert(device, input)
+        cast_codes(device, input)
     }
 }
 
 /// Every element converted to `Out`, in the slices and order of the input.
-pub fn convert_rows<
+pub fn cast<
     In: CommitScalar<Lane = f32> + FetchCast<f32>,
     Out: CommitScalar<Lane = f32> + FetchCast<f32>,
     X: M,
@@ -88,7 +88,7 @@ pub fn convert_rows<
     unsafe { output.reshape() }
 }
 
-pub(crate) fn convert<In, Out, Chips: M, K: M, S: M, E: M + 'static>(
+pub(crate) fn cast_codes<In, Out, Chips: M, K: M, S: M, E: M + 'static>(
     device: &mut Device,
     input: DmTensor<In, Chips, K, S, E>,
 ) -> DmTensor<Out, Chips, K, S, E>

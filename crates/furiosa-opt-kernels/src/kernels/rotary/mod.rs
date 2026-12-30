@@ -2,7 +2,7 @@
 //! position.
 
 use crate::kernels::activation::elementwise::Flat;
-use crate::kernels::activation::elementwise::cast::ConvertTo;
+use crate::kernels::activation::elementwise::cast::CastTo;
 use crate::kernels::attention::full::heads::tiles;
 use crate::primitives::layout;
 use crate::primitives::layout::BroadcastClusters as Cluster;
@@ -300,7 +300,7 @@ pub mod group {
     }
 
     /// The live rows' rotations gathered by position into `coefficients`, a tile a wave.
-    pub(crate) fn gather<
+    pub(crate) fn embedding<
         Head: AxisName,
         Half: AxisName,
         All: AxisName,
@@ -541,7 +541,7 @@ pub(crate) fn rotate_rows<
     rotation: &Rotation<Rotated, Chip>,
 ) -> HbmTensor<Out, Chip, m![{ Heads }, Head]>
 where
-    bf16: ConvertTo<Out>,
+    bf16: CastTo<Out>,
 {
     const {
         assert!(
@@ -702,7 +702,7 @@ where
         m![Half, {Symbol<Row<Head>>} = (Rotated / 2)],
     > = unsafe { output.reshape() };
     let heads: HeadTile<Heads, Head, bf16, Chip> = heads.relabel();
-    let heads = <bf16 as ConvertTo<Out>>::convert_to(device, heads);
+    let heads = <bf16 as CastTo<Out>>::convert_to(device, heads);
     let mut heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Half, {Symbol<Row<Head>>}]> =
         heads.relabel();
     contramap::<_, { Transport::Tdma }, (), _>(
@@ -1406,14 +1406,14 @@ mod tests {
             let (nq, nk, rq, rk) = output;
             let interval = Live::<(), Count>::all()
                 .subrange(start.extent::<m![Count]>(), count.extent::<m![Count]>());
-            crate::kernels::attention::full::heads::normalize_live(
+            crate::kernels::attention::full::heads::rms_norm_live(
                 device,
                 interval.with(query),
                 nq,
                 &module.query.weight,
                 &module.query.epsilon,
             );
-            crate::kernels::attention::full::heads::normalize_live(
+            crate::kernels::attention::full::heads::rms_norm_live(
                 device,
                 interval.with(key),
                 nk,

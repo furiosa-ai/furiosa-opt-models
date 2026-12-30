@@ -17,7 +17,7 @@ type LandedTable<Width, Head, Chips> = DmTensor<
 >;
 
 /// The live query and key rows turned into `output`, each tile landing while the one before turns.
-pub(crate) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>(
+pub(crate) fn rotate_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>(
     device: &mut Device,
     (input, rotation): (
         Live<

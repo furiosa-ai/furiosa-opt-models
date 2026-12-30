@@ -1,5 +1,5 @@
 use super::*;
-use crate::kernels::embedding::gather::gather_prefix;
+use crate::kernels::embedding::gather::embedding_prefix;
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
 use crate::tensor::cache::Block;
 
@@ -51,7 +51,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Kv,
                 m![Round, Block % 4, KeyValue, KvHeads % ({ Local<KvHeads> }), Head],
                 Chips,
-            > = gather_prefix(&mut *context, prefix);
+            > = embedding_prefix(&mut *context, prefix);
             in_dm.relabel()
         };
         // Pair `pair`'s queries and lane limits into their halves of `lanes`: a column's two rows

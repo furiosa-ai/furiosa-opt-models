@@ -17,7 +17,7 @@ use std::ops::Range;
 ///
 /// The constructor checks the caller's declared initialized source intervals. Like [`Live`],
 /// this describes initialized storage, rather than inspecting its values. Intentional source
-/// padding inside a copied interval is preserved, including its exact BF16 bits. [`join_into`] initializes
+/// padding inside a copied interval is preserved, including its exact BF16 bits. [`cat_into`] initializes
 /// every gap inside the work prefix to positive zero; rows past work remain untouched.
 ///
 /// This is transfer geometry only. A model derives it from its request packing; it carries no
@@ -113,7 +113,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowLayout<R, T, A, V> {
         })
     }
 
-    /// All initialized destination rows, including gaps cleared by [`join_into`].
+    /// All initialized destination rows, including gaps cleared by [`cat_into`].
     pub fn work(&self) -> Live<(), R> {
         Live::all().subrange(0, self.work)
     }
@@ -260,7 +260,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
 }
 
 /// Packs three sources into `output` as `layout` places them, the gaps between them zero.
-pub fn join_into<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>(
+pub fn cat_into<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>(
     device: &mut Device,
     (first, second, third): (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
     output: &mut Rows<R, W, C>,
@@ -297,14 +297,14 @@ pub fn join_into<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName
     clear(device, output, d.start(), d.rows());
 }
 
-/// [`join_into`] new rows, which are written up to the layout's work.
-pub fn join_rows<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>(
+/// [`cat_into`] new rows, which are written up to the layout's work.
+pub fn cat_rows<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>(
     device: &mut Device,
     sources: (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
     layout: &RowLayout<R, A, B, D>,
 ) -> Live<Rows<R, W, C>, R> {
     let mut output = HbmTensor::new();
-    join_into(device, sources, &mut output, layout);
+    cat_into(device, sources, &mut output, layout);
     layout.work().with(output)
 }
 

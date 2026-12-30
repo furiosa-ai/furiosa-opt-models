@@ -156,7 +156,7 @@ where
 
 /// Rows each whole in a slice.
 #[inline]
-pub(crate) fn whole<const T: Tu, const EPSILON: usize, Width, X, C, S, Rows>(
+pub(crate) fn rms_norm_rows<const T: Tu, const EPSILON: usize, Width, X, C, S, Rows>(
     device: &mut Device,
     rows: &DmTensor<bf16, X, C, S, m![{ Rows }, Width]>,
     gain: &DmTensor<bf16, X, C, S, m![Width]>,

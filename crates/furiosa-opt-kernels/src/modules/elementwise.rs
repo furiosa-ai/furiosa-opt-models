@@ -1,8 +1,8 @@
 //! Elementwise layers: sums, products, scales, casts and ranges.
 
 use crate::Module;
-use crate::functional::elementwise::cast::ConvertTo;
-use crate::functional::elementwise::multiply::scale_elements;
+use crate::functional::elementwise::cast::CastTo;
+use crate::functional::elementwise::multiply::mul_scalar;
 use crate::functional::elementwise::{Rows, add, cast, clamp, multiply, rescale};
 use crate::functional::normalization::Spread;
 use crate::tensor::live::Live;
@@ -45,7 +45,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
         device: &mut Device,
         input: &(Rows<D, S, Chips>, Rows<D, S, Chips>),
     ) -> Self::Output {
-        add::add_pair(device, input)
+        add::add_window(device, input)
     }
 }
 
@@ -59,7 +59,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
         device: &mut Device,
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
-        add::add_elements(device, left, right)
+        add::add(device, left, right)
     }
 }
 
@@ -79,7 +79,7 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
             &'y Spread<Hidden, Rows, Chips>,
         ),
     ) -> Self::Output {
-        add::add_spread(device, lhs, rhs)
+        add::add_rows(device, lhs, rhs)
     }
 }
 
@@ -131,7 +131,7 @@ impl<In: Scalar, Out: Scalar, Width: AxisName, Rows: AxisName>
     }
 }
 
-impl<In: ConvertTo<Out>, Out: Scalar, Chips: M, K: M, S: M, E: M + 'static>
+impl<In: CastTo<Out>, Out: Scalar, Chips: M, K: M, S: M, E: M + 'static>
     Module<DmTensor<In, Chips, K, S, E>> for Convert<Out>
 {
     type Output = DmTensor<Out, Chips, K, S, E>;
@@ -154,7 +154,7 @@ impl<
     type Output = DmTensor<Out, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<In, X, C, S, E>) -> Self::Output {
-        cast::convert_rows::<In, Out, X, C, S, E>(device, input)
+        cast::cast::<In, Out, X, C, S, E>(device, input)
     }
 }
 
@@ -235,7 +235,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
         device: &mut Device,
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
-        multiply::multiply(device, left, right)
+        multiply::mul(device, left, right)
     }
 }
 
@@ -265,7 +265,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 's
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        scale_elements(device, input, &self.0)
+        mul_scalar(device, input, &self.0)
     }
 }
 
@@ -285,6 +285,6 @@ impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
             &'y Live<Spread<W, R, Chips>, R>,
         ),
     ) -> Self::Output {
-        multiply::multiply_rows(device, left, right)
+        multiply::mul_rows(device, left, right)
     }
 }

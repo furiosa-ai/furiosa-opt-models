@@ -478,7 +478,7 @@ where
 }
 
 /// `rows` projected by the dense `weight` plus `bias`, block by block, into the rows of `output`.
-pub(crate) fn project<I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T>(
+pub(crate) fn linear<I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T>(
     device: &mut Device,
     (weight, bias): (&HbmTensor<bf16, Chips, m![O, I]>, &Bias),
     rows: &S,
@@ -510,7 +510,7 @@ pub(crate) fn project<I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T>(
 
 /// `input` projected by a `weight` whose output columns are three equal parts, each part of a row
 /// into its own output; a pass that computes one part's columns stores them there directly.
-pub(crate) fn project_parts<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>(
+pub(crate) fn linear_parts<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>(
     device: &mut Device,
     weight: &HbmTensor<bf16, Chips, m![O, I]>,
     input: &HbmTensor<bf16, Chips, m![R, I]>,
@@ -549,7 +549,7 @@ pub(crate) fn project_parts<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: 
         part(device, 2, third);
     } else {
         let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
-        project(&mut *device, (weight, &()), input, &mut joint);
+        linear(&mut *device, (weight, &()), input, &mut joint);
         let parts = joint.view().relabel::<Chips, m![R, Parts, W]>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,

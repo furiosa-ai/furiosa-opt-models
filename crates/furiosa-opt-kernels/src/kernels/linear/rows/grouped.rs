@@ -97,7 +97,7 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
 }
 
 /// `rows` projected by the packed `weight`, block by block, into the rows of `output`.
-pub(crate) fn project<I, O, R, Chips, Out, SourceOrder, SinkOrder, S, T>(
+pub(crate) fn linear<I, O, R, Chips, Out, SourceOrder, SinkOrder, S, T>(
     device: &mut Device,
     weight: &Packed<'_, I, O, Chips>,
     rows: &S,

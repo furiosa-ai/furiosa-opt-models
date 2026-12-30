@@ -35,7 +35,7 @@ impl<Trips: AxisName, Heads: AxisName, Chips: M, const SCALE: usize>
             &Visible<Chips>,
         ),
     ) -> Self::Output {
-        one::attend_trips::<Trips, Chips, SCALE>(device, rows, visible)
+        one::scaled_dot_product_attention::<Trips, Chips, SCALE>(device, rows, visible)
     }
 }
 

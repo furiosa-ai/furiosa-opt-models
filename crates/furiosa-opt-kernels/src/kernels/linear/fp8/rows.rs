@@ -291,7 +291,7 @@ pub(crate) struct Landed<I: AxisName, O: AxisName> {
 }
 
 /// Each live row projected as it would be alone.
-pub(crate) fn project_live<I: AxisName, O: AxisName, R: AxisName>(
+pub(crate) fn linear<I: AxisName, O: AxisName, R: AxisName>(
     device: &mut Device,
     live: Live<(), R>,
     weight: &Weight<I, O>,
@@ -299,7 +299,7 @@ pub(crate) fn project_live<I: AxisName, O: AxisName, R: AxisName>(
 ) -> Rows<R, O> {
     let rows = Quantized::new(&mut *device, live, rows);
     let landed = land(&mut *device, weight);
-    let projected = project(&mut *device, live, weight, landed, &rows);
+    let projected = linear_staged(&mut *device, live, weight, landed, &rows);
     store(device, live, &projected)
 }
 
@@ -427,7 +427,7 @@ pub(crate) fn land<I: AxisName, O: AxisName>(
 
 /// The live rows through `weight`, whose first slab has landed.
 #[inline]
-pub(crate) fn project<I: AxisName, O: AxisName, R: AxisName>(
+pub(crate) fn linear_staged<I: AxisName, O: AxisName, R: AxisName>(
     device: &mut Device,
     live: Live<(), R>,
     weight: &Weight<I, O>,

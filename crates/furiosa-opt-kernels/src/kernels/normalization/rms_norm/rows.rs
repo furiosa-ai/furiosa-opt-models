@@ -2,7 +2,7 @@
 
 use super::SliceReduce;
 use super::gain::part_lanes;
-use super::kernel::{by_part, whole};
+use super::kernel::{by_part, rms_norm_rows};
 use furiosa_opt_std::prelude::*;
 
 /// `Rows` rows, a `Part` of each in a slice, and `Rows` rows whole.
@@ -12,7 +12,18 @@ pub(crate) type Wholes<X, C, S, Rows, Width> = DmTensor<bf16, X, C, S, m![{ Rows
 
 /// Each row over its root mean square, times `gain`, on `UNIT`: a `Part` of every row lies in each
 /// slice, with that part of the gain in as many clusters.
-pub(crate) fn norm_parts<const UNIT: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part, GC>(
+pub(crate) fn rms_norm_parts<
+    const UNIT: Tu,
+    const EPSILON: usize,
+    D,
+    Width,
+    X,
+    C,
+    S,
+    Rows,
+    Part,
+    GC,
+>(
     device: &mut Device,
     rows: &Parts<D, X, C, S, Rows, Width, Part>,
     gain: &DmTensor<bf16, X, GC, S, m![Width % ({ Part })]>,
@@ -40,7 +51,7 @@ where
 }
 
 /// [`norm_parts`] of rows that each lie whole in a slice, beside the whole gain.
-pub(crate) fn norm_rows<const UNIT: Tu, const EPSILON: usize, Width, X, C, S, Rows>(
+pub(crate) fn rms_norm<const UNIT: Tu, const EPSILON: usize, Width, X, C, S, Rows>(
     device: &mut Device,
     rows: &Wholes<X, C, S, Rows, Width>,
     gain: &DmTensor<bf16, X, C, S, m![Width]>,
@@ -53,5 +64,5 @@ where
     S: M,
     Rows: M + 'static,
 {
-    whole::<UNIT, EPSILON, _, _, _, _, _>(device, rows, gain)
+    rms_norm_rows::<UNIT, EPSILON, _, _, _, _, _>(device, rows, gain)
 }

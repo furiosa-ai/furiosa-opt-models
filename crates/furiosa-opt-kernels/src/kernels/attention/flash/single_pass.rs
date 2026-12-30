@@ -569,7 +569,7 @@ fn load_score<const T: Tu, Chips: M>(device: &mut Device, key: Key<Chips>) -> Sc
 }
 
 /// Bidirectional attention of the live query rows in one pass over the keys `visible` admits.
-pub(crate) fn single_pass<
+pub(crate) fn scaled_dot_product_attention<
     R: AxisName,
     Spans: AxisName,
     Pairs: AxisName,

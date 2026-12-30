@@ -1091,7 +1091,7 @@ pub(crate) fn land<In: AxisName, Out: AxisName>(
 
 /// The live rows of `staged` through `weight`, whose first slab has `landed`: each slab issues
 /// before the one before it contracts, so it arrives meanwhile.
-pub(crate) fn project_staged<In: AxisName, Out: AxisName, Rows: AxisName>(
+pub(crate) fn linear_staged<In: AxisName, Out: AxisName, Rows: AxisName>(
     device: &mut Device,
     live: Live<(), Rows>,
     weight: &impl Matrix<In = In, Out = Out>,
@@ -1118,7 +1118,7 @@ pub(crate) fn project_staged<In: AxisName, Out: AxisName, Rows: AxisName>(
 
 /// The live row groups of `input` through the contraction, `group(at)` the rows of group `at`:
 /// every row at once when all are live, else each live group in its lanes.
-pub(crate) fn project_groups<In, Out, Rows, V, U, W, Group>(
+pub(crate) fn linear_groups<In, Out, Rows, V, U, W, Group>(
     device: &mut Device,
     live: Live<PhantomData<Rows>, Rows>,
     input: V,
@@ -1155,7 +1155,7 @@ where
 /// stored, and the projected rows are written at their rows of the window, which starts with the
 /// live rows' first band. The live rows start at a band, and a band past them costs nothing, so a
 /// few live rows of a wide envelope cost one band.
-pub(crate) fn project_bands<In, Out, Rows, Window, S, O, W>(
+pub(crate) fn linear_bands<In, Out, Rows, Window, S, O, W>(
     device: &mut Device,
     live: Live<(), Rows>,
     input: &S,
@@ -1173,7 +1173,7 @@ pub(crate) fn project_bands<In, Out, Rows, Window, S, O, W>(
     let (first, bands) = live.groups::<Line>();
     for band in 0..bands {
         let rows = live.subrange(band * BAND, BAND).rows();
-        let projected = project_groups(
+        let projected = linear_groups(
             &mut *device,
             Live::<(), Line>::all().subrange(0, rows).with(PhantomData),
             input.band(first + band),
@@ -1189,7 +1189,7 @@ pub(crate) fn project_bands<In, Out, Rows, Window, S, O, W>(
 
 /// Every row of an HBM envelope into `output` as unrounded FP32 sums: each weight tile `tile(at)`
 /// loads once, and every band of rows is written beside it.
-pub(crate) fn project_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName>(
+pub(crate) fn linear_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName>(
     device: &mut Device,
     input: &HbmTensor<bf16, Chips, m![Rows, In]>,
     output: &mut HbmTensor<f32, Chips, m![Rows, Out]>,

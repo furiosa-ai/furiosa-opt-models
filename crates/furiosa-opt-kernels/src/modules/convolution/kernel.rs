@@ -11,7 +11,7 @@ use crate::functional::convolution::image::Image;
 use crate::functional::convolution::tiling::Strategy;
 use crate::functional::convolution::{
     Band, Bias, Coefficients, Double, DownBand, Half, Lag, Lane, Pixels, Produced, Spatial,
-    Temporal, Term, convolve,
+    Temporal, Term, conv1d,
 };
 use crate::tensor::memory;
 use crate::tensor::memory::Transfer;
@@ -54,7 +54,7 @@ where
             ));
             assert!(Tap::SIZE % 2 == 1 && (Tap::SIZE - 1) * DILATION / 2 <= LEAD);
         };
-        let output = convolve(
+        let output = conv1d(
             &mut *device,
             input,
             DILATION,
@@ -79,7 +79,7 @@ where
         device: &mut Device,
         (input, _): (&'x Frames<bf16, C, S::Twice, X>, PhantomData<S>),
     ) -> Self::Output {
-        convolution::downsample(device, input, self.weight.borrow())
+        convolution::interpolate_down(device, input, self.weight.borrow())
     }
 }
 
@@ -91,7 +91,7 @@ where
     type Output = HbmTensor<f32, X, m![Stereo, { Symbol<S> }]>;
 
     fn forward(&self, device: &mut Device, input: &'x Frames<bf16, C, S, X>) -> Self::Output {
-        convolution::band(device, input, self.weight.tensor())
+        convolution::conv1d_banded(device, input, self.weight.tensor())
     }
 }
 

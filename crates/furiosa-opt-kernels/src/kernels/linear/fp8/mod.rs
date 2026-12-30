@@ -2,7 +2,7 @@
 
 use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Reduced, Slices};
-use crate::kernels::activation::elementwise::cast::convert;
+use crate::kernels::activation::elementwise::cast::cast_codes;
 use crate::kernels::scalar;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
@@ -37,7 +37,7 @@ pub(crate) mod descale;
 pub(crate) mod rows;
 
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.
-pub fn row<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>(
+pub fn linear<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>(
     device: &mut Device,
     input: HbmTensorView<'_, bf16, Chips, m![I]>,
     weight: &HbmTensor<f8e4m3, Chips, m![Out, I]>,
@@ -60,7 +60,7 @@ where
             (),
             _,
         >(device, &output);
-        let output = convert(device, wide);
+        let output = cast_codes(device, wide);
         contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &output)
     }
 }

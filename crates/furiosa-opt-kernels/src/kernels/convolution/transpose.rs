@@ -70,7 +70,12 @@ pub type UpBand<X = Chip> = HbmTensor<bf16, X, m![Quad, Phase, Half, Split, Term
 
 /// `u[c, 2t + p] = sum_m w_p[m] x[c, clamp(t + m - 5)]`, then its Q10.21 fixed-point copy, for
 /// every row of each block; `input` repeats its edge samples over its padding rows.
-pub(crate) fn upsample<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Window, X: M>(
+pub(crate) fn interpolate_up<
+    D: MaterializableScalar + FetchCast<bf16>,
+    C: AxisName,
+    S: Window,
+    X: M,
+>(
     device: &mut Device,
     input: &Frames<D, C, S, X>,
     weight: &UpBand<X>,

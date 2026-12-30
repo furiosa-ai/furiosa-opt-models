@@ -166,7 +166,7 @@ type Lanes<D, In, Out, Tap, S> = m![{ Within<D, In, Out, Tap, S> } / 8];
 
 /// `y[c, t] = sum_k f[k] x[c, clamp(2t + k - 5)]` for every row of each block, the result in the
 /// output span `S`; `input` repeats its edge samples over its padding rows.
-pub(crate) fn downsample<C: AxisName, S: Doubled, X: M>(
+pub(crate) fn interpolate_down<C: AxisName, S: Doubled, X: M>(
     device: &mut Device,
     input: &Frames<bf16, C, S::Twice, X>,
     weight: &DownBand<X>,
@@ -234,7 +234,7 @@ pub(crate) fn downsample<C: AxisName, S: Doubled, X: M>(
 
 /// `y[t] = sum_k sum_c w[k, c] x[c, t + k - 3]` for seven taps, the input channels into one;
 /// `input` holds zeros in its padding rows.
-pub(crate) fn band<C: AxisName, S: Window, X: M>(
+pub(crate) fn conv1d_banded<C: AxisName, S: Window, X: M>(
     device: &mut Device,
     input: &Frames<bf16, C, S, X>,
     weight: &HbmTensor<bf16, X, m![Lane, Term, Lag, C]>,
@@ -303,7 +303,7 @@ pub(crate) fn band<C: AxisName, S: Window, X: M>(
 
 /// `y[t] = b + sum_k W_k x[t + k * dilation - pad]` in FP32, `pad = (taps - 1) * dilation / 2`,
 /// over zero-padded `input`; the result's padding rows are left unwritten.
-pub(crate) fn convolve<
+pub(crate) fn conv1d<
     D: MaterializableScalar + FetchCast<bf16>,
     In: AxisName,
     Out: AxisName,
@@ -652,7 +652,7 @@ pub(crate) mod tests {
         }
     }
     mod narrow {
-        use super::super::convolve;
+        use super::super::conv1d;
         use super::*;
         use crate::tests::DEVICE;
         type Rows = Span<4000, 16, 3990>;
@@ -665,7 +665,7 @@ pub(crate) mod tests {
             weight: &HbmTensor<bf16, Chip, m![Out, Tap, In]>,
             bias: &HbmTensor<f32, Chip, m![Out]>,
         ) -> Frames<f32, Out, Rows> {
-            let mut output = convolve(&mut *device, input, 5, weight, bias);
+            let mut output = conv1d(&mut *device, input, 5, weight, bias);
             frames::Zero::fill(&mut *device, &mut output, 4000);
             output
         }
@@ -691,7 +691,7 @@ pub(crate) mod tests {
     }
 
     mod split {
-        use super::super::convolve;
+        use super::super::conv1d;
         use super::*;
         use crate::tests::DEVICE;
         type Rows = Span<1040, 8, 1035>;
@@ -704,7 +704,7 @@ pub(crate) mod tests {
             weight: &HbmTensor<bf16, Chip, m![Out, Tap, In]>,
             bias: &HbmTensor<f32, Chip, m![Out]>,
         ) -> Frames<f32, Out, Rows> {
-            let mut output = convolve(&mut *device, input, 5, weight, bias);
+            let mut output = conv1d(&mut *device, input, 5, weight, bias);
             frames::Zero::fill(&mut *device, &mut output, 1035);
             output
         }
@@ -731,7 +731,7 @@ pub(crate) mod tests {
     }
 
     mod wide {
-        use super::super::convolve;
+        use super::super::conv1d;
         use super::*;
         use crate::tests::DEVICE;
         type Rows = Span<208, 8, 207>;
@@ -744,7 +744,7 @@ pub(crate) mod tests {
             weight: &HbmTensor<bf16, Chip, m![Out, Tap, In]>,
             bias: &HbmTensor<f32, Chip, m![Out]>,
         ) -> Frames<f32, Out, Rows> {
-            convolve(device, input, 1, weight, bias)
+            conv1d(device, input, 1, weight, bias)
         }
 
         #[device(chip = 1)]
@@ -754,7 +754,7 @@ pub(crate) mod tests {
             weight: &HbmTensor<bf16, Chip, m![Out, Tap, In]>,
             bias: &HbmTensor<f32, Chip, m![Out]>,
         ) -> Frames<f32, Out, Rows> {
-            convolve(device, input, 1, weight, bias)
+            conv1d(device, input, 1, weight, bias)
         }
 
         /// 1024 input channels in 64 parts and 2560 outputs in four blocks of two slabs, every row

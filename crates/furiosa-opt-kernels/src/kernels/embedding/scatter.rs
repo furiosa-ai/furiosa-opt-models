@@ -95,7 +95,7 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
     Rows<'a, Reach, Heads, Head, R, Chips>
 {
     /// Copies the `T` rows from `row` and writes each to its slot; `N` is `T`'s size.
-    fn store<T: AxisName, const N: usize, const P: usize>(
+    fn scatter<T: AxisName, const N: usize, const P: usize>(
         &mut self,
         device: &mut Device,
         row: usize,
@@ -382,7 +382,7 @@ fn span_rows<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
 }
 
 /// The rows of `input` stored contiguously in HBM.
-pub fn store_spread<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
+pub fn scatter_spread<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
     device: &mut Device,
     input: &Spread<Width, Rows, Chips>,
 ) -> HiddenRows<Chips, Width, Rows> {
@@ -394,7 +394,7 @@ pub fn store_spread<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
 
 /// Only the live rows: every row in one transfer when all are live, else each whole packet in
 /// one, then each row of a partial last packet alone; a later row of the output is left unwritten.
-pub fn store_live<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
+pub fn scatter_live<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
     device: &mut Device,
     (input, live): (&Spread<Width, Rows, Chips>, Live<(), Rows>),
     output: &mut HiddenRows<Chips, Width, Rows>,
@@ -451,7 +451,7 @@ pub fn store<D: MaterializableScalar, Chips: M, E: M>(
 }
 
 /// Copy a checked initialized prefix into equal-capacity storage, leaving its suffix untouched.
-pub fn store_prefix<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>(
+pub fn scatter_prefix<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>(
     device: &mut Device,
     input: &Live<&HbmTensor<D, C, m![R, W]>, R, B>,
     output: &mut HbmTensor<D, C, m![R, W]>,
@@ -473,7 +473,7 @@ pub fn store_prefix<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: 
 }
 
 /// Tile `at` of an envelope's rows, `N` rows a tile, into storage its caller owns.
-pub fn store_tile<
+pub fn slice_scatter<
     D: MaterializableScalar,
     R: AxisName,
     S: AxisName,
@@ -500,7 +500,7 @@ pub fn store_tile<
 }
 
 /// Each row's token.
-pub fn store_chosen<R: AxisName, Chips: M + 'static>(
+pub fn scatter_chosen<R: AxisName, Chips: M + 'static>(
     device: &mut Device,
     tokens: &Selected<R, Chips>,
 ) -> HbmTensor<i32, Chips, m![R]> {
@@ -508,7 +508,7 @@ pub fn store_chosen<R: AxisName, Chips: M + 'static>(
 }
 
 /// Tile `at` of a launch's tokens, `R` rows a tile, where its rows sit among the launch's.
-pub fn store_chosen_at<R: AxisName, Capacity: AxisName, Chips: M + 'static>(
+pub fn slice_scatter_chosen<R: AxisName, Capacity: AxisName, Chips: M + 'static>(
     device: &mut Device,
     tokens: &Selected<R, Chips>,
     (launch, at): (&mut HbmTensor<i32, Chips, m![Capacity]>, usize),
@@ -644,34 +644,37 @@ pub(crate) fn scatter_rows<
     };
     let (start, live) = (rows.rows.start(), rows.rows.rows());
     for tile in 0..live / LONG {
-        rows.store::<live::Rows<LONG>, LONG, { per_slice(LONG) }>(device, start + tile * LONG);
+        rows.scatter::<live::Rows<LONG>, LONG, { per_slice(LONG) }>(device, start + tile * LONG);
     }
     let first = start + live / LONG * LONG;
     for tile in 0..live % LONG / MEDIUM {
-        rows.store::<live::Rows<MEDIUM>, MEDIUM, { per_slice(MEDIUM) }>(
+        rows.scatter::<live::Rows<MEDIUM>, MEDIUM, { per_slice(MEDIUM) }>(
             device,
             first + tile * MEDIUM,
         );
     }
     let first = start + live / MEDIUM * MEDIUM;
     for tile in 0..live % MEDIUM / SHORT {
-        rows.store::<live::Rows<SHORT>, SHORT, { per_slice(SHORT) }>(device, first + tile * SHORT);
+        rows.scatter::<live::Rows<SHORT>, SHORT, { per_slice(SHORT) }>(
+            device,
+            first + tile * SHORT,
+        );
     }
     let first = start + live / SHORT * SHORT;
     for packet in 0..live % SHORT / PACKET {
-        rows.store::<live::Rows<PACKET>, PACKET, { per_slice(PACKET) }>(
+        rows.scatter::<live::Rows<PACKET>, PACKET, { per_slice(PACKET) }>(
             device,
             first + packet * PACKET,
         );
     }
     let first = start + live / PACKET * PACKET;
     for row in 0..live % PACKET {
-        rows.store::<Single, 1, { per_slice(1) }>(device, first + row);
+        rows.scatter::<Single, 1, { per_slice(1) }>(device, first + row);
     }
 }
 
 /// `rows` written over the `N` rows of `stream` from row `AT`.
-pub fn append_registers<W: AxisName, R: AxisName, const AT: usize, const N: usize, Chips: M>(
+pub fn slice_scatter_rows<W: AxisName, R: AxisName, const AT: usize, const N: usize, Chips: M>(
     device: &mut Device,
     mut stream: HbmTensor<f32, Chips, m![R, W]>,
     rows: &HbmTensor<f32, Chips, m![{ Symbol<Run<N>> }, W]>,

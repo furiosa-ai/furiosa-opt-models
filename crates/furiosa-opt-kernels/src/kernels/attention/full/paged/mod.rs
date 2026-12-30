@@ -213,7 +213,7 @@ pub struct Cache<'a, Heads: AxisName, Head: AxisName, Reach: AxisName, Cap: Axis
 
 /// Every live row attends its visible keys into `attended`, items over the pool, chunks also over
 /// their retained keys and values; `boundary` runs once the last history is in flight.
-pub(crate) fn attend_retained<
+pub(crate) fn scaled_dot_product_attention_retained<
     Reach: AxisName,
     Sequences: AxisName,
     Heads: AxisName,
@@ -263,7 +263,7 @@ pub(crate) fn attend_retained<
 
 /// The heads of each live row of `R`, as the catalog's projection leaves them, attend as items over
 /// the pool the layer's cache stage wrote them to.
-pub(crate) fn attend_items<
+pub(crate) fn scaled_dot_product_attention<
     R: AxisName,
     Sequences: AxisName,
     Heads: AxisName,

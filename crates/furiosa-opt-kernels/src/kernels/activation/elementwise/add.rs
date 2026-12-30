@@ -43,11 +43,11 @@ pub fn add_views<Chips: M, Cluster: M, Slice: M, E: M + 'static>(
     left: DmTensorView<'_, f32, Chips, Cluster, Slice, E>,
     right: DmTensorView<'_, f32, Chips, Cluster, Slice, E>,
 ) -> DmTensor<f32, Chips, Cluster, Slice, E> {
-    add::<{ Tu::Main }, _, _, _, _, _>(device, left, right)
+    add_tile::<{ Tu::Main }, _, _, _, _, _>(device, left, right)
 }
 
 /// One ordinary pointwise window from each operand, preserving the HBM mapper's rounding.
-pub(crate) fn add_pair<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
+pub(crate) fn add_window<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
     device: &mut Device,
     (left, right): &(Rows<D, S, Chips>, Rows<D, S, Chips>),
 ) -> Rows<D, S, Chips> {
@@ -65,7 +65,7 @@ pub(crate) fn add_pair<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'sta
 
 // --8<-- [start:add]
 /// HBM inputs and output retain their element type and physical layout.
-pub fn add_elements<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
+pub fn add<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
     device: &mut Device,
     left: &HbmTensor<D, Chips, S>,
     right: &HbmTensor<D, Chips, S>,
@@ -74,7 +74,7 @@ pub fn add_elements<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static
 }
 
 /// DM rows accumulate in f32 and round the result to bf16.
-pub fn add_spread<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
+pub fn add_rows<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
     device: &mut Device,
     lhs: &Spread<Hidden, Rows, Chips>,
     rhs: &Spread<Hidden, Rows, Chips>,
@@ -96,7 +96,7 @@ pub fn add_spread<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
 
 /// `x + gate * branch` per row of an FP32 residual and a BF16 branch, FP32 inside and out, a tile
 /// at a time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
-pub fn add_gated<W: AxisName, R: AxisName, Chips: M>(
+pub fn addcmul<W: AxisName, R: AxisName, Chips: M>(
     device: &mut Device,
     input: &HbmTensor<f32, Chips, m![R, W]>,
     branch: &HbmTensor<bf16, Chips, m![R, W]>,
@@ -214,7 +214,7 @@ pub(crate) fn zero<
 
 /// `left + right` on `UNIT` in any common layout: FP32 inside, rounded once, both terms streamed
 /// from data memory.
-pub(crate) fn add<
+pub(crate) fn add_tile<
     const UNIT: Tu,
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,

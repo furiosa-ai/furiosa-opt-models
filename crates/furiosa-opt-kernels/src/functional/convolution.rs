@@ -4,7 +4,7 @@ pub use crate::kernels::convolution::{
     Band, Bias, Coefficients, Double, DownBand, Half, Lag, Lane, Pixels, Produced, Reach, Spatial,
     Split, Temporal, Term,
 };
-pub(crate) use crate::kernels::convolution::{band, convolve, downsample};
+pub(crate) use crate::kernels::convolution::{conv1d, conv1d_banded, interpolate_down};
 
 pub mod frames {
     pub use crate::kernels::convolution::frames::{
@@ -21,7 +21,7 @@ pub mod image {
 }
 
 pub(crate) mod residual {
-    pub(crate) use crate::kernels::convolution::residual::{mean, sum_blocks};
+    pub(crate) use crate::kernels::convolution::residual::{add_scaled, mean};
 }
 
 pub(crate) mod tiling {
@@ -32,5 +32,7 @@ pub mod transpose {
     pub use crate::kernels::convolution::transpose::{
         Bias, Coefficients, Half, Phased, Quad, Three, UpBand,
     };
-    pub(crate) use crate::kernels::convolution::transpose::{INTEGER, Upsampled, unfold, upsample};
+    pub(crate) use crate::kernels::convolution::transpose::{
+        INTEGER, Upsampled, interpolate_up, unfold,
+    };
 }

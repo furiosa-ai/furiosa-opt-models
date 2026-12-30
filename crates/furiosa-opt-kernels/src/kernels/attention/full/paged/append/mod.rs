@@ -446,7 +446,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                 &key,
                 scores.view_mut(),
             );
-            let (probabilities, lse) = panel::normalize(context, scores.view());
+            let (probabilities, lse) = panel::softmax(context, scores.view());
             let value = fresh::load_values::<KvHeads, Groups, Head, _>(
                 context,
                 Cache::rows(input.value, input.start + j * 128),
@@ -1190,7 +1190,7 @@ fn fold_history<
             let mut scores = Scores::<KvHeads, Groups>::new();
             fresh::fresh_scores(context, input.attention, query, &key, scores.view_mut());
             let scores = history::mask_scores(context, &scores, &mask);
-            let (probabilities, lse) = panel::normalize(context, scores.view());
+            let (probabilities, lse) = panel::softmax(context, scores.view());
             let partial = panel::weight(context, probabilities.view(), &value);
             state::merge(
                 context,

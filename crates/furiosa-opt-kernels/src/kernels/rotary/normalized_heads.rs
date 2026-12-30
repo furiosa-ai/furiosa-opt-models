@@ -34,12 +34,7 @@ pub(crate) type Table<R, Head, Chips> = (
 );
 
 /// Rotate one panel of already normalized heads without round-tripping through HBM.
-pub(crate) fn rotate_normalized_heads<
-    Head: AxisName,
-    Chips: M + 'static,
-    N: AxisName,
-    R: AxisName,
->(
+pub(crate) fn rotate_normalized<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>(
     device: &mut Device,
     input: &NormalizedHeads<N, R, Head, Chips>,
     rotation: &Rotation<Head, Chips, R>,
@@ -126,7 +121,7 @@ pub(crate) fn rotate_normalized_heads<
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::kernels::normalization::panels::row_heads;
+    use crate::kernels::normalization::panels::apply_norm_heads;
     use crate::modules::normalization::UnitRmsNorm;
     use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
@@ -143,8 +138,9 @@ mod tests {
         norm: &Norm,
         rotation: &Rotation<Head, Chip, Panel>,
     ) -> HbmTensor<bf16, Chip, m![Panel, Heads, Head]> {
-        let normalized = row_heads(device, |device, rows| norm.forward(device, rows), input, 0);
-        rotate_normalized_heads(device, &normalized, rotation)
+        let normalized =
+            apply_norm_heads(device, |device, rows| norm.forward(device, rows), input, 0);
+        rotate_normalized(device, &normalized, rotation)
     }
 
     #[tokio::test(flavor = "current_thread")]

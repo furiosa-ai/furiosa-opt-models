@@ -20,7 +20,7 @@ use crate::kernels::activation::swiglu::swiglu;
 use crate::kernels::attention::full::head::Scale;
 use crate::kernels::attention::full::paged;
 use crate::kernels::linear::fp8;
-use crate::kernels::normalization::norm_parts;
+use crate::kernels::normalization::rms_norm_parts;
 use crate::models::decoder::launch::{
     ClQ, HeadGainDm, HeadNorm, HiddenHbm, Launch, LayerWork, SCALE, normalize,
 };
@@ -623,7 +623,7 @@ pub(in crate::models::decoder) fn forward<
                 contramap::<NormGain<C, R>, { Transport::Tdma }, (), _>(device, this.norms()[0]);
             let (gain_q, gain_k) = head_gains(device, norms, l);
             let rows =
-                norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
             spread =
                 contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (spread, t, &rows));
             let query =
@@ -691,8 +691,9 @@ pub(in crate::models::decoder) fn forward<
             };
 
             // # Gated feed-forward, an output tile at a time
-            let rows =
-                norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &middle, &gain);
+            let rows = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                device, &middle, &gain,
+            );
             spread =
                 contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (spread, t, &rows));
             let rows =
@@ -787,7 +788,7 @@ pub(in crate::models::decoder) fn forward<
                 contramap::<NormGain<C, R>, { Transport::Tdma }, (), _>(device, this.norms()[0]);
             let (gain_q, gain_k) = head_gains(device, norms, l);
             let rows =
-                norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
             spread =
                 contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (spread, t, &rows));
             let query =
@@ -855,8 +856,9 @@ pub(in crate::models::decoder) fn forward<
             };
 
             // # Gated feed-forward, an output tile at a time
-            let rows =
-                norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &middle, &gain);
+            let rows = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                device, &middle, &gain,
+            );
             spread =
                 contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (spread, t, &rows));
             let rows =
@@ -945,7 +947,8 @@ pub(in crate::models::decoder) fn forward<
             let x = contramap::<Act<C, Wide<C>>, { Transport::Tdma }, (), _>(device, (&input, t));
             let x: Residual<C, Wide<C>> = Convert::<f32>::new().forward(device, &x);
             x_hbm = contramap::<ResidualHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
-            let x = norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+            let x =
+                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
             spread = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (spread, t, &x));
         }
         let mut ahead = first.heads(device);
@@ -1074,8 +1077,9 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     (middle, t, &m),
                 );
-                let m =
-                    norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &gain);
+                let m = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                    device, &m, &gain,
+                );
                 spread =
                     contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (spread, t, &m));
             }
@@ -1100,7 +1104,8 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 (middle, last_rows, &m),
             );
-            let m = norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &gain);
+            let m =
+                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &gain);
             spread = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (spread, last_rows, &m),
@@ -1309,7 +1314,7 @@ pub(in crate::models::decoder) fn forward<
                 register = contramap::<DownTrf<C, Wide<C>>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &rows,
                 );
-                let normed = norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                let normed = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
                     device, &sum, &gain,
                 );
                 x_hbm = contramap::<ResidualHbm<C>, { Transport::Tdma }, (), _>(
@@ -1347,8 +1352,9 @@ pub(in crate::models::decoder) fn forward<
                 );
                 add_held(device, &residual, &added)
             };
-            let normed =
-                norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &sum, &gain);
+            let normed = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                device, &sum, &gain,
+            );
             x_hbm = contramap::<ResidualHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (x_hbm, last_rows, &sum),

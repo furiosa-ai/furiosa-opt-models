@@ -15,7 +15,7 @@ use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry;
 use crate::functional::attention::gqa::Cache;
 use crate::functional::linear::affine::Columns;
-use crate::functional::normalization::{Blocked, Offset, Part, norm_parts};
+use crate::functional::normalization::{Blocked, Offset, Part, rms_norm_parts};
 use crate::functional::rotary::group;
 use crate::functional::rotary::group::{InputHalf, OutputHalf, TableIn};
 use crate::functional::{embedding, rotary};
@@ -646,7 +646,7 @@ fn normalize_to_blocked<const C: Config, const EPSILON: usize>(
     let mut out: HbmTensor<bf16, Chip, Blocked<Hidden<C>, Capacity>> = HbmTensor::new();
     for tile in 0..live.count::<RowTile>() {
         let x = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, (rows, tile));
-        let y = norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+        let y = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
         let mut parts = PartsDm::<C>::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (y.view(), parts.view_mut()));
         let dst = out

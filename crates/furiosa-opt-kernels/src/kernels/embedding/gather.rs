@@ -110,7 +110,7 @@ pub struct Prefix<Read, Sparse: M, Lengths> {
 pub(crate) type Span = live::Rows<512>;
 
 /// The rows of `input` at `offsets`, in the order of the offsets.
-pub fn gather_storage<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>(
+pub fn embedding_list<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>(
     device: &mut Device,
     input: &RowStorage<W, D, Chips>,
     offsets: &HbmTensor<i32, Chips, m![R]>,
@@ -147,7 +147,7 @@ pub fn gather_storage<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: 
 }
 
 /// Rows of a dense table, the table's rows any mapping before its features.
-pub fn gather<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>(
+pub fn embedding<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, m![{ R }, W]>,
     offsets: &HbmTensor<i32, Chips, m![C]>,
@@ -186,7 +186,7 @@ pub fn gather<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M 
 }
 
 /// The blocks the read's indices name, laid out as its output.
-pub fn gather_heads<
+pub fn embedding_heads<
     Heads: AxisName,
     Head: AxisName,
     C: M,
@@ -209,8 +209,8 @@ pub fn gather_heads<
     )
 }
 
-/// As [`gather_heads`], only up to each prefix length; what lies past it is unspecified.
-pub fn gather_prefix<
+/// As [`embedding_heads`], only up to each prefix length; what lies past it is unspecified.
+pub fn embedding_prefix<
     Heads: AxisName,
     Head: AxisName,
     C: M,
@@ -241,8 +241,8 @@ pub fn gather_prefix<
     )
 }
 
-/// As [`gather_prefix`], the lengths read from scratchpad memory.
-pub fn gather_scratch<
+/// As [`embedding_prefix`], the lengths read from scratchpad memory.
+pub fn embedding_scratch<
     Heads: AxisName,
     Head: AxisName,
     C: M,
@@ -281,7 +281,7 @@ pub fn gather_scratch<
 
 /// Tile `index` of `R` rows of the `rows` of `tile`, counted from its first row, among a launch's
 /// `hidden` rows, each at its blocked byte offset, in the feature slices a head reads.
-pub fn gather_tile<Hidden: AxisName, Capacity: AxisName, R: AxisName>(
+pub fn embedding_tile<Hidden: AxisName, Capacity: AxisName, R: AxisName>(
     device: &mut Device,
     hidden: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
     rows: &HbmTensor<i32, Chip, m![Capacity]>,
@@ -303,7 +303,7 @@ pub fn gather_tile<Hidden: AxisName, Capacity: AxisName, R: AxisName>(
 }
 
 /// The span `tile` of the same rows, gathered a wave of 128 at a time.
-pub fn gather_span<Hidden: AxisName, Capacity: AxisName>(
+pub fn embedding_span<Hidden: AxisName, Capacity: AxisName>(
     device: &mut Device,
     hidden: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
     rows: &HbmTensor<i32, Chip, m![Capacity]>,
@@ -314,7 +314,7 @@ pub fn gather_span<Hidden: AxisName, Capacity: AxisName>(
     let mut span: Spread<Hidden, Span> = DmTensor::new();
     let (_, waves) = tile.groups::<Wave>();
     for wave in 0..waves {
-        let gathered = gather_tile::<_, _, Wave>(&mut *device, hidden, rows, tile, wave);
+        let gathered = embedding_tile::<_, _, Wave>(&mut *device, hidden, rows, tile, wave);
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (

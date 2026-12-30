@@ -5,7 +5,7 @@
 
 use super::shared::{self, ValueChannels};
 pub use super::shared::{
-    LOWEST, add_products, keep_product, load_peaks, mass, normalize_coded, regroup_rows,
+    LOWEST, add_products, divide_coded, keep_product, load_peaks, mass, regroup_rows,
 };
 use super::{BlockTable, HeadSpill, Reach};
 

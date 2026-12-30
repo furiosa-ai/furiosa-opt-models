@@ -134,7 +134,7 @@ where
         device: &mut Device,
         input: HbmTensorView<'_, bf16, Chips, m![I]>,
     ) -> Self::Output {
-        fp8::row(
+        fp8::linear(
             device,
             input,
             self.weight.borrow(),
@@ -200,7 +200,7 @@ impl<I: AxisName, O: AxisName, Chips: M + 'static> Module<HbmTensorView<'_, bf16
         device: &mut Device,
         input: HbmTensorView<'_, bf16, Chips, m![I]>,
     ) -> Self::Output {
-        block::row(device, input, &self.codes, &self.scales)
+        block::linear(device, input, &self.codes, &self.scales)
     }
 }
 
@@ -252,7 +252,7 @@ where
     type Output = Vector<O>;
 
     fn forward(&self, device: &mut Device, input: &Vector<I>) -> Self::Output {
-        nvfp4::row(device, input, self)
+        nvfp4::linear(device, input, self)
     }
 }
 
@@ -274,7 +274,7 @@ where
         device: &mut Device,
         (live, input): (Live<(), R>, &Rows<R, I>),
     ) -> Self::Output {
-        rows::rows(device, live, input, self)
+        rows::linear(device, live, input, self)
     }
 }
 

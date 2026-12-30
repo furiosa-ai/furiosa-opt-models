@@ -2,7 +2,7 @@
 
 use super::live::{Projection, Slab};
 use super::{B, Load, Nr, Offset, Result, Rows, Store};
-use crate::kernels::activation::swiglu::product_dm;
+use crate::kernels::activation::swiglu::swiglu_tile;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
@@ -45,7 +45,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
                     gate,
                 );
                 <() as Offset<I, O, R, Chips>>::contract(device, (up_weights, &()), register, up);
-                product_dm::<O, _, _, _, _, Time<I, O, R>>(device, (gate, up), product);
+                swiglu_tile::<O, _, _, _, _, Time<I, O, R>>(device, (gate, up), product);
             },
         );
     }
@@ -57,7 +57,7 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::kernels::normalization::EPSILON;
-    use crate::kernels::normalization::panels::normalize;
+    use crate::kernels::normalization::panels::apply_norm;
     use crate::modules::normalization::UnitRmsNorm;
     use crate::tensor::Parameter;
     use crate::tensor::scalar::Value;
@@ -85,14 +85,14 @@ mod tests {
             assert!(Passes::<Expansion, Width, Tile>::SIZE > 1);
         }
         let work = Live::<(), Capacity, Tile>::read_blocks(count);
-        let normalized = normalize(
+        let normalized = apply_norm(
             device,
             |device, rows| norm.forward(device, rows),
             rows,
             &work,
         );
         let product = super::super::panels::swiglu(device, gate, up, &normalized, &work);
-        super::super::panels::linear_from(device, down, &product, &work)
+        super::super::panels::linear(device, down, &product, &work)
     }
 
     fn dense<I: AxisName, O: AxisName>(seed: usize) -> Vec<bf16> {

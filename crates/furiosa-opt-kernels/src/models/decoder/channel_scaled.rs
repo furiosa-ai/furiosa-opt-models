@@ -14,11 +14,11 @@
 //!   [`wave`] half of a full launch, four tiles that stay in their registers.
 
 use crate::Module;
-use crate::kernels::activation::elementwise::add::add;
+use crate::kernels::activation::elementwise::add::add_tile;
 use crate::kernels::activation::swiglu::swiglu;
 use crate::kernels::attention::full::paged;
 use crate::kernels::linear::fp8::descale::{descale, descale_part};
-use crate::kernels::normalization::{norm_parts, norm_rows};
+use crate::kernels::normalization::{rms_norm, rms_norm_parts};
 use crate::kernels::quantization::{encode, magnitude, magnitude_of_parts, quantize, scale_amax};
 use crate::kernels::rotary::rotate;
 use crate::models::decoder::launch::{
@@ -1084,7 +1084,8 @@ pub(in crate::models::decoder) fn forward<
             let w_v =
                 contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.value, l));
 
-            let x = norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+            let x =
+                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
             let x: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
             // One row group spreads quicker by DMA, which moves a flit of it at a time.
             let codes =
@@ -1189,7 +1190,8 @@ pub(in crate::models::decoder) fn forward<
                 Contract::<OutHidden<C, R>>::new(),
                 (&rows, &by, &w_o, &out),
             );
-            let residual = add::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), o.view());
+            let residual =
+                add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), o.view());
 
             // # Gated feed-forward
             let m = contramap::<HiddenRows<C, R>, { Transport::Tdma }, (), _>(device, &residual);
@@ -1201,8 +1203,9 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 (&stack.mlp.down_proj, l),
             );
-            let m =
-                norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &mlp_gain);
+            let m = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                device, &m, &mlp_gain,
+            );
             let m: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &m.codes,
@@ -1291,10 +1294,10 @@ pub(in crate::models::decoder) fn forward<
             );
             let peer =
                 contramap::<DownPart<C, R>, { Transport::Tdma }, ClusterSwap, _>(device, &part);
-            let down = add::<{ Tu::Main }, _, _, _, _, _>(device, part.view(), peer.view());
+            let down = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, part.view(), peer.view());
             let down: DownFull<C, R> = joined::<Intermediate<C>, _, _, _, _, _>(down);
             let down = contramap::<OutHidden<C, R>, { Transport::Tdma }, (), _>(device, &down);
-            let x = add::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), down.view());
+            let x = add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), down.view());
             x_hbm = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
         }
         x_hbm
@@ -1332,7 +1335,8 @@ pub(in crate::models::decoder) fn forward<
             let w_v =
                 contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.value, l));
 
-            let x = norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+            let x =
+                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
             let x: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
             // More row groups than one spread quicker around the switch than by DMA.
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
@@ -1436,7 +1440,8 @@ pub(in crate::models::decoder) fn forward<
                 Contract::<OutHidden<C, R>>::new(),
                 (&rows, &by, &w_o, &out),
             );
-            let residual = add::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), o.view());
+            let residual =
+                add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), o.view());
 
             // # Gated feed-forward
             let m = contramap::<HiddenRows<C, R>, { Transport::Tdma }, (), _>(device, &residual);
@@ -1448,8 +1453,9 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 (&stack.mlp.down_proj, l),
             );
-            let m =
-                norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &mlp_gain);
+            let m = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                device, &m, &mlp_gain,
+            );
             let m: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &m.codes,
@@ -1538,10 +1544,10 @@ pub(in crate::models::decoder) fn forward<
             );
             let peer =
                 contramap::<DownPart<C, R>, { Transport::Tdma }, ClusterSwap, _>(device, &part);
-            let down = add::<{ Tu::Main }, _, _, _, _, _>(device, part.view(), peer.view());
+            let down = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, part.view(), peer.view());
             let down: DownFull<C, R> = joined::<Intermediate<C>, _, _, _, _, _>(down);
             let down = contramap::<OutHidden<C, R>, { Transport::Tdma }, (), _>(device, &down);
-            let x = add::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), down.view());
+            let x = add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), down.view());
             x_hbm = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
         }
         x_hbm
@@ -1579,7 +1585,8 @@ pub(in crate::models::decoder) fn forward<
             let w_v =
                 contramap::<KvWeightDm<C>, { Transport::Tdma }, (), _>(device, (&weights.value, l));
 
-            let x = norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+            let x =
+                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
             let x: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
             // More row groups than one spread quicker around the switch than by DMA.
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
@@ -1683,7 +1690,8 @@ pub(in crate::models::decoder) fn forward<
                 Contract::<OutHidden<C, R>>::new(),
                 (&rows, &by, &w_o, &out),
             );
-            let residual = add::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), o.view());
+            let residual =
+                add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), o.view());
 
             // # Gated feed-forward
             let m = contramap::<HiddenRows<C, R>, { Transport::Tdma }, (), _>(device, &residual);
@@ -1695,8 +1703,9 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 (&stack.mlp.down_proj, l),
             );
-            let m =
-                norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &mlp_gain);
+            let m = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                device, &m, &mlp_gain,
+            );
             let m: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &m.codes,
@@ -1785,10 +1794,10 @@ pub(in crate::models::decoder) fn forward<
             );
             let peer =
                 contramap::<DownPart<C, R>, { Transport::Tdma }, ClusterSwap, _>(device, &part);
-            let down = add::<{ Tu::Main }, _, _, _, _, _>(device, part.view(), peer.view());
+            let down = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, part.view(), peer.view());
             let down: DownFull<C, R> = joined::<Intermediate<C>, _, _, _, _, _>(down);
             let down = contramap::<OutHidden<C, R>, { Transport::Tdma }, (), _>(device, &down);
-            let x = add::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), down.view());
+            let x = add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), down.view());
             x_hbm = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
         }
         x_hbm
@@ -1819,7 +1828,8 @@ pub(in crate::models::decoder) fn forward<
             );
             let (q_gain, k_gain): (QNorm<C>, KNorm<C>) = head_gains(device, norms, l);
 
-            let x = norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+            let x =
+                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
             let x: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
             let codes = contramap::<HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &x.codes);
             let w_o = contramap::<OWeightDm<C>, { Transport::Tdma }, (), _>(
@@ -1907,11 +1917,13 @@ pub(in crate::models::decoder) fn forward<
                 Contract::<OutHidden<C, R>>::new(),
                 (&rows, &by, &w_o, &out),
             );
-            let residual = add::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), o.view());
+            let residual =
+                add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), o.view());
 
             // # Gated feed-forward
             let m = contramap::<HiddenRows<C>, { Transport::Tdma }, (), _>(device, &residual);
-            let m = norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &gain);
+            let m =
+                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &gain);
             let m: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
             let codes = contramap::<HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &m.codes);
             let w_up = contramap::<InterWeightDm<C>, { Transport::Tdma }, (), _>(
@@ -2032,7 +2044,7 @@ pub(in crate::models::decoder) fn forward<
                 Contract::<OutHidden<C, R>>::new(),
                 (&rows, &by, &w_down, &out),
             );
-            let x = add::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), down.view());
+            let x = add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, residual.view(), down.view());
             x_hbm = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
         }
         x_hbm
@@ -2099,8 +2111,9 @@ pub(in crate::models::decoder) fn forward<
             let (q_gain, k_gain): (pair::QNorm<C>, pair::KNorm<C>) = head_gains(device, norms, l);
             let prepare = |device: &mut Device, t: usize| {
                 let x = contramap::<HiddenRows<C>, { Transport::Tdma }, (), _>(device, (&x_hbm, t));
-                let x =
-                    norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+                let x = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                    device, &x, &gain,
+                );
                 let x: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
                 let codes =
                     contramap::<pair::HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &x.codes);
@@ -2162,8 +2175,9 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     &scales_next,
                 );
-                let x =
-                    norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+                let x = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                    device, &x, &gain,
+                );
                 let x: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
                 codes_next =
                     contramap::<pair::HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &x.codes);
@@ -2335,7 +2349,8 @@ pub(in crate::models::decoder) fn forward<
                 codes_next = contramap::<pair::AttendedRoute<C>, { Transport::Tdma }, (), _>(
                     device, &a.codes,
                 );
-                let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), o.view());
+                let sum =
+                    add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), o.view());
                 middle = contramap::<pair::MiddleHbm<C>, { Transport::Tdma }, (), _>(
                     device,
                     (middle, t, &sum),
@@ -2352,8 +2367,9 @@ pub(in crate::models::decoder) fn forward<
             let residual_last =
                 contramap::<pair::OutHidden<C>, { Transport::Tdma }, (), _>(device, (&x_hbm, last));
             let prepare = |device: &mut Device, m: &HiddenRows<C>| {
-                let m =
-                    norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, m, &gain);
+                let m = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                    device, m, &gain,
+                );
                 let m: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
                 let codes =
                     contramap::<HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &m.codes);
@@ -2385,7 +2401,8 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 &scales_next,
             );
-            let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual_before.view(), o.view());
+            let sum =
+                add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual_before.view(), o.view());
             middle = contramap::<pair::MiddleHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (middle, before, &sum),
@@ -2410,7 +2427,8 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 &inter_scales,
             );
-            let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual_last.view(), o.view());
+            let sum =
+                add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual_last.view(), o.view());
             let middle = contramap::<pair::MiddleHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (middle, last, &sum),
@@ -2441,8 +2459,9 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     &inter_codes_next,
                 );
-                let m =
-                    norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &gain);
+                let m = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
+                    device, &m, &gain,
+                );
                 let out = contramap::<InterOutFactors<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &w_up,
                 );
@@ -2581,7 +2600,8 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     &down_codes_next,
                 );
-                let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), down.view());
+                let sum =
+                    add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), down.view());
                 x_hbm =
                     contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &sum));
                 down_codes_next = contramap::<DownRows<C>, { Transport::Tdma }, (), _>(
@@ -2634,8 +2654,11 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 &down_codes_next,
             );
-            let sum =
-                add::<{ Tu::Main }, _, _, _, _, _>(device, residual_before.view(), down.view());
+            let sum = add_tile::<{ Tu::Main }, _, _, _, _, _>(
+                device,
+                residual_before.view(),
+                down.view(),
+            );
             x_hbm = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (x_hbm, before, &sum),
@@ -2649,7 +2672,8 @@ pub(in crate::models::decoder) fn forward<
                 Contract::<OutHidden<C, R>>::new(),
                 (&rows, &by, &w_down, &out),
             );
-            let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual_last.view(), down.view());
+            let sum =
+                add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual_last.view(), down.view());
             x_hbm =
                 contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, last, &sum));
         }
@@ -2750,7 +2774,8 @@ pub(in crate::models::decoder) fn forward<
                 (&stack.input_layernorm.weight.tensor, 0),
             );
             let query = query_half(device, 0, 0);
-            let x = norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+            let x =
+                rms_norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
             let codes = coded(device, WaveCodes::new(), 0, &x);
             let staged = stage(device, staged, &codes, 0);
             (codes, staged, query)
@@ -2871,8 +2896,9 @@ pub(in crate::models::decoder) fn forward<
                     Contract::<QSums<C>, { Transport::Switch(Tu::Main) }>::new(),
                     (&rows, &w_low),
                 );
-                let x =
-                    norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+                let x = rms_norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(
+                    device, &x, &gain,
+                );
                 let q_high = contract(
                     device,
                     Contract::<QSums<C>, { Transport::Switch(Tu::Main) }>::new(),
@@ -3023,7 +3049,8 @@ pub(in crate::models::decoder) fn forward<
                 codes_next = contramap::<pair::AttendedRoute<C>, { Transport::Tdma }, (), _>(
                     device, &a.codes,
                 );
-                let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), o.view());
+                let sum =
+                    add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), o.view());
                 middle = contramap::<pair::MiddleHbm<C>, { Transport::Tdma }, (), _>(
                     device,
                     (middle, t, &sum),
@@ -3042,7 +3069,8 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 waves.tile::<m![Wave], 1, MiddleWave<C>>(0),
             );
-            let m = norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &gain);
+            let m =
+                rms_norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &gain);
             let wave_codes = coded(device, WaveCodes::new(), 0, &m);
             // A new buffer: attention takes the pages of the one its heads read.
             let staged = stage(device, Staged::unwritten(), &wave_codes, 0);
@@ -3066,7 +3094,8 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 &scales_next,
             );
-            let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual_before.view(), o.view());
+            let sum =
+                add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual_before.view(), o.view());
             middle = contramap::<pair::MiddleHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (middle, BEFORE, &sum),
@@ -3080,7 +3109,8 @@ pub(in crate::models::decoder) fn forward<
                 Contract::<pair::OutHidden<C>>::new(),
                 (&rows_last, &by, &w_o, &out),
             );
-            let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual_last.view(), o.view());
+            let sum =
+                add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual_last.view(), o.view());
             let middle = contramap::<pair::MiddleHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (middle, LAST, &sum),
@@ -3185,8 +3215,9 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     waves.tile::<m![Wave], 1, MiddleWave<C>>(1),
                 );
-                let x =
-                    norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+                let x = rms_norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(
+                    device, &x, &gain,
+                );
                 let codes = coded(device, codes, 1, &x);
                 let staged = stage(device, staged, &codes, 1);
                 let next = contract(
@@ -3311,7 +3342,8 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     &codes_next,
                 );
-                let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), down.view());
+                let sum =
+                    add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), down.view());
                 x_hbm =
                     contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &sum));
                 codes_next = contramap::<DownRows<C>, { Transport::Tdma }, (), _>(
@@ -3343,8 +3375,9 @@ pub(in crate::models::decoder) fn forward<
                     (&stack.input_layernorm.weight.tensor, l + 1),
                 );
                 let query = query_half(device, l + 1, 0);
-                let x =
-                    norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+                let x = rms_norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(
+                    device, &x, &gain,
+                );
                 let codes = coded(device, WaveCodes::new(), 0, &x);
                 let staged = stage(device, staged, &codes, 0);
                 (codes, staged, query)
@@ -3361,8 +3394,11 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 &codes_next,
             );
-            let sum =
-                add::<{ Tu::Main }, _, _, _, _, _>(device, residual_before.view(), down.view());
+            let sum = add_tile::<{ Tu::Main }, _, _, _, _, _>(
+                device,
+                residual_before.view(),
+                down.view(),
+            );
             x_hbm = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (x_hbm, BEFORE, &sum),
@@ -3375,7 +3411,8 @@ pub(in crate::models::decoder) fn forward<
                 Contract::<OutHidden<C, R>>::new(),
                 (&rows, &by, &w_down, &out),
             );
-            let sum = add::<{ Tu::Main }, _, _, _, _, _>(device, residual_last.view(), down.view());
+            let sum =
+                add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual_last.view(), down.view());
             x_hbm =
                 contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, LAST, &sum));
         }
@@ -3415,7 +3452,7 @@ fn normalize_aside<S: M, Rows: M + 'static, const EPSILON: usize>(
     gain: &Option<HeadGainDm<S>>,
 ) -> DmTensor<bf16, Chip, ClQ, S, m![{ Rows }, Head]> {
     match gain {
-        Some(gain) => norm_rows::<{ Tu::Sub }, EPSILON, _, _, _, _, _>(device, &rows, gain),
+        Some(gain) => rms_norm::<{ Tu::Sub }, EPSILON, _, _, _, _, _>(device, &rows, gain),
         None => rows,
     }
 }

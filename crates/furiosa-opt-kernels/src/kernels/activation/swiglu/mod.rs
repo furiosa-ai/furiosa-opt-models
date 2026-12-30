@@ -63,7 +63,7 @@ impl<E: M + 'static> AxisName for Run<E> {
     const SIZE: usize = if E::SIZE.is_multiple_of(64) { 64 } else { 8 };
 }
 
-pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M>(
+pub(crate) fn silu_tile<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M>(
     device: &mut Device,
     gate: &DmTensor<bf16, Chips, Cluster, Slice, E>,
 ) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
@@ -76,7 +76,7 @@ pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M
     )
 }
 
-pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M>(
+pub(crate) fn swiglu_tile<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M>(
     device: &mut Device,
     (gate, up): (
         &DmTensor<bf16, Chips, Cluster, Slice, E>,
@@ -84,7 +84,7 @@ pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time
     ),
     output: &mut DmTensor<bf16, Chips, Cluster, Slice, E>,
 ) {
-    let active = silu_dm::<O, Chips, Cluster, Slice, E, Time>(device, gate);
+    let active = silu_tile::<O, Chips, Cluster, Slice, E, Time>(device, gate);
     let up = contramap::<
         VrfTensor<f32, Chips, Cluster, Slice, E>,
         { Transport::Direct(Tu::Sub) },

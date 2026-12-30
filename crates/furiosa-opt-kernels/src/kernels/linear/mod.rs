@@ -4,7 +4,7 @@ use crate::primitives::layout::Lanes;
 pub use affine::Bias;
 pub(crate) use decode::Matrix;
 use furiosa_opt_std::prelude::*;
-pub(crate) use rows::project_parts;
+pub(crate) use rows::linear_parts;
 
 pub mod affine;
 pub mod argmax;

@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::collective;
 use crate::functional::collective::gather::{
-    Fresh, InTiles, Pieces, Tile, Tiled, Whole, gather_tiles,
+    Fresh, InTiles, Pieces, Tile, Tiled, Whole, all_gather_tiles,
 };
 use crate::functional::collective::packed::{Hidden, Partial};
 use crate::functional::collective::{ChipMap, OutputScalar, Part, Rows, gather, packed};
@@ -58,7 +58,7 @@ impl<D: MaterializableScalar, V: AxisName, const N: usize>
         device: &mut Device,
         input: HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
     ) -> Self::Output {
-        gather::gather_parts(device, input)
+        gather::all_gather_parts(device, input)
     }
 }
 
@@ -68,7 +68,7 @@ impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
     type Output = Rows<D, N, Pieces<S, N>, W>;
 
     fn forward(&self, device: &mut Device, input: &'x Rows<D, N, S, W>) -> Self::Output {
-        gather::gather_rows(device, input)
+        gather::all_gather_rows(device, input)
     }
 }
 
@@ -83,7 +83,7 @@ where
     type Output = Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>;
 
     fn forward(&self, device: &mut Device, input: &'x Rows<D, N, S, W>) -> Self::Output {
-        gather_tiles(device, input, Live::all())
+        all_gather_tiles(device, input, Live::all())
     }
 }
 
@@ -105,7 +105,7 @@ where
         device: &mut Device,
         input: &'x Live<&Rows<D, N, S, W>, S, B>,
     ) -> Self::Output {
-        input.with(gather_tiles(device, input.value(), input.interval()))
+        input.with(all_gather_tiles(device, input.value(), input.interval()))
     }
 }
 

@@ -660,7 +660,7 @@ pub(crate) mod one {
 
     /// softmax(scale * QKᵀ)V of every head over the visible keys, `SCALE` the bits of the FP32
     /// scale: each trip of eight heads is a unit of one span, whose last-span step is its sweep.
-    pub(crate) fn attend_trips<Trips: AxisName, Chips: M, const SCALE: usize>(
+    pub(crate) fn scaled_dot_product_attention<Trips: AxisName, Chips: M, const SCALE: usize>(
         device: &mut Device,
         (query, key, value): (
             TokensView<'_, Trips, Chips>,

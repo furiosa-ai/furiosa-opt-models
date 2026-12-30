@@ -47,7 +47,7 @@ where
             &mut Rows<Reach, Heads, Groups, Head>,
         ),
     ) {
-        paged::attend_retained(
+        paged::scaled_dot_product_attention_retained(
             device,
             query,
             history,
@@ -132,7 +132,7 @@ impl<
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
         ),
     ) -> Self::Output {
-        paged::attend_items(device, query, pool, work, self.scale.into())
+        paged::scaled_dot_product_attention(device, query, pool, work, self.scale.into())
     }
 }
 

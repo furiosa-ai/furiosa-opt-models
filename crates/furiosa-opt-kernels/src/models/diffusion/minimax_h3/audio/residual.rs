@@ -52,7 +52,7 @@ impl<C: AxisName, S: Window, X: M> Module<((&Blocked<f32, C, S, X>, &Blocked<f32
         device: &mut Device,
         ((x, y), scale): ((&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>), f32),
     ) -> Self::Output {
-        residual::sum_blocks(device, x, y, scale)
+        residual::add_scaled(device, x, y, scale)
     }
 }
 

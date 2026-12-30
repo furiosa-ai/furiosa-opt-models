@@ -75,7 +75,7 @@ where
     type Output = DmTensor<D, DX, DC, DS, DE>;
 
     fn forward(&self, device: &mut Device, input: DmTensor<D, SX, SC, SS, SE>) -> Self::Output {
-        shape::reshape_on_chip::<D, SX, SC, SS, SE, DX, DC, DS, DE>(device, input)
+        shape::reshape_tile::<D, SX, SC, SS, SE, DX, DC, DS, DE>(device, input)
     }
 }
 

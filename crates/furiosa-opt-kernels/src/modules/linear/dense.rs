@@ -112,7 +112,7 @@ where
             &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
         ),
     ) {
-        rows::project(device, (self.tensor(), &()), input, output);
+        rows::linear(device, (self.tensor(), &()), input, output);
     }
 }
 
@@ -197,6 +197,6 @@ where
             &'o mut HbmTensor<f32, Chips, m![Rows, Out]>,
         ),
     ) {
-        kernel::project_sums(device, input, output, self.tensor())
+        kernel::linear_sums(device, input, output, self.tensor())
     }
 }

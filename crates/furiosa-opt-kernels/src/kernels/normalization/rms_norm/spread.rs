@@ -153,7 +153,7 @@ where
 
 /// `input * gain / sqrt(mean(input²) + epsilon)` per row with FP32 statistics and one BF16
 /// rounding; epsilon joins the whole row's mean square once, as a device operand.
-pub(in super::super) fn normalize<Width: AxisName, Rows: AxisName, Chips: M, Gain>(
+pub(in super::super) fn rms_norm_spread<Width: AxisName, Rows: AxisName, Chips: M, Gain>(
     device: &mut Device,
     input: &Spread<Width, Rows, Chips>,
     epsilon: &HbmTensor<f32, Chips, m![1 # 8]>,

@@ -62,7 +62,7 @@ pub struct Context<'a, D: Scalar, In: AxisName, Rows: AxisName> {
 
 /// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
 /// is not empty, in FP32; columns past the weight rows are left as they were.
-pub fn columns<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>(
+pub fn linear<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>(
     device: &mut Device,
     input: &HbmTensor<X, m![1], m![Rows, In]>,
     output: &mut HbmTensor<f32, m![1], m![Rows, Columns]>,

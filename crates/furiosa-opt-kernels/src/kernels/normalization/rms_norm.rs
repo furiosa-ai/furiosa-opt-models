@@ -2,8 +2,8 @@
 
 pub(crate) use crate::primitives::reduce::SliceReduce;
 pub(crate) use gain::Learned;
-pub(crate) use rows::{norm_parts, norm_rows};
-pub(super) use spread::{Features, normalize};
+pub(crate) use rows::{rms_norm, rms_norm_parts};
+pub(super) use spread::{Features, rms_norm_spread};
 
 mod gain;
 pub(crate) mod kernel;

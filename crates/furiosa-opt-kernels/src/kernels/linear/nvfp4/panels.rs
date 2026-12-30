@@ -502,12 +502,7 @@ fn place<'o, I: AxisName, O: AxisName, R: AxisName, Runs: M + Count, Own: M>(
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-pub(crate) fn forward<
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    const Q: quantization::Quantization,
->(
+pub(crate) fn linear<I: AxisName, O: AxisName, R: AxisName, const Q: quantization::Quantization>(
     device: &mut Device,
     weight: &Weight<I, O, Q, InputScales>,
     (live, rows): (Live<(), R>, &Rows<R, I>),

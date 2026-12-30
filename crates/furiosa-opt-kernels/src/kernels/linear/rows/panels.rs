@@ -166,7 +166,7 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Stor
 }
 
 /// The live rows, each its heads in order, through `weight`.
-pub(crate) fn project_heads<I, O, Heads, Head, R, T, C>(
+pub(crate) fn linear_heads<I, O, Heads, Head, R, T, C>(
     device: &mut Device,
     input: &Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
     weight: &HbmTensor<bf16, C, m![O, I]>,
@@ -184,7 +184,7 @@ where
     // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
     let flat: PromptRows<R, I, C> =
         unsafe { input.value().view().relabel::<C, m![R, I]>().alias() };
-    input.with(linear_from::<I, O, R, T, C, _>(
+    input.with(linear::<I, O, R, T, C, _>(
         device,
         weight,
         &Input(&flat, PhantomData::<T>),
@@ -192,7 +192,7 @@ where
     ))
 }
 
-pub(crate) fn blocked<I, O, H, R, T, C, X>(
+pub(crate) fn linear_blocked<I, O, H, R, T, C, X>(
     device: &mut Device,
     weight: &HbmTensor<bf16, C, m![O, I]>,
     input: &X,
@@ -212,7 +212,7 @@ where
     output
 }
 
-pub(crate) fn linear_from<
+pub(crate) fn linear<
     I: AxisName,
     O: AxisName,
     R: AxisName,

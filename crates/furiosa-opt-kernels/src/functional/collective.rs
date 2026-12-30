@@ -7,7 +7,7 @@ pub(crate) use crate::kernels::collective::{
 
 pub mod gather {
     pub(crate) use crate::kernels::collective::gather::{
-        Fresh, gather_parts, gather_rows, gather_tiles,
+        Fresh, all_gather_parts, all_gather_rows, all_gather_tiles,
     };
     pub use crate::kernels::collective::gather::{InTiles, Pieces, Tile, Tiled, Whole};
 }

@@ -20,7 +20,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Module<&Spread<Width, 
     type Output = HiddenRows<Chips, Width, Rows>;
 
     fn forward(&self, device: &mut Device, input: &Spread<Width, Rows, Chips>) -> Self::Output {
-        scatter::store_spread(device, input)
+        scatter::scatter_spread(device, input)
     }
 }
 
@@ -40,7 +40,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
             &mut HiddenRows<Chips, Width, Rows>,
         ),
     ) {
-        scatter::store_live(device, rows, output)
+        scatter::scatter_live(device, rows, output)
     }
 }
 
@@ -105,7 +105,7 @@ impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>
             &mut HbmTensor<D, C, m![R, W]>,
         ),
     ) {
-        scatter::store_prefix(device, input, output)
+        scatter::scatter_prefix(device, input, output)
     }
 }
 
@@ -125,7 +125,7 @@ impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, Chips: M
             (&mut HbmTensor<D, Chips, m![R, S]>, usize),
         ),
     ) {
-        scatter::store_tile(device, tile, target)
+        scatter::slice_scatter(device, tile, target)
     }
 }
 
@@ -133,7 +133,7 @@ impl<R: AxisName, Chips: M + 'static> Module<&Selected<R, Chips>> for Store {
     type Output = HbmTensor<i32, Chips, m![R]>;
 
     fn forward(&self, device: &mut Device, tokens: &Selected<R, Chips>) -> Self::Output {
-        scatter::store_chosen(device, tokens)
+        scatter::scatter_chosen(device, tokens)
     }
 }
 
@@ -153,7 +153,7 @@ impl<R: AxisName, Capacity: AxisName, Chips: M + 'static>
             (&mut HbmTensor<i32, Chips, m![Capacity]>, usize),
         ),
     ) {
-        scatter::store_chosen_at(device, tokens, target)
+        scatter::slice_scatter_chosen(device, tokens, target)
     }
 }
 

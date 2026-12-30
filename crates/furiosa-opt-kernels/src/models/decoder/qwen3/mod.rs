@@ -13,9 +13,9 @@ use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::full::head::Scale;
 use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry::scale;
-use crate::functional::elementwise::add::add;
+use crate::functional::elementwise::add::add_tile;
 use crate::functional::linear::fp8;
-use crate::functional::normalization::norm_parts;
+use crate::functional::normalization::rms_norm_parts;
 use crate::models::decoder;
 use crate::models::decoder::launch::{self, ActInDm, Flow, HiddenHbm, NormGainDm, Reads, RowTile};
 use crate::models::decoder::{
@@ -405,7 +405,8 @@ where
         for at in 0..live.count::<RowTile>() {
             let tile = live.tile::<RowTile>(at);
             let rows = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, (&hidden, at));
-            let rows = norm_parts::<{ Tu::Main }, E, _, _, _, _, _, _, _, _>(device, &rows, &gain);
+            let rows =
+                rms_norm_parts::<{ Tu::Main }, E, _, _, _, _, _, _, _, _>(device, &rows, &gain);
             normalized = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (normalized, at, &rows),
@@ -476,9 +477,9 @@ where
             let projected = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, &projected);
             let rows = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, (&hidden, at));
             let residual =
-                add::<{ Tu::Main }, _, _, _, _, _>(device, rows.view(), projected.view());
+                add_tile::<{ Tu::Main }, _, _, _, _, _>(device, rows.view(), projected.view());
             let rows =
-                norm_parts::<{ Tu::Main }, E, _, _, _, _, _, _, _, _>(device, &residual, &gain);
+                rms_norm_parts::<{ Tu::Main }, E, _, _, _, _, _, _, _, _>(device, &residual, &gain);
             normalized = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (normalized, at, &rows),
@@ -495,7 +496,7 @@ where
             Affine::new(&down.affine.weight, ()).forward(&mut *device, (own, &product, &mut fed));
             let fed = adapters.down.add(device, own, &product, tile.start(), fed);
             let fed = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, &fed);
-            let rows = add::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), fed.view());
+            let rows = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), fed.view());
             hidden =
                 contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (hidden, at, &rows));
         }

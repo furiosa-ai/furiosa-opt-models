@@ -66,7 +66,7 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
             &mut HbmTensor<bf16, Chips, m![R, Width]>,
         ),
     ) -> Live<(), R> {
-        ahead::write_live(device, (input, rotation), output)
+        ahead::rotate_live(device, (input, rotation), output)
     }
 }
 

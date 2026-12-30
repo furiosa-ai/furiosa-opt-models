@@ -53,7 +53,7 @@ pub struct Tiled<X, R, const P: usize, const T: usize, const K: usize, const HEA
 );
 
 /// Each chip's part of the vector `V`, joined into `V` on every chip.
-pub(crate) fn gather_parts<D: MaterializableScalar, V: AxisName, const N: usize>(
+pub(crate) fn all_gather_parts<D: MaterializableScalar, V: AxisName, const N: usize>(
     device: &mut Device,
     input: HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
 ) -> HbmTensor<D, ChipMap<N>, m![V]> {
@@ -98,7 +98,7 @@ pub(crate) fn gather_parts<D: MaterializableScalar, V: AxisName, const N: usize>
 }
 
 /// Each chip's `S` rows, stacked into the rows of all chips on every chip.
-pub(crate) fn gather_rows<D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>(
+pub(crate) fn all_gather_rows<D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>(
     device: &mut Device,
     input: &Rows<D, N, S, W>,
 ) -> Rows<D, N, Pieces<S, N>, W> {
@@ -109,7 +109,7 @@ pub(crate) fn gather_rows<D: MaterializableScalar, S: AxisName, W: AxisName, con
 }
 
 /// The interval's rows of every chip, gathered in `K` tiles: `HEAD` rows, then `T` rows each.
-pub(crate) fn gather_tiles<
+pub(crate) fn all_gather_tiles<
     const N: usize,
     const T: usize,
     const K: usize,

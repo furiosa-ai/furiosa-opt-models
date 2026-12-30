@@ -54,7 +54,7 @@ pub(crate) struct Launch<'a, Hidden: AxisName, Capacity: AxisName, Chips: M + 's
 
 /// The rows at byte `offsets`, a gather a feature tile: each gather reads its tile's view of
 /// the table at the rows' own offsets.
-pub(crate) fn gather_tiles<
+pub(crate) fn embedding_tiles<
     Vocabulary: AxisName,
     Hidden: AxisName,
     Chips: M + 'static,
@@ -105,7 +105,7 @@ pub(crate) fn gather_tiles<
 }
 
 /// Select one embedding row by its byte offset.
-pub fn gather_at<Vocabulary: AxisName, Hidden: AxisName, Chips: M>(
+pub fn embedding_at<Vocabulary: AxisName, Hidden: AxisName, Chips: M>(
     device: &mut Device,
     offset: &Offset<Chips>,
     weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
@@ -120,18 +120,18 @@ pub fn gather_at<Vocabulary: AxisName, Hidden: AxisName, Chips: M>(
 }
 
 /// The rows of `weight` at each token ID, in the slices a decoder's first layer reads.
-pub fn gather_ids<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
+pub fn embedding<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
     device: &mut Device,
     ids: &HbmTensor<i32, Chips, Packets<Rows>>,
     weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
 ) -> Vectors<Hidden, Rows, Chips> {
     let offsets = table::byte_offsets::<bf16, m![Hidden], m![Rows], Rows, _>(&mut *device, ids);
-    gather_tiles(device, &offsets, weight)
+    embedding_tiles(device, &offsets, weight)
 }
 
 /// The live rows' features: whole spans of whole rows, then blocks of feature tiles, then a last
 /// short gather, at the lengths of the specialized embedding gathers.
-pub(crate) fn gather_launch<
+pub(crate) fn embedding_live<
     Vocabulary: AxisName,
     Hidden: AxisName,
     Capacity: AxisName,
@@ -229,7 +229,7 @@ pub(crate) fn gather_launch<
         let offset = unsafe { offset.alias::<Chips, m![Capacity % Block]>() };
         // SAFETY: packet groups reinterpret the same indices without changing their order.
         let offset = unsafe { offset.reshape::<Chips, Packets<Block>>() };
-        let embedded = gather_tiles::<Vocabulary, _, _, Block, _>(&mut *device, &offset, weight);
+        let embedded = embedding_tiles::<Vocabulary, _, _, Block, _>(&mut *device, &offset, weight);
         let mut rows: DmTensor<
             bf16,
             Chips,
@@ -264,7 +264,7 @@ pub(crate) fn gather_launch<
         let offset = unsafe { offset.alias::<Chips, m![Capacity % Rest]>() };
         // SAFETY: one packet group reinterprets the same indices in order.
         let offset = unsafe { offset.reshape::<Chips, Packets<Rest>>() };
-        let embedded = gather_tiles::<Vocabulary, _, _, Rest, _>(&mut *device, &offset, weight);
+        let embedded = embedding_tiles::<Vocabulary, _, _, Rest, _>(&mut *device, &offset, weight);
         let mut rows: DmTensor<
             bf16,
             Chips,

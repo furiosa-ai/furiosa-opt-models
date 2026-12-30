@@ -35,7 +35,7 @@ fn widened<Width: AxisName, X: M>(
 
 /// `bf16(n * (1 + scale) + shift)` of each row, `n` the row over its RMS times `weight`, rounded to
 /// BF16; `EPSILON` holds the FP32 epsilon's bits.
-pub(crate) fn modulated_norm<R: AxisName, Width: AxisName, const EPSILON: usize, X: M>(
+pub(crate) fn rms_norm<R: AxisName, Width: AxisName, const EPSILON: usize, X: M>(
     device: &mut Device,
     input: &Rows<R, Width, X>,
     (shift, scale): &Shift<Width, X>,

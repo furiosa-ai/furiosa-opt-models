@@ -29,7 +29,7 @@ impl Temperature {
 }
 
 /// Elementwise product of two tensors of one shape.
-pub fn multiply<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
+pub fn mul<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
     device: &mut Device,
     left: &HbmTensor<D, Chips, S>,
     right: &HbmTensor<D, Chips, S>,
@@ -38,7 +38,7 @@ pub fn multiply<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Ch
 }
 
 /// Every element multiplied by the one factor.
-pub(crate) fn scale_elements<
+pub(crate) fn mul_scalar<
     F: M,
     Chips: M + 'static,
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
@@ -85,7 +85,7 @@ pub(crate) fn scale_elements<
 
 /// The FP32 elementwise product of one launch's rows in feature slices, rounded once to BF16, both
 /// factors streamed interleaved so no row count fills the registers; it keeps their live rows.
-pub fn multiply_rows<W: AxisName, R: AxisName, Chips: M + 'static>(
+pub fn mul_rows<W: AxisName, R: AxisName, Chips: M + 'static>(
     device: &mut Device,
     left: &Live<Spread<W, R, Chips>, R>,
     right: &Live<Spread<W, R, Chips>, R>,

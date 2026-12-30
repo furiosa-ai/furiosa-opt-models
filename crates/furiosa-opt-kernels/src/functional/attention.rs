@@ -10,16 +10,18 @@ pub mod flash {
     };
 
     pub(crate) mod one {
-        pub(crate) use crate::kernels::attention::flash::one::attend_trips;
+        pub(crate) use crate::kernels::attention::flash::one::scaled_dot_product_attention;
     }
 
     pub(crate) mod single_pass {
-        pub(crate) use crate::kernels::attention::flash::single_pass::{Visibility, single_pass};
+        pub(crate) use crate::kernels::attention::flash::single_pass::{
+            Visibility, scaled_dot_product_attention,
+        };
     }
 }
 
 pub mod full {
-    pub use crate::kernels::attention::full::{Joint, project_joint};
+    pub use crate::kernels::attention::full::{Joint, linear_joint};
     pub(crate) use crate::kernels::attention::full::{Text, copy_tokens};
 
     pub mod head {
@@ -28,11 +30,11 @@ pub mod full {
     }
 
     pub(crate) mod heads {
-        pub(crate) use crate::kernels::attention::full::heads::{normalize, normalize_live};
+        pub(crate) use crate::kernels::attention::full::heads::{rms_norm, rms_norm_live};
 
         pub(crate) mod tiles {
             pub(crate) use crate::kernels::attention::full::heads::tiles::{
-                Major, divide, normalize,
+                Major, rms_norm, rms_norm_unweighted,
             };
         }
     }
@@ -43,7 +45,7 @@ pub mod full {
             WideTime128, Work,
         };
         pub(crate) use crate::kernels::attention::full::paged::{
-            Records, Rows, attend_items, attend_retained,
+            Records, Rows, scaled_dot_product_attention, scaled_dot_product_attention_retained,
         };
 
         pub mod causal {
@@ -59,7 +61,7 @@ pub mod full {
             pub mod items {
                 pub use crate::kernels::attention::full::paged::gqa::items::{Items, Shape};
                 pub(crate) use crate::kernels::attention::full::paged::gqa::items::{
-                    attend_heads, run_items,
+                    scaled_dot_product_attention, scaled_dot_product_attention_heads,
                 };
             }
         }
@@ -75,7 +77,7 @@ pub mod geometry {
 
 pub mod gqa {
     pub use crate::kernels::attention::gqa::{Attended, Cache, History, Paged, Read};
-    pub(crate) use crate::kernels::attention::gqa::{Source, attend_history};
+    pub(crate) use crate::kernels::attention::gqa::{Source, scaled_dot_product_attention};
 
     pub mod causal {
         pub use crate::kernels::attention::gqa::causal::DiagonalMask;
@@ -84,7 +86,9 @@ pub mod gqa {
 
     pub mod paged {
         pub use crate::kernels::attention::gqa::paged::{Pages, Read};
-        pub(crate) use crate::kernels::attention::gqa::paged::{Query, attend_blocks};
+        pub(crate) use crate::kernels::attention::gqa::paged::{
+            Query, scaled_dot_product_attention,
+        };
     }
 }
 

@@ -5,7 +5,7 @@ use crate::functional::attention;
 use crate::functional::attention::gqa::paged::{Pages, Query, Read};
 use crate::functional::attention::gqa::{Attended, History, Paged, Source, paged};
 use crate::functional::attention::{Strategy, gqa};
-use crate::functional::elementwise::cast::ConvertTo;
+use crate::functional::elementwise::cast::CastTo;
 use crate::modules::attention::dot_product::Attention;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::{Block, Blocks};
@@ -40,7 +40,9 @@ where
         device: &mut Device,
         input: History<'a, Rows, KvHeads, Groups, Head, Windows, S>,
     ) -> Self::Output {
-        gqa::attend_history::<Rows, KvHeads, Groups, Head, Windows, S, SCALE>(device, input)
+        gqa::scaled_dot_product_attention::<Rows, KvHeads, Groups, Head, Windows, S, SCALE>(
+            device, input,
+        )
     }
 }
 
@@ -60,7 +62,7 @@ impl<
         &Read<Windows, Chip>,
     )> for Windowed<Heads, Groups, Head, SCALE>
 where
-    D: ConvertTo<bf16>,
+    D: CastTo<bf16>,
 {
     type Output = Query<Queries, Head, Chip>;
 
@@ -73,7 +75,7 @@ where
             &Read<Windows, Chip>,
         ),
     ) -> Self::Output {
-        paged::attend_blocks::<Heads, Groups, Head, Windows, Queries, SCALE, D, Chip>(
+        paged::scaled_dot_product_attention::<Heads, Groups, Head, Windows, Queries, SCALE, D, Chip>(
             device, query, cache, read,
         )
     }

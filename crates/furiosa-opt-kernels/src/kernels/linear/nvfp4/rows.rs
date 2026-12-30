@@ -299,7 +299,13 @@ pub(crate) fn quantize_rows<I: AxisName, O: AxisName, R: AxisName>(
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-pub(crate) fn rows<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization>(
+pub(crate) fn linear<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    A,
+    const Q: quantization::Quantization,
+>(
     device: &mut Device,
     live: Live<(), R>,
     input: &Rows<R, I>,

@@ -47,7 +47,7 @@ type Eighths<I> = Packets<
 
 /// One contiguous row through E4M3 `codes`, its activations quantized in groups of 128 and each
 /// block's sum multiplied by its activation and weight scales.
-pub(crate) fn row<I: AxisName, O: AxisName, Chips: M + 'static>(
+pub(crate) fn linear<I: AxisName, O: AxisName, Chips: M + 'static>(
     device: &mut Device,
     input: HbmTensorView<'_, bf16, Chips, m![I]>,
     codes: &HbmTensor<f8e4m3, Chips, m![O, I]>,

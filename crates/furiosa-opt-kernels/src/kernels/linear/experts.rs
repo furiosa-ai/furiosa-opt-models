@@ -78,7 +78,7 @@ fn locate<R: AxisName, K: AxisName, const N: usize, C: M>(
 
 /// `output[r][k] = weights[indices[r][k] - first] @ row(r, k)`; -0 for an index outside
 /// `first..first + N`.
-pub(crate) fn experts<
+pub(crate) fn linear<
     'x,
     I: AxisName,
     Out: AxisName,
@@ -122,7 +122,7 @@ pub(crate) fn experts<
             );
             let expert = contramap::<i32, { Transport::Tdma }, (), _>(device, at.view()) as usize;
             let mut sums: HbmTensor<f32, C, m![Band, Out]> = HbmTensor::new();
-            kernel::project_sums(&mut *device, &band, &mut sums, &weights[expert]);
+            kernel::linear_sums(&mut *device, &band, &mut sums, &weights[expert]);
             let mut first: HbmTensor<f32, C, m![Out]> = HbmTensor::new();
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,

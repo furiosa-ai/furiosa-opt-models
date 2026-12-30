@@ -85,7 +85,7 @@ impl<
             (&V, &KeyCount<Spans, Chips>),
         ),
     ) -> Self::Output {
-        single_pass::single_pass::<R, Spans, Pairs, Heads, Chips, V, BITS>(
+        single_pass::scaled_dot_product_attention::<R, Spans, Pairs, Heads, Chips, V, BITS>(
             device, query, key, value, visibility,
         )
     }

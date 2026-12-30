@@ -12,7 +12,7 @@ const ADMITTED: TagGuard =
     TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
 /// Softmax over one row of `K` F32 scores: the probabilities and the row's log-sum-exp.
-pub(crate) fn normalize<KvHeads: AxisName, Groups: AxisName, K: AxisName>(
+pub(crate) fn softmax<KvHeads: AxisName, Groups: AxisName, K: AxisName>(
     context: &mut Device,
     scores: DmTensorView<
         '_,

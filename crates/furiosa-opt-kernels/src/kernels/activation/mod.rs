@@ -56,7 +56,7 @@ pub fn gelu<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips:
 }
 
 /// The tanh approximation of GELU.
-pub fn new_gelu<
+pub fn gelu_tanh<
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     S: M + 'static,
     Chips: M + 'static,

@@ -1,6 +1,6 @@
 //! Unit gain for an RMS norm whose epsilon is data.
 
-use super::{Chunk, Cluster, FeatureSlices, Spread, rms_norm};
+use super::{Chunk, Cluster, FeatureSlices, Spread};
 use crate::primitives::layout::Tile;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::memory::Transfer;
@@ -46,10 +46,10 @@ impl<Width: AxisName, Chips: M> Gain<Width, Chips> for Centered<HbmTensor<bf16, 
         // The FP32 gain `1 + offset` of every feature, formed before any rounding.
         let gain = map(
             &mut *device,
-            Map::<rms_norm::Features<Width, Chips>, (), { Tu::Sub }>::on(|x| x.add(1.0_f32)),
+            Map::<super::rms_norm::Features<Width, Chips>, (), { Tu::Sub }>::on(|x| x.add(1.0_f32)),
             offset.view(),
         );
-        rms_norm::normalize(device, input, epsilon, &gain)
+        super::rms_norm::rms_norm_spread(device, input, epsilon, &gain)
     }
 }
 
@@ -61,7 +61,7 @@ impl<Width: AxisName, Chips: M> Gain<Width, Chips> for () {
         input: &Spread<Width, Rows, Chips>,
         epsilon: &Epsilon<Chips>,
     ) -> Spread<Width, Rows, Chips> {
-        rms_norm::normalize(device, input, epsilon, 1.0_f32)
+        super::rms_norm::rms_norm_spread(device, input, epsilon, 1.0_f32)
     }
 }
 
@@ -70,12 +70,7 @@ impl<Width: AxisName, Chips: M> Gain<Width, Chips> for () {
 type Batch<Rows> = Symbol<Tile<Rows, 128>>;
 
 /// Every row of `input` by its RMS and the gain `weight`, 128 rows a tile.
-pub(crate) fn normalize_rows<
-    Width: AxisName,
-    Rows: AxisName,
-    Chips: M,
-    Weight: Gain<Width, Chips>,
->(
+pub(crate) fn rms_norm<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>(
     device: &mut Device,
     input: &HbmTensor<bf16, Chips, m![Rows, Width]>,
     weight: &Weight,

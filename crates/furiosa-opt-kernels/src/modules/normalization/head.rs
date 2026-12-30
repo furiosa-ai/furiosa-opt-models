@@ -90,7 +90,7 @@ where
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![Count, Width]>,
     ) -> Self::Output {
-        heads::normalize::<Head, Width, Count, Chips, Parameter, Epsilon>(
+        heads::rms_norm::<Head, Width, Count, Chips, Parameter, Epsilon>(
             device,
             input,
             &self.weight,
@@ -122,7 +122,7 @@ where
         input: Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>,
     ) -> Self::Output {
         let mut output = HbmTensor::new();
-        heads::normalize_live(
+        heads::rms_norm_live(
             device,
             input.with(*input.value()),
             &mut output,
@@ -155,7 +155,7 @@ where
         device: &mut Device,
         input: &Major<Count, Width, Head, Chips>,
     ) -> Self::Output {
-        tiles::normalize(device, input, &self.weight, &self.epsilon)
+        tiles::rms_norm(device, input, &self.weight, &self.epsilon)
     }
 }
 
@@ -169,7 +169,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
         device: &mut Device,
         input: &Major<Count, Width, Head, Chips>,
     ) -> Self::Output {
-        tiles::divide::<Head, Width, Count, Chips, EPSILON>(device, input)
+        tiles::rms_norm_unweighted::<Head, Width, Count, Chips, EPSILON>(device, input)
     }
 }
 

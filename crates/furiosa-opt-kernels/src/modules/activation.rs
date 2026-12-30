@@ -77,7 +77,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 's
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        activation::new_gelu(device, input)
+        activation::gelu_tanh(device, input)
     }
 }
 
@@ -213,7 +213,7 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
             &'y mut HbmTensor<bf16, Chips, m![R, I]>,
         ),
     ) {
-        rows::gate_rows(device, input, output)
+        rows::swiglu(device, input, output)
     }
 }
 
@@ -235,7 +235,7 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>
             Live<(), Capacity>,
         ),
     ) {
-        rows::gate_live_rows(device, input, output, live)
+        rows::swiglu_live(device, input, output, live)
     }
 }
 
@@ -255,7 +255,7 @@ impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
             &'y mut HbmTensor<bf16, Chips, m![R, I]>,
         ),
     ) -> Self::Output {
-        rows::gate_prefix(device, input, output)
+        rows::swiglu_prefix(device, input, output)
     }
 }
 

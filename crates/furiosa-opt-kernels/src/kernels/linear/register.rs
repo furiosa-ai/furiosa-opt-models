@@ -69,7 +69,7 @@ const fn check<const KEPT: usize, Lane: M, Groups: M, Chunk: Count, Out: M>() {
 /// Projects a [`RowRegister`] into `KEPT` outputs a slice of the destination for each of its eight
 /// rows. A bias, held over the count of input groups that sum, joins their partials before the
 /// rounding.
-pub(crate) fn project_rows<
+pub(crate) fn linear_rows<
     'a,
     const KEPT: usize,
     X: M,

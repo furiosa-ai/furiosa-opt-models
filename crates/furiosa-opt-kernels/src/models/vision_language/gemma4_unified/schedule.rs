@@ -11,9 +11,9 @@ use super::{
     Coordinates, EPSILON, Embed, Embedders, Encoder, LargeRows, Offsets, Patch, Patches, Positions,
     SmallRows, Table, Text,
 };
-use crate::kernels::activation::elementwise::add::add;
+use crate::kernels::activation::elementwise::add::add_tile;
 use crate::kernels::normalization::layer_norm::standardize;
-use crate::kernels::normalization::norm_parts;
+use crate::kernels::normalization::rms_norm_parts;
 use crate::modules::multimodal::{self, Coordinate};
 use crate::modules::normalization::LayerNorm;
 use crate::primitives::contract::Nest;
@@ -267,11 +267,12 @@ impl<'x, 's, R: AxisName>
         };
         let between = |device: &mut Device, rows: &EmbedRows, [x, y]: [&EmbedRows; 2]| {
             let rows = hidden.norm::<m![Tile % 16]>(device, rows);
-            let place = add::<{ Tu::Sub }, _, _, _, _, _>(device, x.view(), y.view());
-            let rows = add::<{ Tu::Sub }, _, _, _, _, _>(device, rows.view(), place.view());
+            let place = add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, x.view(), y.view());
+            let rows = add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, rows.view(), place.view());
             let rows = placed.norm::<m![Tile % 16]>(device, &rows);
-            let rows =
-                norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(device, &rows, &ones);
+            let rows = rms_norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(
+                device, &rows, &ones,
+            );
             // SAFETY: as for the patches.
             let rows = unsafe {
                 rows.view()

@@ -36,6 +36,6 @@ where
         device: &mut Device,
         input: &'x HbmTensor<bf16, Chips, m![R, In]>,
     ) -> Self::Output {
-        full::project_joint(device, input, self.0.tensor())
+        full::linear_joint(device, input, self.0.tensor())
     }
 }

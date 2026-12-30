@@ -17,7 +17,7 @@ type N<R, T> = Symbol<Count<R, T>>;
 type NormPanel<W, T, C> = Spread<W, T, C>;
 
 /// Apply an existing norm on row panels and leave each result in contiguous feature blocks.
-pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
+pub(crate) fn apply_norm<R: AxisName, T: AxisName, C: M, W: AxisName>(
     device: &mut Device,
     mut norm: impl FnMut(&mut Device, &NormPanel<W, T, C>) -> NormPanel<W, T, C>,
     input: &Rows<R, W, C>,
@@ -42,7 +42,7 @@ pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
 }
 
 /// Normalize a panel whose feature blocks already hold all rows for one head.
-pub(crate) fn blocked_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
+pub(crate) fn apply_norm_blocked<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
     norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
     input: &ProjectedHeads<R, Heads, H, T, C>,
@@ -65,7 +65,7 @@ pub(crate) fn blocked_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisNa
 }
 
 /// Normalize a panel whose rows hold consecutive heads in head order.
-pub(crate) fn row_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
+pub(crate) fn apply_norm_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
     norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
     input: &HbmTensor<bf16, C, m![R, Heads, H]>,
@@ -110,7 +110,7 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::kernels::linear::panels::FeatureBlock;
-    use crate::kernels::linear::rows::panels::blocked;
+    use crate::kernels::linear::rows::panels::linear_blocked;
     use crate::kernels::normalization::EPSILON;
     use crate::modules::normalization::UnitRmsNorm;
     use crate::modules::shape::Reshape;
@@ -143,7 +143,7 @@ mod tests {
     ) -> HbmTensor<bf16, Chip, m![Heads, Panel, Head]> {
         let input: Input = FeaturePanels::from_tensor(input);
         let work = Live::<(), Capacity, Panel>::try_blocks(Capacity::SIZE).unwrap();
-        let panels = blocked::<_, _, Chunk<Head>, _, _, _, _>(device, weight, &input, &work);
+        let panels = linear_blocked::<_, _, Chunk<Head>, _, _, _, _>(device, weight, &input, &work);
         let heads = Module::forward(
             &Reshape::<m![Heads, Head]>::default(),
             device,
@@ -151,7 +151,7 @@ mod tests {
         )
         .into_value();
         let normalized =
-            blocked_heads(device, |device, rows| norm.forward(device, rows), &heads, 1);
+            apply_norm_blocked(device, |device, rows| norm.forward(device, rows), &heads, 1);
         contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &normalized)
     }
 

@@ -315,7 +315,7 @@ pub type History<'a, Rows, KvHeads, Groups, Head, Windows, Source> = (
 
 /// Attends each row's history and merges its shard-local softmax terms, window zero seeding the
 /// carries; row groups run in shared passes when all hold a live row, else only the live ones.
-pub(crate) fn attend_history<
+pub(crate) fn scaled_dot_product_attention<
     Rows: AxisName,
     KvHeads: AxisName,
     Groups: AxisName,

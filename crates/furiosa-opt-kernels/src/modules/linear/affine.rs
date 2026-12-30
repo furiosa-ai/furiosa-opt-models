@@ -100,7 +100,7 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
             &mut HbmTensor<f32, m![1], m![Rows, { Symbol<affine::Columns> }]>,
         ),
     ) {
-        affine::columns(device, input, output, &self.weight, &self.bias)
+        affine::linear(device, input, output, &self.weight, &self.bias)
     }
 }
 
@@ -176,7 +176,7 @@ where
         device: &mut Device,
         (live, input, group): (Live<PhantomData<Rows>, Rows>, V, Group),
     ) -> Self::Output {
-        kernel::project_groups::<In, Out, Rows, V, U, W, Group>(
+        kernel::linear_groups::<In, Out, Rows, V, U, W, Group>(
             device,
             live,
             input,
@@ -204,7 +204,7 @@ where
         device: &mut Device,
         (live, input, output): (Live<(), Rows>, &'i S, &'o mut O),
     ) {
-        kernel::project_bands(device, live, input, output, &self.weight)
+        kernel::linear_bands(device, live, input, output, &self.weight)
     }
 }
 
@@ -218,7 +218,7 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
         device: &mut Device,
         input: HbmTensorView<'_, bf16, Chip, m![I]>,
     ) -> Self::Output {
-        projection::project_row::<I, O, Chip, W>(device, input, &self.weight)
+        projection::linear::<I, O, Chip, W>(device, input, &self.weight)
     }
 }
 
@@ -274,7 +274,7 @@ where
             &mut Candidates<'c, Hidden, V, Rows, Chips>,
         ),
     ) {
-        stream::rank(device, input, candidates, &self.weight, &self.bias)
+        stream::linear_argmax(device, input, candidates, &self.weight, &self.bias)
     }
 }
 
@@ -300,6 +300,6 @@ where
             &mut HbmTensor<f32, Chips, m![Rows, V]>,
         ),
     ) {
-        stream::score(device, input, scores, &self.weight, &self.bias)
+        stream::linear(device, input, scores, &self.weight, &self.bias)
     }
 }

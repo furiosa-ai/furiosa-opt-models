@@ -63,7 +63,7 @@ pub(crate) fn quantize_half<I: AxisName>(
 
 /// One contiguous row, both widths positive multiples of 256; two rows' block scales of each
 /// slice's input half must fit its 8 KiB of vector registers.
-pub fn row<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>(
+pub fn linear<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>(
     device: &mut Device,
     input: &Vector<I>,
     weight: &Scaled<

@@ -6,7 +6,7 @@ use crate::functional::convolution::tiling::Strategy;
 use crate::functional::convolution::transpose::{
     Bias, Coefficients, Phased, Three, UpBand, Upsampled, unfold,
 };
-use crate::functional::convolution::{convolve, frames, transpose};
+use crate::functional::convolution::{conv1d, frames, transpose};
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -47,7 +47,7 @@ where
             ));
             assert!(U::SIZE == STRIDE * S::SIZE);
         };
-        let phased = convolve(
+        let phased = conv1d(
             &mut *device,
             input,
             1,
@@ -69,6 +69,6 @@ where
     type Output = frames::Upsampled<i32, C, S, X>;
 
     fn forward(&self, device: &mut Device, input: &'x Frames<D, C, S, X>) -> Self::Output {
-        transpose::upsample(device, input, self.weight.borrow())
+        transpose::interpolate_up(device, input, self.weight.borrow())
     }
 }

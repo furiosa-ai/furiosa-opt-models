@@ -3,9 +3,9 @@
 use crate::Module;
 use crate::functional::linear::panels::FeaturePanels;
 use crate::functional::normalization::gain::{Epsilon, Gain};
-use crate::functional::normalization::panels::{Rows, normalize};
-use crate::functional::normalization::rms_norm::kernel::whole;
-use crate::functional::normalization::rms_norm::rows::{Parts, Wholes, norm_rows};
+use crate::functional::normalization::panels::{Rows, apply_norm};
+use crate::functional::normalization::rms_norm::kernel::rms_norm_rows;
+use crate::functional::normalization::rms_norm::rows::{Parts, Wholes, rms_norm};
 use crate::functional::normalization::rms_norm::{EPSILON, Learned, SliceReduce, spread};
 use crate::functional::normalization::{Chunk, Spread, gain};
 use crate::modules::normalization::head::DeferredHeadNorm;
@@ -184,7 +184,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![Rows, Width]>,
     ) -> Self::Output {
-        gain::normalize_rows(device, input, &self.weight, &self.epsilon)
+        gain::rms_norm(device, input, &self.weight, &self.epsilon)
     }
 }
 
@@ -196,7 +196,7 @@ where
     type Output = Live<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
 
     fn forward(&self, device: &mut Device, input: &Live<Rows<R, W, C>, R, T>) -> Self::Output {
-        input.with(normalize(
+        input.with(apply_norm(
             device,
             |device, rows| self.forward(device, rows),
             input.value(),
@@ -243,7 +243,7 @@ impl<
     type Output = Wholes<X, C, S, Rows, Width>;
 
     fn forward(&self, device: &mut Device, rows: &'a Wholes<X, C, S, Rows, Width>) -> Self::Output {
-        whole::<{ Tu::Main }, EPSILON, _, _, _, _, _>(device, rows, self.weight.borrow())
+        rms_norm_rows::<{ Tu::Main }, EPSILON, _, _, _, _, _>(device, rows, self.weight.borrow())
     }
 }
 
@@ -263,7 +263,7 @@ impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'sta
             &'a DmTensor<bf16, X, C, S, m![Width]>,
         ),
     ) -> Self::Output {
-        norm_rows::<{ Tu::Main }, EPSILON, _, _, _, _, _>(device, rows, gain)
+        rms_norm::<{ Tu::Main }, EPSILON, _, _, _, _, _>(device, rows, gain)
     }
 }
 

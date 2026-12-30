@@ -7,16 +7,16 @@ pub(crate) use crate::kernels::rotary::{
 pub use crate::kernels::rotary::{Phases, Rotation, Row};
 
 pub(crate) mod ahead {
-    pub(crate) use crate::kernels::rotary::ahead::write_live;
+    pub(crate) use crate::kernels::rotary::ahead::rotate_live;
 }
 
 pub mod group {
     pub(crate) use crate::kernels::rotary::group::{
-        Gather, Rotation, Rotations, Tempered, Tile, gather, temper,
+        Gather, Rotation, Rotations, Tempered, Tile, embedding, temper,
     };
     pub use crate::kernels::rotary::group::{InputHalf, OutputHalf, TableIn};
 }
 
 pub(crate) mod normalized_heads {
-    pub(crate) use crate::kernels::rotary::normalized_heads::{Table, rotate_normalized_heads};
+    pub(crate) use crate::kernels::rotary::normalized_heads::{Table, rotate_normalized};
 }

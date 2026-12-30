@@ -27,7 +27,7 @@ where
             &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
         ),
     ) {
-        grouped::project(device, input, output, &self.affine.weight)
+        grouped::linear(device, input, output, &self.affine.weight)
     }
 }
 
@@ -78,7 +78,7 @@ where
             &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
         ),
     ) -> Self::Output {
-        grouped::project_prefix(device, input, output, &self.affine.weight)
+        grouped::linear_prefix(device, input, output, &self.affine.weight)
     }
 }
 

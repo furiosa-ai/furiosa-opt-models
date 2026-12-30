@@ -10,7 +10,7 @@ use super::nemo::{
 };
 use super::paged::{self, CONFIG, Dense, MistralForCausalLM};
 use super::{Groups, Head, Hidden, Queries};
-use crate::kernels::activation::elementwise::add::{add, add_carried};
+use crate::kernels::activation::elementwise::add::{add_carried, add_tile};
 use crate::kernels::activation::elementwise::{accumulate_sum, accumulate_tile};
 use crate::kernels::activation::swiglu::swiglu;
 use crate::kernels::attention::full::paged::causal::{
@@ -739,7 +739,7 @@ fn rms_norm_encode<T: AxisName>(
     let local_sq = local_sq_tile::<T>(device, res);
     let peer_sq = contramap::<RedDmT<T>, { Transport::Tdma }, Permute<PEER>, _>(device, &local_sq);
     let inv_vrf = register::<RedScaleVrfT<T>, _>(device, &inv_dm);
-    let total_sq = add::<{ Tu::Main }, _, _, _, _, _>(device, local_sq.view(), peer_sq.view());
+    let total_sq = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, local_sq.view(), peer_sq.view());
     let inv_bcast: BcastDmT<T> = inv_norm::<{ Hidden::SIZE }, _, _, _, _, _, _>(
         device,
         &total_sq,
@@ -834,7 +834,7 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
     );
     let o_hbm = dma::<OHbm<T>, _>(device, &o_dm);
     let o_res_dm = dma::<NormDmT<bf16, T>, _>(device, &o_hbm);
-    let res1 = add::<{ Tu::Main }, _, _, _, _, _>(device, res.view(), o_res_dm.view());
+    let res1 = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, res.view(), o_res_dm.view());
     let post_w = Depth::layer(&stack.post_norm, l);
     let mlp_inv = Depth::layer(&stack.mlp_inv, l);
     let mlp_coded = rms_norm_encode::<T>(device, &res1, &post_w, &mlp_inv);
@@ -1189,7 +1189,7 @@ fn attend_streamed<const ROWS: usize, Beside>(
             let inv = register::<VrfTensor<f32, Chips, Cluster<Kv>, Slices<Kv>, ScaleScalar>, _>(
                 device, &inv,
             );
-            let coded = normalize_coded(device, product, &mass, &inv);
+            let coded = divide_coded(device, product, &mass, &inv);
             let rows = regroup_rows(device, &coded);
             store_rows(device, &rows, own, block);
         };
@@ -1379,7 +1379,7 @@ fn attend_resident<const ROWS: usize>(
         let inv = register::<VrfTensor<f32, Chips, Cluster<Kv>, QuerySlices<Groups>, ScaleScalar>, _>(
             device, &inv,
         );
-        let coded = normalize_coded(device, product, &mass, &inv);
+        let coded = divide_coded(device, product, &mass, &inv);
         let rows = regroup_rows(device, &coded);
         store_rows(device, &rows, own, block);
     };

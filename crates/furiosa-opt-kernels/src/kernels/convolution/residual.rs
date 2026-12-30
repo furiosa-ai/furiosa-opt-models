@@ -9,7 +9,7 @@ use crate::primitives::{ZipWith, zip_with};
 axes![Term = 2];
 
 /// `(x + y) * scale` on every row of each block.
-pub(crate) fn sum_blocks<C: AxisName, S: Window, X: M>(
+pub(crate) fn add_scaled<C: AxisName, S: Window, X: M>(
     device: &mut Device,
     x: &Blocked<f32, C, S, X>,
     y: &Blocked<f32, C, S, X>,
@@ -32,7 +32,7 @@ pub(crate) fn sum<C: AxisName, S: Window, X: M>(
 ) -> Blocked<f32, C, S, X> {
     let x = frames::rows::<_, _, S, _>(&mut *device, x, LEAD);
     let y = frames::rows::<_, _, S, _>(&mut *device, y, LEAD);
-    sum_blocks(device, &x, &y, 1.0)
+    add_scaled(device, &x, &y, 1.0)
 }
 
 /// The mean of three branches, its pads filled as `P` does.
@@ -46,7 +46,7 @@ pub(crate) fn mean<C: AxisName, S: Window, P: Pads, X: M>(
     let rows = {
         let partial = sum(&mut *device, a, b);
         let c = frames::rows::<_, _, S, _>(&mut *device, c, LEAD);
-        sum_blocks(&mut *device, &partial, &c, 1.0 / 3.0)
+        add_scaled(&mut *device, &partial, &c, 1.0 / 3.0)
     };
     let mut output = Frames::<f32, C, S, X>::new();
     frames::store::<_, _, S, _>(&mut *device, &rows, &mut output);

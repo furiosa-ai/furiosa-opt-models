@@ -254,7 +254,7 @@ impl<Rows: AxisName> AxisName for ReachRows<Rows> {
 }
 
 /// The live rows of `query` attended over their items, at the score multiplier of bits `SCALE`.
-pub(crate) fn run_items<
+pub(crate) fn scaled_dot_product_attention<
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
@@ -307,7 +307,7 @@ pub(crate) fn run_items<
 }
 
 /// As [`run_items`], the query's heads an axis of their own and the history a layer's of the pool.
-pub(crate) fn attend_heads<
+pub(crate) fn scaled_dot_product_attention_heads<
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
@@ -328,7 +328,7 @@ pub(crate) fn attend_heads<
     ),
     layer: usize,
 ) -> HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]> {
-    run_items::<_, _, _, _, _, m![{ LocalQ }, Head], _, _, _, SCALE>(
+    scaled_dot_product_attention::<_, _, _, _, _, m![{ LocalQ }, Head], _, _, _, SCALE>(
         device,
         query,
         Layer {

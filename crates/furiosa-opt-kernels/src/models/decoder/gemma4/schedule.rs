@@ -358,7 +358,7 @@ where
     );
     let attended: Rows<Width> = attended.relabel();
     let staged = stage(device, live, &attended);
-    let branch = dense::project_staged(device, live, &output.affine.weight, landed, &staged);
+    let branch = dense::linear_staged(device, live, &output.affine.weight, landed, &staged);
     let branch = unstage::<Width, Hidden>(device, live, &branch);
     let rows = spread(device, live, &branch);
     let branch = layer
@@ -451,7 +451,7 @@ fn through<I: AxisName, O: AxisName>(
     (projection, landed): (&Linear<I, O>, dense::Landed<I, O>),
     staged: &Staged<I, O, Batch>,
 ) -> Rows<O> {
-    let projected = dense::project_staged(
+    let projected = dense::linear_staged(
         &mut *device,
         live,
         &projection.affine.weight,

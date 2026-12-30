@@ -1,5 +1,5 @@
 use super::{Cache, partition, shard};
-use crate::kernels::activation::elementwise::cast::ConvertTo;
+use crate::kernels::activation::elementwise::cast::CastTo;
 use crate::kernels::attention::table::{BlockCounts, BlockIndex};
 use crate::primitives::layout::BroadcastClusters as Cluster;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
@@ -64,14 +64,14 @@ type Partition<Heads, Groups, Head, const SCALE: usize, Chips> = partition::Shar
 >;
 
 /// The queries of one row attended over the cache blocks `read` names, a window at a time.
-pub(crate) fn attend_blocks<
+pub(crate) fn scaled_dot_product_attention<
     Heads: AxisName,
     Groups: AxisName,
     Head: AxisName,
     Windows: AxisName,
     Queries: AxisName,
     const SCALE: usize,
-    D: MaterializableScalar + FetchCast<f32> + ConvertTo<bf16>,
+    D: MaterializableScalar + FetchCast<f32> + CastTo<bf16>,
     Chip: M,
 >(
     device: &mut Device,

@@ -4,15 +4,13 @@ pub(crate) use crate::kernels::activation::elementwise::Rows;
 pub use crate::kernels::activation::elementwise::{Part, Window};
 
 pub mod add {
-    pub(crate) use crate::kernels::activation::elementwise::add::{add, add_pair};
-    pub use crate::kernels::activation::elementwise::add::{
-        add_elements, add_gated, add_spread, add_views,
-    };
+    pub use crate::kernels::activation::elementwise::add::{add, add_rows, add_views, addcmul};
+    pub(crate) use crate::kernels::activation::elementwise::add::{add_tile, add_window};
 }
 
 pub mod cast {
-    pub(crate) use crate::kernels::activation::elementwise::cast::ConvertTo;
-    pub use crate::kernels::activation::elementwise::cast::convert_rows;
+    pub(crate) use crate::kernels::activation::elementwise::cast::CastTo;
+    pub use crate::kernels::activation::elementwise::cast::cast;
 }
 
 pub mod clamp {
@@ -24,8 +22,8 @@ pub mod lerp {
 }
 
 pub mod multiply {
-    pub(crate) use crate::kernels::activation::elementwise::multiply::scale_elements;
-    pub use crate::kernels::activation::elementwise::multiply::{multiply, multiply_rows};
+    pub(crate) use crate::kernels::activation::elementwise::multiply::mul_scalar;
+    pub use crate::kernels::activation::elementwise::multiply::{mul, mul_rows};
 }
 
 pub mod rescale {

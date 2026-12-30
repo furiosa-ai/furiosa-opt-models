@@ -152,6 +152,6 @@ where
         device: &mut Device,
         stream: HbmTensor<f32, Chips, m![R, W]>,
     ) -> Self::Output {
-        scatter::append_registers::<W, R, AT, N, Chips>(device, stream, self.rows.borrow())
+        scatter::slice_scatter_rows::<W, R, AT, N, Chips>(device, stream, self.rows.borrow())
     }
 }

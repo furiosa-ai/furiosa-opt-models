@@ -61,6 +61,6 @@ impl<Head: AxisName, Half: AxisName, All: AxisName, S: AxisName, F: Rotations<Ha
     type Output = ();
 
     fn forward(&self, device: &mut Device, input: Gather<'_, All, S, Half>) {
-        rotary::group::gather::<Head, Half, All, S, F>(device, input, &self.frequency)
+        rotary::group::embedding::<Head, Half, All, S, F>(device, input, &self.frequency)
     }
 }

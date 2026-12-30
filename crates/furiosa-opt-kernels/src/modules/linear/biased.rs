@@ -38,7 +38,7 @@ where
             &HbmTensor<bf16, Chips, m![Out, In]>,
             &HbmTensor<f32, Chips, m![Out]>,
         ) = (self.0.weight.borrow(), self.0.bias.borrow());
-        rows::project(device, (weight, bias), input, &mut output);
+        rows::linear(device, (weight, bias), input, &mut output);
         output
     }
 }
@@ -77,7 +77,7 @@ where
             &HbmTensor<bf16, Chips, m![Out, In]>,
             &HbmTensor<f32, Chips, m![Out]>,
         ) = (self.0.weight.borrow(), self.0.bias.borrow());
-        rows::project(device, (weight, bias), input, &mut output);
+        rows::linear(device, (weight, bias), input, &mut output);
         output
     }
 }
@@ -111,7 +111,7 @@ impl<'x, 'w, In: AxisName, Out: AxisName, H: AxisName, Rows: AxisName, Chips: M>
         input: &'x HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), Rows, In % ({ Symbol<H> })]>,
     ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
         let mut output = HbmTensor::new();
-        rows::project(device, (self.weight, self.bias), input, &mut output);
+        rows::linear(device, (self.weight, self.bias), input, &mut output);
         output
     }
 }
@@ -148,7 +148,7 @@ impl<'x, 'w, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M>
         input: &'x HbmTensor<bf16, Chips, m![Rows, In]>,
     ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
         let mut output = HbmTensor::new();
-        rows::project(device, (self.weight, self.bias), input, &mut output);
+        rows::linear(device, (self.weight, self.bias), input, &mut output);
         output
     }
 }
