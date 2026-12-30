@@ -23,8 +23,10 @@ from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.checkpoint import Source
-from furiosa_opt_vllm.decoder.config import CACHE_DTYPES, Section, shared
+from furiosa_opt_vllm.config import CACHE_DTYPES, Section
+from furiosa_opt_vllm.decoder.config import shared
 from furiosa_opt_vllm.decoder.inputs import read
+from furiosa_opt_vllm.decoder.speculative.draft import resolve_mask_token
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
 if TYPE_CHECKING:
@@ -34,7 +36,8 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import LogprobsLists
     from vllm.v1.worker.gpu_input_batch import InputBatch
 
-    from furiosa_opt_vllm.decoder.config import Options, Placement
+    from furiosa_opt_vllm.config import Placement
+    from furiosa_opt_vllm.decoder.config import Options
     from furiosa_opt_vllm.decoder.inputs import Token
 
 
@@ -55,29 +58,6 @@ class Method(StrEnum):
                 "speculative_config.method",
                 "supports only the ngram, suffix and draft_model speculative methods",
             ) from None
-
-
-def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | None:
-    """The mask token a parallel draft model's config names, read as vLLM's proposer reads it:
-    `dflash_config.mask_token_id` if present, a set `mask_token_id`, else the first present of
-    `dspark_noise_token_id`, `pard_token` and `ptd_token_id`; none if that names none, and refused
-    unless in `vocabulary`."""
-    dflash = config.get("dflash_config")
-    if isinstance(dflash, Mapping) and "mask_token_id" in dflash:
-        token = dflash["mask_token_id"]
-    elif config.get("mask_token_id") is not None:
-        token = config["mask_token_id"]
-    else:
-        names = ("dspark_noise_token_id", "pard_token", "ptd_token_id")
-        token = next((config[name] for name in names if name in config), None)
-    if token is None:
-        return None
-    # JSON's `true` is a Python int too, which names no token.
-    if type(token) is not int or not 0 <= token < vocabulary:
-        raise ValueError(
-            f"mask token ID {token!r} must lie in the vocabulary of {vocabulary} tokens"
-        )
-    return token
 
 
 def parallel_mask(draft: ModelConfig) -> int:

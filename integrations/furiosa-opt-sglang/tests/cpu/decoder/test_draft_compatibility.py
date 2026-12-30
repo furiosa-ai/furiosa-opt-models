@@ -12,10 +12,10 @@ from furiosa_opt_sglang.decoder.speculative import pinned
 from furiosa_opt_sglang.decoder.speculative.draft import (
     draft_placement,
     paged_blocks,
+    resolve_mask_token,
     validate_draft_decoder,
     validate_draft_vocabulary,
 )
-from furiosa_opt_sglang.decoder.speculative.drafter import resolve_mask_token
 
 TARGET = "Qwen/Qwen3-1.7B"
 DRAFT = "Qwen/Qwen3-0.6B"

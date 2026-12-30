@@ -79,13 +79,13 @@ class Positioned:
         positions = getattr(item, f"{modality}_position_ids").reshape(-1, COORDINATES)
         live = _live(positions)
         rows = item.feature.reshape(-1, width)[live]
-        return engine.encoder.Image(_upload(rows, device), positions[live].tolist())
+        return engine.encoder.Image(upload(rows, device), positions[live].tolist())
 
     def prepare_audio(
         self, item: MultimodalDataItem, width: int, device: engine.Device
     ) -> engine.encoder.Clip:
         rows = item.feature.reshape(-1, width)[item.feature_attention_mask.flatten().bool()]
-        return engine.encoder.Clip(_upload(rows, device))
+        return engine.encoder.Clip(upload(rows, device))
 
 
 ADAPTERS: Final = (Positioned(),)
@@ -203,7 +203,7 @@ def _sample_video(video: VideoDecoderWrapper, processor: object) -> torch.Tensor
     return torch.from_numpy(video.get_frames_at(indices)).permute(0, 3, 1, 2).contiguous()
 
 
-def _upload(rows: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
+def upload(rows: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
     return engine.Tensor.from_dlpack(rows.to(torch.bfloat16)).to_device(device)
 
 

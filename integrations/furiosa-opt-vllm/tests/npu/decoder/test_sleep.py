@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
     from http.client import HTTPResponse
 
-    from furiosa_opt_vllm.worker import FuriosaWorker
+    from furiosa_opt_vllm.worker import Worker
 
 CHECKPOINT: Final = "Qwen/Qwen3-0.6B"
 PROMPTS: Final = ("The capital of France is", "List the planets of the solar system:")
@@ -80,7 +80,7 @@ def answers(llm: LLM) -> list[list[int]]:
 def available(llm: LLM) -> int:
     """Free device memory per chip, as the worker's engine device reports it."""
 
-    def read(worker: FuriosaWorker) -> int:
+    def read(worker: Worker) -> int:
         runner = worker.runner
         assert isinstance(runner, Causal)
         return runner.loaded.decoder.device.available
@@ -134,7 +134,7 @@ def rewritten(files: Path, content: bytes) -> Generator[None]:
 def hold(llm: LLM, name: str, size: int) -> None:
     """Allocate `size` bytes of the worker's device memory, held as `name` until `drop`."""
 
-    def allocate(worker: FuriosaWorker) -> None:
+    def allocate(worker: Worker) -> None:
         runner = worker.runner
         assert isinstance(runner, Causal)
         sizes = [GIB] * (size // GIB) + [size % GIB]
@@ -149,7 +149,7 @@ def hold(llm: LLM, name: str, size: int) -> None:
 def drop(llm: LLM, name: str) -> None:
     """Free the device memory `hold` allocated as `name`."""
 
-    def free(worker: FuriosaWorker) -> None:
+    def free(worker: Worker) -> None:
         del vars(worker)[name]
 
     _ = llm.collective_rpc(free)

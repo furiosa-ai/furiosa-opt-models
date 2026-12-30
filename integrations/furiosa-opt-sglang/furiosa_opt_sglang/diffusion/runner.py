@@ -1,7 +1,7 @@
 """SGLang's diffusion pipeline over engine-owned components.
 
 - `Pipeline` loads the engine's components and keeps SGLang's request stages.
-- `TextEncoder`, `Transformer`, `VideoDecoder` and `AudioDecoder` expose each component's calls
+- `TextEncoder`, `Transformer`, `VideoVae` and `AudioVae` expose each component's calls
   through the Torch module interfaces those stages call.
 """
 
@@ -98,8 +98,8 @@ class Pipeline(bindings.Pipeline):
         modules = (loaded_modules or {}) | {
             "text_encoder": TextEncoder(owner.text(), device),
             "transformer": Transformer(owner.experts()["default"], device),
-            "video_vae": VideoDecoder(owner.video(), device, processor=processor),
-            "audio_vae": AudioDecoder(audio, device, sample_rate=SAMPLE_RATE),
+            "video_vae": VideoVae(owner.video(), device, processor=processor),
+            "audio_vae": AudioVae(audio, device, sample_rate=SAMPLE_RATE),
         }
         return super().load_modules(server_args, modules)
 
@@ -149,7 +149,7 @@ class Vae(nn.Module):
         return download(output, self.accelerator)
 
 
-class VideoDecoder(Vae):
+class VideoVae(Vae):
     def __init__(
         self,
         component: engine.diffusion.Vae[engine.device.Dram],
@@ -171,7 +171,7 @@ class VideoDecoder(Vae):
         return self.decode(latents)
 
 
-class AudioDecoder(Vae):
+class AudioVae(Vae):
     def __init__(
         self,
         component: engine.diffusion.Vae[engine.device.Dram],

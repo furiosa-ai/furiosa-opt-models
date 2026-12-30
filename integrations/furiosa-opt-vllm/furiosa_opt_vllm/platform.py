@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, final
 import psutil
 import torch
 from typing_extensions import override
-from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physical_gpu_ids
+from vllm.platforms import interface
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import bindings
-from furiosa_opt_vllm.decoder import config
+from furiosa_opt_vllm import bindings, config
+from furiosa_opt_vllm.decoder import config as decoder
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -26,10 +26,10 @@ if TYPE_CHECKING:
 
 
 @final
-class FuriosaPlatform(Platform):
+class Platform(interface.Platform):
     """vLLM platform for RNGD: host tensors, the plugin worker and no attention backend."""
 
-    _enum: PlatformEnum = PlatformEnum.OOT
+    _enum: interface.PlatformEnum = interface.PlatformEnum.OOT
     # vLLM's process groups place their tensors on this torch device; framework tensors are on
     # the host.
     device_name: str = "cpu"
@@ -62,7 +62,7 @@ class FuriosaPlatform(Platform):
     @classmethod
     @override
     def device_id_to_physical_device_id(cls, device_id: int) -> int:
-        if get_assigned_physical_gpu_ids() is not None:
+        if interface.get_assigned_physical_gpu_ids() is not None:
             # A worker publishes the chips vLLM assigned its replica, whose ranks index them.
             return super().device_id_to_physical_device_id(device_id)
         pes = range(engine.Placement.PE_COUNT)
@@ -87,11 +87,12 @@ class FuriosaPlatform(Platform):
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
         _ = config.Section.parse(vllm_config)
-        if (offloading := config.offloading_transfer(vllm_config)) is not None:
+        if (offloading := decoder.offloading_transfer(vllm_config)) is not None:
             vllm_config.kv_transfer_config = offloading
             # vLLM derives its own connector's config after this check, from a size it still sees.
             vllm_config.cache_config.kv_offloading_size = None
         config.refuse_unserved(vllm_config)
+        decoder.refuse_unserved(vllm_config)
         if vllm_config.speculative_config is not None:
             # Its proposers need the platform that vLLM is resolving as this module loads.
             from furiosa_opt_vllm.decoder.speculative import speculative
@@ -108,9 +109,9 @@ class FuriosaPlatform(Platform):
 
                 verify(vllm_config)
             else:
-                config.verify(vllm_config)
+                decoder.verify(vllm_config)
         if parallel_config.worker_cls == "auto":
-            parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
+            parallel_config.worker_cls = "furiosa_opt_vllm.worker.Worker"
 
     @classmethod
     @override
@@ -145,7 +146,7 @@ class FuriosaPlatform(Platform):
     @override
     def get_device_total_memory(cls, device_id: int = 0) -> int:
         raise NotImplementedError(
-            "furiosa-opt-vllm sizes KV through FuriosaWorker.determine_available_memory"
+            "furiosa-opt-vllm sizes KV through Worker.determine_available_memory"
         )
 
     @classmethod
@@ -181,4 +182,4 @@ class FuriosaPlatform(Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        config.validate_request(processed_inputs, params)
+        decoder.validate_request(processed_inputs, params)

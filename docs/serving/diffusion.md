@@ -10,7 +10,7 @@ Each integration has an optional package extra. Install it from the linked guide
 
 | Framework API | Plugin extra | Install guide |
 | --- | --- | --- |
-| vLLM-Omni | `furiosa-opt-vllm[omni]` | [Install vLLM](../getting-started/installation.md#vllm) |
+| vLLM-Omni | `furiosa-opt-vllm[diffusion]` | [Install vLLM](../getting-started/installation.md#vllm) |
 | SGLang Diffusion | `furiosa-opt-sglang[diffusion]` | [Install SGLang](../getting-started/installation.md#sglang) |
 
 The profile defines the supported checkpoint, task, input shape, and resource limits. Support for one profile does not imply support for every diffusion model or task that a framework can load.
@@ -148,7 +148,7 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
 
 === "vLLM-Omni"
 
-    Install the `omni` extra:
+    Install the `diffusion` extra:
 
     ```bash
     python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
@@ -166,7 +166,7 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
 
 #### Native binding reference and lifecycle
 
-A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/waveform oracle, and composable submodule equivalence checks. It uses vLLM as a conditioning harness and requires the `omni` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
+A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/waveform oracle, and composable submodule equivalence checks. It uses vLLM as a conditioning harness and requires the `diffusion` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
 
 ```bash
 python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \

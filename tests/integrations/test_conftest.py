@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import multiprocessing
 import os
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from pathlib import Path
 from textwrap import dedent
 from typing import NamedTuple, cast
@@ -571,7 +573,7 @@ BINDINGS = {
 def test_only_the_bindings_name_a_model(framework: str) -> None:
     """The plugin selects by what a model does; the names its framework registers one under stay in
     the binding modules."""
-    source = REPO_ROOT / f"integrations/furiosa-opt-{framework}/furiosa_opt_{framework}"
+    source = plugin_source(framework)
     named = [
         f"{path}:{number}: {line.strip()}"
         for file in sorted(source.rglob("*.py"))
@@ -592,6 +594,46 @@ def test_the_guard_knows_every_served_family() -> None:
     models += [entry["id"] for entry in INVENTORY.fixtures if entry.get("type") != "dataset"]
     unknown = [name for name in models if not FAMILY.search(name) and "Mamba" not in name]
     assert not unknown, f"FAMILY matches none of {unknown}"
+
+
+def plugin_source(framework: str) -> Path:
+    return REPO_ROOT / f"integrations/furiosa-opt-{framework}/furiosa_opt_{framework}"
+
+
+@pytest.mark.parametrize("framework", BINDINGS)
+def test_plugins_share_their_terms(framework: str) -> None:
+    """Both plugins call one thing by one name: a class takes no vendor prefix, `decoder` is the
+    model kind alone, a transfer helper uploads or downloads, and a contract serves every kind."""
+    source = plugin_source(framework)
+    names = {
+        (path.relative_to(source).as_posix(), node.name)
+        for path in source.rglob("*.py")
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+    }
+    prefixed = [name for _, name in names if name.startswith("Furiosa")]
+    overloaded = [
+        name for path, name in names if path.startswith("diffusion/") and name.endswith("Decoder")
+    ]
+    transfers = [(path, name) for path, name in names if name in ("to_device", "to_host")]
+    assert not (prefixed or overloaded or transfers), (prefixed, overloaded, transfers)
+    assert [path for path, name in names if name == "Contract"] == ["config.py"]
+    assert {("platform.py", "Platform"), ("worker.py", "Worker")} <= names
+
+    project = tomllib.loads((source.parent / "pyproject.toml").read_text())["project"]
+    extras = project["optional-dependencies"]
+    assert "diffusion" in extras and "omni" not in extras
+    assert any("diffusion" in requirement for requirement in extras["test"])
+
+
+def test_plugins_ship_one_draft_module() -> None:
+    """The wheels share no third package, so each carries the draft scheduling; the copies are the
+    same but for the package they import."""
+    vllm, sglang = (
+        (plugin_source(framework) / "decoder/speculative/draft.py").read_text()
+        for framework in ("vllm", "sglang")
+    )
+    assert vllm == sglang.replace("furiosa_opt_sglang", "furiosa_opt_vllm")
 
 
 def test_integrations_holds_only_the_plugins() -> None:

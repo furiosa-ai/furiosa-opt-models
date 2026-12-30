@@ -188,7 +188,7 @@ def h3_distributed(
         initialize_model_parallel,
     )
 
-    from furiosa_opt_vllm.diffusion.config import Platform
+    from furiosa_opt_vllm.diffusion.platform import Platform
 
     _ = resolve_checkpoint(local_checkpoint)  # Validate local inputs before model/device setup.
     rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"
@@ -397,12 +397,12 @@ def h3_forward(h3_pipeline: Loaded) -> Forward:
 def test_submodules_match_full_denoiser(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     """Running `embed -> blocks[0..N] -> head` over device tensors matches `Denoiser.forward`."""
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.diffusion.runner import to_device, to_step
+    from furiosa_opt_vllm.diffusion.runner import to_step, upload
 
     native, device = h3_pipeline.transformer, h3_pipeline.device
     step = Step.parse(**h3_forward.kwargs)
     prompt = engine.diffusion.Input(
-        condition=to_device(step.condition, device),
+        condition=upload(step.condition, device),
         position=engine.Tensor.from_dlpack(step.position),
     )
     metadata = native.metadata(prompt).to_device(device)

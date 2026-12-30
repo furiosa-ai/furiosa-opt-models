@@ -1,29 +1,48 @@
 """Draft tokens with a causal language model whose caches the target's block tables address.
 
-Without a mask token the model drafts each position after the first from the draft before it. With
-one it reads the mask there instead, in the calls that append the known tokens, so that one step's
-drafts are the outputs of one forward of the known tokens and the masks.
+- `DraftSession` owns the draft caches, and the leading tokens of each request it holds there.
+- Without a mask token the model drafts each position after the first from the draft before it. With
+  one it reads the mask there instead, in the calls that append the known tokens, so that one
+  step's drafts are the outputs of one forward of the known tokens and the masks.
+- `draft_placement`, `resolve_mask_token` and the `validate_draft_*` functions refuse a draft model
+  that cannot share the target's chips, token IDs or block tables.
 
-Intentionally duplicated with `furiosa_opt_sglang.decoder.speculative.draft`: request prefix
-tracking, block-table sharing and multi-step drafting are framework-side scheduling rather than
-stateless `furiosa_opt_models` compute, and the two plugins ship as independent wheels without a
-third shared package. Keep both copies in sync.
+Drafting schedules a framework's requests, so the engine does not own it, and the plugins ship as
+independent wheels without a third package: each carries this module, which a repository test holds
+to one text.
 """
 
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, final
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.decoder.inputs import Token, gather, read, upload
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterator, Sequence
 
     import numpy as np
     from numpy.typing import NDArray
+
+
+def draft_placement(
+    target: engine.Placement, requested: engine.Placement | None, parallelism: int
+) -> engine.Placement:
+    """Where a draft model on `parallelism` chips runs: on the target's chips, by default or for
+    its own placement, or on disjoint ones; partial overlap is refused."""
+    if requested is None or requested == target:
+        return target
+    if len(requested.chips) != parallelism:
+        raise ValueError(
+            f"draft placement must provide {parallelism} chips; got {len(requested.chips)}"
+        )
+    if set(requested.chips) & set(target.chips):
+        raise ValueError(f"draft placement {requested!r} overlaps target placement {target!r}")
+    return requested
 
 
 def paged_blocks(specs: Sequence[engine.decoder.cache.Spec], role: str) -> list[int]:
@@ -34,12 +53,57 @@ def paged_blocks(specs: Sequence[engine.decoder.cache.Spec], role: str) -> list[
     return sizes
 
 
+def validate_draft_decoder(
+    target: engine.decoder.Spec,
+    draft: engine.decoder.Spec,
+    context: int,
+) -> None:
+    """Require paged caches of the same block sizes, whose block tables both can read, and a draft
+    window of `context` positions."""
+    wanted = paged_blocks(target.cache, "target")
+    blocks = paged_blocks(draft.cache, "draft")
+    if blocks != wanted:
+        raise ValueError(
+            f"target and draft cache block sizes differ (target {wanted}, draft {blocks})"
+        )
+    if draft.window < context:
+        raise ValueError(
+            f"draft context window {draft.window} is shorter than required context {context}"
+        )
+
+
+def validate_draft_vocabulary(target: int, draft: int) -> None:
+    """Refuse a draft whose token IDs cannot index the target's vocabulary."""
+    if target != draft:
+        raise ValueError(
+            f"draft vocabulary size {draft} does not match target vocabulary size {target}"
+        )
+
+
+def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | None:
+    """The mask token a parallel draft model's config names: `dflash_config.mask_token_id` if
+    present, a set `mask_token_id`, else the first present of `dspark_noise_token_id`, `pard_token`
+    and `ptd_token_id`; none if that names none, and refused unless in `vocabulary`."""
+    dflash = config.get("dflash_config")
+    if isinstance(dflash, Mapping) and "mask_token_id" in dflash:
+        token = dflash["mask_token_id"]
+    elif config.get("mask_token_id") is not None:
+        token = config["mask_token_id"]
+    else:
+        names = ("dspark_noise_token_id", "pard_token", "ptd_token_id")
+        token = next((config[name] for name in names if name in config), None)
+    # A JSON boolean is an `int` too, and names no token.
+    if token is None or (type(token) is int and 0 <= token < vocabulary):
+        return token
+    raise ValueError(f"mask token ID {token!r} must lie in the vocabulary of {vocabulary} tokens")
+
+
 @dataclass(frozen=True, slots=True)
 class DraftRequest:
     """A request's known tokens, its block table of each cache, and how many drafts it asks for."""
 
     sequence: str
-    # A view of the framework's tokens, which stay as they are during one proposal.
+    # At least one token: a view of the framework's, which stay as they are during one proposal.
     tokens: Sequence[int] | NDArray[np.int32]
     blocks: tuple[tuple[int, ...], ...]
     drafts: int
@@ -47,8 +111,9 @@ class DraftRequest:
 
 @dataclass(frozen=True, slots=True)
 class _Plan:
-    """A request's `count` drafts, once its tokens from `start` on are in the caches."""
+    """The `count` drafts of the request at `index`, once its tokens from `start` on are cached."""
 
+    index: int
     request: DraftRequest
     start: int
     count: int
@@ -60,21 +125,56 @@ class _Plan:
 
 @dataclass(frozen=True, slots=True)
 class _Run:
-    """Consecutive positions `start:stop` of the plan at `index` in one call, whose last `kept`
-    rows each select a draft."""
+    """The positions `start:stop` of `plan` in one call."""
 
-    index: int
+    plan: _Plan
     start: int
     stop: int
-    kept: int
 
-    def split(self, at: int) -> tuple[_Run, _Run]:
-        """The positions before `at` and those from it, each with its own kept rows."""
-        kept = min(self.kept, self.stop - at)
-        return (
-            _Run(self.index, self.start, at, self.kept - kept),
-            _Run(self.index, at, self.stop, kept),
-        )
+    def slots(self, sizes: Sequence[int]) -> set[tuple[int, int]]:
+        """The slots this run writes in each cache, whose blocks hold `sizes` positions."""
+        return {
+            (cache, table[position // size] * size + position % size)
+            for cache, (table, size) in enumerate(zip(self.plan.request.blocks, sizes, strict=True))
+            for position in range(self.start, self.stop)
+        }
+
+    def sequence(self, kept: int) -> engine.decoder.Sequence:
+        """This run in a call that returns its last `kept` rows."""
+        length = self.stop - self.start
+        tables = [engine.decoder.cache.Table.Paged(table) for table in self.plan.request.blocks]
+        keep = engine.decoder.Keep.Range(length - kept, length)
+        return engine.decoder.Sequence(length, self.start, tables, keep=keep)
+
+
+def _calls(
+    runs: Sequence[_Run], sizes: Sequence[int], limits: engine.decoder.Spec
+) -> Iterator[list[_Run]]:
+    """`runs` split into the calls that `limits` allows, in order: within its rows and prompt
+    slots, and each cache slot written once a call, as requests sharing a prefix block would not."""
+    pending = deque(runs)
+    while pending:
+        rows, prompts = limits.rows, limits.prompt_slots
+        written: set[tuple[int, int]] = set()
+        call: list[_Run] = []
+        later: list[_Run] = []
+        while pending and rows:
+            run = pending.popleft()
+            stop = min(run.stop, run.start + (1 if prompts == 0 else rows))
+            fitting = replace(run, stop=stop)
+            if not written.isdisjoint(slots := fitting.slots(sizes)):
+                later.append(run)
+                continue
+            written |= slots
+            length = stop - run.start
+            rows -= length
+            if length > 1 and prompts is not None:
+                prompts -= 1
+            call.append(fitting)
+            if stop < run.stop:
+                later.append(replace(run, start=stop))
+        pending.extendleft(reversed(later))
+        yield call
 
 
 @final
@@ -105,24 +205,21 @@ class DraftSession:
         self, model: engine.CausalLM[engine.device.Dram], requests: Sequence[DraftRequest]
     ) -> list[list[int]]:
         """Each request's drafts by `model` in input order, bounded by its blocks and the model's
-        window."""
-        plans = {
-            index: plan
-            for index, request in enumerate(requests)
-            if (plan := self._plan(request, model.spec.window)).count > 0
-        }
+        window. `requests` name each sequence once."""
+        plans = self._plan(requests, model.spec.window)
         # A failed call may leave partial writes, so a retry rebuilds the prefix.
-        for plan in plans.values():
+        for plan in plans:
             self.retire(plan.request.sequence)
-        drafted: dict[int, list[Token]] = {index: [] for index in plans}
-        self._append(model, plans, drafted)
+        drafted: dict[int, list[Token]] = {plan.index: [] for plan in plans}
+        self._append(plans, model, drafted)
         if self._mask is None:
-            self._extend(model, plans, drafted)
+            self._extend(plans, model, drafted)
         proposed = read(drafted, self._device)
-        for plan in plans.values():
-            # Mask rows fill the drafted positions, so only the known tokens outlive the step.
-            held = plan.end + plan.count - 1 if self._mask is None else plan.end
-            self._held[plan.request.sequence] = held
+        # Mask rows fill the drafted positions, so only the known tokens outlive their step.
+        self._held |= {
+            plan.request.sequence: plan.end + (plan.count - 1 if self._mask is None else 0)
+            for plan in plans
+        }
         return [proposed.get(index, []) for index in range(len(requests))]
 
     def retire(self, sequence: str) -> None:
@@ -133,115 +230,72 @@ class DraftSession:
         """Forget every prefix, whose cache contents no longer count."""
         self._held.clear()
 
-    def _plan(self, request: DraftRequest, window: int) -> _Plan:
-        known = len(request.tokens)
-        tables = zip(request.blocks, self._sizes, strict=True)
-        capacity = min(window, *(len(table) * size for table, size in tables))
-        # The last known row yields the first draft without another cache slot. That row always
-        # runs again, because rejection may have replaced the draft it held.
-        count = min(request.drafts, capacity - known + 1)
-        return _Plan(request, min(self._held.get(request.sequence, 0), known - 1), count)
+    def _plan(self, requests: Sequence[DraftRequest], window: int) -> list[_Plan]:
+        plans: list[_Plan] = []
+        for index, request in enumerate(requests):
+            tables = zip(request.blocks, self._sizes, strict=True)
+            capacity = min(window, *(len(table) * size for table, size in tables))
+            # The last known row yields the first draft without another cache slot. That row always
+            # runs again, because rejection may have replaced the draft it held.
+            count = min(request.drafts, capacity - len(request.tokens) + 1)
+            if count > 0:
+                start = min(self._held.get(request.sequence, 0), len(request.tokens) - 1)
+                plans.append(_Plan(index, request, start, count))
+        return plans
 
     def _append(
         self,
+        plans: Sequence[_Plan],
         model: engine.CausalLM[engine.device.Dram],
-        plans: Mapping[int, _Plan],
         drafted: Mapping[int, list[Token]],
     ) -> None:
-        """Write each plan's known tokens, and its masks after them, and add to `drafted` what the
-        last known row and each mask row select."""
-        masks = {
-            index: 0 if self._mask is None else plan.count - 1 for index, plan in plans.items()
-        }
+        """Write each plan's known tokens, and its masks after them, and add the drafts that those
+        rows select to `drafted`."""
         runs = [
-            _Run(index, plan.start, plan.end + masks[index], masks[index] + 1)
-            for index, plan in plans.items()
+            _Run(plan, plan.start, plan.end + (0 if self._mask is None else plan.count - 1))
+            for plan in plans
         ]
-        for call in self._calls(plans, runs, model.spec):
+        for call in _calls(runs, self._sizes, model.spec):
             ids: list[int] = []
+            kept: list[tuple[_Run, int]] = []
             for run in call:
-                known = [
-                    int(token) for token in plans[run.index].request.tokens[run.start : run.stop]
-                ]
-                ids += known
+                ids += map(int, run.plan.request.tokens[run.start : run.stop])
                 if self._mask is not None:
-                    ids += [self._mask] * (run.stop - run.start - len(known))
-            tokens = upload(ids, self._vocabulary, self._device)
-            self._forward(model, tokens, call, plans, drafted)
+                    ids += [self._mask] * (run.stop - max(run.start, run.plan.end))
+                # The last known row selects the first draft, and each mask row one more.
+                kept.append((run, max(0, run.stop - max(run.start, run.plan.end - 1))))
+            self._forward(model, upload(ids, self._vocabulary, self._device), kept, drafted)
 
     def _extend(
         self,
+        plans: Sequence[_Plan],
         model: engine.CausalLM[engine.device.Dram],
-        plans: Mapping[int, _Plan],
         drafted: Mapping[int, list[Token]],
     ) -> None:
         """Append each plan's further drafts to `drafted`, one a step, each from the one before."""
-        for step in range(max((plan.count for plan in plans.values()), default=0) - 1):
+        for step in range(1, max((plan.count for plan in plans), default=0)):
             runs = [
-                _Run(index, plan.end + step, plan.end + step + 1, 1)
-                for index, plan in plans.items()
-                if plan.count > step + 1
+                _Run(plan, plan.end + step - 1, plan.end + step)
+                for plan in plans
+                if plan.count > step
             ]
-            for call in self._calls(plans, runs, model.spec):
-                tokens = gather([drafted[run.index][-1] for run in call], self._device)
-                self._forward(model, tokens, call, plans, drafted)
-
-    def _calls(
-        self, plans: Mapping[int, _Plan], runs: Sequence[_Run], limits: engine.decoder.Spec
-    ) -> Iterator[list[_Run]]:
-        """`runs` split into the calls that `limits` allows, in order: within its rows and prompt
-        slots, and each cache slot written once a call, as requests sharing a prefix block would
-        not."""
-        pending = deque(runs)
-        while pending:
-            rows, prompts = limits.rows, limits.prompt_slots
-            written: set[tuple[int, int]] = set()
-            call: list[_Run] = []
-            later: list[_Run] = []
-            while pending and rows:
-                run = pending.popleft()
-                head, rest = run.split(min(run.stop, run.start + (1 if prompts == 0 else rows)))
-                slots = self._slots(plans[run.index].request, head)
-                if not written.isdisjoint(slots):
-                    later.append(run)
-                    continue
-                written |= slots
-                rows -= head.stop - head.start
-                if prompts is not None and head.stop - head.start > 1:
-                    prompts -= 1
-                call.append(head)
-                if rest.start < rest.stop:
-                    later.append(rest)
-            pending.extendleft(reversed(later))
-            yield call
-
-    def _slots(self, request: DraftRequest, run: _Run) -> set[tuple[int, int]]:
-        """The position of each cache, counted across its blocks, that `run` writes."""
-        return {
-            (cache, table[position // size] * size + position % size)
-            for cache, (table, size) in enumerate(zip(request.blocks, self._sizes, strict=True))
-            for position in range(run.start, run.stop)
-        }
+            for call in _calls(runs, self._sizes, model.spec):
+                tokens = gather([drafted[run.plan.index][-1] for run in call], self._device)
+                self._forward(model, tokens, [(run, 1) for run in call], drafted)
 
     def _forward(
         self,
         model: engine.CausalLM[engine.device.Dram],
         tokens: engine.Tensor[engine.device.Dram],
-        call: Sequence[_Run],
-        plans: Mapping[int, _Plan],
+        kept: Sequence[tuple[_Run, int]],
         drafted: Mapping[int, list[Token]],
     ) -> None:
-        """Submit `call`, whose output rows are the next drafts of its plans."""
-        sequences: list[engine.decoder.Sequence] = []
-        for run in call:
-            length = run.stop - run.start
-            tables = map(engine.decoder.cache.Table.Paged, plans[run.index].request.blocks)
-            keep = engine.decoder.Keep.Range(length - run.kept, length)
-            sequences.append(engine.decoder.Sequence(length, run.start, list(tables), keep=keep))
+        """Submit one call of the runs in `kept`, whose last rows are their plans' next drafts."""
+        sequences = [run.sequence(rows) for run, rows in kept]
         metadata = model.metadata(sequences, self._caches).to_device(self._device)
         output = model.forward(
             self._device, engine.decoder.Input.ids(tokens), metadata, self._caches
         )
-        selecting = (run.index for run in call for _ in range(run.kept))
-        for row, index in enumerate(selecting):
+        selected = (run.plan.index for run, rows in kept for _ in range(rows))
+        for row, index in enumerate(selected):
             drafted[index].append(Token(output, row))

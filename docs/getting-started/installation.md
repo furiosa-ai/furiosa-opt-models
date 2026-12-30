@@ -54,7 +54,7 @@ CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furios
 <!-- --8<-- [end:vllm] -->
 
 Installation registers the platform plugin with vLLM.
-The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, installs vLLM-Omni for [diffusion serving](../serving/diffusion.md).
+The `diffusion` extra, `./integrations/furiosa-opt-vllm[diffusion]`, installs vLLM-Omni for [diffusion serving](../serving/diffusion.md).
 The plugin uses [vLLM's CPU build](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/), whose torch comes from PyTorch's CPU index.
 
 ### SGLang

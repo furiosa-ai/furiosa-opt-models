@@ -19,7 +19,7 @@ from vllm_omni.diffusion.hooks import HookRegistry
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, bindings
 from furiosa_opt_vllm.diffusion.inputs import Step
-from furiosa_opt_vllm.diffusion.runner import Adapter, Transformer, to_step
+from furiosa_opt_vllm.diffusion.runner import Adapter, Transformer, download, to_step
 
 _HOOK = "teacache"
 _CONTEXT = "teacache_positive"
@@ -51,18 +51,18 @@ class Hook(TeaCacheHook):
         hidden, time = denoiser.embed().forward(device, to_step(step, device), metadata)
         first, *rest = denoiser.blocks()
         hidden = first.forward(device, hidden, time, metadata)
-        probe = torch.from_dlpack(hidden.to_host(device)).clone()
+        probe = download(hidden, device).clone()
         if self._should_compute_full_transformer(state, probe) or self._residual is None:
             # Without an anchor, a failure below makes the next step compute in full.
             state.previous_modulated_input = self._residual = None
             for layer in rest:
                 hidden = layer.forward(device, hidden, time, metadata)
-            residual = torch.from_dlpack(hidden.to_host(device)) - probe
+            residual = download(hidden, device) - probe
         else:
             residual = self._residual
             reused = engine.Tensor.from_dlpack((probe + residual).contiguous())
             _ = reused.to_device(device, out=hidden).wait()
-        result = module.to_host(denoiser.head().forward(device, hidden, time, metadata), step)
+        result = module.velocities(denoiser.head().forward(device, hidden, time, metadata), step)
         state.previous_modulated_input, self._residual = probe, residual
         state.cnt += 1
         self._forward_cnt += 1

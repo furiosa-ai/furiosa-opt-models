@@ -128,7 +128,7 @@ def step(
         for items, embed in ((vision, _embed_vision), (audio, _embed_audio)):
             if not items:
                 continue
-            host_rows = to_host(embed(model, items), items, model.device)
+            host_rows = download(embed(model, items), items, model.device)
             # vLLM's helper requires torch tensors, so run it after the required host transfer.
             sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(items))
             # The upstream check above establishes one 2D output per feature.
@@ -159,7 +159,7 @@ def _embed_audio(
     return model.audio.forward(model.device, clips)
 
 
-def to_host(
+def download(
     items: Sequence[engine.Tensor[engine.device.Dram]],
     features: Sequence[MultiModalFeatureSpec],
     device: engine.Device,

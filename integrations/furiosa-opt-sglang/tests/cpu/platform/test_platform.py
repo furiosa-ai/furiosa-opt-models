@@ -12,6 +12,7 @@ from transformers import AutoConfig
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused
+from furiosa_opt_sglang.config import REQUESTED, SERVED, refuse
 from furiosa_opt_sglang.decoder.config import (
     ALGORITHMS,
     ATTENTION,
@@ -19,11 +20,8 @@ from furiosa_opt_sglang.decoder.config import (
     DRAFT_PLACEMENT_ENV,
     HIERARCHICAL,
     RECURRENT,
-    REQUESTED,
-    SERVED,
     SPECULATION,
     DraftPlacement,
-    refuse,
     speculation,
 )
 from furiosa_opt_sglang.encoder.config import ENCODER_ONLY

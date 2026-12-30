@@ -2,4 +2,4 @@
 
 
 def register() -> str:
-    return "furiosa_opt_vllm.diffusion.config.Platform"
+    return "furiosa_opt_vllm.diffusion.platform.Platform"

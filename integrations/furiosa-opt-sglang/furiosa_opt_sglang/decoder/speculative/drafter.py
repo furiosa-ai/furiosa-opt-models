@@ -16,12 +16,14 @@ from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, refusing
 from furiosa_opt_sglang.checkpoint import Source
+from furiosa_opt_sglang.config import CACHE_DTYPES
 from furiosa_opt_sglang.decoder.cache import budget
-from furiosa_opt_sglang.decoder.config import CACHE_DTYPES, DRAFT_PLACEMENT_ENV, DraftPlacement
+from furiosa_opt_sglang.decoder.config import DRAFT_PLACEMENT_ENV, DraftPlacement
 from furiosa_opt_sglang.decoder.speculative.draft import (
     DraftRequest,
     DraftSession,
     draft_placement,
+    resolve_mask_token,
     validate_draft_decoder,
     validate_draft_vocabulary,
 )
@@ -36,24 +38,6 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.decoder.speculative import Decoding
 
 
-def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | None:
-    """The mask token a parallel draft model's config names: `dflash_config.mask_token_id` if
-    present, a set `mask_token_id`, else the first present of `dspark_noise_token_id`, `pard_token`
-    and `ptd_token_id`; none if that names none, and refused unless in `vocabulary`."""
-    dflash = config.get("dflash_config")
-    if isinstance(dflash, Mapping) and "mask_token_id" in dflash:
-        token = dflash["mask_token_id"]
-    elif config.get("mask_token_id") is not None:
-        token = config["mask_token_id"]
-    else:
-        names = ("dspark_noise_token_id", "pard_token", "ptd_token_id")
-        token = next((config[name] for name in names if name in config), None)
-    # A JSON boolean is an `int` too, and names no token.
-    if token is None or (type(token) is int and 0 <= token < vocabulary):
-        return token
-    raise ValueError(f"mask token ID {token!r} must lie in the vocabulary of {vocabulary} tokens")
-
-
 @dataclass(slots=True)
 class Drafter:
     """A draft model and the session of its cache, which `allocate` sizes with the target's."""
@@ -61,6 +45,8 @@ class Drafter:
     decoder: Decoder
     mask: int | None
     session: DraftSession = field(init=False)
+    # The requests the session may hold a prefix of; SGLang names no request that finished.
+    held: set[str] = field(default_factory=set)
 
     @classmethod
     def load(cls, options: ServerArgs, target: Decoder, context: int) -> Drafter:
@@ -148,7 +134,9 @@ class Drafter:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
         model = self.decoder.active
         assert isinstance(model, engine.CausalLM), "a draft loads as a causal language model"
-        self.session.retain([request.rid for request in requests])
+        rids = {request.rid for request in requests}
+        self.forget(self.held - rids)
+        self.held |= rids
         return self.session.propose(
             model,
             [
@@ -161,7 +149,9 @@ class Drafter:
         """Drop the cached tokens of `rids`."""
         for rid in rids:
             self.session.retire(rid)
+        self.held -= rids
 
     def reset(self) -> None:
         """Forget every cached request prefix."""
         self.session.reset()
+        self.held.clear()

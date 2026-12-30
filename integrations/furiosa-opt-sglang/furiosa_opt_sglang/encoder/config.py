@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Final, TypeVar
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import refusing
 from furiosa_opt_sglang.checkpoint import Source
-from furiosa_opt_sglang.decoder.config import Contract, one_of
+from furiosa_opt_sglang.config import Contract, one_of
 from furiosa_opt_sglang.encoder.inputs import adapter_for
 
 if TYPE_CHECKING:

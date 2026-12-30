@@ -28,7 +28,7 @@ from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 if TYPE_CHECKING:
     from vllm import RequestOutput
 
-    from furiosa_opt_vllm.worker import FuriosaWorker
+    from furiosa_opt_vllm.worker import Worker
 
 TARGET: Final = "Qwen/Qwen3-1.7B"
 DRAFT: Final = "amd/PARD-Qwen3-0.6B"
@@ -194,7 +194,7 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     target = "Qwen/Qwen3-0.6B"
 
-    def residency(worker: FuriosaWorker) -> tuple[bool, ...]:
+    def residency(worker: Worker) -> tuple[bool, ...]:
         runner = worker.runner
         assert isinstance(runner, Causal)
         drafter = runner.loaded.drafter

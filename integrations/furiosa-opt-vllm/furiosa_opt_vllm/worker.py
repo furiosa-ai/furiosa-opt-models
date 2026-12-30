@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
 
 @final
-class FuriosaWorker(WorkerBase):
+class Worker(WorkerBase):
     """vLLM worker whose calls go to the runner it creates in `init_device`."""
 
     def __init__(

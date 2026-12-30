@@ -12,7 +12,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from typing_extensions import override
 
 from furiosa_opt_sglang import Refused
-from furiosa_opt_sglang.decoder.config import Contract, one_of, refuse
+from furiosa_opt_sglang.config import Contract, one_of, refuse
 
 from . import bindings
 from .inputs import COMPONENTS, FPS, FRAMES, HEIGHT, REVISION, WIDTH

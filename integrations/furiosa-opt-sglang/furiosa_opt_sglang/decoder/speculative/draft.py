@@ -4,18 +4,18 @@
 - Without a mask token the model drafts each position after the first from the draft before it. With
   one it reads the mask there instead, in the calls that append the known tokens, so that one
   step's drafts are the outputs of one forward of the known tokens and the masks.
-- `draft_placement` and the `validate_draft_*` functions refuse a draft model that cannot share the
-  target's chips, token IDs or block tables.
+- `draft_placement`, `resolve_mask_token` and the `validate_draft_*` functions refuse a draft model
+  that cannot share the target's chips, token IDs or block tables.
 
-Intentionally duplicated with `furiosa_opt_vllm.decoder.speculative.draft`: request prefix
-tracking, block-table sharing and multi-step drafting are framework-side scheduling rather than
-stateless `furiosa_opt_models` compute, and the two plugins ship as independent wheels without a
-third shared package. Keep both copies in sync.
+Drafting schedules a framework's requests, so the engine does not own it, and the plugins ship as
+independent wheels without a third package: each carries this module, which a repository test holds
+to one text.
 """
 
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, final
 
@@ -23,7 +23,10 @@ import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder.inputs import Token, gather, read, upload
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterator, Sequence
+
+    import numpy as np
+    from numpy.typing import NDArray
 
 
 def draft_placement(
@@ -77,20 +80,33 @@ def validate_draft_vocabulary(target: int, draft: int) -> None:
         )
 
 
+def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | None:
+    """The mask token a parallel draft model's config names: `dflash_config.mask_token_id` if
+    present, a set `mask_token_id`, else the first present of `dspark_noise_token_id`, `pard_token`
+    and `ptd_token_id`; none if that names none, and refused unless in `vocabulary`."""
+    dflash = config.get("dflash_config")
+    if isinstance(dflash, Mapping) and "mask_token_id" in dflash:
+        token = dflash["mask_token_id"]
+    elif config.get("mask_token_id") is not None:
+        token = config["mask_token_id"]
+    else:
+        names = ("dspark_noise_token_id", "pard_token", "ptd_token_id")
+        token = next((config[name] for name in names if name in config), None)
+    # A JSON boolean is an `int` too, and names no token.
+    if token is None or (type(token) is int and 0 <= token < vocabulary):
+        return token
+    raise ValueError(f"mask token ID {token!r} must lie in the vocabulary of {vocabulary} tokens")
+
+
 @dataclass(frozen=True, slots=True)
 class DraftRequest:
     """A request's known tokens, its block table of each cache, and how many drafts it asks for."""
 
     sequence: str
-    tokens: Sequence[int]
+    # At least one token: a view of the framework's, which stay as they are during one proposal.
+    tokens: Sequence[int] | NDArray[np.int32]
     blocks: tuple[tuple[int, ...], ...]
     drafts: int
-
-    def __post_init__(self) -> None:
-        if self.drafts < 0:
-            raise ValueError("draft count must be nonnegative")
-        if len(self.tokens) < 1:
-            raise ValueError("a draft request must contain at least one known token")
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,7 +195,6 @@ class DraftSession:
         """A session of `blocks` blocks of a cache of each of `specs`, for draft models on `device`
         whose token IDs index `vocabulary`."""
         self._sizes = paged_blocks(specs, "draft")
-        self._specs = list(specs)
         self._device = device
         self._vocabulary = vocabulary
         self._mask = mask
@@ -190,9 +205,7 @@ class DraftSession:
         self, model: engine.CausalLM[engine.device.Dram], requests: Sequence[DraftRequest]
     ) -> list[list[int]]:
         """Each request's drafts by `model` in input order, bounded by its blocks and the model's
-        window."""
-        if model.spec.cache != self._specs:
-            raise ValueError("the draft model's cache layout differs from the session's")
+        window. `requests` name each sequence once."""
         plans = self._plan(requests, model.spec.window)
         # A failed call may leave partial writes, so a retry rebuilds the prefix.
         for plan in plans:
@@ -213,23 +226,13 @@ class DraftSession:
         """Forget a prefix before its request ID, tokens or blocks are reused."""
         _ = self._held.pop(sequence, None)
 
-    def retain(self, sequences: Sequence[str]) -> None:
-        """Keep prefixes only for `sequences`; SGLang tells no proposer that a request finished."""
-        self._held = {key: self._held[key] for key in sequences if key in self._held}
-
     def reset(self) -> None:
         """Forget every prefix, whose cache contents no longer count."""
         self._held.clear()
 
     def _plan(self, requests: Sequence[DraftRequest], window: int) -> list[_Plan]:
-        if len({request.sequence for request in requests}) != len(requests):
-            raise ValueError("a drafting batch must contain each sequence at most once")
         plans: list[_Plan] = []
         for index, request in enumerate(requests):
-            if len(request.blocks) != len(self._sizes):
-                raise ValueError(
-                    f"got {len(request.blocks)} request tables for {len(self._sizes)} draft caches"
-                )
             tables = zip(request.blocks, self._sizes, strict=True)
             capacity = min(window, *(len(table) * size for table, size in tables))
             # The last known row yields the first draft without another cache slot. That row always

@@ -6,7 +6,7 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.core.sched.output import SchedulerOutput
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.worker import FuriosaWorker
+from furiosa_opt_vllm.worker import Worker
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -15,7 +15,7 @@ def test_propagates_failure(served: Path) -> None:
     config = EngineArgs(
         model=str(served), dtype="bfloat16", skip_tokenizer_init=True
     ).create_engine_config()
-    worker = FuriosaWorker(config, local_rank=0, rank=0, distributed_init_method="")
+    worker = Worker(config, local_rank=0, rank=0, distributed_init_method="")
     worker.init_device()
     # Sampling before any execution fails, as a sampler error does.
     with pytest.raises(RuntimeError) as failed:

@@ -38,10 +38,11 @@ from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.checkpoint import Location, Source
+from furiosa_opt_vllm.config import Placement, Section
 from furiosa_opt_vllm.decoder.cache import offload
-from furiosa_opt_vllm.decoder.config import Placement, Section, quantization
+from furiosa_opt_vllm.decoder.config import quantization
 from furiosa_opt_vllm.decoder.speculative import Draft, Method
-from furiosa_opt_vllm.platform import FuriosaPlatform
+from furiosa_opt_vllm.platform import Platform
 
 # Every speculative method vLLM names.
 UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
@@ -65,7 +66,7 @@ def test_refuses_bad_placement(placement: dict[str, list[int]]) -> None:
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     config.additional_config = {"furiosa": {"draft_placement": placement}}
     with pytest.raises(Refused) as error:
-        FuriosaPlatform.check_and_update_config(config)
+        Platform.check_and_update_config(config)
     assert error.value.option == "additional_config.furiosa"
 
 
@@ -81,7 +82,7 @@ def test_keeps_given_placement(served: Path) -> None:
 def test_opens_visible_chips(monkeypatch: pytest.MonkeyPatch) -> None:
     """A local rank names the chip at its rank in the runtime's mask of visible chips."""
     monkeypatch.setenv("FURIOSA_VISIBLE_CHIPS", "5,3")
-    assert [FuriosaPlatform.device_id_to_physical_device_id(rank) for rank in range(2)] == [5, 3]
+    assert [Platform.device_id_to_physical_device_id(rank) for rank in range(2)] == [5, 3]
 
 
 @pytest.mark.parametrize(
@@ -106,7 +107,7 @@ def test_refuses_unserved_requests(
 ) -> None:
     """A request that needs vocabulary scores or takes embeddings is refused before it is queued."""
     with pytest.raises(Refused) as error:
-        FuriosaPlatform.validate_request(inputs, params)
+        Platform.validate_request(inputs, params)
     assert error.value.option == option
 
 
@@ -320,7 +321,7 @@ def test_names_option(
     target = config.parallel_config if section == "parallel" else config.cache_config
     setattr(target, option, value)
     with pytest.raises(Refused) as error:
-        FuriosaPlatform.check_and_update_config(config)
+        Platform.check_and_update_config(config)
     assert error.value.option == option
 
 

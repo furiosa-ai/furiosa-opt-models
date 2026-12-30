@@ -30,10 +30,8 @@ class Positioned:
             case modality:
                 raise NotImplementedError(f"the vision adapter embeds no {modality}")
         valid = ~(positions == -1).all(dim=-1)
-        rows = patches[valid].to(torch.bfloat16).detach()
-        return engine.encoder.Image(
-            engine.Tensor.from_dlpack(rows).to_device(device), positions[valid].tolist()
-        )
+        rows = patches[valid]
+        return engine.encoder.Image(upload(rows, device), positions[valid].tolist())
 
     def prepare_audio(
         self, feature: MultiModalFeatureSpec, device: engine.Device
@@ -41,8 +39,8 @@ class Positioned:
         # vLLM preserves the processor's padded audio frames alongside their validity mask.
         data = _tensors(feature)
         valid = data["input_features_mask"].to(torch.bool)
-        rows = data["input_features_padded"][valid].to(torch.bfloat16).detach()
-        return engine.encoder.Clip(engine.Tensor.from_dlpack(rows).to_device(device))
+        rows = data["input_features_padded"][valid]
+        return engine.encoder.Clip(upload(rows, device))
 
 
 ADAPTERS: Final = {POSITIONED: Positioned}
@@ -56,6 +54,10 @@ def adapter_for(architectures: Sequence[str]) -> Positioned:
     raise NotImplementedError(
         f"no vLLM encoder input adapter is registered for architectures {tuple(architectures)}"
     )
+
+
+def upload(rows: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
+    return engine.Tensor.from_dlpack(rows.to(torch.bfloat16).detach()).to_device(device)
 
 
 def _tensors(feature: MultiModalFeatureSpec) -> Mapping[str, torch.Tensor]:

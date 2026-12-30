@@ -90,8 +90,12 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     return compose(registered, {name: available[name] for name in served}, device)
 
 
-def to_device(values: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
+def upload(values: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
     return engine.Tensor.from_dlpack(values).to_device(device)
+
+
+def download(values: engine.Tensor[engine.device.Dram], device: engine.Device) -> torch.Tensor:
+    return torch.from_dlpack(values.to_host(device))
 
 
 class Config(BaseModel):
@@ -115,8 +119,8 @@ class Adapter(nn.Module):
     def compute(self, operand: torch.Tensor) -> torch.Tensor:
         """The component's one output of `operand`, back on the host."""
         assert not isinstance(self.component, engine.diffusion.Denoiser)
-        output = self.component.forward(self.npu, to_device(operand, self.npu))
-        return torch.from_dlpack(output.to_host(self.npu))
+        output = self.component.forward(self.npu, upload(operand, self.npu))
+        return download(output, self.npu)
 
     # The engine answers architecture calls; the skeleton keeps host state such as a processor.
     @override
@@ -146,7 +150,7 @@ class TextEncoder(Adapter):
         return self.forward(input_ids, **media)
 
 
-class VideoDecoder(Adapter):
+class VideoVae(Adapter):
     """Expose the video decoder entry point supported by its framework module."""
 
     @override
@@ -167,7 +171,7 @@ class VideoDecoder(Adapter):
         return self.forward(z, frame_num, process_image)
 
 
-class ChunkedVideoDecoder(Adapter):
+class ChunkedVideoVae(Adapter):
     """Publish engine-decoded frames through the framework's normalized chunk contract."""
 
     def decode_with_chunks(
@@ -180,7 +184,7 @@ class ChunkedVideoDecoder(Adapter):
                 on_chunk(chunk)
 
 
-class AudioDecoder(Adapter):
+class AudioVae(Adapter):
     """Expose the audio decoder entry point supported by its framework module."""
 
     @override
@@ -208,7 +212,7 @@ class Transformer(Adapter):
     def forward(self, **call: object) -> tuple[torch.Tensor, torch.Tensor]:
         step = Step.parse(**call)
         output = self.denoiser.forward(self.npu, to_step(step, self.npu), self.conditioning(step))
-        return self.to_host(output, step)
+        return self.velocities(output, step)
 
     def conditioning(self, step: Step) -> engine.diffusion.Metadata[engine.device.Dram]:
         prompt = step.condition, step.position
@@ -219,7 +223,7 @@ class Transformer(Adapter):
         ):
             self.prompt = self.metadata = None
             operands = engine.diffusion.Input(
-                condition=to_device(step.condition, self.npu),
+                condition=upload(step.condition, self.npu),
                 position=engine.Tensor.from_dlpack(step.position),
             )
             self.metadata = self.denoiser.metadata(operands).to_device(self.npu)
@@ -227,12 +231,12 @@ class Transformer(Adapter):
             self.prompt = step.condition.clone(), step.position
         return self.metadata
 
-    def to_host(
+    def velocities(
         self, output: engine.diffusion.Output, step: Step
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert output.audio is not None, "an audio and video step returns both velocities"
-        video = torch.from_dlpack(output.video.to_host(self.npu))[step.selected]
-        audio = torch.from_dlpack(output.audio.to_host(self.npu))
+        video = download(output.video, self.npu)[step.selected]
+        audio = download(output.audio, self.npu)
         return torch.where(step.video_mask[:, None], video, 0.0), torch.where(
             step.audio_mask[:, None], audio, 0.0
         )
@@ -240,17 +244,17 @@ class Transformer(Adapter):
 
 def to_step(step: Step, device: engine.Device) -> engine.diffusion.Step:
     latent = engine.diffusion.Latent.audio_video(
-        to_device(step.video, device), to_device(step.audio, device)
+        upload(step.video, device), upload(step.audio, device)
     )
-    return engine.diffusion.Step(time=to_device(step.time, device), latent=latent)
+    return engine.diffusion.Step(time=upload(step.time, device), latent=latent)
 
 
 # The adapter of each component's architecture, by its `model_index.json` name.
 ADAPTERS: Final[Mapping[str, type[Adapter]]] = {
     "transformer": Transformer,
     "text_encoder": TextEncoder,
-    "video_vae": VideoDecoder,
-    "audio_vae": AudioDecoder,
+    "video_vae": VideoVae,
+    "audio_vae": AudioVae,
 }
 
 
@@ -320,7 +324,7 @@ def compose(
         ):
             # The upstream chunk loop calls private decoder primitives, bypassing decode_base.
             # Intercept that outer protocol while retaining the engine-backed inner model.
-            replace(wrapper, ChunkedVideoDecoder(component, wrapper, npu))
+            replace(wrapper, ChunkedVideoVae(component, wrapper, npu))
     sources.clear()
     return pipeline
 

@@ -6,10 +6,16 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, assert_never
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm import Refused, refusing
 from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.decoder.cache import block_bytes, budget, fit
-from furiosa_opt_vllm.decoder.speculative.draft import DraftRequest, DraftSession, paged_blocks
+from furiosa_opt_vllm.decoder.speculative.draft import (
+    DraftRequest,
+    DraftSession,
+    draft_placement,
+    validate_draft_decoder,
+    validate_draft_vocabulary,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -20,36 +26,6 @@ if TYPE_CHECKING:
     from furiosa_opt_vllm.decoder.config import Root
     from furiosa_opt_vllm.decoder.runner import Decoder, Tag
     from furiosa_opt_vllm.decoder.speculative import Draft
-
-
-def draft_placement(
-    target: engine.Placement, requested: engine.Placement | None, chips: int
-) -> engine.Placement:
-    """Where a draft model on `chips` chips loads: the target's placement by default, or the
-    `requested` one if it is the target's or shares no chip with it."""
-    if requested is None:
-        return target
-    if len(requested.chips) != chips:
-        raise ValueError(f"draft placement must provide {chips} chips; got {len(requested.chips)}")
-    if requested != target and set(requested.chips) & set(target.chips):
-        raise ValueError(f"draft placement {requested!r} overlaps target placement {target!r}")
-    return requested
-
-
-def validate_draft_decoder(
-    target: engine.decoder.Spec, draft: engine.decoder.Spec, context: int
-) -> None:
-    """Require paged caches of the same block sizes, whose block tables both can read, and a draft
-    window of `context` positions."""
-    wanted, blocks = paged_blocks(target.cache, "target"), paged_blocks(draft.cache, "draft")
-    if blocks != wanted:
-        raise ValueError(
-            f"target and draft cache block sizes differ (target {wanted}, draft {blocks})"
-        )
-    if draft.window < context:
-        raise ValueError(
-            f"draft context window {draft.window} is shorter than required context {context}"
-        )
 
 
 def tokenizer_vocabulary(config: ModelConfig) -> Mapping[str, int]:
@@ -82,8 +58,8 @@ class Drafter:
     ) -> Drafter:
         """Load `draft` beside token-input `target` after matching tokenizer IDs and cache shape."""
 
-        def refused(reason: object) -> Refused:
-            return Refused("speculative_config.model", str(reason))
+        def refused(reason: str) -> Refused:
+            return Refused("speculative_config.model", reason)
 
         if target is None:
             raise refused(
@@ -93,11 +69,8 @@ class Drafter:
             raise refused("requires the target tokenizer configuration")
         # The vocabulary decides before the draft model loads, so a refusal reads no weight.
         vocabulary = draft.model.get_vocab_size()
-        if target.vocabulary != vocabulary:
-            raise refused(
-                f"draft vocabulary size {vocabulary} does not match target vocabulary size "
-                + f"{target.vocabulary}"
-            )
+        with refusing("speculative_config.model"):
+            validate_draft_vocabulary(target.vocabulary, vocabulary)
         if tokenizer_vocabulary(target_config) != tokenizer_vocabulary(draft.model):
             raise refused(
                 "speculative_config.model requires matching target and draft token-to-ID mappings"
@@ -106,19 +79,15 @@ class Drafter:
         options = draft.options
         # The config alone selects the stored model, so a draft model whose cache cannot follow the
         # target's is refused before a device opens or a weight is read.
-        try:
+        with refusing("speculative_config.model"):
             model = engine.CausalLM(location.open(), **options)
             validate_draft_decoder(target.model.spec, model.spec, draft.max_model_len)
-        except (NotImplementedError, ValueError) as error:
-            raise refused(error) from None
         requested = None if draft.placement is None else draft.placement.engine()
         device = target.device
-        try:
+        with refusing("additional_config.furiosa.draft_placement"):
             placement = draft_placement(device.placement, requested, options["chips"])
             if placement != device.placement:
                 device = engine.Device(placement)
-        except ValueError as error:
-            raise Refused("additional_config.furiosa.draft_placement", str(error)) from None
         # The draft model sleeps as the target does and takes its token IDs.
         decoder = replace(
             target, model=model, options=options, checkpoint=location, device=device
