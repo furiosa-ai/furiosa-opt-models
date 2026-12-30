@@ -1,5 +1,7 @@
+import json
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch
@@ -279,43 +281,40 @@ def test_restores_pending(state: State) -> None:
     assert state.requests == {} and state.draws == {}
 
 
-@pytest.mark.parametrize(
-    ("scheduled", "slots", "calls"),
-    [
-        ({}, None, []),
-        # A prompt longer than a call goes on where the call before it ended.
-        (
-            {"a": range(2, 7), "b": range(9, 10)},
-            None,
-            [
-                Rows(["a"] * 4, [2, 3, 4, 5]),
-                Rows(["a", "b"], [6, 9]),
-            ],
-        ),
-        # The second prompt waits for the next call, which has the one prompt slot free again.
-        (
-            {"a": range(2), "b": range(2)},
-            1,
-            [Rows(["a", "a"], [0, 1]), Rows(["b", "b"], [0, 1])],
-        ),
-    ],
-    ids=["idle", "rows", "prompt-slots"],
-)
-def test_splits_a_step_into_calls(
-    scheduled: dict[str, range], slots: int | None, calls: list[Rows]
-) -> None:
+@pytest.fixture
+def spec(served: Path) -> engine.decoder.Spec:
+    """The decoder's limits from its checkpoint config, without loading weights or a device."""
+    config = json.loads((served / "config.json").read_text())
+    return engine.CausalLM(engine.Checkpoint({"config.json": config}, {})).spec
+
+
+def test_splits_a_step_into_calls(spec: engine.decoder.Spec) -> None:
     """Calls run every scheduled position once and in order, within a call's rows and prompts."""
-    assert list(plan_calls(scheduled, 4, slots)) == calls
+    assert list(plan_calls({}, spec, {})) == []
+    (cache,) = spec.cache
+    count = spec.rows
+    blocks = {"a": [list(range(-(-(count + 1) // cache.block_size)))], "b": [[count + 1]]}
+    assert list(plan_calls({"a": range(count + 1), "b": range(1)}, spec, blocks)) == [
+        Rows(["a"] * count, list(range(count))),
+        Rows(["a", "b"], [count, 0]),
+    ]
+    assert spec.prompt_slots is not None
+    prompts = {str(i): range(2) for i in range(spec.prompt_slots + 1)}
+    blocks = {req_id: [[i]] for i, req_id in enumerate(prompts)}
+    assert list(plan_calls(prompts, spec, blocks)) == [
+        Rows([str(i) for i in range(spec.prompt_slots) for _ in range(2)], [0, 1] * spec.prompt_slots),
+        Rows([str(spec.prompt_slots)] * 2, [0, 1]),
+    ]
 
 
-def test_splits_shared_prefix_dependencies() -> None:
+def test_splits_shared_prefix_dependencies(spec: engine.decoder.Spec) -> None:
     """A request reading a prefix written in this step follows its writer's call."""
+    (cache,) = spec.cache
+    count = cache.block_size
     assert list(
         plan_calls(
-            {"writer": range(4), "reader": range(4, 5)},
-            8,
-            None,
-            blocks={"writer": [[0]], "reader": [[0, 1]]},
-            cache=[engine.decoder.cache.Spec.Paged([0], 4, 64)],
+            {"writer": range(count), "reader": range(count, count + 1)},
+            spec,
+            {"writer": [[0]], "reader": [[0, 1]]},
         )
-    ) == [Rows(["writer"] * 4, [0, 1, 2, 3]), Rows(["reader"], [4])]
+    ) == [Rows(["writer"] * count, list(range(count))), Rows(["reader"], [count])]

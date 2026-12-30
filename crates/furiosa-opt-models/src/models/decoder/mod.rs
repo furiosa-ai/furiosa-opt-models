@@ -30,7 +30,7 @@ pub use adapters::Adapter;
 pub use cache::Cache;
 pub use metadata::Metadata;
 pub use model::{CausalLM, Classifier, Decoder, Model};
-pub use planning::{partition, validate_token_ids};
+pub use planning::validate_token_ids;
 
 pub(crate) use launch::{Args, Calls, Held};
 

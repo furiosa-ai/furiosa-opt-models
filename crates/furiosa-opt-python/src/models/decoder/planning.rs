@@ -1,6 +1,6 @@
 //! Thin bindings of the decoder's host checks and scheduled call boundaries.
 
-use super::{Sequence, cache};
+use super::Sequence;
 use crate::Error;
 use furiosa_opt_models::decoder;
 use pyo3::exceptions::PyOverflowError;
@@ -9,41 +9,21 @@ use pyo3::types::PyRange;
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(partition, module)?)?;
     module.add_function(wrap_pyfunction!(validate_token_ids, module)?)?;
     Ok(())
 }
 
-/// Partition scheduled sequences' flat rows into bounded calls, in input order.
-/// A call separates sequences whose physical cache blocks have a read/write or write/write
-/// conflict, including partial blocks. Shared committed prefixes remain in one call.
-/// `rows`, `prompt_slots` and `cache` are the corresponding fields of the model's `spec`.
-///
-/// Raises:
-///     ValueError: A row limit or cache table is invalid.
-#[gen_stub_pyfunction(module = "furiosa_opt_models.decoder")]
-#[pyfunction]
-#[pyo3(signature = (sequences, *, rows, prompt_slots=None, cache=None))]
-#[gen_stub(override_return_type(type_repr = "list[range]"))]
-fn partition<'py>(
+/// The row ranges of the sequences in this step, using only `spec`'s limits.
+pub(super) fn partition<'py>(
     py: Python<'py>,
-    #[gen_stub(override_type(type_repr = "collections.abc.Sequence[Sequence]", imports = ("collections.abc",)))]
+    spec: &decoder::Spec,
     sequences: Vec<PyRef<'py, Sequence>>,
-    rows: usize,
-    prompt_slots: Option<usize>,
-    #[gen_stub(override_type(type_repr = "collections.abc.Sequence[cache.Spec] | None", imports = ("collections.abc",)))]
-    cache: Option<Vec<PyRef<'py, cache::Spec>>>,
 ) -> Result<Vec<Bound<'py, PyRange>>, Error> {
     let sequences = sequences
         .iter()
         .map(|sequence| sequence.read())
         .collect::<Result<Vec<_>, _>>()?;
-    let cache = cache
-        .unwrap_or_default()
-        .iter()
-        .map(|spec| decoder::cache::Spec::from(&**spec))
-        .collect::<Vec<_>>();
-    let calls = py.detach(|| decoder::partition(&sequences, rows, prompt_slots, &cache))?;
+    let calls = py.detach(|| spec.partition(&sequences))?;
     calls
         .into_iter()
         .map(|rows| {
@@ -75,8 +55,8 @@ fn validate_token_ids(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{CausalLM, cache};
     use super::*;
-    use pyo3::types::PyDict;
 
     #[test]
     fn plans_and_checks_tokens_without_a_device() {
@@ -84,18 +64,29 @@ mod tests {
         Python::attach(|py| {
             let module = PyModule::new(py, "decoder").unwrap();
             super::super::register(&module).unwrap();
-            let scope = PyDict::new(py);
+            let scope = crate::checkpoint::tests::scope(py);
             scope.set_item("decoder", module).unwrap();
+            scope
+                .set_item("CausalLM", py.get_type::<CausalLM>())
+                .unwrap();
             scope
                 .set_item("Table", py.get_type::<cache::Table>())
                 .unwrap();
-            scope
-                .set_item("Spec", py.get_type::<cache::Spec>())
-                .unwrap();
             py.run(c"
-cache = [Spec.Paged([0], 4, 64)]
-sequences = [decoder.Sequence(4, 0, [Table.Paged([0])]), decoder.Sequence(1, 4, [Table.Paged([0, 1])])]
-assert decoder.partition(sequences, rows=8, cache=cache) == [range(4), range(4, 5)]
+config = {
+    'architectures': ['Qwen3ForCausalLM'], 'hidden_size': 1024,
+    'intermediate_size': 3072, 'num_hidden_layers': 28, 'num_attention_heads': 16,
+    'num_key_value_heads': 8, 'head_dim': 128, 'vocab_size': 151936,
+    'rms_norm_eps': 1e-6, 'max_position_embeddings': 40960, 'rope_scaling': None,
+    'rope_theta': 1000000, 'tie_word_embeddings': True, 'use_sliding_window': False,
+    'attention_bias': False,
+}
+spec = CausalLM(Checkpoint({'config.json': config})).spec
+(cache,) = spec.cache
+block = cache.block_size
+sequences = [decoder.Sequence(block, 0, [Table.Paged([0])]), decoder.Sequence(1, block, [Table.Paged([0, 1])])]
+assert spec.partition(sequences) == [range(block), range(block, block + 1)]
+assert spec.partition([]) == []
 decoder.validate_token_ids([0, 7], 8)
 for ids, vocabulary in (([-1], 8), ([8], 8), ([1 << 31], 1 << 32)):
     try:

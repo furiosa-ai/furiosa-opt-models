@@ -288,27 +288,22 @@ class Rows:
 
 def plan_calls(
     scheduled: Mapping[str, range],
-    rows: int,
-    prompt_slots: int | None,
-    *,
-    blocks: Mapping[str, Sequence[Sequence[int]]] | None = None,
-    cache: Sequence[engine.decoder.cache.Spec] = (),
+    spec: engine.decoder.Spec,
+    blocks: Mapping[str, Sequence[Sequence[int]]],
 ) -> Iterator[Rows]:
     """The calls that run each request's `scheduled` positions in order, each within a decoder's
-    `rows` and `prompt_slots`, separating dependent physical cache blocks."""
+    limits, separating dependent physical cache blocks."""
     pending = [(req_id, at) for req_id, positions in scheduled.items() for at in positions]
     sequences = [
         engine.decoder.Sequence(
             len(positions),
             positions.start,
-            [] if blocks is None else list(map(engine.decoder.cache.Table.Paged, blocks[req_id])),
+            list(map(engine.decoder.cache.Table.Paged, blocks[req_id])),
         )
         for req_id, positions in scheduled.items()
         if positions
     ]
-    for call in engine.decoder.partition(
-        sequences, rows=rows, prompt_slots=prompt_slots, cache=cache
-    ):
+    for call in spec.partition(sequences):
         yield Rows(
             [req_id for req_id, _ in pending[call.start : call.stop]],
             [position for _, position in pending[call.start : call.stop]],
@@ -339,9 +334,7 @@ class Step:
             for req_id, count in self.scheduler.num_scheduled_tokens.items()
         }
         blocks = {req_id: requests[req_id].block_ids for req_id in scheduled}
-        return plan_calls(
-            scheduled, limits.rows, limits.prompt_slots, blocks=blocks, cache=limits.cache
-        )
+        return plan_calls(scheduled, limits, blocks)
 
     def completes(self, rows: Rows) -> list[bool]:
         """Whether each of `rows` is past its request's known tokens but the last, so that it

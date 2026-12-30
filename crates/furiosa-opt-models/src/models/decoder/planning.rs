@@ -1,6 +1,6 @@
-//! Host checks and call boundaries for scheduled decoder sequences.
+//! Host token checks and call boundaries for the sequences in a step.
 
-use super::{Sequence, cache};
+use super::{Sequence, Spec, cache};
 use crate::Error;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -28,13 +28,20 @@ fn invalid(reason: &str) -> Error {
     Error::InvalidInput(reason.into())
 }
 
-/// Partition scheduled sequences' flat rows into calls within `rows` and `prompt_slots`.
-///
-/// A call separates sequences whenever one reads or writes a physical cache block another
-/// writes, including partially cached blocks. Shared committed prefixes remain in one call.
-/// The ranges preserve input order; callers build each call's sequences from their rows.
-/// An empty `cache` permits planning sequences without cache tables.
-pub fn partition(
+impl Spec {
+    /// Partition the sequences in this step into flat row ranges within this model's row and
+    /// prompt-slot limits, using its cache geometry.
+    ///
+    /// A call separates sequences whenever one reads or writes a physical cache block another
+    /// writes, including partially cached blocks. Shared committed prefixes remain in one call.
+    /// The ranges preserve input order; callers build each call's sequences from their rows.
+    /// The framework must order a prefix writer before a reader that needs its new history.
+    pub fn partition(&self, sequences: &[Sequence]) -> Result<Vec<Range<usize>>, Error> {
+        partition(sequences, self.rows, self.prompt_slots, &self.cache)
+    }
+}
+
+fn partition(
     sequences: &[Sequence],
     rows: usize,
     prompt_slots: Option<usize>,
@@ -203,8 +210,23 @@ mod tests {
             partition(&fresh, 8, None, &[paged(4)]).unwrap(),
             [0..4, 4..5]
         );
+        let reversed = [fresh[1].clone(), fresh[0].clone()];
+        assert_eq!(
+            partition(&reversed, 8, None, &[paged(4)]).unwrap(),
+            [0..1, 1..5]
+        );
         let committed = [sequence(1, 4, &[&[0, 1]]), sequence(1, 4, &[&[0, 2]])];
         assert_eq!(partition(&committed, 8, None, &[paged(4)]).unwrap(), [0..2]);
+    }
+
+    #[test]
+    fn mixes_decode_rows_with_the_available_prompt_slots() {
+        let mut sequences = vec![sequence(1, 7, &[])];
+        sequences.extend((0..15).map(|_| sequence(16, 0, &[])));
+        assert_eq!(
+            partition(&sequences, 144, Some(8), &[]).unwrap(),
+            [0..129, 129..241]
+        );
     }
 
     #[test]

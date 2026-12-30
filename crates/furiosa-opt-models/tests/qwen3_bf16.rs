@@ -307,6 +307,58 @@ continues! {
     qwen3_8b_continues_the_prompt: QWEN3_8B;
 }
 
+/// An empty-output prefill submits a real launch, finishes its cache writes, and leaves an empty
+/// result alive while later calls append the prompt's final token and feed a selected device token.
+#[test]
+fn empty_prefill_finishes_before_cached_decode() {
+    let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
+    let mut device = device();
+    let model = causal(&checkpoint, &mut device);
+    runtime().block_on(async {
+        let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let last = QWEN.len() - 1;
+        let prefix = batch(
+            &mut device,
+            &[(&BLOCKS[..], (0, &QWEN[..last]), Keep::None)],
+        )
+        .await;
+        let empty = run!(&model, &mut device, &mut cache, &prefix);
+        assert_eq!(empty.shape(), [0]);
+        let final_prompt = batch(
+            &mut device,
+            &[(&BLOCKS[..], (last, &QWEN[last..]), Keep::Last)],
+        )
+        .await;
+        let first = run!(&model, &mut device, &mut cache, &final_prompt);
+        let sequence = Sequence {
+            len: 1.try_into().unwrap(),
+            past: QWEN.len(),
+            cache: vec![cache::Table::Paged(BLOCKS.to_vec())],
+            position: Position::Sequential,
+            mask: Mask::Causal,
+            keep: Keep::Last,
+            adapter: None,
+        };
+        let metadata = model
+            .metadata(&[sequence], &[&cache])
+            .unwrap()
+            .to_device(&mut device)
+            .await
+            .unwrap();
+        let next = model
+            .forward(
+                &mut device,
+                &Input::Ids(first.clone()),
+                &metadata,
+                &mut [&mut cache],
+            )
+            .unwrap();
+        assert_eq!(token(&mut device, first).await, QWEN3_0_6B.continuation[0]);
+        assert_eq!(token(&mut device, next).await, QWEN3_0_6B.continuation[1]);
+        assert_eq!(empty.shape(), [0]);
+    });
+}
+
 /// A call of two requests, each appending rows after a history of its own, returns the body rows
 /// each request gives fed one row a call, and writes the cache as those calls do: each request's
 /// next row agrees too.

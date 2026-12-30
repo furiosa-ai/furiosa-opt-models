@@ -175,9 +175,7 @@ def forward(
         for tokens, past, table in zip(inputs, snapshot.cached, tables, strict=True)
     ]
     limits = loaded.spec
-    for call in engine.decoder.partition(
-        scheduled, rows=limits.rows, prompt_slots=limits.prompt_slots, cache=limits.cache
-    ):
+    for call in limits.partition(scheduled):
         rows = queries[call.start : call.stop]
         sequences: list[engine.decoder.Sequence] = []
         kept: list[tuple[int, int]] = []
