@@ -1,12 +1,12 @@
 //! Transposed convolutions over audio frames.
 
 use crate::Module;
-use crate::kernels::convolution::frames::{Frames, Pads, Window};
-use crate::kernels::convolution::tiling::Strategy;
-use crate::kernels::convolution::transpose::{
+use crate::functional::convolution::frames::{Frames, Pads, Window};
+use crate::functional::convolution::tiling::Strategy;
+use crate::functional::convolution::transpose::{
     Bias, Coefficients, Phased, Three, UpBand, Upsampled, unfold,
 };
-use crate::kernels::convolution::{convolve, frames, transpose};
+use crate::functional::convolution::{convolve, frames, transpose};
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;

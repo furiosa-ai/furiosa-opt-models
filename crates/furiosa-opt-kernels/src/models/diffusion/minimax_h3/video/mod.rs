@@ -11,9 +11,9 @@
 use super::embeddings::Chips;
 use super::transformer::Unpositioned;
 use crate::Module;
-use crate::kernels::activation::swiglu::GateUp;
-use crate::kernels::attention::single;
-use crate::kernels::embedding::scatter::{RegisterShape, Run};
+use crate::functional::activation::swiglu::GateUp;
+use crate::functional::attention::single;
+use crate::functional::embedding::scatter::{RegisterShape, Run};
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::Attention as Attend;
 use crate::modules::normalization::RmsNorm;

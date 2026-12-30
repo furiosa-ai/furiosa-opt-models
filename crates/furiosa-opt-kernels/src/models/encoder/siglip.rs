@@ -3,7 +3,7 @@ use super::clip;
 use super::clip::Linear;
 use super::clip::vision::{Body, Layer, Mlp, NoNorm, Norm, Patches, RowNorm};
 use crate::Module;
-use crate::kernels::attention::table::Offset;
+use crate::functional::attention::table::Offset;
 use crate::modules::activation::NewGelu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Add;

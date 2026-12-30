@@ -1,10 +1,10 @@
 //! Layers that rename, join or split axes.
 
 use crate::Module;
-use crate::kernels::linear::panels::FeaturePanels;
-use crate::kernels::normalization::Chunk;
-use crate::kernels::normalization::panels::ProjectedHeads;
-use crate::kernels::shape;
+use crate::functional::linear::panels::FeaturePanels;
+use crate::functional::normalization::Chunk;
+use crate::functional::normalization::panels::ProjectedHeads;
+use crate::functional::shape;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;

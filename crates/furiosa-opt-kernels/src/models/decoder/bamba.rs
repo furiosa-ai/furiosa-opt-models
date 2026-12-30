@@ -4,8 +4,8 @@
 //!   rotates the first half of each head's features.
 //! - [`Input`] holds a call's attention histories and recurrent states.
 
-use crate::kernels::attention::table::KeyValue;
-use crate::kernels::embedding::gather::RowStorage;
+use crate::functional::attention::table::KeyValue;
+use crate::functional::embedding::gather::RowStorage;
 use crate::models::decoder::{mamba, mamba2};
 use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product;

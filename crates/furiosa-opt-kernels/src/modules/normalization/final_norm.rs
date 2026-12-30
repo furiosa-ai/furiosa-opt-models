@@ -1,9 +1,10 @@
 //! The norm before a diffusion head, its shift and scale projected from the time.
 
 use crate::Module;
-use crate::kernels::normalization::adaptive;
-use crate::kernels::normalization::adaptive::{Feature, Operand, Shift};
-use crate::kernels::shape::packed::Rows;
+use crate::functional::normalization::adaptive;
+use crate::functional::normalization::adaptive::{Feature, Shift};
+use crate::functional::shape::packed::Rows;
+use crate::kernels::normalization::adaptive::{Operand, widened};
 use crate::tensor::Parameter;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -27,7 +28,7 @@ impl<Width: AxisName, const EPSILON: usize, X: M, T> Module<&Feature<bf16, Width
     type Output = Operand<Width, X>;
 
     fn forward(&self, device: &mut Device, in_dm: &Feature<bf16, Width, X>) -> Self::Output {
-        adaptive::widened(device, in_dm)
+        widened(device, in_dm)
     }
 }
 

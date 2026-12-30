@@ -1,12 +1,12 @@
 //! Exchanges between the chips of a launch.
 
 use crate::Module;
-use crate::kernels::collective;
-use crate::kernels::collective::gather::{
+use crate::functional::collective;
+use crate::functional::collective::gather::{
     Fresh, InTiles, Pieces, Tile, Tiled, Whole, gather_tiles,
 };
-use crate::kernels::collective::packed::{Hidden, Partial};
-use crate::kernels::collective::{ChipMap, OutputScalar, Part, Rows, gather, packed};
+use crate::functional::collective::packed::{Hidden, Partial};
+use crate::functional::collective::{ChipMap, OutputScalar, Part, Rows, gather, packed};
 use crate::modules::elementwise::Add;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;

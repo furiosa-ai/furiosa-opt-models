@@ -10,7 +10,7 @@ Leaf operations live in `crates/furiosa-opt-kernels/src/kernels/`, over the prim
 `primitives/`.
 Only a primitive runs a pass of a Tensor Unit; a leaf operation composes primitives into its function ([Kinds of module](compose.md#kinds-of-module)).
 [`kernels/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/kernels/mod.rs) declares the modules in groups, such as elementwise functions, or attention and sequence mixing.
-Declare a new file in its group with `pub mod <name>;`.
+Declare a new file in its group with `pub mod <name>;`, and re-export what a module calls from the file of the same group in `functional/`.
 
 An operation computes one mathematical function, such as a linear, a softmax or an add.
 It is a struct with one `Module<Args>` impl per operand type it accepts ([The `Module` contract](compose.md#the-module-contract)):

@@ -3,9 +3,9 @@
 #![allow(private_bounds, private_interfaces)]
 
 use crate::Module;
-use crate::kernels::attention::full::paged::gqa::items;
-use crate::kernels::attention::full::paged::gqa::items::{Items, Shape, run_items};
-use crate::kernels::attention::full::paged::{LayerPool, Records};
+use crate::functional::attention::full::paged::gqa::items;
+use crate::functional::attention::full::paged::gqa::items::{Items, Shape, run_items};
+use crate::functional::attention::full::paged::{LayerPool, Records};
 use crate::tensor::cache::{Block, Blocks, Layer};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

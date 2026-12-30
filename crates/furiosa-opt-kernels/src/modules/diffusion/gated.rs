@@ -1,8 +1,8 @@
 //! A sum whose second term a gate scales.
 
 use crate::Module;
-use crate::kernels::activation::elementwise::add::add_gated;
-use crate::kernels::convolution::image::Vector;
+use crate::functional::convolution::image::Vector;
+use crate::functional::elementwise::add::add_gated;
 use crate::primitives::hardware::layout::Single;
 use crate::tensor::memory::{Rows, Transfer};
 use furiosa_opt_std::prelude::*;

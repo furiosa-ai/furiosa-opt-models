@@ -6,8 +6,8 @@
 //! - Parameter loading decides whether an input normalization is folded into the coefficients;
 //!   this operation only prepares the lifted rows.
 use crate::Module;
-use crate::kernels::convolution::frames;
-use crate::kernels::convolution::frames::{Frames, Pads, Stereo, Window};
+use crate::functional::convolution::frames;
+use crate::functional::convolution::frames::{Frames, Pads, Stereo, Window};
 use crate::primitives::contramap::Columns;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;

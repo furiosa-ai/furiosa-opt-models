@@ -1,7 +1,7 @@
 //! The leaves of latent attention: its up-projections, its cache write and its attention.
 
 use crate::Module;
-use crate::kernels::attention::latent::{
+use crate::functional::attention::latent::{
     Bias, History, LatentKeyValue, ProjectionWidth, Query, Rows, Slot, Table,
 };
 use crate::primitives::hardware::layout::Single;

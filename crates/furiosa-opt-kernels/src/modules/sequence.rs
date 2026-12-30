@@ -1,7 +1,7 @@
 //! Token sequences and feature columns joined and split.
 
 use crate::Module;
-use crate::kernels::shape::Sum;
+use crate::functional::shape::Sum;
 use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

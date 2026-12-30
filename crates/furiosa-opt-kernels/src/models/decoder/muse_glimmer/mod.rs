@@ -4,10 +4,10 @@
 
 use super::gemma4::Layers;
 use crate::Module;
-use crate::kernels::attention::geometry::{QueryGroups, QueryWidth};
-use crate::kernels::attention::{Strategy, geometry};
-use crate::kernels::normalization::Centered;
-use crate::kernels::rotary::Rotation;
+use crate::functional::attention::geometry::{QueryGroups, QueryWidth};
+use crate::functional::attention::{Strategy, geometry};
+use crate::functional::normalization::Centered;
+use crate::functional::rotary::Rotation;
 use crate::models::decoder::rows;
 use crate::models::decoder::rows::{Capacity, Each, Every, Together};
 use crate::modules::activation::{Sigmoid, Silu};

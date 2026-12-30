@@ -2,9 +2,9 @@
 
 use super::{InDm, Tree};
 use crate::Module;
-use crate::kernels::embedding::gather::{Span, gather_span, gather_tile};
-use crate::kernels::linear::stream::Held;
-use crate::kernels::normalization::{Blocked, Spread};
+use crate::functional::embedding::gather::{Span, gather_span, gather_tile};
+use crate::functional::linear::stream::Held;
+use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::indexing::Store;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;

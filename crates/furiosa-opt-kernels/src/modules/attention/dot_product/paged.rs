@@ -1,10 +1,10 @@
 //! Attention over a launch's packed work.
 
 use crate::Module;
-use crate::kernels::attention;
-use crate::kernels::attention::full::paged;
-use crate::kernels::attention::full::paged::{Cache, Context, Retained, Rows};
-use crate::kernels::attention::gqa::Attended;
+use crate::functional::attention;
+use crate::functional::attention::full::paged;
+use crate::functional::attention::full::paged::{Cache, Context, Retained, Rows};
+use crate::functional::attention::gqa::Attended;
 use crate::modules::attention::dot_product::Attention;
 use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, Layer};

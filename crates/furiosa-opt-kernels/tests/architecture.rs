@@ -1,7 +1,8 @@
-//! The layers of the crate: a tensor is data, only `primitives` runs a pass of the hardware, an op is
-//! composed in `kernels`, `modules` own weights, `models` are trees of modules, and a schedule runs
-//! a whole model as one program.
+//! The layers of the crate: a tensor is data, only `primitives` runs a pass of the hardware, `kernels`
+//! compose passes into an op, `functional` names the ops that hold no register, `modules` own weights,
+//! `models` are trees of modules, and a schedule runs a whole model as one program.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
@@ -24,8 +25,41 @@ const PASS: &[&str] = &[
     ".vector_init(",
 ];
 
+/// What only a kernel takes or returns: the registers of a pass, its end, and the engine that moves.
+const REGISTER: &[&str] = &["VrfTensor", "TrfTensor", "Transport", "VeOutput"];
+
 const PRIMITIVES: &str = "src/primitives/";
+const FUNCTIONS: &str = "src/functional/";
 const MODULES: &str = "src/modules/";
+
+/// The kernels a module still names itself, as a register is in their signature.
+const MODULE_KERNELS: &[(&str, &[&str])] = &[
+    (
+        "src/modules/normalization/final_norm.rs",
+        &[
+            "crate::kernels::normalization::adaptive::Operand",
+            "crate::kernels::normalization::adaptive::widened",
+        ],
+    ),
+    (
+        "src/modules/normalization/rms_norm.rs",
+        &["crate::kernels::normalization::Learned"],
+    ),
+    (
+        "src/modules/rotary/mod.rs",
+        &["crate::kernels::rotary::rotate_vrf"],
+    ),
+];
+
+/// The parts of a model, beside its schedule, that still compose passes themselves.
+const MODEL_PASSES: &[&str] = &[
+    "src/models/diffusion/guidance.rs",
+    "src/models/diffusion/minimax_h3/audio/latent.rs",
+    "src/models/diffusion/minimax_h3/audio/snake.rs",
+    "src/models/diffusion/minimax_h3/audio/waveform.rs",
+    "src/models/diffusion/minimax_h3/block/mapping.rs",
+    "src/models/diffusion/minimax_h3/split.rs",
+];
 
 /// What the crate and its operations hold, and nothing beside them.
 const TREE: &[(&str, &[&str])] = &[
@@ -33,6 +67,7 @@ const TREE: &[(&str, &[&str])] = &[
         "src",
         &[
             "error.rs",
+            "functional",
             "kernels",
             "lib.rs",
             "models",
@@ -96,6 +131,25 @@ const TREE: &[(&str, &[&str])] = &[
     ),
     // The functions of `torch.nn.functional`.
     (
+        "src/functional",
+        &[
+            "activation.rs",
+            "attention.rs",
+            "collective.rs",
+            "convolution.rs",
+            "elementwise.rs",
+            "embedding.rs",
+            "linear.rs",
+            "mod.rs",
+            "normalization.rs",
+            "quantization.rs",
+            "rotary.rs",
+            "routing.rs",
+            "shape.rs",
+        ],
+    ),
+    // How each of them runs.
+    (
         "src/kernels",
         &[
             "activation",
@@ -122,7 +176,14 @@ const TREE: &[(&str, &[&str])] = &[
 const PUBLISHED: &[&str] = &["deepseek_v2"];
 
 /// Every layer, below the ones that may name it.
-const LAYERS: &[&str] = &["tensor", "primitives", "kernels", "modules", "models"];
+const LAYERS: &[&str] = &[
+    "tensor",
+    "primitives",
+    "kernels",
+    "functional",
+    "modules",
+    "models",
+];
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.
 fn sources(folder: &str) -> Vec<(String, String)> {
@@ -170,9 +231,180 @@ fn shipped(text: &str) -> &str {
     tests.map_or(text, |(at, _)| &text[..at])
 }
 
-/// Whether `path` is a model's schedule.
+/// Whether `path` is a model's schedule, or a part of one.
 fn schedules(path: &str) -> bool {
-    path.starts_with("src/models/") && path.ends_with("/schedule.rs")
+    path.starts_with("src/models/")
+        && (path.ends_with("/schedule.rs") || path.contains("/schedule/"))
+}
+
+/// Whether `code` names a primitive that computes. A layout computes nothing, nor does a move.
+fn computes(code: &str) -> bool {
+    code.replace("primitives::{Transport,contramap}", "")
+        .replace("primitives::hardware::layout", "")
+        .contains("primitives")
+}
+
+/// The shipped text of every module of the crate by its path, without comments. A module written in
+/// its parent's file is one of its own.
+fn modules() -> BTreeMap<String, String> {
+    fn visit(name: &str, text: &str, modules: &mut BTreeMap<String, String>) {
+        let mut own = String::new();
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            let child = (line.strip_suffix(" {"))
+                .and_then(|line| line.split_once("mod "))
+                .filter(|(visibility, _)| visibility.is_empty() || visibility.starts_with("pub"));
+            let Some((_, child)) = child else {
+                own.extend([line, "\n"]);
+                continue;
+            };
+            let body: String = (lines.by_ref())
+                .take_while(|line| *line != "}")
+                .flat_map(|line| [line.strip_prefix("    ").unwrap_or(line), "\n"])
+                .collect();
+            visit(&format!("{name}::{child}"), &body, modules);
+        }
+        modules.insert(name.to_owned(), own);
+    }
+    let mut modules = BTreeMap::new();
+    for (path, text) in sources("src") {
+        let path = path.trim_end_matches(".rs");
+        let path = path.trim_end_matches("/mod").trim_end_matches("/lib");
+        let name = path.replacen("src", "crate", 1).replace('/', "::");
+        let text: String = (shipped(&text).lines())
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .flat_map(|line| [line.trim_end(), "\n"])
+            .collect();
+        visit(&name, &text, &mut modules);
+    }
+    modules
+}
+
+/// Every name the `use` declarations of `text` bring in, with the path it stands for.
+fn imports(text: &str) -> Vec<(String, String)> {
+    fn expand(prefix: &str, tree: &str, found: &mut Vec<(String, String)>) {
+        let Some((path, group)) = tree.split_once('{') else {
+            let (path, renamed) = tree.split_once(" as ").unwrap_or((tree, ""));
+            let path = format!("{prefix}{}", path.trim());
+            let path = path.trim_end_matches("::self");
+            let last = path.rsplit("::").next().unwrap();
+            let name = if renamed.is_empty() { last } else { renamed };
+            found.push((name.to_owned(), path.to_owned()));
+            return;
+        };
+        let prefix = format!("{prefix}{}", path.trim());
+        let mut depth = 0;
+        let separates = |c: char| {
+            depth += i32::from(c == '{') - i32::from(c == '}');
+            c == ',' && depth == 0
+        };
+        (group.trim().strip_suffix('}').unwrap().split(separates))
+            .filter(|tree| !tree.trim().is_empty())
+            .for_each(|tree| expand(&prefix, tree, found));
+    }
+    let mut found = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let declared = (line.split_once("use "))
+            .filter(|(visibility, _)| visibility.is_empty() || visibility.starts_with("pub"));
+        let Some((_, tree)) = declared else { continue };
+        let mut tree = tree.to_owned();
+        while !tree.ends_with(';') {
+            tree.push_str(lines.next().unwrap());
+        }
+        expand("", tree.trim_end_matches(';'), &mut found);
+    }
+    found
+}
+
+/// The identifiers and paths of `code`.
+fn paths(code: &str) -> impl Iterator<Item = &str> {
+    code.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':')
+        .map(|path| path.trim_matches(':'))
+        .filter(|path| !path.is_empty())
+}
+
+/// What a module's `text` declares as `name`: a function without its body, anything else whole.
+fn item<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    const KEYWORDS: &[&str] = &["fn", "type", "struct", "enum", "trait", "const"];
+    let mut axes = (text.split("axes![").skip(1)).map(|axes| axes.split(']').next().unwrap());
+    if let Some(axes) = axes.find(|axes| paths(axes).any(|axis| axis == name)) {
+        return Some(axes);
+    }
+    let mut lines = text.split_inclusive('\n').scan(0, |end, line| {
+        let start = *end;
+        *end += line.len();
+        Some((start, line))
+    });
+    // An item starts at its module's margin.
+    let (start, first, keyword) = lines.by_ref().find_map(|(start, line)| {
+        let words: Vec<_> = paths(line).take_while(|_| !line.starts_with(' ')).collect();
+        let pair =
+            (words.windows(2)).find(|pair| KEYWORDS.contains(&pair[0]) && pair[1] == name)?;
+        Some((start, line, pair[0]))
+    })?;
+    let mut depth = 0;
+    let (end, last) = [(start, first)]
+        .into_iter()
+        .chain(lines)
+        .find(|(_, line)| {
+            let count = |brackets: [char; 3]| line.matches(brackets).count() as i32;
+            depth += count(['(', '[', '{']) - count([')', ']', '}']);
+            let line = line.trim_end();
+            match keyword {
+                "fn" => line.ends_with('{') && !line.starts_with(' '),
+                _ => depth == 0 && line.ends_with([';', '}']),
+            }
+        })?;
+    Some(&text[start..end + last.len()])
+}
+
+/// The module that declares what `path` stands for in `module`, and its name there.
+fn resolve(
+    modules: &BTreeMap<String, String>,
+    module: &str,
+    path: &str,
+) -> Option<(String, String)> {
+    let text = modules.get(module)?;
+    let (first, rest) = path.split_once("::").unwrap_or((path, ""));
+    let child = match first {
+        "crate" => first.to_owned(),
+        "self" => module.to_owned(),
+        "super" => module.rsplit_once("::")?.0.to_owned(),
+        _ => format!("{module}::{first}"),
+    };
+    if !rest.is_empty() && modules.contains_key(&child) {
+        return resolve(modules, &child, rest);
+    }
+    if rest.is_empty() && item(text, first).is_some() {
+        return Some((module.to_owned(), first.to_owned()));
+    }
+    let (_, imported) = imports(text).into_iter().find(|(name, _)| name == first)?;
+    if imported.split("::").next() == Some(first) {
+        return None;
+    }
+    let path = [imported.as_str(), rest].join("::");
+    resolve(modules, module, path.trim_end_matches(':'))
+}
+
+/// Whether what `module` declares as `name` names a register, itself or through a type alias.
+fn holds_register(modules: &BTreeMap<String, String>, module: &str, name: &str) -> bool {
+    let mut open = vec![(module.to_owned(), name.to_owned())];
+    let mut seen = BTreeSet::new();
+    while let Some((module, name)) = open.pop() {
+        for path in paths(item(&modules[&module], &name).unwrap()) {
+            let register = |part: &str| REGISTER.iter().any(|name| part.starts_with(name));
+            if path.split("::").any(register) {
+                return true;
+            }
+            let aliased = resolve(modules, &module, path).filter(|(module, name)| {
+                let declared = item(&modules[module], name).unwrap();
+                declared.split('<').next().unwrap().contains("type ")
+            });
+            open.extend(aliased.filter(|alias| seen.insert(alias.clone())));
+        }
+    }
+    false
 }
 
 fn names(code: &str, words: &[&str]) -> bool {
@@ -201,7 +433,8 @@ fn the_crate_holds_its_layers_and_the_kinds_of_model() {
     }
 }
 
-/// Shipped code names only its own layer and the ones below. Inline tests may build on any.
+/// Shipped code names only its own layer and the ones below, and of a model only its schedule names
+/// a kernel or a pass. Inline tests may build on any.
 #[test]
 fn layers_point_down() {
     let inverted: Vec<_> = (LAYERS.iter().enumerate())
@@ -218,6 +451,89 @@ fn layers_point_down() {
         })
         .collect();
     assert!(inverted.is_empty(), "{inverted:#?}");
+
+    let passes: Vec<_> = sources("src/models")
+        .into_iter()
+        .filter(|(path, text)| {
+            let code = code(shipped(text));
+            !schedules(path) && (code.contains("crate::kernels") || computes(&code))
+        })
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(
+        passes, MODEL_PASSES,
+        "call a function, or move to `schedule.rs`"
+    );
+}
+
+/// A function is the name of a kernel, and nothing beside it.
+#[test]
+fn functions_only_reexport_kernels() {
+    let written: Vec<_> = sources(FUNCTIONS)
+        .into_iter()
+        .filter(|(_, text)| {
+            let code = code(text).replace("pub(crate)", "pub");
+            let mut rest = code.as_str();
+            while !rest.is_empty() {
+                let end = if rest.starts_with("pubusecrate::kernels::") {
+                    rest.find(';')
+                } else if rest.starts_with("pubmod") {
+                    rest.find([';', '{'])
+                } else {
+                    rest.starts_with('}').then_some(0)
+                };
+                let Some(end) = end else { return true };
+                rest = &rest[end + 1..];
+            }
+            false
+        })
+        .map(|(path, _)| path)
+        .collect();
+    assert!(written.is_empty(), "write it in `kernels`: {written:#?}");
+}
+
+/// A caller of a function holds tensors alone: no register is in a signature, nor behind a type alias
+/// it names, and no module is re-exported whole.
+#[test]
+fn functions_expose_no_register() {
+    let modules = modules();
+    let exposed: Vec<_> = (modules.iter())
+        .filter(|(module, _)| module.starts_with("crate::functional"))
+        .flat_map(|(_, text)| imports(text))
+        .map(|(_, path)| path)
+        .filter(|path| {
+            resolve(&modules, "crate", path)
+                .is_none_or(|(module, name)| holds_register(&modules, &module, &name))
+        })
+        .collect();
+    assert!(exposed.is_empty(), "keep in `kernels`: {exposed:#?}");
+}
+
+/// A module calls functions, not the kernels that run them.
+#[test]
+fn modules_name_no_kernel() {
+    let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (path, text) in sources(MODULES) {
+        let text = shipped(&text);
+        let kernels = (imports(text).into_iter().map(|(_, path)| path))
+            .filter(|path| path.starts_with("crate::kernels"));
+        let inline = (text.lines())
+            .filter(|line| !line.starts_with("use ") && !line.trim_start().starts_with("//"))
+            .flat_map(paths)
+            .filter(|path| path.starts_with("crate::kernels"))
+            .map(str::to_owned);
+        let kernels: BTreeSet<_> = kernels.chain(inline).collect();
+        if !kernels.is_empty() {
+            named.insert(path, kernels);
+        }
+    }
+    let listed = (MODULE_KERNELS.iter())
+        .map(|(path, kernels)| {
+            let kernels = kernels.iter().map(|kernel| (*kernel).to_owned());
+            ((*path).to_owned(), kernels.collect())
+        })
+        .collect();
+    assert_eq!(named, listed, "import `functional` instead");
 }
 
 /// A tensor is data: whatever moves or computes one is an op.
@@ -395,20 +711,18 @@ fn only_primitives_run_a_pass() {
 fn modules_compute_only_through_functions() {
     let direct: Vec<_> = sources(MODULES)
         .into_iter()
-        .filter(|(_, text)| {
-            code(shipped(text))
-                .replace("primitives::{Transport,contramap}", "")
-                .replace("primitives::hardware::layout", "")
-                .contains("primitives")
-        })
+        .filter(|(_, text)| computes(&code(shipped(text))))
         .map(|(path, _)| path)
         .collect();
-    assert!(direct.is_empty(), "import `kernels` instead: {direct:#?}");
+    assert!(
+        direct.is_empty(),
+        "import `functional` instead: {direct:#?}"
+    );
 }
 
-/// A function is no module, and takes none: its caller hands over what to apply. Inline tests too.
+/// A kernel is no module, and takes none: its caller hands over what to apply. Inline tests too.
 #[test]
-fn functions_implement_no_module() {
+fn kernels_implement_no_module() {
     let implementing: Vec<_> = sources("src/kernels")
         .into_iter()
         .filter(|(_, text)| {
@@ -471,7 +785,7 @@ fn primitives_do_not_know_functions() {
         .into_iter()
         .filter(|(_, text)| {
             let shipped = text.split("#[cfg(test)]").next().unwrap();
-            code(shipped).contains("kernels")
+            names(&code(shipped), &["kernels", "functional"])
         })
         .map(|(path, _)| path)
         .collect();

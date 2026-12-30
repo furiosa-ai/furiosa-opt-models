@@ -3,11 +3,13 @@
 #![allow(private_interfaces, reason = "only this crate implements `Doubled`")]
 
 use crate::Module;
-use crate::kernels::convolution;
-use crate::kernels::convolution::frames::{Blocked, Doubled, Frames, LEAD, Pads, Stereo, Window};
-use crate::kernels::convolution::image::Image;
-use crate::kernels::convolution::tiling::Strategy;
-use crate::kernels::convolution::{
+use crate::functional::convolution;
+use crate::functional::convolution::frames::{
+    Blocked, Doubled, Frames, LEAD, Pads, Stereo, Window,
+};
+use crate::functional::convolution::image::Image;
+use crate::functional::convolution::tiling::Strategy;
+use crate::functional::convolution::{
     Band, Bias, Coefficients, Double, DownBand, Half, Lag, Lane, Pixels, Produced, Spatial,
     Temporal, Term, convolve,
 };

@@ -7,11 +7,11 @@
 //!   read each other.
 
 use crate::Module;
-use crate::kernels::attention::gqa::{Cache, Read};
-use crate::kernels::attention::table::BlockIndex;
-use crate::kernels::embedding::Ids;
-use crate::kernels::normalization::Spread;
-use crate::kernels::rotary::Rotation;
+use crate::functional::attention::gqa::{Cache, Read};
+use crate::functional::attention::table::BlockIndex;
+use crate::functional::embedding::Ids;
+use crate::functional::normalization::Spread;
+use crate::functional::rotary::Rotation;
 use crate::modules::attention;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Argmax, Embedding, Greedy};

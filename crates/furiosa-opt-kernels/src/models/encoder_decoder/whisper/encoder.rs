@@ -1,7 +1,7 @@
 //! Spectrogram encoding uses two temporal convolutions and unmasked self attention.
 
 use crate::Module;
-use crate::kernels::convolution::Half;
+use crate::functional::convolution::Half;
 use crate::tensor::memory::{Ids, Rows};
 use furiosa_opt_std::prelude::*;
 

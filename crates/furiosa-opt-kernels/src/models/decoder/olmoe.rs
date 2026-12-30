@@ -4,8 +4,8 @@
 //!   64 SwiGLU experts, weighed by their router probabilities as they are.
 
 use crate::Module;
-use crate::kernels::activation::swiglu;
-use crate::kernels::attention::{Strategy, geometry};
+use crate::functional::activation::swiglu;
+use crate::functional::attention::{Strategy, geometry};
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{RowHead, TopKRouter};
 use crate::modules::activation::Silu;

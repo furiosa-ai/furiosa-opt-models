@@ -1,9 +1,9 @@
 //! The separately launched H3 denoising stages, each run by the weights it reads.
 
 use crate::Module;
-use crate::kernels::attention::flash;
-use crate::kernels::embedding::gather::RowStorage;
-use crate::kernels::shape::packed::{RowInputs, Span, Timestep, join_rows, trim};
+use crate::functional::attention::flash;
+use crate::functional::embedding::gather::RowStorage;
+use crate::functional::shape::packed::{RowInputs, Span, Timestep, join_rows, trim};
 use crate::models::diffusion::minimax_h3::{
     denoiser,
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},

@@ -27,13 +27,14 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 
 ## Define the composition
 
-`furiosa-opt-kernels` has five modules, and each new item belongs to exactly one:
+`furiosa-opt-kernels` has six modules, and each new item belongs to exactly one:
 
 | Module | Holds |
 |---|---|
 | `tensor` | Data types that operations share: parameters, quantized forms, memories, live rows, caches |
 | `primitives` | The seven device primitives, the only code that runs a pass of a Tensor Unit |
 | `kernels` | Leaf operations over the primitives |
+| `functional` | The leaf operations a module calls: re-exports of `kernels`, none with a register in its signature |
 | `modules` | Blocks that several models compose, with no model constants |
 | `models` | Sized models |
 

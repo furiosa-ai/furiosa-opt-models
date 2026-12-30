@@ -4,8 +4,8 @@
 //!   SwiGLU experts, its top eight router probabilities renormalized.
 //! - Queries and keys are normalized head by head, over 128-feature heads.
 
-use crate::kernels::activation::swiglu;
-use crate::kernels::attention::{Strategy, geometry};
+use crate::functional::activation::swiglu;
+use crate::functional::attention::{Strategy, geometry};
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{NormalizedRouter, RowHead};
 use crate::modules::activation::Silu;
@@ -149,7 +149,7 @@ impl<const N: usize> AxisName for Queries<N> {
     const SIZE: usize = N;
 }
 
-pub type Vocabulary = crate::kernels::attention::geometry::Vocabulary<151936>;
+pub type Vocabulary = crate::functional::attention::geometry::Vocabulary<151936>;
 
 #[derive(Clone, Debug)]
 pub struct ExpertCount<const N: usize = EXPERTS>;

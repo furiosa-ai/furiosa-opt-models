@@ -2,8 +2,9 @@
 //! variance.
 
 use crate::Module;
-use crate::kernels::activation::elementwise::{Flat, Part, Window};
+use crate::functional::elementwise::{Part, Window};
 use crate::kernels::scalar;
+use crate::primitives::hardware::layout::Flat;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;

@@ -1,9 +1,9 @@
 use crate::Module;
-use crate::kernels::linear::fp8::{Scale, Vector, block};
-use crate::kernels::linear::nvfp4::rows::{Rows, Staged};
-use crate::kernels::linear::nvfp4::{Half, rows};
-use crate::kernels::linear::{Matrix, fp8, nvfp4};
-use crate::kernels::normalization::Spread;
+use crate::functional::linear::fp8::{Scale, Vector, block};
+use crate::functional::linear::nvfp4::rows::{Rows, Staged};
+use crate::functional::linear::nvfp4::{Half, rows};
+use crate::functional::linear::{Matrix, fp8, nvfp4};
+use crate::functional::normalization::Spread;
 use crate::modules::linear::Affine;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;

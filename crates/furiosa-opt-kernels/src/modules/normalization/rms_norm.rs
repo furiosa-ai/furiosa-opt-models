@@ -1,13 +1,14 @@
 //! Norms by a root mean square, over rows on chip or in HBM.
 
 use crate::Module;
-use crate::kernels::linear::panels::FeaturePanels;
-use crate::kernels::normalization::gain::{Epsilon, Gain};
-use crate::kernels::normalization::panels::{Rows, normalize};
-use crate::kernels::normalization::rms_norm::kernel::{by_part, whole};
-use crate::kernels::normalization::rms_norm::rows::{Parts, Wholes, norm_rows};
-use crate::kernels::normalization::rms_norm::{EPSILON, SliceReduce, spread};
-use crate::kernels::normalization::{Chunk, Learned, Spread, gain};
+use crate::functional::linear::panels::FeaturePanels;
+use crate::functional::normalization::gain::{Epsilon, Gain};
+use crate::functional::normalization::panels::{Rows, normalize};
+use crate::functional::normalization::rms_norm::kernel::{by_part, whole};
+use crate::functional::normalization::rms_norm::rows::{Parts, Wholes, norm_rows};
+use crate::functional::normalization::rms_norm::{EPSILON, SliceReduce, spread};
+use crate::functional::normalization::{Chunk, Spread, gain};
+use crate::kernels::normalization::Learned;
 use crate::modules::normalization::head::DeferredHeadNorm;
 use crate::primitives::hardware::layout::Single;
 use crate::primitives::{Transport, contramap};
@@ -89,7 +90,7 @@ type Unit<Width, const EPSILON: usize, Chips, T> =
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Rms<Weight, Epsilon> {
-    /// Per-feature gain: a learned scale, a [`Centered`](crate::kernels::normalization::Centered) offset from one, or `()`
+    /// Per-feature gain: a learned scale, a [`Centered`](crate::functional::normalization::Centered) offset from one, or `()`
     /// for unit gain.
     pub weight: Weight,
     /// Device-resident scalar added to the mean square.

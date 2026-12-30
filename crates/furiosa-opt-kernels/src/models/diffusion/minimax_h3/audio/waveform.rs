@@ -4,9 +4,9 @@
 //! Each stereo channel retains its own contiguous span, including computed rows past the live
 //! samples. The caller supplies zeros in the input frame's padding rows.
 use crate::Module;
-use crate::kernels::convolution::frames;
-use crate::kernels::convolution::frames::{Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
-pub use crate::kernels::convolution::{Band, Lag, Lane, Term};
+use crate::functional::convolution::frames;
+use crate::functional::convolution::frames::{Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
+pub use crate::functional::convolution::{Band, Lag, Lane, Term};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Interleaved, Packets};
 use crate::primitives::{Contract, Transport, contract, contramap};

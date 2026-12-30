@@ -1,11 +1,11 @@
 //! Activations, each elementwise over rows, as `torch.nn` names them.
 
 use crate::Module;
-use crate::kernels::activation;
-use crate::kernels::activation::softplus;
-use crate::kernels::activation::swiglu::{GateUp, rows, swiglu};
-use crate::kernels::normalization::Spread;
-use crate::kernels::shape::packed::Timestep;
+use crate::functional::activation;
+use crate::functional::activation::softplus;
+use crate::functional::activation::swiglu::{GateUp, rows, swiglu};
+use crate::functional::normalization::Spread;
+use crate::functional::shape::packed::Timestep;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;

@@ -9,11 +9,12 @@
 //!   as input features ([`Sides`]), against coefficients `[high | high]` and `[low | 0]`.
 
 use crate::Module;
-use crate::kernels::normalization::adaptive::{
-    Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
+use crate::functional::normalization::adaptive::{
+    Banded, Feature, Half, Slices, Strip, Strips, Tile,
 };
-use crate::kernels::normalization::{Chunk, FeatureSlices, adaptive};
-use crate::kernels::shape::packed::Rows;
+use crate::functional::normalization::{Chunk, FeatureSlices, adaptive};
+use crate::functional::shape::packed::Rows;
+use crate::kernels::normalization::adaptive::Operand;
 use crate::modules::linear::Linear;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Packets, Turned};

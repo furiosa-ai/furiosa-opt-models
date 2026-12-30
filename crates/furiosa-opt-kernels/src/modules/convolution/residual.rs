@@ -1,8 +1,8 @@
 //! Sums and means of audio frames.
 
 use crate::Module;
-use crate::kernels::convolution::frames::{Blocked, Edge, Frames, LEAD, Pads, Window, Zero};
-use crate::kernels::convolution::{frames, residual};
+use crate::functional::convolution::frames::{Blocked, Edge, Frames, LEAD, Pads, Window, Zero};
+use crate::functional::convolution::{frames, residual};
 use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

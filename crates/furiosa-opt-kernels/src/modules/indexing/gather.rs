@@ -1,10 +1,10 @@
 //! Rows read by index.
 
 use crate::Module;
-use crate::kernels::attention::table;
-use crate::kernels::attention::table::{Access, Offsets};
-use crate::kernels::embedding::gather;
-use crate::kernels::embedding::gather::{Prefix, Read, RowStorage};
+use crate::functional::attention::table;
+use crate::functional::attention::table::{Access, Offsets};
+use crate::functional::embedding::gather;
+use crate::functional::embedding::gather::{Prefix, Read, RowStorage};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 

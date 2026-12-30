@@ -6,8 +6,8 @@
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
 
 use crate::Module;
-use crate::kernels::activation::swiglu;
-use crate::kernels::attention::{geometry, latent};
+use crate::functional::activation::swiglu;
+use crate::functional::attention::{geometry, latent};
 use crate::models::decoder::mixtral::TopKRouter;
 use crate::modules::activation::Silu;
 use crate::modules::attention::compressed;

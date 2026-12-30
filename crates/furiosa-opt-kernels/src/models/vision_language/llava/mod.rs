@@ -6,9 +6,9 @@
 //! - Features are the tower's penultimate layer's patch rows, projected by a biased GELU pair.
 
 use crate::Module;
-use crate::kernels::attention::gqa::Read;
-use crate::kernels::attention::table::Offset;
-use crate::kernels::rotary::Rotation;
+use crate::functional::attention::gqa::Read;
+use crate::functional::attention::table::Offset;
+use crate::functional::rotary::Rotation;
 use crate::modules::indexing::Gather;
 use crate::modules::shape::Reshape;
 use crate::modules::{attention, language as text, multimodal};

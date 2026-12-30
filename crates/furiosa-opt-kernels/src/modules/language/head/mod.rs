@@ -1,10 +1,10 @@
 //! Heads that read a body's output: readouts, poolers, and retrieval, sparse and masked heads.
 
 use crate::Module;
-use crate::kernels::embedding::gather::Span;
-use crate::kernels::linear::stream::{Columns, land_columns};
-use crate::kernels::linear::{self, affine};
-use crate::kernels::normalization::{Blocked, Spread};
+use crate::functional::embedding::gather::Span;
+use crate::functional::linear::stream::{Columns, land_columns};
+use crate::functional::linear::{self, affine};
+use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::language::Argmax;
 use crate::modules::linear::{Affine, Biased};
 use crate::primitives::{Transport, contramap};

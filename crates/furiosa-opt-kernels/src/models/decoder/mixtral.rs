@@ -3,8 +3,8 @@
 //! - Each row goes to 2 of 8 SwiGLU experts, its top two router probabilities renormalized.
 
 use crate::Module;
-use crate::kernels::activation::swiglu;
-use crate::kernels::attention::{Strategy, geometry};
+use crate::functional::activation::swiglu;
+use crate::functional::attention::{Strategy, geometry};
 use crate::models::decoder::ProjectedHeads;
 use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::Attention;

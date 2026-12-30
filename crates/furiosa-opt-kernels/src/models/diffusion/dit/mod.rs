@@ -1,7 +1,7 @@
 //! DiT: class-conditioned latent prediction assembled into one device entry.
 
 use crate::Module;
-use crate::kernels::convolution::image::{Grid, Image};
+use crate::functional::convolution::image::{Grid, Image};
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product;
 use crate::modules::diffusion::gated;

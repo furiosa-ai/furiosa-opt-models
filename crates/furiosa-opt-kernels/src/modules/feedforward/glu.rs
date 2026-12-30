@@ -2,9 +2,9 @@
 //! product.
 
 use crate::Module;
-use crate::kernels::linear::panels::FeaturePanels;
-use crate::kernels::linear::rows::{KeptOutputs, panels};
-use crate::kernels::linear::sharded::Sharded;
+use crate::functional::linear::panels::FeaturePanels;
+use crate::functional::linear::rows::{KeptOutputs, panels};
+use crate::functional::linear::sharded::Sharded;
 use crate::modules::activation::Silu;
 use crate::modules::elementwise::Multiply;
 use crate::modules::linear::Affine;
