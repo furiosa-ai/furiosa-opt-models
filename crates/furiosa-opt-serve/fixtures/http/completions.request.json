@@ -1,0 +1,35 @@
+{
+  "request": {
+    "model": "fixture-model",
+    "prompt": [11, 12],
+    "max_tokens": 4,
+    "n": 2,
+    "stream": true,
+    "stream_options": {"include_usage": true},
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "top_k": 20,
+    "allowed_token_ids": [3, 11],
+    "seed": -7,
+    "stop": "STOP",
+    "user": "tenant-a"
+  },
+  "expected": {
+    "model": "fixture-model",
+    "prompt_token_ids": [11, 12],
+    "max_output_tokens": 4,
+    "choices": 2,
+    "stream": true,
+    "include_usage": true,
+    "tenant": "tenant-a",
+    "sampling": {
+      "seed": 18446744073709551609,
+      "temperature": 0.7,
+      "top_p": 0.9,
+      "top_k": 20,
+      "allowed_token_ids": [3, 11],
+      "stop": ["STOP"],
+      "include_stop_str_in_output": false
+    }
+  }
+}
