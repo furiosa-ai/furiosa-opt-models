@@ -2,11 +2,11 @@ use crate::profiles::{ClassificationActivation, ScoringTaskProfile};
 use std::num::NonZeroUsize;
 
 use crate::{
-    catalog::TaskKind,
     error::ServeError,
     request::{
         ClassificationResponse, ClassificationResult, LabelScore, RerankResponse, RerankResult,
     },
+    tasks::TaskKind,
 };
 use furiosa_opt_models::Checkpoint;
 

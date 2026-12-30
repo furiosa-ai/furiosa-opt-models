@@ -110,7 +110,7 @@ pub(super) async fn execute_scores(
         }
         let batch = DecoderBatch::try_new(calls)
             .map_err(|error| ServeError::InvalidRequest(error.cause().to_string()))?;
-        let result = match state.group.run_step(batch).await {
+        let result = match state.group.run_step(batch, Vec::new()).await {
             Ok(result) => result,
             Err(DecoderStepError::Rejected { batch, cause })
                 if matches!(cause, ServeError::Capacity(_)) && batch_limit > 1 =>

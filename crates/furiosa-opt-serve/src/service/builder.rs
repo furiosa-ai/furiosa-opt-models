@@ -8,12 +8,12 @@ use std::{
 use tokio::sync::Semaphore;
 
 use crate::{
-    catalog::{Catalog, TaskKind},
     config::ServeConfig,
     error::ServeError,
     execution::EngineExecutor,
     execution::inspect_checkpoint_async,
     media::{H3VideoExecutor, MediaEncoderExecutor, MediaUrlFetcher},
+    tasks::TaskKind,
 };
 
 use super::{
@@ -64,7 +64,7 @@ impl ServeEngineBuilder {
             let (info, snapshot, processor) = inspect_checkpoint_async(model).await?;
             inspected_models.insert(model.alias.clone(), (info, snapshot, processor));
         }
-        let engine_models = inspected_models
+        let model_info = inspected_models
             .iter()
             .map(|(alias, (info, _, _))| (alias.clone(), (*info).clone()))
             .collect::<BTreeMap<_, _>>();
@@ -98,7 +98,7 @@ impl ServeEngineBuilder {
                     .await?;
                     registered.register(&model.alias, ExecutorRegistration::Encode(executor))?;
                 }
-                TaskKind::Pipeline => {
+                TaskKind::GenerateVideo => {
                     let executor: Arc<dyn VideoGenerationExecutor> = H3VideoExecutor::load(
                         model.clone(),
                         snapshot,
@@ -141,7 +141,7 @@ impl ServeEngineBuilder {
                             registered
                                 .register(&model.alias, ExecutorRegistration::Classify(executor))?;
                         }
-                        TaskKind::Encode | TaskKind::Pipeline => {
+                        TaskKind::Encode | TaskKind::GenerateVideo => {
                             unreachable!("production decoder task was preflighted")
                         }
                     }
@@ -150,17 +150,10 @@ impl ServeEngineBuilder {
             executors.insert(model.alias.clone(), registered);
         }
         devices.finish()?;
-        let mut catalog = catalog_from_config(&config.models)?;
-        for model in &config.models {
-            if let Some(executor) = executors.get(&model.alias) {
-                catalog.set_tasks(&model.alias, executor.capabilities())?;
-            }
-        }
         Ok(ServeEngine {
             inner: Arc::new(ServeInner {
                 config,
-                catalog,
-                engine_models,
+                model_info,
                 executors,
                 media_url_fetchers,
                 accepting: AtomicBool::new(true),
@@ -168,15 +161,4 @@ impl ServeEngineBuilder {
             }),
         })
     }
-}
-
-pub(super) fn catalog_from_config(
-    models: &[crate::config::ModelConfig],
-) -> Result<Catalog, ServeError> {
-    Catalog::from_manifests(models.iter().map(|model| crate::catalog::ModelManifest {
-        alias: model.alias.clone(),
-        checkpoint: model.checkpoint.clone(),
-        checkpoint_digest: model.revision.clone(),
-        tasks: Vec::new(),
-    }))
 }

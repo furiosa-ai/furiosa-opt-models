@@ -18,7 +18,7 @@ struct InputUsage {
 
 /// Bound generation inputs before preprocessing or device work.
 /// Decoded pixels, audio duration, and expanded modality tokens need processor validation later.
-pub(crate) fn preflight_generate(
+pub(crate) fn preflight_generation(
     request: &GenerateInput,
     limits: &InputLimits,
 ) -> Result<(), ServeError> {
@@ -167,50 +167,6 @@ fn preflight_chat_message(
         count_part(part, limits, usage)?;
     }
     Ok(())
-}
-
-/// Bound one typed text-embedding batch before tokenization.
-fn preflight_embedding_input(
-    request: &EmbeddingInput,
-    limits: &InputLimits,
-) -> Result<(), ServeError> {
-    if let Some(tokens) = request.token_ids() {
-        if tokens
-            .iter()
-            .any(|tokens| tokens.is_empty() || tokens.len() > limits.max_prompt_tokens)
-        {
-            return Err(ServeError::InvalidRequest(
-                "embedding tokens exceed the input limit".into(),
-            ));
-        }
-        Ok(())
-    } else {
-        preflight_texts(request.inputs().iter().map(String::as_str), limits)
-    }
-}
-
-/// Bound one query plus its reranking candidates before tokenization.
-fn preflight_rerank_input(request: &RerankInput, limits: &InputLimits) -> Result<(), ServeError> {
-    preflight_texts(
-        std::iter::once(request.query()).chain(request.documents().iter().map(String::as_str)),
-        limits,
-    )
-}
-
-/// Bound one fixed-label classification batch before tokenization.
-fn preflight_classification_input(
-    request: &ClassificationInput,
-    limits: &InputLimits,
-) -> Result<(), ServeError> {
-    preflight_texts(request.inputs().iter().map(String::as_str), limits)
-}
-
-/// Bound one typed video-generation prompt before pipeline work.
-fn preflight_video_generation_input(
-    request: &VideoGenerationInput,
-    limits: &InputLimits,
-) -> Result<(), ServeError> {
-    preflight_texts([request.prompt()], limits)
 }
 
 /// Validate and bound text before any tokenizer or processor allocation.
@@ -363,13 +319,6 @@ fn add_text(text: &str, limits: &InputLimits, usage: &mut InputUsage) -> Result<
     Ok(())
 }
 
-pub(crate) fn preflight_generation(
-    request: &GenerateInput,
-    limits: &RequestLimits,
-) -> Result<(), ServeError> {
-    preflight_generate(request, &limits.input)
-}
-
 pub(crate) fn preflight_encode(
     request: &EncodeInput,
     limits: &RequestLimits,
@@ -383,7 +332,19 @@ pub(crate) fn preflight_embedding(
     limits: &RequestLimits,
 ) -> Result<(), ServeError> {
     check_batch_bound(request.count(), limits, "embedding")?;
-    preflight_embedding_input(request, &limits.input)
+    if let Some(tokens) = request.token_ids() {
+        if tokens
+            .iter()
+            .any(|tokens| tokens.is_empty() || tokens.len() > limits.input.max_prompt_tokens)
+        {
+            return Err(ServeError::InvalidRequest(
+                "embedding tokens exceed the input limit".into(),
+            ));
+        }
+        Ok(())
+    } else {
+        preflight_texts(request.inputs().iter().map(String::as_str), &limits.input)
+    }
 }
 
 pub(crate) fn preflight_rerank(
@@ -391,7 +352,10 @@ pub(crate) fn preflight_rerank(
     limits: &RequestLimits,
 ) -> Result<(), ServeError> {
     check_batch_bound(request.documents().len(), limits, "rerank")?;
-    preflight_rerank_input(request, &limits.input)
+    preflight_texts(
+        std::iter::once(request.query()).chain(request.documents().iter().map(String::as_str)),
+        &limits.input,
+    )
 }
 
 pub(crate) fn preflight_classification(
@@ -399,14 +363,14 @@ pub(crate) fn preflight_classification(
     limits: &RequestLimits,
 ) -> Result<(), ServeError> {
     check_batch_bound(request.inputs().len(), limits, "classification")?;
-    preflight_classification_input(request, &limits.input)
+    preflight_texts(request.inputs().iter().map(String::as_str), &limits.input)
 }
 
 pub(crate) fn preflight_video_generation(
     request: &VideoGenerationInput,
     limits: &RequestLimits,
 ) -> Result<(), ServeError> {
-    preflight_video_generation_input(request, &limits.input)
+    preflight_texts([request.prompt()], &limits.input)
 }
 
 fn check_batch_bound(

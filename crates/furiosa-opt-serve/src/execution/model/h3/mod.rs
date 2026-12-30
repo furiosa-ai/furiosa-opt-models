@@ -57,24 +57,8 @@ impl VideoPipelineInstance {
             .await
             .map_err(io::Error::other)
     }
-    pub async fn denoise_step(
-        &self,
-        metadata: &diffusion::Metadata,
-        video: Arc<[f32]>,
-        audio: Arc<[f32]>,
-        timesteps: [f32; 2],
-    ) -> io::Result<(Vec<f32>, Vec<f32>)> {
-        self.denoise_cached(
-            metadata,
-            video,
-            audio,
-            timesteps,
-            None,
-            &mut TeaCacheState::default(),
-        )
-        .await
-    }
-    pub(crate) async fn denoise_cached(
+
+    pub(crate) async fn denoise_step(
         &self,
         metadata: &diffusion::Metadata,
         video: Arc<[f32]>,

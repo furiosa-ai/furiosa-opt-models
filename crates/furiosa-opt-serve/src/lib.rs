@@ -4,7 +4,6 @@
 //! to a single service core; scheduler, cache and routing state stay behind that core.
 
 mod api;
-mod catalog;
 mod checkpoint;
 mod config;
 mod devices;
@@ -21,18 +20,15 @@ mod profiles;
 mod request;
 mod scheduling;
 mod service;
+mod tasks;
 mod topology;
 
-pub use catalog::{
-    CapabilityError, EngineImplementationInfo, EngineRegistryInfo, ModelManifest, SamplerFeature,
-    TaskCapabilities, TaskCapabilitySpec, TaskKind,
-};
 pub use config::{
     ChatToolParser, DecoderOutputMode, DpRoutingProfile, InputLimits, ModelConfig, ModelExecution,
     RequestLimits, ServeConfig,
 };
 pub use error::{Result, ServeError};
-pub use execution::EngineModelInfo;
+pub use execution::ModelInfo;
 pub use profiles::{
     AdapterConfig, EmbeddingPooling, LoadQuantization, ReasoningParser, SpeculationConfig,
     TeaCacheConfig,
@@ -57,4 +53,5 @@ pub use service::{
     GenerationStream, InspectionModel, InspectionReport, LatencySummary, ServeEngine,
     ServeEngineBuilder, TopologyInfo,
 };
+pub use tasks::TaskKind;
 pub use topology::ModelTopology;

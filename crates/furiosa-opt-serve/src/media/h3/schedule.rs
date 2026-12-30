@@ -8,8 +8,6 @@ use rand_chacha::ChaCha20Rng;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-const INFERENCE_STEPS: usize = 50;
-
 /// One video/audio sigma pair for the next H3 model call.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct H3DenoiseStep {
@@ -46,14 +44,8 @@ pub(super) struct H3DenoiseSchedule {
 }
 
 impl H3DenoiseSchedule {
-    /// Build the pinned 50-step FL2VA state and seeded modality noise from the loaded checkpoint.
+    /// Build the requested FL2VA schedule and seeded modality noise.
     pub(super) async fn new(
-        pipeline: &VideoPipelineInstance,
-        request_seed: Option<u64>,
-    ) -> Result<Self, ServeError> {
-        Self::with_options(pipeline, request_seed, INFERENCE_STEPS, None, None).await
-    }
-    pub(super) async fn with_options(
         pipeline: &VideoPipelineInstance,
         request_seed: Option<u64>,
         steps: usize,
@@ -78,16 +70,8 @@ impl H3DenoiseSchedule {
         .await
         .map_err(|error| ServeError::Internal(format!("H3 noise task failed: {error}")))??;
         Ok(Self {
-            video_sigmas: if steps == INFERENCE_STEPS {
-                shifted_sigmas(video_shift)?
-            } else {
-                sigma_steps(video_shift, steps)?
-            },
-            audio_sigmas: if steps == INFERENCE_STEPS {
-                shifted_sigmas(audio_shift)?
-            } else {
-                sigma_steps(audio_shift, steps)?
-            },
+            video_sigmas: sigma_steps(video_shift, steps)?,
+            audio_sigmas: sigma_steps(audio_shift, steps)?,
             video: Arc::from(video_noise),
             audio: Arc::from(audio_noise),
             index: 0,
@@ -164,22 +148,16 @@ impl H3DenoiseSchedule {
             let video = Arc::clone(&self.video);
             let audio = Arc::clone(&self.audio);
             let times = [step.video_timestep(), step.audio_timestep()];
-            let output = if self.tea_cache.is_none() {
-                pipeline
-                    .denoise_step(&prompt_rows, video, audio, times)
-                    .await?
-            } else {
-                pipeline
-                    .denoise_cached(
-                        &prompt_rows,
-                        video,
-                        audio,
-                        times,
-                        self.tea_cache.as_ref(),
-                        &mut self.cache_state,
-                    )
-                    .await?
-            };
+            let output = pipeline
+                .denoise_step(
+                    &prompt_rows,
+                    video,
+                    audio,
+                    times,
+                    self.tea_cache.as_ref(),
+                    &mut self.cache_state,
+                )
+                .await?;
             self.advance(&output.0, &output.1)?;
         }
 
@@ -223,12 +201,12 @@ fn checked_shift(value: f64, modality: &str) -> Result<f32, ServeError> {
     Ok(value as f32)
 }
 
-fn shifted_sigmas(shift: f32) -> Result<Vec<f32>, ServeError> {
-    sigma_steps(shift, INFERENCE_STEPS)
-}
 fn sigma_steps(shift: f32, steps: usize) -> Result<Vec<f32>, ServeError> {
     let mut sigmas = Vec::new();
-    sigmas.try_reserve_exact(steps + 1).map_err(|error| {
+    let points = steps
+        .checked_add(1)
+        .ok_or_else(|| ServeError::Capacity("H3 step count overflows".into()))?;
+    sigmas.try_reserve_exact(points).map_err(|error| {
         ServeError::Capacity(format!("H3 sigma schedule allocation failed: {error}"))
     })?;
     let base_step = -1.0_f32 / steps as f32;
@@ -305,11 +283,19 @@ mod tests {
         assert_eq!(sigmas[0], 1.0);
         assert_eq!(sigmas[4], 0.0);
         assert!(sigmas.windows(2).all(|pair| pair[0] > pair[1]));
-        assert_eq!(shifted_sigmas(3.0).unwrap(), sigma_steps(3.0, 50).unwrap());
+        assert_eq!(sigmas, vec![1.0, 0.9, 0.75, 0.5, 0.0]);
         assert_eq!(
             euler_eta0(&[1.0], &[2.0], 1.0, 0.5, "video").unwrap(),
             [2.0]
         );
         assert!(euler_eta0(&[1.0], &[f32::NAN], 1.0, 0.5, "video").is_err());
+    }
+
+    #[test]
+    fn step_count_overflow_is_a_capacity_error_before_allocating() {
+        assert!(matches!(
+            sigma_steps(3.0, usize::MAX),
+            Err(ServeError::Capacity(_))
+        ));
     }
 }

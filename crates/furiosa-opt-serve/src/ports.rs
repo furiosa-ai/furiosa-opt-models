@@ -7,7 +7,6 @@ use futures_util::Stream;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    catalog::TaskCapabilities,
     error::ServeError,
     request::{
         ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
@@ -16,26 +15,26 @@ use crate::{
     },
 };
 
+/// Readiness and shutdown belong to the executor that owns the workers.
+#[async_trait]
+pub(crate) trait Executor: Send + Sync + 'static {
+    fn is_ready(&self) -> bool;
+    /// Stop admission and drain accepted work before returning, including on error.
+    /// Repeated calls must be idempotent and may wait for the same completed drain.
+    async fn shutdown(&self) -> Result<(), ServeError>;
+}
+
 pub type GenerationStream =
     Pin<Box<dyn Stream<Item = Result<GenerationEvent, ServeError>> + Send + 'static>>;
 
 /// A model that runs generation requests through the shared Rust service path.
 #[async_trait]
-pub(crate) trait GenerationExecutor: Send + Sync + 'static {
-    fn capability(&self) -> TaskCapabilities;
+pub(crate) trait GenerationExecutor: Executor {
+    fn context_window(&self) -> usize;
 
     /// Return true only if each call honors `context.choice_index()` on choice-scoped events.
     fn supports_choice_fanout(&self) -> bool {
         false
-    }
-
-    fn is_ready(&self) -> bool {
-        true
-    }
-
-    /// Stop accepting work and release task-owned execution resources after accepted work drains.
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        Ok(())
     }
 
     /// Generate one completion and tag every choice-scoped event with `context.choice_index()`.
@@ -49,14 +48,7 @@ pub(crate) trait GenerationExecutor: Send + Sync + 'static {
 
 /// A hidden-output decoder that pools or returns token embeddings.
 #[async_trait]
-pub(crate) trait EmbeddingExecutor: Send + Sync + 'static {
-    fn capability(&self) -> TaskCapabilities;
-    fn is_ready(&self) -> bool {
-        true
-    }
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        Ok(())
-    }
+pub(crate) trait EmbeddingExecutor: Executor {
     async fn embed(
         &self,
         input: EmbeddingInput,
@@ -67,18 +59,7 @@ pub(crate) trait EmbeddingExecutor: Send + Sync + 'static {
 
 /// A model that runs native image, audio, or video encoding requests.
 #[async_trait]
-pub(crate) trait EncodeExecutor: Send + Sync + 'static {
-    fn capability(&self) -> TaskCapabilities;
-
-    fn is_ready(&self) -> bool {
-        true
-    }
-
-    /// Stop accepting work and release task-owned execution resources after accepted work drains.
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        Ok(())
-    }
-
+pub(crate) trait EncodeExecutor: Executor {
     async fn encode(
         &self,
         input: EncodeInput,
@@ -89,18 +70,7 @@ pub(crate) trait EncodeExecutor: Send + Sync + 'static {
 
 /// A model that scores one query against its candidate documents.
 #[async_trait]
-pub(crate) trait RerankExecutor: Send + Sync + 'static {
-    fn capability(&self) -> TaskCapabilities;
-
-    fn is_ready(&self) -> bool {
-        true
-    }
-
-    /// Stop accepting work and release task-owned execution resources after accepted work drains.
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        Ok(())
-    }
-
+pub(crate) trait RerankExecutor: Executor {
     async fn rerank(
         &self,
         input: RerankInput,
@@ -111,20 +81,9 @@ pub(crate) trait RerankExecutor: Send + Sync + 'static {
 
 /// A model that scores texts against one immutable, profile-declared label set.
 #[async_trait]
-pub(crate) trait ClassificationExecutor: Send + Sync + 'static {
-    fn capability(&self) -> TaskCapabilities;
-
+pub(crate) trait ClassificationExecutor: Executor {
     /// Return labels in the profile's stable output order.
     fn labels(&self) -> &[String];
-
-    fn is_ready(&self) -> bool {
-        true
-    }
-
-    /// Stop accepting work and release task-owned execution resources after accepted work drains.
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        Ok(())
-    }
 
     async fn classify(
         &self,
@@ -136,18 +95,7 @@ pub(crate) trait ClassificationExecutor: Send + Sync + 'static {
 
 /// A typed iterative pipeline that emits the fixed H3 MP4 artifact.
 #[async_trait]
-pub(crate) trait VideoGenerationExecutor: Send + Sync + 'static {
-    fn capability(&self) -> TaskCapabilities;
-
-    fn is_ready(&self) -> bool {
-        true
-    }
-
-    /// Stop accepting work and release task-owned execution resources after accepted work drains.
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        Ok(())
-    }
-
+pub(crate) trait VideoGenerationExecutor: Executor {
     async fn generate_video(
         &self,
         input: VideoGenerationInput,

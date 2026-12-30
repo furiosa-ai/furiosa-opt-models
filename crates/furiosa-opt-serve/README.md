@@ -37,14 +37,14 @@ chips = [0]
 
 An HTTP handler or Rust caller submits a typed request to `ServeEngine`. The service validates the model, task and limits, admits and schedules work, routes it to an execution group, and formats the completed response.
 
-The source boundaries follow the request's transformation and resource ownership:
+The source boundaries follow the request's transformation and resource ownership. Task support comes directly from registered typed executors, and inspection reports the selected native root metadata without a separate catalog or capability declaration:
 
 | Responsibility | Owning files | Central contracts |
 | --- | --- | --- |
 | Configuration and model profiles | `config.rs`, `profiles.rs` | `ServeConfig`, `ModelConfig`, `SchedulerConfig`, `ScoringTaskProfile` |
 | Typed service inputs and outputs | `request/` | `ServiceRequest`, `GenerateInput`, `GenerationEvent`, task results |
-| Executor contracts | `ports.rs` | Generation, scoring, encoding, and video executor traits |
-| Composition and orchestration | `service/` | `ServeEngine`, builder, executor registry, dispatch, serve inspection reports, benchmark |
+| Executor contracts | `ports.rs` | Worker lifecycle plus typed generation, embedding, scoring, encoding, and video tasks |
+| Composition and orchestration | `service/` | `ServeEngine`, builder, registered executors, dispatch, model inspection, benchmark |
 | Wire protocols | `api/http/`, `api/openai/` | HTTP server, native handlers, OpenAI DTOs, collection and streaming |
 | Input preparation | `preprocessing/` | `Processor`, Gemma4 media processor, prepared media and token spans |
 | Admission and scheduling | `scheduling/` | Input preflight, `Scheduler`, `DpRouter`, route leases |

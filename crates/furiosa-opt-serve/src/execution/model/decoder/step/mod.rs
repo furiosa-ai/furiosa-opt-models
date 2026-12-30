@@ -130,15 +130,8 @@ impl DecoderInstance {
         validate_batch(batch, cache, self.profile).map(|_| ())
     }
     /// Run one frontend-planned batch and commit leases only after output collection succeeds.
-    pub async fn run_step(
-        &mut self,
-        device: &mut Device,
-        batch: DecoderBatch,
-    ) -> Result<DecoderBatchResult, DecoderStepError> {
-        self.run_step_lookahead(device, batch, Vec::new()).await
-    }
 
-    pub(crate) async fn run_step_lookahead(
+    pub(crate) async fn run_step(
         &mut self,
         device: &mut Device,
         batch: DecoderBatch,

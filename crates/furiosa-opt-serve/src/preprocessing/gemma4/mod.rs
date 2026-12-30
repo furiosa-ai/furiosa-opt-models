@@ -4,7 +4,7 @@ use super::{
     ChatConversationMessage, ChatMessage, CheckpointSnapshot, ContentPart, EncodeInput, EncodeItem,
     GenerateInput, ImageDetail, InputLimits, MediaInput, Modality, PreparedMediaSegment,
     PreparedPrompt, ProcessedMedia, Processor, Prompt, ServeError, TokenizerBackend,
-    check_prompt_length, decode_h264_mp4, preflight_encode_input, preflight_generate,
+    check_prompt_length, decode_h264_mp4, preflight_encode_input, preflight_generation,
     special_token,
 };
 use serde_json::Value;
@@ -18,7 +18,6 @@ pub(super) use audio_processing::process_audio_bytes;
 #[cfg(test)]
 pub(super) use image_processing::resize_gemma4_rgb_bicubic;
 use image_processing::{process_image, process_image_rgb};
-pub(super) use media_prompt::prepare_generation;
 
 pub(crate) struct Gemma4MediaProcessor {
     profile: Gemma4MediaProfile,

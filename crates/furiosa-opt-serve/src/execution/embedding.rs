@@ -2,7 +2,6 @@
 use super::EngineExecutor;
 use crate::{
     ServeError,
-    catalog::TaskCapabilities,
     lifecycle::check_lifecycle,
     ports::EmbeddingExecutor,
     profiles::EmbeddingPooling,
@@ -13,15 +12,6 @@ use tokio_util::sync::CancellationToken;
 
 #[async_trait]
 impl EmbeddingExecutor for EngineExecutor {
-    fn capability(&self) -> TaskCapabilities {
-        self.task_capability()
-    }
-    fn is_ready(&self) -> bool {
-        EngineExecutor::is_ready(self)
-    }
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        EngineExecutor::shutdown(self).await
-    }
     async fn embed(
         &self,
         input: EmbeddingInput,

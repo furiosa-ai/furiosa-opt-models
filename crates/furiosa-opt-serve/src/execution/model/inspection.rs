@@ -1,4 +1,4 @@
-//! Inspect checkpoint registry choices before model execution.
+//! Inspect the selected native model roots before execution.
 
 use serde::Serialize;
 
@@ -6,32 +6,37 @@ use super::decoder::load::DecoderRoot;
 use super::media_encoding::MediaEncoderLoadPlan;
 use crate::topology::ModelTopology;
 use crate::{
-    catalog::TaskKind,
     config::{DecoderOutputMode, ModelConfig, ModelExecution},
     error::ServeError,
     execution::model::{CheckpointRevision, CheckpointSnapshot},
     preprocessing::Processor,
+    tasks::TaskKind,
 };
 use furiosa_opt_models::{Diffusion, decoder, diffusion, host};
 
-/// Registry selection resolved from checkpoint config without constructing a device.
+/// Metadata derived from the selected native root before constructing a device.
 #[derive(Clone, Debug, Serialize)]
-pub struct EngineModelInfo {
+pub struct ModelInfo {
     pub alias: String,
     pub checkpoint: String,
+    pub revision: Option<String>,
     pub architecture: String,
-    pub implementation_size: String,
-    pub model_class: String,
-    /// Default task inferable from the selected registered implementation; `None` means the
-    /// implementation's output has no production task adapter.
+    pub size: String,
+    /// Decoder output kind, media embeddings, or audio/video velocities.
+    pub output: String,
+    /// Default task inferable from the selected native root; `None` means its output has no
+    /// production task adapter.
     pub task: Option<TaskKind>,
     pub required_chips_per_group: usize,
     pub topologies: Vec<ModelTopology>,
+    pub context_window: Option<usize>,
+    pub rows: Option<usize>,
+    pub prompt_slots: Option<usize>,
 }
 
 /// Validate local checkpoint metadata and registry selection through opt-models's public API.
 /// No model implementation or runtime type crosses this inspection boundary.
-pub(crate) fn inspect_checkpoint(model: &ModelConfig) -> Result<EngineModelInfo, ServeError> {
+pub(crate) fn inspect_checkpoint(model: &ModelConfig) -> Result<ModelInfo, ServeError> {
     let placement = model.resolve_placement()?;
     let checkpoint_snapshot = open_checkpoint(model)?;
     inspect_checkpoint_snapshot(model, &checkpoint_snapshot, placement).map(|(info, _)| info)
@@ -40,7 +45,7 @@ pub(crate) fn inspect_checkpoint(model: &ModelConfig) -> Result<EngineModelInfo,
 /// Resolve and inspect one checkpoint off the async runtime before its executor loads it.
 pub(crate) async fn inspect_checkpoint_async(
     model: &ModelConfig,
-) -> Result<(EngineModelInfo, CheckpointSnapshot, Option<Processor>), ServeError> {
+) -> Result<(ModelInfo, CheckpointSnapshot, Option<Processor>), ServeError> {
     let model = model.clone();
     tokio::task::spawn_blocking(move || {
         let placement = model.resolve_placement()?;
@@ -56,7 +61,7 @@ fn inspect_checkpoint_snapshot(
     model: &ModelConfig,
     checkpoint_snapshot: &CheckpointSnapshot,
     placement: crate::placement::ModelPlacement,
-) -> Result<(EngineModelInfo, Option<Processor>), ServeError> {
+) -> Result<(ModelInfo, Option<Processor>), ServeError> {
     let checkpoint = checkpoint_snapshot.open()?;
     let inspect_decoder = || {
         let options = model.decoder_options(placement.decoder_topology()?.chips());
@@ -67,7 +72,7 @@ fn inspect_checkpoint_snapshot(
         )?;
         let spec = decoder.spec();
         let output: decoder::Kind = decoder.output().into();
-        let info = model_info(
+        let mut info = model_info(
             model,
             spec.architecture,
             spec.size,
@@ -75,6 +80,9 @@ fn inspect_checkpoint_snapshot(
             spec.chips,
             TaskKind::from_decoder_output(output),
         );
+        info.context_window = Some(spec.window);
+        info.rows = Some(spec.rows);
+        info.prompt_slots = spec.prompt_slots;
         Ok::<_, ServeError>((info, Some(output)))
     };
     let inspect_encoder = || {
@@ -89,7 +97,7 @@ fn inspect_checkpoint_snapshot(
                 model,
                 spec.architecture,
                 spec.size,
-                "MediaEncoder".into(),
+                "media_embeddings".into(),
                 spec.chips,
                 Some(TaskKind::Encode),
             ),
@@ -110,9 +118,9 @@ fn inspect_checkpoint_snapshot(
                 model,
                 spec.architecture,
                 spec.size,
-                "Pipeline".into(),
+                "audio_video".into(),
                 spec.chips,
-                Some(TaskKind::Pipeline),
+                Some(TaskKind::GenerateVideo),
             ),
             None,
         ))
@@ -130,7 +138,7 @@ fn inspect_checkpoint_snapshot(
     if let Some(expected) = model.decoder_output.execution_output() {
         if output.map(Into::into) != Some(expected) {
             return Err(ServeError::Unsupported(format!(
-                "model {:?} requests {expected:?} but its registered class produces {output:?}",
+                "model {:?} requests {expected:?} but its native root produces {output:?}",
                 model.alias
             )));
         }
@@ -150,27 +158,66 @@ fn model_info(
     model: &ModelConfig,
     architecture: &str,
     size: &str,
-    class: String,
+    output: String,
     chips: usize,
     task: Option<TaskKind>,
-) -> EngineModelInfo {
-    EngineModelInfo {
+) -> ModelInfo {
+    ModelInfo {
         alias: model.alias.clone(),
         checkpoint: model.checkpoint.clone(),
+        revision: model.revision.clone(),
         architecture: architecture.to_owned(),
-        implementation_size: size.to_owned(),
-        model_class: class,
+        size: size.to_owned(),
+        output,
         task: model
             .task_profile
             .as_ref()
             .map(crate::profiles::ScoringTaskProfile::task)
             .or(task),
         required_chips_per_group: chips,
-        topologies: if task == Some(TaskKind::Pipeline) {
+        context_window: None,
+        rows: None,
+        prompt_slots: None,
+        topologies: if task == Some(TaskKind::GenerateVideo) {
             Vec::new()
         } else {
-            crate::catalog::registered_topologies(chips)
+            ModelTopology::new(chips, 1).into_iter().collect()
         },
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    #[test]
+    fn inspection_retains_configured_identity_when_root_specifications_are_equal() {
+        let mut config: ModelConfig = serde_json::from_value(serde_json::json!({"alias":"configured-name","checkpoint":"owner/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})).unwrap();
+        let first = model_info(
+            &config,
+            "Qwen3",
+            "fixture",
+            "Tokens".into(),
+            1,
+            Some(TaskKind::Generate),
+        );
+        config.revision = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+        let second = model_info(
+            &config,
+            "Qwen3",
+            "fixture",
+            "Tokens".into(),
+            1,
+            Some(TaskKind::Generate),
+        );
+        assert_eq!(first.alias, config.alias);
+        assert_eq!(first.checkpoint, config.checkpoint);
+        assert_eq!(first.architecture, second.architecture);
+        assert_eq!(first.size, second.size);
+        assert_ne!(first.revision, second.revision);
+        assert_eq!(
+            serde_json::to_value(second).unwrap()["revision"],
+            config.revision.unwrap()
+        );
     }
 }
 

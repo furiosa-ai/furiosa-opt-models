@@ -5,7 +5,7 @@ use crate::{
     execution::CheckpointSnapshot,
     request::{AdapterInfo, ResidencyTag},
 };
-use furiosa_opt_models::{Tensor, decoder, host};
+use furiosa_opt_models::{decoder, host};
 use furiosa_opt_std::prelude::Device;
 
 pub(crate) struct ResidentDecoder {
@@ -39,27 +39,14 @@ impl ResidentDecoder {
     pub(crate) fn output(&self) -> super::super::batch::DecoderOutput {
         self.output
     }
-    fn active(&self) -> Result<&DecoderRoot<furiosa_opt_models::device::Dram>, ServeError> {
+    pub(super) fn active(
+        &self,
+    ) -> Result<&DecoderRoot<furiosa_opt_models::device::Dram>, ServeError> {
         self.active
             .as_ref()
             .ok_or_else(|| ServeError::ModelUnavailable("model weights are asleep".into()))
     }
-    pub(crate) fn metadata(
-        &self,
-        sequences: &[decoder::Sequence],
-        caches: &[decoder::Cache],
-    ) -> Result<decoder::Metadata<host::Dram>, ServeError> {
-        self.active()?.metadata(sequences, caches)
-    }
-    pub(crate) fn forward(
-        &self,
-        device: &mut Device,
-        input: &decoder::Input,
-        metadata: &decoder::Metadata,
-        caches: &mut [decoder::Cache],
-    ) -> Result<Tensor, ServeError> {
-        self.active()?.forward(device, input, metadata, caches)
-    }
+
     fn sleep(&mut self, keep: bool) {
         self.active = None;
         if !keep {

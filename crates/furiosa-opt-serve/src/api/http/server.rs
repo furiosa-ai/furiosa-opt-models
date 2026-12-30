@@ -54,75 +54,73 @@ impl Drop for HttpResponseTiming {
     }
 }
 
-pub(crate) async fn serve(engine: ServeEngine, config: HttpServerConfig) -> Result<(), ServeError> {
-    serve_http(engine, config, None, shutdown_signal()).await
-}
-
 impl ServeEngine {
     pub async fn serve(self) -> Result<(), ServeError> {
-        let config = HttpServerConfig {
-            bind: self.configuration().bind,
-            max_request_bytes: self.configuration().limits.max_request_bytes,
-            api_key_env: self.configuration().api_key_env.clone(),
-        };
-        let server_result = serve(self.clone(), config).await;
+        let server_result = self.serve_http(None, shutdown_signal()).await;
         let shutdown_result = self.shutdown().await;
         server_result?;
         shutdown_result
     }
-}
 
-async fn serve_http(
-    engine: ServeEngine,
-    config: HttpServerConfig,
-    listener: Option<TcpListener>,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<(), ServeError> {
-    let auth = auth_state(&config)?;
-    let metrics = prometheus_handle()?;
-    let upkeep_metrics = metrics.clone();
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
-        .route("/metrics", get(metrics_endpoint))
-        .route("/v1/models", get(models))
-        .route("/v1/models/{model}/control", post(super::model_control))
-        .route(
-            "/v1/chat/completions",
-            post(crate::api::openai::chat_completions),
-        )
-        .route("/v1/completions", post(crate::api::openai::completions))
-        .route("/v1/native/generate", post(native_generate))
-        .route("/v1/embeddings", post(embeddings))
-        .route("/v1/rerank", post(rerank))
-        .route("/classify", post(classify))
-        .route("/v1/videos/sync", post(generate_video))
-        .route("/v1/encode", post(encode_media))
-        .layer(DefaultBodyLimit::max(config.max_request_bytes))
-        .layer(TraceLayer::new_for_http())
-        .layer(middleware::from_fn_with_state(auth, authenticate))
-        .layer(middleware::from_fn(record_http_metrics))
-        .layer(Extension(metrics))
-        .with_state(engine);
-    let listener = match listener {
-        Some(listener) => listener,
-        None => TcpListener::bind(config.bind).await?,
-    };
-    let (upkeep_stop, upkeep_task) = spawn_prometheus_upkeep(upkeep_metrics);
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await;
-    upkeep_stop.cancel();
-    let upkeep_result = upkeep_task
-        .await
-        .map_err(|error| ServeError::Internal(format!("Prometheus upkeep task failed: {error}")));
-    match (result, upkeep_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(server_error), Ok(())) => Err(ServeError::Transport(server_error.to_string())),
-        (Ok(()), Err(upkeep_error)) => Err(upkeep_error),
-        (Err(server_error), Err(upkeep_error)) => Err(ServeError::Internal(format!(
-            "HTTP server failed: {server_error}; {upkeep_error}"
-        ))),
+    async fn serve_http(
+        &self,
+        listener: Option<TcpListener>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ServeError> {
+        let config = HttpServerConfig {
+            bind: match &listener {
+                Some(listener) => listener.local_addr()?,
+                None => self.configuration().bind,
+            },
+            max_request_bytes: self.configuration().limits.max_request_bytes,
+            api_key_env: self.configuration().api_key_env.clone(),
+        };
+        let auth = auth_state(&config)?;
+        let listener = match listener {
+            Some(listener) => listener,
+            None => TcpListener::bind(config.bind).await?,
+        };
+        let metrics = prometheus_handle()?;
+        let upkeep_metrics = metrics.clone();
+        let app = Router::new()
+            .route("/health", get(health))
+            .route("/ready", get(ready))
+            .route("/metrics", get(metrics_endpoint))
+            .route("/v1/models", get(models))
+            .route("/v1/models/{model}/control", post(super::model_control))
+            .route(
+                "/v1/chat/completions",
+                post(crate::api::openai::chat_completions),
+            )
+            .route("/v1/completions", post(crate::api::openai::completions))
+            .route("/v1/native/generate", post(native_generate))
+            .route("/v1/embeddings", post(embeddings))
+            .route("/v1/rerank", post(rerank))
+            .route("/classify", post(classify))
+            .route("/v1/videos/sync", post(generate_video))
+            .route("/v1/encode", post(encode_media))
+            .layer(DefaultBodyLimit::max(config.max_request_bytes))
+            .layer(TraceLayer::new_for_http())
+            .layer(middleware::from_fn_with_state(auth, authenticate))
+            .layer(middleware::from_fn(record_http_metrics))
+            .layer(Extension(metrics))
+            .with_state(self.clone());
+        let (upkeep_stop, upkeep_task) = spawn_prometheus_upkeep(upkeep_metrics);
+        let result = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await;
+        upkeep_stop.cancel();
+        let upkeep_result = upkeep_task.await.map_err(|error| {
+            ServeError::Internal(format!("Prometheus upkeep task failed: {error}"))
+        });
+        match (result, upkeep_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(server_error), Ok(())) => Err(ServeError::Transport(server_error.to_string())),
+            (Ok(()), Err(upkeep_error)) => Err(upkeep_error),
+            (Err(server_error), Err(upkeep_error)) => Err(ServeError::Internal(format!(
+                "HTTP server failed: {server_error}; {upkeep_error}"
+            ))),
+        }
     }
 }
 
@@ -314,8 +312,79 @@ fn status_class(status: StatusCode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        config::ServeConfig,
+        ports::{Executor, GenerationExecutor, GenerationStream},
+        request::{GenerateInput, RequestContext},
+    };
     use axum::http::HeaderMap;
     use sha2::{Digest, Sha256};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ShutdownProbe(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl Executor for ShutdownProbe {
+        fn is_ready(&self) -> bool {
+            self.0.load(Ordering::Acquire) == 0
+        }
+        async fn shutdown(&self) -> Result<(), ServeError> {
+            tokio::task::yield_now().await;
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+    #[async_trait::async_trait]
+    impl GenerationExecutor for ShutdownProbe {
+        fn context_window(&self) -> usize {
+            32
+        }
+        async fn generate(
+            &self,
+            _: GenerateInput,
+            _: RequestContext,
+            _: CancellationToken,
+        ) -> Result<GenerationStream, ServeError> {
+            Err(ServeError::Unsupported("transport fixture".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn public_serve_drains_executors_after_bind_failure_and_shutdown_is_idempotent() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = ServeConfig::default();
+        config.bind = occupied.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine =
+            crate::service::test_support::engine(config, Arc::new(ShutdownProbe(calls.clone())));
+        assert!(engine.is_ready());
+        let result = engine.clone().serve().await;
+        assert!(
+            matches!(result, Err(ServeError::Io(error)) if error.kind() == std::io::ErrorKind::AddrInUse)
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(!engine.is_ready());
+        engine.shutdown().await.unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn injected_listener_authentication_uses_its_actual_network_address() {
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let engine = crate::service::test_support::engine(
+            ServeConfig::default(),
+            Arc::new(ShutdownProbe(Arc::new(AtomicUsize::new(0)))),
+        );
+        assert!(matches!(
+            engine
+                .serve_http(Some(listener), std::future::ready(()))
+                .await,
+            Err(ServeError::Config(_))
+        ));
+        engine.shutdown().await.unwrap();
+    }
 
     #[test]
     fn authentication_is_required_for_network_binds() {
@@ -369,7 +438,6 @@ mod tests {
 
     #[cfg(backend = "npu")]
     mod npu_tests {
-        use super::{HttpServerConfig, serve_http};
         use crate::{ServeConfig, ServeEngine};
         use furiosa_opt_std::prelude::Topology;
         use reqwest::{Client, StatusCode};
@@ -401,17 +469,10 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let shutdown = CancellationToken::new();
             let _shutdown_on_drop = shutdown.clone().drop_guard();
-            let http_config = HttpServerConfig {
-                bind: address,
-                max_request_bytes: engine.configuration().limits.max_request_bytes,
-                api_key_env: engine.configuration().api_key_env.clone(),
-            };
-            let server = tokio::spawn(serve_http(
-                engine.clone(),
-                http_config,
-                Some(listener),
-                shutdown.clone().cancelled_owned(),
-            ));
+            let serving = engine.clone();
+            let signal = shutdown.clone().cancelled_owned();
+            let server =
+                tokio::spawn(async move { serving.serve_http(Some(listener), signal).await });
             let client = Client::builder()
                 .timeout(Duration::from_secs(120))
                 .build()

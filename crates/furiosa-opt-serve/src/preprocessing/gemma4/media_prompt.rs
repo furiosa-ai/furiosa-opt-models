@@ -4,7 +4,7 @@ use super::{
     ChatConversationMessage, ChatMessage, ContentPart, Gemma4MediaProcessor, GenerateInput,
     ImageDetail, InputLimits, MediaInput, MediaTokenIds, Modality, PendingMediaMarker,
     PreparedMediaSegment, PreparedPrompt, ProcessedMedia, Processor, Prompt, ServeError,
-    check_prompt_length, decode_h264_mp4, preflight_generate, process_audio, process_audio_bytes,
+    check_prompt_length, decode_h264_mp4, preflight_generation, process_audio, process_audio_bytes,
     process_image, process_image_rgb,
 };
 
@@ -17,94 +17,100 @@ struct MediaPromptBuilder<'a> {
     markers: Vec<PendingMediaMarker>,
 }
 
-pub(crate) fn prepare_generation(
-    processor: &Processor,
-    request: &GenerateInput,
-    limits: &InputLimits,
-    step_row_budget: usize,
-) -> Result<PreparedPrompt, ServeError> {
-    preflight_generate(request, limits)?;
-    let media_digest = request.prompt().media_digest();
-    if !prompt_has_media(request.prompt()) {
-        let token_ids = check_prompt_length(
-            processor.encode_prompt(request.prompt(), &request.sampling().chat_template_kwargs)?,
-            limits,
-        )?;
+impl Processor {
+    /// Tokenize text and align preprocessed media features with decoder placeholders.
+    pub fn prepare_generation(
+        &self,
+        request: &GenerateInput,
+        limits: &InputLimits,
+        step_row_budget: usize,
+    ) -> Result<PreparedPrompt, ServeError> {
+        preflight_generation(request, limits)?;
+        let media_digest = request.prompt().media_digest();
+        if !prompt_has_media(request.prompt()) {
+            let token_ids = check_prompt_length(
+                self.encode_prompt(request.prompt(), &request.sampling().chat_template_kwargs)?,
+                limits,
+            )?;
+            if token_ids.is_empty() {
+                return Err(ServeError::InvalidRequest(
+                    "tokenizer produced an empty prompt".into(),
+                ));
+            }
+            return Ok(PreparedPrompt {
+                token_ids,
+                media: Vec::new(),
+                media_digest,
+            });
+        }
+
+        let media_processor = self.media_processor.as_ref().ok_or_else(|| {
+            ServeError::Unsupported(
+                "checkpoint has no native media-conditioned decoder processor".into(),
+            )
+        })?;
+        let token_ids = self.media_token_ids.ok_or_else(|| {
+            ServeError::Internal("media tokenizer tokens were not initialized".into())
+        })?;
+        let mut builder =
+            MediaPromptBuilder::new(media_processor, token_ids, limits, step_row_budget)?;
+        let (rendered, add_special_tokens) = match request.prompt() {
+            Prompt::Media(parts) => (builder.expand_parts(parts)?, true),
+            Prompt::Chat(messages) => {
+                let messages = builder.expand_chat_messages(messages)?;
+                (
+                    self.render_chat_template(
+                        self.chat_template.as_deref().ok_or_else(|| {
+                            ServeError::Unsupported(
+                                "checkpoint has no tokenizer chat_template".into(),
+                            )
+                        })?,
+                        &messages,
+                        None,
+                        None,
+                        Some(&request.sampling().chat_template_kwargs),
+                    )?,
+                    false,
+                )
+            }
+            Prompt::ChatWithTools { messages, tools } => {
+                let messages = builder.expand_conversation_messages(messages)?;
+                (
+                    self.render_chat_template(
+                        self.tool_chat_template.as_deref().ok_or_else(|| {
+                            ServeError::Unsupported(
+                                "checkpoint has no tool-use chat template".into(),
+                            )
+                        })?,
+                        &messages,
+                        None,
+                        Some(tools),
+                        Some(&request.sampling().chat_template_kwargs),
+                    )?,
+                    false,
+                )
+            }
+            Prompt::Text(_) | Prompt::TokenIds(_) => {
+                return Err(ServeError::Internal(
+                    "media prompt detection disagreed with prompt content".into(),
+                ));
+            }
+        };
+        let (rendered, markers) = builder.materialize(rendered)?;
+        let token_ids =
+            check_prompt_length(self.encode_text(&rendered, add_special_tokens)?, limits)?;
         if token_ids.is_empty() {
             return Err(ServeError::InvalidRequest(
-                "tokenizer produced an empty prompt".into(),
+                "tokenizer produced an empty multimodal prompt".into(),
             ));
         }
-        return Ok(PreparedPrompt {
+        let media = align_media_markers(&token_ids, markers)?;
+        Ok(PreparedPrompt {
             token_ids,
-            media: Vec::new(),
+            media,
             media_digest,
-        });
+        })
     }
-
-    let media_processor = processor.media_processor.as_ref().ok_or_else(|| {
-        ServeError::Unsupported(
-            "checkpoint has no native media-conditioned decoder processor".into(),
-        )
-    })?;
-    let token_ids = processor.media_token_ids.ok_or_else(|| {
-        ServeError::Internal("media tokenizer tokens were not initialized".into())
-    })?;
-    let mut builder = MediaPromptBuilder::new(media_processor, token_ids, limits, step_row_budget)?;
-    let (rendered, add_special_tokens) = match request.prompt() {
-        Prompt::Media(parts) => (builder.expand_parts(parts)?, true),
-        Prompt::Chat(messages) => {
-            let messages = builder.expand_chat_messages(messages)?;
-            (
-                processor.render_chat_template(
-                    processor.chat_template.as_deref().ok_or_else(|| {
-                        ServeError::Unsupported("checkpoint has no tokenizer chat_template".into())
-                    })?,
-                    &messages,
-                    None,
-                    None,
-                    Some(&request.sampling().chat_template_kwargs),
-                )?,
-                false,
-            )
-        }
-        Prompt::ChatWithTools { messages, tools } => {
-            let messages = builder.expand_conversation_messages(messages)?;
-            (
-                processor.render_chat_template(
-                    processor.tool_chat_template.as_deref().ok_or_else(|| {
-                        ServeError::Unsupported("checkpoint has no tool-use chat template".into())
-                    })?,
-                    &messages,
-                    None,
-                    Some(tools),
-                    Some(&request.sampling().chat_template_kwargs),
-                )?,
-                false,
-            )
-        }
-        Prompt::Text(_) | Prompt::TokenIds(_) => {
-            return Err(ServeError::Internal(
-                "media prompt detection disagreed with prompt content".into(),
-            ));
-        }
-    };
-    let (rendered, markers) = builder.materialize(rendered)?;
-    let token_ids = check_prompt_length(
-        processor.encode_text(&rendered, add_special_tokens)?,
-        limits,
-    )?;
-    if token_ids.is_empty() {
-        return Err(ServeError::InvalidRequest(
-            "tokenizer produced an empty multimodal prompt".into(),
-        ));
-    }
-    let media = align_media_markers(&token_ids, markers)?;
-    Ok(PreparedPrompt {
-        token_ids,
-        media,
-        media_digest,
-    })
 }
 
 impl<'a> MediaPromptBuilder<'a> {

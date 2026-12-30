@@ -19,16 +19,13 @@ use super::artifact;
 use super::schedule::H3DenoiseSchedule;
 use crate::{
     ServeError,
-    catalog::{TaskCapabilities, TaskCapabilitySpec, TaskKind},
     config::{ModelConfig, RequestLimits},
     execution::model::VideoPipelineInstance,
     execution::{CheckpointSnapshot, model::VideoPipelineLoadPlan},
-    lifecycle::{
-        check_lifecycle, join_shutdowns, shutdown_workers, wait_with_lifecycle, worker_runtime,
-    },
-    ports::VideoGenerationExecutor,
+    lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
+    ports::{Executor, VideoGenerationExecutor},
     preprocessing::Processor,
-    request::{Modality, RequestContext, VideoGenerationInput, VideoGenerationResponse},
+    request::{RequestContext, VideoGenerationInput, VideoGenerationResponse},
     scheduling::{round_robin_healthy, workers_ready},
 };
 
@@ -234,15 +231,6 @@ impl H3VideoExecutor {
         }))
     }
 
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        shutdown_workers(
-            &self.accepting,
-            &self.shutdown_lock,
-            self.workers.iter().map(VideoGroupHandle::shutdown),
-        )
-        .await
-    }
-
     fn select_worker(&self) -> Result<&VideoGroupHandle, ServeError> {
         if !self.accepting.load(Ordering::Acquire) {
             return Err(ServeError::ModelUnavailable(format!(
@@ -268,32 +256,25 @@ impl H3VideoExecutor {
 }
 
 #[async_trait]
-impl VideoGenerationExecutor for H3VideoExecutor {
-    fn capability(&self) -> TaskCapabilities {
-        TaskCapabilities::new(TaskCapabilitySpec {
-            task: TaskKind::Pipeline,
-            accepts: vec![Modality::Text],
-            generates: vec![Modality::Video, Modality::Audio],
-            context_window: H3_MAX_PROMPT_TOKENS,
-            max_rows: 1,
-            topologies: Vec::new(),
-            fixed_chips: std::num::NonZeroUsize::new(4),
-            sampler: Vec::new(),
-        })
-        .expect("H3 has a valid fixed-profile pipeline capability")
-    }
-
+impl Executor for H3VideoExecutor {
     fn is_ready(&self) -> bool {
         workers_ready(
             &self.accepting,
             self.workers.iter().map(|worker| worker.healthy.as_ref()),
         )
     }
-
     async fn shutdown(&self) -> Result<(), ServeError> {
-        H3VideoExecutor::shutdown(self).await
+        shutdown_workers(
+            &self.accepting,
+            &self.shutdown_lock,
+            self.workers.iter().map(VideoGroupHandle::shutdown),
+        )
+        .await
     }
+}
 
+#[async_trait]
+impl VideoGenerationExecutor for H3VideoExecutor {
     async fn generate_video(
         &self,
         input: VideoGenerationInput,
@@ -409,21 +390,14 @@ async fn run_video_request(
     command: &GenerateCommand,
 ) -> Result<VideoGenerationResponse, ServeError> {
     check_lifecycle(&command.cancel, command.context.deadline())?;
-    let mut schedule = if command.input.steps() == 50
-        && command.input.shifts().is_none()
-        && command.tea_cache.is_none()
-    {
-        H3DenoiseSchedule::new(pipeline, command.input.seed()).await?
-    } else {
-        H3DenoiseSchedule::with_options(
-            pipeline,
-            command.input.seed(),
-            command.input.steps(),
-            command.input.shifts(),
-            command.tea_cache,
-        )
-        .await?
-    };
+    let mut schedule = H3DenoiseSchedule::new(
+        pipeline,
+        command.input.seed(),
+        command.input.steps(),
+        command.input.shifts(),
+        command.tea_cache.clone(),
+    )
+    .await?;
     check_lifecycle(&command.cancel, command.context.deadline())?;
     let decoded = schedule
         .generate_latents(pipeline, &command.tokens, &command.context, &command.cancel)
@@ -439,5 +413,5 @@ async fn run_video_request(
 }
 
 async fn stop_video_groups(groups: &[VideoGroupHandle]) {
-    let _ = join_shutdowns(groups.iter().map(VideoGroupHandle::shutdown)).await;
+    let _ = futures_util::future::join_all(groups.iter().map(VideoGroupHandle::shutdown)).await;
 }

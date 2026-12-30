@@ -388,7 +388,7 @@ pub(super) async fn execute_step(
         }
     };
     let step_started = Instant::now();
-    let result = match state.group.run_step_lookahead(batch, lookahead).await {
+    let result = match state.group.run_step(batch, lookahead).await {
         Ok(result) => result,
         Err(DecoderStepError::Rejected { batch, cause }) => {
             restore_decoder_calls(state, batch.into_calls())?;

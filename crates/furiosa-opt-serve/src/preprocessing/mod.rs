@@ -22,7 +22,7 @@ use crate::{
         EncodeItem, GenerateInput, ImageDetail, MediaDigest, MediaInput, Modality, Prompt,
         RerankPairTemplate,
     },
-    scheduling::{preflight_encode_input, preflight_generate, preflight_texts},
+    scheduling::{preflight_encode_input, preflight_generation, preflight_texts},
 };
 use video::decode_h264_mp4;
 
@@ -298,7 +298,7 @@ impl Processor {
             }
             Prompt::Chat(messages) => {
                 if kwargs.is_empty() {
-                    (self.render_chat(messages)?, false)
+                    (self.render_chat_with_thinking(messages, None)?, false)
                 } else {
                     let template = self.chat_template.as_ref().ok_or_else(|| {
                         ServeError::Unsupported("checkpoint has no tokenizer chat_template".into())
@@ -368,21 +368,11 @@ impl Processor {
         request: &GenerateInput,
         limits: &InputLimits,
     ) -> Result<Vec<u32>, ServeError> {
-        preflight_generate(request, limits)?;
+        preflight_generation(request, limits)?;
         check_prompt_length(
             self.encode_prompt(request.prompt(), &request.sampling().chat_template_kwargs)?,
             limits,
         )
-    }
-
-    /// Tokenize text and preprocess media into placeholder-aligned features for decoder execution.
-    pub fn prepare_generation(
-        &self,
-        request: &GenerateInput,
-        limits: &InputLimits,
-        step_row_budget: usize,
-    ) -> Result<PreparedPrompt, ServeError> {
-        gemma4::prepare_generation(self, request, limits, step_row_budget)
     }
 
     /// Tokenize a raw model prompt without adding tokenizer special tokens.
@@ -471,10 +461,6 @@ impl Processor {
             ));
         }
         check_prompt_length(tokens, limits)
-    }
-
-    fn render_chat(&self, messages: &[ChatMessage]) -> Result<String, ServeError> {
-        self.render_chat_with_thinking(messages, None)
     }
 
     fn render_chat_with_tools(

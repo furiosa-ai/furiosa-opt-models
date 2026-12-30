@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::topology::ModelTopology;
 use async_trait::async_trait;
 use futures_util::{StreamExt, future::join_all};
 use tokio::sync::{Semaphore, mpsc};
@@ -23,21 +22,23 @@ use tokio_util::sync::CancellationToken;
 
 use crate::scheduling::GroupId;
 use crate::{
-    catalog::{SamplerFeature, TaskCapabilities, TaskCapabilitySpec, TaskKind},
     config::{DpRoutingProfile, ModelConfig, RequestLimits},
     error::ServeError,
     execution::{
         cache::CacheNamespace,
         model::{CacheBudget, DecoderGroupLoadPlan, DecoderOutput},
     },
-    lifecycle::{check_lifecycle, join_shutdowns, wait_with_lifecycle},
-    ports::{ClassificationExecutor, GenerationExecutor, GenerationStream, RerankExecutor},
+    lifecycle::{check_lifecycle, wait_with_lifecycle},
+    ports::{
+        ClassificationExecutor, Executor, GenerationExecutor, GenerationStream, RerankExecutor,
+    },
     preprocessing::{PreparedMediaSegment, Processor},
     request::{
         ClassificationInput, ClassificationResponse, GenerateInput, GenerationEvent, MediaDigest,
-        Modality, RequestContext, RerankInput, RerankResponse, SamplingConfig,
+        RequestContext, RerankInput, RerankResponse, SamplingConfig,
     },
     scheduling::{DpRouter, GroupRouteState, RouteLease, SchedulerConfig, workers_ready},
+    tasks::TaskKind,
 };
 use scoring::{finalize_classification_scores, finalize_rerank_scores};
 
@@ -49,7 +50,7 @@ mod speculative;
 mod stop;
 
 use crate::profiles::ScoringTaskProfile;
-pub use model::EngineModelInfo;
+pub use model::ModelInfo;
 pub(crate) use model::{CheckpointSnapshot, inspect_checkpoint, inspect_checkpoint_async};
 pub(crate) use stop::{GenerationStopMatcher, StopConditions, StopReason};
 
@@ -80,13 +81,11 @@ pub(crate) struct EngineExecutor {
     shutdown_lock: tokio::sync::Mutex<bool>,
     router: Arc<Mutex<DpRouter>>,
     context_window: usize,
-    row_limit: usize,
     output_width: Option<usize>,
     step_row_budget: usize,
     output: DecoderOutput,
     task: TaskKind,
     scoring_profile: Option<ScoringTaskProfile>,
-    topology: ModelTopology,
     cache_namespace_prefix: String,
 }
 
@@ -285,33 +284,13 @@ impl EngineExecutor {
             shutdown_lock: tokio::sync::Mutex::new(false),
             router: Arc::new(Mutex::new(router)),
             context_window: info.window,
-            row_limit: info.rows,
             output_width: info.output_width,
             step_row_budget,
             output: info.output,
             task,
             scoring_profile,
-            topology,
             cache_namespace_prefix,
         }))
-    }
-
-    /// Stop new group submissions and wait until every accepted group command has drained.
-    pub(crate) async fn shutdown(&self) -> Result<(), ServeError> {
-        let mut complete = self.shutdown_lock.lock().await;
-        if *complete {
-            return Ok(());
-        }
-        self.accepting.store(false, Ordering::Release);
-        let results = join_shutdowns(self.workers.iter().map(|worker| async move {
-            let _ = worker.commands.send(WorkerMessage::Shutdown).await;
-            let mut stopped = worker.stopped.clone();
-            while !*stopped.borrow() && stopped.changed().await.is_ok() {}
-            Ok(())
-        }))
-        .await;
-        *complete = true;
-        results.into_iter().collect()
     }
 
     async fn score_inputs(
@@ -396,31 +375,6 @@ impl EngineExecutor {
         Ok(response)
     }
 
-    fn task_capability(&self) -> TaskCapabilities {
-        let sampler = if self.task == TaskKind::Generate {
-            match self.output {
-                DecoderOutput::Tokens => vec![SamplerFeature::Greedy],
-                _ => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
-        TaskCapabilities::new(TaskCapabilitySpec {
-            task: self.task,
-            accepts: vec![Modality::Text],
-            generates: (self.task == TaskKind::Generate)
-                .then_some(Modality::Text)
-                .into_iter()
-                .collect(),
-            context_window: self.context_window,
-            max_rows: self.row_limit,
-            topologies: vec![self.topology],
-            fixed_chips: None,
-            sampler,
-        })
-        .expect("a loaded decoder has valid task limits and features")
-    }
-
     /// Refresh replica health and reserve request pressure through the one DP routing policy.
     fn reserve_route(
         &self,
@@ -437,16 +391,41 @@ impl EngineExecutor {
         drop(router);
         RouteLease::reserve(self.router.clone(), token_count, prefix_matches)
     }
+}
 
+#[async_trait]
+impl Executor for EngineExecutor {
     fn is_ready(&self) -> bool {
         workers_ready(
             &self.accepting,
             self.workers.iter().map(|worker| worker.healthy.as_ref()),
         )
     }
+    async fn shutdown(&self) -> Result<(), ServeError> {
+        crate::lifecycle::shutdown_workers(
+            &self.accepting,
+            &self.shutdown_lock,
+            self.workers.iter().map(|worker| async move {
+                let _ = worker.commands.send(WorkerMessage::Shutdown).await;
+                let mut stopped = worker.stopped.clone();
+                while !*stopped.borrow() && stopped.changed().await.is_ok() {}
+                Ok(())
+            }),
+        )
+        .await
+    }
 }
 
-impl EngineExecutor {
+#[async_trait]
+impl GenerationExecutor for EngineExecutor {
+    fn context_window(&self) -> usize {
+        self.context_window
+    }
+
+    fn supports_choice_fanout(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: GenerateInput,
@@ -606,7 +585,8 @@ impl EngineExecutor {
     }
 }
 
-impl EngineExecutor {
+#[async_trait]
+impl RerankExecutor for EngineExecutor {
     async fn rerank(
         &self,
         request: RerankInput,
@@ -660,8 +640,9 @@ impl EngineExecutor {
     }
 }
 
-impl EngineExecutor {
-    fn classification_labels(&self) -> &[String] {
+#[async_trait]
+impl ClassificationExecutor for EngineExecutor {
+    fn labels(&self) -> &[String] {
         match self.scoring_profile.as_ref() {
             Some(ScoringTaskProfile::Classification { labels, .. }) => labels,
             _ => &[],
@@ -702,86 +683,6 @@ impl EngineExecutor {
             request.use_activation(),
         )?;
         Ok(response)
-    }
-}
-
-#[async_trait]
-impl GenerationExecutor for EngineExecutor {
-    fn capability(&self) -> TaskCapabilities {
-        self.task_capability()
-    }
-
-    fn supports_choice_fanout(&self) -> bool {
-        true
-    }
-
-    fn is_ready(&self) -> bool {
-        EngineExecutor::is_ready(self)
-    }
-
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        EngineExecutor::shutdown(self).await
-    }
-
-    async fn generate(
-        &self,
-        request: GenerateInput,
-        context: RequestContext,
-        cancel: CancellationToken,
-    ) -> Result<GenerationStream, ServeError> {
-        EngineExecutor::generate(self, request, context, cancel).await
-    }
-}
-
-#[async_trait]
-impl RerankExecutor for EngineExecutor {
-    fn capability(&self) -> TaskCapabilities {
-        self.task_capability()
-    }
-
-    fn is_ready(&self) -> bool {
-        EngineExecutor::is_ready(self)
-    }
-
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        EngineExecutor::shutdown(self).await
-    }
-
-    async fn rerank(
-        &self,
-        request: RerankInput,
-        context: RequestContext,
-        cancel: CancellationToken,
-    ) -> Result<RerankResponse, ServeError> {
-        EngineExecutor::rerank(self, request, context, cancel).await
-    }
-}
-
-#[async_trait]
-impl ClassificationExecutor for EngineExecutor {
-    fn capability(&self) -> TaskCapabilities {
-        self.task_capability()
-    }
-
-    fn labels(&self) -> &[String] {
-        self.classification_labels()
-    }
-
-    fn is_ready(&self) -> bool {
-        EngineExecutor::is_ready(self)
-    }
-
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        EngineExecutor::shutdown(self).await
-    }
-
-    async fn classify(
-        &self,
-        request: ClassificationInput,
-        context: RequestContext,
-        cancel: CancellationToken,
-    ) -> Result<ClassificationResponse, ServeError> {
-        EngineExecutor::classify(self, request, context, cancel).await
     }
 }
 

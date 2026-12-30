@@ -1,22 +1,20 @@
-//! Report configured manifests, loaded models, topology, and validated root specifications.
-
-use serde::Serialize;
-
-use crate::{
-    catalog::{EngineRegistryInfo, ModelManifest, engine_registry},
-    config::{ModelConfig, ServeConfig},
-    error::ServeError,
-    execution::{EngineModelInfo, inspect_checkpoint},
-};
+//! Inspect configured and loaded models through their validated native root metadata.
 
 use super::{ServeEngine, TaskExecutors};
+use crate::{
+    config::{ModelConfig, ServeConfig},
+    error::ServeError,
+    execution::{ModelInfo, inspect_checkpoint},
+    tasks::TaskKind,
+};
+use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct InspectionModel {
-    pub manifest: ModelManifest,
+    pub model: ModelInfo,
     pub loaded: bool,
-    pub configured_topology: Option<TopologyInfo>,
-    pub engine: Option<EngineModelInfo>,
+    pub configured_topology: TopologyInfo,
+    pub supported_tasks: Vec<TaskKind>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -31,12 +29,9 @@ pub struct TopologyInfo {
 pub struct InspectionReport {
     pub ready: bool,
     pub models: Vec<InspectionModel>,
-    /// Configured implementations, derived from their validated model specifications.
-    pub engine_registry: Vec<EngineRegistryInfo>,
 }
 
 impl ServeEngine {
-    /// Inspect checkpoint registry choices without opening devices or loading model weights.
     pub fn inspect_config(
         config: &ServeConfig,
         alias: Option<&str>,
@@ -45,82 +40,57 @@ impl ServeEngine {
         if let Some(alias) = alias
             && !config.models.iter().any(|model| model.alias == alias)
         {
-            return Err(ServeError::ModelUnavailable(alias.to_owned()));
+            return Err(ServeError::NotFound(alias.to_owned()));
         }
-        let catalog = super::builder::catalog_from_config(&config.models)?;
-        let models = catalog
-            .manifests()
-            .filter(|manifest| alias.is_none_or(|selected| manifest.alias == selected))
-            .map(|manifest| {
-                let model = config
-                    .models
-                    .iter()
-                    .find(|model| model.alias == manifest.alias)
-                    .expect("catalog aliases come from configuration");
+        let models = config
+            .models
+            .iter()
+            .filter(|model| alias.is_none_or(|alias| model.alias == alias))
+            .map(|config| {
+                let model = inspect_checkpoint(config)?;
+                let supported_tasks = model.task.into_iter().collect();
                 Ok(InspectionModel {
-                    manifest: manifest.clone(),
+                    model,
                     loaded: false,
-                    engine: Some(inspect_checkpoint(model)?),
-                    configured_topology: Some(TopologyInfo::from(model)),
+                    configured_topology: TopologyInfo::from(config),
+                    supported_tasks,
                 })
             })
             .collect::<Result<Vec<_>, ServeError>>()?;
         Ok(InspectionReport {
             ready: false,
-            engine_registry: engine_registry(
-                &models
-                    .iter()
-                    .filter_map(|model| model.engine.clone())
-                    .collect::<Vec<_>>(),
-            ),
             models,
         })
     }
 
     pub fn inspect(&self, alias: Option<&str>) -> Result<InspectionReport, ServeError> {
         if let Some(alias) = alias {
-            if self.inner.catalog.get(alias).is_none() {
-                return Err(ServeError::ModelUnavailable(alias.to_owned()));
-            }
+            self.executors(alias)?;
         }
-        let models: Vec<InspectionModel> = self
+        let models = self
             .inner
-            .catalog
-            .manifests()
-            .filter(|manifest| alias.is_none_or(|selected| manifest.alias == selected))
-            .map(|manifest| {
-                let loaded = self
-                    .inner
-                    .executors
-                    .get(&manifest.alias)
-                    .is_some_and(TaskExecutors::is_loaded);
+            .config
+            .models
+            .iter()
+            .filter(|model| alias.is_none_or(|alias| model.alias == alias))
+            .map(|config| {
+                let executor = self.inner.executors.get(&config.alias);
                 InspectionModel {
-                    manifest: manifest.clone(),
-                    loaded,
-                    engine: self.inner.engine_models.get(&manifest.alias).cloned(),
-                    configured_topology: self
-                        .inner
-                        .config
-                        .models
-                        .iter()
-                        .find(|model| model.alias == manifest.alias)
-                        .map(TopologyInfo::from),
+                    model: self.inner.model_info[&config.alias].clone(),
+                    loaded: executor.is_some_and(TaskExecutors::is_loaded),
+                    configured_topology: TopologyInfo::from(config),
+                    supported_tasks: executor
+                        .map(TaskExecutors::supported_tasks)
+                        .unwrap_or_default(),
                 }
             })
             .collect();
         Ok(InspectionReport {
             ready: self.is_ready(),
-            engine_registry: engine_registry(
-                &models
-                    .iter()
-                    .filter_map(|model| model.engine.clone())
-                    .collect::<Vec<_>>(),
-            ),
             models,
         })
     }
 }
-
 impl From<&ModelConfig> for TopologyInfo {
     fn from(model: &ModelConfig) -> Self {
         Self {

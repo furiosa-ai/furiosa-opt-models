@@ -42,6 +42,42 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
     let mut config = common::qwen3::config(1);
     config.models[0].batch_invariant = true;
     let baseline = common::device::build(config.clone()).await.unwrap();
+    let inspection = baseline.inspect(Some("qwen3")).unwrap();
+    assert_eq!(
+        inspection.models[0].supported_tasks,
+        vec![furiosa_opt_serve::TaskKind::Generate]
+    );
+    assert_eq!(inspection.models[0].model.output, "Tokens");
+    assert!(inspection.models[0].model.context_window.unwrap() > PROMPT.len());
+    assert!(inspection.models[0].model.rows.unwrap() > 0);
+    assert!(inspection.models[0].loaded);
+    assert_eq!(inspection.models[0].model.alias, config.models[0].alias);
+    assert_eq!(
+        inspection.models[0].model.checkpoint,
+        config.models[0].checkpoint
+    );
+    assert_eq!(
+        inspection.models[0].model.revision,
+        config.models[0].revision
+    );
+    let offline = furiosa_opt_serve::ServeEngine::inspect_config(&config, Some("qwen3")).unwrap();
+    assert!(!offline.models[0].loaded);
+    assert_eq!(
+        offline.models[0].supported_tasks,
+        inspection.models[0].supported_tasks
+    );
+    assert_eq!(
+        offline.models[0].model.revision,
+        inspection.models[0].model.revision
+    );
+    assert!(matches!(
+        baseline.inspect(Some("missing")),
+        Err(furiosa_opt_serve::ServeError::NotFound(_))
+    ));
+    assert!(matches!(
+        furiosa_opt_serve::ServeEngine::inspect_config(&config, Some("missing")),
+        Err(furiosa_opt_serve::ServeError::NotFound(_))
+    ));
     let expected = generate(&baseline, PROMPT.to_vec()).await.0;
     baseline.shutdown().await.unwrap();
     drop(baseline);
@@ -72,6 +108,10 @@ async fn hidden_token_rows_pool_and_normalize_after_dimension_truncation() {
     config.models[0].architecture = Some("Qwen3Model".into());
     config.models[0].decoder_output = DecoderOutputMode::Hidden;
     let engine = common::device::build(config).await.unwrap();
+    assert_eq!(
+        engine.inspect(Some("qwen3")).unwrap().models[0].supported_tasks,
+        vec![furiosa_opt_serve::TaskKind::Embed]
+    );
     let input = EmbeddingInput::from_token_ids(vec![PROMPT.to_vec()], Some(8))
         .unwrap()
         .with_pooling(EmbeddingPooling::Mean)

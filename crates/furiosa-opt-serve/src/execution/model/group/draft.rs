@@ -271,7 +271,7 @@ impl DecoderGroupInstance {
             .map_err(|e| ServeError::Internal(e.cause().to_string()))?;
             let result = draft
                 .decoder
-                .run_step(device, batch)
+                .run_step(device, batch, Vec::new())
                 .await
                 .map_err(|e| ServeError::Device(format!("draft step failed: {e:?}")))?;
             let (rows, sequences) = result.into_parts();

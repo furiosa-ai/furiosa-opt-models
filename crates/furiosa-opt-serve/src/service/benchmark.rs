@@ -70,7 +70,7 @@ pub struct BenchmarkModel {
     pub checkpoint: String,
     pub revision: Option<String>,
     pub architecture: Option<String>,
-    pub implementation_size: Option<String>,
+    pub size: Option<String>,
     pub topology: TopologyInfo,
     pub cache_tier: BenchmarkCacheTier,
     pub kv_cache_blocks_per_group: usize,
@@ -223,14 +223,14 @@ impl ServeEngine {
                         plan.model.as_str()
                     ))
                 })?;
-            let context_window = generation.capability().context_window();
+            let context_window = generation.context_window();
             if requested_context > context_window {
                 return Err(ServeError::InvalidRequest(format!(
                     "benchmark input and output require {requested_context} tokens; model context window is {context_window}"
                 )));
             }
         }
-        let engine_model = self.inner.engine_models.get(plan.model.as_str());
+        let engine_model = self.inner.model_info.get(plan.model.as_str());
         let model = benchmark_model(model_config, engine_model);
 
         let _ = crate::metrics::try_prometheus_snapshot();
@@ -529,14 +529,14 @@ impl BenchmarkEngineTimings {
 
 fn benchmark_model(
     config: &ModelConfig,
-    engine: Option<&crate::execution::EngineModelInfo>,
+    engine: Option<&crate::execution::ModelInfo>,
 ) -> BenchmarkModel {
     BenchmarkModel {
         alias: config.alias.clone(),
         checkpoint: config.checkpoint.clone(),
         revision: config.revision.clone(),
         architecture: engine.map(|model| model.architecture.clone()),
-        implementation_size: engine.map(|model| model.implementation_size.clone()),
+        size: engine.map(|model| model.size.clone()),
         topology: TopologyInfo::from(config),
         cache_tier: BenchmarkCacheTier::DeviceHbm,
         kv_cache_blocks_per_group: config.kv_cache_blocks,

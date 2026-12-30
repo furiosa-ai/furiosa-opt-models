@@ -7,13 +7,8 @@ use super::instance::DecoderGroupInstance;
 
 impl DecoderGroupInstance {
     /// Run one frontend-planned batch and commit its leases after tracked completion.
-    pub async fn run_step(
-        &mut self,
-        batch: DecoderBatch,
-    ) -> Result<DecoderBatchResult, DecoderStepError> {
-        self.run_step_lookahead(batch, Vec::new()).await
-    }
-    pub(crate) async fn run_step_lookahead(
+
+    pub(crate) async fn run_step(
         &mut self,
         batch: DecoderBatch,
         hints: Vec<super::super::decoder::PrefillLookahead>,
@@ -71,7 +66,7 @@ impl DecoderGroupInstance {
         let stage = &mut self.stages[0];
         stage
             .decoder
-            .run_step_lookahead(&mut stage.device, batch, hints)
+            .run_step(&mut stage.device, batch, hints)
             .await
     }
 }

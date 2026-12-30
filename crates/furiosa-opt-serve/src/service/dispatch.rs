@@ -20,10 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     RequestId,
-    catalog::TaskKind,
     config::ChatToolParser,
     error::ServeError,
-    lifecycle::join_shutdowns,
     media::MediaUrlFetcher,
     request::{
         ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
@@ -40,6 +38,13 @@ use crate::{
 use super::{GenerationStream, ServeEngine, TaskExecutors};
 
 impl ServeEngine {
+    pub(super) fn executors(&self, alias: &str) -> Result<&TaskExecutors, ServeError> {
+        self.inner
+            .executors
+            .get(alias)
+            .ok_or_else(|| ServeError::NotFound(alias.to_owned()))
+    }
+
     pub async fn generate(
         &self,
         request: ServiceRequest<GenerateInput>,
@@ -48,27 +53,10 @@ impl ServeEngine {
         self.ensure_accepting()?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
-        if !self
-            .inner
-            .config
-            .models
-            .iter()
-            .any(|entry| entry.alias == model)
-        {
-            return Err(ServeError::NotFound(model.to_owned()));
-        }
-        preflight_generation(&input, &self.inner.config.limits)?;
-        self.inner
-            .catalog
-            .require_task(&model, TaskKind::Generate)?;
-        let executor = self.inner.executors.get(model).ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {:?} has no loaded execution group", model))
-        })?;
-        let executor = executor.generation().ok_or_else(|| {
-            ServeError::ModelUnavailable(format!(
-                "model {:?} has no loaded generation executor",
-                model
-            ))
+        let executors = self.executors(&model)?;
+        preflight_generation(&input, &self.inner.config.limits.input)?;
+        let executor = executors.generation().ok_or_else(|| {
+            ServeError::Unsupported(format!("model {:?} does not support generation", model))
         })?;
         executor
             .generate(input, metadata.into_context(), cancel)
@@ -101,27 +89,11 @@ impl ServeEngine {
         let (alias, mut metadata, input) = request.into_parts();
         let response_id = metadata.ensure_id().clone();
         let model = alias.as_str();
-        if !self
-            .inner
-            .config
-            .models
-            .iter()
-            .any(|entry| entry.alias == model)
-        {
-            return Err(ServeError::NotFound(model.to_owned()));
-        }
-        preflight_generation(&input, &self.inner.config.limits)?;
-        self.inner.catalog.require_task(model, TaskKind::Generate)?;
-        let executor = self
-            .inner
-            .executors
-            .get(model)
-            .and_then(TaskExecutors::generation)
-            .ok_or_else(|| {
-                ServeError::ModelUnavailable(format!(
-                    "model {model:?} has no loaded generation executor"
-                ))
-            })?;
+        let executors = self.executors(&model)?;
+        preflight_generation(&input, &self.inner.config.limits.input)?;
+        let executor = executors.generation().ok_or_else(|| {
+            ServeError::Unsupported(format!("model {model:?} does not support generation"))
+        })?;
         if !executor.supports_choice_fanout() {
             return Err(ServeError::Unsupported(format!(
                 "model {model:?} does not support independent choice fan-out"
@@ -211,31 +183,13 @@ impl ServeEngine {
                 .await;
         }
 
-        if !self
-            .inner
-            .config
-            .models
-            .iter()
-            .any(|entry| entry.alias == model)
-        {
-            return Err(ServeError::NotFound(model));
-        }
+        let executors = self.executors(&model)?;
         for prompt in &prompts {
-            preflight_generation(prompt, &self.inner.config.limits)?;
+            preflight_generation(prompt, &self.inner.config.limits.input)?;
         }
-        self.inner
-            .catalog
-            .require_task(&model, TaskKind::Generate)?;
-        let executor = self
-            .inner
-            .executors
-            .get(&model)
-            .and_then(TaskExecutors::generation)
-            .ok_or_else(|| {
-                ServeError::ModelUnavailable(format!(
-                    "model {model:?} has no loaded generation executor"
-                ))
-            })?;
+        let executor = executors.generation().ok_or_else(|| {
+            ServeError::Unsupported(format!("model {model:?} does not support generation"))
+        })?;
         if choices_per_prompt > 1 && !executor.supports_choice_fanout() {
             return Err(ServeError::Unsupported(format!(
                 "model {model:?} does not support independent choice fan-out"
@@ -316,13 +270,10 @@ impl ServeEngine {
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_embedding(&input, &self.inner.config.limits)?;
-        self.inner.catalog.require_task(&model, TaskKind::Embed)?;
         let count = input.count();
-        let executors = self.inner.executors.get(model).ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {model:?} has no loaded execution group"))
-        })?;
+        let executors = self.executors(model)?;
         let executor = executors.embedding().ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {model:?} has no embedding executor"))
+            ServeError::Unsupported(format!("model {model:?} does not support embeddings"))
         })?;
         let response = executor
             .embed(input, metadata.into_context(), cancel)
@@ -364,14 +315,11 @@ impl ServeEngine {
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_rerank(&input, &self.inner.config.limits)?;
-        self.inner.catalog.require_task(&model, TaskKind::Rerank)?;
         let document_count = input.documents().len();
         let top_n = input.top_n();
-        let executors = self.inner.executors.get(model).ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {model:?} has no loaded execution group"))
-        })?;
+        let executors = self.executors(model)?;
         let executor = executors.reranking().ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {model:?} has no reranking executor"))
+            ServeError::Unsupported(format!("model {model:?} does not support reranking"))
         })?;
         let response = executor
             .rerank(input, metadata.into_context(), cancel)
@@ -404,16 +352,11 @@ impl ServeEngine {
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_classification(&input, &self.inner.config.limits)?;
-        self.inner
-            .catalog
-            .require_task(&model, TaskKind::Classify)?;
         let input_count = input.inputs().len();
         let use_activation = input.use_activation();
-        let executors = self.inner.executors.get(model).ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {model:?} has no loaded execution group"))
-        })?;
+        let executors = self.executors(model)?;
         let executor = executors.classification().ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {model:?} has no classifier executor"))
+            ServeError::Unsupported(format!("model {model:?} does not support classification"))
         })?;
         let expected_labels = executor.labels().to_vec();
         let response = executor
@@ -443,12 +386,9 @@ impl ServeEngine {
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_encode(&input, &self.inner.config.limits)?;
-        self.inner.catalog.require_task(&model, TaskKind::Encode)?;
-        let executors = self.inner.executors.get(model).ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {:?} has no loaded execution group", model))
-        })?;
+        let executors = self.executors(model)?;
         let executor = executors.encoding().ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {:?} has no media encoder executor", model))
+            ServeError::Unsupported(format!("model {model:?} does not support media encoding"))
         })?;
         let response = executor
             .encode(input, metadata.into_context(), cancel)
@@ -477,14 +417,9 @@ impl ServeEngine {
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_video_generation(&input, &self.inner.config.limits)?;
-        self.inner
-            .catalog
-            .require_task(&model, TaskKind::Pipeline)?;
-        let executors = self.inner.executors.get(model).ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {model:?} has no loaded execution group"))
-        })?;
+        let executors = self.executors(model)?;
         let executor = executors.video_generation().ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {model:?} has no pipeline executor"))
+            ServeError::Unsupported(format!("model {model:?} does not support video generation"))
         })?;
         let response = executor
             .generate_video(input, metadata.into_context(), cancel)
@@ -494,10 +429,7 @@ impl ServeEngine {
     }
 
     pub(crate) fn model_aliases(&self) -> impl Iterator<Item = &str> + '_ {
-        self.inner
-            .catalog
-            .manifests()
-            .map(|manifest| manifest.alias.as_str())
+        self.inner.executors.keys().map(String::as_str)
     }
 
     pub(crate) fn max_media_bytes(&self) -> usize {
@@ -552,8 +484,10 @@ impl ServeEngine {
             return Ok(());
         }
         self.inner.accepting.store(false, Ordering::Release);
-        let results =
-            join_shutdowns(self.inner.executors.values().map(TaskExecutors::shutdown)).await;
+        let results = futures_util::future::join_all(
+            self.inner.executors.values().map(TaskExecutors::shutdown),
+        )
+        .await;
         results.into_iter().collect::<Result<(), _>>()?;
         *complete = true;
         Ok(())

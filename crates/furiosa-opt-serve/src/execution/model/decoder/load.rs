@@ -378,7 +378,10 @@ impl DecoderInstance {
         &self,
         sequences: &[decoder::Sequence],
     ) -> Result<decoder::Metadata<host::Dram>, ServeError> {
-        self.decoder.model.metadata(sequences, &self.cache)
+        self.decoder
+            .model
+            .active()?
+            .metadata(sequences, &self.cache)
     }
     pub(crate) fn forward(
         &mut self,
@@ -388,6 +391,7 @@ impl DecoderInstance {
     ) -> Result<Tensor, ServeError> {
         self.decoder
             .model
+            .active()?
             .forward(device, input, metadata, &mut self.cache)
     }
 }

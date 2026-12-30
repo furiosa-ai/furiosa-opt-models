@@ -5,9 +5,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use crate::{
-    catalog::Catalog, config::ServeConfig, execution::EngineModelInfo, media::MediaUrlFetcher,
-};
+use crate::{config::ServeConfig, execution::ModelInfo, media::MediaUrlFetcher};
 
 mod benchmark;
 mod builder;
@@ -39,8 +37,7 @@ pub struct ServeEngine {
 
 struct ServeInner {
     config: ServeConfig,
-    catalog: Catalog,
-    engine_models: BTreeMap<String, EngineModelInfo>,
+    model_info: BTreeMap<String, ModelInfo>,
     executors: BTreeMap<String, TaskExecutors>,
     media_url_fetchers: BTreeMap<String, MediaUrlFetcher>,
     accepting: AtomicBool,
@@ -50,5 +47,32 @@ struct ServeInner {
 impl ServeEngine {
     pub(crate) fn configuration(&self) -> &ServeConfig {
         &self.inner.config
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    pub(crate) fn engine(
+        config: ServeConfig,
+        executor: Arc<dyn GenerationExecutor>,
+    ) -> ServeEngine {
+        let mut tasks = TaskExecutors::default();
+        tasks
+            .register(
+                "transport-fixture",
+                ExecutorRegistration::Generate(executor),
+            )
+            .unwrap();
+        ServeEngine {
+            inner: Arc::new(ServeInner {
+                config,
+                model_info: BTreeMap::new(),
+                executors: BTreeMap::from([("transport-fixture".into(), tasks)]),
+                media_url_fetchers: BTreeMap::new(),
+                accepting: AtomicBool::new(true),
+                shutdown_complete: tokio::sync::Mutex::new(false),
+            }),
+        }
     }
 }

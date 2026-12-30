@@ -20,7 +20,7 @@ pub(crate) use group::draft_plan;
 pub(crate) use group::{CacheBudget, DecoderGroupInstance, DecoderGroupLoadPlan};
 pub(crate) use h3::TeaCacheState;
 pub(crate) use h3::{H3LatentLayout, VideoPipelineInstance, VideoPipelineLoadPlan};
-pub use inspection::EngineModelInfo;
+pub use inspection::ModelInfo;
 pub(crate) use inspection::{inspect_checkpoint, inspect_checkpoint_async};
 
 pub(crate) use media_encoding::{

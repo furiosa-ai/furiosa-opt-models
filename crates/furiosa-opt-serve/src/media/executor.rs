@@ -16,15 +16,14 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    catalog::{TaskCapabilities, TaskCapabilitySpec, TaskKind},
     config::{ModelConfig, RequestLimits},
     error::ServeError,
     execution::CheckpointSnapshot,
     execution::model::{MediaEncoderLoadPlan, encode_processed_media_with_check},
     lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
-    ports::EncodeExecutor,
+    ports::{EncodeExecutor, Executor},
     preprocessing::{Gemma4MediaProcessor, ProcessedMedia},
-    request::{EncodeInput, EncodeResponse, Modality, RequestContext},
+    request::{EncodeInput, EncodeResponse, RequestContext},
     scheduling::{round_robin_healthy, workers_ready},
 };
 
@@ -37,7 +36,6 @@ pub(crate) struct MediaEncoderExecutor {
     workers: Vec<MediaGroupHandle>,
     next_group: AtomicUsize,
     processor: Arc<Gemma4MediaProcessor>,
-    topology: ModelTopology,
     limits: RequestLimits,
     preprocessing: Arc<Semaphore>,
     accepting: Arc<AtomicBool>,
@@ -190,21 +188,11 @@ impl MediaEncoderExecutor {
             workers,
             next_group: AtomicUsize::new(0),
             processor,
-            topology,
             limits: limits.clone(),
             preprocessing: Arc::new(Semaphore::new(limits.media_workers)),
             accepting,
             shutdown_lock: tokio::sync::Mutex::new(false),
         }))
-    }
-
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        shutdown_workers(
-            &self.accepting,
-            &self.shutdown_lock,
-            self.workers.iter().map(MediaGroupHandle::shutdown),
-        )
-        .await
     }
 
     fn select_worker(&self) -> Result<(usize, &MediaGroupHandle), ServeError> {
@@ -231,32 +219,25 @@ impl MediaEncoderExecutor {
 }
 
 #[async_trait]
-impl EncodeExecutor for MediaEncoderExecutor {
-    fn capability(&self) -> TaskCapabilities {
-        TaskCapabilities::new(TaskCapabilitySpec {
-            task: TaskKind::Encode,
-            accepts: vec![Modality::Image, Modality::Audio, Modality::Video],
-            generates: Vec::new(),
-            context_window: 0,
-            max_rows: self.limits.max_batch_items,
-            topologies: vec![self.topology],
-            fixed_chips: None,
-            sampler: Vec::new(),
-        })
-        .expect("a media encoder has valid row and topology limits")
-    }
-
+impl Executor for MediaEncoderExecutor {
     fn is_ready(&self) -> bool {
         workers_ready(
             &self.accepting,
             self.workers.iter().map(|worker| worker.healthy.as_ref()),
         )
     }
-
     async fn shutdown(&self) -> Result<(), ServeError> {
-        MediaEncoderExecutor::shutdown(self).await
+        shutdown_workers(
+            &self.accepting,
+            &self.shutdown_lock,
+            self.workers.iter().map(MediaGroupHandle::shutdown),
+        )
+        .await
     }
+}
 
+#[async_trait]
+impl EncodeExecutor for MediaEncoderExecutor {
     async fn encode(
         &self,
         request: EncodeInput,
