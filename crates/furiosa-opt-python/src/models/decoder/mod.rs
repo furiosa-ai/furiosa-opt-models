@@ -36,7 +36,8 @@ pub(crate) use classifier::Classifier;
 use input::Input;
 use metadata::Metadata;
 use sequence::{Keep, Mask, Position, Sequence};
-use spec::{AdapterLimits, Spec};
+use spec::AdapterLimits;
+pub(crate) use spec::Spec;
 
 pyo3_stub_gen::reexport_module_members!("furiosa_opt_models.decoder" from "furiosa_opt_models.decoder.cache"; "Cache");
 

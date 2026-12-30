@@ -378,6 +378,9 @@ mod tests {
             decoder::cache::register(&cache).unwrap();
             module.add_submodule(&cache).unwrap();
             scope.set_item("decoder", module).unwrap();
+            let common = PyModule::new(py, "_common").unwrap();
+            crate::common::register(&common).unwrap();
+            scope.set_item("common", common).unwrap();
             let classes = [
                 ("Stored", py.get_type::<host::Storage>()),
                 ("Staged", py.get_type::<host::Dram>()),
@@ -458,6 +461,27 @@ sequences = [
 ]
 assert spec.partition(sequences) == [range(block), range(block, block + 1)]
 assert spec.partition([]) == []
+primitive = [(block, 0, [[0]]), (1, block, [[0, 1]])]
+assert common.partition_paged(spec, primitive) == spec.partition(sequences)
+assert common.partition_paged(spec, []) == []
+for primitive in (
+    [(1, block, [[0, 1]]), (1, block, [[0, 2]])],
+    [(spec.rows + 1, 0, [list(range((spec.rows + block) // block))])],
+    [(2, 0, [[i]]) for i in range(spec.prompt_slots + 1)],
+):
+    sequences = [
+        decoder.Sequence(count, past, [decoder.cache.Table.Paged(ids) for ids in tables])
+        for count, past, tables in primitive
+    ]
+    assert common.partition_paged(spec, primitive) == spec.partition(sequences)
+refuses(lambda: common.partition_paged(spec, [(0, 0, [[0]])]), ValueError, 'request has no tokens')
+refuses(lambda: common.partition_paged(spec, [(1, 0, [])]), ValueError)
+refuses(lambda: common.partition_paged(spec, [(1, 0, [[]])]), ValueError)
+refuses(lambda: common.partition_paged(spec, [(1, 0, [[-1]])]), OverflowError)
+refuses(lambda: common.partition_paged(spec, [(1, 0, [[2**32]])]), OverflowError)
+refuses(lambda: common.partition_paged(spec, [(-1, 0, [[0]])]), OverflowError)
+refuses(lambda: common.partition_paged(spec, [(1, -1, [[0]])]), OverflowError)
+refuses(lambda: common.partition_paged(spec, [(1, 0)]), ValueError)
 assert spec.adapters.slots > 0 and spec.adapters.rank > 0
 assert repr(spec.adapters) in repr(spec), spec
 assert spec.num_labels is None and labelled.adapters is None

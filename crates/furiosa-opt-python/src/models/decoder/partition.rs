@@ -3,7 +3,6 @@
 use super::Sequence;
 use crate::Error;
 use furiosa_opt_models::decoder;
-use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::types::PyRange;
 
@@ -18,14 +17,5 @@ pub(super) fn partition<'py>(
         .map(|sequence| sequence.read())
         .collect::<Result<Vec<_>, _>>()?;
     let calls = py.detach(|| spec.partition(&sequences))?;
-    calls
-        .into_iter()
-        .map(|rows| {
-            let bound = |at| {
-                isize::try_from(at)
-                    .map_err(|_| PyOverflowError::new_err("step row index exceeds Python's range"))
-            };
-            Ok(PyRange::new(py, bound(rows.start)?, bound(rows.end)?)?)
-        })
-        .collect()
+    crate::common::ranges(py, calls)
 }
