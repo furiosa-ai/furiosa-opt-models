@@ -13,8 +13,6 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from license_expression import get_spdx_licensing
-
 from audit_python_license_metadata import (
     ROOT,
     expression_is_allowed,
@@ -24,6 +22,8 @@ from audit_python_license_metadata import (
     project_manifests,
     verify_license_evidence,
 )
+
+from license_expression import get_spdx_licensing
 
 
 def distributions(environment: Path | None) -> list[importlib.metadata.Distribution]:
@@ -170,7 +170,8 @@ def main() -> int:
                 distribution.metadata.get("Name") or "unknown",
                 distribution.version,
                 "Unresolved",
-                f"declared License-File {license_file!r} is missing from the installed distribution",
+                f"declared License-File {license_file!r} is missing from the installed "
+                "distribution",
             )
             for license_file in missing
         )
