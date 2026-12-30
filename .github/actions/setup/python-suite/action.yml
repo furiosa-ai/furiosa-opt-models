@@ -84,9 +84,12 @@ runs:
                 uv pip install --python "$venv/bin/python" --torch-backend cpu \
                   "cmake>=3.26.1" ninja "packaging>=24.2" "setuptools>=77,<81" \
                   "setuptools-scm>=8.0" "setuptools-rust>=1.9.0" "torch==2.13.0" wheel jinja2
+                local vllm_source="$RUNNER_TEMP/vllm-$framework_version"
+                git clone --quiet --depth 1 --branch "v$framework_version" \
+                  https://github.com/vllm-project/vllm.git "$vllm_source"
                 VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE="$framework_version" \
                   uv pip install --python "$venv/bin/python" --torch-backend cpu \
-                    --no-build-isolation --no-binary vllm "vllm==$framework_version"
+                  --no-build-isolation "$vllm_source"
               else
                 local sglang_source="$RUNNER_TEMP/sglang-$framework_version"
                 git clone --quiet --depth 1 --branch "v$framework_version" \
@@ -99,7 +102,7 @@ runs:
             uv pip install --python "$venv/bin/python" \
               products/furiosa_opt_models-*.whl "$wheel"
             if [[ $SUITE == license ]]; then
-              "$venv/bin/python" scripts/check_framework_install_profile.py --products products
+              "$venv/bin/python" scripts/check_framework_install_profile.py products
             else
               "$venv/bin/python" scripts/check_framework_install_profile.py \
                 --environment "$fw"

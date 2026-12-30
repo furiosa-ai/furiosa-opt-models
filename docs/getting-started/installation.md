@@ -51,14 +51,15 @@ Run the install commands of the next sections from the repository root.
 uv pip install --torch-backend cpu \
   "cmake>=3.26.1" ninja "packaging>=24.2" "setuptools>=77,<81" \
   "setuptools-scm>=8.0" "setuptools-rust>=1.9.0" "torch==2.13.0" wheel jinja2
+git clone --depth 1 --branch v{{ vllm_version }} \
+  https://github.com/vllm-project/vllm.git /tmp/vllm
 VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE={{ vllm_version }} \
-  uv pip install --torch-backend cpu --no-build-isolation --no-binary vllm \
-    "vllm=={{ vllm_version }}"
+  uv pip install --torch-backend cpu --no-build-isolation /tmp/vllm
 CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furiosa-opt-vllm
 ```
 <!-- --8<-- [end:vllm] -->
 
-The source build uses vLLM's `empty` target. Its dynamic requirements select the common profile rather than CPU or CUDA backend dependencies; the build runs in the target environment so `VLLM_TARGET_DEVICE=empty` and CPU PyTorch govern that selection. This avoids Intel OpenMP and NVIDIA runtime packages. The plugin package does not declare vLLM, so its installation cannot replace this separately built framework. Installation registers the platform plugin with vLLM.
+The source build uses vLLM's `empty` target. Install from the checked-out tag so setuptools generates dependency metadata using `VLLM_TARGET_DEVICE=empty`; resolving the sdist by package name can use PyPI's precomputed default-CUDA metadata. The empty target selects common framework requirements rather than CPU or CUDA backend dependencies, while the target environment supplies CPU PyTorch. The deployment profile fails if Intel OpenMP or CUDA/NVIDIA runtime packages appear. The plugin package does not declare vLLM, so its installation cannot replace this separately built framework. Installation registers the platform plugin with vLLM.
 The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, installs vLLM-Omni for [diffusion serving](../serving/diffusion.md).
 
 ### SGLang
