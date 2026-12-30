@@ -58,9 +58,7 @@ def prepare_paged(
     """
 
 def upload_token_ids(
-    ids: collections.abc.Sequence[int],
-    vocabulary: builtins.int,
-    device: furiosa_opt_models.Device,
+    ids: collections.abc.Sequence[int], vocabulary: builtins.int, device: furiosa_opt_models.Device
 ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
     r"""
     Validate `ids`, form their I32 tensor and upload it to `device` in one binding call.
