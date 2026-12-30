@@ -22,6 +22,8 @@ use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Rows, Transfer};
 use furiosa_opt_std::prelude::*;
 
+mod schedule;
+
 axes![
     Patch = 6912,
     Embed = 3840,

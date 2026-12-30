@@ -1,8 +1,8 @@
 //! `(x - mean(x)) / sqrt(var(x) + epsilon) * w + b` per row.
 
-use super::{Lines, Operand, Tile, TilePart, TileParts, TileRows};
+use super::{Operand, Tile, TileRows};
 use crate::primitives::hardware::ve::Packets;
-use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use furiosa_opt_std::prelude::*;
 
@@ -11,6 +11,9 @@ pub(crate) const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 /// The FP32 vectors of the features the normalizing pass keeps in its registers: weight and bias.
 const VECTORS: usize = 2;
+
+/// Each of `Rows`' values of a slice's part of `W`, eight at a time.
+type Eights<W, Rows, Part> = Packets<m![{ Rows }, W % ({ Part }) / 8], m![W % ({ Part }) % 8]>;
 
 /// Rows of `D` as `bf16((x - mean) / sqrt(var + eps) * w + b)`, the variance of the centered rows,
 /// FP32 inside, tile `t` computing while `t + 1` arrives and `t - 1` is stored.
@@ -63,62 +66,17 @@ where
                     .view_mut()
                     .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 #{!} (R / ({ T<W> })), R % ({ T<W> }), W]>(at)));
     };
-    type Statistic<R, W, Chips> = DmTensor<
-        f32,
-        Chips,
-        m![R % ({ Symbol<TileRows<W, VECTORS>> }) / ({ Symbol<Lines<W, VECTORS>> })],
-        m![R % ({ Symbol<Lines<W, VECTORS>> }), { Symbol<TileParts<W, VECTORS>> }],
-        m![1 # 8],
-    >;
-    type Eights<W> = Packets<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>;
-    type Total<W> = Along<W, Eights<W>, m![1], m![1 # 8], Everywhere>;
     let standardize = |device: &mut Device,
                        rows: &Tile<D, R, W, VECTORS, Chips>,
                        normalized: &mut Tile<bf16, R, W, VECTORS, Chips>| {
-        // SAFETY: every slice of a row holds the same statistic.
-        let agree = |sums: Statistic<R, W, Chips>| -> Tile<f32, R, W, VECTORS, Chips, m![1 # 8]> {
-            unsafe { sums.reshape() }
-        };
-        let total = reduce(
-            &mut *device,
-            Reduce::<{ ReduceOp::Sum }, Statistic<R, W, Chips>, Total<W>>::on(
-                |x| x.narrow(),
-                |sum| sum.div(const { W::SIZE as f32 }).pad(),
-            ),
-            rows.view(),
-        );
-        let total = agree(total);
-        let mean = contramap::<Statistics<R, W, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
-            &mut *device,
-            total.view(),
-        );
-        let spread = reduce(
-            &mut *device,
-            Reduce::<{ ReduceOp::Sum }, Statistic<R, W, Chips>, Total<W>>::on(
-                |x| x.narrow().sub(&mean).square(),
-                |sum| sum.div(const { W::SIZE as f32 }).pad(),
-            ),
-            rows.view(),
-        );
-        let spread = agree(spread);
-        let inverse = map(
-            &mut *device,
-            Map::<Statistics<R, W, Chips>, Packets<m![1], m![1 # 8]>, { Tu::Sub }>::on(|x| {
-                x.first().add(&epsilon).rsqrt().pad()
-            }),
-            spread.view(),
-        );
-        map(
+        // SAFETY: a slice holds its part of one row.
+        let (rows, normalized) =
+            unsafe { (rows.view().reshape(), normalized.view_mut().reshape()) };
+        standardize::<{ Tu::Main }, D, W, _, _, _, m![1], _>(
             device,
-            Map::<Tile<bf16, R, W, VECTORS, Chips>, Eights<W>>::on(|x| {
-                x.narrow()
-                    .sub(&mean)
-                    .mul(&inverse)
-                    .mul1(&weight)
-                    .widen()
-                    .plus(&bias)
-            }),
-            (rows.view(), normalized.view_mut()),
+            rows,
+            (&weight, &bias, &epsilon),
+            normalized,
         );
     };
     let (mut first, mut second): (Tile<D, R, W, VECTORS, Chips>, Tile<D, R, W, VECTORS, Chips>) =
@@ -145,6 +103,81 @@ where
         store(&mut *device, &kept, tiles - 1);
     }
     output
+}
+
+/// `Rows` held in parts of `Part` features across slices, as `bf16((x - mean) / sqrt(var + epsilon) *
+/// weight + bias)`, the variance of the centered rows, FP32 inside. A slice's registers hold its part
+/// of the weight and of the bias, and the epsilon.
+pub(crate) fn standardize<const T: Tu, D, W, X, C, S, Rows, Part>(
+    device: &mut Device,
+    rows: DmTensorView<'_, D, X, C, S, m![{ Rows }, W % ({ Part })]>,
+    (weight, bias, epsilon): (
+        &VrfTensor<f32, X, C, S, m![W % ({ Part })]>,
+        &VrfTensor<f32, X, C, S, m![W % ({ Part })]>,
+        &VrfTensor<f32, X, C, S, m![1 # 8]>,
+    ),
+    normalized: DmTensorViewMut<'_, bf16, X, C, S, m![{ Rows }, W % ({ Part })]>,
+) where
+    Device: AsMut<TuContext<T>>,
+    D: MaterializableScalar + FetchCast<f32>,
+    W: AxisName,
+    X: M,
+    C: M,
+    S: SliceReduce<W, Part>,
+    Rows: M + 'static,
+    Part: Count + 'static,
+{
+    const { S::NO_COPIES };
+    type Statistic<X, C, S, Rows> = DmTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>;
+    type Total<W, Rows, Part> = Along<W, Eights<W, Rows, Part>, Rows, m![1 # 8], Everywhere>;
+    let total = reduce(
+        &mut *device,
+        Reduce::<{ ReduceOp::Sum }, Statistic<X, C, S::Reduced, Rows>, Total<W, Rows, Part>, T>::on(
+            |x| x.narrow(),
+            |sum| sum.div(const { W::SIZE as f32 }).pad(),
+        ),
+        rows.clone(),
+    );
+    // SAFETY: every slice of a row holds the same statistic.
+    let total: Statistic<X, C, S, Rows> = unsafe { total.reshape() };
+    let mean = contramap::<
+        VrfTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>,
+        { Transport::Direct(Tu::Sub) },
+        Packets<Rows, m![1 # 8]>,
+        _,
+    >(&mut *device, total.view());
+    let spread = reduce(
+        &mut *device,
+        Reduce::<{ ReduceOp::Sum }, Statistic<X, C, S::Reduced, Rows>, Total<W, Rows, Part>, T>::on(
+            |x| x.narrow().sub(&mean).square(),
+            |sum| sum.div(const { W::SIZE as f32 }).pad(),
+        ),
+        rows.clone(),
+    );
+    // SAFETY: as for the mean.
+    let spread: Statistic<X, C, S, Rows> = unsafe { spread.reshape() };
+    let inverse =
+        map(
+            &mut *device,
+            Map::<
+                VrfTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>,
+                Packets<Rows, m![1 # 8]>,
+                { Tu::Sub },
+            >::on(|x| x.first().add(epsilon).rsqrt().pad()),
+            spread.view(),
+        );
+    map(
+        device,
+        Map::<DmTensor<bf16, X, C, S, m![1]>, Eights<W, Rows, Part>, T>::on(|x| {
+            x.narrow()
+                .sub(&mean)
+                .mul(&inverse)
+                .mul1(weight)
+                .widen()
+                .plus(bias)
+        }),
+        (rows, normalized),
+    );
 }
 
 #[cfg(test)]
