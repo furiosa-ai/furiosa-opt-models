@@ -113,6 +113,26 @@ jobs:
           printf 'cold-rust=%s\ncold-python=%s\narchive-source=%s\n' \
             "$cold_rust" "$cold_python" "$archive" >> "$GITHUB_OUTPUT"
 
+  llmd-integration:
+    if: inputs.wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with: {ref: '${{ inputs.ref }}'}
+
+      - name: Set up Go for the pinned llm-d test module
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: integrations/furiosa-opt-serve-llmd/go.mod
+          cache: true
+          cache-dependency-path: integrations/furiosa-opt-serve-llmd/go.sum
+
+      - name: Test opt-serve metrics with llm-d EPP plugins
+        working-directory: integrations/furiosa-opt-serve-llmd
+        run: go test -mod=readonly ./...
+
   rust:
     needs: compiler
     if: inputs.suites || inputs.reference
@@ -315,6 +335,7 @@ jobs:
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy pytest prometheus-client
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" 'ray[serve]>=2.49'
           uv pip install --no-deps products/*.whl
 
           python -m mypy.stubtest furiosa_opt_models

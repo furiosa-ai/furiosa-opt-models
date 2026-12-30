@@ -33,11 +33,17 @@ These signals describe capacity pressure and local reuse separately:
 
 The routing signals do not change `/health` or `/ready`. Kubernetes, Ray, or another deployment scheduler still assigns NPU devices.
 
+## Replica routing and model sharding
+
+llm-d and Ray select among already-running serving replicas; they do not shard model weights across replicas or hosts. Within one opt-serve instance, decoder tensor parallelism can span chips. Decoder pipeline parallelism is refused by the native API. Data-parallel mode creates independent local groups, which the frontend can route between; it does not combine those groups into one distributed model.
+
 ## llm-d Endpoint Picker
 
 llm-d EPP can scrape all three frontends' `/metrics` endpoints. Its built-in engine configurations already map the native vLLM and SGLang queue, running-request, and cache-utilization metrics. Add one custom engine configuration for `opt-serve` and label its endpoints with `llm-d.ai/engine-type: furiosa-opt-serve`:
 
 ```yaml
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
 plugins:
   - type: metrics-data-source
     name: metrics
@@ -60,6 +66,13 @@ plugins:
     name: backend-token-load
     parameters:
       engineLoadAttributeKey: opt_serve.reserved_tokens
+  - type: kv-cache-utilization-scorer
+    name: kv-cache-util
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: kv-cache-util
+        weight: 1
 ```
 
 The reserved-token custom metric anchors llm-d's in-flight token load for `opt-serve`. The built-in vLLM and SGLang KV-event adapters can also feed `token-producer`, `precise-prefix-cache-producer`, and `inflight-load-producer` from each engine's native event source. Set `engineType: vllm` or `engineType: sglang` on the corresponding `kv-events-source`; the two wire formats are different. An EPP can run separate event sources for separate engine types.
@@ -70,10 +83,26 @@ llm-d EPP integrates with Envoy using ext-proc and owns endpoint scoring. Use it
 
 Ray Serve already balances requests using Ray's per-replica queue state. Ray Serve LLM also exposes the public `PrefixCacheAffinityRouter` (alpha in Ray 2.49), which combines queue length with prompt-text prefix history and works independently of whether the LLM engine is vLLM or SGLang. It does not scrape backend Prometheus metrics or KV events. Ray Serve LLM has a separate SGLang engine integration through `SGLangServer`; current Ray docs mark community SGLang support as early development. Current Ray upstream source also contains `KVAwareRouter`, which consumes vLLM KV events for block-aware routing.
 
-Ray's built-in queue and prefix routers cover common vLLM and SGLang deployments. The optional `furiosa-opt-serve-ray` adapter is limited to `opt-serve`, whose backend-owned Prometheus metrics are not inputs to those Ray routers. It applies a configurable weighted score to opt-serve queued requests, running requests, reserved tokens, and cache utilization. It does not wrap a model server, consume KV events, or assign NPUs. Ray's router API does not define how to find a replica's metrics URL, so the deployment must provide an endpoint resolver:
+Ray's built-in queue and prefix routers cover common vLLM and SGLang deployments. The optional `furiosa-opt-serve-ray` adapter is limited to `opt-serve`, whose backend-owned Prometheus metrics are not inputs to those Ray routers. It applies a configurable weighted score to opt-serve queued requests, running requests, reserved tokens, and cache utilization. It does not wrap a model server, consume KV events, or assign NPUs.
+
+The adapter includes a static resolver for fixed replica sets and a named registry resolver for autoscaled sets. Ray's public `RunningReplica` exposes its replica ID and node ID, but no backend metrics URL ([Ray 2.49 API source](https://github.com/ray-project/ray/blob/ray-2.49.0/python/ray/serve/_private/request_router/replica_wrapper.py)). The internal `RunningReplicaInfo` carries a private actor port, which Ray populates from its actor runtime rather than a documented model-server metrics address ([Ray 2.49 type](https://github.com/ray-project/ray/blob/ray-2.49.0/python/ray/serve/_private/common.py#L543-L554), [Ray's actor-port assignment](https://github.com/ray-project/ray/blob/ray-2.49.0/python/ray/serve/_private/deployment_state.py#L1028-L1042)). The deployment provides each URL to the registry from asynchronous startup and shutdown hooks, using public `serve.get_replica_context().replica_id`:
+
+This example shows the lifecycle wiring; backend startup and metrics URL discovery depend on the deployment.
 
 ```python
 from ray import serve
+
+from furiosa_opt_serve_ray import (
+    register_replica_metrics_endpoint,
+    remove_replica_metrics_endpoint,
+    start_ray_metrics_endpoint_registry,
+)
+
+REGISTRY_NAME = "opt-serve-metrics"
+REGISTRY_NAMESPACE = "serve"
+
+# Start once on the Ray driver before the Serve application.
+start_ray_metrics_endpoint_registry(REGISTRY_NAME, namespace=REGISTRY_NAMESPACE)
 
 
 @serve.deployment(
@@ -83,22 +112,41 @@ from ray import serve
         ),
         "request_router_kwargs": {
             "endpoint_resolver_class_path": (
-                "furiosa_opt_serve_ray.request_router:StaticMetricsEndpointResolver"
+                "furiosa_opt_serve_ray.request_router:RayMetricsEndpointResolver"
             ),
             "endpoint_resolver_kwargs": {
-                "endpoints": {
-                    "replica-1": "http://10.0.0.11:8080/metrics",
-                    "replica-2": "http://10.0.0.12:8080/metrics",
-                }
+                "registry_name": REGISTRY_NAME,
+                "namespace": REGISTRY_NAMESPACE,
             },
             "model": "Qwen/Qwen3-8B",
         },
     }
 )
-class ModelServer: ...
+class OptServeReplica:
+    async def __init__(self):
+        self._replica_id = serve.get_replica_context().replica_id
+        # Start or discover this replica's opt-serve backend first.
+        self._metrics_url = await start_or_discover_opt_serve_backend()
+        await register_replica_metrics_endpoint(
+            REGISTRY_NAME,
+            self._replica_id,
+            self._metrics_url,
+            namespace=REGISTRY_NAMESPACE,
+        )
+
+    async def __del__(self):
+        replica_id = getattr(self, "_replica_id", None)
+        if replica_id is not None:
+            await remove_replica_metrics_endpoint(
+                REGISTRY_NAME,
+                replica_id,
+                namespace=REGISTRY_NAMESPACE,
+            )
 ```
 
-The included static resolver is suitable for fixed replica sets. Autoscaled deployments must provide a resolver that follows Ray replica creation and removal and returns each live opt-serve replica's `/metrics` URL.
+The async registry calls do not block the Serve event loop. A graceful removal deletes the registry entry and clears cached metrics for that ID. If a replica exits before its shutdown hook runs, an unreachable endpoint can use cached metrics for at most `stale_metrics_ttl_s` (one second by default); after that, Ray's candidate order is used. For fixed replica sets, use `StaticMetricsEndpointResolver` with an `endpoints` map from replica ID to metrics URL. Deployments that already manage endpoint discovery elsewhere can pass a custom resolver.
+
+Configure `RayMetricsEndpointResolver` with the registry name and namespace used by the lifecycle hooks above. It checks current registrations before using cached metrics, and the request router clears per-replica scrape state when an ID disappears or has no metrics endpoint.
 
 Use the Ray routing path that matches each frontend:
 
