@@ -11,9 +11,9 @@ import furiosa_opt_models
 
 __all__ = [
     "Cache",
+    "PageCopies",
     "PageLayout",
     "PagePool",
-    "PageCopies",
     "PageTransfer",
     "Spec",
     "Table",
@@ -80,6 +80,121 @@ class Cache:
         Entries per layer.
         """
     def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class PageCopies:
+    r"""
+    Native route planning and one batched tensor transfer. No worker or runtime is created here.
+    """
+    @property
+    def layout(self) -> PageLayout: ...
+    def __new__(
+        cls,
+        caches: typing.Sequence[Cache],
+        device: furiosa_opt_models.Device,
+        *,
+        layout: PageLayout | None = None,
+    ) -> PageCopies: ...
+    def copy_in(
+        self,
+        device: furiosa_opt_models.Device,
+        host: furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
+        count: builtins.int,
+        pages: typing.Sequence[
+            tuple[builtins.int, typing.Sequence[tuple[builtins.int, builtins.int]]]
+        ],
+        owner: typing.Any,
+        *,
+        layer_id: builtins.int | None = None,
+    ) -> PageTransfer: ...
+    def copy_out(
+        self,
+        device: furiosa_opt_models.Device,
+        host: furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
+        count: builtins.int,
+        pages: typing.Sequence[
+            tuple[builtins.int, typing.Sequence[tuple[builtins.int, builtins.int]]]
+        ],
+        owner: typing.Any,
+        *,
+        layer_id: builtins.int | None = None,
+    ) -> PageTransfer: ...
+    def shutdown(self) -> None: ...
+
+@typing.final
+class PageLayout:
+    r"""
+    A model-neutral whole-entry layout, computed and validated by opt-models.
+    """
+    @property
+    def caches(self) -> tuple[furiosa_opt_models.decoder.Cache, ...]: ...
+    @property
+    def layer_ranges(self) -> tuple[tuple[tuple[int, int], ...], ...]: ...
+    @property
+    def buffer_bytes(self) -> builtins.int: ...
+    @property
+    def chips(self) -> builtins.int: ...
+    @property
+    def fingerprint(self) -> builtins.str: ...
+    @staticmethod
+    def from_specs(
+        specs: typing.Sequence[Spec], counts: typing.Sequence[builtins.int], chips: builtins.int
+    ) -> PageLayout:
+        r"""
+        Describe specs before allocating device caches.
+        """
+    @staticmethod
+    def of(caches: typing.Sequence[Cache], chips: builtins.int) -> PageLayout:
+        r"""
+        Describe distinct allocated caches, including unequal entry counts.
+        """
+    def plan(
+        self,
+        pages: typing.Sequence[
+            tuple[builtins.int, typing.Sequence[tuple[builtins.int, builtins.int]]]
+        ],
+        count: builtins.int,
+        *,
+        loading: builtins.bool = True,
+        layer_id: builtins.int | None = None,
+    ) -> builtins.list[
+        tuple[builtins.int, builtins.int, builtins.int, builtins.int, builtins.int, builtins.int]
+    ]:
+        r"""
+        Inspect a validated plan without slicing tensors or opening a device.
+        """
+
+@typing.final
+class PagePool:
+    r"""
+    One continuous pinned host tensor, with native page bounds and stable region addresses.
+    """
+    @property
+    def buffer_bytes(self) -> builtins.int: ...
+    @property
+    def tensor(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]: ...
+    def __new__(cls, buffer_bytes: builtins.int, buffer_count: builtins.int) -> PagePool: ...
+    @staticmethod
+    def buffer_count_for_budget(
+        buffer_bytes: builtins.int, budget_bytes: builtins.int
+    ) -> builtins.int: ...
+    def __len__(self) -> builtins.int: ...
+    def buffer(
+        self, index: builtins.int
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]: ...
+    def buffers(
+        self, indices: typing.Sequence[builtins.int]
+    ) -> list[furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]]: ...
+    def regions(self) -> builtins.list[tuple[builtins.int, builtins.int]]: ...
+
+@typing.final
+class PageTransfer:
+    r"""
+    A native completion plus its Python I/O owners; owners end at the same boundary as before.
+    """
+    def __new__(cls, copy: furiosa_opt_models.Submitted, owner: typing.Any) -> PageTransfer: ...
+    def done(self) -> builtins.bool: ...
+    def wait(self) -> None: ...
 
 @typing_extensions.disjoint_base
 class Spec:
@@ -232,85 +347,3 @@ class Window:
         @property
         def width(self) -> builtins.int: ...
         def __new__(cls, width: builtins.int) -> Window.Chunked: ...
-
-@typing.final
-class PageLayout:
-    @staticmethod
-    def from_specs(
-        specs: collections.abc.Sequence[Spec], counts: collections.abc.Sequence[int], chips: int
-    ) -> PageLayout: ...
-    @staticmethod
-    def of(caches: collections.abc.Sequence[Cache], chips: int) -> PageLayout: ...
-    @property
-    def caches(self) -> tuple[furiosa_opt_models.decoder.Cache, ...]: ...
-    @property
-    def layer_ranges(self) -> tuple[tuple[tuple[int, int], ...], ...]: ...
-    @property
-    def buffer_bytes(self) -> int: ...
-    @property
-    def chips(self) -> int: ...
-    @property
-    def fingerprint(self) -> str: ...
-    def plan(
-        self,
-        pages: collections.abc.Sequence[tuple[int, collections.abc.Sequence[tuple[int, int]]]],
-        count: int,
-        *,
-        loading: bool = True,
-        layer_id: int | None = None,
-    ) -> list[tuple[int, int, int, int, int, int]]: ...
-
-@typing.final
-class PagePool:
-    def __new__(cls, buffer_bytes: int, buffer_count: int) -> PagePool: ...
-    @staticmethod
-    def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int: ...
-    def __len__(self) -> int: ...
-    @property
-    def buffer_bytes(self) -> int: ...
-    @property
-    def tensor(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]: ...
-    def buffer(self, index: int) -> furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]: ...
-    def buffers(
-        self, indices: collections.abc.Sequence[int]
-    ) -> list[furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]]: ...
-    def regions(self) -> list[tuple[int, int]]: ...
-
-@typing.final
-class PageTransfer:
-    def __new__(cls, copy: furiosa_opt_models.Submitted, owner: typing.Any) -> PageTransfer: ...
-    def done(self) -> bool: ...
-    def wait(self) -> None: ...
-
-@typing.final
-class PageCopies:
-    def __new__(
-        cls,
-        caches: collections.abc.Sequence[Cache],
-        device: furiosa_opt_models.Device,
-        *,
-        layout: PageLayout | None = None,
-    ) -> PageCopies: ...
-    @property
-    def layout(self) -> PageLayout: ...
-    def copy_in(
-        self,
-        device: furiosa_opt_models.Device,
-        host: furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
-        count: int,
-        pages: collections.abc.Sequence[tuple[int, collections.abc.Sequence[tuple[int, int]]]],
-        owner: typing.Any,
-        *,
-        layer_id: int | None = None,
-    ) -> PageTransfer: ...
-    def copy_out(
-        self,
-        device: furiosa_opt_models.Device,
-        host: furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
-        count: int,
-        pages: collections.abc.Sequence[tuple[int, collections.abc.Sequence[tuple[int, int]]]],
-        owner: typing.Any,
-        *,
-        layer_id: int | None = None,
-    ) -> PageTransfer: ...
-    def shutdown(self) -> None: ...
