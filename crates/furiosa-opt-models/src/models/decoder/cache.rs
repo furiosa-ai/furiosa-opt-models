@@ -113,17 +113,17 @@ impl Spec {
             Self::Paged { block_size: 0, .. } => "cache blocks hold no position",
             _ => return Ok(()),
         };
-        Err(invalid(reason))
+        Err(Error::invalid(reason))
     }
 
     /// Refuses no entry a layer, and more than `capacity`.
     fn admit(&self, count: usize) -> Result<(), Error> {
         self.check()?;
         if count == 0 {
-            return Err(invalid("a cache holds at least one entry"));
+            return Err(Error::invalid("a cache holds at least one entry"));
         }
         if count > self.capacity() {
-            return Err(invalid("cache entries pass I32 byte offsets"));
+            return Err(Error::invalid("cache entries pass I32 byte offsets"));
         }
         Ok(())
     }
@@ -159,7 +159,7 @@ impl Cache {
     pub fn new(device: &Device, spec: &Spec, count: usize) -> Result<Self, Error> {
         spec.admit(count)?;
         let entries = (count.checked_mul(spec.layers().len()))
-            .ok_or_else(|| invalid("cache size overflows usize"))?;
+            .ok_or_else(|| Error::invalid("cache size overflows usize"))?;
         let backing =
             Tensor::<device::Dram>::empty(device, vec![entries, spec.entry_bytes()], Dtype::U8)?;
         let layers = (0..entries)
@@ -177,16 +177,20 @@ impl Cache {
     pub fn from_layers(spec: &Spec, layers: Vec<Tensor>) -> Result<Self, Error> {
         spec.check()?;
         if layers.len() != spec.layers().len() {
-            return Err(invalid("a cache holds a tensor for each layer of its spec"));
+            return Err(Error::invalid(
+                "a cache holds a tensor for each layer of its spec",
+            ));
         }
         let entries = |layer: &Tensor| match (layer.dtype(), layer.shape()) {
             (Dtype::U8, &[count, bytes]) if bytes == spec.entry_bytes() => Ok(count),
-            _ => Err(invalid("a cache layer is a U8 tensor of whole entries")),
+            _ => Err(Error::invalid(
+                "a cache layer is a U8 tensor of whole entries",
+            )),
         };
         let count = entries(&layers[0])?;
         for layer in &layers {
             if entries(layer)? != count {
-                return Err(invalid("cache layers have unequal sizes"));
+                return Err(Error::invalid("cache layers have unequal sizes"));
             }
         }
         spec.admit(count)?;
@@ -194,7 +198,9 @@ impl Cache {
             pair[0].buffer().addr() + pair[0].buffer().size() != pair[1].buffer().addr()
         };
         if matches!(spec, Spec::Paged { .. }) && layers.windows(2).any(apart) {
-            return Err(invalid("paged cache layers do not follow one another"));
+            return Err(Error::invalid(
+                "paged cache layers do not follow one another",
+            ));
         }
         Ok(Self {
             layers,
@@ -247,10 +253,6 @@ impl Cache {
             .and_then(|views| views.downcast_mut::<V>())
             .unwrap_or_else(|| unreachable!("the cache holds views of the type just built")))
     }
-}
-
-fn invalid(message: &str) -> Error {
-    Error::InvalidInput(message.into())
 }
 
 #[cfg(test)]

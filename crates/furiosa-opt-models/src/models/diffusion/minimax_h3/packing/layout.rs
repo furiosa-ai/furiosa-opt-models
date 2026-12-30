@@ -1,27 +1,30 @@
 //! Canonical H3 media packing and unpacking between contiguous modality tensors and chip parts.
 
-use super::packing::{AUDIO_TOKENS, Modality, PARTS, Packing, VIDEO_TOKENS};
+use super::{AUDIO_TOKENS, Modality, PARTS, Packing, VIDEO_TOKENS, multiply};
 use crate::Error;
 use furiosa_opt_std::prelude::AxisName;
 
 /// Validate canonical position triples for `packing`. Every coordinate must be finite.
-pub(super) fn check_positions(packing: Packing, source: &[[f64; 3]]) -> Result<(), Error> {
+pub(in super::super) fn check_positions(
+    packing: Packing,
+    source: &[[f64; 3]],
+) -> Result<(), Error> {
     if source.len() != packing.key_count() {
-        return Err(invalid(format!(
+        return Err(Error::invalid(format!(
             "position triples must have {} rows, found {}",
             packing.key_count(),
             source.len()
         )));
     }
     if source.iter().flatten().any(|value| !value.is_finite()) {
-        return Err(invalid("position triples must be finite"));
+        return Err(Error::invalid("position triples must be finite"));
     }
     Ok(())
 }
 
 /// Split unpacked FP32 `[count, width]` media rows into `[4, R, width]` chip parts, clearing all
 /// padding and tail rows.
-pub(super) fn split_into<R: AxisName>(
+pub(in super::super) fn split_into<R: AxisName>(
     packing: Packing,
     source: &[f32],
     modality: Modality,
@@ -31,14 +34,14 @@ pub(super) fn split_into<R: AxisName>(
     let (count, start) = media_geometry::<R>(packing, modality)?;
     let expected_source = elements(count, width)?;
     if source.len() != expected_source {
-        return Err(invalid(format!(
+        return Err(Error::invalid(format!(
             "media input: expected {expected_source} FP32 elements, found {}",
             source.len()
         )));
     }
     let expected_parts = media_elements::<R>(width)?;
     if parts.len() != expected_parts {
-        return Err(invalid(
+        return Err(Error::invalid(
             "split destination must fill all chip media allocations",
         ));
     }
@@ -55,7 +58,7 @@ pub(super) fn split_into<R: AxisName>(
 }
 
 /// Gather downloaded FP32 `[4, R, width]` chip velocities into unpacked canonical `[count, width]`.
-pub(super) fn gather<R: AxisName>(
+pub(in super::super) fn gather<R: AxisName>(
     packing: Packing,
     parts: &[f32],
     modality: Modality,
@@ -64,7 +67,7 @@ pub(super) fn gather<R: AxisName>(
     let (count, start) = media_geometry::<R>(packing, modality)?;
     let expected_parts = media_elements::<R>(width)?;
     if parts.len() != expected_parts {
-        return Err(invalid(format!(
+        return Err(Error::invalid(format!(
             "chip media: expected {expected_parts} FP32 elements, found {}",
             parts.len()
         )));
@@ -88,7 +91,11 @@ fn media_geometry<R: AxisName>(
     let count = match modality {
         Modality::Audio => AUDIO_TOKENS,
         Modality::Video => VIDEO_TOKENS,
-        Modality::Text => return Err(invalid("FP32 media conversion requires Audio or Video")),
+        Modality::Text => {
+            return Err(Error::invalid(
+                "FP32 media conversion requires Audio or Video",
+            ));
+        }
     };
     let rows = packing
         .part(0)
@@ -96,7 +103,7 @@ fn media_geometry<R: AxisName>(
         .span(modality)
         .rows();
     if R::SIZE < rows.len() {
-        return Err(invalid(format!(
+        return Err(Error::invalid(format!(
             "{modality:?} allocation: {} rows cannot hold the {}-row logical span",
             R::SIZE,
             rows.len()
@@ -106,22 +113,14 @@ fn media_geometry<R: AxisName>(
 }
 
 fn media_elements<R: AxisName>(width: usize) -> Result<usize, Error> {
-    let rows = PARTS
-        .checked_mul(R::SIZE)
-        .ok_or_else(|| invalid("chip media row count overflows usize"))?;
-    elements(rows, width)
+    elements(multiply(PARTS, R::SIZE, "chip media rows")?, width)
 }
 
 fn elements(rows: usize, width: usize) -> Result<usize, Error> {
     if width == 0 {
-        return Err(invalid("media width must be positive"));
+        return Err(Error::invalid("media width must be positive"));
     }
-    rows.checked_mul(width)
-        .ok_or_else(|| invalid("media element count overflows usize"))
-}
-
-fn invalid(message: impl Into<String>) -> Error {
-    Error::InvalidInput(message.into())
+    multiply(rows, width, "media elements")
 }
 
 #[cfg(test)]

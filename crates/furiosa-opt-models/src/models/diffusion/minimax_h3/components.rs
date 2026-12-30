@@ -1,11 +1,10 @@
 //! The placed components of one pipeline; each request's state is owned by its caller.
 
 use super::packing::Packing;
+use super::parameters::{self, HostParameters};
 use super::request::{self, Prompt, Request};
-use super::{HostParameters, audio, condition, denoiser, parameters, text, video};
+use super::{audio, condition, denoiser, text, video};
 use crate::Error;
-use crate::checkpoint::View;
-use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
 use crate::checkpoint::tree::{download, overwrite, replace, upload};
 use crate::tensor::{Dtype, Tensor, device};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -20,16 +19,20 @@ pub(super) struct Components {
     pub(super) video: video::Decoder,
     pub(super) audio: audio::Decoder,
     encoder: text::Encoder,
-    inputs: Inputs,
+    /// The denoiser's rotary base.
+    rope_theta: f32,
 }
 
 impl Components {
     /// Uploads host weights to `device`, primes entries, and gives the text encoder's resident
     /// layers the memory that calls leave.
-    pub(super) fn place(host: HostParameters, device: &mut Device) -> Result<Self, Error> {
+    pub(super) fn place(
+        host: HostParameters,
+        rope_theta: f32,
+        device: &mut Device,
+    ) -> Result<Self, Error> {
         request::longest()?;
         let HostParameters {
-            inputs,
             denoiser: host_denoiser,
             video: host_video,
             audio: host_audio,
@@ -56,7 +59,7 @@ impl Components {
             video,
             audio,
             encoder,
-            inputs,
+            rope_theta,
         })
     }
 
@@ -82,34 +85,29 @@ impl Components {
         positions: &[[f64; 3]],
         condition: Tensor,
     ) -> Result<Prompt, Error> {
-        Prompt::new(packing, positions, self.inputs.rope_theta, condition)
-    }
-
-    /// Parses a partial weight update against this pipeline's component prefixes before any write.
-    pub(super) fn parse_delta(&self, updates: View<'_>) -> Result<parameters::Delta, Error> {
-        parameters::Delta::from_inputs(updates, &self.inputs)
+        Prompt::new(packing, positions, self.rope_theta, condition)
     }
 
     /// Builds a new placed component set from `delta`, aliasing every unchanged leaf zero-copy.
     pub(super) fn replace(
         &self,
-        device: &mut Device,
         delta: &parameters::Delta,
+        device: &mut Device,
     ) -> Result<Self, Error> {
         Ok(Self {
             denoiser: replace::<Denoiser>(&self.denoiser, &delta.denoiser, device)?,
             video: self.video.replace(&delta.video, device)?,
             audio: self.audio.replace(&delta.audio, device)?,
             encoder: self.encoder.replace(&delta.text, device)?,
-            inputs: self.inputs.clone(),
+            rope_theta: self.rope_theta,
         })
     }
 
     /// Writes `delta` into the loaded weights in place.
     pub(super) fn overwrite(
         &mut self,
-        device: &mut Device,
         delta: &parameters::Delta,
+        device: &mut Device,
     ) -> Result<(), Error> {
         overwrite::<Denoiser>(&mut self.denoiser, &delta.denoiser, device)?;
         self.video.overwrite(&delta.video, device)?;
@@ -120,7 +118,6 @@ impl Components {
     /// Downloads every component's weights into the host form they were placed from.
     pub(super) fn to_host(&self, device: &mut Device) -> Result<HostParameters, Error> {
         Ok(HostParameters {
-            inputs: self.inputs.clone(),
             denoiser: download::<Denoiser>(&self.denoiser, device)?,
             video: self.video.to_host(device)?,
             audio: self.audio.to_host(device)?,

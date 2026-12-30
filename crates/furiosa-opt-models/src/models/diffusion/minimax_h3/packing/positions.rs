@@ -5,8 +5,7 @@
 //! Rotation rows follow compact query work, including identity padding, inside the allocation
 //! envelope.
 
-use super::packing;
-use super::packing::Packing;
+use super::{PARTS, Packing, multiply};
 use crate::Error;
 use half::bf16;
 use std::mem::size_of;
@@ -20,10 +19,10 @@ const HALF: usize = HEAD / 2;
 /// `[cos | sin]`, which every chip takes.
 ///
 /// The first 48 pairs rotate, with 16 frequencies per supplied axis; the last 16 pairs remain
-/// unchanged. Semantic tokens land at [`packing::Token::query_row`]. All modality padding, work
+/// unchanged. Semantic tokens land at [`Token::query_row`](super::Token::query_row). All modality padding, work
 /// guards and unused allocation rows hold the identity.
 #[derive(Debug)]
-pub(super) struct Positions {
+pub(in super::super) struct Positions {
     low: Vec<bf16>,
 }
 
@@ -38,12 +37,12 @@ impl Positions {
     ///
     /// Shape arithmetic, all input coordinates, frequencies and resulting phases are checked
     /// before allocating output buffers. Allocation failure returns [`Error::OutOfMemory`].
-    pub(super) fn new(
+    pub(in super::super) fn new(
         packing: Packing,
         upstream: &[[f64; AXES]],
         theta: f32,
     ) -> Result<Self, Error> {
-        let rotation_len = Self::elements(packing.capacity().query_capacity(), HEAD, "rotation")?;
+        let rotation_len = Self::elements(packing.capacity().query_capacity())?;
         if upstream.len() != packing.key_count() {
             return Err(Error::InvalidInput(format!(
                 "positions: expected {} valid upstream triples, found {}",
@@ -84,7 +83,7 @@ impl Positions {
         for low in low.chunks_exact_mut(HEAD) {
             low[..HALF].fill(bf16::ONE);
         }
-        for part in 0..packing::PARTS {
+        for part in 0..PARTS {
             for local_row in 0..packing.packed_rows() {
                 let Some(token) = packing.token(part, local_row) else {
                     continue;
@@ -102,30 +101,24 @@ impl Positions {
         Ok(Self { low })
     }
 
-    pub(super) fn low(&self) -> &[bf16] {
+    pub(in super::super) fn low(&self) -> &[bf16] {
         &self.low
     }
 
-    fn elements(rows: usize, width: usize, field: &str) -> Result<usize, Error> {
-        let count = rows.checked_mul(width).ok_or_else(|| {
-            Error::InvalidInput(format!("{field}: element count overflows usize"))
-        })?;
-        let bytes = count
-            .checked_mul(size_of::<bf16>())
-            .ok_or_else(|| Error::InvalidInput(format!("{field}: byte count overflows usize")))?;
-        if bytes > isize::MAX as usize {
-            return Err(Error::InvalidInput(format!(
-                "{field}: buffer exceeds isize::MAX bytes"
-            )));
+    /// The elements of `rows` rotations, refused unless their bytes are addressable.
+    fn elements(rows: usize) -> Result<usize, Error> {
+        let count = multiply(rows, HEAD, "rotation elements")?;
+        match multiply(count, size_of::<bf16>(), "rotation bytes")? > isize::MAX as usize {
+            true => Err(Error::invalid("rotation bytes exceed isize::MAX")),
+            false => Ok(count),
         }
-        Ok(count)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use packing::Capacity;
+    use crate::models::diffusion::minimax_h3::packing::{Capacity, GATHER_BODY, GATHER_HEAD};
 
     fn input(packing: Packing) -> Vec<[f64; AXES]> {
         vec![[0.0; AXES]; packing.key_count()]
@@ -270,18 +263,17 @@ mod tests {
     /// A table too large to address is refused before its positions are read.
     #[test]
     fn refuses_unrepresentable_buffers_before_examining_positions_or_allocating() {
-        let gather =
-            usize::MAX / (8 * packing::GATHER_BODY) * packing::GATHER_BODY + packing::GATHER_HEAD;
+        let gather = usize::MAX / (8 * GATHER_BODY) * GATHER_BODY + GATHER_HEAD;
         let capacity = Capacity::with_gather_rows(1, gather).unwrap();
         let error = Positions::new(capacity.pack(1).unwrap(), &[], 1.0).unwrap_err();
         assert!(matches!(error, Error::InvalidInput(_)), "{error}");
         assert!(
             error
                 .to_string()
-                .contains("rotation: element count overflows")
+                .contains("rotation elements: overflows usize")
         );
         assert!(
-            Positions::elements(isize::MAX as usize / 2 + 1, 1, "test")
+            Positions::elements(isize::MAX as usize / (2 * HEAD) + 1)
                 .unwrap_err()
                 .to_string()
                 .contains("isize::MAX")

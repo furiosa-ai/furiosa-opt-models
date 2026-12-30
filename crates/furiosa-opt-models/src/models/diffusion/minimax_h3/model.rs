@@ -1,16 +1,17 @@
-//! The text encoder streams some layers, so placement needs the whole pipeline's memory budget.
+//! The pipeline on its device, as one set of weights: the text encoder streams some layers, so placement
+//! needs the whole pipeline's memory budget.
 
 use super::components::Components;
 use super::packing::{
-    AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS,
+    AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS, layout,
 };
+use super::parameters::{Delta, HostParameters};
 use super::request::{Prompt, Request};
-use super::{AudioRows, HostParameters, VideoRows, audio, denoiser, layout, video};
-use crate::checkpoint::Checkpoint;
-use crate::checkpoint::config::diffusion::minimax_h3 as config;
-use crate::models::SHARED;
+use super::{AudioRows, VideoRows, audio, denoiser, video};
+use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
+use crate::checkpoint::{Checkpoint, View};
 use crate::models::diffusion::{Input, Latent, Output, Step};
-use crate::registry::erased::HostTensors;
+use crate::models::{Update, Weights};
 use crate::tensor::{alias, dtype};
 use crate::{Dtype, Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -20,24 +21,59 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 };
 use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;
-use std::sync::Arc;
 use tokio::sync::Mutex;
 
-#[expect(clippy::large_enum_variant, reason = "a process holds one model")]
-pub(crate) enum Model {
-    Storage(Checkpoint),
-    Host(HostParameters),
-    Dram(Placed),
-}
-
+/// The loaded pipeline: its weights, and the memory its steps' media pass through.
 pub(crate) struct Placed {
     components: Components,
     state: Mutex<State>,
-    ownership: Arc<()>,
-    poisoned: bool,
 }
 
-impl Model {
+impl Weights for Placed {
+    type Opening = Inputs;
+    type Staged = HostParameters;
+
+    fn stage(checkpoint: &Checkpoint, inputs: &Inputs) -> Result<HostParameters, Error> {
+        HostParameters::read(checkpoint.view(), inputs)
+    }
+
+    fn load(checkpoint: &Checkpoint, inputs: &Inputs, device: &mut Device) -> Result<Self, Error> {
+        Self::check(device)?;
+        let host = Self::stage(checkpoint, inputs)?;
+        Components::place(host, inputs.rope_theta, device).map(Self::new)
+    }
+
+    fn upload(host: &HostParameters, inputs: &Inputs, device: &mut Device) -> Result<Self, Error> {
+        Self::check(device)?;
+        Components::place(host.clone(), inputs.rope_theta, device).map(Self::new)
+    }
+
+    fn download(&self, device: &mut Device) -> Result<HostParameters, Error> {
+        self.components.to_host(device)
+    }
+}
+
+impl Update for Placed {
+    type Delta = Delta;
+
+    fn delta(updates: View<'_>, inputs: &Inputs) -> Result<Delta, Error> {
+        Delta::read(updates, inputs)
+    }
+
+    fn restage(host: &HostParameters, delta: &Delta) -> Result<HostParameters, Error> {
+        host.replace(delta)
+    }
+
+    fn replace(&self, delta: &Delta, device: &mut Device) -> Result<Self, Error> {
+        self.components.replace(delta, device).map(Self::new)
+    }
+
+    fn overwrite(&mut self, delta: &Delta, device: &mut Device) -> Result<(), Error> {
+        self.components.overwrite(delta, device)
+    }
+}
+
+impl Placed {
     /// The size, as the hub spells it.
     pub(crate) const SIZE: &'static str = "FL2VA";
 
@@ -45,94 +81,25 @@ impl Model {
 
     pub(crate) const DEPTH: usize = DEPTH;
 
-    pub(crate) fn loaded(&self) -> Result<&Placed, Error> {
-        match self {
-            Self::Dram(placed) if placed.poisoned => {
-                Err(Error::Device(furiosa_opt_std::Error::Poisoned))
-            }
-            Self::Dram(placed) => Ok(placed),
-            Self::Storage(_) | Self::Host(_) => unreachable!("the pipeline is on a device"),
+    fn new(components: Components) -> Self {
+        Self {
+            components,
+            state: Mutex::new(State::new()),
         }
     }
 
-    fn read(checkpoint: &Checkpoint) -> Result<HostParameters, Error> {
-        let source = checkpoint.view();
-        HostParameters::from_inputs(source, config::check(source)?)
-    }
-
-    pub(crate) fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
-        let host = match (self, device) {
-            (Self::Storage(checkpoint), None) => Self::read(checkpoint)?,
-            (Self::Dram(_), Some(device)) => self.loaded()?.components.to_host(device)?,
-            _ => unreachable!("only a download needs a device"),
-        };
-        Ok(Self::Host(host))
-    }
-
-    pub(crate) fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
+    /// Refuses a device that does not hold the pipeline's chips whole.
+    fn check(device: &Device) -> Result<(), Error> {
         let placement = device.placement();
-        if placement.chips.len() != Self::CHIPS || placement.pes != (0..8) {
-            return Err(Error::Unsupported {
+        match placement.chips.len() == Self::CHIPS && placement.pes == (0..8) {
+            true => Ok(()),
+            false => Err(Error::Unsupported {
                 name: "placement".into(),
                 reason: "H3 requires four chips with all eight PEs per chip".into(),
-            });
-        }
-        let host = match self {
-            Self::Storage(checkpoint) => Self::read(checkpoint)?,
-            Self::Host(host) => host.clone(),
-            Self::Dram(_) => unreachable!("the pipeline is already on a device"),
-        };
-        Ok(Self::Dram(Placed {
-            components: Components::place(host, device)?,
-            state: Mutex::new(State::new()),
-            ownership: Arc::default(),
-            poisoned: false,
-        }))
-    }
-
-    pub(crate) fn replace(
-        &self,
-        device: Option<&mut Device>,
-        updates: HostTensors<'_>,
-    ) -> Result<Self, Error> {
-        match (self, device) {
-            (Self::Host(host), None) => updates.read(|source| host.replace(source)).map(Self::Host),
-            (Self::Dram(_), Some(device)) => {
-                let placed = self.loaded()?;
-                let delta = updates.read(|source| placed.components.parse_delta(source))?;
-                Ok(Self::Dram(Placed {
-                    components: placed.components.replace(device, &delta)?,
-                    state: Mutex::new(State::new()),
-                    ownership: Arc::clone(&placed.ownership),
-                    poisoned: false,
-                }))
-            }
-            _ => unreachable!("only a device update needs a device"),
+            }),
         }
     }
 
-    pub(crate) fn overwrite(
-        &mut self,
-        device: &mut Device,
-        updates: HostTensors<'_>,
-    ) -> Result<(), Error> {
-        let placed = self.loaded()?;
-        if Arc::strong_count(&placed.ownership) > 1 {
-            return Err(Error::InvalidInput(SHARED.into()));
-        }
-        let delta = updates.read(|source| placed.components.parse_delta(source))?;
-        let Self::Dram(placed) = self else {
-            unreachable!("the pipeline is on a device")
-        };
-        // A failed write or unwind can leave only some components updated.
-        placed.poisoned = true;
-        placed.components.overwrite(device, &delta)?;
-        placed.poisoned = false;
-        Ok(())
-    }
-}
-
-impl Placed {
     /// Checks `input` and packs its rows over the chips, on the host alone.
     pub(crate) fn pack(&self, input: &Input) -> Result<Prompt, Error> {
         let Input {
@@ -143,7 +110,7 @@ impl Placed {
         let tokens = rows(condition, "condition", Dtype::Bf16, Condition::SIZE)?;
         let packing = Capacity::default().pack(tokens)?;
         if rows(position, "position", Dtype::F64, 3)? != packing.key_count() {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "position must be F64 [{}, 3], not {} {:?}",
                 packing.key_count(),
                 position.dtype(),
@@ -230,18 +197,18 @@ impl Placed {
     ) -> Result<Tensor, Error> {
         let components = &self.components;
         if !tokens.is_replicated() {
-            return Err(invalid("tokens must be replicated across chips"));
+            return Err(Error::invalid("tokens must be replicated across chips"));
         }
         let count = match (tokens.dtype(), tokens.shape()) {
             (Dtype::I32, &[count]) => count,
             (dtype, shape) => {
-                return Err(invalid(format!(
+                return Err(Error::invalid(format!(
                     "tokens must be I32 [tokens], not {dtype} {shape:?}"
                 )));
             }
         };
         if !(1..=DEFAULT_MAX_TEXT).contains(&count) {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "token count {count} must be in 1..={DEFAULT_MAX_TEXT}"
             )));
         }
@@ -357,7 +324,7 @@ impl Media {
         let Step { time, latent } = step;
         check_replicated(time, "time")?;
         if time.dtype() != Dtype::F32 || time.shape() != [2] {
-            return Err(invalid(format!(
+            return Err(Error::invalid(format!(
                 "time must be F32 [2], not {} {:?}",
                 time.dtype(),
                 time.shape()
@@ -375,7 +342,7 @@ impl Media {
         ] {
             check_replicated(tensor, name)?;
             if rows(tensor, name, Dtype::F32, width)? != count {
-                return Err(invalid(format!(
+                return Err(Error::invalid(format!(
                     "{name} must be F32 [{count}, {width}], not {} {:?}",
                     tensor.dtype(),
                     tensor.shape()
@@ -387,7 +354,9 @@ impl Media {
         let times: [f32; 2] =
             (times.try_into()).expect("validated [2] F32 time tensor holds two values");
         if times.iter().any(|time| !time.is_finite()) {
-            return Err(invalid("video and audio timesteps must be finite FP32"));
+            return Err(Error::invalid(
+                "video and audio timesteps must be finite FP32",
+            ));
         }
         let video = video.to_host(device).await?;
         let audio = audio.to_host(device).await?;
@@ -401,7 +370,9 @@ impl Media {
 
 fn check_replicated(tensor: &Tensor, name: &str) -> Result<(), Error> {
     if !tensor.is_replicated() {
-        return Err(invalid(format!("{name} must be replicated across chips")));
+        return Err(Error::invalid(format!(
+            "{name} must be replicated across chips"
+        )));
     }
     Ok(())
 }
@@ -414,7 +385,7 @@ fn rows<X: Memory>(
 ) -> Result<usize, Error> {
     match tensor.shape() {
         &[rows, held] if held == width && tensor.dtype() == dtype => Ok(rows),
-        shape => Err(invalid(format!(
+        shape => Err(Error::invalid(format!(
             "{name} must be {dtype} [rows, {width}], not {} {shape:?}",
             tensor.dtype()
         ))),
@@ -433,7 +404,7 @@ fn placed<D: Scalar, C: M, E: M>(
 ) -> Result<HbmTensor<D, C, E>, Error> {
     let want = dtype::<D>()?;
     if tensor.dtype() != want || tensor.shape() != shape {
-        return Err(invalid(format!(
+        return Err(Error::invalid(format!(
             "{name} must be {want} {shape:?}, not {} {:?}",
             tensor.dtype(),
             tensor.shape()
@@ -442,7 +413,7 @@ fn placed<D: Scalar, C: M, E: M>(
     let want = (C::to_value(), E::to_value());
     let (chip, element) = tensor.mapping();
     if *chip != want.0 || *element != want.1 {
-        return Err(invalid(format!(
+        return Err(Error::invalid(format!(
             "{name} mapping ({chip}, {element}) does not match ({}, {})",
             want.0, want.1
         )));
@@ -514,8 +485,4 @@ async fn upload_times(device: &mut Device, times: [f32; 2]) -> Result<denoiser::
 
 fn host_tensor(bytes: Vec<u8>, shape: &[usize]) -> Result<Tensor<host::Dram>, Error> {
     Tensor::<host::Dram>::new(HostBuffer::from_vec(bytes), shape.to_vec(), Dtype::F32)
-}
-
-fn invalid(message: impl Into<String>) -> Error {
-    Error::InvalidInput(message.into())
 }

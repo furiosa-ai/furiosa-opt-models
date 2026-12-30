@@ -194,7 +194,7 @@ impl<'a> Packed<'a> {
                         distinct.push(adapter);
                         Some(distinct.len() - 1)
                     } else {
-                        return Err(invalid("call holds more adapters than compiled"));
+                        return Err(Error::invalid("call holds more adapters than compiled"));
                     }
                 }
             };
@@ -212,7 +212,7 @@ impl<'a> Packed<'a> {
             }
 
             if sequence.cache.len() != blocks.len() {
-                return Err(invalid("request holds a table for each cache"));
+                return Err(Error::invalid("request holds a table for each cache"));
             }
             let tables = (sequence.cache.iter())
                 .map(|table| match table {
@@ -224,18 +224,20 @@ impl<'a> Packed<'a> {
                 .collect::<Result<Vec<_>, Error>>()?;
             let end = sequence.past.saturating_add(sequence.len.get());
             if end > limits.window {
-                return Err(invalid("request extends past the context window"));
+                return Err(Error::invalid("request extends past the context window"));
             }
             if end > POSITIONS {
-                return Err(invalid("position is not below 2^24"));
+                return Err(Error::invalid("position is not below 2^24"));
             }
             for ((&ids, &block), cache) in tables.iter().zip(&blocks).zip(caches) {
                 let used = end.div_ceil(block);
                 if used > ids.len() {
-                    return Err(invalid("request has fewer blocks than its positions need"));
+                    return Err(Error::invalid(
+                        "request has fewer blocks than its positions need",
+                    ));
                 }
                 if !ids[..used].iter().all(|&id| (id as usize) < cache.count()) {
-                    return Err(invalid("block ID is outside the cache"));
+                    return Err(Error::invalid("block ID is outside the cache"));
                 }
             }
             seq_blocks.push(tables);
@@ -244,7 +246,7 @@ impl<'a> Packed<'a> {
         let spans = layout(sequences.iter().map(|sequence| sequence.len.get()));
         let count = spans.iter().map(|span| span.end).max().unwrap_or(0);
         if count > limits.rows {
-            return Err(invalid("call has more rows than compiled"));
+            return Err(Error::invalid("call has more rows than compiled"));
         }
         let distinct_slots = blocks.iter().enumerate().all(|(at, &block)| {
             let mut written = HashSet::new();
@@ -256,7 +258,7 @@ impl<'a> Packed<'a> {
             })
         });
         if !distinct_slots {
-            return Err(invalid("two appended positions share a cache slot"));
+            return Err(Error::invalid("two appended positions share a cache slot"));
         }
 
         let kept: Vec<usize> = (sequences.iter().zip(&spans))
@@ -380,7 +382,9 @@ impl<'a> Packed<'a> {
             });
         }
         if arrays.iter().any(|(values, words)| values.len() > *words) {
-            return Err(invalid("a launch operand exceeds the compiled envelope"));
+            return Err(Error::invalid(
+                "a launch operand exceeds the compiled envelope",
+            ));
         }
         Metadata::pack(&arrays, self.layout(launches))
     }
@@ -450,7 +454,9 @@ impl<'a> Packed<'a> {
             .chain([(vec![count], 1), (selected, Capacity::SIZE)])
             .collect();
         if arrays.iter().any(|(values, words)| values.len() > *words) {
-            return Err(invalid("a launch operand exceeds the compiled envelope"));
+            return Err(Error::invalid(
+                "a launch operand exceeds the compiled envelope",
+            ));
         }
         Ok(arrays)
     }
@@ -463,7 +469,7 @@ impl<'a> Packed<'a> {
     ) -> Result<[Vec<i32>; 2], Error> {
         let requests = &self.requests[cache];
         if requests.last().map_or(0, |request| request.rows.end) > Capacity::SIZE {
-            return Err(invalid("live rows exceed the compiled envelope"));
+            return Err(Error::invalid("live rows exceed the compiled envelope"));
         }
         let stride = Blocks::<KvHeads, Head>::ROW_BYTES;
         let mut positions = (0..Capacity::SIZE)
@@ -534,7 +540,9 @@ impl<'a> Packed<'a> {
                 });
             }
             if request.blocks.len() > entries {
-                return Err(invalid("a prompt request's blocks exceed a chunk's table"));
+                return Err(Error::invalid(
+                    "a prompt request's blocks exceed a chunk's table",
+                ));
             }
             plan.q[at] = int(request.rows.len())?;
             plan.h[at] = int(request.cached)?;
@@ -556,7 +564,7 @@ impl<'a> Packed<'a> {
 
 /// `value` as the I32 word a launch reads.
 fn int(value: usize) -> Result<i32, Error> {
-    i32::try_from(value).map_err(|_| invalid("an operand exceeds I32"))
+    i32::try_from(value).map_err(|_| Error::invalid("an operand exceeds I32"))
 }
 
 /// BF16 values as the words that hold them, two a word.
@@ -583,23 +591,23 @@ fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
 /// Refuses an empty call, and a range or tensor that does not fit its sequence's length.
 fn check(sequences: &[Sequence]) -> Result<(), Error> {
     if sequences.is_empty() {
-        return Err(invalid("call has no requests"));
+        return Err(Error::invalid("call has no requests"));
     }
     let mut tokens = 0usize;
     for sequence in sequences {
         let len = sequence.len.get();
-        tokens =
-            (tokens.checked_add(len)).ok_or_else(|| invalid("call token count overflows usize"))?;
+        tokens = (tokens.checked_add(len))
+            .ok_or_else(|| Error::invalid("call token count overflows usize"))?;
         let within = |rows: &Range<usize>| rows.start <= rows.end && rows.end <= len;
         if matches!(&sequence.keep, Keep::Range(rows) if !within(rows)) {
-            return Err(invalid("kept rows lie outside the appended rows"));
+            return Err(Error::invalid("kept rows lie outside the appended rows"));
         }
         let unfit = |table: &Table| match table {
             Table::Paged(_) => false,
             Table::Recurrent { write, .. } => ![1, len].contains(&write.len()),
         };
         if sequence.cache.iter().any(unfit) {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "a recurrent table writes one state, or one for each appended token",
             ));
         }
@@ -607,31 +615,37 @@ fn check(sequences: &[Sequence]) -> Result<(), Error> {
             Mask::Causal | Mask::Full => {}
             Mask::Spans(visible) => {
                 if !visible.iter().all(within) {
-                    return Err(invalid("mask spans lie outside the appended rows"));
+                    return Err(Error::invalid("mask spans lie outside the appended rows"));
                 }
             }
             Mask::Custom(mask) => {
                 if !matches!(mask.dtype(), Dtype::U8 | Dtype::Bool) {
-                    return Err(invalid("custom mask must have BOOL or U8 dtype"));
+                    return Err(Error::invalid("custom mask must have BOOL or U8 dtype"));
                 }
                 if mask.shape() != [len, len] {
-                    return Err(invalid("custom mask shape must match sequence length"));
+                    return Err(Error::invalid(
+                        "custom mask shape must match sequence length",
+                    ));
                 }
             }
         }
         if let Position::Explicit(positions) = &sequence.position {
             if positions.dtype() != Dtype::I32 {
-                return Err(invalid("explicit positions must have I32 dtype"));
+                return Err(Error::invalid("explicit positions must have I32 dtype"));
             }
             match positions.shape() {
                 &[count] if count == len => {}
                 &[sections, count] if sections > 0 && count == len => {}
                 [_] | [_, _] => {
-                    return Err(invalid(
+                    return Err(Error::invalid(
                         "explicit position count does not match sequence length",
                     ));
                 }
-                _ => return Err(invalid("explicit positions must have shape [n] or [R, n]")),
+                _ => {
+                    return Err(Error::invalid(
+                        "explicit positions must have shape [n] or [R, n]",
+                    ));
+                }
             }
         }
     }
@@ -641,10 +655,10 @@ fn check(sequences: &[Sequence]) -> Result<(), Error> {
 /// Refuses `caches` unless they hold one for each of `specs`, in order.
 pub(super) fn fit(specs: &[Spec], caches: &[&Cache]) -> Result<(), Error> {
     if caches.len() != specs.len() {
-        return Err(invalid("call holds a cache for each cache spec"));
+        return Err(Error::invalid("call holds a cache for each cache spec"));
     }
     if (caches.iter().zip(specs)).any(|(cache, spec)| cache.spec() != spec) {
-        return Err(invalid("cache was allocated for another model"));
+        return Err(Error::invalid("cache was allocated for another model"));
     }
     Ok(())
 }
@@ -660,12 +674,12 @@ impl Input {
         };
         let embedded = |rows: &Tensor| {
             if rows.dtype() != Dtype::Bf16 {
-                return Err(invalid("embeddings must have BF16 dtype"));
+                return Err(Error::invalid("embeddings must have BF16 dtype"));
             }
             match rows.shape() {
                 &[count, width] if count > 0 && width > 0 => Ok(count),
-                [_, _] => Err(invalid("embeddings must be non-empty")),
-                _ => Err(invalid("embeddings must be two-dimensional")),
+                [_, _] => Err(Error::invalid("embeddings must be non-empty")),
+                _ => Err(Error::invalid("embeddings must be two-dimensional")),
             }
         };
         let (ids, overrides) = match self {
@@ -673,43 +687,41 @@ impl Input {
             Self::Mixed { ids, overrides } => (ids, &overrides[..]),
             Self::Embeddings(rows) => {
                 if embedded(rows)? != tokens {
-                    return Err(invalid("sequence lengths do not match embedding count"));
+                    return Err(Error::invalid(
+                        "sequence lengths do not match embedding count",
+                    ));
                 }
                 return Err(unsupported("embedding inputs are not served"));
             }
         };
         if ids.dtype() != Dtype::I32 {
-            return Err(invalid("token IDs must have I32 dtype"));
+            return Err(Error::invalid("token IDs must have I32 dtype"));
         }
         match ids.shape() {
             &[count] if count == tokens => {}
-            [_] => return Err(invalid("sequence lengths do not match token count")),
-            _ => return Err(invalid("token IDs must be one-dimensional")),
+            [_] => return Err(Error::invalid("sequence lengths do not match token count")),
+            _ => return Err(Error::invalid("token IDs must be one-dimensional")),
         }
         let mut covered = Vec::with_capacity(overrides.len());
         for &(offset, ref embeddings) in overrides {
             let end = (offset.checked_add(embedded(embeddings)?))
-                .ok_or_else(|| invalid("override range overflows usize"))?;
+                .ok_or_else(|| Error::invalid("override range overflows usize"))?;
             let span = (spans.get(spans.partition_point(|span| span.end <= offset)))
-                .ok_or_else(|| invalid("override lies outside the call's tokens"))?;
+                .ok_or_else(|| Error::invalid("override lies outside the call's tokens"))?;
             if end > span.end {
-                return Err(invalid("override crosses sequence boundary"));
+                return Err(Error::invalid("override crosses sequence boundary"));
             }
             covered.push(offset..end);
         }
         covered.sort_unstable_by_key(|rows| rows.start);
         if covered.windows(2).any(|pair| pair[1].start < pair[0].end) {
-            return Err(invalid("two overrides cover one row"));
+            return Err(Error::invalid("two overrides cover one row"));
         }
         if !overrides.is_empty() {
             return Err(unsupported("embedding overrides are not served"));
         }
         Ok(ids)
     }
-}
-
-fn invalid(message: &str) -> Error {
-    Error::InvalidInput(message.into())
 }
 
 #[cfg(test)]

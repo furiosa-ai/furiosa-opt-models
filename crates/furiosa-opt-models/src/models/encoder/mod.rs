@@ -23,8 +23,8 @@ pub use metadata::Metadata;
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::models::{Model, Moves};
-use crate::registry::{self, Candidate, erased::HostTensors};
+use crate::models::{HostTensors, Model, Moves};
+use crate::registry::{self, Candidate};
 use crate::tensor::Rows;
 use crate::{Dtype, Tensor, device, host};
 use furiosa_opt_std::prelude::*;

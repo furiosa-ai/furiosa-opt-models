@@ -3,8 +3,8 @@
 use super::metadata::{self, Batch, Metadata};
 use super::{Clip, Image, rows};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Delta, Load, Staged, Stored, Transfer, tree};
-use crate::models::{Parameters, submit, viewed};
+use crate::checkpoint::{Checkpoint, Transfer, tree};
+use crate::models::{Parameters, Scoped, Update, submit, viewed};
 use crate::registry::erased::{Arguments, Erased, Model};
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
 use furiosa_opt_kernels::Module;
@@ -86,10 +86,12 @@ impl Calls<Image> {
     /// The calls of the vision path of `E`.
     pub(crate) const fn vision<E>() -> Self
     where
-        E: multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
-        E::In<Stored>: Load,
-        E::In<Delta>: Load,
-        E::In<Staged>: Send + Sync + 'static,
+        E: multimodal::Vision
+            + Transfer<In<Dram> = E>
+            + Update<Opening = Scoped>
+            + Send
+            + Sync
+            + 'static,
         for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
         for<'a, 'x, 's> E::In<&'a Dram>: Module<VisionInput<'x, 's, E, E::SmallRows>, Output = ()>
             + Module<VisionInput<'x, 's, E, E::LargeRows>, Output = ()>,
@@ -108,7 +110,7 @@ impl Calls<Image> {
             pack: metadata::images::<E>,
             open: |checkpoint, scope| {
                 Box::new(Model {
-                    parameters: Parameters::<E>::new(checkpoint, scope, None),
+                    parameters: Parameters::<E>::new(checkpoint, Scoped::new(scope, None)),
                     forward: embed_vision::<E>,
                 })
             },
@@ -120,10 +122,12 @@ impl Calls<Clip> {
     /// The calls of the audio path of `E`.
     pub(crate) const fn audio<E>() -> Self
     where
-        E: multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,
-        E::In<Stored>: Load,
-        E::In<Delta>: Load,
-        E::In<Staged>: Send + Sync + 'static,
+        E: multimodal::Audio
+            + Transfer<In<Dram> = E>
+            + Update<Opening = Scoped>
+            + Send
+            + Sync
+            + 'static,
         for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
         for<'a, 'x, 's> E::In<&'a Dram>: Module<AudioInput<'x, 's, E, E::SmallRows>, Output = ()>
             + Module<AudioInput<'x, 's, E, E::LargeRows>, Output = ()>,
@@ -142,7 +146,7 @@ impl Calls<Clip> {
             pack: (),
             open: |checkpoint, scope| {
                 Box::new(Model {
-                    parameters: Parameters::<E>::new(checkpoint, scope, None),
+                    parameters: Parameters::<E>::new(checkpoint, Scoped::new(scope, None)),
                     forward: embed_audio::<E>,
                 })
             },

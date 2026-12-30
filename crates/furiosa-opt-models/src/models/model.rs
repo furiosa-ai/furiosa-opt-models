@@ -1,6 +1,6 @@
 //! The root of every kind of model: its life across the memories, and the weights it takes.
 
-use crate::registry::erased::HostTensors;
+use super::updates::HostTensors;
 use crate::{Error, device, host};
 use furiosa_opt_std::prelude::Device;
 use std::fmt;

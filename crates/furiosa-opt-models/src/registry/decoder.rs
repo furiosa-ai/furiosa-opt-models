@@ -7,10 +7,11 @@
 
 use super::{Candidate, Check, PREFIX};
 use crate::Error;
+use crate::checkpoint::View;
 use crate::checkpoint::config::common::projections::Projections;
 use crate::checkpoint::config::decoder as config;
-use crate::checkpoint::{Delta, Load, Staged, Stored, Transfer, View};
 use crate::models::decoder::{Adapted, Calls, Dense, Kept, Kernels, Launches, Options};
+use crate::models::{Scoped, Update};
 use furiosa_opt_kernels::models::decoder::{
     self,
     gemma4::Gemma4ForCausalLM,
@@ -19,7 +20,6 @@ use furiosa_opt_kernels::models::decoder::{
         self, ChannelScaled, Dense as Bf16, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B, RowScaled,
     },
 };
-use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
 use furiosa_opt_kernels::{Scheduled, Sequential};
 
@@ -315,10 +315,7 @@ const fn adapted<D, O: Kept + 'static, const C: decoder::Config, const N: usize>
 ) -> Candidate<Options, Calls>
 where
     Adapted<O, C, N>: Launches<D>,
-    D: Transfer<In<Dram> = D> + Send + Sync + 'static,
-    D::In<Stored>: Load,
-    D::In<Delta>: Load,
-    D::In<Staged>: Send + Sync + 'static,
+    D: Update<Opening = Scoped> + Send + Sync + 'static,
 {
     launched::<Adapted<O, C, N>, D>(architecture, size, check)
 }
@@ -331,10 +328,7 @@ const fn plain<D, O: Kept + 'static, const C: decoder::Config, const N: usize>(
 ) -> Candidate<Options, Calls>
 where
     Dense<O, C, N>: Launches<D>,
-    D: Transfer<In<Dram> = D> + Send + Sync + 'static,
-    D::In<Stored>: Load,
-    D::In<Delta>: Load,
-    D::In<Staged>: Send + Sync + 'static,
+    D: Update<Opening = Scoped> + Send + Sync + 'static,
 {
     launched::<Dense<O, C, N>, D>(architecture, size, check)
 }
@@ -346,10 +340,7 @@ const fn launched<L: Launches<Kernel> + 'static, Kernel>(
     check: Check<Options>,
 ) -> Candidate<Options, Calls>
 where
-    Kernel: Transfer<In<Dram> = Kernel> + Send + Sync + 'static,
-    Kernel::In<Stored>: Load,
-    Kernel::In<Delta>: Load,
-    Kernel::In<Staged>: Send + Sync + 'static,
+    Kernel: Update<Opening = Scoped> + Send + Sync + 'static,
 {
     let calls = Calls::new::<L, Kernel>();
     Candidate {

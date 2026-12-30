@@ -11,10 +11,12 @@
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::models::{Model, Moves};
-use crate::registry::{self, erased::HostTensors};
+use crate::checkpoint::config::diffusion::minimax_h3 as config;
+use crate::models::{HostTensors, Model, Moves, Parameters};
+use crate::registry;
 use crate::{Tensor, device, host};
 use furiosa_opt_std::prelude::Device;
+use minimax_h3::Placed;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -31,7 +33,9 @@ impl Diffusion<host::Storage> {
     /// Validate `checkpoint`'s diffusion pipeline architecture and component documents and
     /// `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let listed = registry::select(registry::DIFFUSIONS, checkpoint.view(), &options)?;
+        let source = checkpoint.view();
+        let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
+        let inputs = config::check(source)?;
         let pipeline = Pipeline {
             spec: Spec {
                 architecture: listed.architecture,
@@ -40,7 +44,7 @@ impl Diffusion<host::Storage> {
                 max_num_seqs: 1,
                 boundary: None,
             },
-            parameters: Arc::new(minimax_h3::Model::Storage(checkpoint.clone())),
+            parameters: Arc::new(Parameters::new(checkpoint.clone(), inputs)),
         };
         Ok(Self::from_kind(pipeline, Pipeline::MOVES))
     }
@@ -215,7 +219,7 @@ pub struct Denoiser<X = device::Dram> {
 
 impl<X> Denoiser<X> {
     fn new(shared: Shared<X>) -> Self {
-        let blocks = (0..minimax_h3::Model::DEPTH)
+        let blocks = (0..Placed::DEPTH)
             .map(|index| Layer {
                 shared: shared.clone(),
                 index,
@@ -357,7 +361,7 @@ enum Media {
 /// What a diffusion pipeline root holds, whose component views share its parameters.
 pub struct Pipeline {
     spec: Spec,
-    parameters: Arc<minimax_h3::Model>,
+    parameters: Arc<Parameters<Placed>>,
 }
 
 impl Pipeline {
@@ -369,7 +373,7 @@ impl Pipeline {
         overwrite: Self::overwrite,
     };
 
-    fn with(&self, parameters: minimax_h3::Model) -> Self {
+    fn with(&self, parameters: Parameters<Placed>) -> Self {
         Self {
             spec: self.spec,
             parameters: Arc::new(parameters),
@@ -394,7 +398,7 @@ impl Pipeline {
 
     fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
         let Some(parameters) = Arc::get_mut(&mut self.parameters) else {
-            return Err(Error::InvalidInput(super::SHARED.into()));
+            return Err(Error::invalid(super::SHARED));
         };
         parameters.overwrite(device, updates)
     }
@@ -402,13 +406,13 @@ impl Pipeline {
 
 /// The pipeline's parameters in memory `X`, which a root and its component views share.
 struct Shared<X> {
-    parameters: Arc<minimax_h3::Model>,
+    parameters: Arc<Parameters<Placed>>,
     _memory: PhantomData<X>,
 }
 
 impl Shared<device::Dram> {
     /// The placed pipeline, refused once a failed overwrite may have torn it.
-    fn model(&self) -> Result<&minimax_h3::model::Placed, Error> {
+    fn model(&self) -> Result<&Placed, Error> {
         self.parameters.loaded()
     }
 }

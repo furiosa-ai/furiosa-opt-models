@@ -2,12 +2,8 @@
 //! and names only what its calls take and return.
 
 use crate::Error;
-use crate::checkpoint::{Delta, Load, Staged, Stored, Transfer, View};
-use crate::models::Parameters;
-use crate::tensor::{Tensor, host};
-use furiosa_opt_kernels::tensor::memory::Dram;
+use crate::models::{HostTensors, Parameters, Update, Weights};
 use furiosa_opt_std::prelude::Device;
-use std::collections::BTreeMap;
 
 /// The arguments of a model's calls, borrowed for one call.
 pub trait Arguments {
@@ -35,20 +31,17 @@ pub(crate) trait Erased<Args: Arguments, Output>: Send + Sync {
     fn forward<'a>(&'a self, device: &'a mut Device, args: Args::Of<'a>) -> Result<Output, Error>;
 }
 
-/// A model `M` and the function that runs its calls.
-pub(crate) struct Model<M: Transfer, F> {
-    pub(crate) parameters: Parameters<M>,
+/// The weights `W` of a model and the function that runs its calls.
+pub(crate) struct Model<W: Weights, F> {
+    pub(crate) parameters: Parameters<W>,
     pub(crate) forward: F,
 }
 
-impl<M, F, Args, Output> Erased<Args, Output> for Model<M, F>
+impl<W, F, Args, Output> Erased<Args, Output> for Model<W, F>
 where
-    M: Transfer<In<Dram> = M> + Send + Sync + 'static,
-    M::In<Stored>: Load,
-    M::In<Delta>: Load,
-    M::In<Staged>: Send + Sync + 'static,
+    W: Update + Send + Sync + 'static,
     Args: Arguments,
-    F: for<'a> Fn(&'a M, &'a mut Device, Args::Of<'a>) -> Result<Output, Error>
+    F: for<'a> Fn(&'a W, &'a mut Device, Args::Of<'a>) -> Result<Output, Error>
         + Copy
         + Send
         + Sync
@@ -88,51 +81,16 @@ where
     }
 }
 
-/// The tensors of a `replace` or an `overwrite` by their checkpoint names, in either host memory.
-#[derive(Clone, Copy, Debug)]
-pub enum HostTensors<'a> {
-    Storage(&'a BTreeMap<String, Tensor<host::Storage>>),
-    Dram(&'a BTreeMap<String, Tensor<host::Dram>>),
-}
-
-impl HostTensors<'_> {
-    /// Reads the tensors as a checkpoint's, sharing their memory.
-    pub(crate) fn read<T>(
-        self,
-        read: impl FnOnce(View<'_>) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        match self {
-            Self::Storage(tensors) => read(View::from_tensors(tensors)),
-            Self::Dram(tensors) => {
-                let stored = (tensors.iter())
-                    .map(|(name, tensor)| Ok((name.clone(), tensor.to_storage()?)))
-                    .collect::<Result<BTreeMap<_, _>, Error>>()?;
-                read(View::from_tensors(&stored))
-            }
-        }
-    }
-}
-
-impl<'a> From<&'a BTreeMap<String, Tensor<host::Storage>>> for HostTensors<'a> {
-    fn from(tensors: &'a BTreeMap<String, Tensor<host::Storage>>) -> Self {
-        Self::Storage(tensors)
-    }
-}
-
-impl<'a> From<&'a BTreeMap<String, Tensor<host::Dram>>> for HostTensors<'a> {
-    fn from(tensors: &'a BTreeMap<String, Tensor<host::Dram>>) -> Self {
-        Self::Dram(tensors)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Error;
     use crate::checkpoint::Checkpoint;
-    use crate::tensor::{Dtype, Tensor};
+    use crate::models::Scoped;
+    use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::tensor::quantization::{Quantization, Scaled, Shape};
     use furiosa_opt_std::prelude::*;
+    use std::collections::BTreeMap;
 
     axes![Width = 8, Height = 8];
     type Leaf = HbmTensor<f32, m![1], m![Width]>;
@@ -164,7 +122,7 @@ mod tests {
             ..Default::default()
         };
         let stored: Box<dyn Erased<(), ()>> = Box::new(Model {
-            parameters: Parameters::<Leaf>::new(checkpoint, "weight", None),
+            parameters: Parameters::<Leaf>::new(checkpoint, Scoped::new("weight", None)),
             forward,
         });
         let mut model = stored.to_device(&mut device)?;
@@ -223,8 +181,8 @@ mod tests {
             tensors: tensors.clone(),
             ..Default::default()
         };
-        let mut parameters =
-            Parameters::<Channels>::new(checkpoint, "", None).to_device(&mut device)?;
+        let mut parameters = Parameters::<Channels>::new(checkpoint, Scoped::new("", None))
+            .to_device(&mut device)?;
         let mut refused = tensors.clone();
         refused.insert("weight_scale".into(), scales(0.0)?);
         assert!(matches!(

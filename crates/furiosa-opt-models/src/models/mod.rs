@@ -9,8 +9,8 @@
 //!   opens roots through the registry contains the kernels of every listed model.
 //! - A [`Model`] is a root of any kind: it moves between memories and takes updates of its weights,
 //!   and each kind adds `new` and the calls it serves.
-//! - [`Parameters`] are a root's, wherever they lie; they move between memories and refuse writes
-//!   to shared or torn ones. [`Options`] is what every root takes when it opens.
+//! - [`Parameters`] are a root's [`Weights`], wherever they lie; they move between memories and refuse
+//!   writes to shared or torn ones. [`Options`] is what every root takes when it opens.
 //! - [`Metadata`] is what a call reads beside its input: a root packs it on the host without the
 //!   device, so a framework prepares a call while the one before it runs.
 
@@ -20,11 +20,13 @@ pub mod encoder;
 mod metadata;
 mod model;
 mod parameters;
+mod updates;
 
 pub use metadata::Metadata;
 pub(crate) use metadata::viewed;
 pub use model::Model;
-pub(crate) use parameters::Parameters;
+pub(crate) use parameters::{Parameters, Scoped, Update, Weights};
+pub use updates::HostTensors;
 
 use crate::Error;
 use furiosa_opt_kernels::Module;

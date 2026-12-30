@@ -9,19 +9,14 @@ mod audio;
 mod components;
 mod condition;
 mod denoiser;
-mod joint;
-mod layout;
-pub(crate) mod model;
+mod model;
 mod packing;
 mod parameters;
-mod positions;
-mod prepared;
 mod request;
 mod text;
 pub(crate) mod video;
 
-pub(crate) use model::Model;
-pub(crate) use parameters::HostParameters;
+pub(crate) use model::Placed;
 pub(crate) use request::{Prompt, Request};
 
 /// Joined text, audio and video rows of one chip.

@@ -21,11 +21,10 @@ use super::cache::Cache;
 use super::metadata::{Metadata, Packed};
 use super::{Kind, Limits, Sequence};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Delta, Load, Quantization, Staged, Stored, Transfer};
-use crate::models::{Parameters, viewed};
+use crate::checkpoint::{Checkpoint, Quantization};
+use crate::models::{Parameters, Scoped, Update, viewed};
 use crate::registry::erased::{Arguments, Erased, Model};
 use crate::tensor::{Dtype, Rows, Tensor, copy_buffers, host};
-use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::any::Any;
 use std::sync::Arc;
@@ -113,10 +112,7 @@ impl Calls {
     /// The calls of a decoder launched as `L`, each launch run by `Kernel`.
     pub(crate) const fn new<L: Launches<Kernel> + 'static, Kernel>() -> Self
     where
-        Kernel: Transfer<In<Dram> = Kernel> + Send + Sync + 'static,
-        Kernel::In<Stored>: Load,
-        Kernel::In<Delta>: Load,
-        Kernel::In<Staged>: Send + Sync + 'static,
+        Kernel: Update<Opening = Scoped> + Send + Sync + 'static,
     {
         Self {
             kind: L::KIND,
@@ -131,7 +127,10 @@ impl Calls {
             constants: L::constants,
             open: |checkpoint, scope, quantization| {
                 Box::new(Model {
-                    parameters: Parameters::<Kernel>::new(checkpoint, scope, quantization),
+                    parameters: Parameters::<Kernel>::new(
+                        checkpoint,
+                        Scoped::new(scope, quantization),
+                    ),
                     forward: L::forward,
                 })
             },

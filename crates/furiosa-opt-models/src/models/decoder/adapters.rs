@@ -12,8 +12,8 @@
 
 use super::metadata::words;
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Load, Loader, Quantization, Staged, Stored, Transfer};
-use crate::models::{Parameters, viewed};
+use crate::checkpoint::{Checkpoint, Load, Loader, Staged, Stored, Transfer, tree};
+use crate::models::{Parameters, Weights, viewed};
 use crate::tensor::{Dtype, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -205,15 +205,41 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
 /// The prefix of an adapter's layers in a PEFT checkpoint.
 const LAYERS: &str = "base_model.model.model.layers";
 
-/// An adapter's layers under `scope`, its terms scaled; every key PEFT saves outside them is
-/// refused.
-fn load<T: Load>(
-    checkpoint: &Checkpoint,
-    scope: &'static str,
-    _: Option<Quantization>,
-) -> Result<T, Error> {
-    let source = scaled(checkpoint)?;
-    Loader::new(source.view()).strict(|l| l.field("layers", scope, T::load))
+/// An adapter's tree on a device, whose terms a load scales as the adapter's config says.
+struct Terms<T>(T);
+
+impl<T: Transfer<In<Stored>: Load>> Terms<T> {
+    /// The scaled layers `checkpoint` stores; every key PEFT saves outside them is refused.
+    fn stored(checkpoint: &Checkpoint) -> Result<T::In<Stored>, Error> {
+        let source = scaled(checkpoint)?;
+        Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, Load::load))
+    }
+}
+
+impl<T> Weights for Terms<T>
+where
+    T: Transfer<In<Dram> = T>,
+    T::In<Stored>: Load,
+    T::In<Staged>: Send + Sync + 'static,
+{
+    type Opening = ();
+    type Staged = T::In<Staged>;
+
+    fn stage(checkpoint: &Checkpoint, (): &()) -> Result<Self::Staged, Error> {
+        tree::stage::<T>(&Self::stored(checkpoint)?)
+    }
+
+    fn load(checkpoint: &Checkpoint, (): &(), device: &mut Device) -> Result<Self, Error> {
+        tree::load::<T>(&Self::stored(checkpoint)?, device).map(Self)
+    }
+
+    fn upload(staged: &Self::Staged, (): &(), device: &mut Device) -> Result<Self, Error> {
+        tree::upload::<T>(staged, device).map(Self)
+    }
+
+    fn download(&self, device: &mut Device) -> Result<Self::Staged, Error> {
+        tree::download::<T>(&self.0, device)
+    }
 }
 
 /// An adapter tree in whichever memory it is in, its type erased.
@@ -227,7 +253,7 @@ trait ErasedAdapter: Send + Sync {
     fn tree(&self) -> Result<&(dyn Any + Send + Sync), Error>;
 }
 
-impl<T> ErasedAdapter for Parameters<T>
+impl<T> ErasedAdapter for Parameters<Terms<T>>
 where
     T: Transfer<In<Dram> = T> + Send + Sync + 'static,
     T::In<Stored>: Load,
@@ -242,7 +268,8 @@ where
     }
 
     fn tree(&self) -> Result<&(dyn Any + Send + Sync), Error> {
-        self.loaded().map(|tree| tree as &(dyn Any + Send + Sync))
+        self.loaded()
+            .map(|terms| &terms.0 as &(dyn Any + Send + Sync))
     }
 }
 
@@ -288,11 +315,7 @@ impl Adapter<host::Storage> {
     {
         let _ = LoraConfig::try_from(checkpoint)?;
         Ok(Self {
-            backing: Arc::new(Parameters::<T>::read_by(
-                checkpoint.clone(),
-                LAYERS,
-                load::<T::In<Stored>>,
-            )),
+            backing: Arc::new(Parameters::<Terms<T>>::new(checkpoint.clone(), ())),
             _memory: PhantomData,
         })
     }
@@ -334,7 +357,7 @@ impl Adapter<device::Dram> {
         T::In<Staged>: Send + Sync + 'static,
     {
         Self {
-            backing: Arc::new(Parameters::placed(tree)),
+            backing: Arc::new(Parameters::placed(Terms(tree), ())),
             _memory: PhantomData,
         }
     }
@@ -352,7 +375,7 @@ impl Adapter<device::Dram> {
         self.backing
             .tree()?
             .downcast_ref::<A>()
-            .ok_or_else(|| Error::InvalidInput("an adapter was loaded for another model".into()))
+            .ok_or_else(|| Error::invalid("an adapter was loaded for another model"))
     }
 }
 

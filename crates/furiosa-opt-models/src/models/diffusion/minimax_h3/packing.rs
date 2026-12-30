@@ -5,6 +5,9 @@
 //! runtime work stride. This descriptor specifies addresses, not a kernel or exchange dispatch.
 //! Padding has no semantic position. Consumers must initialize computed padding before reading it.
 
+pub(super) mod layout;
+pub(super) mod positions;
+
 use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::RowLayout;
 pub(super) use furiosa_opt_kernels::models::diffusion::minimax_h3::geometry::{
@@ -366,12 +369,12 @@ fn media_tokens() -> usize {
 
 fn add(left: usize, right: usize, field: &str) -> Result<usize, Error> {
     left.checked_add(right)
-        .ok_or_else(|| Error::InvalidInput(format!("{field}: row arithmetic overflows usize")))
+        .ok_or_else(|| Error::invalid(format!("{field}: overflows usize")))
 }
 
 fn multiply(left: usize, right: usize, field: &str) -> Result<usize, Error> {
     left.checked_mul(right)
-        .ok_or_else(|| Error::InvalidInput(format!("{field}: row arithmetic overflows usize")))
+        .ok_or_else(|| Error::invalid(format!("{field}: overflows usize")))
 }
 
 fn round_up(rows: usize, alignment: usize, field: &str) -> Result<usize, Error> {
