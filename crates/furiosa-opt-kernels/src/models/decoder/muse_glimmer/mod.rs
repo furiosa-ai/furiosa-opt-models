@@ -24,6 +24,7 @@ use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::transformer::SandwichNorm;
 use crate::modules::{attention, language};
+use crate::primitives::hardware::layout::Sixteen;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;
@@ -290,7 +291,7 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for ForCausalLM {
 #[derive(DeviceSend)]
 pub struct Input {
     pub rows: rows::Input<Rotation<Head, Chip, Batch>, SlidingWindows, FullWindows, Batch>,
-    pub longest: [HbmTensor<i32, Chip, m![Batch / 16]>; 2],
+    pub longest: [HbmTensor<i32, Chip, m![Batch / Sixteen]>; 2],
 }
 
 /// The sliding layers' caches and the full ones', each in layer order.

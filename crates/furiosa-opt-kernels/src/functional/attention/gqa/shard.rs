@@ -120,6 +120,14 @@ pub(crate) trait Partition: Sized {
             let (partial, lse) = window(device, at + 1);
             (carry, running) = Self::fold(device, &carry, &running, &partial, &lse);
         }
+        Self::joined(device, (carry, running))
+    }
+
+    /// The heads of windows folded into one, over all their shards.
+    fn joined(
+        device: &mut Device,
+        (carry, running): (Partial<Self>, Local<Self>),
+    ) -> Attended<Self> {
         // Each of a head's shard slices adds its part of the epsilon, so it is added once.
         merge::<
             Self::Key,
@@ -150,8 +158,9 @@ pub(crate) trait Partition: Sized {
         partial: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, P>,
         lse: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
     ) {
+        let key = keys::<Self, Count, _>(device, key);
         let logits: Slots<Self, Count> =
-            qk_logits::<Self, Count, bf16, _, _, _>(device, query, key, bias);
+            qk_logits::<Self, Count, bf16, _, _>(device, query, &key, bias);
         // Shard-local softmax avoids broadcasting scores and three inter-slice reductions.
         // Its sum returns as a register operand for normalizing the shard's weighted values.
         type WideKeys<G, Count> = Packets<
@@ -207,7 +216,9 @@ pub(crate) trait Partition: Sized {
             ),
             (sum.view(), &max, lse),
         );
-        weighted_sum::<Self, Count, _, _>(device, &weight, &total, value, partial);
+        let value = by_channel::<Self, Count, _>(device, value);
+        let value = values::<Self, Count>(device, &value);
+        weighted_sum::<Self, Count, _>(device, &weight, &total, &value, partial);
     }
 
     fn attend_precise<Count: M, Q: M, K: M, B: M, P: M, L: M>(
@@ -219,8 +230,11 @@ pub(crate) trait Partition: Sized {
         partial: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, P>,
         lse: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
     ) {
+        // Both reads of the window come first, so the next may land in its place under the rest.
+        let key = keys::<Self, Count, _>(device, key);
+        let value = by_channel::<Self, Count, _>(device, value);
         let logits: Slots<Self, Count, f32> =
-            qk_logits::<Self, Count, f32, _, _, _>(device, query, key, bias);
+            qk_logits::<Self, Count, f32, _, _>(device, query, &key, bias);
         type NarrowKeys<G, Count> = Packets<
             m![
                 { Count },
@@ -294,8 +308,9 @@ pub(crate) trait Partition: Sized {
         );
         let mut a = Partial::<Self, Count>::new();
         let mut b = Partial::<Self, Count>::new();
-        weighted_sum::<Self, Count, _, _>(device, &high, &total, value.clone(), a.view_mut());
-        weighted_sum::<Self, Count, _, _>(device, &low, &total, value, b.view_mut());
+        let value = values::<Self, Count>(device, &value);
+        weighted_sum::<Self, Count, _>(device, &high, &total, &value, a.view_mut());
+        weighted_sum::<Self, Count, _>(device, &low, &total, &value, b.view_mut());
         zip_with(
             device,
             ZipWith::<
@@ -414,17 +429,52 @@ pub(crate) trait Partition: Sized {
 const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
-fn qk_logits<
-    G: Partition,
-    Count: M,
-    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Q: M,
-    K: M,
-    B: M,
->(
+/// A shard's keys in registers, eight a lane group.
+type Keys<G, Count> = TrfTensor<
+    bf16,
+    Chip<G>,
+    <G as Partition>::Cluster,
+    <G as Partition>::Slices,
+    m![{ <G as Partition>::Keys } % 8],
+    m![{ Count }, { <G as Partition>::Keys } / 8, {
+        <G as Partition>::Head
+    }],
+>;
+
+/// A shard's values, each channel over every key.
+type ByChannel<G, Count> = DmTensor<
+    bf16,
+    Chip<G>,
+    <G as Partition>::Cluster,
+    <G as Partition>::Slices,
+    m![{ Count }, { <G as Partition>::Head }, {
+        <G as Partition>::Keys
+    }],
+>;
+
+/// [`ByChannel`] in registers, eight channels a lane group.
+type Values<G, Count> = TrfTensor<
+    bf16,
+    Chip<G>,
+    <G as Partition>::Cluster,
+    <G as Partition>::Slices,
+    m![{ <G as Partition>::Head } % 8],
+    m![{ Count }, { <G as Partition>::Head } / 8, {
+        <G as Partition>::Keys
+    }],
+>;
+
+fn keys<G: Partition, Count: M, K: M>(
+    device: &mut Device,
+    chunk: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, K>,
+) -> Keys<G, Count> {
+    contramap::<Keys<G, Count>, { Transport::Direct(Tu::Sub) }, (), _>(device, chunk)
+}
+
+fn qk_logits<G: Partition, Count: M, Out: CommitScalar<Lane = f32> + FetchCast<f32>, Q: M, B: M>(
     device: &mut Device,
     query: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, Q>,
-    chunk: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, K>,
+    key: &Keys<G, Count>,
     bias: DmTensorView<'_, f32, Chip<G>, G::Cluster, G::Slices, B>,
 ) -> Slots<G, Count, Out> {
     type BiasOrder<G, Count> = Packets<
@@ -455,16 +505,6 @@ fn qk_logits<
         }),
         bias,
     );
-    let key: TrfTensor<
-        bf16,
-        Chip<G>,
-        G::Cluster,
-        G::Slices,
-        m![{ G::Keys } % 8],
-        m![{ Count }, { G::Keys } / 8, { G::Head }],
-    > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-        device, chunk,
-    );
     contract(
         device,
         Contract::<
@@ -487,44 +527,57 @@ fn qk_logits<
                 .widen()
                 .plus(&bias)
         }),
-        (query, &key, ()),
+        (query, key, ()),
     )
 }
 
-fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
+fn by_channel<G: Partition, Count: M, K: M>(
     device: &mut Device,
-    weight: &Slots<G, Count>,
-    total: &Statistics<G, Count>,
     chunk: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, K>,
-    output: DmTensorViewMut<'_, f32, Chip<G>, G::Cluster, G::Slices, P>,
-) {
-    let value: DmTensor<
-        bf16,
-        Chip<G>,
-        G::Cluster,
-        G::Slices,
-        m![{ Count }, { G::Head }, { G::Keys }],
-    > = contramap::<
-        DmTensor<_, _, _, _, _>,
+) -> ByChannel<G, Count> {
+    // Four channel groups of the same keys in turn: the rows of consecutive keys start in one bank,
+    // and 64 reads of one bank in a row would hold the pass behind every transfer in flight.
+    contramap::<
+        ByChannel<G, Count>,
         { Transport::Te(Tu::Main) },
         Transposed<
-            Packets<m![{ Count }, { G::Head } / 8, { G::Keys }], m![{ G::Head } % 8 # 16]>,
-            m![{ Count }, { G::Head } / 8, { G::Keys } / 4, { G::Head } % 8],
+            Packets<
+                m![
+                    { Count },
+                    { G::Head } / 32,
+                    { G::Keys } / 4,
+                    { G::Head } % 32 / 8,
+                    { G::Keys } % 4
+                ],
+                m![{ G::Head } % 8 # 16],
+            >,
+            m![
+                { Count },
+                { G::Head } / 32,
+                { G::Keys } / 4,
+                { G::Head } % 32 / 8,
+                { G::Head } % 8
+            ],
             m![{ G::Keys } % 4],
         >,
         _,
-    >(device, chunk);
-    let value: TrfTensor<
-        bf16,
-        Chip<G>,
-        G::Cluster,
-        G::Slices,
-        m![{ G::Head } % 8],
-        m![{ Count }, { G::Head } / 8, { G::Keys }],
-    > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-        device,
-        value.view(),
-    );
+    >(device, chunk)
+}
+
+fn values<G: Partition, Count: M>(
+    device: &mut Device,
+    value: &ByChannel<G, Count>,
+) -> Values<G, Count> {
+    contramap::<Values<G, Count>, { Transport::Direct(Tu::Sub) }, (), _>(device, value.view())
+}
+
+fn weighted_sum<G: Partition, Count: M, P: M>(
+    device: &mut Device,
+    weight: &Slots<G, Count>,
+    total: &Statistics<G, Count>,
+    value: &Values<G, Count>,
+    output: DmTensorViewMut<'_, f32, Chip<G>, G::Cluster, G::Slices, P>,
+) {
     contract(
         device,
         Contract::<
@@ -542,7 +595,7 @@ fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
         >::then(LaneMode::Interleaved, |x| {
             x.plain().narrow().div(total).widen()
         }),
-        (weight.view(), &value, output),
+        (weight.view(), value, output),
     );
 }
 

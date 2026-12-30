@@ -16,7 +16,7 @@ use super::{
     Scalar, ScaledQueryNorm, Tokens,
 };
 use crate::functional::attention::geometry::{self, QueryGroups, QueryWidth};
-use crate::functional::attention::gqa::tile::{self, History, Pass};
+use crate::functional::attention::gqa::tile::{self, History};
 use crate::functional::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
 use crate::functional::normalization::{self, Centered, Gain};
 use crate::functional::rotary::Rotation;
@@ -28,7 +28,7 @@ use crate::modules::attention::Projection;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Backbone, Normalized, Readout};
 use crate::modules::normalization::Rms;
-use crate::primitives::hardware::layout::Eight;
+use crate::primitives::hardware::layout::{Eight, Sixteen as Pass};
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
@@ -135,8 +135,8 @@ struct HeadWeights {
 /// What the passes of a group's layers read of their caches.
 fn history<'i, Windows: AxisName>(
     reads: &'i Reads<Windows, Batch>,
-    longest: &'i HbmTensor<i32, Chip, m![Batch / 16]>,
-) -> History<'i, Batch, Windows> {
+    longest: &'i HbmTensor<i32, Chip, m![Batch / Pass]>,
+) -> History<'i, Batch, Pass, Windows> {
     History {
         blocks: &reads.blocks,
         lengths: &reads.lengths,
@@ -168,7 +168,7 @@ fn layer<Position, Windows: AxisName>(
     (layer, heads): (&Layer<Position>, HeadWeights),
     hidden: Spread<Hidden>,
     rotation: Option<&Rotation<Head, Chip, Batch>>,
-    (reads, history): &(&Reads<Windows, Batch>, History<'_, Batch, Windows>),
+    (reads, history): &(&Reads<Windows, Batch>, History<'_, Batch, Pass, Windows>),
     cache: &mut Blocks<KvHeads, Head>,
 ) -> (Spread<Hidden>, Projected<Intermediate, Hidden, Batch>) {
     let GatedAttention {
@@ -211,7 +211,7 @@ fn layer<Position, Windows: AxisName>(
         projection::land(device, factors.1),
     );
     let mut attend = |device: &mut Device, pass: usize, landed| {
-        let attended = tile::attend::<_, _, _, _, _, { geometry::scale(Head::SIZE) }>(
+        let attended = tile::attend::<_, _, _, _, _, _, { geometry::scale(Head::SIZE) }>(
             device, pass, landed, cache, history,
         );
         gate_heads(device, pass, &attended, &gate, &mut gated);
@@ -448,11 +448,11 @@ fn write(
 fn gate_heads(
     device: &mut Device,
     pass: usize,
-    heads: &tile::Heads<Batch, KvHeads, Groups, Head>,
+    heads: &tile::Heads<Batch, Pass, KvHeads, Groups, Head>,
     gate: &Rows<Width>,
     gated: &mut Rows<Width>,
 ) {
-    type Attended = tile::Heads<Batch, KvHeads, Groups, Head>;
+    type Attended = tile::Heads<Batch, Pass, KvHeads, Groups, Head>;
     // SAFETY: a row's features are its heads' in order.
     let gate = unsafe {
         gate.view()

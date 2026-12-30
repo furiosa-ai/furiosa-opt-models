@@ -1,108 +1,184 @@
-//! Attention of sixteen rows in one pass, each over its own paged history.
+//! Attention of `P` rows in one pass, each over its own paged history.
 //!
-//! - A row of fewer than sixteen KV heads leaves copies on most slices when it attends alone; here
-//!   those slices and the second cluster hold other rows, so a pass costs what one row does.
+//! - A row that attends alone leaves copies on the slices its KV heads do not fill; here those slices
+//!   and the second cluster hold other rows, so a pass costs about what one row does.
+//! - A KV head's window splits over the slices the rows of a pass leave it.
 //! - The rows of a pass read their windows together: a row whose history ends before the longest
 //!   gathers nothing in the later ones, and its mask leaves them no share.
 
-use super::{Cache, partition, shard};
+use super::{Cache, shard};
 use crate::functional::attention::table::BlockIndex;
-use crate::primitives::hardware::layout::Sixteen;
+use crate::primitives::hardware::engine::SLICES;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue};
+use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
-/// The rows of a pass.
-pub(crate) type Pass = Sixteen;
+/// The keys of a window that one slice holds: a pass of `P` rows of `KvHeads` heads fills the slices.
+#[derive(Clone, Debug)]
+pub(crate) struct Held<P, KvHeads>(PhantomData<(P, KvHeads)>);
 
-type Cluster<R> = m![R % 16 / 8];
-type Shards<R, Heads> = m![Heads, R % 8, Cache / 32];
-type Merged<R, Heads> = m![Heads, R % 8, 1 # 16];
+impl<P: AxisName, KvHeads: AxisName> AxisName for Held<P, KvHeads> {
+    const NAME: Ident = Ident::new("Held");
+    const SIZE: usize = {
+        let shards = Parts::<P, KvHeads>::SIZE;
+        assert!((Cache::SIZE / Block::SIZE).is_multiple_of(shards));
+        Cache::SIZE / shards
+    };
+}
+
+/// The cache blocks of [`Held`].
+#[derive(Clone, Debug)]
+pub(crate) struct HeldBlocks<P, KvHeads>(PhantomData<(P, KvHeads)>);
+
+impl<P: AxisName, KvHeads: AxisName> AxisName for HeldBlocks<P, KvHeads> {
+    const NAME: Ident = Ident::new("HeldBlocks");
+    const SIZE: usize = Held::<P, KvHeads>::SIZE / Block::SIZE;
+}
+
+/// The slices a KV head's window spreads over.
+#[derive(Clone, Debug)]
+pub(crate) struct Parts<P, KvHeads>(PhantomData<(P, KvHeads)>);
+
+impl<P: AxisName, KvHeads: AxisName> AxisName for Parts<P, KvHeads> {
+    const NAME: Ident = Ident::new("Parts");
+    const SIZE: usize = {
+        let heads = P::SIZE / 2 * KvHeads::SIZE;
+        assert!(P::SIZE.is_multiple_of(2) && SLICES.is_multiple_of(heads));
+        SLICES / heads
+    };
+}
+
+type Cluster<R, P> = m![R % P / (P / 2)];
+type Own<P, KvHeads> = m![Cache % ({ Symbol<Held<P, KvHeads>> })];
+type Shards<R, P, KvHeads> = m![KvHeads, R % (P / 2), Cache / ({ Symbol<Held<P, KvHeads>> })];
+type Copies<R, P, KvHeads> = m![KvHeads, R % (P / 2), { Symbol<Parts<P, KvHeads>> }];
+type Merged<R, P, KvHeads> = m![KvHeads, R % (P / 2), 1 # ({ Symbol<Parts<P, KvHeads>> })];
 
 /// What a pass reads of a layer's cache: byte offsets of blocks and how many each window reads, the
 /// additive mask of each token, and the most windows after its first that a row of each pass has.
-pub(crate) struct History<'a, R: AxisName, Windows: AxisName> {
+pub(crate) struct History<'a, R: AxisName, P: AxisName, Windows: AxisName> {
     pub(crate) blocks: &'a HbmTensor<i32, Chip, m![R, Windows, BlockIndex]>,
     pub(crate) lengths: &'a HbmTensor<i32, Chip, m![R, Windows]>,
     pub(crate) bias: &'a HbmTensor<f32, Chip, m![R, Windows, Cache]>,
-    pub(crate) longest: &'a HbmTensor<i32, Chip, m![R / 16]>,
+    pub(crate) longest: &'a HbmTensor<i32, Chip, m![R / P]>,
 }
 
 /// A pass's heads, a slice a row and a KV head: the query heads of each, whole.
-pub(crate) type Heads<R, KvHeads, Groups, Head> =
-    DmTensor<bf16, Chip, Cluster<R>, Merged<R, KvHeads>, m![1, Groups, Head]>;
+pub(crate) type Heads<R, P, KvHeads, Groups, Head> =
+    DmTensor<bf16, Chip, Cluster<R, P>, Merged<R, P, KvHeads>, m![1, Groups, Head]>;
 
-type Shard<R, KvHeads, Groups, Head, const SCALE: usize> = partition::Shards<
-    Chip,
-    Cluster<R>,
-    Shards<R, KvHeads>,
-    m![KvHeads, R % 8, 16],
-    Merged<R, KvHeads>,
-    m![1],
-    m![Groups],
-    m![Head],
-    m![Cache % 32],
-    Cache,
-    16,
-    SCALE,
->;
+/// The geometry of a pass, its scores multiplied by the FP32 of bits `SCALE`.
+struct Shard<R, P, KvHeads, Groups, Head, const SCALE: usize>(
+    PhantomData<(R, P, KvHeads, Groups, Head)>,
+);
+
+impl<
+    R: AxisName,
+    P: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+> shard::Partition for Shard<R, P, KvHeads, Groups, Head, SCALE>
+{
+    type Chip = Chip;
+    type Cluster = Cluster<R, P>;
+    type Slices = Shards<R, P, KvHeads>;
+    type Agreed = Copies<R, P, KvHeads>;
+    type Merged = Merged<R, P, KvHeads>;
+    type Rows = m![1];
+    type Groups = m![Groups];
+    type Head = m![Head];
+    type Keys = Own<P, KvHeads>;
+    type Key = Cache;
+
+    const SHARDS: usize = Parts::<P, KvHeads>::SIZE;
+    const DIVISOR: f32 = super::partition::divisor(SCALE);
+}
 
 /// The queries of a pass, a copy for each shard.
-type Query<R, KvHeads, Groups, Head> =
-    DmTensor<bf16, Chip, Cluster<R>, Shards<R, KvHeads>, m![1, Groups, Head]>;
+type Query<R, P, KvHeads, Groups, Head> =
+    DmTensor<bf16, Chip, Cluster<R, P>, Shards<R, P, KvHeads>, m![1, Groups, Head]>;
 
 /// One window of a pass: the keys and values of each row's blocks, and their mask.
-struct Window<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName> {
-    tokens: DmTensor<bf16, Chip, Cluster<R>, Shards<R, KvHeads>, m![1, KeyValue, Cache % 32, Head]>,
-    bias: DmTensor<f32, Chip, Cluster<R>, Shards<R, KvHeads>, m![1, Groups, Cache % 32]>,
+struct Window<R: AxisName, P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName> {
+    tokens: DmTensor<
+        bf16,
+        Chip,
+        Cluster<R, P>,
+        Shards<R, P, KvHeads>,
+        m![1, KeyValue, { Own<P, KvHeads> }, Head],
+    >,
+    bias: DmTensor<
+        f32,
+        Chip,
+        Cluster<R, P>,
+        Shards<R, P, KvHeads>,
+        m![1, Groups, { Own<P, KvHeads> }],
+    >,
 }
 
 /// What a pass attends first, issued before the work that may run beside its transfers.
-pub(crate) struct Landed<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName> {
-    query: Query<R, KvHeads, Groups, Head>,
+pub(crate) struct Landed<
+    R: AxisName,
+    P: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+> {
+    query: Query<R, P, KvHeads, Groups, Head>,
     rest: usize,
-    first: Window<R, KvHeads, Groups, Head>,
+    first: Window<R, P, KvHeads, Groups, Head>,
 }
 
-type At<R> = m![R / 16 = 1 # (R / 16)];
+type At<R, P> = m![R / P = 1 # (R / P)];
 
 /// What each shard's keys give: its part of the values, and the log-sum-exp that weighs it.
-type Part<R, KvHeads, Groups, Head, const SCALE: usize> = (
-    shard::Partial<Shard<R, KvHeads, Groups, Head, SCALE>>,
-    shard::Local<Shard<R, KvHeads, Groups, Head, SCALE>>,
+type Part<R, P, KvHeads, Groups, Head, const SCALE: usize> = (
+    shard::Partial<Shard<R, P, KvHeads, Groups, Head, SCALE>>,
+    shard::Local<Shard<R, P, KvHeads, Groups, Head, SCALE>>,
 );
 
 #[inline]
-fn window<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Windows: AxisName>(
+fn window<
+    R: AxisName,
+    P: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+>(
     device: &mut Device,
     (pass, at): (usize, usize),
     cache: &Blocks<KvHeads, Head>,
-    history: &History<'_, R, Windows>,
-) -> Window<R, KvHeads, Groups, Head> {
-    let mut blocks: HbmTensor<i32, Chip, m![R % 16, BlockIndex]> = HbmTensor::new();
+    history: &History<'_, R, P, Windows>,
+) -> Window<R, P, KvHeads, Groups, Head> {
+    let mut blocks: HbmTensor<i32, Chip, m![R % P, BlockIndex]> = HbmTensor::new();
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
             history
                 .blocks
                 .view()
-                .tile::<m![R / 16], 1, m![{ At<R> }, R % 16, Windows, BlockIndex]>(pass)
+                .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, Windows, BlockIndex]>(pass)
                 .tile::<m![Windows], 1, m![
-                    { At<R> }, R % 16, Windows = 1 # Windows, BlockIndex
+                    { At<R, P> }, R % P, Windows = 1 # Windows, BlockIndex
                 ]>(at),
             blocks.view_mut(),
         ),
     );
-    let mut lengths: HbmTensor<i32, Chip, m![R % 16]> = HbmTensor::new();
+    let mut lengths: HbmTensor<i32, Chip, m![R % P]> = HbmTensor::new();
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
             history
                 .lengths
                 .view()
-                .tile::<m![R / 16], 1, m![{ At<R> }, R % 16, Windows]>(pass)
-                .tile::<m![Windows], 1, m![{ At<R> }, R % 16, Windows = 1 # Windows]>(at),
+                .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, Windows]>(pass)
+                .tile::<m![Windows], 1, m![{ At<R, P> }, R % P, Windows = 1 # Windows]>(at),
             lengths.view_mut(),
         ),
     );
@@ -110,9 +186,9 @@ fn window<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Wind
         DmTensor<
             bf16,
             Chip,
-            Cluster<R>,
-            m![KvHeads, R % 8, BlockIndex / 2],
-            m![1, KeyValue, BlockIndex % 2, Block, Head],
+            Cluster<R, P>,
+            m![KvHeads, R % (P / 2), BlockIndex / ({ Symbol<HeldBlocks<P, KvHeads>> })],
+            m![1, KeyValue, BlockIndex % ({ Symbol<HeldBlocks<P, KvHeads>> }), Block, Head],
         >,
         (),
         _,
@@ -126,16 +202,22 @@ fn window<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Wind
             Lengths::<m![BlockIndex], _, true>::new(&lengths, 0),
         ),
     );
-    // SAFETY: two consecutive blocks fill each shard's 32 token slots.
+    // SAFETY: consecutive blocks fill each shard's token slots.
     let tokens: DmTensor<
         bf16,
         Chip,
-        Cluster<R>,
-        Shards<R, KvHeads>,
-        m![1, KeyValue, Cache % 32, Head],
+        Cluster<R, P>,
+        Shards<R, P, KvHeads>,
+        m![1, KeyValue, { Own<P, KvHeads> }, Head],
     > = unsafe { tokens.reshape() };
     let bias = contramap::<
-        DmTensor<f32, Chip, Cluster<R>, Shards<R, KvHeads>, m![1, Groups, Cache % 32]>,
+        DmTensor<
+            f32,
+            Chip,
+            Cluster<R, P>,
+            Shards<R, P, KvHeads>,
+            m![1, Groups, { Own<P, KvHeads> }],
+        >,
         { Transport::Tdma },
         (),
         _,
@@ -144,16 +226,57 @@ fn window<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Wind
         history
             .bias
             .view()
-            .tile::<m![R / 16], 1, m![{ At<R> }, R % 16, Windows, Cache]>(pass)
-            .tile::<m![Windows], 1, m![{ At<R> }, R % 16, Windows = 1 # Windows, Cache]>(at),
+            .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, Windows, Cache]>(pass)
+            .tile::<m![Windows], 1, m![{ At<R, P> }, R % P, Windows = 1 # Windows, Cache]>(at),
     );
     Window { tokens, bias }
+}
+
+/// The most windows after its first that a row of pass `pass` attends.
+#[inline]
+fn rest<R: AxisName, P: AxisName, Windows: AxisName>(
+    device: &mut Device,
+    pass: usize,
+    history: &History<'_, R, P, Windows>,
+) -> usize {
+    let mut longest: HbmTensor<i32, Chip, m![1]> = HbmTensor::new();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            history.longest.view().tile::<m![R / P], 1, At<R, P>>(pass),
+            longest.view_mut(),
+        ),
+    );
+    longest.extent::<m![Windows]>()
+}
+
+/// The queries of pass `pass`, a copy for each shard.
+#[inline]
+fn ask<R: AxisName, P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
+    device: &mut Device,
+    pass: usize,
+    queries: &HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]>,
+) -> Query<R, P, KvHeads, Groups, Head> {
+    let query = contramap::<
+        DmTensor<bf16, Chip, Cluster<R, P>, Copies<R, P, KvHeads>, m![1, Groups, Head]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(
+        device,
+        queries
+            .view()
+            .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, KvHeads, Groups, Head]>(pass),
+    );
+    // SAFETY: the copies become the shards that read the same query.
+    unsafe { query.reshape() }
 }
 
 /// Issues the queries and the first window of pass `pass`.
 #[inline]
 pub(crate) fn land<
     R: AxisName,
+    P: AxisName,
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
@@ -163,40 +286,12 @@ pub(crate) fn land<
     pass: usize,
     queries: &HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]>,
     cache: &Blocks<KvHeads, Head>,
-    history: &History<'_, R, Windows>,
-) -> Landed<R, KvHeads, Groups, Head> {
-    const {
-        assert!(
-            KvHeads::SIZE == 2,
-            "sixteen shards of eight rows fill a cluster"
-        )
-    };
-    let mut longest: HbmTensor<i32, Chip, m![1]> = HbmTensor::new();
-    contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            history.longest.view().tile::<m![R / 16], 1, At<R>>(pass),
-            longest.view_mut(),
-        ),
-    );
-    let query = contramap::<
-        DmTensor<bf16, Chip, Cluster<R>, m![KvHeads, R % 8, 16], m![1, Groups, Head]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(
-        device,
-        queries
-            .view()
-            .tile::<m![R / 16], 1, m![{ At<R> }, R % 16, KvHeads, Groups, Head]>(pass),
-    );
+    history: &History<'_, R, P, Windows>,
+) -> Landed<R, P, KvHeads, Groups, Head> {
+    let query = ask::<R, P, KvHeads, Groups, Head>(device, pass, queries);
+    let rest = rest(device, pass, history);
     let first = window(&mut *device, (pass, 0), cache, history);
-    Landed {
-        // SAFETY: the copies become the shards that read the same query.
-        query: unsafe { query.reshape() },
-        rest: longest.extent::<m![Windows]>(),
-        first,
-    }
+    Landed { query, rest, first }
 }
 
 /// The rows of pass `pass` attended over their histories, scores multiplied by the FP32 of bits
@@ -204,6 +299,7 @@ pub(crate) fn land<
 #[inline]
 pub(crate) fn attend<
     R: AxisName,
+    P: AxisName,
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
@@ -212,35 +308,113 @@ pub(crate) fn attend<
 >(
     device: &mut Device,
     pass: usize,
-    Landed { query, rest, first }: Landed<R, KvHeads, Groups, Head>,
+    Landed { query, rest, first }: Landed<R, P, KvHeads, Groups, Head>,
     cache: &Blocks<KvHeads, Head>,
-    history: &History<'_, R, Windows>,
-) -> Heads<R, KvHeads, Groups, Head> {
-    let first = weigh::<R, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &first);
-    <Shard<R, KvHeads, Groups, Head, SCALE> as shard::Partition>::folded(
+    history: &History<'_, R, P, Windows>,
+) -> Heads<R, P, KvHeads, Groups, Head> {
+    let first = weigh::<R, P, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &first);
+    <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::folded(
         device,
         first,
         rest,
         |device, at| {
             let window = window(&mut *device, (pass, at), cache, history);
-            weigh::<R, KvHeads, Groups, Head, SCALE>(device, &query, &window)
+            weigh::<R, P, KvHeads, Groups, Head, SCALE>(device, &query, &window)
         },
     )
 }
 
+/// The live rows attended over their histories, a pass after another, scores multiplied by the FP32
+/// of bits `SCALE`: each window issues before the one before it is weighed, a pass's first under the
+/// last of the pass before.
 #[inline]
-fn weigh<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>(
+pub(crate) fn attend_rows<
+    R: AxisName,
+    P: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    const SCALE: usize,
+>(
     device: &mut Device,
-    query: &Query<R, KvHeads, Groups, Head>,
-    Window { tokens, bias }: &Window<R, KvHeads, Groups, Head>,
-) -> Part<R, KvHeads, Groups, Head, SCALE> {
+    live: Live<(), R>,
+    queries: &HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]>,
+    cache: &Blocks<KvHeads, Head>,
+    history: &History<'_, R, P, Windows>,
+) -> HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]> {
+    let mut attended = HbmTensor::new();
+    let passes = live.count::<P>();
+    let mut query = ask::<R, P, KvHeads, Groups, Head>(device, 0, queries);
+    let mut first = window::<R, P, KvHeads, Groups, Head, Windows>(device, (0, 0), cache, history);
+    for pass in 0..passes {
+        let rest = self::rest(&mut *device, pass, history);
+        // After the last pass comes its own last window, which holds blocks only where the table is
+        // full: a row of a later pass may name no block.
+        let after = (pass + 1).min(passes - 1);
+        let empty = (1 + pass - after) * const { Windows::SIZE - 1 };
+        let following = |device: &mut Device, at: usize| {
+            let beyond = at + 1 - (at + 1).min(rest);
+            let (pass, at) = (
+                pass + beyond * (after - pass),
+                (1 - beyond) * (at + 1) + beyond * empty,
+            );
+            window::<R, P, KvHeads, Groups, Head, Windows>(device, (pass, at), cache, history)
+        };
+        let mut next = following(device, 0);
+        let (mut carry, mut running) =
+            weigh::<R, P, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &first);
+        for at in 0..rest {
+            let held = next;
+            next = following(device, at + 1);
+            let (partial, lse) =
+                weigh::<R, P, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &held);
+            (carry, running) =
+                <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::fold(
+                    device, &carry, &running, &partial, &lse,
+                );
+        }
+        let heads = <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::joined(
+            &mut *device,
+            (carry, running),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                heads.view(),
+                attended
+                    .view_mut()
+                    .tile::<m![R / P], 1, m![R / P = 1 #{!} (R / P), R % P, KvHeads, Groups, Head]>(
+                        pass,
+                    ),
+            ),
+        );
+        query = ask(&mut *device, after, queries);
+        first = next;
+    }
+    attended
+}
+
+#[inline]
+fn weigh<
+    R: AxisName,
+    P: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+>(
+    device: &mut Device,
+    query: &Query<R, P, KvHeads, Groups, Head>,
+    Window { tokens, bias }: &Window<R, P, KvHeads, Groups, Head>,
+) -> Part<R, P, KvHeads, Groups, Head, SCALE> {
     let (mut partial, mut lse) = (DmTensor::new(), DmTensor::new());
     let half = |at: usize| {
         tokens
             .view()
-            .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(at)
+            .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, { Own<P, KvHeads> }, Head]>(at)
     };
-    <Shard<R, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend_precise::<
+    <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend_precise::<
         m![1],
         _,
         _,
