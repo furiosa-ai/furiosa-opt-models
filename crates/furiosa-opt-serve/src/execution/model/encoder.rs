@@ -1,3 +1,5 @@
+//! Native encoder loading and processed-media operand translation.
+
 mod load;
 mod upload;
 

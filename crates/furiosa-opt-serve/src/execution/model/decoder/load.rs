@@ -1,5 +1,5 @@
-use super::super::batch::{DecoderOutput, DecoderProfile};
-use super::super::group::CacheBudget;
+use super::batch::{DecoderOutput, DecoderProfile};
+use super::group::CacheBudget;
 use crate::{
     ServeError,
     execution::CheckpointSnapshot,

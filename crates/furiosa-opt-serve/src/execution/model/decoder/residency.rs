@@ -12,7 +12,7 @@ pub(crate) struct ResidentDecoder {
     active: Option<DecoderRoot<furiosa_opt_models::device::Dram>>,
     staged: Option<DecoderRoot<host::Dram>>,
     spec: decoder::Spec,
-    output: super::super::batch::DecoderOutput,
+    output: super::batch::DecoderOutput,
 }
 impl ResidentDecoder {
     pub(crate) fn load(
@@ -36,7 +36,7 @@ impl ResidentDecoder {
     pub(crate) fn spec(&self) -> &decoder::Spec {
         &self.spec
     }
-    pub(crate) fn output(&self) -> super::super::batch::DecoderOutput {
+    pub(crate) fn output(&self) -> super::batch::DecoderOutput {
         self.output
     }
     pub(super) fn active(
@@ -304,7 +304,7 @@ impl DecoderInstance {
 impl DecoderInstance {
     pub(crate) fn missing_pages(
         &self,
-        batch: &super::super::batch::DecoderBatch,
+        batch: &super::batch::DecoderBatch,
     ) -> Result<Vec<usize>, ServeError> {
         let cache = self
             .request_cache

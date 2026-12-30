@@ -1,6 +1,6 @@
 # furiosa-opt-serve
 
-`furiosa-opt-serve` is a reference frontend for furiosa-opt-models's Rust APIs. You can use it to serve a model or bring your own frontend over the same engine, as vLLM and SGLang do through Python adapters.
+`furiosa-opt-serve` is a reference frontend for furiosa-opt-models's Rust APIs, supplied as a Rust library and a CLI binary. Use the library to build your own frontend over `ServeEngine`, or run the binary's HTTP server. vLLM and SGLang call the same model APIs through their Python adapters.
 
 Its public `ServeEngine` API owns model discovery, task dispatch, admission, scheduling, local data-parallel routing, and lifecycle. HTTP and CLI adapters call that API directly.
 
@@ -12,12 +12,23 @@ Decoder serving covers the capabilities provided by the repository's vLLM and SG
 
 The [model inventory](../../docs/models/inventory.json) defines pinned checkpoints. The serving configuration declares task profiles, and `inspect` checks each configured checkpoint against opt-models.
 
+## Install the binary
+
+Follow the [installation guide](../../docs/getting-started/installation.md) for the driver, host toolchain, and `cargo-binstall` setup. Install the NPU compiler, then build and install the serving binary:
+
+```bash
+cargo binstall --git https://github.com/furiosa-ai/furiosa-opt-preview cargo-furiosa-opt
+cargo furiosa-opt install --git https://github.com/furiosa-ai/furiosa-opt-models --locked furiosa-opt-serve
+```
+
+`cargo install` builds in release mode by default; the `furiosa-opt` wrapper also embeds the required NPU kernels. This repository currently distributes no prebuilt serving binary for `cargo-binstall`.
+
 ## Run the service
 
 Build and run the CLI from the workspace with a TOML configuration file:
 
 ```bash
-cargo-furiosa-opt run -p furiosa-opt-serve -- --config furiosa-opt-serve.toml
+cargo furiosa-opt run -p furiosa-opt-serve --release -- --config furiosa-opt-serve.toml
 ```
 
 The configuration selects a checkpoint alias and the NPU chips for its registered topology:
@@ -31,7 +42,38 @@ checkpoint = "/models/qwen3-0.6b"
 chips = [0]
 ```
 
-`furiosa-opt-serve` starts the server without a subcommand. `furiosa-opt-serve --help` lists server options and the `bench` and `inspect` commands; `--version` prints the version. The global `--config` option also applies to both subcommands. The public Rust configuration and service API are in [`config.rs`](src/config.rs) and [`lib.rs`](src/lib.rs).
+The binary serves by default, with explicit subcommands for inspection and benchmarking:
+
+```bash
+furiosa-opt-serve --config furiosa-opt-serve.toml
+furiosa-opt-serve inspect --config furiosa-opt-serve.toml --model qwen3
+furiosa-opt-serve bench --config furiosa-opt-serve.toml --model qwen3 --prompt "Hello"
+```
+
+Without a subcommand, the binary runs HTTP. `inspect` validates native model roots without opening devices, and `bench` executes requests without an HTTP server. `--config` is global and can appear before or after either subcommand; `--help` lists options and `--version` prints the version.
+
+## Use the Rust library
+
+Add the crate to your application's dependencies and use `ServeEngine` in its Tokio runtime:
+
+```toml
+[dependencies]
+furiosa-opt-serve = { git = "https://github.com/furiosa-ai/furiosa-opt-models" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust
+use furiosa_opt_serve::{ServeConfig, ServeEngine, ServeError};
+
+#[tokio::main]
+async fn main() -> Result<(), ServeError> {
+    let config = ServeConfig::load("furiosa-opt-serve.toml")?;
+    let engine = ServeEngine::builder(config).build().await?;
+    engine.serve().await
+}
+```
+
+Build the application with `cargo furiosa-opt build --release`. A custom frontend can call `generate`, `embed`, `rerank`, `classify`, `encode`, and `generate_video` directly, and use `control`, `inspect`, and `benchmark` without the bundled transport. It owns the engine's lifetime and calls `shutdown` to drain accepted work; `serve` handles that shutdown for the HTTP example above. The public exports are in [`lib.rs`](src/lib.rs), with signatures in the [Rust service reference](../../docs/reference/serve.md).
 
 ## Request path
 
@@ -48,9 +90,9 @@ The source boundaries follow the request's transformation and resource ownership
 | Wire protocols | `api/http/`, `api/openai/` | HTTP server, native handlers, OpenAI DTOs, collection and streaming |
 | Input preparation | `preprocessing/` | `Processor`, Gemma4 media processor, prepared media and token spans |
 | Admission and scheduling | `scheduling/` | Input preflight, `Scheduler`, `DpRouter`, route leases |
-| Accepted decoder work | `execution/`, `execution/group/` | `EngineExecutor`, worker state, generation/score execution, stop matching |
+| Accepted decoder requests | `execution/`, `execution/group/` | `EngineExecutor`, scheduler worker state, generation/score execution, stop matching |
 | Cache leases and reuse | `execution/cache/` | `PagedCache`, sequence leases, prefix index, page pools |
-| Concrete model execution | `execution/model/` | Checkpoint inspection (`inspection.rs`), decoder load/step/cache, `media_encoding` load/upload/readback, H3 pipeline/layout |
+| Native model execution | `execution/model/` | `decoder` load/steps/group cache, `encoder` load/operands, `diffusion/minimax_h3` pipeline/layout; inspection and shared readback |
 | Media orchestration and packaging | `media/` | Encoding/video workers, URL fetching, H3 denoising schedule and MP4 packaging |
 
 `checkpoint.rs` owns resolved model identity, `topology.rs` and `placement.rs` own logical and physical placement, and `devices.rs` owns the preopened-device handoff. `origins.rs` owns remote-origin policy. `lifecycle.rs`, `metrics.rs`, and `error.rs` provide shared cancellation, observation, and error contracts; transports and implementations consume them.
@@ -71,7 +113,9 @@ Host KV copies retain completed prefixes within `host_kv_cache_bytes`. Restores 
 
 ## Tasks and media
 
-The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-models's existing media APIs. Gemma4 preprocessing is owned by `preprocessing::gemma4`. The `media::h3` module owns H3's worker and schedule, while `execution::model` owns its engine load/readback and latent geometry; `media::video` packages model-independent video and stereo audio as MP4. Decoder prompts requiring image, audio, or video feature overrides are rejected. Native media encoders split large calls at their own compiled limits; cancellation is checked before upload, before submission, and after completion, so an accepted call finishes its internal chunks before cancellation is observed.
+The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-models's existing media APIs. Gemma4 preprocessing is owned by `preprocessing::gemma4`. Native execution follows opt-models's model kinds: `execution::model::{decoder, encoder, diffusion}`, with MiniMax H3 under `diffusion::minimax_h3`. Its layout and TeaCache hook translate the fixed FL2VA request through native components; weights and model functions remain in opt-models. `media::minimax_h3` owns the frontend's worker, denoising schedule, and artifact conversion, while `media::video` packages model-independent video and stereo audio as MP4.
+
+Decoder prompts requiring image, audio, or video feature overrides are rejected. Native media encoders split large calls at their own compiled limits; cancellation is checked before upload, before submission, and after completion, so an accepted call finishes its internal chunks before cancellation is observed.
 
 ## Model options and management
 
@@ -122,14 +166,14 @@ The capability union is traced to the active repository integration paths below.
 | --- | --- | --- |
 | Greedy output, keep contracts, prompt slots, vocabulary admission | vLLM `decoder/runner.py`, `decoder/inputs.py`; SGLang `decoder/runner.py`, `decoder/inputs.py` | `execution/group/generation.rs`, `execution/model/decoder/step/` |
 | Hidden FIRST/LAST/MEAN/token pooling and score heads | vLLM `decoder/runner.py::Pooling`; SGLang `decoder/runner.py::Pooling` | `execution/embedding.rs`, `execution/group/tasks.rs`, `execution/scoring.rs` |
-| Prefix reuse and native host KV copies | Both `decoder/cache/` paths | `execution/cache/`, `execution/model/group/offload.rs` |
-| Ngram, suffix, causal draft chains, parallel masks | vLLM `decoder/speculative/`; SGLang `decoder/speculative/` (ngram/model/masks) | `execution/speculative.rs`, `execution/model/group/draft.rs` |
+| Prefix reuse and native host KV copies | Both `decoder/cache/` paths | `execution/cache/`, `execution/model/decoder/group/offload.rs` |
+| Ngram, suffix, causal draft chains, parallel masks | vLLM `decoder/speculative/`; SGLang `decoder/speculative/` (ngram/model/masks) | `execution/speculative.rs`, `execution/model/decoder/group/draft.rs` |
 | Online FP8 tensor conversion, stored quantization, HF overrides, batch invariance | vLLM `decoder/config.py`, `checkpoint.py`; SGLang `decoder/config.py`, `checkpoint.py` | `config.rs`, `checkpoint.rs`, `execution/model/decoder/load.rs` |
 | LoRA load/remove/pin/reload | vLLM `decoder/lora.py` | `execution/model/decoder/residency.rs`, `execution/control.rs` |
-| Weight/KV sleep, wake and checkpoint reload | Both `decoder/runner.py` control paths | `execution/group/control.rs`, `execution/model/group/instance.rs` |
+| Weight/KV sleep, wake and checkpoint reload | Both `decoder/runner.py` control paths | `execution/group/control.rs`, `execution/model/decoder/group/instance.rs` |
 | Automatic tools, reasoning, template options | SGLang stock server path reached by `decoder/runner.py`; repository `tests/npu/test_server.py` | `service/tool_call.rs`, `api/openai/`, `preprocessing/` |
-| Gemma4 image/audio/video tensor producer | Both `encoder/runner.py`, `encoder/inputs.py` paths | `media/executor.rs`, `execution/model/media_encoding/` |
-| H3 FL2VA schedule and TeaCache | vLLM `diffusion/inputs.py`, `diffusion/runner.py`, `diffusion/teacache.py`; SGLang `diffusion/` | `media/h3/`, `execution/model/h3/` |
+| Gemma4 image/audio/video tensor producer | Both `encoder/runner.py`, `encoder/inputs.py` paths | `media/executor.rs`, `execution/model/encoder/` |
+| H3 FL2VA schedule and TeaCache | vLLM `diffusion/inputs.py`, `diffusion/runner.py`, `diffusion/teacache.py`; SGLang `diffusion/` | `media/minimax_h3/`, `execution/model/diffusion/minimax_h3/` |
 
 Decoder media consumption, prompt embeddings, non-greedy sampling/logprobs/logit changes, forced grammar, watermarking, FP8 KV, decoder TP/PP, EAGLE/MTP/Medusa/MLP, and non-FL2VA diffusion components are refused by both current integration paths. These remain explicit rejections. The standalone encoder emits cacheable tensor payloads through its HTTP API; each framework keeps its own producer connector protocol and encoder-cache scheduling. Native encoders finish their internal chunks before cancellation is observed, and model management runs only on idle groups.
 

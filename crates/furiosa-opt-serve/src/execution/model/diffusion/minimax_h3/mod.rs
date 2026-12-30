@@ -1,9 +1,16 @@
+//! Native MiniMax H3 roots, fixed FL2VA packing, and component execution hooks.
+//!
+//! The frontend's schedule and artifact conversion live in `media::minimax_h3`.
+
 mod layout;
 mod teacache;
 pub(crate) use layout::H3LatentLayout;
 pub(crate) use teacache::TeaCacheState;
 
-use crate::{ServeError, execution::CheckpointSnapshot};
+use crate::{
+    ServeError,
+    execution::{CheckpointSnapshot, model::read_f32_values},
+};
 use furiosa_opt_models::{Diffusion, Dtype, Tensor, diffusion, host};
 use furiosa_opt_std::prelude::{Device, Placement};
 use std::{collections::HashSet, io, sync::Arc};
@@ -16,12 +23,12 @@ struct LoadedPipeline {
 
 /// One loaded pipeline and its group-owned device, shared by the video worker.
 #[derive(Clone)]
-pub struct VideoPipelineInstance {
+pub struct H3PipelineInstance {
     loaded: Arc<Mutex<LoadedPipeline>>,
     shifts: [f32; 2],
 }
 
-impl VideoPipelineInstance {
+impl H3PipelineInstance {
     pub fn shifts(&self) -> [f32; 2] {
         self.shifts
     }
@@ -106,7 +113,7 @@ impl VideoPipelineInstance {
                 .forward(device, &hidden, &time, metadata)
                 .await
                 .map_err(io::Error::other)?;
-            let probe = super::read_f32_values(&hidden, device, 0).await?;
+            let probe = read_f32_values(&hidden, device, 0).await?;
             let full = state.full(&probe, config);
             if full {
                 state.previous = None;
@@ -117,7 +124,7 @@ impl VideoPipelineInstance {
                         .await
                         .map_err(io::Error::other)?;
                 }
-                let final_rows = super::read_f32_values(&hidden, device, 0).await?;
+                let final_rows = read_f32_values(&hidden, device, 0).await?;
                 state.residual = Some(
                     final_rows
                         .iter()
@@ -186,8 +193,8 @@ impl VideoPipelineInstance {
             return Err(io::Error::other("H3 did not return audio/video velocities"));
         };
         Ok((
-            super::read_f32_values(&video, device, 0).await?,
-            super::read_f32_values(&audio, device, 0).await?,
+            read_f32_values(&video, device, 0).await?,
+            read_f32_values(&audio, device, 0).await?,
         ))
     }
 
@@ -236,11 +243,11 @@ impl VideoPipelineInstance {
     }
 }
 
-pub struct VideoPipelineLoadPlan {
+pub struct H3PipelineLoadPlan {
     snapshot: CheckpointSnapshot,
     placement: Placement,
 }
-impl VideoPipelineLoadPlan {
+impl H3PipelineLoadPlan {
     pub fn resolve(
         snapshot: &CheckpointSnapshot,
         placement: Placement,
@@ -268,7 +275,7 @@ impl VideoPipelineLoadPlan {
     pub(crate) async fn load(
         self,
         devices: crate::devices::Devices,
-    ) -> Result<VideoPipelineInstance, ServeError> {
+    ) -> Result<H3PipelineInstance, ServeError> {
         let (model, device, shifts) = tokio::task::spawn_blocking(move || {
             let checkpoint = self.snapshot.open()?;
             let shifts =
@@ -296,7 +303,7 @@ impl VideoPipelineLoadPlan {
         })
         .await
         .map_err(|error| ServeError::Internal(format!("H3 model load task: {error}")))??;
-        Ok(VideoPipelineInstance {
+        Ok(H3PipelineInstance {
             loaded: Arc::new(Mutex::new(LoadedPipeline { model, device })),
             shifts,
         })

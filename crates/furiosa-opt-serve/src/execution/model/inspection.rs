@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use super::decoder::load::DecoderRoot;
-use super::media_encoding::MediaEncoderLoadPlan;
+use super::encoder::MediaEncoderLoadPlan;
 use crate::topology::ModelTopology;
 use crate::{
     config::{DecoderOutputMode, ModelConfig, ModelExecution},

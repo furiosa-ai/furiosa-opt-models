@@ -1,9 +1,9 @@
 //! A native draft model with private scratch KV. Target verification owns acceptance.
 
 use super::super::{
+    DecoderInstance, DecoderLoadPlan,
     batch::{DecoderBatch, DecoderCall},
     cache_layout::CacheLayout,
-    decoder::{DecoderInstance, DecoderLoadPlan},
 };
 use super::{CacheBudget, DecoderGroupInstance};
 use crate::{ServeError, execution::CheckpointSnapshot};

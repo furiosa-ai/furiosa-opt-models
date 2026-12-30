@@ -4,7 +4,7 @@ use crate::{
 };
 use furiosa_opt_models::decoder;
 
-use super::decoder::DecoderInstance;
+use super::DecoderInstance;
 
 /// Logical page pools and local-to-group pool maps for one decoder group.
 pub(super) struct CacheLayout {

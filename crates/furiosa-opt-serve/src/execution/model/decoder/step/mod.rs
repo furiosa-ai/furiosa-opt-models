@@ -6,7 +6,7 @@ pub(crate) use lookahead::PrefillLookahead;
 pub(super) use lookahead::PreparedPrefill;
 mod prepare;
 
-use super::super::batch::{
+use super::batch::{
     CompletedSequence, DecoderBatch, DecoderBatchResult, DecoderProfile, DecoderStepError,
     reject_after_growth,
 };

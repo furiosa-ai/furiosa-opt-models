@@ -1,7 +1,7 @@
 //! Validate decoder calls and prepare their paged inputs before model submission.
 
-use super::super::super::batch::{DecoderBatch, DecoderProfile, kept_rows};
 use super::super::DecoderInstance;
+use super::super::batch::{DecoderBatch, DecoderProfile, kept_rows};
 use crate::{ServeError, execution::cache::PagedCache};
 use furiosa_opt_models::decoder;
 use furiosa_opt_models::{Dtype, Tensor, host};
@@ -213,7 +213,7 @@ mod tests {
     use super::*;
     use crate::execution::{
         cache::PagedPoolConfig,
-        model::batch::{DecoderCall, DecoderOutput},
+        model::decoder::batch::{DecoderCall, DecoderOutput},
     };
 
     fn cache_and_batch(tokens: &[&[u32]]) -> (PagedCache, DecoderBatch) {

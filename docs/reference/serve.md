@@ -1,6 +1,6 @@
 # furiosa-opt-serve API
 
-`furiosa-opt-serve` exposes a Rust service API over [furiosa-opt-models](models.md). Its public exports are defined in [lib.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/lib.rs); the source links below provide the method signatures.
+`furiosa-opt-serve` supplies a Rust library and a CLI binary over [furiosa-opt-models](models.md). The binary serves by default and offers `bench` and `inspect` subcommands. Applications can use the library's typed task methods with their own frontend, or run its HTTP server. The [crate guide](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md#install-the-binary) covers release installation and both usage forms. Public exports are defined in [lib.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/lib.rs); the source links below provide the method signatures.
 
 ## Rust service interface
 

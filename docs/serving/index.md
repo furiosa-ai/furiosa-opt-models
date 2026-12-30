@@ -12,6 +12,7 @@ For the Rust service and CLI, see the [furiosa-opt-serve API](../reference/serve
 
 This table describes decoder and pooling servers.
 Diffusion serving uses separate framework APIs; see [Diffusion serving](diffusion.md).
+Its vLLM and SGLang columns describe the repository's plugins, rather than every feature of the upstream frameworks. A feature provided by either plugin is supported by `furiosa-opt-serve` under the same model conditions. Rows marked “Not yet” for `furiosa-opt-serve` are also unsupported by both plugins.
 
 | Feature | `furiosa-opt-serve` | vLLM | SGLang | Details |
 | --- | --- | --- | --- | --- |

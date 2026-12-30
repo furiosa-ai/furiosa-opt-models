@@ -1,13 +1,18 @@
-//! Loaded decoder facade. Preflight/load and accepted-step execution live in separate modules.
+//! Native decoder loading, accepted steps, and decoder-group cache ownership.
 
+mod batch;
+mod cache_layout;
+mod group;
 pub(super) mod load;
 mod residency;
 mod step;
 pub(crate) use step::PrefillLookahead;
 
+pub(crate) use batch::{
+    CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts, DecoderOutput, DecoderStepError,
+};
+pub(crate) use group::{CacheBudget, DecoderGroupInstance, DecoderGroupLoadPlan, draft_plan};
 pub use load::{DecoderInstance, DecoderLoadPlan};
-
-use super::batch::DecoderOutput;
 
 pub(super) fn decoder_output_name(output: DecoderOutput) -> &'static str {
     match output {

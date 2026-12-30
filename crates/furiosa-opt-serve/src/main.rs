@@ -18,6 +18,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Benchmark a configured model without starting an HTTP server.
     Bench {
         #[arg(long)]
         model: String,
@@ -40,6 +41,7 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         warmup_requests: usize,
     },
+    /// Validate configured native model roots without opening devices.
     Inspect {
         #[arg(long)]
         model: Option<String>,
@@ -105,6 +107,59 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
             let report = ServeEngine::inspect_config(&config, model.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serving_is_the_default_with_or_without_configuration_options() {
+        let cli = Cli::try_parse_from(["furiosa-opt-serve"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.config, PathBuf::from("furiosa-opt-serve.toml"));
+        let cli = Cli::try_parse_from(["furiosa-opt-serve", "--config", "custom.toml"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.config, PathBuf::from("custom.toml"));
+    }
+
+    #[test]
+    fn config_is_global_for_each_explicit_command() {
+        for command in ["bench", "inspect"] {
+            for arguments in [
+                vec![
+                    "furiosa-opt-serve",
+                    "--config",
+                    "custom.toml",
+                    command,
+                    "--model",
+                    "qwen3",
+                ],
+                vec![
+                    "furiosa-opt-serve",
+                    command,
+                    "--model",
+                    "qwen3",
+                    "--config",
+                    "custom.toml",
+                ],
+            ] {
+                let cli = Cli::try_parse_from(arguments).unwrap();
+                assert_eq!(cli.config, PathBuf::from("custom.toml"));
+                match cli.command {
+                    Some(Command::Bench { model, .. }) => {
+                        assert_eq!(command, "bench");
+                        assert_eq!(model, "qwen3");
+                    }
+                    Some(Command::Inspect { model }) => {
+                        assert_eq!(command, "inspect");
+                        assert_eq!(model.as_deref(), Some("qwen3"));
+                    }
+                    None => panic!("explicit command must not select default serving"),
+                }
+            }
         }
     }
 }

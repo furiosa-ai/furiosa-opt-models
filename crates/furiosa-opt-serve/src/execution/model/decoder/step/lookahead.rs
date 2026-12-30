@@ -1,7 +1,7 @@
 //! Prepare a known next prefill while the current launch runs. This never submits cache writes.
 
 use super::{DecoderInstance, PendingDecoderStep};
-use crate::{ServeError, execution::model::batch::DecoderBatch};
+use crate::{ServeError, execution::model::decoder::batch::DecoderBatch};
 use furiosa_opt_models::{decoder, host};
 use furiosa_opt_std::prelude::Device;
 
@@ -145,7 +145,7 @@ mod tests {
     use super::*;
     use crate::execution::{
         cache::{PagedCache, PagedPoolConfig},
-        model::batch::DecoderCall,
+        model::decoder::batch::DecoderCall,
     };
     #[test]
     fn prepared_input_identity_includes_lease_position_tokens_and_keep() {

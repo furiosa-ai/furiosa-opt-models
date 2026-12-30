@@ -2,7 +2,7 @@ use super::super::batch::{DecoderBatch, DecoderBatchResult, DecoderStepError};
 use crate::ServeError;
 use std::time::Instant;
 
-use super::super::decoder::decoder_output_name;
+use super::super::decoder_output_name;
 use super::instance::DecoderGroupInstance;
 
 impl DecoderGroupInstance {
@@ -11,7 +11,7 @@ impl DecoderGroupInstance {
     pub(crate) async fn run_step(
         &mut self,
         batch: DecoderBatch,
-        hints: Vec<super::super::decoder::PrefillLookahead>,
+        hints: Vec<super::super::PrefillLookahead>,
     ) -> Result<DecoderBatchResult, DecoderStepError> {
         if self.poisoned {
             return Err(DecoderStepError::CacheInvalidated(
@@ -49,7 +49,7 @@ impl DecoderGroupInstance {
     async fn run_group_step(
         &mut self,
         batch: DecoderBatch,
-        hints: Vec<super::super::decoder::PrefillLookahead>,
+        hints: Vec<super::super::PrefillLookahead>,
     ) -> Result<DecoderBatchResult, DecoderStepError> {
         if self.stages.len() != 1 {
             return Err(DecoderStepError::Rejected {

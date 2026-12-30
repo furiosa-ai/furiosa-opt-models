@@ -1,7 +1,7 @@
 //! Fixed-profile H3 denoising state owned by the reference serving frontend.
 
 use crate::execution::model::H3LatentLayout as H3Input;
-use crate::execution::model::VideoPipelineInstance;
+use crate::execution::model::H3PipelineInstance;
 use crate::{ServeError, lifecycle::check_lifecycle, request::RequestContext};
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -46,7 +46,7 @@ pub(super) struct H3DenoiseSchedule {
 impl H3DenoiseSchedule {
     /// Build the requested FL2VA schedule and seeded modality noise.
     pub(super) async fn new(
-        pipeline: &VideoPipelineInstance,
+        pipeline: &H3PipelineInstance,
         request_seed: Option<u64>,
         steps: usize,
         shifts: Option<[f32; 2]>,
@@ -123,7 +123,7 @@ impl H3DenoiseSchedule {
     /// Cancellation and deadline are checked between accepted component calls.
     pub(super) async fn generate_latents(
         &mut self,
-        pipeline: &VideoPipelineInstance,
+        pipeline: &H3PipelineInstance,
         prompt_tokens: &[i32],
         context: &RequestContext,
         cancel: &CancellationToken,

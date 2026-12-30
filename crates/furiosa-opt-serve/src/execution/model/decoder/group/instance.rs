@@ -2,8 +2,8 @@ use crate::execution::cache::PagedCache;
 use crate::topology::ModelTopology;
 use furiosa_opt_std::prelude::Device;
 
+use super::super::DecoderInstance;
 use super::super::batch::DecoderProfile;
-use super::super::decoder::DecoderInstance;
 
 /// Stable topology and task limits for one loaded decoder group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -9,7 +9,7 @@ use crate::placement::{
 
 use super::super::batch::DecoderOutput;
 use super::super::cache_layout::CacheLayout;
-use super::super::decoder::{DecoderInstance, DecoderLoadPlan};
+use super::super::{DecoderInstance, DecoderLoadPlan};
 use super::instance::{DecoderGroupInstance, DecoderGroupProfile, DecoderStageInstance};
 
 /// Physical KV cache capacity accepted for one loaded decoder group.

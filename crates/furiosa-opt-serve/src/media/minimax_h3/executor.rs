@@ -20,8 +20,8 @@ use super::schedule::H3DenoiseSchedule;
 use crate::{
     ServeError,
     config::{ModelConfig, RequestLimits},
-    execution::model::VideoPipelineInstance,
-    execution::{CheckpointSnapshot, model::VideoPipelineLoadPlan},
+    execution::model::H3PipelineInstance,
+    execution::{CheckpointSnapshot, model::H3PipelineLoadPlan},
     lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
     ports::{Executor, VideoGenerationExecutor},
     preprocessing::Processor,
@@ -344,10 +344,9 @@ fn run_video_group(
         }
     };
     runtime.block_on(async move {
-        let plan = VideoPipelineLoadPlan::resolve(&snapshot, Placement { chips, pes: 0..8 })
-            .map_err(|error| {
-                ServeError::Unsupported(format!("model {:?} pipeline: {error}", model.alias))
-            });
+        let plan = H3PipelineLoadPlan::resolve(&snapshot, Placement { chips, pes: 0..8 }).map_err(
+            |error| ServeError::Unsupported(format!("model {:?} pipeline: {error}", model.alias)),
+        );
         let pipeline = match plan {
             Ok(plan) => match plan.load(devices).await {
                 Ok(pipeline) => pipeline,
@@ -386,7 +385,7 @@ fn panic_reason(payload: &(dyn std::any::Any + Send)) -> &str {
 }
 
 async fn run_video_request(
-    pipeline: &VideoPipelineInstance,
+    pipeline: &H3PipelineInstance,
     command: &GenerateCommand,
 ) -> Result<VideoGenerationResponse, ServeError> {
     check_lifecycle(&command.cancel, command.context.deadline())?;

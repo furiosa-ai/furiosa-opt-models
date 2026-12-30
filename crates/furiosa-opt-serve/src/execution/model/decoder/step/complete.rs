@@ -1,6 +1,6 @@
 //! Drain accepted decoder work, validate host output, and preserve failure certainty.
 
-use super::super::super::batch::{DecoderOutput, DecoderProfile, DecoderRows};
+use super::super::batch::{DecoderOutput, DecoderProfile, DecoderRows};
 use super::super::{DecoderInstance, record_decoder_phase};
 use super::prepare::StepPlan;
 use crate::ServeError;
