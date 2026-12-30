@@ -1,0 +1,429 @@
+//! Muse Glimmer's schedule: every weight streams once for all the rows of a launch.
+//!
+//! - The residual rows and each branch stay in the feature slices of DM; rows that a projection or
+//!   attention reads in other slices pass through HBM, as a copy between slices costs more.
+//! - The queries, keys, values and the gate multiply one quantization of their rows, and so do the
+//!   two factors of the feed-forward, whose product stays in the slices that projected it.
+//! - Sixteen rows attend in a pass. Every live row's key and value is stored before any row attends,
+//!   so the rows of one prompt read each other.
+
+use super::{
+    ActivatedGate, Batch, Caches, FULL, ForCausalLM, GatedAttention, Head, Hidden, Input,
+    Intermediate, KvHeads, KvWidth, Layer, Linear, NormalizedEmbedding, PERIOD, Queries, SLIDING,
+    Scalar, ScaledQueryNorm, Tokens,
+};
+use crate::functional::attention::geometry::{self, QueryGroups, QueryWidth};
+use crate::functional::attention::gqa::tile::{self, History, Pass};
+use crate::functional::linear::fp8::rows::{self as projection, Quantized};
+use crate::functional::normalization::{self, Centered, Gain};
+use crate::functional::rotary::Rotation;
+use crate::functional::rotary::turn::{load_first_turns, turn};
+use crate::functional::scalar;
+use crate::models::decoder::gemma4::Layers;
+use crate::models::decoder::rows::{Reads, Together};
+use crate::modules::attention::Projection;
+use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
+use crate::modules::language::{Backbone, Normalized, Readout};
+use crate::modules::normalization::Rms;
+use crate::primitives::hardware::layout::Eight;
+use crate::primitives::hardware::ve::Packets;
+use crate::primitives::reduce::Along;
+use crate::primitives::zip_with::Interleave;
+use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
+use crate::tensor::Chip;
+use crate::tensor::cache::{Blocks, KeyValue};
+use crate::tensor::live::Live;
+use crate::{Module, Scheduled};
+use furiosa_opt_std::prelude::*;
+
+/// A launch's rows of `Width` features in DM, a slice a part of the features.
+type Spread<Width> = normalization::Spread<Width, Batch>;
+
+/// A launch's rows of `Width` features.
+type Rows<Width> = HbmTensor<bf16, Chip, m![Batch, Width]>;
+
+type Groups = QueryGroups<16>;
+type Width = QueryWidth<4096>;
+
+/// Eight rows of one head a slice.
+type HeadCluster = m![Batch / 32];
+type HeadSlices<Count> = m![Batch % 32 / 8, Count # 64];
+type Heads<Count> = DmTensor<bf16, Chip, HeadCluster, HeadSlices<Count>, m![Batch % 8, 1, Head]>;
+
+/// Each layer's norm of the rows of a branch.
+type BranchNorm = Rms<Centered<HbmTensor<bf16, Chip, m![Hidden]>>, Scalar>;
+
+impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
+    type Output = Tokens;
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (sliding, full)): (&'i Input, Caches<'c>),
+    ) -> Tokens {
+        const RUN: usize = PERIOD - 1;
+        const { assert!(SLIDING == RUN * FULL) };
+        let Input {
+            rows,
+            longest: [own, global],
+        } = input;
+        let live = Live::<(), Batch>::read(&rows.live);
+        let ForCausalLM(Readout(
+            Normalized {
+                body:
+                    Backbone {
+                        embedding: NormalizedEmbedding(Together(table), first),
+                        body: layers,
+                    },
+                norm: last,
+            },
+            Together(head),
+        )) = &self.0;
+        let Layers {
+            sliding: sliding_layers,
+            full: full_layers,
+        } = layers;
+        let own = (&rows.sliding, history(&rows.sliding, own));
+        let global = (&rows.full, history(&rows.full, global));
+
+        let offsets = ByteOffset::<bf16, m![Hidden], m![Batch]>::default()
+            .forward(&mut *device, &rows.tokens);
+        let embedded = Gather.forward(&mut *device, (&table.weight.tensor, &offsets));
+        let embedded = spread(device, live, &embedded);
+        let mut hidden = first
+            .weight
+            .normalize(&mut *device, &embedded, &first.epsilon);
+        for period in 0..FULL {
+            #[unroll]
+            for offset in 0..RUN {
+                let at = period * RUN + offset;
+                hidden = layer(
+                    device,
+                    live,
+                    &sliding_layers[at],
+                    hidden,
+                    Some(&rows.rotation),
+                    &own,
+                    &mut sliding[at],
+                );
+            }
+            hidden = layer(
+                device,
+                live,
+                &full_layers[period],
+                hidden,
+                None,
+                &global,
+                &mut full[period],
+            );
+        }
+        let normed = last.0.forward(&mut *device, &hidden);
+        let tokens = head.to_dm(&mut *device).forward(&mut *device, &normed);
+        Store.forward(device, &tokens)
+    }
+}
+
+/// What the passes of a group's layers read of their caches.
+fn history<'i, Windows: AxisName>(
+    reads: &'i Reads<Windows, Batch>,
+    longest: &'i HbmTensor<i32, Chip, m![Batch / 16]>,
+) -> History<'i, Batch, Windows> {
+    History {
+        blocks: &reads.blocks,
+        lengths: &reads.lengths,
+        bias: &reads.bias,
+        longest,
+    }
+}
+
+/// A layer, whose heads turn by `rotation` where it has one.
+#[inline]
+fn layer<Position, Windows: AxisName>(
+    device: &mut Device,
+    live: Live<(), Batch>,
+    layer: &Layer<Position>,
+    hidden: Spread<Hidden>,
+    rotation: Option<&Rotation<Head, Chip, Batch>>,
+    (reads, history): &(&Reads<Windows, Batch>, History<'_, Batch, Windows>),
+    cache: &mut Blocks<KvHeads, Head>,
+) -> Spread<Hidden> {
+    let GatedAttention {
+        attention,
+        gate: ActivatedGate(gate, _),
+        project: output,
+        ..
+    } = &layer.self_attn;
+    let qkv = &attention.qkv.projection;
+    let Projection { query, key, value } = &qkv.projection;
+
+    let rows = normed(device, live, &layer.input_layernorm, &hidden);
+    let rows = Quantized::new(&mut *device, live, &rows);
+    let keys = through(device, live, &key.projection, &rows);
+    let values = through(device, live, &value.projection, &rows);
+    let queries = through(device, live, &query.projection, &rows);
+    let gate = through(device, live, gate, &rows);
+
+    let keys = heads::<KvHeads, KvWidth>(device, &keys);
+    let keys = normalize(device, &keys, &qkv.key_norm.epsilon, None);
+    let queries = heads::<Queries, Width>(device, &queries);
+    let ScaledQueryNorm(norm, scale) = &qkv.query_norm;
+    let queries = normalize(device, &queries, &norm.epsilon, Some(&scale.0));
+    let (queries, keys) = match rotation {
+        Some(rotation) => (
+            turned(device, &queries, rotation),
+            turned(device, &keys, rotation),
+        ),
+        None => (queries, keys),
+    };
+    write(device, live, cache, &reads.slots, &keys, &values);
+    let queries = stored(device, &queries);
+
+    let mut gated: Rows<Width> = HbmTensor::new();
+    for pass in 0..live.count::<Pass>() {
+        let attended = tile::attend::<_, _, _, _, _, { geometry::scale(Head::SIZE) }>(
+            device, pass, &queries, cache, history,
+        );
+        gate_heads(device, pass, &attended, &gate, &mut gated);
+    }
+    let rows = Quantized::new(&mut *device, live, &gated);
+    let branch = through(device, live, output, &rows);
+    let branch = spread(device, live, &branch);
+    let norm = &layer.post_attention_layernorm;
+    let branch = (norm.weight).normalize(&mut *device, &branch, &norm.epsilon);
+    let hidden = add(device, &hidden, &branch);
+
+    let rows = normed(device, live, &layer.pre_feedforward_layernorm, &hidden);
+    let rows = Quantized::new(&mut *device, live, &rows);
+    let factors = (&layer.mlp.gate_proj.0, &layer.mlp.up_proj.0);
+    let product = projection::swiglu(device, live, factors, &rows);
+    let product: Rows<Intermediate> = projection::store(device, live, &product);
+    let rows = Quantized::new(&mut *device, live, &product);
+    let branch = through(device, live, &layer.mlp.down_proj, &rows);
+    let branch = spread(device, live, &branch);
+    let norm = &layer.post_feedforward_layernorm;
+    let branch = (norm.weight).normalize(&mut *device, &branch, &norm.epsilon);
+    add(device, &hidden, &branch)
+}
+
+/// The rows through `norm`, stored for the projections that read them in panels.
+#[inline]
+fn normed(
+    device: &mut Device,
+    live: Live<(), Batch>,
+    norm: &BranchNorm,
+    rows: &Spread<Hidden>,
+) -> Rows<Hidden> {
+    let normed = (norm.weight).normalize(&mut *device, rows, &norm.epsilon);
+    Store.forward(device, (&normed, live))
+}
+
+/// The live rows through a projection.
+#[inline]
+fn through<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    live: Live<(), Batch>,
+    projection: &Linear<I, O>,
+    rows: &Quantized<I, Batch>,
+) -> Rows<O> {
+    let projected = projection::project(&mut *device, live, &projection.0, rows);
+    projection::store(device, live, &projected)
+}
+
+/// A branch added to its residual, both streamed: 64 rows of a slice's features fill its registers.
+#[inline]
+fn add(device: &mut Device, rows: &Spread<Hidden>, branch: &Spread<Hidden>) -> Spread<Hidden> {
+    type Eights = m![Hidden % ({ Symbol<normalization::Chunk<Hidden>> }) / 8];
+    zip_with(
+        device,
+        ZipWith::<Spread<Hidden>, Interleave<m![Batch], Eights>>::on(|pair, ()| pair.zip_add()),
+        (rows.view(), branch.view(), ()),
+    )
+}
+
+/// The live rows in the feature slices, eight a transfer.
+#[inline]
+fn spread<W: AxisName>(device: &mut Device, live: Live<(), Batch>, rows: &Rows<W>) -> Spread<W> {
+    type Chunk<W> = Symbol<normalization::Chunk<W>>;
+    let mut spread = Spread::<W>::new();
+    for tile in 0..live.count::<Eight>() {
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                rows.view()
+                    .tile::<m![Batch / 8], 1, m![Batch / 8 = 1 # (Batch / 8), Batch % 8, W]>(tile),
+                spread.view_mut().tile::<m![Batch / 8], 1, m![
+                    Batch / 8 = 1 #{!} (Batch / 8), Batch % 8, W % ({ Chunk<W> })
+                ]>(tile),
+            ),
+        );
+    }
+    spread
+}
+
+/// Projected rows as heads, each whole in one slice.
+#[inline]
+fn heads<Count: AxisName, W: AxisName>(device: &mut Device, rows: &Rows<W>) -> Heads<Count> {
+    const { assert!(Count::SIZE * Head::SIZE == W::SIZE) };
+    // SAFETY: a row's features are its heads' in order.
+    let rows = unsafe { rows.view().reshape::<Chip, m![Batch, Count, Head]>() };
+    contramap::<Heads<Count>, { Transport::Tdma }, (), _>(device, rows)
+}
+
+/// Heads as the rows of a launch.
+#[inline]
+fn stored(
+    device: &mut Device,
+    heads: &Heads<Queries>,
+) -> HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> {
+    let mut rows: HbmTensor<bf16, Chip, m![Batch, Queries, Head]> = HbmTensor::new();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (heads.view(), rows.view_mut()));
+    // SAFETY: the query heads of each key head are consecutive.
+    unsafe { rows.reshape() }
+}
+
+/// Heads over their root mean square, each rounded, then times `scale` where the norm has one.
+#[inline]
+fn normalize<Count: AxisName>(
+    device: &mut Device,
+    heads: &Heads<Count>,
+    epsilon: &Scalar,
+    scale: Option<&Scalar>,
+) -> Heads<Count> {
+    type Values<Count> =
+        DmTensor<f32, Chip, HeadCluster, HeadSlices<Count>, m![Batch % 8, 1, 1 # 8]>;
+    type Register<Count, E> = VrfTensor<f32, Chip, HeadCluster, HeadSlices<Count>, E>;
+    type Eights = Packets<m![Batch % 8, 1, Head / 8], m![Head % 8]>;
+    type One<Count> = DmTensor<f32, Chip, HeadCluster, HeadSlices<Count>, m![1 # 8]>;
+    let epsilon = contramap::<One<Count>, { Transport::Tdma }, (), _>(device, epsilon);
+    let epsilon = scalar::register(device, &epsilon);
+    let squares = reduce(
+        &mut *device,
+        Reduce::<{ ReduceOp::Sum }, Values<Count>, Along<Head, Eights, m![Batch % 8, 1]>>::on(
+            |x| x.narrow().square(),
+            |sum| sum.div(const { Head::SIZE as f32 }).pad(),
+        ),
+        heads.view(),
+    );
+    let inverse = map(
+        &mut *device,
+        Map::<
+            Register<Count, m![Batch % 8, 1, 1 # 8]>,
+            Packets<m![Batch % 8, 1], m![1 # 8]>,
+            { Tu::Sub },
+        >::on(|square| square.first().add(&epsilon).rsqrt().pad()),
+        squares.view(),
+    );
+    let normed = map(
+        &mut *device,
+        Map::<Heads<Count>, Eights>::on(|x| x.narrow().mul(&inverse).widen()),
+        heads.view(),
+    );
+    let Some(scale) = scale else {
+        return normed;
+    };
+    let scale = contramap::<One<Count>, { Transport::Tdma }, (), _>(device, scale);
+    let scale = scalar::register(device, &scale);
+    map(
+        device,
+        Map::<Heads<Count>, Eights>::on(|x| x.narrow().mul(&scale).widen()),
+        normed.view(),
+    )
+}
+
+/// Heads turned by the rotation of their rows.
+#[inline]
+fn turned<Count: AxisName>(
+    device: &mut Device,
+    heads: &Heads<Count>,
+    rotation: &Rotation<Head, Chip, Batch>,
+) -> Heads<Count> {
+    let low =
+        load_first_turns::<Batch, HeadCluster, HeadSlices<Count>, _, _, _>(device, &rotation.low);
+    let high =
+        load_first_turns::<Batch, HeadCluster, HeadSlices<Count>, _, _, _>(device, &rotation.high);
+    turn(device, heads, (&low, &high), 0)
+}
+
+/// Every live row's key and value in its slot of the cache.
+#[inline]
+fn write(
+    device: &mut Device,
+    live: Live<(), Batch>,
+    cache: &mut Blocks<KvHeads, Head>,
+    slots: &HbmTensor<i32, Chip, m![Batch]>,
+    keys: &Heads<KvHeads>,
+    values: &Rows<KvWidth>,
+) {
+    type Written<E> = DmTensor<bf16, Chip, m![1 # 2], m![KvHeads, 1 # 128], E>;
+    let mut tokens = Written::<m![Batch, KeyValue, Head]>::new();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            keys.view(),
+            tokens
+                .view_mut()
+                .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(0),
+        ),
+    );
+    // SAFETY: a row's features are its heads' in order.
+    let values = unsafe { values.view().reshape::<Chip, m![Batch, KvHeads, Head]>() };
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            values,
+            tokens
+                .view_mut()
+                .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(1),
+        ),
+    );
+    Scatter.forward(device, (cache, (slots, live), &tokens));
+}
+
+/// The heads of a pass times the sigmoid of their gate, as rows for the output projection.
+#[inline]
+fn gate_heads(
+    device: &mut Device,
+    pass: usize,
+    heads: &tile::Heads<Batch, KvHeads, Groups, Head>,
+    gate: &Rows<Width>,
+    gated: &mut Rows<Width>,
+) {
+    type Attended = tile::Heads<Batch, KvHeads, Groups, Head>;
+    // SAFETY: a row's features are its heads' in order.
+    let gate = unsafe {
+        gate.view()
+            .reshape::<Chip, m![Batch, KvHeads, Groups, Head]>()
+    };
+    let gate = contramap::<Attended, { Transport::Tdma }, (), _>(
+        device,
+        gate.tile::<m![Batch / 16], 1, m![
+            Batch / 16 = 1 # (Batch / 16), Batch % 16, KvHeads, Groups, Head
+        ]>(pass),
+    );
+    let gate = map(
+        &mut *device,
+        Map::<Attended>::on(|x| x.sigmoid()),
+        gate.view(),
+    );
+    let product: Attended = zip_with(
+        &mut *device,
+        ZipWith::<Attended, Interleave<m![1, Groups], m![Head / 8]>>::on(|pair, ()| pair.zip_mul()),
+        (heads.view(), gate.view(), ()),
+    );
+    // SAFETY: as the gate.
+    let gated = unsafe {
+        gated
+            .view_mut()
+            .reshape::<Chip, m![Batch, KvHeads, Groups, Head]>()
+    };
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            product.view(),
+            gated.tile::<m![Batch / 16], 1, m![
+                Batch / 16 = 1 #{!} (Batch / 16), Batch % 16, KvHeads, Groups, Head
+            ]>(pass),
+        ),
+    );
+}

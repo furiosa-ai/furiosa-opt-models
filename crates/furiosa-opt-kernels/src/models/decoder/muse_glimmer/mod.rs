@@ -1,5 +1,6 @@
 //! Muse Glimmer's language model in block-scaled FP8: rotary sliding layers and unrotated full
-//! ones, each a gated attention and a SwiGLU between norms on both sides of their branches.
+//! ones, each a gated attention and a SwiGLU between norms on both sides of their branches, up to
+//! 64 rows a launch.
 
 use super::gemma4::Layers;
 use crate::Module;
@@ -23,6 +24,7 @@ use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::transformer::SandwichNorm;
 use crate::modules::{attention, language};
+use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
@@ -31,7 +33,10 @@ use crate::tensor::{Chip, Parameter};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
+mod schedule;
+
 axes![
+    Batch = 64, // the rows of a launch
     Intermediate = 19968,
     Vocabulary = 202048,
     Padded = 202752, // vocabulary rows the head computes, a whole number of its passes
@@ -242,7 +247,8 @@ pub type Model = language::Decoder<
 #[transfer(manual)]
 pub struct ForCausalLM<Tree = Model>(pub Tree);
 
-/// A launch takes every row through the tree at once.
+/// A launch takes eight rows at a time through the tree. Rows of one prompt read the keys of those
+/// before them, which an earlier tile has written.
 impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for ForCausalLM {
     type Output = Tokens;
 
@@ -250,20 +256,42 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for ForCausalLM {
     fn forward(
         &self,
         device: &mut Device,
-        (input, (sliding, full)): (&'i Input, Caches<'c>),
+        (Input { rows, .. }, (sliding, full)): (&'i Input, Caches<'c>),
     ) -> Tokens {
-        let live = Live::<(), Capacity>::read(&input.live);
-        let contexts = (
-            &input.sliding.context(&input.rotation, live),
-            &input.full.context((), live),
-        );
-        let mut layers = (sliding.each_mut(), full.each_mut());
-        self.0
-            .forward(device, (&input.tokens, contexts, &mut layers))
+        let live = Live::<(), Batch>::read(&rows.live);
+        let mut chosen = Tokens::new();
+        for tile in 0..live.count::<Capacity>() {
+            let within = live.within::<Capacity>(tile);
+            let rotation = rows::turns(&rows.rotation, tile);
+            let (own, global) = (rows.sliding.tile(tile), rows.full.tile(tile));
+            let contexts = (&own.context(&rotation, within), &global.context((), within));
+            let mut layers = (sliding.each_mut(), full.each_mut());
+            let ids = rows::ids(&rows.tokens, tile);
+            let tokens = self.0.forward(&mut *device, (&ids, contexts, &mut layers));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    // SAFETY: a tile's rows are eight of the launch's in order.
+                    unsafe { tokens.view().reshape::<Chip, m![Batch % 8]>() },
+                    chosen
+                        .view_mut()
+                        .tile::<m![Batch / 8], 1, m![Batch / 8 = 1 #{!} (Batch / 8), Batch % 8]>(
+                            tile,
+                        ),
+                ),
+            );
+        }
+        chosen
     }
 }
 
-pub type Input = rows::Input<Rotation<Head, Chip, Capacity>, SlidingWindows, FullWindows>;
+/// The rows of a launch, and the most windows after its first that a row of each sixteen attends:
+/// of the sliding layers, then of the full ones.
+#[derive(DeviceSend)]
+pub struct Input {
+    pub rows: rows::Input<Rotation<Head, Chip, Batch>, SlidingWindows, FullWindows, Batch>,
+    pub longest: [HbmTensor<i32, Chip, m![Batch / 16]>; 2],
+}
 
 /// The sliding layers' caches and the full ones', each in layer order.
 pub type Caches<'c> = (
@@ -272,4 +300,4 @@ pub type Caches<'c> = (
 );
 
 /// Each row's next token; rows past the live ones are unspecified.
-pub type Tokens = HbmTensor<i32, Chip, m![Capacity]>;
+pub type Tokens = HbmTensor<i32, Chip, m![Batch]>;

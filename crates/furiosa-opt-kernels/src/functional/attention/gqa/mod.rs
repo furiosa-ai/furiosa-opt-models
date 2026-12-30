@@ -14,6 +14,7 @@ pub mod causal;
 pub(crate) mod paged;
 mod partition;
 pub(crate) mod shard;
+pub(crate) mod tile;
 
 axes![
     Cache = 512, // tokens one attention window holds; histories and block tables tile by it

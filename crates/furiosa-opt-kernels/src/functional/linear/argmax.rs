@@ -5,6 +5,7 @@ use crate::functional::linear::Groups;
 use crate::functional::linear::stream::{self, Block, Column, Columns, Logits, PassRows};
 use crate::functional::scalar;
 use crate::primitives::contramap::ClusterSwap;
+use crate::primitives::hardware::engine::VRF;
 use crate::primitives::hardware::layout::{
     BroadcastClusters as Cluster, RowGroups as Layout, Single,
 };
@@ -52,25 +53,34 @@ type OfRows<Rows> = Packets<Groups<Rows>, Lanes<Rows>>;
 type OverSummaries<V, Count, Batch, Rows> =
     Down<V, Packets<m![{ Batch }, { Count }], Lanes<Rows>>, Batch, Lanes<Rows>>;
 
+/// The row groups whose `Count` summaries a pass holds in registers: the most that divide the groups
+/// and leave the registers their cache.
 #[derive(Clone, Debug)]
-struct BatchSize<Rows>(PhantomData<Rows>);
+struct BatchSize<Rows, Count>(PhantomData<(Rows, Count)>);
 
-impl<Rows: AxisName> AxisName for BatchSize<Rows> {
+impl<Rows: AxisName, Count: M + 'static> AxisName for BatchSize<Rows, Count> {
     const NAME: Ident = Ident::new("BatchSize");
 
-    const SIZE: usize = if Rows::SIZE <= 64 {
-        <Groups<Rows> as M>::SIZE
-    } else {
-        8
+    const SIZE: usize = {
+        let mut size = if Rows::SIZE <= 64 {
+            <Groups<Rows> as M>::SIZE
+        } else {
+            8
+        };
+        while size > 1 && size * Count::SIZE * 32 > VRF - 1024 {
+            size /= 2;
+        }
+        assert!(<Groups<Rows> as M>::SIZE.is_multiple_of(size));
+        size
     };
 }
 
-type Batch<Rows> = m![{ Groups<Rows> } % ({ Symbol<BatchSize<Rows>> })];
+type Batch<Rows, Count> = m![{ Groups<Rows> } % ({ Symbol<BatchSize<Rows, Count>> })];
 
 /// Takes every logit difference of at least 2^-100 in magnitude past -2^26, where the exponential
 /// is 0: a smaller nonzero difference needs logits below 2^-76.
 const SCALE: f32 = 1.0e38;
-type Batches<Rows> = m![{ Groups<Rows> } / ({ Symbol<BatchSize<Rows>> })];
+type Batches<Rows, Count> = m![{ Groups<Rows> } / ({ Symbol<BatchSize<Rows, Count>> })];
 
 /// Each row's `Count` summaries in every slice of `Slices`.
 type Summaries<Chips, D, V, Count, Slices, Rows> = DmTensor<
@@ -440,7 +450,7 @@ fn chosen<V: AxisName, Rows: AxisName, Chips: M + 'static>(
 
 /// Each row's largest rank among its `Count` summaries that tie its maximum, in every slice of
 /// `Slices`.
-fn tied_rank<V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'static>(
+fn tied_rank<V: AxisName, Count: M + 'static, Slices: M, Rows: AxisName, Chips: M + 'static>(
     context: &mut Device,
     (ranks, maxima, maximum): Tied<'_, Chips, V, Count, Slices, Rows>,
 ) -> Summary<Chips, i32, V, Slices, Rows> {
@@ -459,34 +469,35 @@ fn tied_rank<V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'stati
         maxima.view(),
     );
     type Tile<Count, Rows> =
-        m![{ Count }, 1 # ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }];
-    type Place<Rows> = m![1 #{!} ({ Batches<Rows> }), { Batch<Rows> }, { Lanes<Rows> }];
+        m![{ Count }, 1 # ({ Batches<Rows, Count> }), { Batch<Rows, Count> }, { Lanes<Rows> }];
+    type Place<Count, Rows> =
+        m![1 #{!} ({ Batches<Rows, Count> }), { Batch<Rows, Count> }, { Lanes<Rows> }];
     let mut rank: Summary<Chips, i32, V, Slices, Rows> = DmTensor::new();
     #[unroll]
-    for batch in 0..<Batches<Rows> as M>::SIZE {
+    for batch in 0..<Batches<Rows, Count> as M>::SIZE {
         let ranks = contramap::<
             VrfTensor<
                 i32,
                 Chips,
                 stream::Cluster<V>,
                 Slices,
-                m![{ Batch<Rows> }, { Count }, { Lanes<Rows> }],
+                m![{ Batch<Rows, Count> }, { Count }, { Lanes<Rows> }],
             >,
             { Transport::Direct(Tu::Sub) },
-            Packets<m![{ Batch<Rows> }, { Count }], Lanes<Rows>>,
+            Packets<m![{ Batch<Rows, Count> }, { Count }], Lanes<Rows>>,
             _,
         >(
             &mut *context,
             ranks
                 .view()
-                .tile::<Batches<Rows>, 1, Tile<Count, Rows>>(batch),
+                .tile::<Batches<Rows, Count>, 1, Tile<Count, Rows>>(batch),
         );
         reduce(
             &mut *context,
             Reduce::<
                 { ReduceOp::Max },
-                DmTensor<i32, Chips, stream::Cluster<V>, Slices, Place<Rows>>,
-                OverSummaries<V, Count, Batch<Rows>, Rows>,
+                DmTensor<i32, Chips, stream::Cluster<V>, Slices, Place<Count, Rows>>,
+                OverSummaries<V, Count, Batch<Rows, Count>, Rows>,
             >::on(
                 |difference| difference.bits().add_sat(&ranks).narrow(),
                 |rank| rank.widen(),
@@ -494,8 +505,9 @@ fn tied_rank<V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'stati
             (
                 shifted
                     .view()
-                    .tile::<Batches<Rows>, 1, Tile<Count, Rows>>(batch),
-                rank.view_mut().tile::<Batches<Rows>, 1, Place<Rows>>(batch),
+                    .tile::<Batches<Rows, Count>, 1, Tile<Count, Rows>>(batch),
+                rank.view_mut()
+                    .tile::<Batches<Rows, Count>, 1, Place<Count, Rows>>(batch),
             ),
         );
     }

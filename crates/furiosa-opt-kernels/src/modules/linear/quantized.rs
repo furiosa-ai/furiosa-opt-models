@@ -14,8 +14,8 @@ use furiosa_opt_std::prelude::*;
 impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, &Rows<R, I>)> for Weight<I, O> {
     type Output = Rows<R, O>;
 
-    fn forward(&self, device: &mut Device, (_, input): (Live<(), R>, &Rows<R, I>)) -> Self::Output {
-        fp8::rows::project_live(device, input, &self.codes, &self.scales)
+    fn forward(&self, device: &mut Device, (live, rows): (Live<(), R>, &Rows<R, I>)) -> Rows<R, O> {
+        fp8::rows::project_live(device, live, self, rows)
     }
 }
 

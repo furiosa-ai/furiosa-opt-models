@@ -4,6 +4,7 @@
 pub use adaptive::Shift;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+pub(crate) use gain::Gain;
 pub use gain::{Centered, Epsilon};
 pub use rms_norm::EPSILON;
 pub(crate) use rms_norm::{Learned, norm_parts, norm_rows};

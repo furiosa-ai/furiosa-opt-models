@@ -1,11 +1,12 @@
-//! Eight rows through one block-scaled projection: each weight byte is loaded once for all of them.
+//! Rows through block-scaled projections: each weight byte is loaded once for all of them.
 //!
 //! - A slice holds one owner's output rows over one panel, a run of whole 128-input blocks, so it
 //!   streams only its panel's weights; an owner's panels lie on consecutive slices.
-//! - Each row quantizes by its own 128-input groups' scales, and its codes are one of the slice's
-//!   eight tensor lanes.
+//! - Each row quantizes by its own 128-input groups' scales. [`Quantized`] rows serve every projection
+//!   of their features, and eight of them are the slice's tensor lanes in one contraction.
 //! - A block's FP32 sum takes the row's activation scale, then the block's weight scale; the blocks
 //!   add up within the slice and the panels across the owner's slices.
+//! - A weight slab meets every live tile of eight rows while the next slab arrives.
 
 use core::marker::PhantomData;
 
@@ -14,10 +15,15 @@ use furiosa_opt_std::prelude::*;
 use super::block::{FLOOR, GROUP, Group, RECIPROCAL};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, VRF};
+use crate::primitives::hardware::layout::Eight;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::reduce::Along;
-use crate::primitives::{Contract, Map, Reduce, Transport, contract, contramap, map, reduce};
+use crate::primitives::zip_with::Interleave;
+use crate::primitives::{
+    Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
+};
 use crate::tensor::Chip;
+use crate::tensor::live::Live;
 use crate::tensor::quantization::{BlockScales, Quantization, Scaled};
 
 /// The most blocks a panel holds: eight rows of its codes then take half of the tensor registers.
@@ -26,23 +32,19 @@ const DEPTH: usize = 32;
 /// The weight bytes of a slab that a slice holds.
 const SLAB: usize = 64 * 1024;
 
-/// How a projection's shape spreads over a cluster's slices.
-struct Layout {
+/// How the inputs of a projection spread over a cluster's slices.
+struct Panels {
     /// The 128-input blocks of a panel.
     blocks: usize,
     /// The slices an owner's panels take, padded to a power of two.
     ring: usize,
-    /// The output rows of an owner.
-    rows: usize,
-    /// The output rows of an owner that one weight slab carries.
-    slab: usize,
 }
 
-impl Layout {
+impl Panels {
     /// The fewest blocks a panel, an even count so that a row of its FP32 scales fills whole 8-byte
     /// SRAM words, whose owner's panels fit a processing element's slices, else two
-    /// elements', else the cluster's; the most rows a slab whose bytes and scales a slice holds.
-    const fn of(inputs: usize, outputs: usize) -> Self {
+    /// elements', else the cluster's.
+    const fn of(inputs: usize) -> Self {
         assert!(
             inputs.is_multiple_of(4 * GROUP),
             "each input half holds an even count of blocks"
@@ -59,7 +61,25 @@ impl Layout {
                 );
             }
         }
-        let ring = (groups / blocks).next_power_of_two();
+        Self {
+            blocks,
+            ring: (groups / blocks).next_power_of_two(),
+        }
+    }
+}
+
+/// How the outputs of a projection spread over the owners.
+struct Layout {
+    /// The output rows of an owner.
+    rows: usize,
+    /// The output rows of an owner that one weight slab carries.
+    slab: usize,
+}
+
+impl Layout {
+    /// The most rows a slab whose bytes and scales a slice holds.
+    const fn of(inputs: usize, outputs: usize) -> Self {
+        let Panels { blocks, ring } = Panels::of(inputs);
         let owners = 2 * SLICES / ring;
         assert!(
             outputs.is_multiple_of(8 * owners),
@@ -75,8 +95,6 @@ impl Layout {
             tiles -= 1;
         }
         Self {
-            blocks,
-            ring,
             rows,
             slab: 4 * tiles,
         }
@@ -85,25 +103,36 @@ impl Layout {
 
 /// The inputs of one panel.
 #[derive(Clone, Debug)]
-struct Panel<I, O>(PhantomData<(I, O)>);
+pub(crate) struct Panel<I>(PhantomData<I>);
 
-impl<I: AxisName, O: AxisName> AxisName for Panel<I, O> {
+impl<I: AxisName> AxisName for Panel<I> {
     const NAME: Ident = Ident::new("Panel");
-    const SIZE: usize = Layout::of(I::SIZE, O::SIZE).blocks * GROUP;
+    const SIZE: usize = Panels::of(I::SIZE).blocks * GROUP;
 }
 
 /// The slices of one owner.
 #[derive(Clone, Debug)]
-struct Ring<I, O>(PhantomData<(I, O)>);
+pub(crate) struct Ring<I>(PhantomData<I>);
 
-impl<I: AxisName, O: AxisName> AxisName for Ring<I, O> {
+impl<I: AxisName> AxisName for Ring<I> {
     const NAME: Ident = Ident::new("Ring");
-    const SIZE: usize = Layout::of(I::SIZE, O::SIZE).ring;
+    const SIZE: usize = Panels::of(I::SIZE).ring;
 }
+
+/// The owners of a cluster, each with a copy of the rows.
+#[derive(Clone, Debug)]
+pub(crate) struct Copies<I>(PhantomData<I>);
+
+impl<I: AxisName> AxisName for Copies<I> {
+    const NAME: Ident = Ident::new("Copies");
+    const SIZE: usize = SLICES / Ring::<I>::SIZE;
+}
+
+axes![Halves = 2];
 
 /// The output rows of one owner.
 #[derive(Clone, Debug)]
-struct Owned<I, O>(PhantomData<(I, O)>);
+pub(crate) struct Owned<I, O>(PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for Owned<I, O> {
     const NAME: Ident = Ident::new("Owned");
@@ -112,50 +141,58 @@ impl<I: AxisName, O: AxisName> AxisName for Owned<I, O> {
 
 /// The output rows of one owner that a weight slab carries.
 #[derive(Clone, Debug)]
-struct Slab<I, O>(PhantomData<(I, O)>);
+pub(crate) struct Slab<I, O>(PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for Slab<I, O> {
     const NAME: Ident = Ident::new("Slab");
     const SIZE: usize = Layout::of(I::SIZE, O::SIZE).slab;
 }
 
-type Inputs<I, O> = m![I % ({ Symbol<Panel<I, O>> })];
-type Blocks<I, O> = m![I % ({ Symbol<Panel<I, O>> }) / 128];
+type Inputs<I> = m![I % ({ Symbol<Panel<I>> })];
+type Blocks<I> = m![I % ({ Symbol<Panel<I>> }) / 128];
 /// The pairs of blocks whose scales a panel reads as one run each.
-type Pairs<I, O> = m![I % ({ Symbol<Panel<I, O>> }) / 256];
+type Pairs<I> = m![I % ({ Symbol<Panel<I>> }) / 256];
 type Outputs<I, O> = m![O % ({ Symbol<Owned<I, O>> })];
 type Slabs<I, O> = m![O % ({ Symbol<Owned<I, O>> }) / ({ Symbol<Slab<I, O>> })];
 type Carried<I, O> = m![O % ({ Symbol<Slab<I, O>> })];
 
 type Clusters<O> = m![O / (O / 2)];
 type Owners<I, O> = m![O % (O / 2) / ({ Symbol<Owned<I, O>> })];
-type Panels<I, O> = m![{ Owners<I, O> }, I / ({ Symbol<Panel<I, O>> }) # ({ Symbol<Ring<I, O>> })];
-type Reduced<I, O> = m![{ Owners<I, O> }, 1 # ({ Symbol<Ring<I, O>> })];
+type Slices<I, O> = m![{ Owners<I, O> }, I / ({ Symbol<Panel<I>> }) # ({ Symbol<Ring<I>> })];
+type Reduced<I, O> = m![{ Owners<I, O> }, 1 # ({ Symbol<Ring<I>> })];
 
-type Sliced<D, I, O, E> = DmTensor<D, Chip, Clusters<O>, Panels<I, O>, E>;
-type Register<I, O, E> = VrfTensor<f32, Chip, Clusters<O>, Panels<I, O>, E>;
+type Sliced<D, I, O, E> = DmTensor<D, Chip, Clusters<O>, Slices<I, O>, E>;
+type Register<I, O, E> = VrfTensor<f32, Chip, Clusters<O>, Slices<I, O>, E>;
+type Shared<I> = m![{ Symbol<Copies<I>> }, I / ({ Symbol<Panel<I>> }) # ({ Symbol<Ring<I>> })];
+type Copied<D, I, E> = DmTensor<D, Chip, m![Halves], Shared<I>, E>;
 pub(crate) type Rows<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 
 /// The values of a panel's groups, row by row.
-type Eighths<I, O, R> = Packets<
-    m![R, { Blocks<I, O> }, Group / 8],
+type Eighths<I, R> = Packets<
+    m![R % 8, { Blocks<I> }, Group / 8],
     m![Group % 8],
     m![Group % 8],
-    m![R, { Blocks<I, O> }, Group / 16],
+    m![R % 8, { Blocks<I> }, Group / 16],
     m![Group % 16],
 >;
 /// The same block by block, so a fold leaves a block's rows together.
-type ByBlock<I, O, R> = Packets<
-    m![{ Blocks<I, O> }, R, Group / 8],
+type ByBlock<I, R> = Packets<
+    m![{ Blocks<I> }, R % 8, Group / 8],
     m![Group % 8],
     m![Group % 8],
-    m![{ Blocks<I, O> }, R, Group / 16],
+    m![{ Blocks<I> }, R % 8, Group / 16],
     m![Group % 16],
 >;
 /// A slab's weights, a flit of inputs at a time.
-type Flits<I, O> = Packets<m![{ Carried<I, O> }, { Inputs<I, O> } / 32], m![I % 32]>;
+type Flits<I, O> = Packets<m![{ Carried<I, O> }, { Inputs<I> } / 32], m![I % 32]>;
 /// A slab's block sums.
-type Sums<I, O> = m![{ Carried<I, O> }, { Blocks<I, O> }];
+type Sums<I, O> = m![{ Carried<I, O> }, { Blocks<I> }];
+
+/// Rows projected into data memory: the first slice of an owner's holds its outputs of every row.
+pub(crate) type Projected<I, O, R> =
+    DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, m![R, { Outputs<I, O> }]>;
+/// Eight rows of a slab's outputs.
+type Part<I, O, R> = DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, m![R % 8, { Carried<I, O> }]>;
 
 /// A block-scaled weight of one chip.
 pub(crate) type Weight<I, O> = Scaled<
@@ -164,130 +201,350 @@ pub(crate) type Weight<I, O> = Scaled<
     { Quantization::FP8_BLOCK },
 >;
 
-/// Each live row projected as it would be alone; the live rows share one pass with the others.
-pub(crate) fn project_live<I: AxisName, O: AxisName, R: AxisName>(
-    device: &mut Device,
-    input: &Rows<R, I>,
-    weight: &HbmTensor<f8e4m3, Chip, m![O, I]>,
-    scales: &HbmTensor<f32, Chip, BlockScales<I, O>>,
-) -> Rows<R, O> {
-    const { assert!(R::SIZE == 8, "each row takes one of eight tensor lanes") };
-    let staged = contramap::<Sliced<bf16, I, O, m![R, { Inputs<I, O> }]>, { Transport::Tdma }, (), _>(
-        device, input,
-    );
-    // SAFETY: a panel is whole groups in order.
-    let staged: Sliced<bf16, I, O, m![R, { Blocks<I, O> }, Group]> = unsafe { staged.reshape() };
-    let activation: Sliced<f32, I, O, m![{ Blocks<I, O> }, R]> = reduce(
-        &mut *device,
-        Reduce::<
-            { ReduceOp::Max },
-            DmTensor<f32, _, _, _, _>,
-            Along<
-                Group,
-                ByBlock<I, O, R>,
-                m![{ Blocks<I, O> }, R],
-                Turned<m![{ Blocks<I, O> }, R / 2], m![R % 2]>,
-            >,
-        >::on(
-            |x| x.abs().narrow().mul(RECIPROCAL),
-            |largest| largest.pad().max(FLOOR),
-        ),
-        staged.view(),
-    );
-    let activation: Register<I, O, m![{ Blocks<I, O> }, R]> =
-        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+/// Rows of `I` features quantized by their groups' scales, a copy for each owner: what every
+/// projection of the features multiplies.
+pub(crate) struct Quantized<I: AxisName, R: AxisName> {
+    codes: Copied<f8e4m3, I, m![R, { Inputs<I> }]>,
+    scales: Copied<f32, I, m![R / 8, { Blocks<I> }, R % 8]>,
+}
+
+impl<I: AxisName, R: AxisName> Quantized<I, R> {
+    /// The live rows of `rows`, eight at a time.
+    pub(crate) fn new(device: &mut Device, live: Live<(), R>, rows: &Rows<R, I>) -> Self {
+        let (mut codes, mut scales) = (DmTensor::new(), DmTensor::new());
+        for tile in 0..live.count::<Eight>() {
+            let staged =
+                contramap::<Copied<bf16, I, m![R % 8, { Inputs<I> }]>, { Transport::Tdma }, (), _>(
+                    device,
+                    rows.view()
+                        .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, I]>(tile),
+                );
+            // SAFETY: a panel is whole groups in order.
+            let staged: Copied<bf16, I, m![R % 8, { Blocks<I> }, Group]> =
+                unsafe { staged.reshape() };
+            reduce(
+                &mut *device,
+                Reduce::<
+                    { ReduceOp::Max },
+                    Copied<f32, I, m![R / 8 = 1 #{!} (R / 8), { Blocks<I> }, R % 8]>,
+                    Along<
+                        Group,
+                        ByBlock<I, R>,
+                        m![{ Blocks<I> }, R % 8],
+                        Turned<m![{ Blocks<I> }, R % 8 / 2], m![R % 2]>,
+                    >,
+                >::on(
+                    |x| x.abs().narrow().mul(RECIPROCAL),
+                    |largest| largest.pad().max(FLOOR),
+                ),
+                (
+                    staged.view(),
+                    scales
+                        .view_mut()
+                        .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), { Blocks<I> }, R % 8]>(
+                            tile,
+                        ),
+                ),
+            );
+            let divisor = contramap::<
+                VrfTensor<f32, Chip, m![Halves], Shared<I>, m![{ Blocks<I> }, R % 8]>,
+                { Transport::Direct(Tu::Sub) },
+                (),
+                _,
+            >(
+                device,
+                scales
+                    .view()
+                    .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), { Blocks<I> }, R % 8]>(tile),
+            );
+            // SAFETY: a panel is whole groups in order.
+            let codes = unsafe {
+                codes
+                    .view_mut()
+                    .reshape::<Chip, m![Halves], Shared<I>, m![R, { Blocks<I> }, Group]>()
+            };
+            map(
+                &mut *device,
+                Map::<
+                    Copied<f8e4m3, I, m![R / 8 = 1 #{!} (R / 8), R % 8, { Blocks<I> }, Group]>,
+                    Eighths<I, R>,
+                >::on(|x| x.narrow().div(&divisor).widen()),
+                (
+                    staged.view(),
+                    codes.tile::<m![R / 8], 1, m![
+                        R / 8 = 1 #{!} (R / 8), R % 8, { Blocks<I> }, Group
+                    ]>(tile),
+                ),
+            );
+        }
+        Self { codes, scales }
+    }
+}
+
+impl<I: AxisName, O: AxisName> Weight<I, O> {
+    /// The scales of every slab.
+    fn land_scales(
+        &self,
+        device: &mut Device,
+    ) -> Sliced<f32, I, O, m![{ Pairs<I> }, { Outputs<I, O> } / 4, I % 256 / 128]> {
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, &self.scales)
+    }
+
+    /// The codes of one slab.
+    fn land(
+        &self,
+        device: &mut Device,
+        slab: usize,
+    ) -> Sliced<f8e4m3, I, O, m![{ Carried<I, O> }, { Inputs<I> }]> {
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
             device,
-            activation.view(),
-        );
-    let codes: Sliced<f8e4m3, I, O, m![R, { Blocks<I, O> }, Group]> = map(
-        &mut *device,
-        Map::<DmTensor<f8e4m3, _, _, _, _>, Eighths<I, O, R>>::on(|x| {
-            x.narrow().div(&activation).widen()
-        }),
-        staged.view(),
-    );
-    // SAFETY: the inverse of the relabel above.
-    let codes: Sliced<f8e4m3, I, O, m![R, { Inputs<I, O> }]> = unsafe { codes.reshape() };
-    let lanes: TrfTensor<f8e4m3, Chip, Clusters<O>, Panels<I, O>, m![R], Inputs<I, O>> =
-        contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            codes.view(),
-        );
-    let scales = contramap::<
-        Sliced<f32, I, O, m![{ Pairs<I, O> }, { Outputs<I, O> } / 4, I % 256 / 128]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, scales);
-    let mut partials: Sliced<f32, I, O, m![{ Outputs<I, O> }, R]> = DmTensor::new();
-    #[unroll]
-    for slab in 0..<Slabs<I, O> as M>::SIZE {
-        let weight = contramap::<
-            Sliced<f8e4m3, I, O, m![{ Carried<I, O> }, { Inputs<I, O> }]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(
-            device,
-            weight.view().tile::<Slabs<I, O>, 1, m![
+            self.codes.view().tile::<Slabs<I, O>, 1, m![
                 O / ({ Symbol<Owned<I, O>> }),
                 { Slabs<I, O> } = 1 # ({ Slabs<I, O> }),
                 { Carried<I, O> },
                 I
             ]>(slab),
-        );
-        let scale: Register<I, O, m![{ Carried<I, O> } / 4, { Blocks<I, O> }, 1 # 8]> =
-            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device,
-                scales.view().tile::<Slabs<I, O>, 1, m![
-                    { Pairs<I, O> },
-                    { Slabs<I, O> } = 1 # ({ Slabs<I, O> }),
-                    { Carried<I, O> } / 4,
-                    I % 256 / 128
-                ]>(slab),
-            );
-        contract(
-            &mut *device,
-            Contract::<
-                Sliced<f32, I, O, m![{ Carried<I, O> }, R]>,
-                { Transport::Direct(Tu::Main) },
-                Nest<
-                    Flits<I, O>,
-                    Packets<m![{ Sums<I, O> }, I % 128 / 64], m![I % 64]>,
-                    Packets<Sums<I, O>, m![1]>,
-                    Packets<Sums<I, O>, m![R]>,
+        )
+    }
+}
+
+/// Eight rows in the registers of a projection's slices, and their scales.
+type Lanes<I, O, R> = TrfTensor<f8e4m3, Chip, Clusters<O>, Slices<I, O>, m![R % 8], Inputs<I>>;
+type Divisors<I, O, R> = Register<I, O, m![{ Blocks<I> }, R % 8]>;
+/// The scales of a slab's weights in registers.
+type SlabScales<I, O> = Register<I, O, m![{ Carried<I, O> } / 4, { Blocks<I> }, 1 # 8]>;
+
+/// Tile `tile` of `rows` in the registers of the slices that project it.
+#[inline]
+fn fill<I: AxisName, O: AxisName, R: AxisName>(
+    device: &mut Device,
+    rows: &Quantized<I, R>,
+    tile: usize,
+) -> (Lanes<I, O, R>, Divisors<I, O, R>) {
+    // SAFETY: each owner has a copy of the rows.
+    let codes = unsafe {
+        rows.codes
+            .view()
+            .reshape::<Chip, Clusters<O>, Slices<I, O>, m![R, { Inputs<I> }]>()
+    };
+    // SAFETY: as the codes.
+    let scales = unsafe {
+        rows.scales
+            .view()
+            .reshape::<Chip, Clusters<O>, Slices<I, O>, m![R / 8, { Blocks<I> }, R % 8]>()
+    };
+    (
+        contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            codes.tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { Inputs<I> }]>(tile),
+        ),
+        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            scales.tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), { Blocks<I> }, R % 8]>(tile),
+        ),
+    )
+}
+
+/// The scales of slab `slab` in registers.
+#[inline]
+fn hold<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    scales: &Sliced<f32, I, O, m![{ Pairs<I> }, { Outputs<I, O> } / 4, I % 256 / 128]>,
+    slab: usize,
+) -> SlabScales<I, O> {
+    contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+        device,
+        scales.view().tile::<Slabs<I, O>, 1, m![
+            { Pairs<I> },
+            { Slabs<I, O> } = 1 # ({ Slabs<I, O> }),
+            { Carried<I, O> } / 4,
+            I % 256 / 128
+        ]>(slab),
+    )
+}
+
+/// Eight rows times a slab, stored in `into`: the block sums of each slice, then those of an owner's
+/// slices.
+#[inline]
+fn multiply<I: AxisName, O: AxisName, R: AxisName, E: M>(
+    device: &mut Device,
+    (weight, scale): (
+        &Sliced<f8e4m3, I, O, m![{ Carried<I, O> }, { Inputs<I> }]>,
+        &SlabScales<I, O>,
+    ),
+    (lanes, activation): (&Lanes<I, O, R>, &Divisors<I, O, R>),
+    into: DmTensorViewMut<'_, bf16, Chip, Clusters<O>, Reduced<I, O>, E>,
+) {
+    let partials: Sliced<f32, I, O, m![{ Carried<I, O> }, R % 8]> = contract(
+        &mut *device,
+        Contract::<
+            Sliced<f32, I, O, m![{ Carried<I, O> }, R % 8]>,
+            { Transport::Direct(Tu::Main) },
+            Nest<
+                Flits<I, O>,
+                Packets<m![{ Sums<I, O> }, I % 128 / 64], m![I % 64]>,
+                Packets<Sums<I, O>, m![1]>,
+                Packets<Sums<I, O>, m![R % 8]>,
+            >,
+        >::then(LaneMode::Interleaved, |x| {
+            x.plain()
+                .narrow()
+                .mul(activation)
+                .mul1(scale)
+                .reduce::<{ ReduceOp::Sum }, I, m![{ Carried<I, O> }, R % 8 / 4], m![R % 8 % 4]>()
+                .widen()
+        }),
+        (weight.view(), lanes, ()),
+    );
+    reduce(
+        device,
+        Reduce::<
+            { ReduceOp::Sum },
+            DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, E>,
+            reduce::Slices<
+                Packets<
+                    Carried<I, O>,
+                    m![R % 8],
+                    Turned<m![{ Carried<I, O> } / 4, R % 8], m![O % 4]>,
                 >,
-            >::then(LaneMode::Interleaved, |x| {
-                x.plain()
-                    .narrow()
-                    .mul(&activation)
-                    .mul1(&scale)
-                    .reduce::<{ ReduceOp::Sum }, I, m![{ Carried<I, O> }, R / 4], m![R % 4]>()
-                    .widen()
-            }),
+            >,
+        >::after(|x| x.narrow().widen()),
+        (partials.view(), into),
+    );
+}
+
+/// Where eight rows of a slab's outputs go among the outputs.
+type Place<I, O, R> = m![
+    R / 8 = 1 #{!} (R / 8),
+    R % 8,
+    { Slabs<I, O> } = 1 #{!} ({ Slabs<I, O> }),
+    { Carried<I, O> }
+];
+
+#[inline]
+fn place<'o, I: AxisName, O: AxisName, R: AxisName>(
+    output: &'o mut Projected<I, O, R>,
+    (tile, slab): (usize, usize),
+) -> DmTensorViewMut<'o, bf16, Chip, Clusters<O>, Reduced<I, O>, Place<I, O, R>> {
+    output
+        .view_mut()
+        .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, { Outputs<I, O> }]>(tile)
+        .tile::<Slabs<I, O>, 1, Place<I, O, R>>(slab)
+}
+
+/// The live rows through `weight`.
+#[inline]
+pub(crate) fn project<I: AxisName, O: AxisName, R: AxisName>(
+    device: &mut Device,
+    live: Live<(), R>,
+    weight: &Weight<I, O>,
+    rows: &Quantized<I, R>,
+) -> Projected<I, O, R> {
+    let mut output = DmTensor::new();
+    let scales = weight.land_scales(device);
+    let mut next = weight.land(device, 0);
+    let mut run = |device: &mut Device, weight: &Sliced<f8e4m3, _, _, _>, slab: usize| {
+        let scale = hold(device, &scales, slab);
+        for tile in 0..live.count::<Eight>() {
+            let (lanes, activation) = fill(device, rows, tile);
+            let into = place(&mut output, (tile, slab));
+            multiply(device, (weight, &scale), (&lanes, &activation), into);
+        }
+    };
+    #[unroll]
+    for slab in 1..<Slabs<I, O> as M>::SIZE {
+        let held = next;
+        next = weight.land(device, slab);
+        run(device, &held, slab - 1);
+    }
+    run(device, &next, const { <Slabs<I, O> as M>::SIZE - 1 });
+    output
+}
+
+/// `silu(gate) * up` of the live rows, each factor and the product rounded: a slab of both weights
+/// meets a tile of rows at once, so only the product is ever held for every output.
+#[inline]
+pub(crate) fn swiglu<I: AxisName, O: AxisName, R: AxisName>(
+    device: &mut Device,
+    live: Live<(), R>,
+    (gate, up): (&Weight<I, O>, &Weight<I, O>),
+    rows: &Quantized<I, R>,
+) -> Projected<I, O, R> {
+    let mut output = DmTensor::new();
+    let scales = (gate.land_scales(device), up.land_scales(device));
+    let mut next = (gate.land(device, 0), up.land(device, 0));
+    let mut run =
+        |device: &mut Device, weight: &(Sliced<_, _, _, _>, Sliced<_, _, _, _>), slab: usize| {
+            let held = (hold(device, &scales.0, slab), hold(device, &scales.1, slab));
+            for tile in 0..live.count::<Eight>() {
+                let (lanes, activation) = fill::<I, O, R>(device, rows, tile);
+                let (mut gated, mut raised) = (Part::<I, O, R>::new(), Part::<I, O, R>::new());
+                let lanes = (&lanes, &activation);
+                multiply(device, (&weight.0, &held.0), lanes, gated.view_mut());
+                multiply(device, (&weight.1, &held.1), lanes, raised.view_mut());
+                let gated = map(
+                    &mut *device,
+                    Map::<Part<I, O, R>>::on(|x| x.stash().sigmoid().mul(Stash)),
+                    gated.view(),
+                );
+                zip_with(
+                    &mut *device,
+                    ZipWith::<
+                        DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, Place<I, O, R>>,
+                        Interleave<m![R % 8], m![{ Carried<I, O> } / 8]>,
+                    >::on(|pair, ()| pair.zip_mul()),
+                    (
+                        gated.view(),
+                        raised.view(),
+                        (),
+                        place(&mut output, (tile, slab)),
+                    ),
+                );
+            }
+        };
+    #[unroll]
+    for slab in 1..<Slabs<I, O> as M>::SIZE {
+        let held = next;
+        next = (gate.land(device, slab), up.land(device, slab));
+        run(device, &held, slab - 1);
+    }
+    run(device, &next, const { <Slabs<I, O> as M>::SIZE - 1 });
+    output
+}
+
+/// Projected rows as a launch holds them, eight live rows a transfer.
+#[inline]
+pub(crate) fn store<I: AxisName, O: AxisName, R: AxisName>(
+    device: &mut Device,
+    live: Live<(), R>,
+    projected: &Projected<I, O, R>,
+) -> Rows<R, O> {
+    let mut rows = Rows::new();
+    for tile in 0..live.count::<Eight>() {
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
             (
-                weight.view(),
-                &lanes,
-                partials.view_mut().tile::<Slabs<I, O>, 1, m![
-                    { Slabs<I, O> } = 1 #{!} ({ Slabs<I, O> }),
-                    { Carried<I, O> },
-                    R
-                ]>(slab),
+                projected
+                    .view()
+                    .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { Outputs<I, O> }]>(tile),
+                rows.view_mut()
+                    .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, O]>(tile),
             ),
         );
     }
-    let output: DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, m![R, { Outputs<I, O> }]> = reduce(
-        &mut *device,
-        Reduce::<
-            { ReduceOp::Sum },
-            _,
-            reduce::Slices<
-                Packets<Outputs<I, O>, m![R], Turned<m![{ Outputs<I, O> } / 4, R], m![O % 4]>>,
-            >,
-        >::after(|x| x.narrow().widen()),
-        partials.view(),
-    );
-    contramap::<Rows<R, O>, { Transport::Tdma }, (), _>(device, &output)
+    rows
+}
+
+/// Each live row projected as it would be alone.
+pub(crate) fn project_live<I: AxisName, O: AxisName, R: AxisName>(
+    device: &mut Device,
+    live: Live<(), R>,
+    weight: &Weight<I, O>,
+    rows: &Rows<R, I>,
+) -> Rows<R, O> {
+    let rows = Quantized::new(&mut *device, live, rows);
+    let projected = project(&mut *device, live, weight, &rows);
+    store(device, live, &projected)
 }
 
 #[cfg(test)]
@@ -296,7 +553,6 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::primitives::hardware::layout::Eight;
-    use crate::tensor::live::Live;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

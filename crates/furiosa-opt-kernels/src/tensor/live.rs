@@ -184,6 +184,16 @@ impl<X, R: AxisName, B: AxisName> Live<X, R, B> {
         }
     }
 
+    /// The rows of [`Self::tile`] `index` as an envelope of `T` rows of their own.
+    pub(crate) fn within<T: AxisName>(&self, index: usize) -> Live<(), T> {
+        Live {
+            value: (),
+            rows: self.tile::<T>(index).rows,
+            start: 0,
+            envelope: PhantomData,
+        }
+    }
+
     /// The tiles of `T` rows holding live rows, the last possibly partial. Rounded up by addition,
     /// so a loop over them is allocated for exactly the envelope's tiles.
     #[expect(
