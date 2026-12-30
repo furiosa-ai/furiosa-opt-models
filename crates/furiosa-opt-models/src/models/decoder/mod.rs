@@ -256,6 +256,7 @@ pub struct Options {
     pub(crate) batch_invariant: bool,
     quantization: Option<Quantization>,
     adapters: bool,
+    rows: Option<usize>,
 }
 
 impl Options {
@@ -314,6 +315,14 @@ impl Options {
         }
     }
 
+    /// Select an implementation whose calls hold at least `rows` rows.
+    pub fn rows(self, rows: usize) -> Self {
+        Self {
+            rows: Some(rows),
+            ..self
+        }
+    }
+
     /// Whether the decoder `spec` describes is one these options ask for.
     pub fn matches(&self, spec: &Spec) -> bool {
         self.refusal(spec).is_none()
@@ -343,6 +352,12 @@ impl Options {
         } else if self.adapters && spec.adapters.is_none() {
             let reason = format!("the {architecture} {size} implementation takes no adapter");
             ("adapters", reason)
+        } else if self.rows.is_some_and(|rows| rows > spec.rows) {
+            let reason = format!(
+                "the {architecture} {size} implementation holds {} rows a call",
+                spec.rows
+            );
+            ("rows", reason)
         } else if self.batch_invariant && spec.prompt_slots.is_some() {
             let reason = "a row's bits change with the rows beside it".to_owned();
             ("batch_invariant", reason)
@@ -392,7 +407,10 @@ mod tests {
             adapters: None,
             ..spec.clone()
         };
-        let asked = || Options::new().chips(1).architecture("Qwen3ForCausalLM");
+        let asked = || {
+            let options = Options::new().chips(1).rows(16);
+            options.architecture("Qwen3ForCausalLM")
+        };
         let served = asked().kv_cache(Dtype::Bf16);
         assert!(Options::new().matches(&spec) && Options::new().matches(&quantized));
         assert!(served.matches(&spec) && served.matches(&quantized));
@@ -411,6 +429,7 @@ mod tests {
             asked().chips(2),
             asked().architecture("Qwen3Model"),
             asked().kv_cache(Dtype::F8E4M3),
+            asked().rows(17),
         ] {
             assert!(!options.matches(&spec), "{options:?}");
         }

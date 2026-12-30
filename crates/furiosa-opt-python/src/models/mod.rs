@@ -455,6 +455,8 @@ assert repr(cache).startswith('Spec.Paged([0, 1, '), cache
 assert repr(spec).startswith(\"Spec(architecture='Qwen3ForCausalLM', \"), spec
 assert repr(cache) in repr(spec) and spec.rows > 0 and spec.window > 0, spec
 assert cache.fit(0) == 0 and 0 < cache.fit(2**30) <= cache.capacity
+assert CausalLM(roots[CausalLM][0], rows=spec.rows).spec == spec
+refuses(lambda: CausalLM(roots[CausalLM][0], rows=spec.rows + 1), NotImplementedError)
 assert spec.adapters.slots > 0 and spec.adapters.rank > 0
 assert repr(spec.adapters) in repr(spec), spec
 assert spec.num_labels is None and labelled.adapters is None

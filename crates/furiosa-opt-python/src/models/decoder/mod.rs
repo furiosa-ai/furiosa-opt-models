@@ -50,6 +50,7 @@ root! {
         ///     NotImplementedError: The checkpoint serves another root, or the registry refuses the
         ///         architecture or a requested option.
         #[new]
+        #[expect(clippy::too_many_arguments, reason = "Python names each argument")]
         #[pyo3(signature = (
             checkpoint,
             *,
@@ -59,6 +60,7 @@ root! {
             batch_invariant=false,
             quantization=None,
             adapters=false,
+            rows=None,
         ))]
         fn new(
             checkpoint: Checkpoint,
@@ -68,9 +70,11 @@ root! {
             batch_invariant: bool,
             quantization: Option<Quantization>,
             adapters: bool,
+            rows: Option<usize>,
         ) -> Result<Self, Error> {
-            let options =
-                options(chips, kv_cache, architecture, batch_invariant, quantization, adapters);
+            let options = options(
+                chips, kv_cache, architecture, batch_invariant, quantization, adapters, rows,
+            );
             Ok(Self(InMemory::Storage(models::Decoder::new(&checkpoint.0, options)?)))
         }
 
@@ -170,6 +174,7 @@ root! {
         ///     NotImplementedError: The checkpoint serves another root, or the registry refuses the
         ///         architecture or a requested option.
         #[new]
+        #[expect(clippy::too_many_arguments, reason = "Python names each argument")]
         #[pyo3(signature = (
             checkpoint,
             *,
@@ -179,6 +184,7 @@ root! {
             batch_invariant=false,
             quantization=None,
             adapters=false,
+            rows=None,
         ))]
         fn new(
             checkpoint: Checkpoint,
@@ -188,9 +194,11 @@ root! {
             batch_invariant: bool,
             quantization: Option<Quantization>,
             adapters: bool,
+            rows: Option<usize>,
         ) -> Result<Self, Error> {
-            let options =
-                options(chips, kv_cache, architecture, batch_invariant, quantization, adapters);
+            let options = options(
+                chips, kv_cache, architecture, batch_invariant, quantization, adapters, rows,
+            );
             Ok(Self(InMemory::Storage(models::CausalLM::new(&checkpoint.0, options)?)))
         }
 
@@ -290,6 +298,7 @@ root! {
         ///     NotImplementedError: The checkpoint serves another root, or the registry refuses the
         ///         architecture or a requested option.
         #[new]
+        #[expect(clippy::too_many_arguments, reason = "Python names each argument")]
         #[pyo3(signature = (
             checkpoint,
             *,
@@ -299,6 +308,7 @@ root! {
             batch_invariant=false,
             quantization=None,
             adapters=false,
+            rows=None,
         ))]
         fn new(
             checkpoint: Checkpoint,
@@ -308,9 +318,11 @@ root! {
             batch_invariant: bool,
             quantization: Option<Quantization>,
             adapters: bool,
+            rows: Option<usize>,
         ) -> Result<Self, Error> {
-            let options =
-                options(chips, kv_cache, architecture, batch_invariant, quantization, adapters);
+            let options = options(
+                chips, kv_cache, architecture, batch_invariant, quantization, adapters, rows,
+            );
             Ok(Self(InMemory::Storage(models::Classifier::new(&checkpoint.0, options)?)))
         }
 
@@ -448,6 +460,7 @@ fn options(
     batch_invariant: bool,
     quantization: Option<Quantization>,
     adapters: bool,
+    rows: Option<usize>,
 ) -> decoder::Options {
     let mut options = decoder::Options::new();
     if let Some(chips) = chips {
@@ -467,6 +480,9 @@ fn options(
     }
     if adapters {
         options = options.adapters();
+    }
+    if let Some(rows) = rows {
+        options = options.rows(rows);
     }
     options
 }
