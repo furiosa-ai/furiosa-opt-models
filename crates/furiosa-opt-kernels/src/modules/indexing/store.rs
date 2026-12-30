@@ -85,7 +85,7 @@ impl<D: MaterializableScalar, Chips: M, E: M>
         device: &mut Device,
         (input, output): (&HbmTensor<D, Chips, E>, &mut HbmTensor<D, Chips, E>),
     ) {
-        scatter::store(device, input, output)
+        scatter::scatter(device, input, output)
     }
 }
 

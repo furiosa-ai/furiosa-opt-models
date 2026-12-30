@@ -470,7 +470,7 @@ pub fn scatter_live<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
 }
 
 /// An HBM tensor into storage its caller owns, element for element.
-pub fn store<D: MaterializableScalar, Chips: M, E: M>(
+pub fn scatter<D: MaterializableScalar, Chips: M, E: M>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, E>,
     output: &mut HbmTensor<D, Chips, E>,

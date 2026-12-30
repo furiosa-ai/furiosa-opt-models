@@ -14,8 +14,8 @@ pub mod gather {
 pub mod scatter {
     pub(crate) use crate::kernels::embedding::scatter::{HiddenRows, Rows, scatter_rows};
     pub use crate::kernels::embedding::scatter::{
-        RegisterShape, Run, Slots, scatter_chosen, scatter_code_tile, scatter_codes, scatter_live,
-        scatter_live_pairs, scatter_pairs, scatter_prefix, scatter_spread, scatter_tile,
-        slice_scatter, slice_scatter_chosen, slice_scatter_rows, store,
+        RegisterShape, Run, Slots, scatter, scatter_chosen, scatter_code_tile, scatter_codes,
+        scatter_live, scatter_live_pairs, scatter_pairs, scatter_prefix, scatter_spread,
+        scatter_tile, slice_scatter, slice_scatter_chosen, slice_scatter_rows,
     };
 }

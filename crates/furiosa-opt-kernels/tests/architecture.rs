@@ -529,6 +529,157 @@ fn functions_expose_no_register() {
     assert!(exposed.is_empty(), "keep in `kernels`: {exposed:#?}");
 }
 
+/// Every exported function of `functional` carries its `torch.nn.functional` name directly at its
+/// kernel definition (no `as` aliases), and every re-export is used by a module or model tree.
+#[test]
+fn functions_have_torch_names() {
+    fn allowed(group: &str, name: &str) -> bool {
+        let prefixes: &[&str] = match group {
+            "activation" => &[
+                "gelu",
+                "quick_gelu",
+                "sigmoid",
+                "silu",
+                "tanh",
+                "softplus",
+                "swiglu",
+            ],
+            "attention" => &[
+                "scaled_dot_product_attention",
+                "rms_norm",
+                "linear_joint",
+                "copy_tokens",
+                "scale",
+                "byte_offset",
+                "byte_offsets",
+            ],
+            "collective" => &["all_reduce", "all_gather", "add_partial", "reduce_packed"],
+            "convolution" => &[
+                "conv1d",
+                "conv_transpose1d",
+                "interpolate",
+                "unfold",
+                "patchify_channels",
+                "unpatchify_channels",
+                "add_scaled",
+                "mean",
+                "rows",
+                "store",
+            ],
+            "elementwise" => &[
+                "add",
+                "addcmul",
+                "mul",
+                "cast",
+                "clamp",
+                "lerp",
+                "denormalize",
+                "full",
+            ],
+            "embedding" => &["embedding", "scatter", "slice_scatter", "reorder"],
+            "linear" => &[
+                "linear",
+                "argmax",
+                "swiglu",
+                "shift_scale",
+                "read",
+                "write",
+                "land_columns",
+            ],
+            "normalization" => &["rms_norm", "layer_norm", "apply_norm", "store"],
+            "quantization" => &["quantize"],
+            "rotary" => &["rotate", "embedding", "temper"],
+            "routing" => &[
+                "topk",
+                "normalize_l1",
+                "router_weights",
+                "combine_experts",
+                "reduce_experts",
+            ],
+            "shape" => &["reshape", "cat", "trim", "read_span", "write_span"],
+            _ => &[],
+        };
+        prefixes
+            .iter()
+            .any(|prefix| name == *prefix || name.starts_with(&format!("{prefix}_")))
+    }
+
+    let modules = modules();
+    let mut bad = Vec::new();
+
+    for (path, text) in sources(FUNCTIONS) {
+        if shipped(&text)
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .any(|line| line.contains(" as "))
+        {
+            bad.push(format!("{path} re-exports with `as`"));
+        }
+    }
+
+    let files: BTreeMap<_, _> = sources("src")
+        .into_iter()
+        .map(|(path, _)| (module(&path), path))
+        .collect();
+    let file = |mut name: &str| {
+        while !files.contains_key(name) {
+            name = name.rsplit_once("::").unwrap().0;
+        }
+        files[name].as_str()
+    };
+    let consumers: Vec<(Vec<(String, String)>, &str)> = modules
+        .iter()
+        .filter(|(name, text)| {
+            text.contains("functional")
+                && (name.starts_with("crate::modules")
+                    || (name.starts_with("crate::models") && !schedules(file(name))))
+        })
+        .map(|(_, text)| (imports(text), text.as_str()))
+        .collect();
+
+    for (module, text) in &modules {
+        let Some(rest) = module.strip_prefix("crate::functional::") else {
+            continue;
+        };
+        let group = rest.split("::").next().unwrap();
+        let rel_mod = module.strip_prefix("crate::").unwrap();
+        for (name, path) in imports(text) {
+            let is_fn = resolve(&modules, "crate", &path)
+                .and_then(|(decl_mod, decl_name)| item(&modules[&decl_mod], &decl_name))
+                .is_some_and(|decl| {
+                    decl.lines().any(|line| {
+                        let words: Vec<_> = paths(line).collect();
+                        words.windows(2).any(|w| w[0] == "fn" && w[1] == name)
+                    })
+                });
+            if is_fn && !allowed(group, &name) {
+                bad.push(format!("{module}::{name} is not an approved name"));
+            }
+            let full = format!("{rel_mod}::{name}");
+            let used = consumers.iter().any(|(uses, clean)| {
+                clean.contains(&full)
+                    || uses.iter().any(|(alias, upath)| {
+                        upath.ends_with(&full)
+                            || upath.split_once("functional::").is_some_and(|(_, suffix)| {
+                                let prefix = format!("functional::{suffix}::");
+                                full.strip_prefix(&prefix)
+                                    .is_some_and(|tail| clean.contains(&format!("{alias}::{tail}")))
+                            })
+                            || (upath.ends_with("::functional")
+                                && full.strip_prefix("functional::").is_some_and(|tail| {
+                                    clean.contains(&format!("{alias}::{tail}"))
+                                }))
+                    })
+            });
+            if !used {
+                bad.push(format!("{module}::{name} is unused by modules/models"));
+            }
+        }
+    }
+
+    assert!(bad.is_empty(), "fix functional surface: {bad:#?}");
+}
+
 /// A module calls functions, not the kernels that run them.
 #[test]
 fn modules_name_no_kernel() {

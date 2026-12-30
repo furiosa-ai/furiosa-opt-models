@@ -1,7 +1,6 @@
 //! Arithmetic of one element: sums, products, clamps and casts.
 
 pub(crate) use crate::kernels::activation::elementwise::Rows;
-pub use crate::kernels::activation::elementwise::{Part, Window};
 
 pub mod add {
     pub use crate::kernels::activation::elementwise::add::{add, add_rows, add_views, addcmul};
