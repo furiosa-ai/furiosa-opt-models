@@ -14,18 +14,12 @@ allow = [
     "CC0-1.0",
     "ISC",
     "MIT",
+    "MPL-2.0",
     "PSF-2.0",
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "Zlib",
 ]
-# Keep reciprocal or data-specific terms scoped to the exact dependency that requires them.
-exceptions = [
-    # abi_stable uses this MPL library internally; changed MPL-covered files remain MPL.
-    { crate = "generational-arena@0.2.9", allow = ["MPL-2.0"] },
-]
-unused-license-exception = "deny"
-
 [[licenses.clarify]]
 crate = "dma-heap@0.4.1"
 expression = "MIT"

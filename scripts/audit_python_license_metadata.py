@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Report PyPI SPDX license metadata for declared Python dependencies."""
+"""Fail closed on unapproved or unresolved direct Python dependency licenses."""
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import re
-import sys
+import tarfile
 import tomllib
 import urllib.error
 import urllib.request
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from license_expression import get_spdx_licensing
 from packaging.requirements import Requirement
@@ -32,8 +35,8 @@ def normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def external_requirements() -> tuple[dict[str, set[str]], set[str]]:
-    requirements: dict[str, set[str]] = defaultdict(set)
+def external_requirements() -> tuple[dict[tuple[str, str], set[str]], set[str]]:
+    requirements: dict[tuple[str, str], set[str]] = defaultdict(set)
     internal_projects: set[str] = set()
     project_data = [(path, tomllib.loads(path.read_text())) for path in PYPROJECTS]
     for _, data in project_data:
@@ -62,7 +65,9 @@ def external_requirements() -> tuple[dict[str, set[str]], set[str]]:
                 details = str(requirement.specifier) or "(no version constraint)"
                 if requirement.url:
                     details = f"URL: {requirement.url}"
-                requirements[name].add(f"{path.relative_to(ROOT)} [{section}]: {details}")
+                requirements[(name, details)].add(
+                    f"{path.relative_to(ROOT)} [{section}]: {details}"
+                )
     return requirements, internal_projects
 
 
@@ -128,76 +133,185 @@ def pypi_info(name: str, declarations: set[str]) -> tuple[str, dict | None, str 
             ):
                 continue
             candidates.append(candidate)
-        if candidates:
-            selected = str(max(candidates))
-            request = urllib.request.Request(
-                f"https://pypi.org/pypi/{name}/{selected}/json",
-                headers={"User-Agent": "furiosa-opt-license-audit/1"},
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=20) as response:
-                    info = json.load(response)["info"]
-                version = selected
-            except (
-                urllib.error.HTTPError,
-                urllib.error.URLError,
-                TimeoutError,
-                KeyError,
-                json.JSONDecodeError,
-            ) as error:
-                return selected, None, str(error)
+        if not candidates:
+            return "unresolved", None, "no non-yanked release satisfies declared specifiers"
+        selected = str(max(candidates))
+        request = urllib.request.Request(
+            f"https://pypi.org/pypi/{name}/{selected}/json",
+            headers={"User-Agent": "furiosa-opt-license-audit/1"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                info = json.load(response)["info"]
+            version = selected
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            TimeoutError,
+            KeyError,
+            json.JSONDecodeError,
+        ) as error:
+            return selected, None, str(error)
     return version, info, None
+
+
+def expression_is_allowed(expression, allowed: set[str]) -> bool:
+    """Check license choices: every AND term and at least one OR alternative."""
+    operator = str(getattr(expression, "operator", "")).strip()
+    if operator == "AND":
+        return all(expression_is_allowed(term, allowed) for term in expression.args)
+    if operator == "OR":
+        return any(expression_is_allowed(term, allowed) for term in expression.args)
+    if expression.__class__.__name__ == "LicenseWithExceptionSymbol":
+        return str(expression) in allowed
+    key = getattr(expression, "key", None)
+    return key in allowed
+
+
+def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
+    config = tomllib.loads((ROOT / "python-license-clarifications.toml").read_text())
+    clarifications: dict[tuple[str, str], dict[str, str]] = {}
+    for item in config.get("clarification", []):
+        key = normalized(item["name"]), item["version"]
+        if key in clarifications:
+            raise ValueError(f"duplicate Python license clarification for {key[0]}=={key[1]}")
+        if not re.fullmatch(r"[0-9a-f]{64}", item["evidence-sha256"]):
+            raise ValueError(f"invalid license evidence SHA-256 for {key[0]}=={key[1]}")
+        if "artifact-sha256" in item and not re.fullmatch(r"[0-9a-f]{64}", item["artifact-sha256"]):
+            raise ValueError(f"invalid artifact SHA-256 for {key[0]}=={key[1]}")
+        if "artifact-url" in item and not re.fullmatch(
+            r"[0-9a-f]{64}", item.get("artifact-sha256", "")
+        ):
+            raise ValueError(f"artifact URL requires SHA-256 for {key[0]}=={key[1]}")
+        if not item["evidence-url"].startswith("https://"):
+            raise ValueError(f"license evidence must use HTTPS for {key[0]}=={key[1]}")
+        if "artifact-url" in item and not item["artifact-url"].startswith("https://"):
+            raise ValueError(f"source artifact must use HTTPS for {key[0]}=={key[1]}")
+        if "evidence-file" in item and "artifact-url" not in item:
+            raise ValueError(f"archive file path requires artifact URL for {key[0]}=={key[1]}")
+        clarifications[key] = item
+    return clarifications
+
+
+def verify_license_evidence(clarification: dict[str, str]) -> None:
+    """Fetch and verify the exact license text cited by a manual clarification."""
+    source_url = clarification.get("artifact-url", clarification["evidence-url"])
+    parts = urlsplit(source_url)
+    download_url = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+    request = urllib.request.Request(
+        download_url, headers={"User-Agent": "furiosa-opt-license-audit/1"}
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        artifact = response.read()
+
+    if "artifact-url" in clarification:
+        if hashlib.sha256(artifact).hexdigest() != clarification["artifact-sha256"]:
+            raise ValueError(f"source artifact digest changed: {download_url}")
+        evidence_file = clarification.get("evidence-file")
+        if not evidence_file:
+            raise ValueError("archive license evidence requires evidence-file")
+        with tarfile.open(fileobj=io.BytesIO(artifact), mode="r:*") as source:
+            member = source.extractfile(evidence_file)
+            if member is None:
+                raise ValueError(f"license file {evidence_file!r} is missing from {download_url}")
+            license_text = member.read()
+    else:
+        license_text = artifact
+
+    if hashlib.sha256(license_text).hexdigest() != clarification["evidence-sha256"]:
+        raise ValueError(f"license evidence digest changed: {clarification['evidence-url']}")
 
 
 def main() -> int:
     deny = tomllib.loads((ROOT / "deny.toml").read_text())
-    rust_licenses = deny["licenses"]
-    cargo_about_accepted = set(rust_licenses["allow"])
-    for exception in rust_licenses.get("exceptions", []):
-        cargo_about_accepted.update(exception["allow"])
-    about = tomllib.loads((ROOT / "about.toml").read_text())
-    if set(about["accepted"]) != cargo_about_accepted:
-        print("about.toml and deny.toml SPDX allowlists differ", file=sys.stderr)
-        return 2
-
-    # Cargo exceptions are crate-scoped. They must not silently broaden the
-    # independent policy for Python dependencies.
-    allowed_python = set(rust_licenses["allow"])
+    allowed_python = set(deny["licenses"]["allow"])
+    clarifications = load_clarifications()
+    used_clarifications: set[tuple[str, str]] = set()
 
     requirements, _ = external_requirements()
     licensing = get_spdx_licensing()
     rows: list[tuple[str, str, str, str]] = []
+    verified_clarifications: set[tuple[str, str]] = set()
     disallowed = False
-    metadata_unavailable = False
-    for name, declarations in sorted(requirements.items()):
+    unresolved = False
+    for (name, _), declarations in sorted(requirements.items()):
         version, info, error = pypi_info(name, declarations)
         if error:
-            metadata_unavailable = True
+            unresolved = True
             rows.append((name, version, "Unresolved", f"PyPI metadata unavailable: {error}"))
             continue
         expression = (info or {}).get("license_expression")
+        clarification = clarifications.get((name, version))
+        status_prefix = ""
         if not expression:
-            legacy = (info or {}).get("license")
-            detail = "PyPI has no SPDX License-Expression metadata"
-            if legacy:
-                detail += f" (legacy License field: {legacy.splitlines()[0].strip()[:80]})"
-            rows.append((name, version, "Unresolved", detail))
-            continue
+            if clarification:
+                expression = clarification["expression"]
+                used_clarifications.add((name, version))
+                if (name, version) not in verified_clarifications:
+                    try:
+                        verify_license_evidence(clarification)
+                        verified_clarifications.add((name, version))
+                    except (
+                        OSError,
+                        tarfile.TarError,
+                        urllib.error.URLError,
+                        TimeoutError,
+                        ValueError,
+                    ) as error:
+                        unresolved = True
+                        rows.append(
+                            (
+                                name,
+                                version,
+                                "Unresolved",
+                                f"source license evidence could not be verified: {error}",
+                            )
+                        )
+                        continue
+                status_prefix = "Source-reviewed"
+                detail = (
+                    f"{expression}; [license source]({clarification['evidence-url']}) "
+                    f"(SHA-256 `{clarification['evidence-sha256']}`)"
+                )
+                if "evidence-file" in clarification:
+                    detail += f"; source file `{clarification['evidence-file']}`"
+                if "artifact-sha256" in clarification:
+                    detail += f"; source archive SHA-256 `{clarification['artifact-sha256']}`"
+            else:
+                unresolved = True
+                legacy = (info or {}).get("license")
+                detail = "PyPI has no SPDX License-Expression metadata"
+                if legacy:
+                    detail += f" (legacy License field: {legacy.splitlines()[0].strip()[:80]})"
+                rows.append((name, version, "Unresolved", detail))
+                continue
+        else:
+            detail = expression
         try:
             parsed = licensing.parse(expression, validate=True)
-            symbols = {symbol.key for symbol in licensing.license_symbols(parsed)}
         except Exception as error:
+            unresolved = True
             rows.append(
                 (name, version, "Unresolved", f"Invalid SPDX expression {expression!r}: {error}")
             )
             continue
-        if symbols.issubset(allowed_python):
-            rows.append((name, version, "SPDX match", expression))
+        if expression_is_allowed(parsed, allowed_python):
+            status = f"{status_prefix} SPDX match".strip()
+            rows.append((name, version, status, detail))
         else:
             disallowed = True
             rows.append(
-                (name, version, "SPDX mismatch", f"{expression} (outside approved SPDX set)")
+                (
+                    name,
+                    version,
+                    "SPDX mismatch",
+                    f"{expression} (no allowed license choice in deny.toml)",
+                )
             )
+
+    stale_clarifications = set(clarifications) - used_clarifications
+    if stale_clarifications:
+        unresolved = True
 
     today = datetime.now(UTC).date().isoformat()
     lines = [
@@ -215,12 +329,20 @@ def main() -> int:
         "",
         " ".join(
             [
-                "This is not a transitive Python dependency audit or a lockfile.",
-                "Packages without PyPI `License-Expression` metadata remain unresolved; legacy",
-                "free-text license fields are not treated as SPDX evidence. Review the source",
-                "package's license and terms for those entries before product-level clearance.",
+                "Unresolved metadata, invalid SPDX expressions, unapproved terms, stale source",
+                "clarifications, or PyPI query failures make this CI check fail. Exact-version",
+                "source-reviewed clarifications live in `python-license-clarifications.toml`; they",
+                "are used only when PyPI omits `License-Expression` and include a license-source",
+                "URL",
+                "and SHA-256. Legacy free-text metadata alone is not accepted as license evidence.",
             ]
         ),
+        "",
+        "This check covers direct declarations only, not transitive Python dependencies. The",
+        "repository `uv.lock` covers development tools and does not lock the vLLM/SGLang runtime",
+        "profiles. Those framework dependencies are ranges and extras resolved by downstream",
+        "installations. A complete product audit needs a release-specific lock for each supported",
+        "framework, Python, and platform profile, then a license scan of every locked package.",
         "",
         " ".join(
             [
@@ -234,14 +356,22 @@ def main() -> int:
     ]
     for name, version, status, detail in rows:
         escaped_detail = detail.replace("|", "\\|").replace("\n", " ")
-        lines.append(f"| `{name}` | `{version}` | **{status}** | {escaped_detail} |")
+        row = f"| `{name}` | `{version}` | **{status}** | {escaped_detail} |"
+        if row not in lines:
+            lines.append(row)
+    if stale_clarifications:
+        lines.extend(["", "## Stale source-reviewed clarifications", ""])
+        lines.extend(
+            f"- `{name}=={version}` no longer requires a clarification; remove or update it."
+            for name, version in sorted(stale_clarifications)
+        )
     report = "\n".join(lines) + "\n"
     print(report, end="")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as file:
             file.write(report)
-    return 1 if disallowed or metadata_unavailable else 0
+    return 1 if disallowed or unresolved else 0
 
 
 if __name__ == "__main__":

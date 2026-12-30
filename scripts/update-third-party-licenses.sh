@@ -29,9 +29,10 @@ for package in \
 done
 
 engine="$root/crates/furiosa-opt-python"
+python3 "$root/scripts/generate_cargo_about_config.py" "$root/deny.toml" "$tmp/about.toml"
 cargo about generate \
     --manifest-path "$engine/Cargo.toml" \
-    --config "$root/about.toml" \
+    --config "$tmp/about.toml" \
     --all-features \
     --locked \
     --fail \
