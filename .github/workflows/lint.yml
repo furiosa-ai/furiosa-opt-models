@@ -42,7 +42,7 @@ jobs:
       - name: Audit Python development dependency closure
         run: >-
           uv run --locked --only-group dev python scripts/audit_python_environment.py
-          --label development
+          --label development --scope development
 
       - name: Discover Go modules for license audit
         id: go-modules

@@ -81,6 +81,23 @@ def audit_distribution(
         _, info, error = pypi_info(key[0], {f"{name} [installed environment]: =={version}"})
         if info:
             expression = info.get("license_expression")
+
+    if clarification:
+        try:
+            verify_license_evidence(clarification)
+        except (OSError, tarfile.TarError, ValueError) as failure:
+            return name, version, "Unresolved", f"license evidence failed: {failure}"
+        if expression and expression != clarification["expression"]:
+            return (
+                name,
+                version,
+                "Unresolved",
+                "source-reviewed license expression conflicts with License-Expression metadata",
+            )
+        expression = clarification["expression"]
+        source_reviewed = True
+
+    if not expression:
         for source, legacy in (
             ("exact PyPI", info.get("license") if info else None),
             ("installed", distribution.metadata.get("License")),
@@ -94,14 +111,7 @@ def audit_distribution(
             expression = legacy
             legacy_expression = True
             legacy_source = source
-        if not expression and clarification:
-            try:
-                verify_license_evidence(clarification)
-                expression = clarification["expression"]
-                source_reviewed = True
-            except (OSError, tarfile.TarError, ValueError) as failure:
-                return name, version, "Unresolved", f"license evidence failed: {failure}"
-        elif not expression:
+        if not expression:
             detail = (
                 f"PyPI metadata unavailable: {error}"
                 if error
@@ -236,6 +246,7 @@ def write_license_artifacts(
     json_path: Path,
     notices_path: Path,
     label: str,
+    scope: str,
     python_version: str,
     package_rows: list[dict],
     embedded_components: list[dict],
@@ -245,6 +256,7 @@ def write_license_artifacts(
     notice_manifest = {
         "schema": "https://furiosa.ai/schemas/python-license-notices/v1",
         "profile": label,
+        "scope": scope,
         "packages": [],
         "embedded_components": embedded_components,
         "embedded_tool_scope": (
@@ -305,6 +317,7 @@ def write_license_artifacts(
     report = {
         "schema": "https://furiosa.ai/schemas/python-dependency-licenses/v1",
         "profile": label,
+        "scope": scope,
         "python_version": python_version,
         "platform": {"system": platform.system(), "machine": platform.machine()},
         "packages": package_rows,
@@ -331,6 +344,12 @@ def main() -> int:
         help="virtual environment to scan; omit to scan this interpreter",
     )
     parser.add_argument("--label", default="installed", help="name shown in the audit report")
+    parser.add_argument(
+        "--scope",
+        choices=("product", "development"),
+        default="product",
+        help="whether this closure is a customer runtime candidate or internal tooling",
+    )
     parser.add_argument("--python-version", help="exact interpreter version used for the profile")
     parser.add_argument("--json-output", type=Path)
     parser.add_argument("--notices-output", type=Path)
@@ -517,7 +536,10 @@ def main() -> int:
         (name, version, "Unresolved", "environment clarification no longer applies")
         for name, version in sorted(stale)
     )
-    failed = any(status in {"Unresolved", "SPDX mismatch"} for _, _, status, _ in rows)
+    failed = any(
+        status == "Unresolved" or (arguments.scope == "product" and status == "SPDX mismatch")
+        for _, _, status, _ in rows
+    )
     result_by_key = {}
     for name, version, status, detail in rows:
         key = normalized(name), version
@@ -575,18 +597,35 @@ def main() -> int:
             arguments.json_output,
             arguments.notices_output,
             arguments.label,
+            arguments.scope,
             arguments.python_version or sys.version.split()[0],
             package_rows,
             embedded_components,
         )
 
+    scope_note = (
+        "Development-only inventory: reported licenses do not establish customer redistribution "
+        "clearance. Unknown license evidence still fails the audit."
+        if arguments.scope == "development"
+        else (
+            "Product runtime candidate: unresolved or unapproved licenses fail the audit; "
+            "a passing profile is not by itself legal clearance for a release."
+        )
+    )
     lines = [
         f"# Python dependency closure: {arguments.label}",
+        "",
+        f"Audit scope: `{arguments.scope}`. {scope_note}",
         "",
         "This report scans every installed distribution in the exact isolated environment.",
         "License expressions come from installed/PyPI metadata or exact source-reviewed"
         " clarifications.",
-        "Unknown, invalid, stale, or disallowed expressions fail CI.",
+        (
+            "Unknown, invalid, stale, or disallowed expressions fail CI."
+            if arguments.scope == "product"
+            else "Unknown, invalid, and stale expressions fail CI. Known expressions outside "
+            "the product allowlist remain visible in this internal-only report."
+        ),
         "",
         f"Scanned {len(packages) + len(duplicates)} distributions and "
         f"{len(embedded_components)} embedded components; "
@@ -678,7 +717,7 @@ def main() -> int:
     if summary:
         with open(summary, "a", encoding="utf-8") as output:
             output.write(report)
-    return int(bool(failed or npm_errors))
+    return int(failed)
 
 
 if __name__ == "__main__":

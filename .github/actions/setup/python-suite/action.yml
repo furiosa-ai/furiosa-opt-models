@@ -209,6 +209,10 @@ runs:
         fi
 
         for fw in "${frameworks[@]}"; do
+          audit_scope=development
+          if [[ $SUITE == license && $LICENSE_PROFILE != test ]]; then
+            audit_scope=product
+          fi
           audit_args=(--environment "$PWD/.venv-$fw" --label "$fw-test-profile")
           if [[ $SUITE == license ]]; then
             audit_dir="$RUNNER_TEMP/python-license-audit/$fw-$LICENSE_PROFILE-py$PYTHON_VERSION"
@@ -216,10 +220,13 @@ runs:
             audit_args=(
               --environment "$PWD/.venv-$fw"
               --label "$fw-$LICENSE_PROFILE-cpython-$PYTHON_VERSION-linux-x86_64"
+              --scope "$audit_scope"
               --python-version "$PYTHON_VERSION"
               --json-output "$audit_dir/dependencies.json"
               --notices-output "$audit_dir/THIRD-PARTY-NOTICES.zip"
             )
+          else
+            audit_args+=(--scope "$audit_scope")
           fi
           audit_status=0
           uv run --locked --only-group dev \

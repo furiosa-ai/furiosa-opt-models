@@ -298,7 +298,7 @@ jobs:
       - name: Audit Python wheel build dependency closure
         run: >-
           uv run --locked --only-group build python scripts/audit_python_environment.py
-          --label python-wheel-build
+          --label python-wheel-build --scope development
 
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Build engine wheel

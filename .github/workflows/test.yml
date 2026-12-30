@@ -262,10 +262,12 @@ jobs:
         env:
           AUDIT_DIR: ${{ runner.temp }}/python-license-audit/${{ matrix.framework }}-${{ matrix.profile }}-py${{ matrix.python }}
           EXPECTED_PROFILE: ${{ matrix.framework }}-${{ matrix.profile }}-cpython-${{ matrix.python }}-linux-x86_64
+          EXPECTED_AUDIT_SCOPE: ${{ matrix.profile == 'test' && 'development' || 'product' }}
         run: |
           python3 - "$AUDIT_DIR" "$EXPECTED_PROFILE" <<'PY'
           import hashlib
           import json
+          import os
           import re
           import sys
           import zipfile
@@ -275,6 +277,7 @@ jobs:
 
           directory = Path(sys.argv[1])
           profile = sys.argv[2]
+          expected_scope = os.environ["EXPECTED_AUDIT_SCOPE"]
           report_path = directory / "dependencies.json"
           notices_path = directory / "THIRD-PARTY-NOTICES.zip"
           if not report_path.is_file() or report_path.stat().st_size == 0:
@@ -283,7 +286,11 @@ jobs:
               raise SystemExit(f"missing or empty notices archive: {notices_path}")
 
           report = json.loads(report_path.read_text())
-          if report.get("profile") != profile or not report.get("packages"):
+          if (
+              report.get("profile") != profile
+              or report.get("scope") != expected_scope
+              or not report.get("packages")
+          ):
               raise SystemExit(f"incomplete dependency report for {profile}")
           expected_python = profile.split("-cpython-", 1)[1].split("-linux", 1)[0]
           if report.get("python_version") != expected_python:
@@ -300,8 +307,11 @@ jobs:
               if notices.testzip() is not None:
                   raise SystemExit("notices archive contains a corrupt member")
               manifest = json.loads(notices.read("manifest.json"))
-              if manifest.get("profile") != profile:
-                  raise SystemExit("notices archive profile does not match dependency report")
+              if (
+                  manifest.get("profile") != profile
+                  or manifest.get("scope") != expected_scope
+              ):
+                  raise SystemExit("notices archive profile or scope does not match dependency report")
               report_packages = Counter(
                   (package["name"], package["version"]) for package in report["packages"]
               )
