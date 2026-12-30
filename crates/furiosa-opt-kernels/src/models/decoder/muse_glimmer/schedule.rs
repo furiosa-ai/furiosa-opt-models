@@ -4,6 +4,9 @@
 //!   attention reads in other slices pass through HBM, as a copy between slices costs more.
 //! - The queries, keys, values and the gate multiply one quantization of their rows, and so do the
 //!   two factors of the feed-forward, whose product stays in the slices that projected it.
+//! - Weights land while the work before them runs: the output projection's under the head norms, the
+//!   feed-forward's first slabs under the first attention window and the norm after the branch, and
+//!   the next layer's heads under the end of the feed-forward, inside a period of layers.
 //! - Sixteen rows attend in a pass. Every live row's key and value is stored before any row attends,
 //!   so the rows of one prompt read each other.
 
@@ -14,7 +17,7 @@ use super::{
 };
 use crate::functional::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::functional::attention::gqa::tile::{self, History, Pass};
-use crate::functional::linear::fp8::rows::{self as projection, Quantized};
+use crate::functional::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
 use crate::functional::normalization::{self, Centered, Gain};
 use crate::functional::rotary::Rotation;
 use crate::functional::rotary::turn::{load_first_turns, turn};
@@ -95,28 +98,26 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
             .weight
             .normalize(&mut *device, &embedded, &first.epsilon);
         for period in 0..FULL {
+            let first = period * RUN;
+            let mut heads = land_heads(device, &sliding_layers[first]);
             #[unroll]
             for offset in 0..RUN {
-                let at = period * RUN + offset;
-                hidden = layer(
-                    device,
-                    live,
-                    &sliding_layers[at],
-                    hidden,
-                    Some(&rows.rotation),
-                    &own,
-                    &mut sliding[at],
+                let (this, cache) = (
+                    &sliding_layers[first + offset],
+                    &mut sliding[first + offset],
                 );
+                let turns = Some(&rows.rotation);
+                let (rows, branch) = layer(device, live, (this, heads), hidden, turns, &own, cache);
+                heads = if offset + 1 < RUN {
+                    land_heads(device, &sliding_layers[first + offset + 1])
+                } else {
+                    land_heads(device, &full_layers[period])
+                };
+                hidden = close(device, live, this, rows, &branch);
             }
-            hidden = layer(
-                device,
-                live,
-                &full_layers[period],
-                hidden,
-                None,
-                &global,
-                &mut full[period],
-            );
+            let (this, cache) = (&full_layers[period], &mut full[period]);
+            let (rows, branch) = layer(device, live, (this, heads), hidden, None, &global, cache);
+            hidden = close(device, live, this, rows, &branch);
         }
         let normed = last.0.forward(&mut *device, &hidden);
         let tokens = head.to_dm(&mut *device).forward(&mut *device, &normed);
@@ -137,17 +138,40 @@ fn history<'i, Windows: AxisName>(
     }
 }
 
-/// A layer, whose heads turn by `rotation` where it has one.
+/// The weights that multiply a layer's first rows, as they land.
+struct HeadWeights {
+    keys: Landed<Hidden, KvWidth>,
+    values: Landed<Hidden, KvWidth>,
+    queries: Landed<Hidden, Width>,
+    gate: Landed<Hidden, Width>,
+}
+
+#[inline]
+fn land_heads<Position>(device: &mut Device, layer: &Layer<Position>) -> HeadWeights {
+    let GatedAttention {
+        attention, gate, ..
+    } = &layer.self_attn;
+    let Projection { query, key, value } = &attention.qkv.projection.projection;
+    HeadWeights {
+        keys: projection::land(device, &key.projection.0),
+        values: projection::land(device, &value.projection.0),
+        queries: projection::land(device, &query.projection.0),
+        gate: projection::land(device, &gate.0.0),
+    }
+}
+
+/// A layer up to its last projection, whose heads turn by `rotation` where it has one: the rows
+/// after the attention's branch, and the feed-forward's branch that [`close`] adds to them.
 #[inline]
 fn layer<Position, Windows: AxisName>(
     device: &mut Device,
     live: Live<(), Batch>,
-    layer: &Layer<Position>,
+    (layer, heads): (&Layer<Position>, HeadWeights),
     hidden: Spread<Hidden>,
     rotation: Option<&Rotation<Head, Chip, Batch>>,
     (reads, history): &(&Reads<Windows, Batch>, History<'_, Batch, Windows>),
     cache: &mut Blocks<KvHeads, Head>,
-) -> Spread<Hidden> {
+) -> (Spread<Hidden>, Projected<Intermediate, Hidden, Batch>) {
     let GatedAttention {
         attention,
         gate: ActivatedGate(gate, _),
@@ -159,14 +183,15 @@ fn layer<Position, Windows: AxisName>(
 
     let rows = normed(device, live, &layer.input_layernorm, &hidden);
     let rows = Quantized::new(&mut *device, live, &rows);
-    let keys = through(device, live, &key.projection, &rows);
-    let values = through(device, live, &value.projection, &rows);
-    let queries = through(device, live, &query.projection, &rows);
-    let gate = through(device, live, gate, &rows);
+    let keys = through(device, live, (&key.projection, heads.keys), &rows);
+    let values = through(device, live, (&value.projection, heads.values), &rows);
+    let queries = through(device, live, (&query.projection, heads.queries), &rows);
+    let gate = through(device, live, (gate, heads.gate), &rows);
+    let landed = projection::land(device, &output.0);
 
-    let keys = heads::<KvHeads, KvWidth>(device, &keys);
+    let keys = whole::<KvHeads, KvWidth>(device, &keys);
     let keys = normalize(device, &keys, &qkv.key_norm.epsilon, None);
-    let queries = heads::<Queries, Width>(device, &queries);
+    let queries = whole::<Queries, Width>(device, &queries);
     let ScaledQueryNorm(norm, scale) = &qkv.query_norm;
     let queries = normalize(device, &queries, &norm.epsilon, Some(&scale.0));
     let (queries, keys) = match rotation {
@@ -180,14 +205,26 @@ fn layer<Position, Windows: AxisName>(
     let queries = stored(device, &queries);
 
     let mut gated: Rows<Width> = HbmTensor::new();
-    for pass in 0..live.count::<Pass>() {
+    let factors = (&layer.mlp.gate_proj.0, &layer.mlp.up_proj.0);
+    let first = tile::land(device, 0, &queries, cache, history);
+    let slabs = (
+        projection::land(device, factors.0),
+        projection::land(device, factors.1),
+    );
+    let mut attend = |device: &mut Device, pass: usize, landed| {
         let attended = tile::attend::<_, _, _, _, _, { geometry::scale(Head::SIZE) }>(
-            device, pass, &queries, cache, history,
+            device, pass, landed, cache, history,
         );
         gate_heads(device, pass, &attended, &gate, &mut gated);
+    };
+    attend(device, 0, first);
+    // The passes after the first: a launch holds a live row.
+    for rest in 0..(live.rows() + const { Batch::SIZE - 1 }) % Batch::SIZE / Pass::SIZE {
+        let landed = tile::land(device, rest + 1, &queries, cache, history);
+        attend(device, rest + 1, landed);
     }
     let rows = Quantized::new(&mut *device, live, &gated);
-    let branch = through(device, live, output, &rows);
+    let branch = through(device, live, (output, landed), &rows);
     let branch = spread(device, live, &branch);
     let norm = &layer.post_attention_layernorm;
     let branch = (norm.weight).normalize(&mut *device, &branch, &norm.epsilon);
@@ -195,11 +232,25 @@ fn layer<Position, Windows: AxisName>(
 
     let rows = normed(device, live, &layer.pre_feedforward_layernorm, &hidden);
     let rows = Quantized::new(&mut *device, live, &rows);
-    let factors = (&layer.mlp.gate_proj.0, &layer.mlp.up_proj.0);
-    let product = projection::swiglu(device, live, factors, &rows);
+    let product = projection::swiglu(device, live, factors, slabs, &rows);
     let product: Rows<Intermediate> = projection::store(device, live, &product);
+    let down = &layer.mlp.down_proj;
+    let landed = projection::land(device, &down.0);
     let rows = Quantized::new(&mut *device, live, &product);
-    let branch = through(device, live, &layer.mlp.down_proj, &rows);
+    let branch = projection::project(device, live, &down.0, landed, &rows);
+    (hidden, branch)
+}
+
+/// The rows after a layer whose feed-forward projected `branch`.
+#[inline]
+fn close<Position>(
+    device: &mut Device,
+    live: Live<(), Batch>,
+    layer: &Layer<Position>,
+    hidden: Spread<Hidden>,
+    branch: &Projected<Intermediate, Hidden, Batch>,
+) -> Spread<Hidden> {
+    let branch: Rows<Hidden> = projection::store(device, live, branch);
     let branch = spread(device, live, &branch);
     let norm = &layer.post_feedforward_layernorm;
     let branch = (norm.weight).normalize(&mut *device, &branch, &norm.epsilon);
@@ -223,10 +274,10 @@ fn normed(
 fn through<I: AxisName, O: AxisName>(
     device: &mut Device,
     live: Live<(), Batch>,
-    projection: &Linear<I, O>,
+    (projection, landed): (&Linear<I, O>, Landed<I, O>),
     rows: &Quantized<I, Batch>,
 ) -> Rows<O> {
-    let projected = projection::project(&mut *device, live, &projection.0, rows);
+    let projected = projection::project(&mut *device, live, &projection.0, landed, rows);
     projection::store(device, live, &projected)
 }
 
@@ -263,7 +314,7 @@ fn spread<W: AxisName>(device: &mut Device, live: Live<(), Batch>, rows: &Rows<W
 
 /// Projected rows as heads, each whole in one slice.
 #[inline]
-fn heads<Count: AxisName, W: AxisName>(device: &mut Device, rows: &Rows<W>) -> Heads<Count> {
+fn whole<Count: AxisName, W: AxisName>(device: &mut Device, rows: &Rows<W>) -> Heads<Count> {
     const { assert!(Count::SIZE * Head::SIZE == W::SIZE) };
     // SAFETY: a row's features are its heads' in order.
     let rows = unsafe { rows.view().reshape::<Chip, m![Batch, Count, Head]>() };

@@ -105,7 +105,17 @@ pub(crate) trait Partition: Sized {
         rest: usize,
         mut window: impl FnMut(&mut Device, usize) -> (Partial<Self>, Local<Self>),
     ) -> Attended<Self> {
-        let (mut carry, mut running) = window(device, 0);
+        let first = window(device, 0);
+        Self::folded(device, first, rest, window)
+    }
+
+    /// [`Self::windows`] whose first window has been attended.
+    fn folded(
+        device: &mut Device,
+        (mut carry, mut running): (Partial<Self>, Local<Self>),
+        rest: usize,
+        mut window: impl FnMut(&mut Device, usize) -> (Partial<Self>, Local<Self>),
+    ) -> Attended<Self> {
         for at in 0..rest {
             let (partial, lse) = window(device, at + 1);
             (carry, running) = Self::fold(device, &carry, &running, &partial, &lse);

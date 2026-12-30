@@ -432,17 +432,37 @@ fn place<'o, I: AxisName, O: AxisName, R: AxisName>(
         .tile::<Slabs<I, O>, 1, Place<I, O, R>>(slab)
 }
 
-/// The live rows through `weight`.
+/// What a projection's first slab multiplies with, issued before its rows are ready.
+pub(crate) struct Landed<I: AxisName, O: AxisName> {
+    scales: Sliced<f32, I, O, m![{ Pairs<I> }, { Outputs<I, O> } / 4, I % 256 / 128]>,
+    slab: Sliced<f8e4m3, I, O, m![{ Carried<I, O> }, { Inputs<I> }]>,
+}
+
+/// Issues the scales and the first slab of `weight`.
+#[inline]
+pub(crate) fn land<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    weight: &Weight<I, O>,
+) -> Landed<I, O> {
+    Landed {
+        scales: weight.land_scales(device),
+        slab: weight.land(device, 0),
+    }
+}
+
+/// The live rows through `weight`, whose first slab has landed.
 #[inline]
 pub(crate) fn project<I: AxisName, O: AxisName, R: AxisName>(
     device: &mut Device,
     live: Live<(), R>,
     weight: &Weight<I, O>,
+    Landed {
+        scales,
+        slab: mut next,
+    }: Landed<I, O>,
     rows: &Quantized<I, R>,
 ) -> Projected<I, O, R> {
     let mut output = DmTensor::new();
-    let scales = weight.land_scales(device);
-    let mut next = weight.land(device, 0);
     let mut run = |device: &mut Device, weight: &Sliced<f8e4m3, _, _, _>, slab: usize| {
         let scale = hold(device, &scales, slab);
         for tile in 0..live.count::<Eight>() {
@@ -462,17 +482,19 @@ pub(crate) fn project<I: AxisName, O: AxisName, R: AxisName>(
 }
 
 /// `silu(gate) * up` of the live rows, each factor and the product rounded: a slab of both weights
-/// meets a tile of rows at once, so only the product is ever held for every output.
+/// meets a tile of rows at once, so only the product is ever held for every output. The first slabs
+/// have landed.
 #[inline]
 pub(crate) fn swiglu<I: AxisName, O: AxisName, R: AxisName>(
     device: &mut Device,
     live: Live<(), R>,
     (gate, up): (&Weight<I, O>, &Weight<I, O>),
+    (first, second): (Landed<I, O>, Landed<I, O>),
     rows: &Quantized<I, R>,
 ) -> Projected<I, O, R> {
     let mut output = DmTensor::new();
-    let scales = (gate.land_scales(device), up.land_scales(device));
-    let mut next = (gate.land(device, 0), up.land(device, 0));
+    let scales = (first.scales, second.scales);
+    let mut next = (first.slab, second.slab);
     let mut run =
         |device: &mut Device, weight: &(Sliced<_, _, _, _>, Sliced<_, _, _, _>), slab: usize| {
             let held = (hold(device, &scales.0, slab), hold(device, &scales.1, slab));
@@ -543,7 +565,8 @@ pub(crate) fn project_live<I: AxisName, O: AxisName, R: AxisName>(
     rows: &Rows<R, I>,
 ) -> Rows<R, O> {
     let rows = Quantized::new(&mut *device, live, rows);
-    let projected = project(&mut *device, live, weight, &rows);
+    let landed = land(&mut *device, weight);
+    let projected = project(&mut *device, live, weight, landed, &rows);
     store(device, live, &projected)
 }
 
