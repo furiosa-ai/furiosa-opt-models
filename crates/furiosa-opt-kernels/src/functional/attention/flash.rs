@@ -294,8 +294,8 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         let tile = query
             .view()
             .tile::<m![Q], { Rows::SIZE }, m![Q = 4096 # Q, Pairs, Duo, Head]>(from);
-        // The tile's rows are the query tile's in order; only the row axis is renamed.
-        let tile = tile.relabel::<Chips, m![Rows # Q, Pairs, Duo, Head]>();
+        // SAFETY: the tile's rows are the query tile's in order; only the row axis is renamed.
+        let tile = unsafe { tile.reshape::<Chips, m![Rows # Q, Pairs, Duo, Head]>() };
         contramap::<Query<Chips>, { Transport::Tdma }, (), _>(
             device,
             tile.tile::<m![Pairs], 1, m![Rows # Q, Pairs = 1 # Pairs, Duo, Head]>(pair),
@@ -341,8 +341,8 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         let tile = output
             .view_mut()
             .tile::<m![O], { Rows::SIZE }, m![O = 4096 #{!} O, Pairs, Duo, Head]>(to);
-        // The tile's rows are the query tile's in order; only the row axis is renamed.
-        let tile = tile.relabel::<Chips, m![Rows #{!} O, Pairs, Duo, Head]>();
+        // SAFETY: the tile's rows are the query tile's in order; only the row axis is renamed.
+        let tile = unsafe { tile.reshape::<Chips, m![Rows #{!} O, Pairs, Duo, Head]>() };
         let heads =
             tile.tile::<m![Pairs], 1, m![Rows #{!} O, Pairs = 1 #{!} Pairs, Duo, Head]>(pair);
         contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
@@ -365,8 +365,8 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         let tile = query
             .view()
             .tile::<m![Q], { TailRows::SIZE }, m![Q = 1024 # Q, Pairs, Duo, Head]>(from);
-        // The tile's rows are the unit's rows of each pair in order; only axes are renamed.
-        let tile = tile.relabel::<Chips, m![Rows % 1024 # Q, Pairs, Duo, Head]>();
+        // SAFETY: the tile's rows are the unit's rows of each pair in order; only axes are renamed.
+        let tile = unsafe { tile.reshape::<Chips, m![Rows % 1024 # Q, Pairs, Duo, Head]>() };
         let tile = tile.tile::<m![Pairs], 4, m![Rows % 1024 # Q, Pairs = 4 # Pairs, Duo, Head]>(
             (4 * unit).min(Pairs::SIZE - 4),
         );
@@ -425,8 +425,8 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         let tile = output
             .view_mut()
             .tile::<m![O], { TailRows::SIZE }, m![O = 1024 #{!} O, Pairs, Duo, Head]>(to);
-        // The tile's rows are the unit's rows of each pair in order; only axes are renamed.
-        let tile = tile.relabel::<Chips, m![Rows % 1024 #{!} O, Pairs, Duo, Head]>();
+        // SAFETY: the tile's rows are the unit's rows of each pair in order; only axes are renamed.
+        let tile = unsafe { tile.reshape::<Chips, m![Rows % 1024 #{!} O, Pairs, Duo, Head]>() };
         let tile = tile.tile::<m![Pairs], 4, m![
             Rows % 1024 #{!} O,
             Pairs = 4 #{!} Pairs,
