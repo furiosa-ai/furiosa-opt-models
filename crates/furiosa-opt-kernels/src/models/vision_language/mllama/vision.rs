@@ -4,10 +4,10 @@ use super::*;
 use crate::Module;
 use crate::functional::convolution::image::Grid;
 use crate::functional::shape::Sum;
-use crate::models::encoder::Unpositioned;
 use crate::modules::activation::{Gelu, Tanh};
 use crate::modules::diffusion::gated;
 use crate::modules::elementwise::Add;
+use crate::modules::identity::First;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::residual::Weighted;
@@ -85,7 +85,7 @@ impl<R: AxisName> Module<&HbmTensor<bf16, m![1], m![R, VisionWidth]>> for Norm {
 pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 
 type Attention = attention::Full<
-    attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, Unpositioned>,
+    attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, First>,
     crate::modules::attention::dot_product::Attention<PhantomData<VisionHeads>, Scalar<f32>>,
     Linear<VisionWidth, VisionWidth, 0>,
 >;

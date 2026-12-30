@@ -169,6 +169,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::identity::First;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::Topology;
     use std::cell::Cell;
@@ -232,16 +233,6 @@ mod tests {
         }
     }
 
-    struct Unpositioned;
-
-    impl Module<((i32, i32), &())> for Unpositioned {
-        type Output = (i32, i32);
-
-        fn forward(&self, _: &mut Device, (qk, _): ((i32, i32), &())) -> (i32, i32) {
-            qk
-        }
-    }
-
     /// The query, key and value projections each read and write only their own slot.
     #[test]
     fn projects_each_on_its_own_slot() {
@@ -300,7 +291,7 @@ mod tests {
                     key: Accumulate(2, &k),
                     value: Accumulate(3, &v),
                 },
-                positions: Unpositioned,
+                positions: First,
             },
             cache: KeyValue {
                 write: Place,

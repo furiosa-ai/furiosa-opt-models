@@ -12,15 +12,15 @@ pub struct Positioned<Projection, Position> {
     pub positions: Position,
 }
 
-impl<'x, Input, P, Q, K, V, PositionedQuery, PositionedKey, Projection, Position>
-    Module<(Input, &'x P)> for Positioned<Projection, Position>
+impl<Input, P, Q, K, V, PositionedQuery, PositionedKey, Projection, Position> Module<(Input, P)>
+    for Positioned<Projection, Position>
 where
     Projection: Module<Input, Output = (Q, K, V)>,
-    Position: Module<((Q, K), &'x P), Output = (PositionedQuery, PositionedKey)>,
+    Position: Module<((Q, K), P), Output = (PositionedQuery, PositionedKey)>,
 {
     type Output = (PositionedQuery, PositionedKey, V);
 
-    fn forward(&self, device: &mut Device, (input, positions): (Input, &'x P)) -> Self::Output {
+    fn forward(&self, device: &mut Device, (input, positions): (Input, P)) -> Self::Output {
         let (query, key, value) = self.projection.forward(&mut *device, input);
         let (query, key) = self.positions.forward(device, ((query, key), positions));
         (query, key, value)

@@ -11,6 +11,7 @@ use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Add;
+use crate::modules::identity::First;
 use crate::modules::linear::Linear;
 use crate::modules::linear::joint::Projection;
 use crate::modules::normalization::{RmsNorm, head};
@@ -62,21 +63,6 @@ where
     }
 }
 
-/// Drops unused attention positions before delegating to the QKV projection.
-#[derive(Clone, Debug, DeviceSend, Transfer)]
-pub struct Unpositioned<Qkv>(pub Qkv);
-
-impl<X, P, O, Qkv> Module<(X, P)> for Unpositioned<Qkv>
-where
-    Qkv: Module<X, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, _): (X, P)) -> O {
-        self.0.forward(device, input)
-    }
-}
-
 /// Two checkpoint-named pre-norm text layers, followed by the final RMS norm.
 ///
 /// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
@@ -93,12 +79,13 @@ pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Dram> =
 ///
 /// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Full<
-    Unpositioned<
+    attention::Positioned<
         attention::NormalizedQkv<
             Projection<Dense<W, full::Joint<A>, X>, flash::Head, Unrotated>,
             HeadNorm<Unrotated, X>,
             HeadNorm<Unrotated, X>,
         >,
+        First,
     >,
     Attention<PhantomData<Heads<A>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
     Dense<A, W, X>,

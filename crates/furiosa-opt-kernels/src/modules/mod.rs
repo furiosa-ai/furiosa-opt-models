@@ -11,6 +11,7 @@ pub mod convolution;
 pub mod diffusion;
 pub mod elementwise;
 pub mod feedforward;
+pub mod identity;
 pub mod image;
 pub mod indexing;
 pub mod language;

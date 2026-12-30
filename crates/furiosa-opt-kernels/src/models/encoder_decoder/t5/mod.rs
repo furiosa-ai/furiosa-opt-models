@@ -6,10 +6,11 @@
 //! - Heads have 64 features, and 32 relative-position buckets reach 128 positions.
 
 use crate::Module;
-use crate::models::encoder::{NormalizedEncoder, Unpositioned};
+use crate::models::encoder::NormalizedEncoder;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
+use crate::modules::identity::First;
 use crate::modules::indexing::Store;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
@@ -127,7 +128,7 @@ pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<f32, m![1], m![Vocabula
 
 type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
     attention::Full<
-        attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, Unpositioned>,
+        attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, First>,
         Attention<PhantomData<Heads>, Scalar<f32>>,
         Linear<KvWidth, Width>,
     >,

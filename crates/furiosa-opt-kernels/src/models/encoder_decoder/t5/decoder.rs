@@ -2,10 +2,10 @@
 
 use super::{Embedding, Linear, Mask, Norm, Positions, relative};
 use crate::Module;
-use crate::models::encoder::Unpositioned;
 use crate::modules::attention;
 use crate::modules::attention::dot_product;
 use crate::modules::elementwise::{Add, Scale};
+use crate::modules::identity::First;
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::{language, transformer};
 use crate::tensor::memory::{Ids, Rows};
@@ -103,7 +103,7 @@ pub type Layer<Width, KvWidth, Heads, F> = transformer::CrossLayer<
 
 type Attention<Width, KvWidth, Heads> = attention::Cached<
     attention::Projection<Linear<Width, KvWidth>>,
-    Unpositioned,
+    First,
     Scatter,
     Gather,
     dot_product::Attention<PhantomData<Heads>, Scalar<f32>>,

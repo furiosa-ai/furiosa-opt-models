@@ -6,6 +6,7 @@ use crate::functional::shape::Sum;
 use crate::modules::activation::QuickGelu;
 use crate::modules::attention::dot_product;
 use crate::modules::elementwise::Add;
+use crate::modules::identity::Identity;
 use crate::modules::indexing::Gather;
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::LayerNorm;
@@ -32,20 +33,8 @@ pub type ClipBody<C, H, W, P, D, I, A, const N: usize> = Body<
         Add,
     >,
     [Layer<D, I, A, QuickGelu>; N],
-    NoNorm,
+    Identity,
 >;
-
-/// Leaves image feature rows unnormalized where a tower omits normalization.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct NoNorm;
-
-impl<X> Module<X> for NoNorm {
-    type Output = X;
-
-    fn forward(&self, _: &mut Device, input: X) -> X {
-        input
-    }
-}
 
 /// Layer normalization consuming owned image feature rows.
 #[derive(DeviceSend)]

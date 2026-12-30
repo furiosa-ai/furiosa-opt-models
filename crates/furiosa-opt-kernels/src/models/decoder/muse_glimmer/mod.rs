@@ -15,6 +15,7 @@ use crate::modules::attention::dot_product::Attention;
 use crate::modules::attention::{NormalizedQkv, Projection};
 use crate::modules::elementwise::{Add, Multiply, Scale};
 use crate::modules::feedforward::glu::Glu;
+use crate::modules::identity::First;
 use crate::modules::indexing::Scatter;
 use crate::modules::language::{Argmax, Embedding, Greedy};
 use crate::modules::linear::Affine;
@@ -77,18 +78,6 @@ type Heads<Count, Width> =
     super::ProjectedHeads<Linear<Hidden, Width>, m![{ Symbol<Every<Count>> }, Head]>;
 type Table = Parameter<m![Vocabulary, Hidden], Chip, HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>>;
 type Scalar = HbmTensor<f32, Chip, m![1 # 8]>;
-
-/// Heads that nothing rotates.
-#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
-pub struct NoPosition;
-
-impl<X, Y> Module<(X, Y)> for NoPosition {
-    type Output = X;
-
-    fn forward(&self, _: &mut Device, (heads, _): (X, Y)) -> X {
-        heads
-    }
-}
 
 /// A token lookup whose rows pass a norm of their own.
 #[derive(DeviceSend, Transfer)]
@@ -224,7 +213,7 @@ type Layer<Position> = SandwichNorm<
 /// keep their order, and a launch returns each row's greatest.
 pub type Model = language::Decoder<
     NormalizedEmbedding<Together<Embedding<Vocabulary, Hidden, Chip, Table>>, Rms<(), Scalar>>,
-    Layers<[Layer<Each<Rotary<Head>>>; SLIDING], [Layer<NoPosition>; FULL]>,
+    Layers<[Layer<Each<Rotary<Head>>>; SLIDING], [Layer<First>; FULL]>,
     PerRow<
         RmsNorm<
             Hidden,

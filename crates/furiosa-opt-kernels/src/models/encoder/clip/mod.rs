@@ -1,34 +1,22 @@
 //! CLIP: text encoding with caller-owned visibility, intermediate features and a pooling readout,
 //! the image encoder, and their pairwise logits.
-use super::{NormalizedEncoder, Unpositioned};
+use super::NormalizedEncoder;
 use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::modules::activation::QuickGelu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Add;
+use crate::modules::identity::First;
 use crate::modules::language::Lookup;
 use crate::modules::language::{self, FeatureHead, Readout};
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::{LayerNorm, Normalize};
 use crate::modules::{attention, feedforward, transformer};
-use crate::primitives::hardware::layout::Single;
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;
 use std::marker::PhantomData;
-
-/// Leaves pooled text features unprojected.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct Unprojected;
-
-impl<Width: AxisName> Module<Rows<f32, Single, Width>> for Unprojected {
-    type Output = Rows<f32, Single, Width>;
-
-    fn forward(&self, _: &mut Device, input: Rows<f32, Single, Width>) -> Self::Output {
-        input
-    }
-}
 
 /// Text encoder with caller-selected row pooling and an optional projection.
 pub type Encoder<Body, Project> = language::Pooler<Body, Pool<Project>>;
@@ -120,7 +108,7 @@ pub type Embeddings<Vocabulary, Positions, Width> = language::ConditionedEmbeddi
 
 pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
     attention::Full<
-        attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
+        attention::Positioned<attention::Projection<Linear<Width, Width>>, First>,
         Attention<PhantomData<Heads>, Scalar<f32>>,
         Linear<Width, Width>,
     >,

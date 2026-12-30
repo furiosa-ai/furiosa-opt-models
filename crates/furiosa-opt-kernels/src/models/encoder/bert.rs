@@ -1,10 +1,10 @@
 //! Bidirectional token encoding with separately callable, rowwise prediction heads.
 
-use super::Unpositioned;
 use crate::Module;
 use crate::modules::activation::{Gelu, Tanh};
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::{Add, Convert as Cast};
+use crate::modules::identity::First;
 use crate::modules::indexing::Gather;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
@@ -107,7 +107,7 @@ pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, Scala
 
 pub type Layer<Width, Intermediate, Heads> = transformer::PostNorm<
     attention::Full<
-        attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
+        attention::Positioned<attention::Projection<Linear<Width, Width>>, First>,
         Attention<PhantomData<Heads>, Scalar<f32>>,
         Linear<Width, Width>,
     >,

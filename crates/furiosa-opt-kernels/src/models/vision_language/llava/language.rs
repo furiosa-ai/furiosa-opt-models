@@ -1,23 +1,20 @@
 //! The language decoder uses the checkpoint's Llama namespace and dense projections.
 
-use crate::Module;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry;
-use crate::functional::attention::gqa::Read;
+use crate::models::decoder;
 use crate::models::decoder::ProjectedHeads;
+use crate::models::decoder::mixtral::RowHead;
 use crate::modules::activation::Silu;
-use crate::modules::elementwise::{Add, Multiply};
-use crate::modules::feedforward::glu::Glu;
+use crate::modules::elementwise::Add;
 use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
-use crate::modules::shape::Reshape;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
 use crate::primitives::hardware::layout::Single;
-use crate::tensor::cache::Blocks;
 use furiosa_opt_std::prelude::*;
 
 /// Token lookup, causal decoder stack, final normalization, and vocabulary head.
@@ -38,7 +35,7 @@ pub(super) type Layer = PreNorm<
         Attend,
         Linear<QueryWidth, Hidden>,
     >,
-    FeedForward,
+    decoder::FeedForward<Linear<Hidden, Intermediate>, Silu, Linear<Intermediate, Hidden>>,
     Norm,
     Add,
 >;
@@ -47,70 +44,20 @@ type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, 
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
-// The grouped-query kernel distributes KV heads over sixteen lanes; this decoder has thirty-two.
-#[derive(Default, DeviceSend)]
-pub struct Attend;
-
-impl
-    Module<(
-        &HbmTensor<bf16, m![1], m![Queries, Head]>,
-        &Blocks<Heads, Head>,
-        &Read<Windows>,
-    )> for Attend
-{
-    type Output = HbmTensor<bf16, m![1], m![Queries, Head]>;
-
-    #[inline]
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: (
-            &HbmTensor<bf16, m![1], m![Queries, Head]>,
-            &Blocks<Heads, Head>,
-            &Read<Windows>,
-        ),
-    ) -> Self::Output {
-        todo!(
-            "NPU paged multi-head attention with thirty-two KV heads and a 1/sqrt(128) score scale"
-        )
-    }
-}
-
-type FeedForward = Glu<
-    Linear<Hidden, Intermediate>,
-    Silu,
-    Linear<Hidden, Intermediate>,
-    Multiply,
-    Linear<Intermediate, Hidden>,
->;
+// The kernel shares sixteen lanes among key/value heads and refuses this decoder's thirty-two.
+type Attend = decoder::Attend<Heads, Single, Head, { geometry::scale(Head::SIZE) }>;
 
 /// RMS normalization with the compiled checkpoint epsilon.
 pub(super) type Norm = RmsNorm<Hidden, { EPSILON.to_bits() as usize }>;
 
 /// Bias-free vocabulary projection with singleton row axes removed.
-#[derive(DeviceSend)]
-pub struct HeadProjection {
-    pub matrix: HeadMatrix,
-}
-
-impl<I, Rows, Logits, Out> Module<I> for HeadProjection
-where
-    Reshape<m![Single, Hidden]>: Module<I, Output = Rows>,
-    HeadMatrix: for<'x> Module<&'x Rows, Output = Logits>,
-    Reshape<m![Vocabulary]>: Module<Logits, Output = Out>,
-{
-    type Output = Out;
-
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let rows = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
-        let logits = self.matrix.forward(&mut *device, &rows);
-        Reshape::<m![Vocabulary]>::default().forward(device, logits)
-    }
-}
-
-type HeadMatrix = Affine<
-    HbmTensor<bf16, m![1], m![Vocabulary, Hidden]>,
-    [HbmTensor<bf16, m![1], m![Vocabulary]>; 0],
+pub type HeadProjection = RowHead<
+    Hidden,
+    Vocabulary,
+    Affine<
+        HbmTensor<bf16, m![1], m![Vocabulary, Hidden]>,
+        [HbmTensor<bf16, m![1], m![Vocabulary]>; 0],
+    >,
 >;
 
 /// Number of causal decoder layers.

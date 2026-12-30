@@ -3,11 +3,10 @@
 //! - Queries and keys are normalized over their whole projection width, and each row goes to 8 of
 //!   64 SwiGLU experts, weighed by their router probabilities as they are.
 
-use crate::Module;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::{Strategy, geometry};
-use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{RowHead, TopKRouter};
+use crate::models::decoder::{HeadNorm, ProjectedHeads};
 use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::{Add, Multiply};
@@ -18,7 +17,6 @@ use crate::modules::language::Embedding;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
-use crate::modules::shape::Reshape;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::tensor::scalar::F32;
@@ -45,31 +43,9 @@ type Qkv = attention::Projection<
     Projection<KvWidth, Heads>,
 >;
 
-#[derive(DeviceSend)]
-pub struct NormalizedHeads<Linear, Norm, View> {
-    pub linear: Linear,
-    pub norm: Norm,
-    pub view: PhantomData<View>,
-}
-
-impl<I, Projected, Normalized, O, Linear, Norm, View> Module<I>
-    for NormalizedHeads<Linear, Norm, View>
-where
-    Linear: Module<I, Output = Projected>,
-    Norm: for<'p> Module<&'p Projected, Output = Normalized>,
-    Reshape<View>: Module<Normalized, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let projected = self.linear.forward(&mut *device, input);
-        let normalized = self.norm.forward(&mut *device, &projected);
-        Reshape::<View>::default().forward(device, normalized)
-    }
-}
-
+/// The norm is over the features of every head together.
 type NormalizedProjection<Width, Count> =
-    NormalizedHeads<Linear<Hidden, Width>, RmsNorm<Width, EPSILON>, m![Count, Head]>;
+    ProjectedHeads<HeadNorm<Linear<Hidden, Width>, RmsNorm<Width, EPSILON>>, m![Count, Head]>;
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 

@@ -9,13 +9,13 @@
 //! [`TOKENS`] rows are pixel patches. Tile extraction, stitching and blending are caller work.
 
 use super::embeddings::Chips;
-use super::transformer::Unpositioned;
 use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::single;
 use crate::functional::embedding::scatter::{RegisterShape, Run};
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::Attention as Attend;
+use crate::modules::identity::First;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::normalization::head::UnitDivision;
 use crate::modules::vision::Registers;
@@ -167,12 +167,13 @@ pub type LayerState = ();
 
 /// Per-head projections, unit-gain Q/K normalization, one-span attention and output projection.
 pub type Attention<C = Chips, X = Dram> = attention::Full<
-    Unpositioned<
+    attention::Positioned<
         attention::NormalizedQkv<
             qkv::Projection<C, X>,
             UnitDivision<HeadWidth, EPSILON>,
             UnitDivision<HeadWidth, EPSILON>,
         >,
+        First,
     >,
     Attend<PhantomData<Heads>, F32<SCALE>>,
     Linear<AttentionWidth, Hidden, C, X>,

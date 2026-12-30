@@ -3,20 +3,8 @@
 
 use crate::Module;
 use crate::modules::diffusion::Modulated;
-use crate::tensor::memory::Transfer;
+use crate::modules::identity::First;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
-
-/// Leaves the updated image stream unchanged when a dual-stream layer has no extra stage.
-#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
-pub struct DropExtra;
-
-impl<X, Extra> Module<(X, Extra)> for DropExtra {
-    type Output = X;
-
-    fn forward(&self, _: &mut Device, (hidden, _): (X, Extra)) -> X {
-        hidden
-    }
-}
 
 /// One stream's modulation, norms, feed-forward and gate in a dual-stream layer.
 #[derive(DeviceSend)]
@@ -29,7 +17,7 @@ pub struct Stream<Modulation, Norm, FeedForward, Gate> {
 
 /// Updates two streams through one joint attention, then a modulated feed-forward per stream.
 #[derive(DeviceSend)]
-pub struct Dual<Left, Right, Attention, Extra = DropExtra> {
+pub struct Dual<Left, Right, Attention, Extra = First> {
     pub streams: (Left, Right),
     pub attention: Attention,
     pub extra: Extra,

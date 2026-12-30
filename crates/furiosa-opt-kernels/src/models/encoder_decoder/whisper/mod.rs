@@ -8,11 +8,11 @@
 use super::CrossDecoder;
 use crate::Module;
 use crate::functional::convolution::{Bias, Temporal};
-use crate::models::encoder::Unpositioned;
 use crate::modules::activation::Gelu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::convolution::{Convolution, Transpose};
 use crate::modules::elementwise::{Add, Scale};
+use crate::modules::identity::First;
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
@@ -141,7 +141,7 @@ type DecoderLayer<W, I, H, A> =
     transformer::CrossLayer<SelfAttention<W, H>, CrossAttention<W, H>, Mlp<W, I, A>, Norm<W>, Add>;
 
 type SelfAttention<W, H> =
-    attention::Cached<Projection<W>, Unpositioned, Scatter, Gather, Attend<H>, Linear<W, W>>;
+    attention::Cached<Projection<W>, First, Scatter, Gather, Attend<H>, Linear<W, W>>;
 
 type CrossAttention<W, H> =
     attention::Cross<Query<W>, SourceKeyValue<W>, Scatter, Gather, Attend<H>, Linear<W, W>>;

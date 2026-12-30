@@ -3,6 +3,7 @@ use super::{encoder, *};
 use crate::Module;
 use crate::functional::attention::table::{KeyValue, Read, Selection};
 use crate::functional::embedding::gather::RowStorage;
+use crate::models::decoder;
 use crate::modules::activation::{Silu, Tanh};
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::diffusion::gated;
@@ -176,29 +177,9 @@ where
     }
 }
 
-/// Projects hidden rows and applies untiled per-head RMS normalization.
-#[derive(DeviceSend)]
-pub struct NormalizedProjection<Out: AxisName> {
-    pub linear: Linear<Hidden, Out>,
-    pub norm: Untiled<Head>,
-}
-
-impl<I, Projected, Res, Out: AxisName> Module<I> for NormalizedProjection<Out>
-where
-    Linear<Hidden, Out>: Module<I, Output = Projected>,
-    Untiled<Head>: for<'x> Module<&'x Projected, Output = Res>,
-{
-    type Output = Res;
-
-    fn forward(&self, device: &mut Device, input: I) -> Res {
-        let projected = self.linear.forward(&mut *device, input);
-        self.norm.forward(device, &projected)
-    }
-}
-
 // A decoded row and the image rows come in no whole norm tile.
-type Query = NormalizedProjection<Hidden>;
-type Key = NormalizedProjection<KvWidth>;
+type Query = decoder::HeadNorm<Linear<Hidden, Hidden>, Untiled<Head>>;
+type Key = decoder::HeadNorm<Linear<Hidden, KvWidth>, Untiled<Head>>;
 
 /// Bias-free vocabulary projection returned as F32 scores.
 #[derive(DeviceSend)]

@@ -75,22 +75,10 @@ pub mod encode {
         }
     }
 
-    /// Returns the selected CLIP pooling row without applying a projection.
-    #[derive(Clone, Copy, Default, DeviceSend)]
-    pub struct UnprojectedPool;
-
-    impl<X> Module<X> for UnprojectedPool {
-        type Output = X;
-
-        fn forward(&self, _: &mut Device, input: X) -> X {
-            input
-        }
-    }
-
     /// Unprojected pooled text features from the smaller text tower.
     pub type Clip = clip::Encoder<
         clip::Text<Width<49408>, Tokens<77>, Width<768>, Width<3072>, Width<12>, 12>,
-        UnprojectedPool,
+        Identity,
     >;
 
     /// Token-level text features from the gated feed-forward tower.

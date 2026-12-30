@@ -1,12 +1,13 @@
 //! SigLIP: text and image encoders, their pairwise logits, and the image tower on its own.
 use super::clip;
 use super::clip::Linear;
-use super::clip::vision::{Body, Layer, Mlp, NoNorm, Norm, Patches, RowNorm};
+use super::clip::vision::{Body, Layer, Mlp, Norm, Patches, RowNorm};
 use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::modules::activation::NewGelu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Add;
+use crate::modules::identity::Identity;
 use crate::modules::indexing::Gather;
 use crate::modules::language::{self, Readout, SelectRow};
 use crate::modules::normalization::Normalize;
@@ -77,7 +78,7 @@ pub type Vision<C, H, W, P, D, I, A, const N: usize> =
 
 /// SigLIP patch encoding with no class token and a final normalization.
 pub type VisionBody<C, H, W, P, D, I, A, const N: usize> = Body<
-    vision::Embedding<Patch<C, D, P, P>, NoPrefix, Rows<f32, Patches<H, W, P>, D>, NoNorm, Add>,
+    vision::Embedding<Patch<C, D, P, P>, Identity, Rows<f32, Patches<H, W, P>, D>, Identity, Add>,
     [Layer<D, I, A, NewGelu>; N],
     RowNorm<D>,
 >;
@@ -92,15 +93,3 @@ pub type VisionHead<D, I, A> = vision::Pool<
     Linear<D, D>,
     Residual<Norm<D>, Mlp<D, I, NewGelu>, Add>,
 >;
-
-/// Leaves patch rows unchanged when an image tower has no class token.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct NoPrefix;
-
-impl<X> Module<X> for NoPrefix {
-    type Output = X;
-
-    fn forward(&self, _: &mut Device, input: X) -> X {
-        input
-    }
-}
