@@ -141,12 +141,15 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     assert error.value.option == option
 
 
-def test_defaults_grammar_backend_to_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The unsupported grammar feature does not import an absent SGLang backend at startup."""
+def test_leaves_grammar_backend_at_framework_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unset grammar backend stays unset for SGLang's own resolution pipeline."""
     import sglang.srt.arg_groups.model_override_base as model_overrides
+    from sglang.srt.configs.model_config import AttentionArch
 
     config = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="qwen3", quantization_config={}), is_generation=True
+        attention_arch=AttentionArch.MHA,
+        hf_config=SimpleNamespace(model_type="qwen3", quantization_config={}),
+        is_generation=True,
     )
     monkeypatch.setattr(model_overrides, "model_config_of", lambda _: config)
     monkeypatch.setattr("furiosa_opt_sglang.decoder.config.options", lambda *args, **kwargs: {})
@@ -162,7 +165,7 @@ def test_defaults_grammar_backend_to_none(monkeypatch: pytest.MonkeyPatch) -> No
 
     arguments.resolve_once()
 
-    assert arguments.grammar_backend == "none"
+    assert arguments.grammar_backend is None
 
 
 def sidecar(directory: Path) -> None:

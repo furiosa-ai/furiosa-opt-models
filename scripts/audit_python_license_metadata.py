@@ -31,7 +31,10 @@ def project_manifests() -> list[Path]:
     return sorted(
         path
         for path in ROOT.rglob("pyproject.toml")
-        if not generated_directories.intersection(path.relative_to(ROOT).parts)
+        if not any(
+            part in generated_directories or part.startswith(".venv")
+            for part in path.relative_to(ROOT).parts
+        )
     )
 
 

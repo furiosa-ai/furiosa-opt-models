@@ -80,6 +80,9 @@ def check_wheels(products: Path) -> None:
             compressed = names.get("compressed-tensors")
             if compressed is None or str(compressed.specifier) != "==0.18.0":
                 raise SystemExit(f"{wheel_files[0]} must require compressed-tensors==0.18.0")
+            torchvision = names.get("torchvision")
+            if torchvision is None or str(torchvision.specifier) != "==0.28.0":
+                raise SystemExit(f"{wheel_files[0]} must require torchvision==0.28.0")
             xgrammar = names.get("xgrammar")
             if (
                 xgrammar is None
@@ -137,6 +140,16 @@ def check_environment(framework: str) -> None:
     xgrammar = installed.get("xgrammar")
     if framework == "sglang" and (xgrammar is None or xgrammar.version != "0.2.7"):
         raise SystemExit("SGLang plugin environment must include xgrammar==0.2.7")
+    torchvision = installed.get("torchvision")
+    if framework == "sglang" and (
+        torchvision is None
+        or Version(torchvision.version).public != "0.28.0"
+        or Version(torchvision.version).local != "cpu"
+    ):
+        found = None if torchvision is None else torchvision.version
+        raise SystemExit(
+            f"SGLang plugin environment must use CPU torchvision==0.28.0; found {found}"
+        )
     plugin_name = canonicalize_name(project_data[framework]["project"]["name"])
     if plugin_name not in installed:
         raise SystemExit(f"{plugin_name} is missing in the {framework} environment")

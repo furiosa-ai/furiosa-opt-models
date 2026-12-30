@@ -17,6 +17,7 @@ dependencies = [
     "typing-extensions>=4.12",
     "numpy>=1.26",
     "torch==2.13.0",
+    "torchvision==0.28.0",
     "xgrammar==0.2.7",
 ]
 
@@ -26,6 +27,7 @@ test = ["furiosa-opt-sglang[diffusion]", "pytest>=8,<9.2", "pytest-timeout>=2", 
 diffusion = [
     "addict==2.4.0",
     "cache-dit==1.5.1",
+    "cloudpickle",
     "diffusers==0.37.0",
     "imageio==2.36.0",
     "imageio-ffmpeg==0.5.1",

@@ -137,6 +137,21 @@ evidence-url = "https://raw.githubusercontent.com/sgl-project/sglang/v0.5.22/LIC
 evidence-sha256 = "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747"
 
 [[clarification]]
+name = "torchvision"
+version = "0.28.0"
+expression = "BSD-3-Clause"
+evidence-url = "https://raw.githubusercontent.com/pytorch/vision/v0.28.0/LICENSE"
+evidence-sha256 = "6502f676851cfe25f8af75531dfb32375b7325b73c37e7b43741fa422893e71d"
+
+[[clarification]]
+name = "torchvision"
+version = "0.28.0+cpu"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/pytorch/vision/v0.28.0/LICENSE"
+evidence-sha256 = "6502f676851cfe25f8af75531dfb32375b7325b73c37e7b43741fa422893e71d"
+
+[[clarification]]
 name = "transformers"
 version = "5.17.0"
 expression = "Apache-2.0"
