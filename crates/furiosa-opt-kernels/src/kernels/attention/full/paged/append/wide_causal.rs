@@ -149,12 +149,12 @@ fn load_keys_dm<KvHeads: AxisName, Head: AxisName, All: AxisName>(
     key: &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
     row: usize,
 ) -> WinKeys<KvHeads, Head> {
-    // SAFETY: panels and their keys are the consecutive keys of the window.
-    contramap::<WinKeys<KvHeads, Head>, { Transport::Tdma }, (), _>(device, unsafe {
+    contramap::<WinKeys<KvHeads, Head>, { Transport::Tdma }, (), _>(
+        device,
         key.view()
             .tile::<m![All], 512, m![All = 512 # All, KvHeads, Head]>(row)
-            .reshape::<Chip, m![Panels4 # (All / Cache), Cache, KvHeads, Head]>()
-    })
+            .relabel::<Chip, m![Panels4 # (All / Cache), Cache, KvHeads, Head]>(),
+    )
 }
 
 fn switch_keys<KvHeads: AxisName, Head: AxisName>(
@@ -203,13 +203,13 @@ fn load_vals_dm<KvHeads: AxisName, Head: AxisName, All: AxisName>(
     value: &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
     row: usize,
 ) -> WinValsDims<KvHeads, Head> {
-    // SAFETY: panels and their keys are the consecutive keys of the window.
-    contramap::<WinValsDims<KvHeads, Head>, { Transport::Tdma }, (), _>(device, unsafe {
+    contramap::<WinValsDims<KvHeads, Head>, { Transport::Tdma }, (), _>(
+        device,
         value
             .view()
             .tile::<m![All], 512, m![All = 512 # All, KvHeads, Head]>(row)
-            .reshape::<Chip, m![Panels4 # (All / Cache), Cache, KvHeads, Head]>()
-    })
+            .relabel::<Chip, m![Panels4 # (All / Cache), Cache, KvHeads, Head]>(),
+    )
 }
 
 /// The four panels of `rows` from row `row`, the fourth zero past its row `last`.
@@ -220,15 +220,12 @@ fn cut_window<KvHeads: AxisName, Head: AxisName, All: AxisName>(
 ) -> HbmTensor<bf16, Chip, m![Panels4, Cache, KvHeads, Head]> {
     let zeroed = fresh::cut::<KvHeads, Head, _>(&mut *device, Cache::rows(rows, row + 384), ended);
     let mut window = HbmTensor::new();
-    // SAFETY: four contiguous 128-row panels from any row.
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
-            unsafe {
-                rows.view()
-                    .tile::<m![All], 512, m![All = 512 # All, KvHeads, Head]>(row)
-                    .reshape::<Chip, m![Panels4 # (All / Cache), Cache, KvHeads, Head]>()
-            },
+            rows.view()
+                .tile::<m![All], 512, m![All = 512 # All, KvHeads, Head]>(row)
+                .relabel::<Chip, m![Panels4 # (All / Cache), Cache, KvHeads, Head]>(),
             window.view_mut(),
         ),
     );
@@ -761,8 +758,7 @@ fn softmax_safe<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
     Stat<Tiles, KvHeads, Groups>,
     Stat<Tiles, KvHeads, Groups>,
 ) {
-    // SAFETY: panels and their keys are the consecutive keys of the window.
-    let flat: WinFlat<f32, Tiles, KvHeads, Groups> = unsafe { win_scores.reshape() };
+    let flat: WinFlat<f32, Tiles, KvHeads, Groups> = win_scores.relabel();
     let m: Stat<Tiles, KvHeads, Groups> = reduce(
         device,
         Reduce::<
@@ -822,8 +818,7 @@ fn softmax_flat<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Le: M>(
     );
     drop(base_vrf);
     let l = history::totals::<Half, _, _, _>(device, &flat_w);
-    // SAFETY: panels and their keys are the consecutive keys of the window.
-    let weights: WinWeights<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
+    let weights: WinWeights<Tiles, KvHeads, Groups> = flat_w.relabel();
     (weights, l)
 }
 
@@ -835,8 +830,7 @@ fn softmax_lse<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Le: M>(
     WinWeights<Tiles, KvHeads, Groups>,
     Stat<Tiles, KvHeads, Groups>,
 ) {
-    // SAFETY: panels and their keys are the consecutive keys of the window.
-    let flat: WinFlat<f32, Tiles, KvHeads, Groups> = unsafe { win_scores.reshape() };
+    let flat: WinFlat<f32, Tiles, KvHeads, Groups> = win_scores.relabel();
     softmax_flat(device, flat, lse_view)
 }
 
@@ -856,18 +850,19 @@ pub(super) fn attend_pair_fresh<
     state::Carry<KvHeads, Groups, Head, TilePair>,
     state::Running<KvHeads, Groups, TilePair>,
 ) {
-    let queries =
-        contramap::<history::Group<KvHeads, Groups, Head, TilePair>, { Transport::Tdma }, (), _>(
-            device,
-            // SAFETY: whole tiles of consecutive rows, renamed in order.
-            unsafe {
-                input
+    let queries = contramap::<
+        history::Group<KvHeads, Groups, Head, TilePair>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(
+        device,
+        input
             .query
             .view()
             .tile::<m![All], 1024, m![All = 1024 # All, KvHeads, Groups, Head]>(row0)
-            .reshape::<Chip, m![{ Symbol<TilePair> } # (All / Row), Row, KvHeads, Groups, Head]>()
-            },
-        );
+            .relabel::<Chip, m![{ Symbol<TilePair> } # (All / Row), Row, KvHeads, Groups, Head]>(),
+    );
     let diag_dm = load_diag_bias(device, input);
     let keys0_dm = load_keys_dm(device, input.key, row0);
     let keys0 = switch_keys(device, keys0_dm);
@@ -904,15 +899,12 @@ pub(super) fn attend_pair_fresh<
         h: usize,
     ) -> DmTensorView<'a, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfOf<m![1 # 8]>>
     {
-        // SAFETY: two halves of four tiles are the eight tiles in order.
-        unsafe {
-            stat.view().reshape::<
+        stat.view().relabel::<
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Row % 8, 1 # 8],
         >()
-        }
         .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![1 # 8]>>(h)
     }
     fn stat_half_mut<'a, KvHeads: AxisName, Groups: AxisName>(
@@ -920,15 +912,12 @@ pub(super) fn attend_pair_fresh<
         h: usize,
     ) -> DmTensorViewMut<'a, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfSlot<m![1 # 8]>>
     {
-        // SAFETY: two halves of four tiles are the eight tiles in order.
-        unsafe {
-            stat.view_mut().reshape::<
+        stat.view_mut().relabel::<
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Row % 8, 1 # 8],
         >()
-        }
         .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![1 # 8]>>(h)
     }
     fn carry_half_mut<'a, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
@@ -936,15 +925,12 @@ pub(super) fn attend_pair_fresh<
         h: usize,
     ) -> DmTensorViewMut<'a, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfSlot<m![Head]>>
     {
-        // SAFETY: two halves of four tiles are the eight tiles in order.
-        unsafe {
-            carry.view_mut().reshape::<
+        carry.view_mut().relabel::<
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Row % 8, Head],
         >()
-        }
         .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![Head]>>(h)
     }
     fn pv_half<'a, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
@@ -958,13 +944,12 @@ pub(super) fn attend_pair_fresh<
         Slice<KvHeads, Groups>,
         m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }), { Symbol<TileGroup> }, Row % 8 / 2, Head / 32, Head % 32 / 8, Row % 2, Head % 8],
     > {
-        // SAFETY: two halves of four tiles are the eight tiles in order.
-        unsafe { pv.view().reshape::<
+        pv.view().relabel::<
                 Chip,
                 Cluster<KvHeads>,
                 Slice<KvHeads, Groups>,
                 m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Row % 8 / 2, Head / 32, Head % 32 / 8, Row % 2, Head % 8],
-            >() }
+            >()
         .tile::<
             m![{ Symbol<Halves> }],
             1,

@@ -123,11 +123,8 @@ fn window<W: AxisName, Chips: M + 'static, X: AxisName, const N: usize>(
     at: usize,
 ) -> HbmTensorView<'_, i32, Chips, m![{ Symbol<X> } # ({ Symbol<Reach<W>> })]> {
     type P<W> = m![{ Symbol<Reach<W>> }];
-    // SAFETY: names the `N == X` tiled positions by `X`.
-    unsafe {
-        table
-            .view()
-            .tile::<P<W>, N, m![{ P<W> } = { N } # ({ P<W> })]>(at)
-            .reshape::<Chips, m![{ Symbol<X> } # ({ P<W> })]>()
-    }
+    table
+        .view()
+        .tile::<P<W>, N, m![{ P<W> } = { N } # ({ P<W> })]>(at)
+        .relabel::<Chips, m![{ Symbol<X> } # ({ P<W> })]>()
 }

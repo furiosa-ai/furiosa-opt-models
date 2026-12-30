@@ -212,9 +212,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
                 Lengths::<m![BlockIndex], _, true>::new(&lengths, 0),
             ),
         );
-        // SAFETY: a shard's four blocks are its 64 consecutive slots, so both nests name the same
-        // cells in the same order.
-        unsafe { in_dm.reshape() }
+        in_dm.relabel()
     }
 
     /// Only the entries of the row groups of `pass` address the pool.
@@ -261,9 +259,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
                 Lengths::<m![BlockIndex], _, true>::new(&lengths, 0),
             ),
         );
-        // SAFETY: a shard's four blocks are its 64 consecutive slots, so both nests name the same
-        // cells in the same order.
-        unsafe { in_dm.reshape() }
+        in_dm.relabel()
     }
 }
 

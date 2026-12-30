@@ -129,9 +129,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         ColumnSlices<m![1 # 16]>,
                         m![KvHeads % ({ Local<KvHeads> }), Groups, Lane],
                     >,
-                ) = (unsafe { output.view().reshape() }, unsafe {
-                    lse.view().reshape()
-                });
+                ) = unsafe { (output.view().reshape(), lse.view().reshape()) };
                 let (to, by) = (row(&tables.partials, wave), row(&tables.scales, wave));
                 flat_map::<HbmTensor<_, _, _>, Keyed<m![Columns], m![KvHeads, Groups, Head]>, _>(
                     context,

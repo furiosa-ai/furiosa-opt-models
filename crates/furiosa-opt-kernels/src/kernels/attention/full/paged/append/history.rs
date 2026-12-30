@@ -169,7 +169,7 @@ pub(crate) fn last_panel<KvHeads: AxisName, Head: AxisName>(
             sparse: PhantomData::<m![Cache]>,
         },
     );
-    // SAFETY: entries are ordered by cache block, so each pool row is a Cache % Block row.
+    // SAFETY: a slice holds its block's rows in order.
     let rows = unsafe {
         packed.view().reshape::<Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block, KeyValue, Head]>()
     };
@@ -237,11 +237,11 @@ fn block_entries<P: Panel, W: AxisName>(
     table: &Table<W>,
     at: usize,
 ) -> HbmTensor<i32, Chip, m![{ Keys<P> } / Block]> {
-    // SAFETY: the table's rows, read as consecutive blocks of this width, keep the entry order;
-    // read in place, so no device copy of them makes the processor wait before checking them.
+    // Read in place, so no device copy makes the processor wait before it checks the entries.
+    // SAFETY: nothing writes the table.
     unsafe {
         table
-                .view().reshape::<Chip, m![{ PanelCount<P, W> }, { Keys<P> } / Block]>()
+                .view().relabel::<Chip, m![{ PanelCount<P, W> }, { Keys<P> } / Block]>()
                 .tile::<
                     PanelCount<P, W>,
                     1,
@@ -284,16 +284,12 @@ fn probabilities<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisName, 
             query,
             &mut scores,
         );
-        // SAFETY: the panel axis is outer to Cache, so each row keeps every key in its window's
-        // order.
-        let rows = unsafe {
-            scores.view().reshape::<
+        let rows = scores.view().relabel::<
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![{ Tiles<T> }, Row % 8, { Keys<P::Window> }],
-        >()
-        };
+        >();
         #[unroll]
         for t in 0..T::SIZE {
             // The running lse replaces the block maximum as the shift: only a score 88 above
@@ -304,9 +300,8 @@ fn probabilities<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisName, 
                     .view()
                     .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
             );
-            // SAFETY: a window's keys are consecutive in each row, the windows in key order.
-            let slot = unsafe { probabilities.view_mut().reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                        m![{ Tiles<T> }, Row % 8, { Windowed<P> }, { Keys<P::Window> }]>() }
+            let slot = probabilities.view_mut().relabel::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
+                        m![{ Tiles<T> }, Row % 8, { Windowed<P> }, { Keys<P::Window> }]>()
                     .tile::<m![{ Symbol<T> }], 1,
                         m![{ TileSlot<T> }, Row % 8, { Windowed<P> }, { Keys<P::Window> }]>(t)
                     .tile::<Windowed<P>, 1,
@@ -394,7 +389,7 @@ pub(crate) fn fold_block<
 ) {
     let (carry, running) = state;
     let in_dm = gathered::<P, _, _, _>(context, input, at);
-    // SAFETY: the gather's key digits relabelled as panel and in-panel row, in the same order.
+    // SAFETY: a slice holds its block's rows of each panel in order.
     let rows = unsafe {
         in_dm.view().reshape::<
         Chip,
@@ -458,15 +453,12 @@ pub(crate) fn fold_wide<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: 
     ),
 ) {
     let (carry, running) = state;
-    // SAFETY: the gather's key digits relabelled as panel and in-panel row, in the same order.
-    let rows = unsafe {
-        in_dm.view().reshape::<
+    let rows = in_dm.view().relabel::<
         Chip,
         Cluster<KvHeads>,
         DmSlices<KvHeads>,
         m![{ Panels<Wide> }, Cache % Block, KeyValue, Head],
-    >()
-    };
+    >();
     let mut keys = Staged::<KvHeads, Head, Wide>::new();
     let mut values =
         DmTensor::<bf16, Chip, Cluster<KvHeads>, Runs<KvHeads>, m![Cache % 16, Head]>::new();
@@ -535,15 +527,12 @@ pub(crate) fn fold_wide<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: 
             .view()
             .tile::<m![Head / 16], 1, DimsTile<Head>>(0),
     );
-    // SAFETY: the inverse relabel of the score rows.
-    let panels = unsafe {
-        probabilities.view().reshape::<
+    let panels = probabilities.view().relabel::<
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
         m![{ Tiles<T> }, Row % 8, Span1024, Cache],
-    >()
-    };
+    >();
     // Two rows of 16 keys a packet: the fetch reads 32 contiguous bytes a row, as fast as the
     // DPE consumes them, where 8-key pieces halve the rate.
     type Pairs<T> = Packets<

@@ -175,25 +175,19 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             &mut impl state::Tiles<KvHeads, Groups, Head>,
         ),
     ) {
-        // SAFETY: the panel axis is outer to Cache, so each row keeps every key in its block order.
         let (score_rows, mask_rows) = (
-            unsafe {
-                scores.view().reshape::<
+            scores.view().relabel::<
                 Chip,
                 Cluster<KvHeads>,
                 Slice<KvHeads, Groups>,
                 m![{ Symbol<Self> }, Row % 8, { Keys<Half> }],
-            >()
-            },
-            // SAFETY: as the scores.
-            unsafe {
-                mask.view().reshape::<
+            >(),
+            mask.view().relabel::<
                 Chip,
                 Cluster<KvHeads>,
                 Slice<KvHeads, Groups>,
                 m![{ Symbol<Self> }, Row % 8, { Keys<Half> }],
-            >()
-            },
+            >(),
         );
         let mut probabilities = history::Keyed::<KvHeads, Groups, Half, Self>::new();
         let mut total = state::Running::<KvHeads, Groups, Self>::new();
@@ -222,15 +216,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             3,
         );
         let partials = {
-            // SAFETY: the inverse relabel of the key rows.
-            let probabilities = unsafe {
-                probabilities.view().reshape::<
+            let probabilities = probabilities.view().relabel::<
                 Chip,
                 Cluster<KvHeads>,
                 Slice<KvHeads, Groups>,
                 m![{ Symbol<Self> }, Row % 8, { Panels<Half> }, Cache],
-            >()
-            };
+            >();
             let mut partials = history::Partials::<KvHeads, Groups, Head, Half, Self>::new();
             let first = source.value(context, 0);
             let second = source.value(context, 1);
@@ -302,12 +293,10 @@ impl TileGroup {
         Chip,
         m![{ Symbol<TileGroup> } # (All / Row), Row, KvHeads, Groups, Head],
     > {
-        // SAFETY: the group's tiles are four contiguous 128-row query panels from any row.
-        unsafe {
-            query
-                .view()
-                .tile::<m![All], 512, m![All = 512 # All, KvHeads, Groups, Head]>(row).reshape::<Chip, m![{ Symbol<TileGroup> } # (All / Row), Row, KvHeads, Groups, Head]>()
-        }
+        query
+            .view()
+            .tile::<m![All], 512, m![All = 512 # All, KvHeads, Groups, Head]>(row)
+            .relabel::<Chip, m![{ Symbol<TileGroup> } # (All / Row), Row, KvHeads, Groups, Head]>()
     }
 }
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups, Head>
@@ -325,13 +314,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         query: &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
         row: usize,
     ) -> history::Group<KvHeads, Groups, Head, Self> {
-        // SAFETY: the tile is one contiguous 128-row query panel.
-        let query = unsafe {
-            query
-                .view()
-                .tile::<m![All], 128, m![All = 128 # All, KvHeads, Groups, Head]>(row)
-                .reshape::<Chip, m![Row # All, KvHeads, Groups, Head]>()
-        };
+        let query = query
+            .view()
+            .tile::<m![All], 128, m![All = 128 # All, KvHeads, Groups, Head]>(row)
+            .relabel::<Chip, m![Row # All, KvHeads, Groups, Head]>();
         let in_dm = contramap::<
             DmTensor<bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Head]>,
             { Transport::Tdma },
@@ -663,13 +649,10 @@ impl Cache {
         tensor: &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
         row: usize,
     ) -> HbmTensorView<'_, bf16, Chip, m![Cache # All, KvHeads, Head]> {
-        // SAFETY: the row relabel keeps the batch padding and every live row coordinate.
-        unsafe {
-            tensor
-                .view()
-                .tile::<m![All], 128, m![All = 128 # All, KvHeads, Head]>(row)
-                .reshape::<Chip, m![Cache # All, KvHeads, Head]>()
-        }
+        tensor
+            .view()
+            .tile::<m![All], 128, m![All = 128 # All, KvHeads, Head]>(row)
+            .relabel::<Chip, m![Cache # All, KvHeads, Head]>()
     }
 }
 
@@ -885,7 +868,7 @@ fn diagonal<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, 
     context: &mut Device,
     input: &Input<'_, KvHeads, Groups, Head, All, W>,
 ) -> DmTensor<i8, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Cache]> {
-    // SAFETY: the two row axes have the same contiguous 128-element order.
+    // SAFETY: the mask's first axis is its rows, though it names both `Cache`.
     contramap::<
         DmTensor<i8, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Cache]>,
         { Transport::Tdma },
@@ -1078,21 +1061,21 @@ fn grouped<
             m![{ Symbol<SingleTile> }, Row % 8, Head],
         > = attended.view().relabel();
         let row = input.start + (first + i) * 128;
-        // SAFETY: whole tiles of consecutive rows, renamed in order.
         contramap::<_, { Transport::Tdma }, (), _>(
             context,
-            (tile, unsafe {
+            (
+                tile,
                 output
                     .view_mut()
                     .tile::<m![All], 128, m![All = 128 #{!} All, KvHeads, Groups, Head]>(row)
-                    .reshape::<Chip, m![
+                    .relabel::<Chip, m![
                         { Symbol<SingleTile> } #{!} (All / Row),
                         Row,
                         KvHeads,
                         Groups,
                         Head
-                    ]>()
-            }),
+                    ]>(),
+            ),
         );
     }
 }
@@ -1161,15 +1144,12 @@ fn attend_pairs<
         carry.view(),
     );
     let row = input.start + record.first() * 128;
-    // SAFETY: whole tiles of consecutive rows, renamed in order.
     contramap::<_, { Transport::Tdma }, (), _>(
         context,
-        (attended.view(), unsafe {
-            output
+        (attended.view(), output
                     .view_mut()
-                    .tile::<m![All], 1024, m![All = 1024 #{!} All, KvHeads, Groups, Head]>(row).reshape::<Chip,
-                        m![{ Symbol<TilePair> } #{!} (All / Row), Row, KvHeads, Groups, Head]>()
-        }),
+                    .tile::<m![All], 1024, m![All = 1024 #{!} All, KvHeads, Groups, Head]>(row).relabel::<Chip,
+                        m![{ Symbol<TilePair> } #{!} (All / Row), Row, KvHeads, Groups, Head]>()),
     );
 }
 
@@ -1285,15 +1265,12 @@ fn preceding<
         queries,
         &mut scores,
     );
-    // SAFETY: the panel axis is outer to Cache, so each row keeps every key in its block order.
-    let score_rows = unsafe {
-        scores.view().reshape::<
+    let score_rows = scores.view().relabel::<
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
         m![{ Symbol<T> }, Row % 8, { Keys<P> }],
-    >()
-    };
+    >();
     let mut probabilities = history::Keyed::<KvHeads, Groups, P, T>::new();
     let mut total = state::Running::<KvHeads, Groups, T>::new();
     #[unroll]
@@ -1369,15 +1346,12 @@ fn weigh_block<
     mut fill: F,
     probabilities: &history::Keyed<KvHeads, Groups, P, T>,
 ) -> history::Partials<KvHeads, Groups, Head, P, T> {
-    // SAFETY: the inverse relabel of the key rows.
-    let probabilities = unsafe {
-        probabilities.view().reshape::<
+    let probabilities = probabilities.view().relabel::<
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
         m![{ Symbol<T> }, Row % 8, { Panels<P> }, Cache],
-    >()
-    };
+    >();
     let mut partials = history::Partials::<KvHeads, Groups, Head, P, T>::new();
     let mut value = fill(context, 0);
     #[unroll]
@@ -1432,12 +1406,12 @@ mod tests {
         blocks: &mut Blocks<KvHeads, Head>,
         output: &mut Output<G>,
     ) {
-        // SAFETY: fixture query rows are contiguous and share the same length.
+        // SAFETY: nothing writes the query.
         let query = unsafe {
             chunk
                 .query
                 .view()
-                .reshape::<Chip, m![FixtureRows, KvHeads, G, Head]>()
+                .relabel::<Chip, m![FixtureRows, KvHeads, G, Head]>()
                 .alias()
         };
         // A local: device code cannot read the constant that `&Scoring {..}` is promoted to.

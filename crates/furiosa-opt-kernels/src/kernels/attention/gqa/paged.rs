@@ -84,19 +84,17 @@ pub(crate) fn attend_blocks<
         assert!(Heads::SIZE > 0 && 16 % Heads::SIZE == 0);
         assert!(Windows::SIZE > 0);
     }
-    // SAFETY: the queries are `Groups` for each of `Heads`, in order.
     let query = contramap::<
         DmTensor<bf16, Chip, Cluster, m![Heads, 1 # (16 / Heads), 16], m![1, Groups, Head]>,
         { Transport::Tdma },
         (),
         _,
-    >(device, unsafe {
-        query.view().reshape::<Chip, m![Heads, Groups, Head]>()
-    });
+    >(
+        device,
+        query.view().relabel::<Chip, m![Heads, Groups, Head]>(),
+    );
     // The broadcast copies become the shards that consume the same query.
-    let query: DmTensor<bf16, Chip, Cluster, Slices<Heads>, m![1, Groups, Head]> =
-            // SAFETY: the broadcast copies become the shards that read the same query.
-            unsafe { query.reshape() };
+    let query: DmTensor<bf16, Chip, Cluster, Slices<Heads>, m![1, Groups, Head]> = query.relabel();
     let attended = <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::windows(
         device,
         read.rest.extent::<m![Windows]>(),
@@ -131,14 +129,13 @@ pub(crate) fn attend_blocks<
             );
             let in_dm = D::convert_to(device, in_dm);
             // Two consecutive blocks fill each shard's 32 token slots.
-            // SAFETY: two consecutive blocks fill each shard's 32 token slots.
             let in_dm: DmTensor<
                 bf16,
                 Chip,
                 Cluster,
                 Slices<Heads>,
                 m![1, KeyValue, Cache % 32, Head],
-            > = unsafe { in_dm.reshape() };
+            > = in_dm.relabel();
             let mut bias: DmTensor<f32, Chip, Cluster, Slices<Heads>, m![1, Groups, Cache % 32]> =
                 DmTensor::new();
             contramap::<_, { Transport::Tdma }, (), _>(
@@ -179,8 +176,7 @@ pub(crate) fn attend_blocks<
         contramap::<HbmTensor<bf16, Chip, m![Heads, Groups, Head]>, { Transport::Tdma }, (), _>(
             device, &attended,
         );
-    // SAFETY: the inverse of the head grouping above.
-    unsafe { output.reshape() }
+    output.relabel()
 }
 
 #[cfg(test)]

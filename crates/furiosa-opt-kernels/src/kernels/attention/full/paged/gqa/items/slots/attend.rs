@@ -590,11 +590,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             Self::SlotsView<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
             Self::SlotsView<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
             Self::SlotsViewMut<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
-        ) = (
-            unsafe { old.mass.view().reshape() },
-            unsafe { now.view().reshape() },
-            unsafe { new.mass.view_mut().reshape() },
-        );
+        ) = unsafe {
+            (
+                old.mass.view().reshape(),
+                now.view().reshape(),
+                new.mass.view_mut().reshape(),
+            )
+        };
         zip_with(
             context,
             ZipWith::<

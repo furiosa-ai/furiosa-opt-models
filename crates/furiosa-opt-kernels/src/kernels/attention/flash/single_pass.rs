@@ -721,7 +721,7 @@ fn visible_values<Chips: M, K: AxisName, const KEYS: usize>(
     let mass = transposed
         .view_mut()
         .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, K % { KEYS }]>(Head::SIZE);
-    // SAFETY: each mass channel holds the same visibility; only the broadcast axis is renamed.
+    // SAFETY: the visibility is written to every mass channel.
     let mass = unsafe {
         mass.reshape::<Chips, Cluster, Slices<Groups, K, KEYS>, m![[8] #{!} Channel, K % { KEYS }]>(
         )

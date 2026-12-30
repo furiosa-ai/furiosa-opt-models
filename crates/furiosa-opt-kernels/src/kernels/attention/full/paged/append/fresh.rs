@@ -300,7 +300,7 @@ pub(crate) fn cut<KvHeads: AxisName, Head: AxisName, V: M>(
 ) -> HbmTensor<bf16, Chip, m![Cache, KvHeads, Head]> {
     let tokens =
         contramap::<history::Tokens<KvHeads, Head>, { Transport::Tdma }, (), _>(context, values);
-    // SAFETY: the two row axes have the same contiguous 128-element order.
+    // SAFETY: the mask's first axis is its rows, though it names both `Cache`.
     let past = contramap::<
         DmTensor<i8, Chip, Cluster<KvHeads>, history::DmSlices<KvHeads>, m![Cache % Block]>,
         { Transport::Tdma },

@@ -40,7 +40,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     let tile = table
                         .view()
                         .tile::<m![Decodes], 8, m![Decodes = 8 # Decodes, 1 # 8]>(8 * tile);
-                    tile.reshape::<Chips, m![Eight # Decodes, 1 # 8]>().alias()
+                    tile.relabel::<Chips, m![Eight # Decodes, 1 # 8]>().alias()
                 };
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(context, &rows)
             };

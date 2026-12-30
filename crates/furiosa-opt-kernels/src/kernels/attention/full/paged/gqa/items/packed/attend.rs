@@ -52,8 +52,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 m![Round, Block % 4, KeyValue, KvHeads % ({ Local<KvHeads> }), Head],
                 Chips,
             > = gather_prefix(&mut *context, prefix);
-            // SAFETY: a slice's block rounds of four tokens each are its 64 slots in order.
-            unsafe { in_dm.reshape() }
+            in_dm.relabel()
         };
         // Pair `pair`'s queries and lane limits into their halves of `lanes`: a column's two rows
         // put a head on a token slice for its chain to spread, and its limits on each slice.

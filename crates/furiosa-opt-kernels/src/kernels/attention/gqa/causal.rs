@@ -157,12 +157,9 @@ impl<
         #[unroll]
         for half in 0..2 {
             let source = [key, value][half];
-            // SAFETY: the tokens are laid out in contiguous key panels.
-            let source = unsafe {
-                source
-                    .view()
-                    .reshape::<Placement, m![{ Panels<Query> }, Panel, LocalKv, Head]>()
-            };
+            let source = source
+                .view()
+                .relabel::<Placement, m![{ Panels<Query> }, Panel, LocalKv, Head]>();
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (

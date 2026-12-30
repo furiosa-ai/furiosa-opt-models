@@ -44,10 +44,9 @@ pub fn land_queries<
         .tile::<m![All], { Queries::SIZE }, m![All = 1024 # All, KvHeads, Groups, Head]>(
             block * Queries::SIZE,
         );
-    // SAFETY: relabels tiled 1024 rows to `Queries # All`.
     contramap::<Query<Chips, KvHeads, Groups, Head>, { Transport::Tdma }, (), _>(
             device,
-            unsafe { rows.reshape::<Chips, m![Queries # All, KvHeads, Groups, Head]>() }.tile::<m![
+            rows.relabel::<Chips, m![Queries # All, KvHeads, Groups, Head]>().tile::<m![
                 KvHeads % 2
             ], 1, m![Queries # All, KvHeads / 2, KvHeads % 2 = 1 # 2, Groups, Head]>(
                 head
@@ -60,11 +59,11 @@ fn span_entries<Chips: M + 'static, W: AxisName>(
     span: usize,
 ) -> HbmTensor<i32, Chips, m![Keys / Block]> {
     type Sp<W> = m![{ Symbol<Spans<W>> }];
-    // SAFETY: consecutive `Keys / Block` block entries form one 2048-key span.
+    // SAFETY: nothing writes the table.
     unsafe {
         table
             .view()
-            .reshape::<Chips, m![{ Sp<W> }, Keys / Block]>()
+            .relabel::<Chips, m![{ Sp<W> }, Keys / Block]>()
             .tile::<Sp<W>, 1, m![{ Sp<W> } = 1 # ({ Sp<W> }), Keys / Block]>(span)
             .alias()
     }

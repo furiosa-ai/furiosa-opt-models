@@ -284,8 +284,7 @@ pub(crate) fn attend_items<
     };
     let mut rows = TileMajor::<R, Heads, Groups, Head>::new();
     contramap::<_, { Transport::Tdma }, (), _>(context, (query.value().view(), rows.view_mut()));
-    // SAFETY: each row's group tiles in turn are item rows; the rows past `R` are the sinks,
-    // which the items only write.
+    // SAFETY: a row's group tiles are item rows in turn, and the rows past `R` are never read.
     let rows: Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head> =
         unsafe { rows.reshape() };
     let mut attended = Rows::<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>::new();

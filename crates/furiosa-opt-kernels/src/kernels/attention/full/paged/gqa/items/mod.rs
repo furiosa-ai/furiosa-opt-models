@@ -276,11 +276,11 @@ pub(crate) fn run_items<
         assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE * Head::SIZE);
         assert!(Groups::SIZE <= 4);
     }
-    // SAFETY: `Queries == KvHeads * Groups * Head`; items only gather within `0..Rows`.
+    // SAFETY: nothing writes the query.
     let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
         query
             .view()
-            .reshape::<Chips, m![Rows, KvHeads, Groups, Head]>()
+            .relabel::<Chips, m![Rows, KvHeads, Groups, Head]>()
             .alias()
     };
     let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> = HbmTensor::new();
@@ -334,11 +334,11 @@ pub(crate) fn attend_heads<
         assert!(LocalQ::SIZE == KvHeads::SIZE * Groups::SIZE);
         assert!(Groups::SIZE <= 4);
     }
-    // SAFETY: `LocalQ == KvHeads * Groups`, preserving contiguous head-major layout.
+    // SAFETY: nothing writes the query.
     let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
         query
             .view()
-            .reshape::<Chips, m![Rows, KvHeads, Groups, Head]>()
+            .relabel::<Chips, m![Rows, KvHeads, Groups, Head]>()
             .alias()
     };
     let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> = HbmTensor::new();

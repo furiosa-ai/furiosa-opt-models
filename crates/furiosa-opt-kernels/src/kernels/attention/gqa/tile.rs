@@ -202,14 +202,13 @@ fn window<
             Lengths::<m![BlockIndex], _, true>::new(&lengths, 0),
         ),
     );
-    // SAFETY: consecutive blocks fill each shard's token slots.
     let tokens: DmTensor<
         bf16,
         Chip,
         Cluster<R, P>,
         Shards<R, P, KvHeads>,
         m![1, KeyValue, { Own<P, KvHeads> }, Head],
-    > = unsafe { tokens.reshape() };
+    > = tokens.relabel();
     let bias = contramap::<
         DmTensor<
             f32,
@@ -268,8 +267,7 @@ fn ask<R: AxisName, P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: Axis
             .view()
             .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, KvHeads, Groups, Head]>(pass),
     );
-    // SAFETY: the copies become the shards that read the same query.
-    unsafe { query.reshape() }
+    query.relabel()
 }
 
 /// Issues the queries and the first window of pass `pass`.

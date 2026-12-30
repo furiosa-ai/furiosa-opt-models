@@ -293,7 +293,7 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         let tile = query
             .view()
             .tile::<m![Q], { Rows::SIZE }, m![Q = 4096 # Q, Pairs, Duo, Head]>(from);
-        // SAFETY: the tile's rows are the query tile's in order; only the row axis is renamed.
+        // SAFETY: the tile's rows are the query tile's in order; `Q` may have their axis' name.
         let tile = unsafe { tile.reshape::<Chips, m![Rows # Q, Pairs, Duo, Head]>() };
         contramap::<Query<Chips>, { Transport::Tdma }, (), _>(
             device,
@@ -322,7 +322,7 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         // The tile's keys are the span's first `WIDTH` in order; only the axis is renamed.
         let keys =
             keys.relabel::<Chips, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>();
-        // SAFETY: every query group holds the same keys; only the broadcast axis is unnamed.
+        // SAFETY: the keys are written to every query group, so each copy is.
         let in_dm = unsafe {
             in_dm
                 .view_mut()
@@ -340,7 +340,7 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         let tile = output
             .view_mut()
             .tile::<m![O], { Rows::SIZE }, m![O = 4096 #{!} O, Pairs, Duo, Head]>(to);
-        // SAFETY: the tile's rows are the query tile's in order; only the row axis is renamed.
+        // SAFETY: the tile's rows are the query tile's in order; `O` may have their axis' name.
         let tile = unsafe { tile.reshape::<Chips, m![Rows #{!} O, Pairs, Duo, Head]>() };
         let heads =
             tile.tile::<m![Pairs], 1, m![Rows #{!} O, Pairs = 1 #{!} Pairs, Duo, Head]>(pair);
@@ -364,12 +364,12 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         let tile = query
             .view()
             .tile::<m![Q], { TailRows::SIZE }, m![Q = 1024 # Q, Pairs, Duo, Head]>(from);
-        // SAFETY: the tile's rows are the unit's rows of each pair in order; only axes are renamed.
+        // SAFETY: the tile's rows are each pair's in order; `Q` may have their axis' name.
         let tile = unsafe { tile.reshape::<Chips, m![Rows % 1024 # Q, Pairs, Duo, Head]>() };
         let tile = tile.tile::<m![Pairs], 4, m![Rows % 1024 # Q, Pairs = 4 # Pairs, Duo, Head]>(
             (4 * unit).min(Pairs::SIZE - 4),
         );
-        // SAFETY: row r of the unit's pair p is query row p * 1024 + r; only the axis is renamed.
+        // SAFETY: row r of the unit's pair p is query row p * 1024 + r.
         let tile =
             unsafe { tile.reshape::<Chips, m![Rows % 1024 # Q, Rows / 1024 # Pairs, Duo, Head]>() };
         contramap::<Query<Chips>, { Transport::Tdma }, (), _>(device, tile)
@@ -387,7 +387,7 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
             .tile::<m![Pairs], 4, m![Pairs = 4 # Pairs, Duo, Spans, Span, Head]>(
                 (4 * unit).min(Pairs::SIZE - 4),
             );
-        // SAFETY: pair p of the unit serves query rows p * 1024..; only the axis is renamed.
+        // SAFETY: pair p of the unit serves query rows from p * 1024 on.
         let pairs =
             unsafe { pairs.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans, Span, Head]>() };
         let keys = pairs
@@ -399,11 +399,11 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
                 Span = { WIDTH } # Span,
                 Head
             ]>(0);
-        // SAFETY: the tile's keys are the span's first `WIDTH` in order; only the axis is renamed.
+        // SAFETY: the tile's keys are the span's first `WIDTH` in order.
         let keys = unsafe {
             keys.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>()
         };
-        // SAFETY: a pair's two query groups hold the same keys; only the broadcast axis is unnamed.
+        // SAFETY: the keys are written to both query groups of a pair, so each copy is.
         let in_dm = unsafe {
             in_dm.view_mut().reshape::<
                 Chips,
@@ -424,7 +424,7 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         let tile = output
             .view_mut()
             .tile::<m![O], { TailRows::SIZE }, m![O = 1024 #{!} O, Pairs, Duo, Head]>(to);
-        // SAFETY: the tile's rows are the unit's rows of each pair in order; only axes are renamed.
+        // SAFETY: the tile's rows are each pair's in order; `O` may have their axis' name.
         let tile = unsafe { tile.reshape::<Chips, m![Rows % 1024 #{!} O, Pairs, Duo, Head]>() };
         let tile = tile.tile::<m![Pairs], 4, m![
             Rows % 1024 #{!} O,
@@ -432,7 +432,7 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
             Duo,
             Head
         ]>((4 * unit).min(Pairs::SIZE - 4));
-        // SAFETY: row r of the unit's pair p is output row p * 1024 + r; only the axis is renamed.
+        // SAFETY: row r of the unit's pair p is output row p * 1024 + r.
         let tile = unsafe {
             tile.reshape::<Chips, m![Rows % 1024 #{!} O, Rows / 1024 #{!} Pairs, Duo, Head]>()
         };
@@ -732,9 +732,7 @@ pub(crate) mod one {
             _,
         >(device, visible);
         let sweep = Sweep {
-            // SAFETY: every head and query group holds the same visibility; only broadcast
-            // axes are named.
-            seen: unsafe { seen.reshape() },
+            seen: seen.relabel(),
             scale: const { f32::from_bits(SCALE as u32) },
         };
         let queries = |device: &mut Device,
@@ -750,20 +748,18 @@ pub(crate) mod one {
         };
         let tokens =
             |device: &mut Device, rows: &TokensView<'_, Trips, Chips>, trip: usize| -> Key<Chips> {
-                // SAFETY: the span's keys are the tile's rows in order; only the row axis is
-                // renamed.
                 let in_dm = contramap::<
                     DmTensor<bf16, Chips, Cluster, Copies, m![Span % 64, Head]>,
                     { Transport::Tdma },
                     (),
                     _,
-                >(device, unsafe {
+                >(
+                    device,
                     rows.clone()
                         .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip)
-                        .reshape::<Chips, m![Trips = 1 # Trips, Duo, Quad, Span, Head]>()
-                });
-                // SAFETY: every query group holds the same keys; only the broadcast axis is named.
-                unsafe { in_dm.reshape() }
+                        .relabel::<Chips, m![Trips = 1 # Trips, Duo, Quad, Span, Head]>(),
+                );
+                in_dm.relabel()
             };
         let to_dm = |device: &mut Device, trip: usize| -> InDm<Chips> {
             super::InDm {
@@ -999,8 +995,7 @@ fn raise<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEY
         >::after(|x| x.narrow().mul(scale).widen().max(previous)),
         local.view(),
     );
-    // SAFETY: every key slice of a group received the same maximum.
-    unsafe { raised.reshape() }
+    raised.relabel()
 }
 
 /// The weights e^(scale * score - top) of every row's scores, `top` the row's raised maximum.
@@ -1056,8 +1051,7 @@ fn decay<const SLICE: usize, Chips: M, G: M, R: AxisName, const GROUP: usize>(
     held: &Peak<Chips, G, R, GROUP>,
     raised: &AgreedTop<Chips, G, R, GROUP>,
 ) -> DecayOperand<Chips, G, R, GROUP, SLICE> {
-    // SAFETY: the held maximum is the same in every key slice of a group; only the axis is
-    // named.
+    // SAFETY: every key slice of a group holds the same maximum.
     let held = unsafe {
         held.view()
             .reshape::<Chips, Cluster, Agreed<G>, m![R % { GROUP }]>()
@@ -1078,8 +1072,7 @@ fn maximum<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const K
     device: &mut Device,
     held: &Peak<Chips, G, R, GROUP, K, KEYS>,
 ) -> AgreedTop<Chips, G, R, GROUP> {
-    // SAFETY: a group's key slices hold the same running maximum; only the broadcast axis is
-    // named.
+    // SAFETY: every key slice of a group holds the same maximum.
     unsafe { operand(device, held).reshape() }
 }
 
@@ -1125,7 +1118,7 @@ fn transpose<
     let channels = transposed
         .view_mut()
         .tile::<m![C], HEAD, m![C = { HEAD } #{!} C, K % { KEYS }]>(0);
-    // SAFETY: the value channels are consecutive; only the axis is renamed.
+    // SAFETY: a row's first `HEAD` channels are its values, in order.
     let channels = unsafe {
         channels.reshape::<Chips, Cluster, Slices<G, K, KEYS>, m![H #{!} C, K % { KEYS }]>()
     };
@@ -1208,7 +1201,7 @@ fn visible_values<
     let mass = transposed
         .view_mut()
         .tile::<m![C], 16, m![C = 16 #{!} C, K % { KEYS }]>(HEAD);
-    // SAFETY: each mass channel holds the same visibility; only the broadcast axis is renamed.
+    // SAFETY: the visibility is written to every mass channel.
     let mass = unsafe {
         mass.reshape::<Chips, Cluster, Slices<G, K, KEYS>, m![[16] #{!} C, K % { KEYS }]>()
     };
@@ -1310,7 +1303,7 @@ fn average<
     let values = sum
         .view()
         .tile::<m![C], HEAD, m![R % { SLICE }, C = { HEAD } # C]>(0);
-    // SAFETY: the value channels are consecutive; only the axis is renamed.
+    // SAFETY: a row's first `HEAD` channels are its values, in order.
     let values = unsafe {
         values
             .reshape::<Chips, Cluster, QuerySlices<G, R, GROUP, SLICE>, m![R % { SLICE }, H # C]>()

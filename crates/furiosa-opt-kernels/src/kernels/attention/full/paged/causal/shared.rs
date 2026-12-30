@@ -242,9 +242,9 @@ pub(super) fn store_rows<
     spill: &mut HeadSpill<Chips, All, KvHeads, Groups, Head>,
     block: usize,
 ) {
-    // SAFETY: a block is consecutive tiles of 256 rows.
-    let to = unsafe {
-        spill.view_mut().reshape::<Chips, m![
+    let to = spill
+        .view_mut()
+        .relabel::<Chips, m![
             { Symbol<B> },
             { Symbol<Q> } / 256,
             KvHeads,
@@ -253,15 +253,14 @@ pub(super) fn store_rows<
             { Symbol<Q> } % 256,
             Head % 64
         ]>()
-    }
-    .tile::<m![{ Symbol<B> }], 1, m![
-        { Symbol<B> } = 1 #{!} ({ Symbol<B> }),
-        { Symbol<Q> } / 256,
-        KvHeads,
-        Groups,
-        Head / 64,
-        { Symbol<Q> } % 256,
-        Head % 64
-    ]>(block);
+        .tile::<m![{ Symbol<B> }], 1, m![
+            { Symbol<B> } = 1 #{!} ({ Symbol<B> }),
+            { Symbol<Q> } / 256,
+            KvHeads,
+            Groups,
+            Head / 64,
+            { Symbol<Q> } % 256,
+            Head % 64
+        ]>(block);
     contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), to));
 }

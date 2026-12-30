@@ -325,11 +325,11 @@ pub(crate) mod heads {
                 at: usize,
                 tile: &mut Tile<bf16, Width, Head, Chips, Self::Order>,
             ) {
-                // SAFETY: the tiles split the rows in order and a row is its heads in order.
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        unsafe { self.view().reshape::<Chips, Banded<Count, Width, Head>>() }
+                        self.view()
+                            .relabel::<Chips, Banded<Count, Width, Head>>()
                             .tile::<m![{ S<Count, Width, Head> }], 1, m![
                                 { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }),
                                 { T<Width, Head> },
@@ -347,21 +347,18 @@ pub(crate) mod heads {
                 tile: &Tile<bf16, Width, Head, Chips, Self::Order>,
                 at: usize,
             ) {
-                // SAFETY: the tiles split each head's rows in order; every cell keeps its address.
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
                         tile.view(),
-                        unsafe {
-                            self.view_mut()
-                                .reshape::<Chips, Banded<Count, Width, Head>>()
-                        }
-                        .tile::<m![{ S<Count, Width, Head> }], 1, m![
-                            { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }),
-                            { T<Width, Head> },
-                            { H<Width, Head> },
-                            Head
-                        ]>(at),
+                        self.view_mut()
+                            .relabel::<Chips, Banded<Count, Width, Head>>()
+                            .tile::<m![{ S<Count, Width, Head> }], 1, m![
+                                { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }),
+                                { T<Width, Head> },
+                                { H<Width, Head> },
+                                Head
+                            ]>(at),
                     ),
                 );
             }
@@ -382,12 +379,11 @@ pub(crate) mod heads {
                 at: usize,
                 tile: &mut Tile<bf16, Width, Head, Chips, Self::Order>,
             ) {
-                // SAFETY: the tiles split each head's rows in order; a head is its features in
-                // order.
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        unsafe { self.view().reshape::<Chips, Headed<Count, Width, Head>>() }
+                        self.view()
+                            .relabel::<Chips, Headed<Count, Width, Head>>()
                             .tile::<m![{ S<Count, Width, Head> }], 1, m![
                                 { H<Width, Head> },
                                 { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }),
@@ -405,21 +401,18 @@ pub(crate) mod heads {
                 tile: &Tile<bf16, Width, Head, Chips, Self::Order>,
                 at: usize,
             ) {
-                // SAFETY: the tiles split each head's rows in order; every cell keeps its address.
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
                         tile.view(),
-                        unsafe {
-                            self.view_mut()
-                                .reshape::<Chips, Headed<Count, Width, Head>>()
-                        }
-                        .tile::<m![{ S<Count, Width, Head> }], 1, m![
-                            { H<Width, Head> },
-                            { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }),
-                            { T<Width, Head> },
-                            Head
-                        ]>(at),
+                        self.view_mut()
+                            .relabel::<Chips, Headed<Count, Width, Head>>()
+                            .tile::<m![{ S<Count, Width, Head> }], 1, m![
+                                { H<Width, Head> },
+                                { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }),
+                                { T<Width, Head> },
+                                Head
+                            ]>(at),
                     ),
                 );
             }
@@ -912,11 +905,11 @@ pub(crate) mod heads {
         at: usize,
         part: &mut Part<C, W, Head, X>,
     ) {
-        // SAFETY: the tiles split the rows in order and a row is its heads in order.
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                unsafe { rows.view().reshape::<X, Blocked<C, W, Head>>() }
+                rows.view()
+                    .relabel::<X, Blocked<C, W, Head>>()
                     .tile::<m![{ Bs<C, W, Head> }], 1, m![
                         { Bs<C, W, Head> } = 1 # ({ Bs<C, W, Head> }),
                         { B<C, W, Head> },
@@ -935,12 +928,12 @@ pub(crate) mod heads {
         rows: &mut HbmTensor<bf16, X, m![C, W]>,
         at: usize,
     ) {
-        // SAFETY: the tiles split each head's rows in order; every cell keeps its address.
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 part.view(),
-                unsafe { rows.view_mut().reshape::<X, Blocked<C, W, Head>>() }
+                rows.view_mut()
+                    .relabel::<X, Blocked<C, W, Head>>()
                     .tile::<m![{ Bs<C, W, Head> }], 1, m![
                         { Bs<C, W, Head> } = 1 #{!} ({ Bs<C, W, Head> }),
                         { B<C, W, Head> },

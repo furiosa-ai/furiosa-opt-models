@@ -56,8 +56,7 @@ pub(crate) fn merge<
         ),
         lses.clone(),
     );
-    // SAFETY: the collective gives each of a group's slices the group's largest lse.
-    let top: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = unsafe { top.reshape() };
+    let top: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = top.relabel();
     let total: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> = reduce(
         device,
         Reduce::<{ ReduceOp::Sum }, VrfTensor<f32, _, _, _, _>, Summands<S, SliceTime, R>>::on(
@@ -67,8 +66,7 @@ pub(crate) fn merge<
         .tagged([Cmp::Equal(f32::NEG_INFINITY); 4]),
         lses.clone(),
     );
-    // SAFETY: the collective gives each of a group's slices the group's divisor.
-    let total: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = unsafe { total.reshape() };
+    let total: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = total.relabel();
     let shares: VrfTensor<f32, Chip, Cluster, Slices, m![{ SliceTime }, { R }, 1 # 8]> = map(
         device,
         Map::<VrfTensor<f32, _, _, _, _>, Packets<m![{ SliceTime }, { R }], m![1 # 8]>>::tagged(

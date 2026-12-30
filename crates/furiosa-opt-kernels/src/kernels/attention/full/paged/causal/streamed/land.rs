@@ -17,8 +17,7 @@ pub fn land_queries<
     queries: &mut Queried<Chips, All, KvHeads, Groups, Head>,
     block: usize,
 ) {
-    // SAFETY: a block is consecutive rows.
-    let from = unsafe { query.view().reshape::<Chips, m![{ B<All, KvHeads> }, { Q<KvHeads> }, KvHeads, Groups, Head]>() }
+    let from = query.view().relabel::<Chips, m![{ B<All, KvHeads> }, { Q<KvHeads> }, KvHeads, Groups, Head]>()
         .tile::<m![{ B<All, KvHeads> }], 1, m![{ B<All, KvHeads> } = 1 # ({ B<All, KvHeads> }), { Q<KvHeads> }, KvHeads, Groups, Head]>(block);
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
@@ -149,10 +148,10 @@ fn entries<Chips: M + 'static, KvHeads: AxisName, W: AxisName>(
     span: usize,
 ) -> HbmTensor<i32, Chips, m![{ K<KvHeads> } / Block]> {
     type Span<KvHeads, W> = m![{ Symbol<Spans<KvHeads, W>> }];
-    // SAFETY: span entries are contiguous in `table`.
+    // SAFETY: nothing writes the table.
     unsafe {
         table
-            .view().reshape::<Chips, m![{ Span<KvHeads, W> }, { K<KvHeads> } / Block]>()
+            .view().relabel::<Chips, m![{ Span<KvHeads, W> }, { K<KvHeads> } / Block]>()
             .tile::<
                 Span<KvHeads, W>,
                 1,

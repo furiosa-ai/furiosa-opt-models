@@ -663,7 +663,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                   invocation.lanes.view().tile::<m![Sequences], 1,
                     m![Sequences = 1 # Sequences, Cache]>(sequence).alias())
             };
-            // SAFETY: the producer query's head product is contiguous and matches the consumer.
+            // SAFETY: nothing writes the query.
             let query = unsafe {
                 query
                     .view()
