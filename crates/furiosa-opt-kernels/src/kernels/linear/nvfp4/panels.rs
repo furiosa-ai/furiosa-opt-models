@@ -294,8 +294,7 @@ pub(crate) fn quantize<T: AxisName, C: M, S: M, R: AxisName, E: M>(
     scales: &InputScales,
     rows: &DmTensor<bf16, Chip, C, S, m![R, { E }]>,
 ) -> DmTensor<bf16, Chip, C, S, m![R, { E }]> {
-    // SAFETY: every slice of both clusters holds the same broadcast value, so any partition
-    // names it.
+    // SAFETY: every slice holds the same broadcast value, so any partition names it.
     let (global, restore): (
         VrfTensor<f32, Chip, C, S, m![1 # 8]>,
         VrfTensor<f32, Chip, C, S, m![1 # 8]>,

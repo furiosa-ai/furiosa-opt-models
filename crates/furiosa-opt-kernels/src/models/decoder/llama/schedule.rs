@@ -241,12 +241,12 @@ type DownE = m![Hidden % 512, Intermediate % 224];
 
 type ActS<R> = m![R / 8 # 8, Hidden / 128];
 
-type Act<R> = DmTensor<bf16, Chip, ClRep, ActS<R>, m![R % 8, Hidden % 128]>;
+type Act<R> = DmTensor<bf16, Chip, EachCluster, ActS<R>, m![R % 8, Hidden % 128]>;
 
 /// The residual stream, which takes each branch without rounding.
-type Residual<R> = DmTensor<f32, Chip, ClRep, ActS<R>, m![R % 8, Hidden % 128]>;
+type Residual<R> = DmTensor<f32, Chip, EachCluster, ActS<R>, m![R % 8, Hidden % 128]>;
 
-type NormGain<R> = DmTensor<bf16, Chip, ClRep, ActS<R>, m![Hidden % 128]>;
+type NormGain<R> = DmTensor<bf16, Chip, EachCluster, ActS<R>, m![Hidden % 128]>;
 
 /// A tile's rows in every slice that multiplies `In` of their features, as its register holds them.
 type Spread<R, C, S, In> = DmTensor<bf16, Chip, C, S, m![R % 8, R / 8, { In }]>;
@@ -384,7 +384,7 @@ type LoweredPlace<R, Tiles> = m![
 /// One output tile of the down projection's rows.
 type Lowered<R> = DmTensor<bf16, Chip, ClO, DownS<R>, m![R % 8, Hidden % 512]>;
 
-type AddedRows<R> = VrfTensor<f32, Chip, ClRep, ActS<R>, m![R % 8, Hidden % 128]>;
+type AddedRows<R> = VrfTensor<f32, Chip, EachCluster, ActS<R>, m![R % 8, Hidden % 128]>;
 
 /// The tiles of the capacity.
 type WideTiles = m![{ Symbol<Capacity> } / ({ Symbol<Wide> })];
@@ -393,7 +393,8 @@ type ResidualHbm = HbmTensor<f32, Chip, m![{ Symbol<Capacity> }, Hidden]>;
 
 type PagedAttn = Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>;
 
-type ClRep = m![2];
+/// Both clusters hold a copy.
+type EachCluster = m![2];
 
 type QRowsHbm = HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Groups, Head]>;
 
@@ -447,14 +448,14 @@ enum Kind {
 
 /// The row tiles and one more, which the last down projection's last trip loads ahead in vain.
 #[derive(Clone, Debug)]
-struct Places;
+struct TilesPlusOne;
 
-impl AxisName for Places {
-    const NAME: Ident = Ident::new("Places");
+impl AxisName for TilesPlusOne {
+    const NAME: Ident = Ident::new("TilesPlusOne");
     const SIZE: usize = Capacity::SIZE / Wide::SIZE + 1;
 }
 
-type WidePlaces = m![Places];
+type PaddedTiles = m![TilesPlusOne];
 
 impl<C: M, S: M, E: M, B: M> Staged<C, S, E, B> {
     #[inline]
@@ -1052,7 +1053,7 @@ fn forward(
             );
 
             // # Gated feed-forward
-            let mut inter = InterHbm::<Wide, WidePlaces>::new();
+            let mut inter = InterHbm::<Wide, PaddedTiles>::new();
             #[unroll]
             for tile in 0..GATE_TILES - 1 {
                 let following = stage_gate_up(device, &this, tile + 1);
@@ -1089,8 +1090,8 @@ fn forward(
                         };
                         let place = inter
                             .view_mut()
-                            .tile::<WidePlaces, 1, InterRow<Wide, WidePlaces>>(t)
-                            .tile::<InterTiles, 1, InterPlace<Wide, WidePlaces>>(tile);
+                            .tile::<PaddedTiles, 1, InterRow<Wide, PaddedTiles>>(t)
+                            .tile::<InterTiles, 1, InterPlace<Wide, PaddedTiles>>(tile);
                         contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
                     }
                     let register = contramap::<GateTrf<Wide>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -1111,8 +1112,8 @@ fn forward(
                     };
                     let place = inter
                         .view_mut()
-                        .tile::<WidePlaces, 1, InterRow<Wide, WidePlaces>>(last_rows)
-                        .tile::<InterTiles, 1, InterPlace<Wide, WidePlaces>>(tile);
+                        .tile::<PaddedTiles, 1, InterRow<Wide, PaddedTiles>>(last_rows)
+                        .tile::<InterTiles, 1, InterPlace<Wide, PaddedTiles>>(tile);
                     contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
                 }
                 pending = following;
@@ -1149,8 +1150,8 @@ fn forward(
                     };
                     let place = inter
                         .view_mut()
-                        .tile::<WidePlaces, 1, InterRow<Wide, WidePlaces>>(t)
-                        .tile::<InterTiles, 1, InterPlace<Wide, WidePlaces>>(last);
+                        .tile::<PaddedTiles, 1, InterRow<Wide, PaddedTiles>>(t)
+                        .tile::<InterTiles, 1, InterPlace<Wide, PaddedTiles>>(last);
                     contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
                 }
                 let register = contramap::<GateTrf<Wide>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -1171,8 +1172,8 @@ fn forward(
                 };
                 let place = inter
                     .view_mut()
-                    .tile::<WidePlaces, 1, InterRow<Wide, WidePlaces>>(last_rows)
-                    .tile::<InterTiles, 1, InterPlace<Wide, WidePlaces>>(last);
+                    .tile::<PaddedTiles, 1, InterRow<Wide, PaddedTiles>>(last_rows)
+                    .tile::<InterTiles, 1, InterPlace<Wide, PaddedTiles>>(last);
                 contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
             }
 
@@ -1188,7 +1189,7 @@ fn forward(
                 device,
                 inter
                     .view()
-                    .tile::<WidePlaces, 1, InterRead<Wide, WidePlaces>>(0),
+                    .tile::<PaddedTiles, 1, InterRead<Wide, PaddedTiles>>(0),
             );
             let mut register =
                 contramap::<DownTrf<Wide>, { Transport::Direct(Tu::Sub) }, (), _>(device, &rows);
@@ -1196,7 +1197,7 @@ fn forward(
                 device,
                 inter
                     .view()
-                    .tile::<WidePlaces, 1, InterRead<Wide, WidePlaces>>(1),
+                    .tile::<PaddedTiles, 1, InterRead<Wide, PaddedTiles>>(1),
             );
             let lowered = contract(
                 device,
@@ -1217,7 +1218,7 @@ fn forward(
                     device,
                     inter
                         .view()
-                        .tile::<WidePlaces, 1, InterRead<Wide, WidePlaces>>(t + 2),
+                        .tile::<PaddedTiles, 1, InterRead<Wide, PaddedTiles>>(t + 2),
                 );
                 let lowered = contract(
                     device,

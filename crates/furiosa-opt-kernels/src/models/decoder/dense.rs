@@ -87,11 +87,11 @@ const PAGE: usize = 32 * 1024;
 /// The inputs of the output projection one slice multiplies.
 const ATTENDED: usize = 256;
 
-/// The coordinates of one [`Part`] of dimensions `C`.
-pub(in crate::models::decoder) struct Share<const C: Config, const PART: Part>;
+/// How much of a width, or how many slices, one [`Part`] is for a model of dimensions `C`.
+pub(in crate::models::decoder) struct PartSize<const C: Config, const PART: Part>;
 
-impl<const C: Config, const PART: Part> AxisName for Share<C, PART> {
-    const NAME: Ident = Ident::new("Share");
+impl<const C: Config, const PART: Part> AxisName for PartSize<C, PART> {
+    const NAME: Ident = Ident::new("PartSize");
     const SIZE: usize = share(C, PART);
 }
 
@@ -104,56 +104,56 @@ impl<const C: Config> AxisName for Wide<C> {
     const SIZE: usize = 32;
 }
 
-type OPart<const C: Config> = Share<C, { Part::Output }>;
+type OPart<const C: Config> = PartSize<C, { Part::Output }>;
 
-type DownPart<const C: Config> = Share<C, { Part::Down }>;
+type DownPart<const C: Config> = PartSize<C, { Part::Down }>;
 
-type DownTile<const C: Config> = Share<C, { Part::DownTile }>;
+type DownTile<const C: Config> = PartSize<C, { Part::DownTile }>;
 
-type InterPart<const C: Config> = Share<C, { Part::Inter }>;
+type InterPart<const C: Config> = PartSize<C, { Part::Inter }>;
 
-type InterTile<const C: Config> = Share<C, { Part::InterTile }>;
+type InterTile<const C: Config> = PartSize<C, { Part::InterTile }>;
 
-type RowsIn<const C: Config> = Symbol<Share<C, { Part::Rows }>>;
+type RowsIn<const C: Config> = Symbol<PartSize<C, { Part::Rows }>>;
 
-type HeadsIn<const C: Config> = Symbol<Share<C, { Part::Heads }>>;
+type HeadsIn<const C: Config> = Symbol<PartSize<C, { Part::Heads }>>;
 
-type KeysIn<const C: Config> = Symbol<Share<C, { Part::Keys }>>;
+type KeysIn<const C: Config> = Symbol<PartSize<C, { Part::Keys }>>;
 
-type OutputIn<const C: Config> = Symbol<Share<C, { Part::Attended }>>;
+type OutputIn<const C: Config> = Symbol<PartSize<C, { Part::Attended }>>;
 
-type MlpIn<const C: Config> = Symbol<Share<C, { Part::Mlp }>>;
+type MlpIn<const C: Config> = Symbol<PartSize<C, { Part::Mlp }>>;
 
-type DownIn<const C: Config> = Symbol<Share<C, { Part::Gated }>>;
+type DownIn<const C: Config> = Symbol<PartSize<C, { Part::Gated }>>;
 
-type RowsPad<const C: Config> = Symbol<Share<C, { Part::RowsCopies }>>;
+type RowsPad<const C: Config> = Symbol<PartSize<C, { Part::RowsCopies }>>;
 
-type HeadsPad<const C: Config> = Symbol<Share<C, { Part::HeadsCopies }>>;
+type HeadsPad<const C: Config> = Symbol<PartSize<C, { Part::HeadsCopies }>>;
 
-type KeysPad<const C: Config> = Symbol<Share<C, { Part::KeysCopies }>>;
+type KeysPad<const C: Config> = Symbol<PartSize<C, { Part::KeysCopies }>>;
 
-type OutputPad<const C: Config> = Symbol<Share<C, { Part::OutputCopies }>>;
+type OutputPad<const C: Config> = Symbol<PartSize<C, { Part::OutputCopies }>>;
 
-type GatePad<const C: Config> = Symbol<Share<C, { Part::GateCopies }>>;
+type GatePad<const C: Config> = Symbol<PartSize<C, { Part::GateCopies }>>;
 
-type DownPad<const C: Config> = Symbol<Share<C, { Part::DownCopies }>>;
+type DownPad<const C: Config> = Symbol<PartSize<C, { Part::DownCopies }>>;
 
 // # The slices that share a row's features, by what each multiplies or holds
 type RowParts<const C: Config> =
-    m![{ Symbol<Hidden<C>> } / ({ RowsIn<C> }) # ({ Symbol<Share<C, { Part::RowsParts }>> })];
+    m![{ Symbol<Hidden<C>> } / ({ RowsIn<C> }) # ({ Symbol<PartSize<C, { Part::RowsParts }>> })];
 
 type KeyParts<const C: Config> =
-    m![{ Symbol<Hidden<C>> } / ({ KeysIn<C> }) # ({ Symbol<Share<C, { Part::KeysParts }>> })];
+    m![{ Symbol<Hidden<C>> } / ({ KeysIn<C> }) # ({ Symbol<PartSize<C, { Part::KeysParts }>> })];
 
 type HeadParts<const C: Config> =
-    m![{ Symbol<Hidden<C>> } / ({ HeadsIn<C> }) # ({ Symbol<Share<C, { Part::HeadsParts }>> })];
+    m![{ Symbol<Hidden<C>> } / ({ HeadsIn<C> }) # ({ Symbol<PartSize<C, { Part::HeadsParts }>> })];
 
 type MlpParts<const C: Config> =
-    m![{ Symbol<Hidden<C>> } / ({ MlpIn<C> }) # ({ Symbol<Share<C, { Part::MlpParts }>> })];
+    m![{ Symbol<Hidden<C>> } / ({ MlpIn<C> }) # ({ Symbol<PartSize<C, { Part::MlpParts }>> })];
 
 type DownParts<const C: Config> = m![
     { Symbol<Intermediate<C>> } / ({ DownIn<C> })
-        # ({ Symbol<Share<C, { Part::GatedParts }>> })
+        # ({ Symbol<PartSize<C, { Part::GatedParts }>> })
 ];
 
 type QuerySplit<const C: Config> = m![KvHeads % 4, { Symbol<Groups<C>> }];
@@ -196,15 +196,25 @@ type DownWS<const C: Config> = m![
 
 type ActS<const C: Config, R> = m![R / 8 # ({ RowsPad<C> }), { RowParts<C> }];
 
-type Act<const C: Config, R> =
-    DmTensor<bf16, Chip, ClRep, ActS<C, R>, m![R % 8, { Symbol<Hidden<C>> } % ({ RowsIn<C> })]>;
+type Act<const C: Config, R> = DmTensor<
+    bf16,
+    Chip,
+    EachCluster,
+    ActS<C, R>,
+    m![R % 8, { Symbol<Hidden<C>> } % ({ RowsIn<C> })],
+>;
 
 /// The residual stream, which takes each branch without rounding.
-type Residual<const C: Config, R> =
-    DmTensor<f32, Chip, ClRep, ActS<C, R>, m![R % 8, { Symbol<Hidden<C>> } % ({ RowsIn<C> })]>;
+type Residual<const C: Config, R> = DmTensor<
+    f32,
+    Chip,
+    EachCluster,
+    ActS<C, R>,
+    m![R % 8, { Symbol<Hidden<C>> } % ({ RowsIn<C> })],
+>;
 
 type NormGain<const C: Config, R> =
-    DmTensor<bf16, Chip, ClRep, ActS<C, R>, m![{ Symbol<Hidden<C>> } % ({ RowsIn<C> })]>;
+    DmTensor<bf16, Chip, EachCluster, ActS<C, R>, m![{ Symbol<Hidden<C>> } % ({ RowsIn<C> })]>;
 
 /// A tile's rows in every slice that multiplies `In` of their features, as its register holds them.
 type Spread<R, C, S, In> = DmTensor<bf16, Chip, C, S, m![R % 8, R / 8, { In }]>;
@@ -219,7 +229,7 @@ type QProduct<const C: Config, R> = DmTensor<
     m![
         1 # ({ HeadsPad<C> }),
         { QuerySplit<C> },
-        R / 8 # ({ Symbol<Share<C, { Part::HeadsParts }>> })
+        R / 8 # ({ Symbol<PartSize<C, { Part::HeadsParts }>> })
     ],
     m![R % 8, { QueryOut }],
 >;
@@ -228,13 +238,13 @@ type QStoreS<const C: Config, R> = m![
     1 # ({ HeadsPad<C> }),
     KvHeads % 4,
     { Symbol<Groups<C>> },
-    R / 8 # ({ Symbol<Share<C, { Part::HeadsParts }>> })
+    R / 8 # ({ Symbol<PartSize<C, { Part::HeadsParts }>> })
 ];
 
 type KvStoreS<const C: Config, R> = m![
     1 # ({ KeysPad<C> }),
     KvHeads % 4,
-    R / 8 # ({ Symbol<Share<C, { Part::KeysParts }>> })
+    R / 8 # ({ Symbol<PartSize<C, { Part::KeysParts }>> })
 ];
 
 type QStore<const C: Config, R> = DmTensor<bf16, Chip, ClQ, QStoreS<C, R>, m![R % 8, Head]>;
@@ -317,7 +327,7 @@ type MlpOut<const C: Config, R> = DmTensor<
     m![
         1 # ({ GatePad<C> }),
         { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 2) / ({ Symbol<InterPart<C>> }),
-        R / 8 # ({ Symbol<Share<C, { Part::MlpParts }>> })
+        R / 8 # ({ Symbol<PartSize<C, { Part::MlpParts }>> })
     ],
     m![R % 8, { Symbol<Intermediate<C>> } % ({ Symbol<InterTile<C>> })],
 >;
@@ -325,7 +335,7 @@ type MlpOut<const C: Config, R> = DmTensor<
 type DownS<const C: Config, R> = m![
     1 # ({ DownPad<C> }),
     { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 2) / ({ Symbol<DownPart<C>> }),
-    R / 8 # ({ Symbol<Share<C, { Part::GatedParts }>> })
+    R / 8 # ({ Symbol<PartSize<C, { Part::GatedParts }>> })
 ];
 
 /// The down projection's rows, `Tiles` of them, whole once each output tile wrote its share.
@@ -379,29 +389,35 @@ type Lowered<const C: Config, R> = DmTensor<
     m![R % 8, { Symbol<Hidden<C>> } % ({ Symbol<DownTile<C>> })],
 >;
 
-type AddedRows<const C: Config, R> =
-    VrfTensor<f32, Chip, ClRep, ActS<C, R>, m![R % 8, { Symbol<Hidden<C>> } % ({ RowsIn<C> })]>;
+type AddedRows<const C: Config, R> = VrfTensor<
+    f32,
+    Chip,
+    EachCluster,
+    ActS<C, R>,
+    m![R % 8, { Symbol<Hidden<C>> } % ({ RowsIn<C> })],
+>;
 
 /// The tiles of the capacity.
 type WideTiles<const C: Config> = m![{ Symbol<Capacity> } / ({ Symbol<Wide<C>> })];
 
 /// The row tiles and one more, which the last down projection's last trip loads ahead in vain.
 #[derive(Clone, Debug)]
-struct Places<C, W>(PhantomData<fn() -> (C, W)>);
+struct TilesPlusOne<C, W>(PhantomData<fn() -> (C, W)>);
 
-impl<C: AxisName, W: AxisName> AxisName for Places<C, W> {
-    const NAME: Ident = Ident::new("Places");
+impl<C: AxisName, W: AxisName> AxisName for TilesPlusOne<C, W> {
+    const NAME: Ident = Ident::new("TilesPlusOne");
     const SIZE: usize = C::SIZE / W::SIZE + 1;
 }
 
-type WidePlaces<const C: Config> = m![{ Symbol<Places<Capacity, Wide<C>>> }];
+type PaddedTiles<const C: Config> = m![{ Symbol<TilesPlusOne<Capacity, Wide<C>>> }];
 
 type ResidualHbm<const C: Config> =
     HbmTensor<f32, Chip, m![{ Symbol<Capacity> }, { Symbol<Hidden<C>> }]>;
 
 type PagedAttn<const C: Config> = Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>;
 
-type ClRep = m![2];
+/// Both clusters hold a copy.
+type EachCluster = m![2];
 
 type QRowsHbm<const C: Config> =
     HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, { Symbol<Groups<C>> }, Head]>;
@@ -1091,7 +1107,7 @@ pub(in crate::models::decoder) fn forward<
             );
 
             // # Gated feed-forward
-            let mut inter = InterHbm::<C, Wide<C>, WidePlaces<C>>::new();
+            let mut inter = InterHbm::<C, Wide<C>, PaddedTiles<C>>::new();
             #[unroll]
             for tile in 0..const { InterPart::<C>::SIZE / InterTile::<C>::SIZE - 1 } {
                 let following = this.gate_up(device, tile + 1);
@@ -1119,8 +1135,8 @@ pub(in crate::models::decoder) fn forward<
                         };
                         let place = inter
                             .view_mut()
-                            .tile::<WidePlaces<C>, 1, InterRow<C, Wide<C>, WidePlaces<C>>>(t)
-                            .tile::<InterTiles<C>, 1, InterPlace<C, Wide<C>, WidePlaces<C>>>(tile);
+                            .tile::<PaddedTiles<C>, 1, InterRow<C, Wide<C>, PaddedTiles<C>>>(t)
+                            .tile::<InterTiles<C>, 1, InterPlace<C, Wide<C>, PaddedTiles<C>>>(tile);
                         contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
                     }
                     let register =
@@ -1134,8 +1150,8 @@ pub(in crate::models::decoder) fn forward<
                     };
                     let place = inter
                         .view_mut()
-                        .tile::<WidePlaces<C>, 1, InterRow<C, Wide<C>, WidePlaces<C>>>(last_rows)
-                        .tile::<InterTiles<C>, 1, InterPlace<C, Wide<C>, WidePlaces<C>>>(tile);
+                        .tile::<PaddedTiles<C>, 1, InterRow<C, Wide<C>, PaddedTiles<C>>>(last_rows)
+                        .tile::<InterTiles<C>, 1, InterPlace<C, Wide<C>, PaddedTiles<C>>>(tile);
                     contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
                 }
                 pending = following;
@@ -1164,8 +1180,8 @@ pub(in crate::models::decoder) fn forward<
                     };
                     let place = inter
                         .view_mut()
-                        .tile::<WidePlaces<C>, 1, InterRow<C, Wide<C>, WidePlaces<C>>>(t)
-                        .tile::<InterTiles<C>, 1, InterPlace<C, Wide<C>, WidePlaces<C>>>(last);
+                        .tile::<PaddedTiles<C>, 1, InterRow<C, Wide<C>, PaddedTiles<C>>>(t)
+                        .tile::<InterTiles<C>, 1, InterPlace<C, Wide<C>, PaddedTiles<C>>>(last);
                     contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
                 }
                 let register =
@@ -1179,8 +1195,8 @@ pub(in crate::models::decoder) fn forward<
                 };
                 let place = inter
                     .view_mut()
-                    .tile::<WidePlaces<C>, 1, InterRow<C, Wide<C>, WidePlaces<C>>>(last_rows)
-                    .tile::<InterTiles<C>, 1, InterPlace<C, Wide<C>, WidePlaces<C>>>(last);
+                    .tile::<PaddedTiles<C>, 1, InterRow<C, Wide<C>, PaddedTiles<C>>>(last_rows)
+                    .tile::<InterTiles<C>, 1, InterPlace<C, Wide<C>, PaddedTiles<C>>>(last);
                 contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), place));
             }
 
@@ -1194,7 +1210,7 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     inter
                         .view()
-                        .tile::<WidePlaces<C>, 1, InterRead<C, Wide<C>, WidePlaces<C>>>(0),
+                        .tile::<PaddedTiles<C>, 1, InterRead<C, Wide<C>, PaddedTiles<C>>>(0),
                 );
                 for t in 0..last_rows {
                     let register =
@@ -1205,7 +1221,9 @@ pub(in crate::models::decoder) fn forward<
                         device,
                         inter
                             .view()
-                            .tile::<WidePlaces<C>, 1, InterRead<C, Wide<C>, WidePlaces<C>>>(t + 1),
+                            .tile::<PaddedTiles<C>, 1, InterRead<C, Wide<C>, PaddedTiles<C>>>(
+                                t + 1,
+                            ),
                     );
                     let lowered: Lowered<C, Wide<C>> = W::multiply(device, &register, &weight);
                     let place = down
@@ -1237,7 +1255,7 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 inter
                     .view()
-                    .tile::<WidePlaces<C>, 1, InterRead<C, Wide<C>, WidePlaces<C>>>(0),
+                    .tile::<PaddedTiles<C>, 1, InterRead<C, Wide<C>, PaddedTiles<C>>>(0),
             );
             let mut register =
                 contramap::<DownTrf<C, Wide<C>>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -1247,7 +1265,7 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 inter
                     .view()
-                    .tile::<WidePlaces<C>, 1, InterRead<C, Wide<C>, WidePlaces<C>>>(1),
+                    .tile::<PaddedTiles<C>, 1, InterRead<C, Wide<C>, PaddedTiles<C>>>(1),
             );
             let lowered: Lowered<C, Wide<C>> = W::multiply(device, &register, &weight);
             let place = down
@@ -1265,7 +1283,7 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     inter
                         .view()
-                        .tile::<WidePlaces<C>, 1, InterRead<C, Wide<C>, WidePlaces<C>>>(t + 2),
+                        .tile::<PaddedTiles<C>, 1, InterRead<C, Wide<C>, PaddedTiles<C>>>(t + 2),
                 );
                 let lowered: Lowered<C, Wide<C>> = W::multiply(device, &register, &weight);
                 let sum = {

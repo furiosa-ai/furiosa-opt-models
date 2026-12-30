@@ -416,8 +416,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 let split = lanes
                     .view()
                     .tile::<m![Kept / 8], 5, m![Kept / 8 = 5 # 21, Row % 8, Kept % 8]>(16);
-                // SAFETY: the trailing 40 features of a cluster's 16 parts are its first five value
-                // heads.
+                // SAFETY: the last 40 features of a cluster's 16 parts are its first five value heads.
                 let split = unsafe {
                     split.reshape::<Chip, BlockCluster, SplitSlice, m![
                         SplitLanes % 40 / 8 # 21,
@@ -429,8 +428,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     .view_mut()
                     .tile::<m![KeyGroups / 8], 1, ValueBlock<m![ValueLanes / 8]>>(block)
                     .tile::<m![ValueLanes / 8], 80, ValueBlock<SplitHeads>>(0);
-                // SAFETY: the first five slots are `SplitLanes`, and `GroupBlock` is `KeyGroups %
-                // 8`.
+                // SAFETY: the first five slots are `SplitLanes`, a block's groups `GroupBlock`.
                 let to = unsafe {
                     to.reshape::<Chip, m![
                         ValueHalf,
@@ -855,8 +853,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             };
             let exchange = |device: &mut Device, owned: &OwnedTile| -> GatheredTile {
                 let tile = contramap::<ExchangedTile, { Transport::Pdma }, (), _>(device, owned);
-                // SAFETY: `Source` and `ChipAxis` name the same four chips, and groups are
-                // contiguous.
+                // SAFETY: `Source` and `ChipAxis` name the same four chips.
                 unsafe { tile.reshape() }
             };
             // Row tile `tile` of the projection and of the block's input, in the slices of a row's

@@ -177,7 +177,7 @@ type PagedAttn<const C: Config> = Attention<PhantomData<(KvHeads, Groups<C>, Hea
 axes![OutGroups = 8];
 
 /// Both clusters hold a copy.
-type ClRep = m![2];
+type EachCluster = m![2];
 
 /// A tile's rows, `E` of each in a slice of `S`.
 type Rows<D, C, S, R, E> = DmTensor<D, Chip, C, S, m![R % 8, { E }]>;
@@ -283,15 +283,15 @@ type InterOut<const C: Config, R> = Rows<
     m![{ Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 32)],
 >;
 
-type QOutFactors<const C: Config, R> = OutFactors<ClRep, QScaleS<C, R>, m![Head]>;
+type QOutFactors<const C: Config, R> = OutFactors<EachCluster, QScaleS<C, R>, m![Head]>;
 
-type KvOutFactors<R> = OutFactors<ClRep, KvScaleS<R>, m![Head]>;
+type KvOutFactors<R> = OutFactors<EachCluster, KvScaleS<R>, m![Head]>;
 
 type OOutFactors<const C: Config, R> =
     OutFactors<ClO<C>, OutHiddenS<C, R>, m![{ Symbol<Hidden<C>> } % 128]>;
 
 type InterOutFactors<const C: Config, R> = OutFactors<
-    ClRep,
+    EachCluster,
     InterScalesS<C, R>,
     m![{ Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 32)],
 >;
@@ -311,9 +311,9 @@ type TileMax<const C: Config, R> = RowScales<
 
 type ClusterMax<const C: Config, R> = RowScales<ClInter<C>, m![R / 8 # 16, 16], R>;
 
-type TileScales<R> = RowScales<ClRep, m![R / 8 # 16, 16], R>;
+type TileScales<R> = RowScales<EachCluster, m![R / 8 # 16, 16], R>;
 
-type SliceScales<R> = RowScales<ClRep, m![16, R / 8 # 16], R>;
+type SliceScales<R> = RowScales<EachCluster, m![16, R / 8 # 16], R>;
 
 type InterCodes<const C: Config, R> = Rows<
     f8e4m3,
@@ -329,7 +329,7 @@ mod narrow {
     pub(super) type NormGain<const C: Config, R> = DmTensor<
         bf16,
         Chip,
-        ClRep,
+        EachCluster,
         m![R / 8 # 8, { Symbol<Hidden<C>> } / 128],
         m![{ Symbol<Hidden<C>> } % 128],
     >;
@@ -344,11 +344,11 @@ mod narrow {
     type AttendedS<const C: Config, R> = m![R / 8 # 8, { Symbol<QueryWidth<C>> } / 128];
 
     pub(super) type HiddenRows<const C: Config, R> =
-        Rows<bf16, ClRep, HiddenS<C, R>, R, m![{ Symbol<Hidden<C>> } % 128]>;
+        Rows<bf16, EachCluster, HiddenS<C, R>, R, m![{ Symbol<Hidden<C>> } % 128]>;
 
     pub(super) type HiddenCodes<const C: Config, R> = Codes<
-        Rows<f8e4m3, ClRep, HiddenS<C, R>, R, m![{ Symbol<Hidden<C>> } % 128]>,
-        RowScales<ClRep, m![R / 8 # 8, 32], R>,
+        Rows<f8e4m3, EachCluster, HiddenS<C, R>, R, m![{ Symbol<Hidden<C>> } % 128]>,
+        RowScales<EachCluster, m![R / 8 # 8, 32], R>,
     >;
 
     pub(super) type AttendedRows<const C: Config, R> =
@@ -367,14 +367,14 @@ mod narrow {
 
     pub(super) type HiddenRoute<const C: Config, R> = Rows<
         f8e4m3,
-        ClRep,
+        EachCluster,
         HiddenGroups<C>,
         R,
         m![{ Symbol<Hidden<C>> } % 128 / 32, R / 8, { Symbol<Hidden<C>> } % 32],
     >;
 
     pub(super) type HiddenTrf<const C: Config, R> = RowCodes<
-        ClRep,
+        EachCluster,
         HiddenGroups<C>,
         R,
         m![{ Symbol<Hidden<C>> } % 128 / 32, R / 8, { Symbol<Hidden<C>> } % 32],
@@ -444,7 +444,7 @@ mod narrow {
         Rows<bf16, ClInter<C>, DownOutS<C, R>, R, m![{ Symbol<Hidden<C>> } % 256]>;
 
     pub(super) type DownFull<const C: Config, R> =
-        Rows<bf16, ClRep, DownOutS<C, R>, R, m![{ Symbol<Hidden<C>> } % 256]>;
+        Rows<bf16, EachCluster, DownOutS<C, R>, R, m![{ Symbol<Hidden<C>> } % 256]>;
 }
 
 /// What a tile of 128 rows needs, a slice holding 256 features of a row.
@@ -455,14 +455,14 @@ mod wide {
     axes![Tiles = 8];
 
     /// A row's factor beside every cluster's outputs, or beside the cluster's own.
-    pub(super) type ByHead<S> = RowFactors<ClRep, S, R>;
+    pub(super) type ByHead<S> = RowFactors<EachCluster, S, R>;
 
     pub(super) type ByOut<const C: Config, S> = RowFactors<ClO<C>, S, R>;
 
     pub(super) type NormGain<const C: Config> = DmTensor<
         bf16,
         Chip,
-        ClRep,
+        EachCluster,
         m![R / 8, { Symbol<Hidden<C>> } / 256],
         m![{ Symbol<Hidden<C>> } % 256],
     >;
@@ -477,35 +477,35 @@ mod wide {
     type AttendedS<const C: Config> = m![R / 8, { Symbol<QueryWidth<C>> } / 256];
 
     pub(super) type HiddenRows<const C: Config> =
-        Rows<bf16, ClRep, HiddenS<C>, R, m![{ Symbol<Hidden<C>> } % 256]>;
+        Rows<bf16, EachCluster, HiddenS<C>, R, m![{ Symbol<Hidden<C>> } % 256]>;
 
     pub(super) type HiddenCodes<const C: Config> = Codes<
-        Rows<f8e4m3, ClRep, HiddenS<C>, R, m![{ Symbol<Hidden<C>> } % 256]>,
-        RowScales<ClRep, m![R / 8, 16], R>,
+        Rows<f8e4m3, EachCluster, HiddenS<C>, R, m![{ Symbol<Hidden<C>> } % 256]>,
+        RowScales<EachCluster, m![R / 8, 16], R>,
     >;
 
     pub(super) type AttendedRows<const C: Config> =
-        Rows<bf16, ClRep, AttendedS<C>, R, m![{ Symbol<QueryWidth<C>> } % 256]>;
+        Rows<bf16, EachCluster, AttendedS<C>, R, m![{ Symbol<QueryWidth<C>> } % 256]>;
 
     pub(super) type AttendedCodes<const C: Config> = Codes<
-        Rows<f8e4m3, ClRep, AttendedS<C>, R, m![{ Symbol<QueryWidth<C>> } % 256]>,
-        RowScales<ClRep, m![R / 8, 16], R>,
+        Rows<f8e4m3, EachCluster, AttendedS<C>, R, m![{ Symbol<QueryWidth<C>> } % 256]>,
+        RowScales<EachCluster, m![R / 8, 16], R>,
     >;
 
     /// A tile's scales in every slice.
-    pub(super) type Everywhere = RowScales<ClRep, m![16, R / 8], R>;
+    pub(super) type Everywhere = RowScales<EachCluster, m![16, R / 8], R>;
 
     // # Their registers
     pub(super) type HiddenRoute<const C: Config> = Rows<
         f8e4m3,
-        ClRep,
+        EachCluster,
         m![R / 8 % 8, { Symbol<Hidden<C>> } / 128],
         R,
         m![R / 64, { Symbol<Hidden<C>> } % 128],
     >;
 
     pub(super) type HiddenTrf<const C: Config> = RowCodes<
-        ClRep,
+        EachCluster,
         m![OutGroups, { Symbol<Hidden<C>> } / 128],
         R,
         m![R / 64, { Symbol<Hidden<C>> } % 128 / 32, R / 8 % 8, { Symbol<Hidden<C>> } % 32],
@@ -541,7 +541,7 @@ mod wide {
 
     pub(super) type RowScalesHbm = HbmTensor<f32, Chip, m![{ Symbol<Capacity> }, 1]>;
 
-    pub(super) type StoredScales = RowScales<ClRep, m![R / 8, 1 # 16], R>;
+    pub(super) type StoredScales = RowScales<EachCluster, m![R / 8, 1 # 16], R>;
 
     pub(super) type DownRows<const C: Config> = DmTensor<
         f8e4m3,
@@ -615,9 +615,9 @@ mod pair {
     pub(super) type OutHidden<const C: Config> =
         Rows<bf16, ClO<C>, OutHiddenS<C>, R, m![{ Symbol<Hidden<C>> } % 128]>;
 
-    pub(super) type QOutFactors<const C: Config> = OutFactors<ClRep, QScaleS<C>, m![Head]>;
+    pub(super) type QOutFactors<const C: Config> = OutFactors<EachCluster, QScaleS<C>, m![Head]>;
 
-    pub(super) type KvOutFactors = OutFactors<ClRep, KvScaleS, m![Head]>;
+    pub(super) type KvOutFactors = OutFactors<EachCluster, KvScaleS, m![Head]>;
 
     pub(super) type OOutFactors<const C: Config> =
         OutFactors<ClO<C>, OutHiddenS<C>, m![{ Symbol<Hidden<C>> } % 128]>;
@@ -626,22 +626,22 @@ mod pair {
 
     pub(super) type KNorm<const C: Config> = Option<HeadGainDm<KvStoreS>>;
 
-    pub(super) type Turn = Rows<bf16, ClRep, m![{ Half }, 16, { Groups8 }], R, m![Head]>;
+    pub(super) type Turn = Rows<bf16, EachCluster, m![{ Half }, 16, { Groups8 }], R, m![Head]>;
 
     /// A tile's scales in every slice.
-    pub(super) type Everywhere = RowScales<ClRep, m![{ Half }, 16, { Groups8 }], R>;
+    pub(super) type Everywhere = RowScales<EachCluster, m![{ Half }, 16, { Groups8 }], R>;
 
     // # The registers of the rows a projection multiplies
     pub(super) type HiddenRoute<const C: Config> = Rows<
         f8e4m3,
-        ClRep,
+        EachCluster,
         m![{ Half }, R % 64 / 8 % 4, { Symbol<Hidden<C>> } / 128],
         R,
         m![R % 64 / 32, { Symbol<Hidden<C>> } % 128],
     >;
 
     pub(super) type HiddenTrf<const C: Config> = RowCodes<
-        ClRep,
+        EachCluster,
         m![{ Half }, OutPairs, { Symbol<Hidden<C>> } / 128],
         R,
         m![R % 64 / 32, { Symbol<Hidden<C>> } % 128 / 32, R % 64 / 8 % 4, { Symbol<Hidden<C>> } % 32],
@@ -716,18 +716,18 @@ mod wave {
     type NormS<const C: Config> = m![R / 8, { Symbol<Hidden<C>> } / 256];
 
     type NormOf<const C: Config, D> =
-        DmTensor<D, Chip, ClRep, NormS<C>, m![{ Own }, { Symbol<Hidden<C>> } % 256]>;
+        DmTensor<D, Chip, EachCluster, NormS<C>, m![{ Own }, { Symbol<Hidden<C>> } % 256]>;
 
     pub(super) type NormRows<const C: Config> = NormOf<C, bf16>;
 
     pub(super) type NormCodes<const C: Config> = Scaled<
         NormOf<C, f8e4m3>,
-        DmTensor<f32, Chip, ClRep, m![R / 8, 16], Own>,
+        DmTensor<f32, Chip, EachCluster, m![R / 8, 16], Own>,
         { Quantization::Fp8Channel },
     >;
 
     /// One scale a row, as HBM stores a wave's.
-    pub(super) type StoredScale = DmTensor<f32, Chip, ClRep, m![R / 8, 1 # 16], Own>;
+    pub(super) type StoredScale = DmTensor<f32, Chip, EachCluster, m![R / 8, 1 # 16], Own>;
 
     // # And as its contraction does, 16 in each slice of every group
     pub(super) type Row16 = m![R % 16];
@@ -737,14 +737,14 @@ mod wave {
     pub(super) type RowS = m![8, { RowSlices }];
 
     pub(super) type RowsDm<const C: Config> =
-        DmTensor<f8e4m3, Chip, ClRep, RowS, m![{ Row16 }, { Symbol<Hidden<C>> }]>;
+        DmTensor<f8e4m3, Chip, EachCluster, RowS, m![{ Row16 }, { Symbol<Hidden<C>> }]>;
 
-    pub(super) type ScalesDm = DmTensor<f32, Chip, ClRep, RowS, Row16>;
+    pub(super) type ScalesDm = DmTensor<f32, Chip, EachCluster, RowS, Row16>;
 
     pub(super) type RowsTrf<const C: Config> = TrfTensor<
         f8e4m3,
         Chip,
-        ClRep,
+        EachCluster,
         RowS,
         m![R % 8],
         m![
@@ -755,7 +755,7 @@ mod wave {
         ],
     >;
 
-    pub(super) type ByRow = VrfTensor<f32, Chip, ClRep, RowS, Row16>;
+    pub(super) type ByRow = VrfTensor<f32, Chip, EachCluster, RowS, Row16>;
 
     /// Both waves' codes and scales in HBM.
     pub(super) struct WaveCodes<const C: Config> {
@@ -837,14 +837,14 @@ mod wave {
 
     pub(super) type KvWhole = DmTensor<bf16, Chip, ClQ, Whole, m![R % 8, Head]>;
 
-    pub(super) type Turn<S, L> = DmTensor<bf16, Chip, ClRep, S, m![{ L }, Head]>;
+    pub(super) type Turn<S, L> = DmTensor<bf16, Chip, EachCluster, S, m![{ L }, Head]>;
 
     pub(super) type QTurn = Turn<RowS, Row16>;
 
     pub(super) type KTurn = Turn<m![4, R % 16 / 8, { RowSlices }], m![R % 8]>;
 
     /// One scale an output beside a slice's sums.
-    pub(super) type KvByOut = VrfTensor<f32, Chip, ClRep, RowS, m![Head % 64]>;
+    pub(super) type KvByOut = VrfTensor<f32, Chip, EachCluster, RowS, m![Head % 64]>;
 
     /// A pair of query groups' weights, its first one in front.
     pub(super) type QWeightPairs<const C: Config> = m![
@@ -966,9 +966,9 @@ mod wave {
 
     pub(super) type InterMax<const C: Config> = RowMax<ClInter<C>, m![8]>;
 
-    pub(super) type WaveMax = RowMax<ClRep, m![8]>;
+    pub(super) type WaveMax = RowMax<EachCluster, m![8]>;
 
-    pub(super) type StoredMax = RowMax<ClRep, m![1 # 8]>;
+    pub(super) type StoredMax = RowMax<EachCluster, m![1 # 8]>;
 
     pub(super) type InterFactors<const C: Config> =
         VrfTensor<f32, Chip, ClInter<C>, OutS<C>, Row16>;
@@ -1091,11 +1091,12 @@ pub(in crate::models::decoder) fn forward<
                 contramap::<HiddenRoute<C, R>, { Transport::Tdma }, (), _>(device, &x.codes);
             let rows =
                 contramap::<HiddenTrf<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &codes);
-            let scales = contramap::<Everywhere<ClRep, R>, { Transport::Switch(Tu::Sub) }, (), _>(
-                device, &x.scales,
-            );
+            let scales =
+                contramap::<Everywhere<EachCluster, R>, { Transport::Switch(Tu::Sub) }, (), _>(
+                    device, &x.scales,
+                );
             let by_q = contramap::<
-                RowFactors<ClRep, QScaleS<C, R>, R>,
+                RowFactors<EachCluster, QScaleS<C, R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1103,7 +1104,7 @@ pub(in crate::models::decoder) fn forward<
             let out_q =
                 contramap::<QOutFactors<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &w_q);
             let by_kv = contramap::<
-                RowFactors<ClRep, KvScaleS<R>, R>,
+                RowFactors<EachCluster, KvScaleS<R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1206,11 +1207,12 @@ pub(in crate::models::decoder) fn forward<
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &m.codes,
             );
-            let scales = contramap::<Everywhere<ClRep, R>, { Transport::Switch(Tu::Sub) }, (), _>(
-                device, &m.scales,
-            );
+            let scales =
+                contramap::<Everywhere<EachCluster, R>, { Transport::Switch(Tu::Sub) }, (), _>(
+                    device, &m.scales,
+                );
             let by = contramap::<
-                RowFactors<ClRep, InterScalesS<C, R>, R>,
+                RowFactors<EachCluster, InterScalesS<C, R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1336,11 +1338,12 @@ pub(in crate::models::decoder) fn forward<
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &x.codes,
             );
-            let scales = contramap::<Everywhere<ClRep, R>, { Transport::Switch(Tu::Sub) }, (), _>(
-                device, &x.scales,
-            );
+            let scales =
+                contramap::<Everywhere<EachCluster, R>, { Transport::Switch(Tu::Sub) }, (), _>(
+                    device, &x.scales,
+                );
             let by_q = contramap::<
-                RowFactors<ClRep, QScaleS<C, R>, R>,
+                RowFactors<EachCluster, QScaleS<C, R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1348,7 +1351,7 @@ pub(in crate::models::decoder) fn forward<
             let out_q =
                 contramap::<QOutFactors<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &w_q);
             let by_kv = contramap::<
-                RowFactors<ClRep, KvScaleS<R>, R>,
+                RowFactors<EachCluster, KvScaleS<R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1451,11 +1454,12 @@ pub(in crate::models::decoder) fn forward<
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &m.codes,
             );
-            let scales = contramap::<Everywhere<ClRep, R>, { Transport::Switch(Tu::Sub) }, (), _>(
-                device, &m.scales,
-            );
+            let scales =
+                contramap::<Everywhere<EachCluster, R>, { Transport::Switch(Tu::Sub) }, (), _>(
+                    device, &m.scales,
+                );
             let by = contramap::<
-                RowFactors<ClRep, InterScalesS<C, R>, R>,
+                RowFactors<EachCluster, InterScalesS<C, R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1581,11 +1585,12 @@ pub(in crate::models::decoder) fn forward<
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &x.codes,
             );
-            let scales = contramap::<Everywhere<ClRep, R>, { Transport::Switch(Tu::Sub) }, (), _>(
-                device, &x.scales,
-            );
+            let scales =
+                contramap::<Everywhere<EachCluster, R>, { Transport::Switch(Tu::Sub) }, (), _>(
+                    device, &x.scales,
+                );
             let by_q = contramap::<
-                RowFactors<ClRep, QScaleS<C, R>, R>,
+                RowFactors<EachCluster, QScaleS<C, R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1593,7 +1598,7 @@ pub(in crate::models::decoder) fn forward<
             let out_q =
                 contramap::<QOutFactors<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &w_q);
             let by_kv = contramap::<
-                RowFactors<ClRep, KvScaleS<R>, R>,
+                RowFactors<EachCluster, KvScaleS<R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1696,11 +1701,12 @@ pub(in crate::models::decoder) fn forward<
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &m.codes,
             );
-            let scales = contramap::<Everywhere<ClRep, R>, { Transport::Switch(Tu::Sub) }, (), _>(
-                device, &m.scales,
-            );
+            let scales =
+                contramap::<Everywhere<EachCluster, R>, { Transport::Switch(Tu::Sub) }, (), _>(
+                    device, &m.scales,
+                );
             let by = contramap::<
-                RowFactors<ClRep, InterScalesS<C, R>, R>,
+                RowFactors<EachCluster, InterScalesS<C, R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1829,7 +1835,7 @@ pub(in crate::models::decoder) fn forward<
             let scales =
                 contramap::<Everywhere, { Transport::Switch(Tu::Sub) }, (), _>(device, &x.scales);
             let by_q = contramap::<
-                RowFactors<ClRep, QScaleS<C, R>, R>,
+                RowFactors<EachCluster, QScaleS<C, R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1837,7 +1843,7 @@ pub(in crate::models::decoder) fn forward<
             let out_q =
                 contramap::<QOutFactors<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &w_q);
             let by_kv = contramap::<
-                RowFactors<ClRep, KvScaleS<R>, R>,
+                RowFactors<EachCluster, KvScaleS<R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -1921,7 +1927,7 @@ pub(in crate::models::decoder) fn forward<
             let scales =
                 contramap::<Everywhere, { Transport::Switch(Tu::Sub) }, (), _>(device, &m.scales);
             let by = contramap::<
-                RowFactors<ClRep, InterScalesS<C, R>, R>,
+                RowFactors<EachCluster, InterScalesS<C, R>, R>,
                 { Transport::Direct(Tu::Sub) },
                 (),
                 _,
@@ -3419,10 +3425,12 @@ fn half_of<Cluster: M, Slice: M, Half: M + 'static, Rest: M>(
     device: &mut Device,
     scales: &DmTensor<f32, Chip, Cluster, Slice, m![{ Half }, { Rest }]>,
     half: usize,
-) -> VrfTensor<f32, Chip, ClRep, wave::RowS, m![1, { Rest }]> {
+) -> VrfTensor<f32, Chip, EachCluster, wave::RowS, m![1, { Rest }]> {
     const {
         assert!(
-            Cluster::SIZE == ClRep::SIZE && Slice::SIZE == wave::RowS::SIZE && Half::SIZE == 2,
+            Cluster::SIZE == EachCluster::SIZE
+                && Slice::SIZE == wave::RowS::SIZE
+                && Half::SIZE == 2,
             "a slice of rows holds the two halves of its scales"
         );
     }
@@ -3430,7 +3438,7 @@ fn half_of<Cluster: M, Slice: M, Half: M + 'static, Rest: M>(
     let halves = unsafe {
         scales
             .view()
-            .reshape::<Chip, ClRep, wave::RowS, m![{ Half }, { Rest }]>()
+            .reshape::<Chip, EachCluster, wave::RowS, m![{ Half }, { Rest }]>()
     }
     .tile::<Half, 1, m![{ Half } = 1 # 2, { Rest }]>(half);
     contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(device, halves)

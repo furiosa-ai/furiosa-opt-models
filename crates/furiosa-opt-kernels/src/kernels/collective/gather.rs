@@ -93,8 +93,7 @@ pub(crate) fn gather_parts<D: MaterializableScalar, V: AxisName, const N: usize>
         (),
         _,
     >(device, &parts);
-    // SAFETY: contiguous [Shard, W] has index shard * W::SIZE + local, exactly V order.
-    // Both chip mappings have N slots; consuming the owner preserves exclusive ownership.
+    // SAFETY: every chip holds the parts in chip order, which is the order of `V`.
     unsafe { output.reshape::<ChipMap<N>, m![V]>() }
 }
 
