@@ -19,7 +19,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from license_expression import get_spdx_licensing
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
@@ -209,6 +208,8 @@ def distribution_obligation_status(expression: str | None) -> str:
     """Describe distribution duties separately from license identification and clearance."""
     if not expression:
         return "License evidence unresolved"
+    from license_expression import get_spdx_licensing
+
     parsed = get_spdx_licensing().parse(expression, validate=True)
 
     def obligation(term) -> str:
@@ -375,6 +376,8 @@ def verified_additional_license_evidence(
     clarification: dict[str, object], allowed: set[str]
 ) -> list[tuple[dict, str, bytes]]:
     """Verify exact extra component licenses and return their notice text."""
+    from license_expression import get_spdx_licensing
+
     evidence = []
     for item in clarification.get("additional_license_evidence", []):
         try:
@@ -389,6 +392,8 @@ def verified_additional_license_evidence(
 
 
 def main() -> int:
+    from license_expression import get_spdx_licensing
+
     deny = tomllib.loads((ROOT / "deny.toml").read_text())
     allowed_python = set(deny["licenses"]["allow"])
     clarifications = load_clarifications()
@@ -408,6 +413,8 @@ def main() -> int:
             continue
         expression = (info or {}).get("license_expression")
         clarification = clarifications.get((name, version))
+        if clarification and clarification.get("scope", "direct") != "direct":
+            clarification = None
         status_prefix = ""
         if not expression:
             if clarification:
