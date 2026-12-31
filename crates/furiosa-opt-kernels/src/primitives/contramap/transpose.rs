@@ -110,7 +110,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::Columns;
-    use crate::kernels::normalization::tests::random;
+    use crate::functional::normalization::tests::random;
     use crate::primitives::{Transport, contramap};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;

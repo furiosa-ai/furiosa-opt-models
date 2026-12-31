@@ -82,7 +82,7 @@ impl<H: AxisName, V: AxisName, R: AxisName, Chips: M + 'static> Module<&Spread<H
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::attention::geometry::Hidden as Width;
+    use crate::functional::attention::geometry::Hidden as Width;
     use crate::primitives::{Transport, contramap};
     use crate::tensor::live::Rows;
     use crate::tests::DEVICE;

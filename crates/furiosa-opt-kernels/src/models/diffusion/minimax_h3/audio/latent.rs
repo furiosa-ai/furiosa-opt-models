@@ -120,7 +120,7 @@ impl<'x, S: Window, X: M> Module<&'x Channels<S, X>> for Lift {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::convolution::frames::{FrameRows, LEAD, Span};
+    use crate::functional::convolution::frames::{FrameRows, LEAD, Span};
     use furiosa_opt_std::runtime::launch;
 
     type Samples = Span<208, 8, 207>;

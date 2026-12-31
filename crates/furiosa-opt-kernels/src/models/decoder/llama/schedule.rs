@@ -14,13 +14,13 @@
 use super::{
     CONFIG, DEPTH, Dense, EPSILON, Groups, Hidden, Intermediate, LlamaForCausalLM, QWidth,
 };
-use crate::kernels::activation::elementwise::add::add_held;
-use crate::kernels::activation::swiglu::swiglu;
-use crate::kernels::attention::full::paged;
-use crate::kernels::linear::nvfp4::blocks::{Inputs, contract_blocks};
-use crate::kernels::linear::nvfp4::tiled::Weights;
-use crate::kernels::linear::restore;
-use crate::kernels::normalization::rms_norm_parts;
+use crate::functional::activation::swiglu::swiglu;
+use crate::functional::attention::full::paged;
+use crate::functional::elementwise::add::add_held;
+use crate::functional::linear::nvfp4::blocks::{Inputs, contract_blocks};
+use crate::functional::linear::nvfp4::tiled::Weights;
+use crate::functional::linear::restore;
+use crate::functional::normalization::rms_norm_parts;
 use crate::models::decoder::launch::{self, HiddenHbm, Launch, Norm, SCALE};
 use crate::models::decoder::{self, Capacity, Head, KvHeads, Reach, channel_scaled, dense};
 use crate::modules::activation::Silu;

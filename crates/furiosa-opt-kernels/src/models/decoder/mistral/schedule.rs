@@ -10,17 +10,17 @@ use super::nemo::{
 };
 use super::paged::{self, CONFIG, Dense, MistralForCausalLM};
 use super::{Groups, Head, Hidden, Queries};
-use crate::kernels::activation::elementwise::add::{add_carried, add_tile};
-use crate::kernels::activation::elementwise::{accumulate_sum, accumulate_tile};
-use crate::kernels::activation::swiglu::swiglu;
-use crate::kernels::attention::full::paged::causal::{
+use crate::functional::activation::swiglu::swiglu;
+use crate::functional::attention::full::paged::causal::{
     land_positions, load_heads, resident, share_heads, streamed,
 };
-use crate::kernels::attention::full::paged::{causal, read_items_shape};
-use crate::kernels::normalization::Spread;
-use crate::kernels::normalization::moments::{inv_norm, square_sum};
-use crate::kernels::quantization::{encode, encode_by_product, encode_chunks};
-use crate::kernels::rotary::turn::{
+use crate::functional::attention::full::paged::{causal, read_items_shape};
+use crate::functional::elementwise::add::{add_carried, add_tile};
+use crate::functional::elementwise::{accumulate_sum, accumulate_tile};
+use crate::functional::normalization::Spread;
+use crate::functional::normalization::moments::{inv_norm, square_sum};
+use crate::functional::quantization::{encode, encode_by_product, encode_chunks};
+use crate::functional::rotary::turn::{
     load_first_turns, load_turns, store_cluster, store_queries, turn,
 };
 use crate::models::decoder::{self, dense, launch};

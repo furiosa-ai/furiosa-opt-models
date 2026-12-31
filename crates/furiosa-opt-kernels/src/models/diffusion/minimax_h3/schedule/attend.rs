@@ -15,7 +15,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::super::block::mapping::*;
 use super::{SCALE, at, at_mut};
-use crate::kernels::activation::elementwise::zero;
+use crate::functional::elementwise::zero;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::{Columns, Fill};
 use crate::primitives::hardware::ve::{Packets, Routed};

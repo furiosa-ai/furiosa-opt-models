@@ -15,13 +15,12 @@ use super::{
     Intermediate, KvHeads, KvWidth, Layer, Layers, Linear, NormalizedEmbedding, PERIOD, Queries,
     SLIDING, Scalar, ScaledQueryNorm, Tokens,
 };
-use crate::kernels::attention::geometry::{self, QueryGroups, QueryWidth};
-use crate::kernels::attention::gqa::tile::{self, History};
-use crate::kernels::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
-use crate::kernels::normalization::{self, Centered, Gain};
-use crate::kernels::rotary::Rotation;
-use crate::kernels::rotary::turn::turn_by_products;
-use crate::kernels::scalar;
+use crate::functional::attention::geometry::{self, QueryGroups, QueryWidth};
+use crate::functional::attention::gqa::tile::{self, History};
+use crate::functional::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
+use crate::functional::normalization::{self, Centered, Gain};
+use crate::functional::rotary::Rotation;
+use crate::functional::rotary::turn::turn_by_products;
 use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
@@ -355,7 +354,11 @@ fn normalize<Count: AxisName>(
     type Eights = Packets<m![Batch % 8, 1, Head / 8], m![Head % 8]>;
     type One<Count> = DmTensor<f32, Chip, HeadCluster, HeadSlices<Count>, m![1 # 8]>;
     let epsilon = contramap::<One<Count>, { Transport::Tdma }, (), _>(device, epsilon);
-    let epsilon = scalar::register(device, &epsilon);
+    let epsilon =
+        contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            epsilon.view(),
+        );
     // An FP32 sum depends on its order: this one adds chunk by chunk, as a norm whose slices split a
     // head does.
     let parts = heads
@@ -404,7 +407,11 @@ fn normalize<Count: AxisName>(
         return normed;
     };
     let scale = contramap::<One<Count>, { Transport::Tdma }, (), _>(device, scale);
-    let scale = scalar::register(device, &scale);
+    let scale =
+        contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            scale.view(),
+        );
     map(
         device,
         Map::<Heads<Count>, Eights>::on(|x| x.narrow().mul(&scale).widen()),

@@ -160,7 +160,7 @@ fn tiles<D, R: AxisName, Large: AxisName, Medium: AxisName, Small: AxisName>(
 mod tests {
     use super::super::Greedy;
     use super::*;
-    use crate::kernels::normalization::tests::blocked;
+    use crate::functional::normalization::tests::blocked;
     use crate::modules::language::Argmax;
     use crate::modules::linear::Affine;
     use crate::tests::DEVICE;

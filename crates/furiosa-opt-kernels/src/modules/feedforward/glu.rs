@@ -100,11 +100,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::activation::swiglu::Intermediate;
-    use crate::kernels::activation::swiglu::tests::{inputs, oracle, weights};
-    use crate::kernels::attention::geometry::Hidden;
-    use crate::kernels::linear::Groups;
-    use crate::kernels::normalization::Spread;
+    use crate::functional::activation::swiglu::Intermediate;
+    use crate::functional::activation::swiglu::tests::{inputs, oracle, weights};
+    use crate::functional::attention::geometry::Hidden;
+    use crate::functional::linear::Groups;
+    use crate::functional::normalization::Spread;
     use crate::modules::activation::Silu;
     use crate::primitives::{Transport, contramap};
     use crate::tensor::Chip;

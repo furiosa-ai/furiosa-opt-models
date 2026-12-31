@@ -1,6 +1,6 @@
-//! The layers of the crate: a tensor is data, only `primitives` runs a pass of the hardware, `kernels`
-//! compose passes into an op, `functional` names the ops that hold no register, `modules` own weights,
-//! `models` are trees of modules, and a schedule runs a whole model as one program.
+//! The layers of the crate: a tensor is data, only `primitives` runs a pass of the hardware,
+//! `functional` composes passes into the functions of a model, `modules` own weights and hold no
+//! register, `models` are trees of modules, and a schedule runs a whole model as one program.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,9 +25,9 @@ const PASS: &[&str] = &[
     ".vector_init(",
 ];
 
-/// What only a kernel takes or returns: the registers of a pass and the engine that moves. So is the
-/// end of a pass, the `Sink` of the primitives.
-const REGISTER: &[&str] = &["VrfTensor", "TrfTensor", "Transport"];
+/// What only a function or a schedule holds: the registers of a pass. So is the end of a pass, the
+/// `Sink` of the primitives.
+const REGISTER: &[&str] = &["VrfTensor", "TrfTensor"];
 
 const PRIMITIVES: &str = "src/primitives/";
 const FUNCTIONS: &str = "src/functional/";
@@ -67,7 +67,6 @@ const TREE: &[(&str, &[&str])] = &[
         &[
             "error.rs",
             "functional",
-            "kernels",
             "lib.rs",
             "models",
             "module.rs",
@@ -144,45 +143,23 @@ const TREE: &[(&str, &[&str])] = &[
             "rows.rs",
         ],
     ),
-    // The functions of `torch.nn.functional`.
+    // The groups of `torch.nn.functional`.
     (
         "src/functional",
-        &[
-            "activation.rs",
-            "attention.rs",
-            "collective.rs",
-            "convolution.rs",
-            "elementwise.rs",
-            "embedding.rs",
-            "linear.rs",
-            "mod.rs",
-            "normalization.rs",
-            "quantization.rs",
-            "rotary.rs",
-            "routing.rs",
-            "shape.rs",
-        ],
-    ),
-    // How each of them runs.
-    (
-        "src/kernels",
         &[
             "activation",
             "attention",
             "collective",
-            "collective.rs",
             "convolution",
+            "elementwise",
             "embedding",
             "linear",
             "mod.rs",
             "normalization",
             "quantization",
-            "quantization.rs",
             "rotary",
             "routing.rs",
-            "scalar.rs",
             "shape",
-            "shape.rs",
         ],
     ),
 ];
@@ -191,14 +168,7 @@ const TREE: &[(&str, &[&str])] = &[
 const PUBLISHED: &[&str] = &["deepseek_v2"];
 
 /// Every layer, below the ones that may name it.
-const LAYERS: &[&str] = &[
-    "tensor",
-    "primitives",
-    "kernels",
-    "functional",
-    "modules",
-    "models",
-];
+const LAYERS: &[&str] = &["tensor", "primitives", "functional", "modules", "models"];
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.
 fn sources(folder: &str) -> Vec<(String, String)> {
@@ -439,6 +409,46 @@ fn holds_register(modules: &BTreeMap<String, String>, module: &str, name: &str) 
     false
 }
 
+/// The modules beside the schedules that call functions: those of `modules`, and the trees of models
+/// that compose no pass themselves.
+fn callers(modules: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
+    let files: BTreeMap<_, _> = sources("src")
+        .into_iter()
+        .map(|(path, _)| (module(&path), path))
+        .collect();
+    (modules.iter())
+        .filter(|(name, _)| {
+            let mut name = name.as_str();
+            while !files.contains_key(name) {
+                name = name.rsplit_once("::").unwrap().0;
+            }
+            let path = files[name].as_str();
+            path.starts_with(MODULES)
+                || path.starts_with("src/models/")
+                    && !schedules(path)
+                    && !MODEL_PASSES.contains(&path)
+        })
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect()
+}
+
+/// What `text`, a part of `module`, names of `functional`: the declaring module and the name.
+fn functions(
+    modules: &BTreeMap<String, String>,
+    module: &str,
+    text: &str,
+) -> BTreeSet<(String, String)> {
+    let named = (imports(text).into_iter().map(|(_, path)| path)).chain(
+        paths(text)
+            .filter(|path| path.contains("::"))
+            .map(str::to_owned),
+    );
+    named
+        .filter_map(|path| resolve(modules, module, &path))
+        .filter(|(declaring, _)| declaring.starts_with("crate::functional::"))
+        .collect()
+}
+
 fn names(code: &str, words: &[&str]) -> bool {
     words.iter().any(|word| code.contains(word))
 }
@@ -465,8 +475,8 @@ fn the_crate_holds_its_layers_and_the_kinds_of_model() {
     }
 }
 
-/// Shipped code names only its own layer and the ones below, and of a model only its schedule names
-/// a kernel or a pass. Inline tests may build on any.
+/// Shipped code names only its own layer and the ones below, and of a model only its schedule composes
+/// passes. Inline tests may build on any.
 #[test]
 fn layers_point_down() {
     let inverted: Vec<_> = (LAYERS.iter().enumerate())
@@ -486,10 +496,7 @@ fn layers_point_down() {
 
     let passes: Vec<_> = sources("src/models")
         .into_iter()
-        .filter(|(path, text)| {
-            let code = code(shipped(text));
-            !schedules(path) && (code.contains("crate::kernels") || computes(&code))
-        })
+        .filter(|(path, text)| !schedules(path) && computes(&code(shipped(text))))
         .map(|(path, _)| path)
         .collect();
     assert_eq!(
@@ -498,51 +505,27 @@ fn layers_point_down() {
     );
 }
 
-/// A function is the name of a kernel, and nothing beside it.
+/// The code beside the schedules, a module or a part of a model's tree, holds tensors alone: it names
+/// no register, and nothing of `functional` whose signature has one, itself or behind a type alias.
 #[test]
-fn functions_only_reexport_kernels() {
-    let written: Vec<_> = sources(FUNCTIONS)
-        .into_iter()
-        .filter(|(_, text)| {
-            let code = code(text).replace("pub(crate)", "pub");
-            let mut rest = code.as_str();
-            while !rest.is_empty() {
-                let end = if rest.starts_with("pubusecrate::kernels::") {
-                    rest.find(';')
-                } else if rest.starts_with("pubmod") {
-                    rest.find([';', '{'])
-                } else {
-                    rest.starts_with('}').then_some(0)
-                };
-                let Some(end) = end else { return true };
-                rest = &rest[end + 1..];
-            }
-            false
-        })
-        .map(|(path, _)| path)
-        .collect();
-    assert!(written.is_empty(), "write it in `kernels`: {written:#?}");
-}
-
-/// A caller of a function holds tensors alone: no register is in a signature, nor behind a type alias
-/// it names, and no module is re-exported whole.
-#[test]
-fn functions_expose_no_register() {
+fn modules_hold_no_register() {
     let modules = modules();
-    let exposed: Vec<_> = (modules.iter())
-        .filter(|(module, _)| module.starts_with("crate::functional"))
-        .flat_map(|(_, text)| imports(text))
-        .map(|(_, path)| path)
-        .filter(|path| {
-            resolve(&modules, "crate", path)
-                .is_none_or(|(module, name)| holds_register(&modules, &module, &name))
-        })
-        .collect();
-    assert!(exposed.is_empty(), "keep in `kernels`: {exposed:#?}");
+    let mut held = Vec::new();
+    for (module, text) in callers(&modules) {
+        if paths(text).any(|path| REGISTER.contains(&path)) {
+            held.push(format!("{module} names a register"));
+        }
+        for (declaring, name) in functions(&modules, module, text) {
+            if holds_register(&modules, &declaring, &name) {
+                held.push(format!("{module} takes {declaring}::{name}"));
+            }
+        }
+    }
+    assert!(held.is_empty(), "leave it to a function: {held:#?}");
 }
 
-/// Every exported function of `functional` carries its `torch.nn.functional` name directly at its
-/// kernel definition (no `as` aliases), and every re-export is used by a module or model tree.
+/// A function that a module or a model's tree calls has its `torch.nn.functional` name, where it is
+/// written: `functional` renames nothing.
 #[test]
 fn functions_have_torch_names() {
     fn allowed(group: &str, name: &str) -> bool {
@@ -598,6 +581,7 @@ fn functions_have_torch_names() {
                 "read",
                 "write",
                 "land_columns",
+                "quantize",
             ],
             "normalization" => &["rms_norm", "layer_norm", "apply_norm", "store"],
             "quantization" => &["quantize"],
@@ -618,90 +602,32 @@ fn functions_have_torch_names() {
     }
 
     let modules = modules();
-    let mut bad = Vec::new();
-
-    for (path, text) in sources(FUNCTIONS) {
-        if shipped(&text)
-            .lines()
-            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-            .any(|line| line.contains(" as "))
-        {
-            bad.push(format!("{path} re-exports with `as`"));
-        }
-    }
-
-    let files: BTreeMap<_, _> = sources("src")
+    let mut bad: Vec<_> = sources(FUNCTIONS)
         .into_iter()
-        .map(|(path, _)| (module(&path), path))
-        .collect();
-    let file = |mut name: &str| {
-        while !files.contains_key(name) {
-            name = name.rsplit_once("::").unwrap().0;
-        }
-        files[name].as_str()
-    };
-    let consumers: Vec<(Vec<(String, String)>, &str)> = modules
-        .iter()
-        .filter(|(name, text)| {
-            text.contains("functional")
-                && (name.starts_with("crate::modules")
-                    || (name.starts_with("crate::models") && !schedules(file(name))))
+        .flat_map(|(path, text)| {
+            (shipped(&text).lines().map(str::to_owned))
+                .filter(|line| line.starts_with("pub") && line.contains("use "))
+                .filter(|line| {
+                    let mut named = line.split(" as ").skip(1);
+                    named.any(|name| name.starts_with(|c: char| c.is_ascii_lowercase()))
+                })
+                .map(move |line| format!("{path} renames: {line}"))
+                .collect::<Vec<_>>()
         })
-        .map(|(_, text)| (imports(text), text.as_str()))
         .collect();
-
-    for (module, text) in &modules {
-        let Some(rest) = module.strip_prefix("crate::functional::") else {
-            continue;
-        };
-        let group = rest.split("::").next().unwrap();
-        let rel_mod = module.strip_prefix("crate::").unwrap();
-        for (name, path) in imports(text) {
-            let is_fn = resolve(&modules, "crate", &path)
-                .and_then(|(decl_mod, decl_name)| item(&modules[&decl_mod], &decl_name))
-                .is_some_and(|decl| {
-                    decl.lines().any(|line| {
-                        let words: Vec<_> = paths(line).collect();
-                        words.windows(2).any(|w| w[0] == "fn" && w[1] == name)
-                    })
-                });
-            if is_fn && !allowed(group, &name) {
-                bad.push(format!("{module}::{name} is not an approved name"));
-            }
-            let full = format!("{rel_mod}::{name}");
-            let used = consumers.iter().any(|(uses, clean)| {
-                clean.contains(&full)
-                    || uses.iter().any(|(alias, upath)| {
-                        upath.ends_with(&full)
-                            || upath.split_once("functional::").is_some_and(|(_, suffix)| {
-                                let prefix = format!("functional::{suffix}::");
-                                full.strip_prefix(&prefix)
-                                    .is_some_and(|tail| clean.contains(&format!("{alias}::{tail}")))
-                            })
-                            || (upath.ends_with("::functional")
-                                && full.strip_prefix("functional::").is_some_and(|tail| {
-                                    clean.contains(&format!("{alias}::{tail}"))
-                                }))
-                    })
+    for (module, text) in callers(&modules) {
+        for (declaring, name) in functions(&modules, module, text) {
+            let group = declaring.split("::").nth(2).unwrap();
+            let is_fn = (item(&modules[&declaring], &name).unwrap().lines()).any(|line| {
+                let words: Vec<_> = paths(line).collect();
+                words.windows(2).any(|pair| pair == ["fn", name.as_str()])
             });
-            if !used {
-                bad.push(format!("{module}::{name} is unused by modules/models"));
+            if is_fn && !allowed(group, &name) {
+                bad.push(format!("{module} calls {declaring}::{name}"));
             }
         }
     }
-
-    assert!(bad.is_empty(), "fix functional surface: {bad:#?}");
-}
-
-/// A module calls functions, not the kernels that run them.
-#[test]
-fn modules_name_no_kernel() {
-    let named: Vec<_> = sources(MODULES)
-        .into_iter()
-        .filter(|(_, text)| code(shipped(text)).contains("crate::kernels"))
-        .map(|(path, _)| path)
-        .collect();
-    assert!(named.is_empty(), "import `functional` instead: {named:#?}");
+    assert!(bad.is_empty(), "name it as torch does: {bad:#?}");
 }
 
 /// A file of `modules` serves several models, whether they name it or a module that does. What one
@@ -764,7 +690,7 @@ fn a_module_serves_several_models() {
 }
 
 /// An operation without a program yet is a leaf of the catalog: a module, or a part of a model's
-/// tree. No kernel, primitive or schedule stops at one.
+/// tree. No function, primitive or schedule stops at one.
 #[test]
 fn todo_stays_in_the_catalog() {
     let stopping: Vec<_> = sources("src")
@@ -799,7 +725,7 @@ fn tensors_run_nothing() {
         })
         .map(|(path, _)| path)
         .collect();
-    assert!(running.is_empty(), "move to `kernels`: {running:#?}");
+    assert!(running.is_empty(), "move to `functional`: {running:#?}");
 }
 
 #[test]
@@ -953,9 +879,8 @@ fn only_the_registry_chooses_how_a_model_runs() {
 /// The engine launches models: what it packs, binds or loads for one is named by the model, the
 /// module or the tensor that takes it, in its tests too.
 #[test]
-fn the_engine_names_no_kernel_or_primitive() {
-    let below = ["functional", "kernels", "primitives"]
-        .map(|layer| format!("furiosa_opt_kernels::{layer}"));
+fn the_engine_names_no_function_or_primitive() {
+    let below = ["functional", "primitives"].map(|layer| format!("furiosa_opt_kernels::{layer}"));
     let named: Vec<_> = sources("../furiosa-opt-models/src")
         .into_iter()
         .filter(|(_, text)| {
@@ -1060,10 +985,10 @@ fn modules_compute_only_through_functions() {
     );
 }
 
-/// A kernel is no module, and takes none: its caller hands over what to apply. Inline tests too.
+/// A function is no module, and takes none: its caller hands over what to apply. Inline tests too.
 #[test]
-fn kernels_implement_no_module() {
-    let implementing: Vec<_> = sources("src/kernels")
+fn functional_implements_no_module() {
+    let implementing: Vec<_> = sources(FUNCTIONS)
         .into_iter()
         .filter(|(_, text)| {
             // A bound comes after `:` or `+`, once its own lifetimes are gone.
@@ -1085,7 +1010,7 @@ fn kernels_implement_no_module() {
 /// A unit of the device runs a pass of a primitive. Shipped code hands the whole device over, under
 /// any name, and neither fills nor rounds a tensor on a unit itself.
 #[test]
-fn kernels_use_no_raw_unit() {
+fn only_primitives_use_a_raw_unit() {
     const UNITS: &[&str] = &[".main", ".sub", ".tdma", ".pdma"];
     let takes = |code: &str| {
         UNITS.iter().any(|unit| {
@@ -1096,7 +1021,7 @@ fn kernels_use_no_raw_unit() {
             })
         })
     };
-    let raw: Vec<_> = ["src/kernels", "src/modules", "src/models"]
+    let raw: Vec<_> = [FUNCTIONS, MODULES, "src/models"]
         .into_iter()
         .flat_map(sources)
         .filter(|(_, text)| {
@@ -1151,7 +1076,7 @@ fn primitives_do_not_know_functions() {
         .into_iter()
         .filter(|(_, text)| {
             let shipped = text.split("#[cfg(test)]").next().unwrap();
-            names(&code(shipped), &["kernels", "functional"])
+            code(shipped).contains("functional")
         })
         .map(|(path, _)| path)
         .collect();

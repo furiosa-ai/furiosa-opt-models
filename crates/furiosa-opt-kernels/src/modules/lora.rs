@@ -23,7 +23,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 /// The rank a term holds for each module it adapts: an adapter of a lower rank is zero-padded, and
-/// a contraction part holds at least 32 inputs (`kernels::linear::tiling`).
+/// a contraction part holds at least 32 inputs (`functional::linear::tiling`).
 pub const RANK: usize = 32;
 
 /// The rank columns of a term adapting `N` modules at once: one, or the gate and up projections a

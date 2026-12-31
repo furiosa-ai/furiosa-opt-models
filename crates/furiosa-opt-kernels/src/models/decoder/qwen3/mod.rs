@@ -527,7 +527,7 @@ pub(crate) const fn tiles<const C: Config>() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::attention::table::FIELDS;
+    use crate::functional::attention::table::FIELDS;
     use crate::tensor::live;
 
     /// A call of a model's rows, each attending its whole compiled context, plans within the tiles

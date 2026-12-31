@@ -4,9 +4,8 @@ use crate::Module;
 use crate::functional::linear::fp8;
 use crate::functional::linear::fp8::rows::Rows;
 use crate::functional::linear::fp8::rows::Weight;
-use crate::functional::linear::nvfp4::Half;
 use crate::functional::linear::nvfp4::rows::Staged;
-use crate::functional::quantization::nvfp4;
+use crate::functional::linear::nvfp4::{self, Half};
 use crate::tensor::live::Live;
 use crate::tensor::quantization::InputScales;
 use furiosa_opt_std::prelude::*;
@@ -53,6 +52,6 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>
         device: &mut Device,
         (live, rows): (Live<(), R>, Staged<I, O, R>),
     ) -> Self::Output {
-        nvfp4::quantize_rows(device, live, rows, &self.global, &self.restore)
+        nvfp4::rows::quantize_rows(device, live, rows, &self.global, &self.restore)
     }
 }

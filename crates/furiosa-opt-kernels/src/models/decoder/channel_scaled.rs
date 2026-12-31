@@ -14,13 +14,15 @@
 //!   [`wave`] half of a full launch, four tiles that stay in their registers.
 
 use crate::Module;
-use crate::kernels::activation::elementwise::add::add_tile;
-use crate::kernels::activation::swiglu::swiglu;
-use crate::kernels::attention::full::paged;
-use crate::kernels::linear::fp8::descale::{descale, descale_part};
-use crate::kernels::normalization::{rms_norm, rms_norm_parts};
-use crate::kernels::quantization::{encode, magnitude, magnitude_of_parts, quantize, scale_amax};
-use crate::kernels::rotary::rotate;
+use crate::functional::activation::swiglu::swiglu;
+use crate::functional::attention::full::paged;
+use crate::functional::elementwise::add::add_tile;
+use crate::functional::linear::fp8::descale::{descale, descale_part};
+use crate::functional::normalization::{rms_norm, rms_norm_parts};
+use crate::functional::quantization::{
+    encode, magnitude, magnitude_of_parts, quantize, scale_amax,
+};
+use crate::functional::rotary::rotate;
 use crate::models::decoder::launch::{
     ClQ, HeadGainDm, HiddenHbm, Launch, Norm, RotHbm, SCALE, normalize,
 };

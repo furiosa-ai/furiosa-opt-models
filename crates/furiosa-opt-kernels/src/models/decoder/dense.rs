@@ -15,12 +15,12 @@
 //!   tile's rows load while the tile before multiplies, once its register holds that tile's.
 
 use crate::Module;
-use crate::kernels::activation::elementwise::add::add_held;
-use crate::kernels::activation::swiglu::swiglu;
-use crate::kernels::attention::full::head::Scale;
-use crate::kernels::attention::full::paged;
-use crate::kernels::linear::fp8;
-use crate::kernels::normalization::rms_norm_parts;
+use crate::functional::activation::swiglu::swiglu;
+use crate::functional::attention::full::head::Scale;
+use crate::functional::attention::full::paged;
+use crate::functional::elementwise::add::add_held;
+use crate::functional::linear::fp8;
+use crate::functional::normalization::rms_norm_parts;
 use crate::models::decoder::launch::{
     ClQ, HeadGainDm, HeadNorm, HiddenHbm, Launch, LayerWork, SCALE, normalize,
 };

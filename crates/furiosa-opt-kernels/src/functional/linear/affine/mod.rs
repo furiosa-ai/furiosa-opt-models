@@ -1,0 +1,335 @@
+//! Rows times transposed projection weights, with an optional per-output bias.
+
+use crate::functional::embedding::gather;
+use crate::functional::normalization;
+use crate::functional::normalization::{Cluster, FeatureSlices};
+use crate::primitives::order::Packets;
+use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
+
+/// Relabel a feature axis as the projection's input coordinate.
+#[derive(Clone, Debug)]
+pub struct Inputs<A>(PhantomData<A>);
+
+impl<A: AxisName> AxisName for Inputs<A> {
+    const NAME: Ident = Ident::new("Inputs");
+    const SIZE: usize = A::SIZE;
+}
+
+/// Relabel a feature axis as the projection's output coordinate.
+#[derive(Clone, Debug)]
+pub struct Outputs<A>(PhantomData<A>);
+
+impl<A: AxisName> AxisName for Outputs<A> {
+    const NAME: Ident = Ident::new("Outputs");
+    const SIZE: usize = A::SIZE;
+}
+
+/// One contiguous input-width FP32 weight row for each runtime output column.
+pub type Weights<In> = Slice<HbmTensor<f32, m![1], m![In]>>;
+
+/// Per-output FP32 bias at element zero of each four-element padded row.
+pub type Bias = Slice<HbmTensor<f32, m![1], m![4]>>;
+
+/// The most output columns a runtime-width projection computes.
+pub const COLUMNS: usize = 256;
+
+/// The output columns a runtime-width projection compiles: one per weight row, then padding.
+#[derive(Clone, Debug)]
+pub struct Columns;
+
+impl AxisName for Columns {
+    const NAME: Ident = Ident::new("Columns");
+    const SIZE: usize = COLUMNS;
+}
+
+/// One output column of every row, among the columns the other weight rows write.
+type Column<Rows> = m![Rows, Columns = 1 #{!} Columns];
+
+/// Each row's FP32 sum, held by every slice of both clusters.
+type Sums<Rows> = DmTensor<f32, m![1], Cluster, m![256], m![Rows, 1 # 8]>;
+
+/// Borrowed input rows and writable output rows for a runtime-sized affine projection.
+#[derive(DeviceSend)]
+pub struct Context<'a, D: Scalar, In: AxisName, Rows: AxisName> {
+    /// The live input rows of the compiled row envelope.
+    pub input: gather::Rows<'a, D, In, Rows>,
+    /// One writable FP32 row of output columns per input row.
+    pub output: HbmTensor<f32, m![1], m![Rows, Columns]>,
+}
+
+/// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
+/// is not empty, in FP32; columns past the weight rows are left as they were.
+pub fn linear<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>(
+    device: &mut Device,
+    input: &HbmTensor<X, m![1], m![Rows, In]>,
+    output: &mut HbmTensor<f32, m![1], m![Rows, Columns]>,
+    weight: &Weights<In>,
+    bias: &Bias,
+) {
+    type Chunk<In> = Symbol<normalization::Chunk<In>>;
+    let input = contramap::<
+        DmTensor<X, m![1], Cluster, FeatureSlices<In>, m![Rows, In % ({ Chunk<In> })]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, input);
+    let store = |device: &mut Device,
+                 sums: Sums<Rows>,
+                 column: HbmTensorViewMut<'_, f32, m![1], Column<Rows>>| {
+        // SAFETY: every slice of both clusters holds the same sums; the transfer reads one.
+        let sums: DmTensor<f32, m![1], m![1 # 2], m![1 # 256], m![Rows, 1 # 8]> =
+            unsafe { sums.reshape() };
+        let padded = contramap::<HbmTensor<f32, m![1], m![Rows, 1 # 4]>, { Transport::Tdma }, (), _>(
+            device, &sums,
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(device, (padded.view(), column));
+    };
+    for index in 0..COLUMNS {
+        if index < weight.len() {
+            let weight = contramap::<
+                DmTensor<f32, m![1], Cluster, FeatureSlices<In>, m![In % ({ Chunk<In> })]>,
+                { Transport::Tdma },
+                (),
+                _,
+            >(device, &weight[index]);
+            let weight: VrfTensor<
+                f32,
+                m![1],
+                Cluster,
+                FeatureSlices<In>,
+                m![In % ({ Chunk<In> })],
+            > = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                weight.view(),
+            );
+            type Order<In, Rows> = Packets<m![Rows, In % ({ Chunk<In> }) / 8], m![In % 8]>;
+            let sums: Sums<Rows> = reduce(
+                device,
+                Reduce::<
+                    { ReduceOp::Sum },
+                    Sums<Rows>,
+                    Along<In, Order<In, Rows>, m![Rows], m![1 # 8], Everywhere>,
+                >::on(|x| x.narrow().mul(&weight), |sum| sum.pad()),
+                input.view(),
+            );
+            let column = output
+                .view_mut()
+                .tile::<m![Columns], 1, Column<Rows>>(index);
+            if index < bias.len() {
+                // SAFETY: a bias row holds its value at element zero and zeros after it.
+                let bias = unsafe { bias[index].view().reshape::<m![1], m![1 # 4]>() };
+                let bias = contramap::<
+                    DmTensor<f32, m![1], Cluster, m![256], m![1 # 4]>,
+                    { Transport::Tdma },
+                    (),
+                    _,
+                >(device, bias);
+                let bias: VrfTensor<f32, m![1], Cluster, m![256], m![1 # 8]> =
+                    contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                        device,
+                        bias.view(),
+                    );
+                let biased: Sums<Rows> = zip_with(
+                    device,
+                    ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, bias| {
+                        x.plain().first().add(bias).pad()
+                    }),
+                    (sums.view(), &bias),
+                );
+                store(device, biased, column);
+            } else {
+                store(device, sums, column);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::functional::embedding::gather::{RowStorage, Rows};
+    use crate::modules::linear::Affine;
+    use crate::tensor::live;
+    use crate::tests::{DEVICE, forward};
+    use furiosa_opt_std::runtime::{HbmBuffer, HostBufferSlice, launch};
+    use std::any;
+
+    axes![Width = 1024];
+
+    type Envelope = live::Rows<64>;
+
+    /// A scalar of the head's features, which holds each fixture value exactly.
+    trait Exact: MaterializableScalar + FetchCast<f32> {
+        fn exact(value: f32) -> Self;
+    }
+
+    impl Exact for bf16 {
+        fn exact(value: f32) -> Self {
+            let converted = bf16::from_f32(value);
+            assert_eq!(
+                converted.to_f32(),
+                value,
+                "a BF16 fixture value must not round"
+            );
+            converted
+        }
+    }
+
+    impl Exact for f32 {
+        fn exact(value: f32) -> Self {
+            value
+        }
+    }
+
+    /// Products and sums are multiples of 2^-14 below 2^9, exact in FP32 in any order;
+    /// fine values retain bits that BF16 drops.
+    fn values(count: usize, mut state: u64, fine: bool) -> Vec<f32> {
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let sixteenths = (state >> 60) as f32 / 16.0 - 0.5;
+                sixteenths
+                    + if fine {
+                        ((state >> 56) & 0xf) as f32 / 1024.0
+                    } else {
+                        0.0
+                    }
+            })
+            .collect()
+    }
+
+    /// Consecutive `E`-shaped `D` tensors of `values`, from one upload.
+    async fn upload<E: M, D: Exact>(
+        device: &mut Device,
+        values: &[f32],
+    ) -> Slice<HbmTensor<D, m![1], E>> {
+        let converted: Vec<D> = values.iter().map(|&value| D::exact(value)).collect();
+        let buffer = HostBufferSlice::from(&D::to_buf(&converted))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let bytes = E::SIZE * size_of::<D>();
+        (0..buffer.size() / bytes)
+            .map(|at| {
+                let block = buffer.alias(at * bytes..(at + 1) * bytes).unwrap();
+                block.try_into().unwrap()
+            })
+            .collect()
+    }
+
+    async fn check<X: Exact>(
+        device: &mut Device,
+        features: &[f32],
+        (weights, bias): (&[f32], &[f32]),
+    ) {
+        let (live, labels) = (features.len() / Width::SIZE, weights.len() / Width::SIZE);
+        let source: RowStorage<Width, X> = upload(device, features).await;
+        let padded: Vec<f32> = bias
+            .iter()
+            .flat_map(|&offset| [offset, 0.0, 0.0, 0.0])
+            .collect();
+        let head = Affine::<Weights<Width>, Bias>::new(
+            upload(device, weights).await,
+            if bias.is_empty() {
+                Slice::from(Vec::new())
+            } else {
+                upload(device, &padded).await
+            },
+        );
+        let output = HbmBuffer::alloc(device, Envelope::SIZE * COLUMNS * size_of::<f32>()).unwrap();
+        let mut context = Context::<X, Width, Envelope> {
+            input: Rows::new(device, &source).await.unwrap(),
+            output: output.alias(..).unwrap().try_into().unwrap(),
+        };
+        launch(forward, (&mut *device, &head, &mut context))
+            .await
+            .unwrap();
+        let scores: HbmTensor<f32, m![1], m![{ Symbol<Envelope> }, Columns]> =
+            output.try_into().unwrap();
+        let scores = scores
+            .to_host::<m![{ Symbol<Envelope> }, Columns]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let form = any::type_name::<X>();
+        for row in 0..live {
+            for label in 0..labels {
+                let expected = features[row * Width::SIZE..][..Width::SIZE]
+                    .iter()
+                    .zip(&weights[label * Width::SIZE..][..Width::SIZE])
+                    .map(|(feature, weight)| feature * weight)
+                    .sum::<f32>()
+                    + bias.get(label).copied().unwrap_or(0.0);
+                assert_eq!(
+                    scores[row * COLUMNS + label],
+                    expected,
+                    "{form} features, {labels} labels, row {row} of {live}, label {label}"
+                );
+            }
+        }
+    }
+
+    /// Fixtures for `X` features: FP32 values carry bits BF16 drops in every bias and in exactly
+    /// one factor of each product, the features when they are FP32, else the coefficients.
+    fn fixtures<X: Exact>(rows: usize, labels: usize) -> [Vec<f32>; 3] {
+        let fine = X::BITS == 32;
+        [
+            values(rows * Width::SIZE, 0x2545_f491_4f6c_dd1d, fine),
+            values(
+                labels * Width::SIZE,
+                0x9e37_79b9_7f4a_7c15 ^ labels as u64,
+                !fine,
+            ),
+            values(labels, 0x6a09_e667_f3bc_c908, true),
+        ]
+    }
+
+    /// Every label count from one to the compiled columns, with and without a bias, for one live
+    /// row up to a whole envelope.
+    async fn forms<X: Exact>(device: &mut Device) {
+        for labels in [1, 2, 3, 255, 256] {
+            let [features, weights, bias] = fixtures::<X>(Envelope::SIZE, labels);
+            for live in [1, 5, 64] {
+                for bias in [&bias[..], &[]] {
+                    let rows = &features[..live * Width::SIZE];
+                    check::<X>(device, rows, (&weights, bias)).await;
+                }
+            }
+        }
+    }
+
+    /// Live scores equal each label's FP32 dot product plus bias exactly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn scores_live_rows() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        forms::<bf16>(&mut device).await;
+        forms::<f32>(&mut device).await;
+    }
+
+    /// Heads that share the compiled entry each score with their own parameters: a head that
+    /// differs from another in one weight, or in one bias, differs in that label's column only.
+    #[tokio::test(flavor = "current_thread")]
+    async fn keeps_head_parameters() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let [features, weights, bias] = fixtures::<f32>(5, 3);
+        let mut weight = weights.clone();
+        weight[Width::SIZE + 7] += 0.25;
+        let mut offset = bias.clone();
+        offset[2] -= 0.5;
+        for (w, b) in [
+            (&weights, &bias),
+            (&weight, &bias),
+            (&weights, &offset),
+            (&weights, &bias),
+        ] {
+            check::<f32>(&mut device, &features, (w, b)).await;
+        }
+    }
+}

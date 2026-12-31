@@ -11,8 +11,8 @@ use super::{
     ChannelScaled, Dense, EPSILON, QWEN3_8B, Qwen3ForCausalLM, Qwen3ForSequenceClassification,
     Qwen3Model,
 };
-use crate::kernels::linear::fp8;
-use crate::kernels::linear::fp8::channels::contract_channels;
+use crate::functional::linear::fp8;
+use crate::functional::linear::fp8::channels::contract_channels;
 use crate::models::decoder::dense::{
     DownRowsTile, DownTiles, DownWeight, Gain, GateUpSource, GateWeight, KeyWeight, OutputWeight,
     QuerySource, QueryWeight, Stored, gate_up_tile, land,
