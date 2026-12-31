@@ -1,7 +1,8 @@
 //! How many encoder layers stay in device memory beside everything a call may allocate.
 
 use crate::Error;
-use crate::checkpoint::tree::{HostLeaf, Staged};
+use crate::checkpoint::tree::HostLeaf;
+use crate::host;
 use furiosa_opt_kernels::tensor::memory::{Transfer, Visit};
 use furiosa_opt_std::prelude::*;
 use std::convert::Infallible;
@@ -25,12 +26,12 @@ pub(super) fn resident(
 }
 
 /// Bytes a chip of `device` gives up for the leaves of `tree`, one allocation each.
-pub(super) fn footprint<T: Transfer>(tree: &T::In<Staged>, device: &Device) -> usize {
+pub(super) fn footprint<T: Transfer>(tree: &T::In<host::Dram>, device: &Device) -> usize {
     let mut footprint = Footprint {
         alignment: device.memory().alignment(),
         bytes: 0,
     };
-    let Ok(_) = T::map::<Staged, Staged, _>(tree, &mut footprint);
+    let Ok(_) = T::map::<host::Dram, host::Dram, _>(tree, &mut footprint);
     footprint.bytes
 }
 
@@ -39,7 +40,7 @@ struct Footprint {
     bytes: usize,
 }
 
-impl<'a> Visit<'a, Staged, Staged> for Footprint {
+impl<'a> Visit<'a, host::Dram, host::Dram> for Footprint {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(

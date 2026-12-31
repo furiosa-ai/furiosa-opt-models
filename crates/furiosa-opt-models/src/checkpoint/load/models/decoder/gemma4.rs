@@ -135,8 +135,8 @@ mod tests {
     use crate::Dtype;
     use crate::checkpoint::load::test::values;
     use crate::checkpoint::tree::Source;
-    use crate::checkpoint::{Checkpoint, Stored, Transfer, load_at};
-    use crate::tensor::Tensor;
+    use crate::checkpoint::{Checkpoint, Loader, Transfer};
+    use crate::tensor::{Tensor, host};
     use furiosa_opt_kernels::models::decoder::gemma4::{
         FULL, Hidden, Intermediate, SLIDING, Vocabulary, full, sliding,
     };
@@ -231,7 +231,7 @@ mod tests {
     }
 
     fn check_stored() {
-        type Tree = <Gemma4ForCausalLM as Transfer>::In<Stored>;
+        type Tree = <Gemma4ForCausalLM as Transfer>::In<host::Storage>;
         let config = serde_json::json!({
             "vocab_size": Vocabulary::SIZE, "tie_word_embeddings": true,
         });
@@ -239,7 +239,7 @@ mod tests {
             configs: [("config.json".into(), config)].into(),
             tensors: stored(),
         };
-        let model: Tree = load_at(checkpoint.view(), "").unwrap();
+        let model: Tree = Loader::new(checkpoint.view()).load_at("").unwrap();
         let factor: &Source<f32, Chip, m![1 # 8]> = &model.0.0.body.embed_tokens.scale.0;
         let factor = values(factor)[0];
         // The square root of 5376 is 73.32, whose nearest BF16 is 73.5.
@@ -257,7 +257,7 @@ mod tests {
             .unwrap();
         let name = name.clone();
         checkpoint.tensors.insert(name, two);
-        let refused = load_at::<Tree>(checkpoint.view(), "");
+        let refused = Loader::new(checkpoint.view()).load_at::<Tree>("");
         assert!(matches!(refused, Err(Error::Unsupported { .. })));
     }
 }

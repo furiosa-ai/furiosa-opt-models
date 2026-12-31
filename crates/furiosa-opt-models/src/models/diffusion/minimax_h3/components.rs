@@ -1,12 +1,12 @@
 //! The placed components of one pipeline; each request's state is owned by its caller.
 
 use super::packing::Packing;
-use super::parameters::{self, HostParameters};
+use super::parameters::Trees;
 use super::request::{self, Prompt, Request};
 use super::{audio, condition, denoiser, text, video};
 use crate::Error;
 use crate::checkpoint::tree::{download, overwrite, replace, upload};
-use crate::tensor::{Dtype, Tensor, device};
+use crate::tensor::{Dtype, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio as model_audio, denoiser::Denoiser, embeddings::Condition, video as model_video,
 };
@@ -27,12 +27,12 @@ impl Components {
     /// Uploads host weights to `device`, primes entries, and gives the text encoder's resident
     /// layers the memory that calls leave.
     pub(super) fn place(
-        host: HostParameters,
+        host: Trees<host::Dram>,
         rope_theta: f32,
         device: &mut Device,
     ) -> Result<Self, Error> {
         request::longest()?;
-        let HostParameters {
+        let Trees {
             denoiser: host_denoiser,
             video: host_video,
             audio: host_audio,
@@ -91,7 +91,7 @@ impl Components {
     /// Builds a new placed component set from `delta`, aliasing every unchanged leaf zero-copy.
     pub(super) fn replace(
         &self,
-        delta: &parameters::Delta,
+        delta: &Trees<host::Storage>,
         device: &mut Device,
     ) -> Result<Self, Error> {
         Ok(Self {
@@ -106,7 +106,7 @@ impl Components {
     /// Writes `delta` into the loaded weights in place.
     pub(super) fn overwrite(
         &mut self,
-        delta: &parameters::Delta,
+        delta: &Trees<host::Storage>,
         device: &mut Device,
     ) -> Result<(), Error> {
         overwrite::<Denoiser>(&mut self.denoiser, &delta.denoiser, device)?;
@@ -116,8 +116,8 @@ impl Components {
     }
 
     /// Downloads every component's weights into the host form they were placed from.
-    pub(super) fn to_host(&self, device: &mut Device) -> Result<HostParameters, Error> {
-        Ok(HostParameters {
+    pub(super) fn to_host(&self, device: &mut Device) -> Result<Trees<host::Dram>, Error> {
+        Ok(Trees {
             denoiser: download::<Denoiser>(&self.denoiser, device)?,
             video: self.video.to_host(device)?,
             audio: self.audio.to_host(device)?,

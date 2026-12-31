@@ -73,8 +73,8 @@ impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
 mod tests {
     use crate::checkpoint::load::test::values;
     use crate::checkpoint::tree::Source;
-    use crate::checkpoint::{Checkpoint, Stored, Transfer, load_at};
-    use crate::tensor::Tensor;
+    use crate::checkpoint::{Checkpoint, Loader, Transfer};
+    use crate::tensor::{Tensor, host};
     use crate::{Dtype, Error};
     use furiosa_opt_kernels::models::decoder::gemma4::Layers;
     use furiosa_opt_kernels::models::decoder::muse_glimmer;
@@ -150,7 +150,7 @@ mod tests {
     }
 
     fn check_stored() {
-        type Tree = <muse_glimmer::ForCausalLM as Transfer>::In<Stored>;
+        type Tree = <muse_glimmer::ForCausalLM as Transfer>::In<host::Storage>;
         let config = serde_json::json!({
             "vocab_size": Vocabulary::SIZE, "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8,
             "qk_scale_factor": 3.87,
@@ -159,7 +159,7 @@ mod tests {
             configs: [("config.json".into(), config)].into(),
             tensors: stored(),
         };
-        let model: Tree = load_at(checkpoint.view(), "").unwrap();
+        let model: Tree = Loader::new(checkpoint.view()).load_at("").unwrap();
         let Layers { sliding, full } = &model.0.0.body.layers;
         // A padded scalar holds its value in the first cell.
         let value = |scalar: &Source<f32, Chip, m![1 # 8]>| values(scalar)[0];
@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(value(&query.1.0), 3.87);
         let name = "model.language_model.layers.3.self_attn.gate_proj.weight";
         checkpoint.tensors.remove(name).unwrap();
-        match load_at::<Tree>(checkpoint.view(), "").map(drop) {
+        match Loader::new(checkpoint.view()).load_at::<Tree>("").map(drop) {
             Err(Error::Missing(names)) => assert_eq!(names, [name]),
             other => panic!("{other:?}"),
         }

@@ -2,7 +2,7 @@
 
 use super::{Call, Constants, Launches};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Load, Staged, Stored, Transfer};
+use crate::checkpoint::{Checkpoint, Load, Transfer};
 use crate::models::decoder::adapters::{self, Adapter, SLOTS};
 use crate::models::decoder::metadata::{Metadata, Packed};
 use crate::models::decoder::{AdapterLimits, Kind, Limits, cache};
@@ -121,8 +121,8 @@ where
     O: Kept,
     decoder::Adapter<C, N, Dram>:
         Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Stored>: Load,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Staged>: Send + Sync + 'static,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<host::Storage>: Load,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<host::Dram>: Send + Sync + 'static,
     for<'t> [decoder::Layer<Held<'t, C>>; N]:
         TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
     for<'i, 'a, 's, 'b, 't> D::Adapting:

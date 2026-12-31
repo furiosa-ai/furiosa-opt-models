@@ -1,10 +1,8 @@
 //! The weights of a root, wherever they lie, and when they take an update.
 
 use super::updates::HostTensors;
-use crate::Error;
-use crate::checkpoint::{
-    self, Checkpoint, Delta, Load, Quantization, Staged, Stored, Transfer, View, tree,
-};
+use crate::checkpoint::{Checkpoint, Load, Loader, Quantization, Transfer, View, tree};
+use crate::{Error, host};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::Device;
 use std::sync::Arc;
@@ -72,11 +70,11 @@ impl Scoped {
 impl<M> Weights for M
 where
     M: Transfer<In<Dram> = M>,
-    M::In<Stored>: Load,
-    M::In<Staged>: Send + Sync + 'static,
+    M::In<host::Storage>: Load,
+    M::In<host::Dram>: Send + Sync + 'static,
 {
     type Opening = Scoped;
-    type Staged = M::In<Staged>;
+    type Staged = M::In<host::Dram>;
 
     fn stage(checkpoint: &Checkpoint, opening: &Scoped) -> Result<Self::Staged, Error> {
         tree::stage::<M>(&stored::<M>(checkpoint, opening)?)
@@ -96,23 +94,23 @@ where
 }
 
 /// The tree `checkpoint` stores for `opening`.
-fn stored<M: Transfer<In<Stored>: Load>>(
+fn stored<M: Transfer<In<host::Storage>: Load>>(
     checkpoint: &Checkpoint,
     opening: &Scoped,
-) -> Result<M::In<Stored>, Error> {
+) -> Result<M::In<host::Storage>, Error> {
     let source = checkpoint.view().quantized(opening.quantization)?;
-    checkpoint::load_at(source, opening.prefix)
+    Loader::new(source).load_at(opening.prefix)
 }
 
 impl<M> Update for M
 where
-    M: Weights<Opening = Scoped, Staged = <M as Transfer>::In<Staged>> + Transfer<In<Dram> = M>,
-    M::In<Delta>: Load,
+    M: Weights<Opening = Scoped, Staged = <M as Transfer>::In<host::Dram>> + Transfer<In<Dram> = M>,
+    M::In<host::Storage>: Load,
 {
-    type Delta = M::In<Delta>;
+    type Delta = M::In<host::Storage>;
 
     fn delta(updates: View<'_>, opening: &Scoped) -> Result<Self::Delta, Error> {
-        checkpoint::load_delta_at(updates.quantized(opening.quantization)?, opening.prefix)
+        Loader::delta(updates.quantized(opening.quantization)?).load_at(opening.prefix)
     }
 
     fn restage(staged: &Self::Staged, delta: &Self::Delta) -> Result<Self::Staged, Error> {

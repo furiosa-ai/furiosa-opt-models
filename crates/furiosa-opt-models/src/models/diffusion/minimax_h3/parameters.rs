@@ -1,118 +1,149 @@
-//! Host-staged weight trees for H3's denoiser, media decoders, and text encoder.
+//! The weight trees of H3's text encoder, denoiser and media decoders.
 
-use super::text;
-use crate::Error;
 use crate::checkpoint::config::diffusion::minimax_h3::{Inputs, Layout};
 use crate::checkpoint::pipeline::Component;
 use crate::checkpoint::tree::{replace_host, share_host, stage};
-use crate::checkpoint::{self, Children, Load, Loader, Staged, Stored, View};
+use crate::checkpoint::{Children, Load, Loader, View};
+use crate::{Error, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, video};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::geometry::DEFAULT_MAX_TEXT;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, text, video};
+use furiosa_opt_kernels::tensor::memory::Memory;
 
-/// The weights of `layout` beside the text encoder's, each a tree of its component's.
-fn components<Denoiser: Load, Video: Load, Audio: Load>(
-    loader: &mut Loader<'_>,
-    layout: &Layout,
-) -> Result<(Denoiser, Video, Audio), Error> {
-    /// A component's tree, whose weights under `unread` no component reads.
-    fn component<T: Load>(
+/// The weights of a whole pipeline in memory `X`, a tree a component.
+pub(crate) struct Trees<X: Memory> {
+    pub(super) denoiser: Denoiser<X>,
+    pub(super) video: video::Decoder<Chips, X>,
+    pub(super) audio: audio::Decoder<Chips, X>,
+    pub(super) text: text::Body<X>,
+}
+
+impl Trees<host::Storage> {
+    /// The weights that `updates` holds under the pipeline's component prefixes; it needs no
+    /// document.
+    pub(super) fn update(updates: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
+        Loader::delta(updates).strict(|loader| {
+            let text = Self::text(loader, inputs)?;
+            Self::beside(text, loader, &inputs.layout)
+        })
+    }
+
+    /// The weights of `source`, whose documents say `inputs`, in one strict traversal.
+    pub(super) fn read(source: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
+        let positions = inputs.text_encoder.positions;
+        if positions.is_some_and(|positions| positions.get() < DEFAULT_MAX_TEXT) {
+            return Err(Error::Unsupported {
+                name: "text_encoder.capacity".into(),
+                reason: format!("the checkpoint's position limit is below {DEFAULT_MAX_TEXT}"),
+            });
+        }
+        Loader::new(source).strict(|loader| {
+            let config = inputs.layout.text_encoder.config_name();
+            let text = loader.configured(&config, |l| {
+                // The checked text schema accepts the nested and the flat form.
+                let nested = l.source().config().get("text_config").is_some();
+                let config = if nested { "text_config" } else { "" };
+                l.config(config, |l| Self::text(l, inputs))
+            })?;
+            Self::beside(text, loader, &inputs.layout)
+        })
+    }
+
+    /// The trees of a pipeline of `layout` whose text encoder's is `text`.
+    fn beside(
+        text: text::Body<host::Storage>,
         loader: &mut Loader<'_>,
-        tree: &str,
-        component: &Component,
-        unread: &[&str],
-    ) -> Result<T, Error> {
-        loader.field(tree, &component.prefix, |l| {
+        layout: &Layout,
+    ) -> Result<Self, Error> {
+        /// A component's tree, whose weights under `unread` no component reads.
+        fn component<T: Load>(
+            loader: &mut Loader<'_>,
+            tree: &str,
+            component: &Component,
+            unread: &[&str],
+        ) -> Result<T, Error> {
+            loader.field(tree, &component.prefix, |l| {
+                l.strict(|l| {
+                    for prefix in unread {
+                        l.ignore(prefix);
+                    }
+                    T::load(l)
+                })
+            })
+        }
+
+        let mut children = Children::default();
+        // Rotations come from the config's base, not the stored inverse frequencies.
+        let unread = ["rope.inv_freq"];
+        let denoiser = children.ask(component(loader, "denoiser", &layout.transformer, &unread))?;
+        let unread = ["encoder", "quant_conv", "decoder.mask_token"];
+        let video = children.ask(component(loader, "video", &layout.video_vae, &unread))?;
+        let unread = ["encoder", "pre_block", "logs_proj", "mean_proj"];
+        let audio = children.ask(component(loader, "audio", &layout.audio_vae, &unread))?;
+        let ((denoiser, video), audio) = children.node(denoiser.zip(video).zip(audio))?;
+        Ok(Self {
+            denoiser,
+            video,
+            audio,
+            text,
+        })
+    }
+
+    /// The text encoder's tree. The scope stays strict when it is read alone; in a full traversal its
+    /// exact exclusions take part in the parent's strict accounting.
+    fn text(loader: &mut Loader<'_>, inputs: &Inputs) -> Result<text::Body<host::Storage>, Error> {
+        /// What the language model names the output projection of its attention.
+        const NAMES: &[(&str, &str)] = &[("out_proj", "o_proj")];
+        loader.field("text_encoder", &inputs.layout.text_encoder.prefix, |l| {
             l.strict(|l| {
-                for prefix in unread {
+                for prefix in [
+                    "model.visual",
+                    "visual",
+                    "lm_head",
+                    "model.language_model.norm",
+                ] {
                     l.ignore(prefix);
                 }
-                T::load(l)
+                for at in text::LAYERS..inputs.text_encoder.layers {
+                    l.ignore(&format!("model.language_model.layers.{at}"));
+                }
+                l.family(NAMES, |l| {
+                    l.field("body", "model.language_model", Load::load)
+                })
             })
         })
     }
 
-    let mut children = Children::default();
-    // Rotations come from the config's base, not the stored inverse frequencies.
-    let unread = ["rope.inv_freq"];
-    let denoiser = children.ask(component(loader, "denoiser", &layout.transformer, &unread))?;
-    let unread = ["encoder", "quant_conv", "decoder.mask_token"];
-    let video = children.ask(component(loader, "video", &layout.video_vae, &unread))?;
-    let unread = ["encoder", "pre_block", "logs_proj", "mean_proj"];
-    let audio = children.ask(component(loader, "audio", &layout.audio_vae, &unread))?;
-    let ((denoiser, video), audio) = children.node(denoiser.zip(video).zip(audio))?;
-    Ok((denoiser, video, audio))
-}
-
-/// Partial weight updates parsed from a tensor map under the pipeline's component prefixes.
-pub(crate) struct Delta {
-    pub(super) denoiser: Denoiser<checkpoint::Delta>,
-    pub(super) video: video::Decoder<Chips, checkpoint::Delta>,
-    pub(super) audio: audio::Decoder<Chips, checkpoint::Delta>,
-    pub(super) text: text::Delta,
-}
-
-impl Delta {
-    pub(super) fn read(updates: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
-        Loader::delta(updates).strict(|loader| {
-            let text = text::Parameters::load_delta(loader, inputs)?;
-            let (denoiser, video, audio) = components(loader, &inputs.layout)?;
-            Ok(Self {
-                denoiser,
-                video,
-                audio,
-                text,
-            })
+    pub(super) fn stage(&self) -> Result<Trees<host::Dram>, Error> {
+        Ok(Trees {
+            denoiser: stage::<Denoiser>(&self.denoiser)?,
+            video: stage::<video::Decoder>(&self.video)?,
+            audio: stage::<audio::Decoder>(&self.audio)?,
+            text: stage::<text::Body>(&self.text)?,
         })
     }
-}
-
-/// The weights of a whole pipeline in host memory.
-pub(crate) struct HostParameters {
-    pub(super) denoiser: Denoiser<Staged>,
-    pub(super) video: video::Decoder<Chips, Staged>,
-    pub(super) audio: audio::Decoder<Chips, Staged>,
-    pub(super) text: text::Parameters,
 }
 
 /// Shares every host leaf.
-impl Clone for HostParameters {
+impl Clone for Trees<host::Dram> {
     fn clone(&self) -> Self {
         Self {
             denoiser: share_host::<Denoiser>(&self.denoiser),
             video: share_host::<video::Decoder>(&self.video),
             audio: share_host::<audio::Decoder>(&self.audio),
-            text: self.text.clone(),
+            text: share_host::<text::Body>(&self.text),
         }
     }
 }
 
-impl HostParameters {
-    pub(super) fn replace(&self, delta: &Delta) -> Result<Self, Error> {
+impl Trees<host::Dram> {
+    pub(super) fn replace(&self, delta: &Trees<host::Storage>) -> Result<Self, Error> {
         Ok(Self {
             denoiser: replace_host::<Denoiser>(&self.denoiser, &delta.denoiser)?,
             video: replace_host::<video::Decoder>(&self.video, &delta.video)?,
             audio: replace_host::<audio::Decoder>(&self.audio, &delta.audio)?,
-            text: self.text.replace(&delta.text)?,
-        })
-    }
-
-    /// Stages the weights of `source`, whose documents say `inputs`, in one strict traversal.
-    pub(super) fn read(source: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
-        Loader::new(source).strict(|loader| {
-            // Load the encoder first so a short position limit fails before reading larger trees.
-            let text = text::Parameters::load(loader, inputs)?;
-            let (denoiser, video, audio): (
-                Denoiser<Stored>,
-                video::Decoder<Chips, Stored>,
-                audio::Decoder<Chips, Stored>,
-            ) = components(loader, &inputs.layout)?;
-            Ok(Self {
-                denoiser: stage::<Denoiser>(&denoiser)?,
-                video: stage::<video::Decoder>(&video)?,
-                audio: stage::<audio::Decoder>(&audio)?,
-                text,
-            })
+            text: replace_host::<text::Body>(&self.text, &delta.text)?,
         })
     }
 }
@@ -141,12 +172,12 @@ mod tests {
             let stored =
                 Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::Bf16).unwrap();
             let updates = BTreeMap::from([(name.to_owned(), stored)]);
-            Delta::read(View::from_tensors(&updates), &inputs)
+            Trees::update(View::from_tensors(&updates), &inputs)
         };
         let gate = "video_vae.source.decoder.transformer_blocks.0.norm1.weight";
         let delta = parse(gate, &[2048])?;
-        assert!(delta.video.layers[0].norm1.weight.tensor.is_some());
-        assert!(delta.video.layers[1].norm1.weight.tensor.is_none());
+        assert!(!delta.video.layers[0].norm1.weight.tensor.is_absent());
+        assert!(delta.video.layers[1].norm1.weight.tensor.is_absent());
         for ignored in [
             "transformer.rope.inv_freq",
             "video_vae.source.encoder.weight",

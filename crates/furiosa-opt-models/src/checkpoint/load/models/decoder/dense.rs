@@ -96,10 +96,18 @@ type Table<const C: Config> = m![
     InputHalf
 ];
 
-/// Every position's rotation, then where the queries are tempered every one times its temperature.
+/// Every position's rotation, then where the queries are tempered every one times its temperature;
+/// an update, which has no config, leaves the table out.
 impl<const C: Config> Load for SplitHalf<Head, Source<bf16, Chip, Table<C>>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        let table = |frequency| Self {
+            frequency: Source::new([frequency]),
+            head: PhantomData,
+        };
         loader.strict(|l| {
+            if l.is_optional() {
+                return Ok(table(None));
+            }
             let source = l.source();
             let refused = |refusal: Refusal| refusal.at(source.config_name());
             let spectrum = Rotary::read(source.config()).map_err(refused)?;
@@ -107,7 +115,7 @@ impl<const C: Config> Load for SplitHalf<Head, Source<bf16, Chip, Table<C>>> {
             let temperature = spectrum.temperature();
             let tempered = temperature.is_some();
             fixed("llama_4_scaling_beta", tempered, C.tempered).map_err(refused)?;
-            let table = Reader::new(move || {
+            let values = Reader::new(move || {
                 let amplitude = f64::from(frequencies.amplitude());
                 let pairs = frequencies.pairs();
                 let positions = 0..Positions::<C>::SIZE;
@@ -124,21 +132,7 @@ impl<const C: Config> Load for SplitHalf<Head, Source<bf16, Chip, Table<C>>> {
                 });
                 Ok(table.collect::<Vec<_>>().repeat(Chip::SIZE))
             });
-            Ok(Self {
-                frequency: Source::new([Some(table.bytes())]),
-                head: PhantomData,
-            })
-        })
-    }
-}
-
-impl<const C: Config> Load for SplitHalf<Head, Option<Source<bf16, Chip, Table<C>>>> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| {
-            Ok(Self {
-                frequency: None,
-                head: PhantomData,
-            })
+            Ok(table(Some(values.bytes())))
         })
     }
 }
@@ -147,7 +141,7 @@ impl<const C: Config> Load for SplitHalf<Head, Option<Source<bf16, Chip, Table<C
 mod tests {
     use super::*;
     use crate::checkpoint::load::test::values;
-    use crate::checkpoint::{Checkpoint, load_at};
+    use crate::checkpoint::{Checkpoint, Loader};
     use furiosa_opt_kernels::models::decoder::mistral3;
     use furiosa_opt_kernels::models::decoder::qwen3::QWEN3_8B;
 
@@ -171,7 +165,8 @@ mod tests {
     /// A query's rotation is its key's times `1 + 0.1 * ln(1 + floor(position / 16384))`.
     #[test]
     fn tempers_the_rotation_of_queries_alone() {
-        let table: Loaded<{ mistral3::CONFIG }> = load_at(checkpoint().view(), "").unwrap();
+        let table: Loaded<{ mistral3::CONFIG }> =
+            Loader::new(checkpoint().view()).load_at("").unwrap();
         let table = values(&table.frequency);
         let (row, positions) = (2 * Head::SIZE, Positions::<{ mistral3::CONFIG }>::SIZE);
         assert_eq!(table.len(), 2 * positions * row);
@@ -197,7 +192,7 @@ mod tests {
     /// A size of unscaled queries refuses a config that scales them.
     #[test]
     fn refuses_a_temperature_its_size_does_not_compile() {
-        let table = load_at::<Loaded<QWEN3_8B>>(checkpoint().view(), "");
+        let table = Loader::new(checkpoint().view()).load_at::<Loaded<QWEN3_8B>>("");
         assert!(matches!(table, Err(Error::Unsupported { .. })));
     }
 }

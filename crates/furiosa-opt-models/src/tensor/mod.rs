@@ -79,9 +79,7 @@ pub mod host {
 
 /// Memories a device reads.
 pub mod device {
-    /// The device's own memory, its HBM.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Dram;
+    pub use furiosa_opt_kernels::tensor::memory::Dram;
 }
 
 /// The bytes of a stored tensor: a range of a mapped checkpoint file, or of host memory.

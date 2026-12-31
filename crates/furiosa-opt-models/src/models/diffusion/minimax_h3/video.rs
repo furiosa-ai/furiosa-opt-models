@@ -7,10 +7,9 @@ mod stitch;
 pub(crate) mod tiling;
 
 use super::{occupied, replicate};
-use crate::Error;
 use crate::checkpoint::tree::{borrow, download, load_device, overwrite, replace};
-use crate::checkpoint::{Delta, Staged};
 use crate::models::forward;
+use crate::{Error, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rotation, Rows as TileRows, Span,
 };
@@ -98,13 +97,13 @@ impl Decoder {
     pub(super) fn to_host(
         &self,
         device: &mut Device,
-    ) -> Result<video::Decoder<Chips, Staged>, Error> {
+    ) -> Result<video::Decoder<Chips, host::Dram>, Error> {
         download::<video::Decoder>(&self.model, device)
     }
 
     pub(super) fn replace(
         &self,
-        delta: &video::Decoder<Chips, Delta>,
+        delta: &video::Decoder<Chips, host::Storage>,
         device: &mut Device,
     ) -> Result<Self, Error> {
         Ok(Self {
@@ -115,7 +114,7 @@ impl Decoder {
 
     pub(super) fn overwrite(
         &mut self,
-        delta: &video::Decoder<Chips, Delta>,
+        delta: &video::Decoder<Chips, host::Storage>,
         device: &mut Device,
     ) -> Result<(), Error> {
         overwrite::<video::Decoder>(&mut self.model, delta, device)

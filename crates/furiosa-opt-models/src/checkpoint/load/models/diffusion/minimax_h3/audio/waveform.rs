@@ -65,7 +65,7 @@ impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load for Wavef
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::{Stored, Transfer, View, load_at, tree};
+    use crate::checkpoint::{Loader, Transfer, View, tree};
     use crate::models::forward;
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{
@@ -110,10 +110,8 @@ mod tests {
                 stored(direction, [1, Channels::SIZE, TAPS]),
             ),
         ]);
-        let source = load_at::<<Waveform<Channels> as Transfer>::In<Stored>>(
-            View::from_tensors(&tensors),
-            "conv_post",
-        );
+        let source = Loader::new(View::from_tensors(&tensors))
+            .load_at::<<Waveform<Channels> as Transfer>::In<host::Storage>>("conv_post");
         tree::load::<Waveform<Channels>>(&source.unwrap(), device).unwrap()
     }
 

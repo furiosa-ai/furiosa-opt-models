@@ -11,10 +11,11 @@ use furiosa_opt_std::prelude::{
     Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, MaterializableScalar, Pair, m,
 };
 
-use super::memory::{Delta, HostLeaf, Image, Staged, Stored};
-use super::source::{Source, depth, next_tie};
+use super::memory::{HostLeaf, Image};
+use super::source::Source;
 use crate::Error;
-use crate::tensor::block_on;
+use crate::checkpoint::loader::Ties;
+use crate::tensor::{block_on, host};
 
 fn mismatch(target: usize, update: usize) -> Error {
     Error::InvalidData {
@@ -23,92 +24,80 @@ fn mismatch(target: usize, update: usize) -> Error {
     }
 }
 
-/// Materializes `Stored` leaves into shared `Staged` tensors.
-pub(crate) fn stage<T: Transfer>(source: &T::In<Stored>) -> Result<T::In<Staged>, Error> {
-    T::map::<Stored, Staged, _>(source, &mut TieCache::default())
+/// Materializes stored leaves into shared host tensors.
+pub(crate) fn stage<T: Transfer>(
+    source: &T::In<host::Storage>,
+) -> Result<T::In<host::Dram>, Error> {
+    T::map::<host::Storage, host::Dram, _>(source, &mut TieCache::default())
 }
 
-/// Downloads `Dram` leaves to shared `Staged` tensors.
+/// Downloads `Dram` leaves to shared host tensors.
 pub(crate) fn download<T: Transfer>(
     source: &T::In<Dram>,
     device: &mut Device,
-) -> Result<T::In<Staged>, Error> {
-    T::map::<Dram, Staged, _>(source, &mut Moving::new(device))
+) -> Result<T::In<host::Dram>, Error> {
+    T::map::<Dram, host::Dram, _>(source, &mut Moving::new(device))
 }
 
-/// Streams `Stored` leaves into `Dram`, holding the host copies of one leaf at a time.
+/// Streams stored leaves into `Dram`, holding the host copies of one leaf at a time.
 pub(crate) fn load<T: Transfer>(
-    source: &T::In<Stored>,
+    source: &T::In<host::Storage>,
     device: &mut Device,
 ) -> Result<T::In<Dram>, Error> {
-    T::map::<Stored, Dram, _>(source, &mut Moving::new(device))
+    T::map::<host::Storage, Dram, _>(source, &mut Moving::new(device))
 }
 
-/// Uploads already-packed `Staged` leaves into `Dram`, repeating a replicated leaf's image
+/// Uploads already-packed host leaves into `Dram`, repeating a replicated leaf's image
 /// for its own upload alone.
 pub(crate) fn upload<T: Transfer>(
-    source: &T::In<Staged>,
+    source: &T::In<host::Dram>,
     device: &mut Device,
 ) -> Result<T::In<Dram>, Error> {
-    T::map::<Staged, Dram, _>(source, &mut Moving::new(device))
+    T::map::<host::Dram, Dram, _>(source, &mut Moving::new(device))
 }
 
 /// Borrows every `Dram` leaf in `tree` as `T<&Dram>` with zero device work.
 pub(crate) fn borrow<'a, T: Transfer>(tree: &'a T::In<Dram>) -> T::In<&'a Dram> {
-    let Ok(tree) = T::map::<Dram, &'a Dram, _>(tree, &mut Borrow);
+    let Ok(tree) = T::map::<Dram, &'a Dram, _>(tree, &mut Alias);
     tree
 }
 
-/// Aliases every `Dram` leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.
-fn share<T: Transfer>(tree: &T::In<Dram>) -> T::In<Dram> {
-    let Ok(tree) = T::map::<Dram, Dram, _>(tree, &mut Share);
+/// Shares every host leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.
+pub(crate) fn share_host<T: Transfer>(tree: &T::In<host::Dram>) -> T::In<host::Dram> {
+    let Ok(tree) = T::map::<host::Dram, host::Dram, _>(tree, &mut Alias);
     tree
 }
 
-/// Shares every `Staged` leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.
-pub(crate) fn share_host<T: Transfer>(tree: &T::In<Staged>) -> T::In<Staged> {
-    let Ok(tree) = T::map::<Staged, Staged, _>(tree, &mut Share);
-    tree
-}
-
-/// Builds a new `Dram` tree from `base` and `delta`. It visits every leaf: `None` aliases
-/// in O(1), `Some` uploads, and a stack with any new layer copies its other layers too.
+/// Builds a new `Dram` tree from `base` and `delta`. It visits every leaf: one `delta`
+/// lacks aliases in O(1), another uploads, and a stack with any new layer copies its other layers too.
 pub(crate) fn replace<T: Transfer>(
     base: &T::In<Dram>,
-    delta: &T::In<Delta>,
+    delta: &T::In<host::Storage>,
     device: &mut Device,
 ) -> Result<T::In<Dram>, Error> {
-    let mut out = share::<T>(base);
-    T::patch::<Dram, Delta, _>(&mut out, delta, &mut Moving::new(device))?;
+    let Ok(mut out) = T::map::<Dram, Dram, _>(base, &mut Alias);
+    T::patch::<Dram, host::Storage, _>(&mut out, delta, &mut Moving::new(device))?;
     Ok(out)
 }
 
-/// Builds a new `Staged` tree from `base` and `delta`. It visits every leaf: `None` shares
-/// in O(1), `Some` loads.
+/// Builds a new host tree from `base` and `delta`. It visits every leaf: one `delta` lacks
+/// is shared in O(1), another loads.
 pub(crate) fn replace_host<T: Transfer>(
-    base: &T::In<Staged>,
-    delta: &T::In<Delta>,
-) -> Result<T::In<Staged>, Error> {
+    base: &T::In<host::Dram>,
+    delta: &T::In<host::Storage>,
+) -> Result<T::In<host::Dram>, Error> {
     let mut out = share_host::<T>(base);
-    overwrite_host::<T>(&mut out, delta)?;
+    T::patch::<host::Dram, host::Storage, _>(&mut out, delta, &mut TieCache::default())?;
     Ok(out)
 }
 
-/// Writes `Some` leaves from `delta` into `target`'s existing `Dram` storage in place.
+/// Writes the leaves of `delta` into `target`'s existing `Dram` storage in place.
 pub(crate) fn overwrite<T: Transfer>(
     target: &mut T::In<Dram>,
-    delta: &T::In<Delta>,
+    delta: &T::In<host::Storage>,
     device: &mut Device,
 ) -> Result<(), Error> {
-    T::patch::<Dram, Delta, _>(target, delta, &mut OverwriteDram::new(device))
-}
-
-/// Replaces `Some` leaves from `delta` in `target`'s `Staged` tree in place.
-pub(crate) fn overwrite_host<T: Transfer>(
-    target: &mut T::In<Staged>,
-    delta: &T::In<Delta>,
-) -> Result<(), Error> {
-    T::patch::<Staged, Delta, _>(target, delta, &mut TieCache::default())
+    T::patch::<Dram, host::Storage, _>(target, delta, &mut OverwriteDram::new(device))
 }
 
 /// Shared tie cache so tied leaves materialize or upload once and share one backing.
@@ -153,12 +142,6 @@ fn alias<D: MaterializableScalar, Chip: M, Element: M>(
 ) -> HbmTensor<D, Chip, Element> {
     // SAFETY: parameters are read-only; the alias names the same cells in the same order.
     unsafe { tensor.view().alias::<Chip, Element>() }
-}
-
-fn address<D: MaterializableScalar, Chip: M, Element: M>(
-    tensor: &HbmTensor<D, Chip, Element>,
-) -> usize {
-    alias(tensor).into_buffer().addr()
 }
 
 /// The bytes of layer `at` of the `layers` a chip's `buffer` holds one after another.
@@ -219,7 +202,7 @@ fn images<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
     Ok(HostLeaf::new(images, source.tie()))
 }
 
-impl<'a> Visit<'a, Stored, Staged> for TieCache {
+impl<'a> Visit<'a, host::Storage, host::Dram> for TieCache {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -245,7 +228,7 @@ impl<'d> Moving<'d> {
     }
 }
 
-impl<'a> Visit<'a, Stored, Dram> for Moving<'_> {
+impl<'a> Visit<'a, host::Storage, Dram> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -257,7 +240,7 @@ impl<'a> Visit<'a, Stored, Dram> for Moving<'_> {
     }
 }
 
-impl<'a> Visit<'a, Staged, Dram> for Moving<'_> {
+impl<'a> Visit<'a, host::Dram, Dram> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -278,16 +261,16 @@ impl<'a> Visit<'a, Staged, Dram> for Moving<'_> {
     }
 }
 
-impl<'a> Visit<'a, Dram, Staged> for Moving<'_> {
+impl<'a> Visit<'a, Dram, host::Dram> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a HbmTensor<D, Chip, Element>,
     ) -> Result<HostLeaf<D, Chip, Element>, Error> {
-        let group = address(from) as u64;
+        let group = alias(from).into_buffer().addr() as u64;
         self.ties.get(Some(group), Clone::clone, || {
-            let layers = depth::<Element>().unwrap_or(1);
+            let layers = Source::<D, Chip, Element>::depth().unwrap_or(1);
             let buffer = alias(from).into_buffer();
             let images = (0..layers).map(|at| {
                 let read = buffer
@@ -300,14 +283,15 @@ impl<'a> Visit<'a, Dram, Staged> for Moving<'_> {
                     .map_err(Error::Device)
             });
             let images = images.collect::<Result<_, _>>()?;
-            Ok(HostLeaf::new(images, Some(next_tie())))
+            Ok(HostLeaf::new(images, Some(Ties::next())))
         })
     }
 }
 
-struct Borrow;
+/// Makes leaves that borrow or share the memory of those they are made from.
+struct Alias;
 
-impl<'a> Visit<'a, Dram, &'a Dram> for Borrow {
+impl<'a> Visit<'a, Dram, &'a Dram> for Alias {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -318,9 +302,7 @@ impl<'a> Visit<'a, Dram, &'a Dram> for Borrow {
     }
 }
 
-struct Share;
-
-impl<'a> Visit<'a, Dram, Dram> for Share {
+impl<'a> Visit<'a, Dram, Dram> for Alias {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -331,7 +313,7 @@ impl<'a> Visit<'a, Dram, Dram> for Share {
     }
 }
 
-impl<'a> Visit<'a, Staged, Staged> for Share {
+impl<'a> Visit<'a, host::Dram, host::Dram> for Alias {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -342,17 +324,17 @@ impl<'a> Visit<'a, Staged, Staged> for Share {
     }
 }
 
-impl<'a> Patch<'a, Dram, Delta> for Moving<'_> {
+impl<'a> Patch<'a, Dram, host::Storage> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         target: &mut HbmTensor<D, Chip, Element>,
-        update: &'a Option<Source<D, Chip, Element>>,
+        update: &'a Source<D, Chip, Element>,
     ) -> Result<(), Error> {
-        if let Some(source) = update {
-            *target = self.ties.get(source.tie(), alias, || {
-                fill(source, Some(&*target), self.device)
+        if !update.is_absent() {
+            *target = self.ties.get(update.tie(), alias, || {
+                fill(update, Some(&*target), self.device)
             })?;
         }
         Ok(())
@@ -377,18 +359,15 @@ impl<'d> OverwriteDram<'d> {
     }
 }
 
-impl<'a> Patch<'a, Dram, Delta> for OverwriteDram<'_> {
+impl<'a> Patch<'a, Dram, host::Storage> for OverwriteDram<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         target: &mut HbmTensor<D, Chip, Element>,
-        update: &'a Option<Source<D, Chip, Element>>,
+        update: &'a Source<D, Chip, Element>,
     ) -> Result<(), Error> {
-        let Some(source) = update else {
-            return Ok(());
-        };
-        let layers = source.layers();
+        let layers = update.layers();
         let mut buffer = alias(target).into_buffer();
         for (at, read) in layers.iter().enumerate() {
             let Some(reader) = read else {
@@ -412,17 +391,17 @@ impl<'a> Patch<'a, Dram, Delta> for OverwriteDram<'_> {
     }
 }
 
-impl<'a> Patch<'a, Staged, Delta> for TieCache {
+impl<'a> Patch<'a, host::Dram, host::Storage> for TieCache {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         target: &mut HostLeaf<D, Chip, Element>,
-        update: &'a Option<Source<D, Chip, Element>>,
+        update: &'a Source<D, Chip, Element>,
     ) -> Result<(), Error> {
-        if let Some(source) = update {
-            *target = self.get(source.tie(), Clone::clone, || {
-                images(source, Some(&*target))
+        if !update.is_absent() {
+            *target = self.get(update.tie(), Clone::clone, || {
+                images(update, Some(&*target))
             })?;
         }
         Ok(())
@@ -435,10 +414,10 @@ impl<'a> Patch<'a, Staged, Delta> for TieCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{address, download, load, overwrite, replace, replace_host, stage, upload};
+    use super::{alias, download, load, overwrite, replace, replace_host, stage, upload};
     use crate::Error;
     use crate::checkpoint::tree::{HostLeaf, Image, Source};
-    use crate::checkpoint::{self, Children, Load, Loader, View, load_delta_at};
+    use crate::checkpoint::{Children, Load, Loader, View};
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::tensor::memory::{Depth, Transfer};
     use furiosa_opt_std::prelude::*;
@@ -486,7 +465,6 @@ mod tests {
 
     type Resident = Tree<HbmTensor<bf16, One, Table>, HbmTensor<bf16, One, Rolled>>;
     type Sources = Tree<Source<bf16, One, Table>, Source<bf16, One, Rolled>>;
-    type Updates = Tree<Option<Source<bf16, One, Table>>, Option<Source<bf16, One, Rolled>>>;
 
     /// A BF16 `[Out, In]` tensor whose element at `index` has the bits `first + index`.
     fn values(first: u16) -> Tensor<host::Storage> {
@@ -506,7 +484,13 @@ mod tests {
             .into()
     }
 
-    fn bytes<C: M, S: M>(tensor: &HostLeaf<bf16, C, S>) -> Vec<u8> {
+    fn address<D: MaterializableScalar, Chip: M, Element: M>(
+        tensor: &HbmTensor<D, Chip, Element>,
+    ) -> usize {
+        alias(tensor).into_buffer().addr()
+    }
+
+    fn bytes<C: M + 'static, S: M + 'static>(tensor: &HostLeaf<bf16, C, S>) -> Vec<u8> {
         let layers = tensor.layers().iter();
         layers
             .flat_map(|image| image.with_chips(C::SIZE, |image| image.to_vec()))
@@ -542,7 +526,7 @@ mod tests {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let stored = stored();
         let expected = ["layers.0.weight", "layers.1.weight"].map(|name| padded(&stored[name]));
-        let sources = checkpoint::load::<Sources>(View::from_tensors(&stored))?;
+        let sources = Loader::new(View::from_tensors(&stored)).load_at::<Sources>("")?;
         let staged = stage::<Resident>(&sources)?;
         let uploaded = upload::<Resident>(&staged, &mut device)?;
         let streamed = load::<Resident>(&sources, &mut device)?;
@@ -564,7 +548,7 @@ mod tests {
     fn refuses_an_update_of_an_absent_part() {
         type Optional = Option<HbmTensor<bf16, One, Table>>;
         assert!(matches!(
-            replace_host::<Optional>(&None, &Some(None)),
+            replace_host::<Optional>(&None, &Some(Source::new([None]))),
             Err(Error::InvalidData { reason, .. })
                 if reason == "1 parts, the loaded tree holds 0"
         ));
@@ -578,14 +562,13 @@ mod tests {
         let stored = stored();
         let [first, second] =
             ["layers.0.weight", "layers.1.weight"].map(|name| padded(&stored[name]));
-        let sources = checkpoint::load::<Sources>(View::from_tensors(&stored))?;
+        let sources = Loader::new(View::from_tensors(&stored)).load_at::<Sources>("")?;
         let mut base = load::<Resident>(&sources, &mut device)?;
 
         let changed = BTreeMap::from([("layers.1.weight".to_owned(), values(100))]);
-        let update = load_delta_at::<Updates>(View::from_tensors(&changed), "")?;
-        assert!(update.table.is_none() && update.head.is_none());
-        let held = update.layers.as_ref().map(|layers| layers.layers());
-        assert!(matches!(held, Some([None, Some(_)])));
+        let update = Loader::delta(View::from_tensors(&changed)).load_at::<Sources>("")?;
+        assert!(update.table.is_absent() && update.head.is_absent());
+        assert!(matches!(update.layers.layers(), [None, Some(_)]));
 
         let replaced = replace::<Resident>(&base, &update, &mut device)?;
         assert_eq!(layers(&base, &mut device)?, [first.clone(), second]);
@@ -607,16 +590,20 @@ mod tests {
         let mut missing = stored();
         missing.retain(|name, _| !name.starts_with("layers."));
         assert!(matches!(
-            checkpoint::load::<Sources>(View::from_tensors(&missing)),
+            Loader::new(View::from_tensors(&missing)).load_at::<Sources>(""),
             Err(Error::Missing(names)) if names == ["layers.0.weight", "layers.1.weight"]
         ));
 
         let mut copied = stored();
         copied.insert("head".into(), values(0));
-        assert!(checkpoint::load::<Sources>(View::from_tensors(&copied)).is_ok());
+        assert!(
+            Loader::new(View::from_tensors(&copied))
+                .load_at::<Sources>("")
+                .is_ok()
+        );
         copied.insert("head".into(), values(1));
         assert!(matches!(
-            checkpoint::load::<Sources>(View::from_tensors(&copied)),
+            Loader::new(View::from_tensors(&copied)).load_at::<Sources>(""),
             Err(Error::InvalidData { name, .. }) if name == "head"
         ));
     }

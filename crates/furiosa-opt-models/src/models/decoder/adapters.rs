@@ -12,7 +12,7 @@
 
 use super::metadata::words;
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Load, Loader, Staged, Stored, Transfer, tree};
+use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, tree};
 use crate::models::{Parameters, Weights, viewed};
 use crate::tensor::{Dtype, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
@@ -208,9 +208,9 @@ const LAYERS: &str = "base_model.model.model.layers";
 /// An adapter's tree on a device, whose terms a load scales as the adapter's config says.
 struct Terms<T>(T);
 
-impl<T: Transfer<In<Stored>: Load>> Terms<T> {
+impl<T: Transfer<In<host::Storage>: Load>> Terms<T> {
     /// The scaled layers `checkpoint` stores; every key PEFT saves outside them is refused.
-    fn stored(checkpoint: &Checkpoint) -> Result<T::In<Stored>, Error> {
+    fn stored(checkpoint: &Checkpoint) -> Result<T::In<host::Storage>, Error> {
         let source = scaled(checkpoint)?;
         Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, Load::load))
     }
@@ -219,11 +219,11 @@ impl<T: Transfer<In<Stored>: Load>> Terms<T> {
 impl<T> Weights for Terms<T>
 where
     T: Transfer<In<Dram> = T>,
-    T::In<Stored>: Load,
-    T::In<Staged>: Send + Sync + 'static,
+    T::In<host::Storage>: Load,
+    T::In<host::Dram>: Send + Sync + 'static,
 {
     type Opening = ();
-    type Staged = T::In<Staged>;
+    type Staged = T::In<host::Dram>;
 
     fn stage(checkpoint: &Checkpoint, (): &()) -> Result<Self::Staged, Error> {
         tree::stage::<T>(&Self::stored(checkpoint)?)
@@ -256,8 +256,8 @@ trait ErasedAdapter: Send + Sync {
 impl<T> ErasedAdapter for Parameters<Terms<T>>
 where
     T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-    T::In<Stored>: Load,
-    T::In<Staged>: Send + Sync + 'static,
+    T::In<host::Storage>: Load,
+    T::In<host::Dram>: Send + Sync + 'static,
 {
     fn to_host(&self, device: Option<&mut Device>) -> Result<Arc<dyn ErasedAdapter>, Error> {
         Ok(Arc::new(Parameters::to_host(self, device)?))
@@ -310,8 +310,8 @@ impl Adapter<host::Storage> {
     pub(super) fn stored<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
         T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-        T::In<Stored>: Load,
-        T::In<Staged>: Send + Sync + 'static,
+        T::In<host::Storage>: Load,
+        T::In<host::Dram>: Send + Sync + 'static,
     {
         let _ = LoraConfig::try_from(checkpoint)?;
         Ok(Self {
@@ -353,8 +353,8 @@ impl Adapter<device::Dram> {
     pub(super) fn new<T>(tree: T) -> Self
     where
         T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-        T::In<Stored>: Load,
-        T::In<Staged>: Send + Sync + 'static,
+        T::In<host::Storage>: Load,
+        T::In<host::Dram>: Send + Sync + 'static,
     {
         Self {
             backing: Arc::new(Parameters::placed(Terms(tree), ())),

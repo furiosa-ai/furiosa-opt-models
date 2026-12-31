@@ -10,7 +10,7 @@
 use super::{Load, Loader, Reader};
 use crate::Error;
 use crate::checkpoint::codec::lay_out;
-use crate::checkpoint::tree::{Source, depth, layer};
+use crate::checkpoint::tree::Source;
 use crate::tensor::{Dtype, TensorView};
 use furiosa_opt_kernels::tensor::memory::AutoLoad;
 use furiosa_opt_kernels::tensor::scalar::F32;
@@ -49,8 +49,8 @@ impl<D: MaterializableScalar> RawReader<D> {
 
 impl<D: MaterializableScalar, E: M + 'static> HostReader<D, E> {
     /// The bytes of one layer of a leaf of `Element` cells on each chip of `Chip`, in turn.
-    fn image<Chip: M, Element: M>(self) -> Reader<HostBuffer> {
-        let layout = Chip::to_value().pair(layer::<Element>());
+    fn image<Chip: M + 'static, Element: M + 'static>(self) -> Reader<HostBuffer> {
+        let layout = Chip::to_value().pair(Source::<D, Chip, Element>::layer());
         self.map(move |host| lay_out(host, &layout))
     }
 }
@@ -128,7 +128,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Target<Reader<Host
     for Source<D, C, S>
 {
     fn depth() -> Option<usize> {
-        depth::<S>()
+        Self::depth()
     }
 
     fn fill(layers: Layers<Reader<HostBuffer>>) -> Self {
@@ -140,7 +140,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Target<RawReader<D
     for Source<D, C, S>
 {
     fn depth() -> Option<usize> {
-        depth::<S>()
+        Self::depth()
     }
 
     fn fill(layers: Layers<RawReader<D>>) -> Self {
@@ -152,22 +152,11 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, E: M + 'static>
     Target<HostReader<D, E>> for Source<D, C, S>
 {
     fn depth() -> Option<usize> {
-        depth::<S>()
+        Self::depth()
     }
 
     fn fill(layers: Layers<HostReader<D, E>>) -> Self {
         Self::fill(layers.map(|host| host.image::<C, S>()))
-    }
-}
-
-impl<V, T: Target<V>> Target<V> for Option<T> {
-    fn depth() -> Option<usize> {
-        T::depth()
-    }
-
-    fn fill(layers: Layers<V>) -> Self {
-        let held = layers.parsed.iter().any(Option::is_some);
-        held.then(|| T::fill(layers))
     }
 }
 
@@ -215,25 +204,16 @@ impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS>
 }
 
 /// The image of a layer whose axes the checkpoint stores as `Element` orders them.
-fn image<D: MaterializableScalar, Chip: M, Element: M>(
+fn image<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<Reader<HostBuffer>, Error> {
-    let element = layer::<Element>();
+    let element = Source::<D, Chip, Element>::layer();
     let layout = Chip::to_value().pair(element.clone());
     loader.image::<D>(element, layout)
 }
 
 impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
     for Source<D, Chip, Element>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.leaf(image::<D, Chip, Element>)
-    }
-}
-
-/// An update leaf: `Some(Source)` when present in the delta checkpoint, `None` when absent.
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
-    for Option<Source<D, Chip, Element>>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.leaf(image::<D, Chip, Element>)
@@ -304,8 +284,8 @@ mod test {
 
 #[cfg(test)]
 mod tests {
-    use crate::checkpoint::tree::{HostLeaf, Staged, Stored, stage};
-    use crate::checkpoint::{Checkpoint, Load, Transfer, load_at};
+    use crate::checkpoint::tree::{HostLeaf, stage};
+    use crate::checkpoint::{Checkpoint, Load, Loader, Transfer};
     use crate::{Dtype, Error, Tensor, host};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, split, video};
     use furiosa_opt_kernels::modules::activation::SwiGlu;
@@ -383,7 +363,7 @@ mod tests {
     /// FNV-1a 64 of every leaf's bytes on every chip, in tree order.
     struct Digest(u64);
 
-    impl<'a> Visit<'a, Staged, Staged> for Digest {
+    impl<'a> Visit<'a, host::Dram, host::Dram> for Digest {
         type Error = Infallible;
 
         fn leaf<D: MaterializableScalar, C: M + 'static, E: M + 'static>(
@@ -415,12 +395,12 @@ mod tests {
     /// The digest of the tree `T` staged from `stored`.
     fn digest<T: Transfer>(config: Value, stored: &[Given<'_>]) -> Result<u64, Error>
     where
-        T::In<Stored>: Load,
+        T::In<host::Storage>: Load,
     {
         let source = checkpoint(config, stored);
-        let staged = stage::<T>(&load_at::<T::In<Stored>>(source.view(), "")?)?;
+        let staged = stage::<T>(&Loader::new(source.view()).load_at::<T::In<host::Storage>>("")?)?;
         let mut digest = Digest(0xcbf2_9ce4_8422_2325);
-        let Ok(_) = T::map::<Staged, Staged, _>(&staged, &mut digest);
+        let Ok(_) = T::map::<host::Dram, host::Dram, _>(&staged, &mut digest);
         Ok(digest.0)
     }
 

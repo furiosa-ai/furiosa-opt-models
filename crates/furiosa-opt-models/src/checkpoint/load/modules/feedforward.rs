@@ -121,19 +121,6 @@ impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M + 'stati
     }
 }
 
-impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M + 'static, SD: M + 'static>
-    Load
-    for Mlp<
-        Linear<H, G, Chips, Option<Source<bf16, Chips, SF>>>,
-        SwiGlu,
-        Linear<DIn, H, Chips, Option<Source<bf16, Chips, SD>>>,
-    >
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_bf16_mlp(loader)
-    }
-}
-
 impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M, SD: M, TF, TD> Load
     for Mlp<
         Linear<H, G, Chips, Parameter<SF, Chips, TF>>,

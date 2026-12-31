@@ -6,22 +6,17 @@ use std::sync::Arc;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::{HostBuffer, M, MaterializableScalar};
 
-use super::source::{Source, depth};
+use super::source::Source;
+use crate::tensor::host;
 
-/// Weight tree memory of a checkpoint: each leaf is a validated [`Source`] without bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Stored;
-
-impl Memory for Stored {
+/// A tree of a checkpoint: each leaf is a validated [`Source`] without bytes.
+impl Memory for host::Storage {
     type Tensor<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> =
         Source<D, Chip, Element>;
 }
 
-/// Weight tree memory of host memory: each leaf is a shared, kernel-laid-out [`HostLeaf`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Staged;
-
-impl Memory for Staged {
+/// A tree in host memory: each leaf is a shared, kernel-laid-out [`HostLeaf`].
+impl Memory for host::Dram {
     type Tensor<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> =
         HostLeaf<D, Chip, Element>;
 }
@@ -58,16 +53,19 @@ impl Image {
 }
 
 /// The host bytes of one leaf for the chips `Chip`, which every clone shares.
-pub(crate) struct HostLeaf<D: MaterializableScalar, Chip: M, Element: M> {
+pub struct HostLeaf<D: MaterializableScalar, Chip: M, Element: M> {
     layers: Vec<Image>,
     tie: Option<u64>,
     leaf: PhantomData<fn() -> (D, Chip, Element)>,
 }
 
-impl<D: MaterializableScalar, Chip: M, Element: M> HostLeaf<D, Chip, Element> {
-    /// The leaf of these [`layer`]s, outermost first, tied to the others of `tie`.
+impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> HostLeaf<D, Chip, Element> {
+    /// The leaf of these layers, outermost first, tied to the others of `tie`.
     pub(crate) fn new(layers: Vec<Image>, tie: Option<u64>) -> Self {
-        assert_eq!(layers.len(), depth::<Element>().unwrap_or(1));
+        assert_eq!(
+            layers.len(),
+            Source::<D, Chip, Element>::depth().unwrap_or(1)
+        );
         Self {
             layers,
             tie,
@@ -94,13 +92,4 @@ impl<D: MaterializableScalar, Chip: M, Element: M> Clone for HostLeaf<D, Chip, E
             leaf: PhantomData,
         }
     }
-}
-
-/// Weight tree memory of a partial update: each leaf is an optional validated [`Source`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Delta;
-
-impl Memory for Delta {
-    type Tensor<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> =
-        Option<Source<D, Chip, Element>>;
 }

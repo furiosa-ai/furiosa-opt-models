@@ -11,12 +11,12 @@
 //!
 //! Inside the crate, this module also loads weight trees from a checkpoint:
 //!
-//! - [`Load`] parses a [`View`] of a checkpoint into a tree of [`Stored`], or one of tensors alone
-//!   into an update of [`Delta`], without a device. It checks names, dtypes and shapes and copies no
+//! - [`Load`] parses a [`View`] of a checkpoint into a tree in [`host::Storage`], or one of tensors
+//!   alone into an update, whose tree lacks the leaves they leave out, without a device. It checks names, dtypes and shapes and copies no
 //!   weight bytes: a leaf holds a [`Reader`] of them.
 //! - Of the values, a parse reads the scales of one element and compares a stored copy of a tied
 //!   weight. Every other refusal of a value, such as a scale that is not finite, is the transfer's.
-//! - [`tree`] moves trees between `Stored`, [`Staged`], `Dram` and `&Dram`. It converts,
+//! - [`tree`] moves trees between `host::Storage`, [`host::Dram`], `Dram` and `&Dram`. It converts,
 //!   quantizes, splits and packs a leaf when it moves it, so a load onto a device holds the host
 //!   copies of one layer of one leaf at a time.
 
@@ -32,7 +32,6 @@ pub(crate) mod tree;
 pub(crate) use furiosa_opt_kernels::tensor::memory::Transfer;
 pub(crate) use furiosa_opt_kernels::tensor::quantization::Quantization;
 pub(crate) use loader::{Loader, Reader};
-pub(crate) use tree::{Delta, Staged, Stored};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -481,22 +480,6 @@ impl Children {
         }
         node.ok_or_else(|| Error::missing(self.missing))
     }
-}
-
-/// Parses `source` strictly into `T`, copying no weight bytes and using no device.
-#[cfg(test)]
-pub(crate) fn load<T: Load>(source: View<'_>) -> Result<T, Error> {
-    Loader::new(source).strict(T::load)
-}
-
-/// Parses `source` strictly under prefix `scope` into `T`.
-pub(crate) fn load_at<T: Load>(source: View<'_>, scope: &str) -> Result<T, Error> {
-    Loader::new(source).field("", scope, |l| l.strict(T::load))
-}
-
-/// Parses the tensors of `updates`, a part of a checkpoint, under prefix `scope` into `T`.
-pub(crate) fn load_delta_at<T: Load>(updates: View<'_>, scope: &str) -> Result<T, Error> {
-    Loader::delta(updates).field("", scope, |l| l.strict(T::load))
 }
 
 #[cfg(test)]

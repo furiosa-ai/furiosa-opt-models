@@ -1,14 +1,12 @@
 //! Four-chip text encoding with an HBM-resident layer prefix and streamed tail layers.
 
 use super::{occupied, replicate};
-use crate::Error;
-use crate::checkpoint::Staged;
 use crate::checkpoint::config::diffusion::minimax_h3::TextEncoder;
 use crate::checkpoint::tree::{
-    borrow, download, load_device, overwrite, overwrite_host, replace, replace_host, share_host,
-    upload,
+    borrow, download, load_device, overwrite, replace, replace_host, share_host, upload,
 };
 use crate::models::forward;
+use crate::{Error, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::Chips, geometry::DEFAULT_MAX_TEXT, text,
 };
@@ -17,12 +15,10 @@ use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
-pub(crate) use parameters::{Delta, Parameters};
 use text::request::Prepared as HostPrompt;
 use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens, diagonal_mask};
 
 mod budget;
-mod parameters;
 
 /// Text encoder owning an HBM prefix of layers and host copies of the remaining streamed layers.
 pub(crate) struct Encoder {
@@ -30,14 +26,14 @@ pub(crate) struct Encoder {
     rotation: Arc<RotationTable>,
     mask: Arc<DiagonalMask>,
     resident: Vec<text::Layer<Dram>>,
-    streamed: Vec<text::Layer<Staged>>,
+    streamed: Vec<text::Layer<host::Dram>>,
 }
 
 impl Encoder {
     /// Primes encoder entries and uploads the layer prefix that fits beside a request of `request`
     /// bytes a chip and the larger of an encoding and another component's `stage` bytes.
     pub(crate) fn place(
-        weights: Parameters,
+        weights: text::Body<host::Dram>,
         device: &mut Device,
         request: usize,
         stage: usize,
@@ -55,10 +51,9 @@ impl Encoder {
             load_device(&replicate(low), device)?,
             load_device(&replicate(high), device)?,
         );
-        let host = weights.0;
-        let embedding = upload::<text::Embedding>(&host.embed_tokens, device)?;
-        drop(host.embed_tokens);
-        let mut layers = Vec::from(host.layers);
+        let embedding = upload::<text::Embedding>(&weights.embed_tokens, device)?;
+        drop(weights.embed_tokens);
+        let mut layers = Vec::from(weights.layers);
         let layer = budget::footprint::<text::Layer>(&layers[0], device);
         let prompt = [
             HostPrompt::IMAGE_BYTES * Chips::SIZE,
@@ -117,7 +112,11 @@ impl Encoder {
         Ok(rows.into_buffer().alias(..bytes)?)
     }
 
-    pub(crate) fn replace(&self, delta: &Delta, device: &mut Device) -> Result<Self, Error> {
+    pub(crate) fn replace(
+        &self,
+        delta: &text::Body<host::Storage>,
+        device: &mut Device,
+    ) -> Result<Self, Error> {
         let embedding = replace::<text::Embedding>(&self.embedding, &delta.embed_tokens, device)?;
         let resident = self
             .resident
@@ -142,33 +141,37 @@ impl Encoder {
         })
     }
 
-    pub(crate) fn overwrite(&mut self, delta: &Delta, device: &mut Device) -> Result<(), Error> {
+    pub(crate) fn overwrite(
+        &mut self,
+        delta: &text::Body<host::Storage>,
+        device: &mut Device,
+    ) -> Result<(), Error> {
         overwrite::<text::Embedding>(&mut self.embedding, &delta.embed_tokens, device)?;
         for (at, layer) in self.resident.iter_mut().enumerate() {
             overwrite::<text::Layer>(layer, &delta.layers[at], device)?;
         }
         let resident = self.resident.len();
         for (offset, layer) in self.streamed.iter_mut().enumerate() {
-            overwrite_host::<text::Layer>(layer, &delta.layers[resident + offset])?;
+            *layer = replace_host::<text::Layer>(layer, &delta.layers[resident + offset])?;
         }
         Ok(())
     }
 
     /// Downloads the resident layers and shares the streamed ones, which host memory still holds.
-    pub(crate) fn to_host(&self, device: &mut Device) -> Result<Parameters, Error> {
+    pub(crate) fn to_host(&self, device: &mut Device) -> Result<text::Body<host::Dram>, Error> {
         let embedding = download::<text::Embedding>(&self.embedding, device)?;
         let mut layers = Vec::with_capacity(text::LAYERS);
         for layer in &self.resident {
             layers.push(download::<text::Layer>(layer, device)?);
         }
         layers.extend(self.streamed.iter().map(share_host::<text::Layer>));
-        Ok(Parameters(Backbone {
+        Ok(Backbone {
             embed_tokens: embedding,
             layers: layers
                 .try_into()
                 .ok()
                 .expect("resident and streamed layers make up the encoder"),
-        }))
+        })
     }
 
     fn upload_streamed(&self, device: &mut Device, at: usize) -> Result<text::Layer<Dram>, Error> {

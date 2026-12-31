@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::memory::Build;
 
-use super::tree::next_tie;
 use super::{Children, Load, View};
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, TensorView, host};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What a parse returns in place of a tensor's values once it checked the header: a read of them
 /// that a transfer runs, which owns a handle to the stored bytes and no copy.
@@ -76,10 +76,18 @@ struct Cursor {
 }
 
 #[derive(Default)]
-struct Ties {
+pub(super) struct Ties {
     targets: Vec<String>,
     /// The tie of each leaf under a target, by its name.
     shared: BTreeMap<String, u64>,
+}
+
+impl Ties {
+    /// A tie no other leaf has, for the leaves that share one weight.
+    pub(super) fn next() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 struct Strict {
@@ -119,13 +127,19 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// A partial-delta loader at the root of `source`, where absent leaves resolve to `None`
-    /// while unread keys remain strictly rejected.
+    /// A partial-delta loader at the root of `source`, where absent leaves hold no layer while
+    /// unread keys remain strictly rejected.
     pub(crate) fn delta(source: View<'a>) -> Self {
         Self {
             optional: true,
             ..Self::new(source)
         }
+    }
+
+    /// Parses all of the source under the prefix `scope` into `T`, copying no weight bytes and using
+    /// no device.
+    pub(crate) fn load_at<T: Load>(mut self, scope: &str) -> Result<T, Error> {
+        self.field("", scope, |l| l.strict(T::load))
     }
 
     pub(crate) fn source(&self) -> View<'a> {
@@ -589,7 +603,7 @@ impl<'a> Loader<'a> {
         }
         let mut targets = self.ties.targets.iter();
         let target = targets.any(|target| Self::under(&name, target));
-        target.then(|| *self.ties.shared.entry(name).or_insert_with(next_tie))
+        target.then(|| *self.ties.shared.entry(name).or_insert_with(Ties::next))
     }
 
     fn below<R>(&mut self, visit: impl FnOnce(&mut Self) -> R) -> R {

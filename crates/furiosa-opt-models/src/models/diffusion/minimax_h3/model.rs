@@ -5,7 +5,7 @@ use super::components::Components;
 use super::packing::{
     AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS, layout,
 };
-use super::parameters::{Delta, HostParameters};
+use super::parameters::Trees;
 use super::request::{Prompt, Request};
 use super::{AudioRows, VideoRows, audio, denoiser, video};
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
@@ -31,10 +31,10 @@ pub(crate) struct Placed {
 
 impl Weights for Placed {
     type Opening = Inputs;
-    type Staged = HostParameters;
+    type Staged = Trees<host::Dram>;
 
-    fn stage(checkpoint: &Checkpoint, inputs: &Inputs) -> Result<HostParameters, Error> {
-        HostParameters::read(checkpoint.view(), inputs)
+    fn stage(checkpoint: &Checkpoint, inputs: &Inputs) -> Result<Trees<host::Dram>, Error> {
+        Trees::read(checkpoint.view(), inputs)?.stage()
     }
 
     fn load(checkpoint: &Checkpoint, inputs: &Inputs, device: &mut Device) -> Result<Self, Error> {
@@ -43,32 +43,36 @@ impl Weights for Placed {
         Components::place(host, inputs.rope_theta, device).map(Self::new)
     }
 
-    fn upload(host: &HostParameters, inputs: &Inputs, device: &mut Device) -> Result<Self, Error> {
+    fn upload(
+        host: &Trees<host::Dram>,
+        inputs: &Inputs,
+        device: &mut Device,
+    ) -> Result<Self, Error> {
         Self::check(device)?;
         Components::place(host.clone(), inputs.rope_theta, device).map(Self::new)
     }
 
-    fn download(&self, device: &mut Device) -> Result<HostParameters, Error> {
+    fn download(&self, device: &mut Device) -> Result<Trees<host::Dram>, Error> {
         self.components.to_host(device)
     }
 }
 
 impl Update for Placed {
-    type Delta = Delta;
+    type Delta = Trees<host::Storage>;
 
-    fn delta(updates: View<'_>, inputs: &Inputs) -> Result<Delta, Error> {
-        Delta::read(updates, inputs)
+    fn delta(updates: View<'_>, inputs: &Inputs) -> Result<Self::Delta, Error> {
+        Trees::update(updates, inputs)
     }
 
-    fn restage(host: &HostParameters, delta: &Delta) -> Result<HostParameters, Error> {
+    fn restage(host: &Trees<host::Dram>, delta: &Self::Delta) -> Result<Trees<host::Dram>, Error> {
         host.replace(delta)
     }
 
-    fn replace(&self, delta: &Delta, device: &mut Device) -> Result<Self, Error> {
+    fn replace(&self, delta: &Self::Delta, device: &mut Device) -> Result<Self, Error> {
         self.components.replace(delta, device).map(Self::new)
     }
 
-    fn overwrite(&mut self, delta: &Delta, device: &mut Device) -> Result<(), Error> {
+    fn overwrite(&mut self, delta: &Self::Delta, device: &mut Device) -> Result<(), Error> {
         self.components.overwrite(delta, device)
     }
 }

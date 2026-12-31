@@ -244,7 +244,7 @@ mod tests {
     use super::*;
     use crate::checkpoint::load::quantization::fp8::load_joined;
     use crate::checkpoint::tree::{HostLeaf, Source, download, load, stage};
-    use crate::checkpoint::{Checkpoint, Stored, View, load_at};
+    use crate::checkpoint::{Checkpoint, Loader, View};
     use crate::tensor::{Dtype, host};
     use furiosa_opt_kernels::tensor::Chip;
     use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
@@ -400,7 +400,7 @@ mod tests {
         })
     }
 
-    fn bytes<D: MaterializableScalar, S: M>(tensor: &HostLeaf<D, Chip, S>) -> Vec<u8> {
+    fn bytes<D: MaterializableScalar, S: M + 'static>(tensor: &HostLeaf<D, Chip, S>) -> Vec<u8> {
         let layers = tensor.layers().iter();
         layers
             .flat_map(|image| image.with_chips(Chip::SIZE, |image| image.to_vec()))
@@ -409,7 +409,7 @@ mod tests {
 
     /// What HBM holds once `projection` is loaded, read back.
     fn held<In: AxisName, Out: AxisName>(
-        projection: &Projection<In, Out, Stored>,
+        projection: &Projection<In, Out, host::Storage>,
         device: &mut Device,
     ) -> Held {
         let resident = load::<Projection<In, Out>>(projection, device).unwrap();
@@ -428,7 +428,9 @@ mod tests {
     ) -> Held {
         let name = format!("model.layers.0.{name}");
         held(
-            &load_at::<Projection<In, Out, Stored>>(source, &name).unwrap(),
+            &Loader::new(source)
+                .load_at::<Projection<In, Out, host::Storage>>(&name)
+                .unwrap(),
             device,
         )
     }
@@ -455,7 +457,8 @@ mod tests {
                 })
                 .collect::<Result<BTreeMap<_, _>, Error>>()?;
             let source = View::from_tensors(&stored).quantized(Some(Quantization::Fp8Tensor))?;
-            let projection = load_at::<Projection<Hidden, Pairs, Stored>>(source, "k_proj")
+            let projection = Loader::new(source)
+                .load_at::<Projection<Hidden, Pairs, host::Storage>>("k_proj")
                 .expect("a load reads no value");
             stage::<Projection<Hidden, Pairs>>(&projection)
         };

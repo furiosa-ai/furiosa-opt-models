@@ -1,8 +1,8 @@
 //! Where a kernel weight tree lies, and its moves between memories.
 //!
-//! - A tree in [`Stored`] keeps validated [`Source`] recipes, which hold no weight bytes; one in
-//!   [`Delta`] keeps those of a partial update, `None` for each leaf it lacks.
-//! - A tree in [`Staged`] keeps shared, kernel-laid-out host bytes, one image of each layer that every
+//! - A tree in [`host::Storage`](crate::host::Storage) keeps validated [`Source`] recipes, which hold no weight bytes; that of
+//!   a partial update lacks the layers of the leaves it leaves out.
+//! - A tree in [`host::Dram`](crate::host::Dram) keeps shared, kernel-laid-out host bytes, one image of each layer that every
 //!   chip replicates ([`HostLeaf`]).
 //! - A leaf of a stack is one tensor whose outermost axis is
 //!   [`Depth`](furiosa_opt_kernels::tensor::memory::Depth); a [`Source`] and a [`HostLeaf`] hold its
@@ -16,11 +16,11 @@ mod memory;
 mod motion;
 mod source;
 
+pub(crate) use memory::HostLeaf;
 #[cfg(test)]
 pub(crate) use memory::Image;
-pub(crate) use memory::{Delta, HostLeaf, Staged, Stored};
 pub(crate) use motion::{
-    borrow, download, load, load_device, overwrite, overwrite_host, replace, replace_host,
-    share_host, stage, upload,
+    borrow, download, load, load_device, overwrite, replace, replace_host, share_host, stage,
+    upload,
 };
-pub(crate) use source::{Leaf, Source, depth, layer, next_tie};
+pub(crate) use source::{Leaf, Source};
