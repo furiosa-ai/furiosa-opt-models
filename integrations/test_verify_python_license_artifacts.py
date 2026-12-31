@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from scripts.verify_python_license_artifacts import verify_artifacts
+from scripts.check_python_artifacts import verify_license_artifacts
 
 pytestmark = pytest.mark.cpu
 
@@ -84,7 +84,7 @@ def test_matching_report_and_notices_archive_pass(tmp_path: Path) -> None:
         embedded_bundle_path="licenses/example-package/1.0.0/third_party/LICENSE",
     )
 
-    verify_artifacts(tmp_path, PROFILE, SCOPE)
+    verify_license_artifacts(tmp_path, PROFILE, SCOPE)
 
 
 def test_report_and_manifest_package_inventories_must_match(tmp_path: Path) -> None:
@@ -94,7 +94,7 @@ def test_report_and_manifest_package_inventories_must_match(tmp_path: Path) -> N
     )
 
     with pytest.raises(SystemExit, match="package inventory is incomplete"):
-        verify_artifacts(tmp_path, PROFILE, SCOPE)
+        verify_license_artifacts(tmp_path, PROFILE, SCOPE)
 
 
 def test_bundled_license_paths_cannot_escape_package_directory(tmp_path: Path) -> None:
@@ -104,18 +104,18 @@ def test_bundled_license_paths_cannot_escape_package_directory(tmp_path: Path) -
     )
 
     with pytest.raises(SystemExit, match="unsafe bundled license path"):
-        verify_artifacts(tmp_path, PROFILE, SCOPE)
+        verify_license_artifacts(tmp_path, PROFILE, SCOPE)
 
 
 def test_license_file_checksum_must_match_manifest(tmp_path: Path) -> None:
     write_artifacts(tmp_path, license_sha256="0" * 64)
 
     with pytest.raises(SystemExit, match="license checksum mismatch"):
-        verify_artifacts(tmp_path, PROFILE, SCOPE)
+        verify_license_artifacts(tmp_path, PROFILE, SCOPE)
 
 
 def test_archive_cannot_contain_unreferenced_members(tmp_path: Path) -> None:
     write_artifacts(tmp_path, extra_member=True)
 
     with pytest.raises(SystemExit, match="missing or unreferenced members"):
-        verify_artifacts(tmp_path, PROFILE, SCOPE)
+        verify_license_artifacts(tmp_path, PROFILE, SCOPE)

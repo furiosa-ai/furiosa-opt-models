@@ -45,4 +45,4 @@ runs:
         LICENSE_PROFILE: ${{ inputs.license-profile }}
         SCOPE: ${{ inputs.scope }}
         UV_TORCH_BACKEND: cpu
-      run: bash "$GITHUB_ACTION_PATH/run.sh"
+      run: bash "$GITHUB_ACTION_PATH/run-python-suite.sh"
