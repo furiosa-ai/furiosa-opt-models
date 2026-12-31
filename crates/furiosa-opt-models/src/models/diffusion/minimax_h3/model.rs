@@ -9,9 +9,8 @@ use super::parameters::Trees;
 use super::request::{Prompt, Request};
 use super::{AudioRows, VideoRows, audio, denoiser, video};
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
-use crate::checkpoint::{Checkpoint, View};
 use crate::models::diffusion::{Input, Latent, Output, Step};
-use crate::models::{Update, Weights};
+use crate::models::{Erased, UpdateOps, WeightOps, typed};
 use crate::tensor::{alias, dtype};
 use crate::{Dtype, Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -29,54 +28,6 @@ pub(crate) struct Placed {
     state: Mutex<State>,
 }
 
-impl Weights for Placed {
-    type Opening = Inputs;
-    type Staged = Trees<host::Dram>;
-
-    fn stage(checkpoint: &Checkpoint, inputs: &Inputs) -> Result<Trees<host::Dram>, Error> {
-        Trees::read(checkpoint.view(), inputs)?.stage()
-    }
-
-    fn load(checkpoint: &Checkpoint, inputs: &Inputs, device: &mut Device) -> Result<Self, Error> {
-        Self::check(device)?;
-        let host = Self::stage(checkpoint, inputs)?;
-        Components::place(host, inputs.rope_theta, device).map(Self::new)
-    }
-
-    fn upload(
-        host: &Trees<host::Dram>,
-        inputs: &Inputs,
-        device: &mut Device,
-    ) -> Result<Self, Error> {
-        Self::check(device)?;
-        Components::place(host.clone(), inputs.rope_theta, device).map(Self::new)
-    }
-
-    fn download(&self, device: &mut Device) -> Result<Trees<host::Dram>, Error> {
-        self.components.to_host(device)
-    }
-}
-
-impl Update for Placed {
-    type Delta = Trees<host::Storage>;
-
-    fn delta(updates: View<'_>, inputs: &Inputs) -> Result<Self::Delta, Error> {
-        Trees::update(updates, inputs)
-    }
-
-    fn restage(host: &Trees<host::Dram>, delta: &Self::Delta) -> Result<Trees<host::Dram>, Error> {
-        host.replace(delta)
-    }
-
-    fn replace(&self, delta: &Self::Delta, device: &mut Device) -> Result<Self, Error> {
-        self.components.replace(delta, device).map(Self::new)
-    }
-
-    fn overwrite(&mut self, delta: &Self::Delta, device: &mut Device) -> Result<(), Error> {
-        self.components.overwrite(delta, device)
-    }
-}
-
 impl Placed {
     /// The size, as the hub spells it.
     pub(crate) const SIZE: &'static str = "FL2VA";
@@ -85,11 +36,61 @@ impl Placed {
 
     pub(crate) const DEPTH: usize = DEPTH;
 
+    /// How the pipeline's weights move, read by [`Inputs`]: [`Trees`] in host memory, this on a device.
+    pub(crate) const OPS: &'static WeightOps = &WeightOps {
+        stage: |checkpoint, inputs| {
+            let staged = Trees::read(checkpoint.view(), typed(inputs))?.stage()?;
+            Ok(Box::new(staged))
+        },
+        load: |checkpoint, inputs, device| {
+            Self::check(device)?;
+            let inputs: &Inputs = typed(inputs);
+            let host = Trees::read(checkpoint.view(), inputs)?.stage()?;
+            Self::place(host, inputs, device)
+        },
+        upload: |host, inputs, device| {
+            Self::check(device)?;
+            let host: &Trees<host::Dram> = typed(host);
+            Self::place(host.clone(), typed(inputs), device)
+        },
+        download: |placed, device| {
+            let placed: &Self = typed(placed);
+            Ok(Box::new(placed.components.to_host(device)?))
+        },
+        update: Some(UpdateOps {
+            delta: |updates, inputs| Ok(Box::new(Trees::update(updates, typed(inputs))?)),
+            restage: |host, delta| {
+                let host: &Trees<host::Dram> = typed(host);
+                Ok(Box::new(host.replace(typed(delta))?))
+            },
+            replace: |placed, delta, device| {
+                let placed: &Self = typed(placed);
+                let components = placed.components.replace(typed(delta), device)?;
+                Ok(Box::new(Self::new(components)))
+            },
+            overwrite: |placed, delta, device| {
+                let Some(placed) = placed.downcast_mut::<Self>() else {
+                    unreachable!("a model's weights keep their type")
+                };
+                placed.components.overwrite(typed(delta), device)
+            },
+        }),
+    };
+
     fn new(components: Components) -> Self {
         Self {
             components,
             state: Mutex::new(State::new()),
         }
+    }
+
+    fn place(
+        host: Trees<host::Dram>,
+        inputs: &Inputs,
+        device: &mut Device,
+    ) -> Result<Erased, Error> {
+        let components = Components::place(host, inputs.rope_theta, device)?;
+        Ok(Box::new(Self::new(components)))
     }
 
     /// Refuses a device that does not hold the pipeline's chips whole.

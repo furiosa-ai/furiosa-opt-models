@@ -6,8 +6,7 @@ use super::{Call, Calls};
 use crate::Error;
 use crate::models::decoder::metadata::{Metadata, Packed, Plan};
 use crate::models::decoder::{Kind, Limits, cache};
-use crate::models::{Parameters, Scoped, submit, viewed};
-use crate::registry::erased::Model;
+use crate::models::{WeightOps, submit, typed, viewed};
 use crate::tensor::{Dtype, Tensor, alias};
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Layers};
 use furiosa_opt_kernels::models::decoder::rows::{self, KEYS, Reads};
@@ -266,7 +265,6 @@ impl Calls {
             chips: Chip::SIZE,
             kv_cache: Dtype::Bf16,
             adapter: None,
-            constants: |_| Ok(Arc::new(())),
             limits: |_| {
                 let bytes = Blocks::<KvHeads, Head>::BLOCK_BYTES;
                 limits::<FullWindows, SLIDING, FULL>(WINDOW, [bytes; 2])
@@ -287,22 +285,15 @@ impl Calls {
                 }
                 packed.launches(launches)
             },
-            open: |checkpoint, scope, quantization| {
-                Box::new(Model {
-                    parameters: Parameters::<Scheduled<ForCausalLM>>::new(
-                        checkpoint,
-                        Scoped::new(scope, quantization),
-                    ),
-                    forward: |kernel: &Scheduled<ForCausalLM>, device: &mut _, call: Call<'_>| {
-                        serve(kernel, device, call, rotation, |rows, mut views| {
-                            let mut longest =
-                                || alias(&viewed(&mut views)?, ..).map_err(Error::from);
-                            Ok(Input {
-                                rows,
-                                longest: [longest()?, longest()?],
-                            })
-                        })
-                    },
+            ops: const { &WeightOps::tree::<Scheduled<ForCausalLM>, ()>() },
+            forward: |weights, device, call| {
+                let (kernel, _) = typed::<(Scheduled<ForCausalLM>, Arc<()>)>(weights);
+                serve(kernel, device, call, rotation, |rows, mut views| {
+                    let mut longest = || alias(&viewed(&mut views)?, ..).map_err(Error::from);
+                    Ok(Input {
+                        rows,
+                        longest: [longest()?, longest()?],
+                    })
                 })
             },
         }
@@ -319,7 +310,6 @@ impl Calls {
             chips: Chip::SIZE,
             kv_cache: Dtype::Bf16,
             adapter: None,
-            constants: |_| Ok(Arc::new(())),
             limits: |_| {
                 let bytes = [
                     Blocks::<sliding::Heads, sliding::Head>::BLOCK_BYTES,
@@ -349,37 +339,29 @@ impl Calls {
                 }
                 packed.launches(launches)
             },
-            open: |checkpoint, scope, quantization| {
-                Box::new(Model {
-                    parameters: Parameters::<Scheduled<Gemma4ForCausalLM>>::new(
-                        checkpoint,
-                        Scoped::new(scope, quantization),
-                    ),
-                    forward: |kernel: &Scheduled<Gemma4ForCausalLM>,
-                              device: &mut _,
-                              call: Call<'_>| {
-                        serve(
-                            kernel,
-                            device,
-                            call,
-                            |views| {
-                                Ok(Rotations {
-                                    sliding: rotation(views)?,
-                                    full: rotation(views)?,
-                                })
-                            },
-                            |rows, mut views| {
-                                Ok(Input {
-                                    rows,
-                                    longest: (
-                                        alias(&viewed(&mut views)?, ..)?,
-                                        alias(&viewed(&mut views)?, ..)?,
-                                    ),
-                                })
-                            },
-                        )
+            ops: const { &WeightOps::tree::<Scheduled<Gemma4ForCausalLM>, ()>() },
+            forward: |weights, device, call| {
+                let (kernel, _) = typed::<(Scheduled<Gemma4ForCausalLM>, Arc<()>)>(weights);
+                serve(
+                    kernel,
+                    device,
+                    call,
+                    |views| {
+                        Ok(Rotations {
+                            sliding: rotation(views)?,
+                            full: rotation(views)?,
+                        })
                     },
-                })
+                    |rows, mut views| {
+                        Ok(Input {
+                            rows,
+                            longest: (
+                                alias(&viewed(&mut views)?, ..)?,
+                                alias(&viewed(&mut views)?, ..)?,
+                            ),
+                        })
+                    },
+                )
             },
         }
     }

@@ -20,13 +20,11 @@ use super::cache::Cache;
 use super::metadata::{Metadata, Packed};
 use super::{Kind, Limits};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Quantization};
-use crate::models::viewed;
-use crate::registry::erased::{Arguments, Erased};
+use crate::checkpoint::Checkpoint;
+use crate::models::{WeightOps, viewed};
 use crate::tensor::{Dtype, Rows, Tensor, copy_buffers, host};
 use furiosa_opt_std::prelude::*;
 use std::any::Any;
-use std::sync::Arc;
 
 /// What the calls of one decoder return and may hold, and the functions of its type that run them.
 #[derive(Debug)]
@@ -42,17 +40,11 @@ pub(crate) struct Calls {
     pub(super) adapter: Option<fn(&Checkpoint) -> Result<Adapter<host::Storage>, Error>>,
     /// The metadata of a call's launches in the order they run, batch-invariant or not.
     pub(super) pack: fn(&Packed<'_>, bool) -> Result<Metadata<host::Dram>, Error>,
-    /// Places what every launch reads alike.
-    pub(super) constants: fn(&mut Device) -> Result<Constants, Error>,
-    /// The decoder of a checkpoint's parameters under a prefix, none of them read yet.
-    pub(super) open: fn(Checkpoint, &'static str, Option<Quantization>) -> Root,
+    /// How its weights move, read by a prefix and a quantization.
+    pub(super) ops: &'static WeightOps,
+    /// Runs a call on its loaded weights and returns once the device accepted its launches.
+    pub(super) forward: fn(&dyn Any, &mut Device, Call<'_>) -> Result<Tensor, Error>,
 }
-
-/// A decoder whose type is erased, as a root holds it.
-pub(crate) type Root = Box<dyn Erased<Call<'static>, Tensor>>;
-
-/// The attention masks of a decoder's launches, whose type only its own calls name.
-pub(super) type Constants = Arc<dyn Any + Send + Sync>;
 
 /// What one launch reads and writes beside the decoder's parameters.
 pub(crate) struct Call<'a> {
@@ -60,11 +52,6 @@ pub(crate) struct Call<'a> {
     pub(super) tokens: Vec<HbmBuffer>,
     pub(super) metadata: &'a Metadata,
     pub(super) caches: Vec<&'a mut Cache>,
-    pub(super) constants: &'a Constants,
-}
-
-impl Arguments for Call<'static> {
-    type Of<'a> = Call<'a>;
 }
 
 impl<'a> Call<'a> {

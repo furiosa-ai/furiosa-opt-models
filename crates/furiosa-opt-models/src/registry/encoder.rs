@@ -4,30 +4,29 @@
 use super::Candidate;
 use crate::checkpoint::config::PREFIX;
 use crate::checkpoint::config::encoder::gemma4_unified as config;
-use crate::models::encoder::{Calls, Clip, Image, Media, Options};
+use crate::models::encoder::{AudioCalls, Options, VisionCalls};
 use furiosa_opt_kernels::Scheduled;
 use furiosa_opt_kernels::models::vision_language::gemma4_unified;
+use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::memory::Dram;
+use furiosa_opt_std::prelude::M;
 
 /// Every encoder of images.
-pub(crate) static VISION_ENCODERS: &[Candidate<Options, Calls<Image>>] =
-    &[gemma4(Calls::<Image>::vision::<
-        Scheduled<gemma4_unified::Encoder<Dram>>,
-    >())];
+pub(crate) static VISION_ENCODERS: &[Candidate<Options, VisionCalls>] = &[Candidate {
+    architecture: "Gemma4UnifiedForConditionalGeneration",
+    size: "12B",
+    chips: Chip::SIZE,
+    scope: PREFIX,
+    check: |source, _| config::check(source),
+    calls: VisionCalls::new::<Scheduled<gemma4_unified::Encoder<Dram>>>(),
+}];
 
 /// Every encoder of audio.
-pub(crate) static AUDIO_ENCODERS: &[Candidate<Options, Calls<Clip>>] = &[gemma4(
-    Calls::<Clip>::audio::<gemma4_unified::Encoder<Dram>>(),
-)];
-
-/// One path of the Gemma 4 encoder, which runs by `calls`.
-const fn gemma4<Input: Media>(calls: Calls<Input>) -> Candidate<Options, Calls<Input>> {
-    Candidate {
-        architecture: "Gemma4UnifiedForConditionalGeneration",
-        size: "12B",
-        chips: calls.chips,
-        scope: PREFIX,
-        check: |source, _| config::check(source),
-        calls,
-    }
-}
+pub(crate) static AUDIO_ENCODERS: &[Candidate<Options, AudioCalls>] = &[Candidate {
+    architecture: "Gemma4UnifiedForConditionalGeneration",
+    size: "12B",
+    chips: Chip::SIZE,
+    scope: PREFIX,
+    check: |source, _| config::check(source),
+    calls: AudioCalls::new::<gemma4_unified::Encoder<Dram>>(),
+}];

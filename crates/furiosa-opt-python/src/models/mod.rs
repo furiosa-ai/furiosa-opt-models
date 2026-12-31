@@ -402,7 +402,7 @@ impl<S: Sync, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
     }
 }
 
-impl<K: Send + Sync>
+impl<K: Clone + Send + Sync>
     ModelMemory<
         models::Model<K, models::host::Storage>,
         models::Model<K, models::host::Dram>,

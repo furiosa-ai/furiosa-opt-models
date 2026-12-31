@@ -9,8 +9,8 @@
 //!   opens roots through the registry contains the kernels of every listed model.
 //! - A [`Model`] is a root of any kind: it moves between memories and takes updates of its weights,
 //!   and each kind adds `new` and the calls it serves.
-//! - [`Parameters`] are a root's [`Weights`], wherever they lie; they move between memories and refuse
-//!   writes to shared or torn ones. [`Options`] is what every root takes when it opens.
+//! - [`Parameters`] are a root's weights in one memory, their type erased: the [`WeightOps`] of the
+//!   model move them between memories, and they refuse writes to shared or torn ones. [`Options`] is what every root takes when it opens.
 //! - [`Metadata`] is what a call reads beside its input: a root packs it on the host without the
 //!   device, so a framework prepares a call while the one before it runs.
 
@@ -20,20 +20,19 @@ pub mod encoder;
 mod metadata;
 mod model;
 mod parameters;
-mod updates;
 
 pub use metadata::Metadata;
 pub(crate) use metadata::viewed;
 pub use model::Model;
-pub(crate) use parameters::{Parameters, Scoped, Update, Weights};
-pub use updates::HostTensors;
+pub use parameters::HostTensors;
+#[cfg(test)]
+use parameters::SHARED;
+pub(crate) use parameters::{Constants, Erased, Parameters, UpdateOps, WeightOps, typed};
 
 use crate::Error;
 use furiosa_opt_kernels::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend, device, launch};
 use furiosa_opt_std::runtime::DeviceOutput;
-use model::Moves;
-use parameters::SHARED;
 
 // --8<-- [start:entry]
 /// Runs a module on the topology it declares, on the arguments its launch passes.

@@ -5,8 +5,7 @@ use super::{Call, Calls};
 use crate::Error;
 use crate::models::decoder::metadata::{Metadata, Packed, Plan, Request};
 use crate::models::decoder::{Kind, Limits, cache};
-use crate::models::{Parameters, Scoped, submit, viewed};
-use crate::registry::erased::Model;
+use crate::models::{WeightOps, submit, typed, viewed};
 use crate::tensor::{Dtype, Tensor, alias};
 use furiosa_opt_kernels::models::decoder::mistral::Head;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
@@ -19,6 +18,7 @@ use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_kernels::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
+use std::any::Any;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
@@ -186,25 +186,14 @@ impl Calls {
                 let works = Work::split(requests, tiling).into_iter();
                 packed.launches(works.map(|work| work.stage(packed, tiling)).collect())
             },
-            constants: |_| Ok(Arc::new(())),
-            open: |checkpoint, scope, quantization| {
-                Box::new(Model {
-                    parameters: Parameters::<Scheduled<ForCausalLM>>::new(
-                        checkpoint,
-                        Scoped::new(scope, quantization),
-                    ),
-                    forward,
-                })
-            },
+            ops: const { &WeightOps::tree::<Scheduled<ForCausalLM>, ()>() },
+            forward,
         }
     }
 }
 
-fn forward(
-    kernel: &Scheduled<ForCausalLM>,
-    device: &mut Device,
-    mut call: Call<'_>,
-) -> Result<Tensor, Error> {
+fn forward(weights: &dyn Any, device: &mut Device, mut call: Call<'_>) -> Result<Tensor, Error> {
+    let (kernel, _) = typed::<(Scheduled<ForCausalLM>, Arc<()>)>(weights);
     let [cache] = call.caches();
     let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
     call.run(device, |device, tokens, mut views| {

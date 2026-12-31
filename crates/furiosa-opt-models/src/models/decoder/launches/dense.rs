@@ -1,12 +1,11 @@
 //! Decoders that run a call as one launch over one view of every layer's cache blocks.
 
-use super::{Call, Calls, Constants};
+use super::{Call, Calls};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::adapters::{self, Adapter, SLOTS};
 use crate::models::decoder::{AdapterLimits, Kind, Limits, cache};
-use crate::models::{Parameters, Scoped, Update, submit, viewed};
-use crate::registry::erased::Model;
+use crate::models::{Constants, WeightOps, submit, typed, viewed};
 use crate::tensor::{Dtype, Rows, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
 use furiosa_opt_kernels::modules::attention::key_value;
@@ -68,7 +67,10 @@ impl Calls {
     /// writes `O`.
     pub(crate) const fn dense<M, O, const C: Config, const N: usize>() -> Self
     where
-        Scheduled<M>: Update<Opening = Scoped> + DeviceSend + Send + Sync + 'static,
+        Scheduled<M>: Transfer<In<Dram> = Scheduled<M>> + DeviceSend + Send + Sync + 'static,
+        <Scheduled<M> as Transfer>::In<host::Storage>: Load + 'static,
+        <Scheduled<M> as Transfer>::In<host::Dram>: Send + Sync + 'static,
+        Masks<decoder::Windows<C>>: Send + Sync + 'static,
         O: Kept,
         [decoder::Layer<()>; N]: DeviceSend,
         for<'i, 'a, 's, 'b> Scheduled<M>:
@@ -82,18 +84,11 @@ impl Calls {
             limits: limits::<C, N, 0>,
             adapter: None,
             pack: |packed, batch_invariant| packed.finish::<C>(batch_invariant),
-            constants: masks::<C>,
-            open: |checkpoint, scope, quantization| {
-                Box::new(Model {
-                    parameters: Parameters::<Scheduled<M>>::new(
-                        checkpoint,
-                        Scoped::new(scope, quantization),
-                    ),
-                    forward: |decoder: &_, device: &mut _, call: Call<'_>| {
-                        run::<Scheduled<M>, O, _, C, N>(decoder, device, call, |_| {
-                            Default::default()
-                        })
-                    },
+            ops: const { &WeightOps::tree::<Scheduled<M>, Masks<decoder::Windows<C>>>() },
+            forward: |weights, device, call| {
+                let (decoder, masks) = typed::<Placed<Scheduled<M>, C>>(weights);
+                run::<Scheduled<M>, O, _, C, N>(decoder, masks, device, call, |_| {
+                    Default::default()
                 })
             },
         }
@@ -104,7 +99,10 @@ impl Calls {
     /// weights.
     pub(crate) const fn adapted<M, O, const C: Config, const N: usize>() -> Self
     where
-        Scheduled<M>: Update<Opening = Scoped> + DeviceSend + Send + Sync + 'static,
+        Scheduled<M>: Transfer<In<Dram> = Scheduled<M>> + DeviceSend + Send + Sync + 'static,
+        <Scheduled<M> as Transfer>::In<host::Storage>: Load + 'static,
+        <Scheduled<M> as Transfer>::In<host::Dram>: Send + Sync + 'static,
+        Masks<decoder::Windows<C>>: Send + Sync + 'static,
         Sequential<M>: DeviceSend,
         O: Kept,
         [decoder::Layer<()>; N]: DeviceSend,
@@ -127,40 +125,33 @@ impl Calls {
                 }
                 packed.finish::<C>(batch_invariant)
             },
-            open: |checkpoint, scope, quantization| {
-                Box::new(Model {
-                    parameters: Parameters::<Scheduled<M>>::new(
-                        checkpoint,
-                        Scoped::new(scope, quantization),
-                    ),
-                    forward: |decoder: &Scheduled<M>, device: &mut _, call: Call<'_>| {
-                        let bound = &call.metadata.layout().adapters;
-                        let Some(held) = adapters::held::<decoder::Adapter<C, N, Dram>>(bound)?
-                        else {
-                            return run::<Scheduled<M>, O, _, C, N>(decoder, device, call, |_| {
-                                Default::default()
-                            });
-                        };
-                        // The slots' selections, one for each rank width, follow every other array.
-                        let views = call.metadata.views()?;
-                        let others = views.len() - 2 * SLOTS;
-                        let mut views = views.into_iter().skip(others);
-                        let selections = (
-                            adapters::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
-                            adapters::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
-                        );
-                        let slot = |at| -> decoder::Layer<Held<'_, C>> {
-                            let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
-                            (Default::default(), states)
-                        };
-                        run::<Sequential<M>, O, _, C, N>(
-                            Sequential::of(&decoder.0),
-                            device,
-                            call,
-                            slot,
-                        )
-                    },
-                })
+            forward: |weights, device, call| {
+                let (decoder, masks) = typed::<Placed<Scheduled<M>, C>>(weights);
+                let bound = &call.metadata.layout().adapters;
+                let Some(held) = adapters::held::<decoder::Adapter<C, N, Dram>>(bound)? else {
+                    return run::<Scheduled<M>, O, _, C, N>(decoder, masks, device, call, |_| {
+                        Default::default()
+                    });
+                };
+                // The slots' selections, one for each rank width, follow every other array.
+                let views = call.metadata.views()?;
+                let others = views.len() - 2 * SLOTS;
+                let mut views = views.into_iter().skip(others);
+                let selections = (
+                    adapters::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
+                    adapters::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
+                );
+                let slot = |at| -> decoder::Layer<Held<'_, C>> {
+                    let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
+                    (Default::default(), states)
+                };
+                run::<Sequential<M>, O, _, C, N>(
+                    Sequential::of(&decoder.0),
+                    masks,
+                    device,
+                    call,
+                    slot,
+                )
             },
             ..Self::dense::<M, O, C, N>()
         }
@@ -171,6 +162,7 @@ impl Calls {
 /// once the device accepted the launch.
 fn run<D, O, L, const C: Config, const N: usize>(
     decoder: &D,
+    masks: &Masks<decoder::Windows<C>>,
     device: &mut Device,
     mut call: Call<'_>,
     slot: impl FnMut(usize) -> L,
@@ -183,7 +175,7 @@ where
 {
     let mut views = call.metadata.views()?.into_iter().skip(1);
     let count = alias(&viewed(&mut views)?, ..)?;
-    let operands = operands::<C>(&mut views, call.constants)?;
+    let operands = operands::<C>(&mut views, masks)?;
     let mut input: decoder::Input<'_, C> =
         LanguageInput::new(alias(&call.tokens[0], ..)?, count, &operands);
     let [cache] = call.caches();
@@ -196,20 +188,24 @@ where
     places.1.rows(call.metadata.layout().kept)
 }
 
-/// Places the attention masks of launches over dimensions `C`, waiting on this thread for the copy.
-fn masks<const C: Config>(device: &mut Device) -> Result<Constants, Error> {
-    Ok(Arc::new(block_on(Masks::<decoder::Windows<C>>::new(
-        device,
-    ))?))
+/// A decoder on a device beside the attention masks of its launches over dimensions `C`.
+type Placed<D, const C: Config> = (D, Arc<Masks<decoder::Windows<C>>>);
+
+/// Waits on this thread for the copy of the masks.
+impl<W: AxisName> Constants for Masks<W>
+where
+    Self: Send + Sync + 'static,
+{
+    fn place(device: &mut Device) -> Result<Self, Error> {
+        Ok(block_on(Self::new(device))?)
+    }
 }
 
 /// The launch operands that the first of `views` hold, in the order `Packed::finish` packs them.
 fn operands<const C: Config>(
     views: &mut impl Iterator<Item = HbmBuffer>,
-    constants: &Constants,
+    masks: &Masks<decoder::Windows<C>>,
 ) -> Result<decoder::Operands<C>, Error> {
-    let masks = (constants.downcast_ref::<Masks<decoder::Windows<C>>>())
-        .unwrap_or_else(|| unreachable!("a root holds the masks of its own decoder"));
     let mut next = || viewed(views).map_err(io::Error::other);
     Ok(key_value::Operands {
         batch: key_value::Batch {

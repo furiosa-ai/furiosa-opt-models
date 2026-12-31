@@ -25,6 +25,7 @@ pub(crate) use rows::Rows;
 pub(crate) use transfer::{Running, block_on, copy_buffers};
 pub use transfer::{ToDevice, ToHost, copy, to_device, to_host};
 
+use std::any::Any;
 use std::fmt;
 use std::io;
 use std::ops::{Range, RangeBounds};
@@ -35,7 +36,7 @@ use furiosa_opt_std::prelude::{
 };
 use furiosa_opt_std::runtime::Prepared;
 
-use crate::Error;
+use crate::{Checkpoint, Error};
 use sealed::Backing;
 
 /// A stored tensor's values, borrowed with their dtype and shape.
@@ -102,9 +103,10 @@ impl fmt::Debug for StorageBuffer {
 mod sealed {
     use std::fmt;
 
-    /// What holds a tensor's bytes in a memory.
+    /// What holds a tensor's bytes, and a root's weights, in a memory.
     pub trait Backing {
         type Buffer: fmt::Debug + Send + Sync;
+        type Weights: Send + Sync;
 
         /// Another owner of the same bytes.
         fn share(buffer: &Self::Buffer) -> Self::Buffer;
@@ -113,6 +115,7 @@ mod sealed {
 
 impl Backing for host::Storage {
     type Buffer = StorageBuffer;
+    type Weights = Checkpoint;
 
     fn share(buffer: &StorageBuffer) -> StorageBuffer {
         buffer.clone()
@@ -122,6 +125,7 @@ impl Backing for host::Storage {
 /// Page-locked where the system provides it.
 impl Backing for host::Dram {
     type Buffer = Arc<HostBuffer>;
+    type Weights = Box<dyn Any + Send + Sync>;
 
     fn share(buffer: &Arc<HostBuffer>) -> Arc<HostBuffer> {
         Arc::clone(buffer)
@@ -135,6 +139,15 @@ pub struct DeviceBuffer {
     /// The mappings of the chips and of the elements each holds, shared so that enums of tensors
     /// stay small.
     mapping: Arc<(Mapping, Mapping)>,
+}
+
+/// The weights of a root on a device, their type erased.
+pub struct DeviceWeights {
+    pub(crate) weights: Box<dyn Any + Send + Sync>,
+    /// Held by every root whose weights alias these.
+    pub(crate) ownership: Arc<()>,
+    /// Whether a failed write may have torn them.
+    pub(crate) poisoned: bool,
 }
 
 impl DeviceBuffer {
@@ -185,6 +198,7 @@ fn lead(element: &Mapping, rows: usize) -> Mapping {
 
 impl Backing for device::Dram {
     type Buffer = DeviceBuffer;
+    type Weights = DeviceWeights;
 
     fn share(buffer: &DeviceBuffer) -> DeviceBuffer {
         DeviceBuffer {

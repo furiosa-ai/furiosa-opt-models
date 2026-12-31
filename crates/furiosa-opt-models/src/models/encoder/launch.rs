@@ -3,58 +3,43 @@
 use super::metadata::{self, Batch, Metadata};
 use super::{Clip, Image, rows};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Transfer, tree};
-use crate::models::{Parameters, Scoped, Update, submit, viewed};
-use crate::registry::erased::{Arguments, Erased, Model};
+use crate::checkpoint::{Load, Transfer, tree};
+use crate::models::{WeightOps, submit, typed, viewed};
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::modules::multimodal;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
-use std::fmt;
+use std::any::Any;
 use std::marker::PhantomData;
 use std::ops::Range;
+use std::sync::Arc;
 
-/// Media of one modality: what a call embeds, and what it reads beside them.
-pub trait Media: Arguments + Sized {
-    /// What packs the metadata of a call on the host alone, or nothing for calls that read none.
-    type Pack: Copy + fmt::Debug + Send + Sync + 'static;
-}
-
-impl Media for Image {
-    type Pack = fn(&[Image]) -> Result<Metadata<host::Dram>, Error>;
-}
-
-impl Arguments for Image {
-    type Of<'a> = (&'a [Image], &'a Metadata);
-}
-
-impl Media for Clip {
-    type Pack = ();
-}
-
-impl Arguments for Clip {
-    type Of<'a> = &'a [Clip];
-}
-
-/// What the calls of one encoder of `Input` media take and return, and the functions of its type
-/// that run them.
+/// What the calls of one vision encoder take and return, and the functions of its type that run them.
 #[derive(Debug)]
-pub(crate) struct Calls<Input: Media> {
-    /// Chips a launch runs on.
-    pub(crate) chips: usize,
+pub(crate) struct VisionCalls {
     /// Values of an input row.
     pub(super) input: usize,
     /// Values of an output row.
     pub(super) output: usize,
-    pub(super) pack: Input::Pack,
-    /// The encoder of a checkpoint's parameters under a prefix, none of them read yet.
-    pub(super) open: fn(Checkpoint, &'static str) -> Root<Input>,
+    /// How its weights move, read by a prefix and a quantization.
+    pub(super) ops: &'static WeightOps,
+    /// Packs the metadata of a call on the host alone.
+    pub(super) pack: fn(&[Image]) -> Result<Metadata<host::Dram>, Error>,
+    /// The rows of each input of a call on its loaded weights.
+    pub(super) forward:
+        fn(&dyn Any, &mut Device, &[Image], &Metadata) -> Result<Vec<Tensor>, Error>,
 }
 
-/// An encoder whose type is erased, as a root holds it: a call returns the rows of each input.
-pub(super) type Root<Input> = Box<dyn Erased<Input, Vec<Tensor>>>;
+/// [`VisionCalls`] of one audio encoder, whose calls read no metadata.
+#[derive(Debug)]
+pub(crate) struct AudioCalls {
+    pub(super) input: usize,
+    pub(super) output: usize,
+    pub(super) ops: &'static WeightOps,
+    pub(super) forward: fn(&dyn Any, &mut Device, &[Clip]) -> Result<Vec<Tensor>, Error>,
+}
 
 type LaunchTensor<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
@@ -77,79 +62,53 @@ type AudioInput<'x, 's, E, R> = (
     &'s mut <E as multimodal::Audio>::AudioState,
 );
 
-/// Whether input rows hold values and the small launch, of at least one row, fits the large one.
-const fn launches_fit(width: usize, small: usize, large: usize) -> bool {
-    width > 0 && small > 0 && small <= large
-}
-
-impl Calls<Image> {
+impl VisionCalls {
     /// The calls of the vision path of `E`.
-    pub(crate) const fn vision<E>() -> Self
+    pub(crate) const fn new<E>() -> Self
     where
-        E: multimodal::Vision
-            + Transfer<In<Dram> = E>
-            + Update<Opening = Scoped>
-            + Send
-            + Sync
-            + 'static,
+        E: multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
+        E::In<host::Storage>: Load + 'static,
+        E::In<host::Dram>: Send + Sync + 'static,
         for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
         for<'a, 'x, 's> E::In<&'a Dram>: Module<VisionInput<'x, 's, E, E::SmallRows>, Output = ()>
             + Module<VisionInput<'x, 's, E, E::LargeRows>, Output = ()>,
     {
+        // Input rows hold values, and the small launch, of at least one row, fits the large one.
         const {
-            assert!(launches_fit(
-                E::Patch::SIZE,
-                E::SmallRows::SIZE,
-                E::LargeRows::SIZE
-            ))
+            assert!(E::Patch::SIZE > 0 && E::SmallRows::SIZE > 0);
+            assert!(E::SmallRows::SIZE <= E::LargeRows::SIZE);
         }
         Self {
-            chips: Chip::SIZE,
             input: E::Patch::SIZE,
             output: E::Text::SIZE,
+            ops: const { &WeightOps::tree::<E, ()>() },
             pack: metadata::images::<E>,
-            open: |checkpoint, scope| {
-                Box::new(Model {
-                    parameters: Parameters::<E>::new(checkpoint, Scoped::new(scope, None)),
-                    forward: embed_vision::<E>,
-                })
-            },
+            forward: embed_vision::<E>,
         }
     }
 }
 
-impl Calls<Clip> {
+impl AudioCalls {
     /// The calls of the audio path of `E`.
-    pub(crate) const fn audio<E>() -> Self
+    pub(crate) const fn new<E>() -> Self
     where
-        E: multimodal::Audio
-            + Transfer<In<Dram> = E>
-            + Update<Opening = Scoped>
-            + Send
-            + Sync
-            + 'static,
+        E: multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,
+        E::In<host::Storage>: Load + 'static,
+        E::In<host::Dram>: Send + Sync + 'static,
         for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
         for<'a, 'x, 's> E::In<&'a Dram>: Module<AudioInput<'x, 's, E, E::SmallRows>, Output = ()>
             + Module<AudioInput<'x, 's, E, E::LargeRows>, Output = ()>,
     {
+        // Input rows hold values, and the small launch, of at least one row, fits the large one.
         const {
-            assert!(launches_fit(
-                E::Samples::SIZE,
-                E::SmallRows::SIZE,
-                E::LargeRows::SIZE
-            ))
+            assert!(E::Samples::SIZE > 0 && E::SmallRows::SIZE > 0);
+            assert!(E::SmallRows::SIZE <= E::LargeRows::SIZE);
         }
         Self {
-            chips: Chip::SIZE,
             input: E::Samples::SIZE,
             output: E::Text::SIZE,
-            pack: (),
-            open: |checkpoint, scope| {
-                Box::new(Model {
-                    parameters: Parameters::<E>::new(checkpoint, Scoped::new(scope, None)),
-                    forward: embed_audio::<E>,
-                })
-            },
+            ops: const { &WeightOps::tree::<E, ()>() },
+            forward: embed_audio::<E>,
         }
     }
 }
@@ -165,16 +124,18 @@ fn runs<Input: M>(
 }
 
 fn embed_vision<E>(
-    encoder: &E,
+    weights: &dyn Any,
     device: &mut Device,
-    (images, metadata): (&[Image], &Metadata),
+    images: &[Image],
+    metadata: &Metadata,
 ) -> Result<Vec<Tensor>, Error>
 where
-    E: multimodal::Vision + Transfer<In<Dram> = E>,
+    E: multimodal::Vision + Transfer<In<Dram> = E> + 'static,
     for<'b> E::In<&'b Dram>: DeviceSend + Send + Sync,
     for<'b, 'x, 's> E::In<&'b Dram>: Module<VisionInput<'x, 's, E, E::SmallRows>, Output = ()>
         + Module<VisionInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
+    let (encoder, _) = typed::<(E, Arc<()>)>(weights);
     let layout = metadata.layout();
     let patches = (images.iter())
         .map(|image| rows::<Symbol<E::Patch>>(&image.patches))
@@ -200,13 +161,18 @@ where
     output.into_tensors()
 }
 
-fn embed_audio<E>(encoder: &E, device: &mut Device, clips: &[Clip]) -> Result<Vec<Tensor>, Error>
+fn embed_audio<E>(
+    weights: &dyn Any,
+    device: &mut Device,
+    clips: &[Clip],
+) -> Result<Vec<Tensor>, Error>
 where
-    E: multimodal::Audio + Transfer<In<Dram> = E>,
+    E: multimodal::Audio + Transfer<In<Dram> = E> + 'static,
     for<'b> E::In<&'b Dram>: DeviceSend + Send + Sync,
     for<'b, 'x, 's> E::In<&'b Dram>: Module<AudioInput<'x, 's, E, E::SmallRows>, Output = ()>
         + Module<AudioInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
+    let (encoder, _) = typed::<(E, Arc<()>)>(weights);
     let frames = (clips.iter())
         .map(|clip| rows::<Symbol<E::Samples>>(&clip.frames))
         .collect::<Result<Vec<_>, _>>()?;

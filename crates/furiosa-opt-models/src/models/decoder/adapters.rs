@@ -13,16 +13,13 @@
 use super::Metadata;
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, tree};
-use crate::models::{Parameters, Weights, viewed};
-use crate::tensor::{Dtype, Tensor, alias, device, host};
+use crate::models::{Parameters, WeightOps, viewed};
+use crate::tensor::{Dtype, Memory, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use serde_json::Value;
-use std::any::Any;
 use std::collections::BTreeMap;
-use std::fmt;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// Adapters one call runs at most: a policy, as each adds its update to every adapted projection of
@@ -205,145 +202,90 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
 /// The prefix of an adapter's layers in a PEFT checkpoint.
 const LAYERS: &str = "base_model.model.model.layers";
 
-/// An adapter's tree on a device, whose terms a load scales as the adapter's config says.
-struct Terms<T>(T);
-
-impl<T: Transfer<In<host::Storage>: Load>> Terms<T> {
-    /// The scaled layers `checkpoint` stores; every key PEFT saves outside them is refused.
-    fn stored(checkpoint: &Checkpoint) -> Result<T::In<host::Storage>, Error> {
-        let source = scaled(checkpoint)?;
-        Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, Load::load))
-    }
-}
-
-impl<T> Weights for Terms<T>
-where
-    T: Transfer<In<Dram> = T>,
-    T::In<host::Storage>: Load,
-    T::In<host::Dram>: Send + Sync + 'static,
-{
-    type Opening = ();
-    type Staged = T::In<host::Dram>;
-
-    fn stage(checkpoint: &Checkpoint, (): &()) -> Result<Self::Staged, Error> {
-        tree::stage::<T>(&Self::stored(checkpoint)?)
-    }
-
-    fn load(checkpoint: &Checkpoint, (): &(), device: &mut Device) -> Result<Self, Error> {
-        tree::load::<T>(&Self::stored(checkpoint)?, device).map(Self)
-    }
-
-    fn upload(staged: &Self::Staged, (): &(), device: &mut Device) -> Result<Self, Error> {
-        tree::upload::<T>(staged, device).map(Self)
-    }
-
-    fn download(&self, device: &mut Device) -> Result<Self::Staged, Error> {
-        tree::download::<T>(&self.0, device)
-    }
-}
-
-/// An adapter tree in whichever memory it is in, its type erased.
-trait ErasedAdapter: Send + Sync {
-    /// Reads a stored adapter without a device, or downloads a loaded one from `device`.
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Arc<dyn ErasedAdapter>, Error>;
-
-    fn to_device(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
-
-    /// The loaded tree.
-    fn tree(&self) -> Result<&(dyn Any + Send + Sync), Error>;
-}
-
-impl<T> ErasedAdapter for Parameters<Terms<T>>
-where
-    T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-    T::In<host::Storage>: Load,
-    T::In<host::Dram>: Send + Sync + 'static,
-{
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        Ok(Arc::new(Parameters::to_host(self, device)?))
-    }
-
-    fn to_device(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        Ok(Arc::new(Parameters::to_device(self, device)?))
-    }
-
-    fn tree(&self) -> Result<&(dyn Any + Send + Sync), Error> {
-        self.loaded()
-            .map(|terms| &terms.0 as &(dyn Any + Send + Sync))
-    }
+/// The scaled layers `checkpoint` stores; every key PEFT saves outside them is refused.
+fn stored<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
+    let source = scaled(checkpoint)?;
+    Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, Load::load))
 }
 
 /// A LoRA adapter in memory `X`, which requests of its model type run with once on a device.
-pub struct Adapter<X = device::Dram> {
-    backing: Arc<dyn ErasedAdapter>,
-    _memory: PhantomData<fn() -> X>,
+#[derive(Debug)]
+pub struct Adapter<X: Memory = device::Dram> {
+    parameters: Arc<Parameters<X>>,
 }
 
-impl<X> Clone for Adapter<X> {
+impl<X: Memory> Clone for Adapter<X> {
     fn clone(&self) -> Self {
         Self {
-            backing: Arc::clone(&self.backing),
-            _memory: PhantomData,
+            parameters: Arc::clone(&self.parameters),
         }
     }
 }
 
-impl<X> fmt::Debug for Adapter<X> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("Adapter")
-            .field(&self._memory)
-            .finish()
-    }
-}
-
-impl<X> PartialEq for Adapter<X> {
+impl<X: Memory> PartialEq for Adapter<X> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.backing, &other.backing)
+        Arc::ptr_eq(&self.parameters, &other.parameters)
     }
 }
 
-impl<X> Eq for Adapter<X> {}
+impl<X: Memory> Eq for Adapter<X> {}
+
+impl<X: Memory> From<Parameters<X>> for Adapter<X> {
+    fn from(parameters: Parameters<X>) -> Self {
+        Self {
+            parameters: Arc::new(parameters),
+        }
+    }
+}
+
+impl WeightOps {
+    /// Those of the adapter tree `T`, whose terms a load scales as the adapter's config says.
+    const fn adapter<T>() -> Self
+    where
+        T: Transfer<In<Dram> = T> + Send + Sync + 'static,
+        T::In<host::Storage>: Load + 'static,
+        T::In<host::Dram>: Send + Sync + 'static,
+    {
+        Self {
+            stage: |checkpoint, _| Ok(Box::new(tree::stage::<T>(&stored(checkpoint)?)?)),
+            load: |checkpoint, _, device| {
+                let loaded = tree::load::<T>(&stored(checkpoint)?, device)?;
+                Ok(Box::new((loaded, Arc::new(()))))
+            },
+            update: None,
+            ..Self::tree::<T, ()>()
+        }
+    }
+}
 
 impl Adapter<host::Storage> {
     /// The adapter tree `T` that `checkpoint` holds, once its LoRA config is one the terms serve.
     pub(super) fn stored<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
         T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-        T::In<host::Storage>: Load,
+        T::In<host::Storage>: Load + 'static,
         T::In<host::Dram>: Send + Sync + 'static,
     {
         let _ = LoraConfig::try_from(checkpoint)?;
-        Ok(Self {
-            backing: Arc::new(Parameters::<Terms<T>>::new(checkpoint.clone(), ())),
-            _memory: PhantomData,
-        })
+        let ops = const { &WeightOps::adapter::<T>() };
+        Ok(Parameters::new(checkpoint.clone(), (), ops).into())
     }
 
     /// Stage this adapter's terms from its checkpoint into host memory.
     pub fn to_host(&self) -> Result<Adapter<host::Dram>, Error> {
-        Ok(Adapter {
-            backing: self.backing.to_host(None)?,
-            _memory: PhantomData,
-        })
+        Ok(self.parameters.to_host()?.into())
     }
 
     /// Load this adapter's terms from its checkpoint into the memory of `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Adapter<device::Dram>, Error> {
-        Ok(Adapter {
-            backing: self.backing.to_device(device)?,
-            _memory: PhantomData,
-        })
+        Ok(self.parameters.to_device(device)?.into())
     }
 }
 
 impl Adapter<host::Dram> {
     /// Upload this adapter's host-staged terms into the memory of `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Adapter<device::Dram>, Error> {
-        Ok(Adapter {
-            backing: self.backing.to_device(device)?,
-            _memory: PhantomData,
-        })
+        Ok(self.parameters.to_device(device)?.into())
     }
 }
 
@@ -353,28 +295,23 @@ impl Adapter<device::Dram> {
     pub(super) fn new<T>(tree: T) -> Self
     where
         T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-        T::In<host::Storage>: Load,
+        T::In<host::Storage>: Load + 'static,
         T::In<host::Dram>: Send + Sync + 'static,
     {
-        Self {
-            backing: Arc::new(Parameters::placed(Terms(tree), ())),
-            _memory: PhantomData,
-        }
+        let ops = const { &WeightOps::adapter::<T>() };
+        Parameters::hold((tree, Arc::new(())), ops).into()
     }
 
     /// Download this adapter's terms into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Adapter<host::Dram>, Error> {
-        Ok(Adapter {
-            backing: self.backing.to_host(Some(device))?,
-            _memory: PhantomData,
-        })
+        Ok(self.parameters.to_host(device)?.into())
     }
 
     /// The tree of a decoder whose adapters are `A`s; refused as an adapter of another model.
     pub(super) fn of<A: 'static>(&self) -> Result<&A, Error> {
-        self.backing
-            .tree()?
-            .downcast_ref::<A>()
+        let placed = self.parameters.loaded()?.downcast_ref::<(A, Arc<()>)>();
+        placed
+            .map(|(tree, _)| tree)
             .ok_or_else(|| Error::invalid("an adapter was loaded for another model"))
     }
 }

@@ -1,16 +1,14 @@
 //! The registry: the implementations of each kind of model, by the architecture a checkpoint names.
 //!
 //! - A [`Candidate`] implements one architecture at one size: `check` refuses a checkpoint it does
-//!   not serve as the options ask, from its config and tensor names alone, and `calls` builds it
-//!   and runs it. Each kind of root has a table of its own.
+//!   not serve as the options ask, from its config and tensor names alone, and `calls` moves
+//!   its weights and runs it. Each kind of root has a table of its own.
 //! - [`select`] picks the one candidate of a table that serves a checkpoint. An architecture the
 //!   table does not list is `Unsupported`.
-//! - A root holds the model it opens as an [`erased`] one.
 
 mod decoder;
 mod diffusion;
 mod encoder;
-pub(crate) mod erased;
 
 pub(crate) use decoder::DECODERS;
 pub(crate) use diffusion::DIFFUSIONS;
