@@ -497,6 +497,8 @@ def _audit_opencv_components(distribution, allowed, licensing, archive_path, add
     expected_runtime_paths = set()
     for name, version, expression, binary_pattern, expected_sha256 in runtime_components:
         matched_binaries = [path for path in binaries if re.search(binary_pattern, path)]
+        if not matched_binaries:
+            continue
         expected_runtime_paths.update(matched_binaries)
         matched_evidence = _file_evidence(distribution, files, matched_binaries)
         fingerprint_matches = (
