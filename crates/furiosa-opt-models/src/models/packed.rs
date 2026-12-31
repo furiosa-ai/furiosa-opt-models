@@ -25,14 +25,6 @@ pub(crate) struct PackedArrays<X: Memory = device::Dram> {
     ranges: Arc<[Range<usize>]>,
 }
 
-impl<X: Memory> PackedArrays<X> {
-    /// Bytes the arrays span on each chip.
-    fn capacity(&self) -> usize {
-        let ends = self.ranges.iter().map(|range| range.end);
-        ends.max().unwrap_or(0).next_multiple_of(ALIGNMENT)
-    }
-}
-
 impl PackedArrays<host::Dram> {
     /// Packs `arrays`, each its values and the words its launch may read.
     pub(crate) fn pack(arrays: &[(Vec<i32>, usize)]) -> Result<Self, Error> {
@@ -50,6 +42,12 @@ impl PackedArrays<host::Dram> {
             values: Tensor::<host::Dram>::from_bytes(&bytes, vec![bytes.len()], Dtype::U8)?,
             ranges: ranges.into(),
         })
+    }
+
+    /// Bytes the arrays span on each chip, with the room of the last one's launch.
+    fn span(&self) -> usize {
+        let ends = self.ranges.iter().map(|range| range.end);
+        ends.max().unwrap_or(0).next_multiple_of(ALIGNMENT)
     }
 }
 
@@ -98,7 +96,7 @@ impl Place for PackedArrays<host::Dram> {
 
     fn empty(device: &Device, host: &Self) -> Result<PackedArrays, Error> {
         Ok(PackedArrays {
-            values: Tensor::<device::Dram>::empty(device, vec![host.capacity()], Dtype::U8)?,
+            values: Tensor::<device::Dram>::empty(device, vec![host.span()], Dtype::U8)?,
             ranges: Arc::clone(&host.ranges),
         })
     }
@@ -108,7 +106,7 @@ impl Place for PackedArrays<host::Dram> {
         device: &mut Device,
         placed: &mut PackedArrays,
     ) -> Result<Running<()>, prelude::Error> {
-        if placed.capacity() < self.capacity() {
+        if placed.values.buffer().size() < self.span() {
             return Err(prelude::Error::Invalid(
                 "the placed metadata has no room for the packed one",
             ));
@@ -210,6 +208,11 @@ mod tests {
             let mut reused = Place::empty(&device, &packed)?;
             let copy = packed.to_device(&mut device).output(&mut reused).submit();
             copy.await?;
+            // A smaller call leaves the memory's room to the larger one after it.
+            let small = PackedArrays::pack(&[(vec![5], 1)])?;
+            for call in [&small, &packed] {
+                call.to_device(&mut device).output(&mut reused).await?;
+            }
             for placed in [awaited, submitted, reused] {
                 let views = placed.unpack()?;
                 assert_eq!([4, 280, 16], [0, 1, 2].map(|at| views[at].size()));

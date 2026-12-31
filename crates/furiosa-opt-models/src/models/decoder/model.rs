@@ -160,7 +160,11 @@ impl<const K: Kind> Model<K, device::Dram> {
         match caches {
             [only] => run(&mut [only.borrow_mut()]),
             [first, second] => run(&mut [first.borrow_mut(), second.borrow_mut()]),
-            _ => unreachable!("a decoder lists one cache or two"),
+            more => {
+                let mut more: Vec<&mut Cache> =
+                    more.iter_mut().map(BorrowMut::borrow_mut).collect();
+                run(&mut more)
+            }
         }
     }
 }
