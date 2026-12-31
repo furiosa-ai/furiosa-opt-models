@@ -1,6 +1,6 @@
 use crate::Module;
-use crate::functional::attention::full;
 pub use crate::functional::attention::full::Joint;
+use crate::functional::linear::linear;
 use crate::modules::linear::Linear;
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
@@ -36,6 +36,6 @@ where
         device: &mut Device,
         input: &'x HbmTensor<bf16, Chips, m![R, In]>,
     ) -> Self::Output {
-        full::linear_joint(device, input, self.0.tensor())
+        linear(device, (input, self.0.tensor()))
     }
 }

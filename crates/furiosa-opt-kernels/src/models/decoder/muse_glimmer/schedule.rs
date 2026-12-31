@@ -19,6 +19,7 @@ use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::functional::attention::gqa::tile::{self, History};
 use crate::functional::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
+use crate::functional::linear::linear;
 use crate::functional::normalization::{self, Centered, rms_norm};
 use crate::functional::rotary::{Rotation, rotate};
 use crate::models::decoder::rows::{Reads, Together};
@@ -244,7 +245,7 @@ fn layer<Position, Windows: AxisName>(
     let down = &layer.mlp.down_proj;
     let landed = projection::land(device, &down.0);
     let rows = Quantized::new(&mut *device, live, &product);
-    let branch = projection::linear_staged(device, live, &down.0, landed, &rows);
+    let branch = linear(device, (live, &rows, &down.0, landed));
     (hidden, branch)
 }
 
@@ -284,7 +285,7 @@ fn through<I: AxisName, O: AxisName>(
     (projection, landed): (&Linear<I, O>, Landed<I, O>),
     rows: &Quantized<I, Batch>,
 ) -> Rows<O> {
-    let projected = projection::linear_staged(&mut *device, live, &projection.0, landed, rows);
+    let projected = linear(&mut *device, (live, rows, &projection.0, landed));
     projection::store(device, live, &projected)
 }
 

@@ -1,8 +1,7 @@
 //! Row contractions over checked contiguous prefixes or runtime intervals of a tiled gather.
 
-use super::{
-    Chunked, InDm, Load, Matrix, Offset, Passes, Register, Result, RowBlock, Store, Weight,
-};
+use super::{Bs, Chunked, InDm, Load, Offset, Passes, Register, Result, RowBlock, Store, Weight};
+use crate::functional::linear::Matrix;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
@@ -54,6 +53,79 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chip
 where
     W: Slab<I, O, R, Chips>,
 {
+    /// Every row of `rows`, block by block, into `output`.
+    pub(crate) fn whole<D, LE, RE, X, Y>(&self, device: &mut Device, rows: &X, output: &mut Y)
+    where
+        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        LE: M,
+        RE: M,
+        X: Load<I, O, R, Chips, Order = LE>,
+        Y: Store<D, I, O, R, Chips, Order = RE>,
+    {
+        for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
+            self.pass(
+                device,
+                rows,
+                pass,
+                |device: &mut Device, kept: &Result<D, I, O, R, Chips, RE>, block| {
+                    output.store(device, kept, (block, pass))
+                },
+            );
+        }
+    }
+
+    /// Weight pass `pass` over every block of `rows`, each block's result through `store`.
+    pub(super) fn pass<D, LE, RE, X>(
+        &self,
+        device: &mut Device,
+        rows: &X,
+        pass: usize,
+        mut store: impl FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
+    ) where
+        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        LE: M,
+        RE: M,
+        X: Load<I, O, R, Chips, Order = LE>,
+    {
+        let fill = |device: &mut Device, in_dm: &InDm<I, O, R, Chips, LE>| {
+            contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                in_dm.view(),
+            )
+        };
+        let blocks = <Bs<R> as M>::SIZE;
+        let mut first: InDm<I, O, R, Chips, LE> = DmTensor::new();
+        let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
+        // Two results, so that a block contracts while the block before it is stored.
+        let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+        let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+        // The first rows are written ahead of the weight, which the first contraction waits for
+        // anyway.
+        rows.to_dm(device, 0, &mut first);
+        if const { <Bs<R> as M>::SIZE > 1 } {
+            rows.to_dm(device, 1, &mut second);
+        }
+        let slab: Weight<I, O, R, Chips> = self.weight.slab(device, pass);
+        let offsets = self.bias.pass(device, pass);
+        // Block b contracts while block b + 1 fills and block b + 2 arrives.
+        for pair in 0..blocks / 2 {
+            let block = 2 * pair;
+            let register = fill(device, &first);
+            Bias::contract::<D, RE>(device, (&slab, &offsets), &register, &mut kept);
+            let next = fill(device, &second);
+            rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
+            store(device, &kept, block);
+            Bias::contract::<D, RE>(device, (&slab, &offsets), &next, &mut held);
+            rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
+            store(device, &held, block + 1);
+        }
+        if const { <Bs<R> as M>::SIZE % 2 == 1 } {
+            let register = fill(device, &first);
+            Bias::contract::<D, RE>(device, (&slab, &offsets), &register, &mut kept);
+            store(device, &kept, blocks - 1);
+        }
+    }
+
     /// Contract only a checked prefix, keeping the allocation's row geometry and coefficient
     /// layout. Fixed alternating buffers preserve the static contraction pipeline with a runtime
     /// block count; an empty prefix touches neither source nor destination.

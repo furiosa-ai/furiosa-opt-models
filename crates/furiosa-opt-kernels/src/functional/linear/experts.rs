@@ -5,7 +5,7 @@
 //!   the chips' rows add up to its owner's row.
 //! - A selected row projects through its expert's matrix in FP32 and rounds once to BF16.
 
-use crate::functional::linear::kernel;
+use crate::functional::linear::{Linear, linear};
 use crate::functional::normalization::{Chunk, FeatureSlices};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::layout::BroadcastClusters as Cluster;
@@ -81,8 +81,9 @@ fn locate<R: AxisName, K: AxisName, const N: usize, C: M>(
 
 /// `output[r][k] = weights[indices[r][k] - first] @ row(r, k)`; -0 for an index outside
 /// `first..first + N`.
-pub(crate) fn linear<
+impl<
     'x,
+    Row: Fn(usize, usize) -> HbmTensorView<'x, bf16, C, E>,
     I: AxisName,
     Out: AxisName,
     R: AxisName,
@@ -90,85 +91,95 @@ pub(crate) fn linear<
     E: M,
     const N: usize,
     C: M,
->(
-    device: &mut Device,
-    row: impl Fn(usize, usize) -> HbmTensorView<'x, bf16, C, E>,
-    indices: &Indices<R, K, C>,
-    weights: &[HbmTensor<bf16, C, m![Out, I]>; N],
-    first: &HbmTensor<i32, C, m![1 # 8]>,
-) -> Rows<R, K, Out, C> {
-    type Cs<W> = Symbol<Chunk<W>>;
-    const { assert!(N > 0 && K::SIZE > 0) };
-    let (index, mask) = locate::<_, _, N, _>(device, indices, first);
-    let mut output = Rows::<R, K, Out, C>::new();
-    let mut band: HbmTensor<bf16, C, m![Band, I]> = HbmTensor::new();
-    for r in 0..R::SIZE {
-        for k in 0..K::SIZE {
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    row(r, k),
-                    band.view_mut()
-                        .tile::<m![Band], 1, m![Band = 1 #{!} Band, I]>(0),
-                ),
-            );
-            let mut at: HbmTensor<i32, C, m![1]> = HbmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    index
-                        .view()
-                        .tile::<m![R], 1, m![R = 1 # R, K, 1 # 2]>(r)
-                        .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, 1 # 2]>(k),
-                    at.view_mut(),
-                ),
-            );
-            let expert = contramap::<i32, { Transport::Tdma }, (), _>(device, at.view()) as usize;
-            let mut sums: HbmTensor<f32, C, m![Band, Out]> = HbmTensor::new();
-            kernel::linear_sums(&mut *device, &band, &mut sums, &weights[expert]);
-            let mut first: HbmTensor<f32, C, m![Out]> = HbmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    sums.view().tile::<m![Band], 1, m![Band = 1 # Band, Out]>(0),
-                    first.view_mut(),
-                ),
-            );
-            let mut keep: HbmTensor<i32, C, m![1 # 2]> = HbmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    mask.view()
-                        .tile::<m![R], 1, m![R = 1 # R, K, 1 # 2]>(r)
-                        .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, 1 # 2]>(k),
-                    keep.view_mut(),
-                ),
-            );
-            let keep = contramap::<
-                DmTensor<i32, C, Cluster, m![256], m![1 # 8]>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(device, keep.view().pad::<m![1 # 8]>());
-            // SAFETY: every slice holds the mask; only the slice label changes.
-            let keep: DmTensor<i32, C, Cluster, FeatureSlices<Out>, m![1 # 8]> =
-                unsafe { keep.reshape() };
-            let keep = contramap::<
-                VrfTensor<i32, _, _, _, m![1 # 8]>,
-                { Transport::Direct(Tu::Sub) },
-                (),
-                _,
-            >(device, keep.view());
-            let first = contramap::<
-                DmTensor<f32, C, Cluster, FeatureSlices<Out>, m![Out % ({ Cs<Out> })]>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(device, &first);
-            // The mask keeps the sum or clears it between two sign flips, so a cleared row is
-            // -0 whatever the stand-in matrix made, Inf and NaN included.
-            let rounded: DmTensor<bf16, C, Cluster, FeatureSlices<Out>, m![Out % ({ Cs<Out> })]> =
-                zip_with(
+> Linear<Rows<R, K, Out, C>>
+    for (
+        &Indices<R, K, C>,
+        Row,
+        &[HbmTensor<bf16, C, m![Out, I]>; N],
+        &HbmTensor<i32, C, m![1 # 8]>,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Rows<R, K, Out, C> {
+        let (indices, row, weights, first) = self;
+        type Cs<W> = Symbol<Chunk<W>>;
+        const { assert!(N > 0 && K::SIZE > 0) };
+        let (index, mask) = locate::<_, _, N, _>(device, indices, first);
+        let mut output = Rows::<R, K, Out, C>::new();
+        let mut band: HbmTensor<bf16, C, m![Band, I]> = HbmTensor::new();
+        for r in 0..R::SIZE {
+            for k in 0..K::SIZE {
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        row(r, k),
+                        band.view_mut()
+                            .tile::<m![Band], 1, m![Band = 1 #{!} Band, I]>(0),
+                    ),
+                );
+                let mut at: HbmTensor<i32, C, m![1]> = HbmTensor::new();
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        index
+                            .view()
+                            .tile::<m![R], 1, m![R = 1 # R, K, 1 # 2]>(r)
+                            .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, 1 # 2]>(k),
+                        at.view_mut(),
+                    ),
+                );
+                let expert =
+                    contramap::<i32, { Transport::Tdma }, (), _>(device, at.view()) as usize;
+                let mut sums: HbmTensor<f32, C, m![Band, Out]> = HbmTensor::new();
+                linear(&mut *device, (&band, &mut sums, &weights[expert]));
+                let mut first: HbmTensor<f32, C, m![Out]> = HbmTensor::new();
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        sums.view().tile::<m![Band], 1, m![Band = 1 # Band, Out]>(0),
+                        first.view_mut(),
+                    ),
+                );
+                let mut keep: HbmTensor<i32, C, m![1 # 2]> = HbmTensor::new();
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        mask.view()
+                            .tile::<m![R], 1, m![R = 1 # R, K, 1 # 2]>(r)
+                            .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, 1 # 2]>(k),
+                        keep.view_mut(),
+                    ),
+                );
+                let keep = contramap::<
+                    DmTensor<i32, C, Cluster, m![256], m![1 # 8]>,
+                    { Transport::Tdma },
+                    (),
+                    _,
+                >(device, keep.view().pad::<m![1 # 8]>());
+                // SAFETY: every slice holds the mask; only the slice label changes.
+                let keep: DmTensor<i32, C, Cluster, FeatureSlices<Out>, m![1 # 8]> =
+                    unsafe { keep.reshape() };
+                let keep = contramap::<
+                    VrfTensor<i32, _, _, _, m![1 # 8]>,
+                    { Transport::Direct(Tu::Sub) },
+                    (),
+                    _,
+                >(device, keep.view());
+                let first = contramap::<
+                    DmTensor<f32, C, Cluster, FeatureSlices<Out>, m![Out % ({ Cs<Out> })]>,
+                    { Transport::Tdma },
+                    (),
+                    _,
+                >(device, &first);
+                // The mask keeps the sum or clears it between two sign flips, so a cleared row is
+                // -0 whatever the stand-in matrix made, Inf and NaN included.
+                let rounded: DmTensor<
+                    bf16,
+                    C,
+                    Cluster,
+                    FeatureSlices<Out>,
+                    m![Out % ({ Cs<Out> })],
+                > = zip_with(
                     device,
                     ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, keep| {
                         x.plain()
@@ -182,19 +193,20 @@ pub(crate) fn linear<
                     }),
                     (first.view(), &keep),
                 );
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    rounded.view(),
-                    output
-                        .view_mut()
-                        .tile::<m![R], 1, m![R = 1 #{!} R, K, Out]>(r)
-                        .tile::<m![K], 1, m![R = 1 #{!} R, K = 1 #{!} K, Out]>(k),
-                ),
-            );
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        rounded.view(),
+                        output
+                            .view_mut()
+                            .tile::<m![R], 1, m![R = 1 #{!} R, K, Out]>(r)
+                            .tile::<m![K], 1, m![R = 1 #{!} R, K = 1 #{!} K, Out]>(k),
+                    ),
+                );
+            }
         }
+        output
     }
-    output
 }
 
 #[cfg(test)]

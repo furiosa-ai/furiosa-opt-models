@@ -15,6 +15,7 @@ use furiosa_opt_std::prelude::*;
 use super::block::{FLOOR, GROUP, Group, RECIPROCAL};
 use crate::functional::activation::Swiglu;
 use crate::functional::linear::owners::{self, Copies, Halves};
+use crate::functional::linear::{Linear, linear};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, VRF};
 use crate::primitives::order::{Packets, Turned};
@@ -352,16 +353,17 @@ impl<I: AxisName, O: AxisName, R: AxisName> Swiglu
 }
 
 /// Each live row projected as it would be alone.
-pub(crate) fn linear<I: AxisName, O: AxisName, R: AxisName>(
-    device: &mut Device,
-    live: Live<(), R>,
-    weight: &Weight<I, O>,
-    rows: &Rows<R, I>,
-) -> Rows<R, O> {
-    let rows = Quantized::new(&mut *device, live, rows);
-    let landed = land(&mut *device, weight);
-    let projected = linear_staged(&mut *device, live, weight, landed, &rows);
-    store(device, live, &projected)
+impl<I: AxisName, O: AxisName, R: AxisName> Linear<Rows<R, O>>
+    for (Live<(), R>, &Rows<R, I>, &Weight<I, O>)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Rows<R, O> {
+        let (live, rows, weight) = self;
+        let rows = Quantized::new(&mut *device, live, rows);
+        let landed = land(&mut *device, weight);
+        let projected = linear(&mut *device, (live, &rows, weight, landed));
+        store(device, live, &projected)
+    }
 }
 
 /// Tile `tile` of `rows` in the registers of the slices that project it.
@@ -487,34 +489,38 @@ pub(crate) fn land<I: AxisName, O: AxisName>(
 }
 
 /// The live rows through `weight`, whose first slab has landed.
-#[inline]
-pub(crate) fn linear_staged<I: AxisName, O: AxisName, R: AxisName>(
-    device: &mut Device,
-    live: Live<(), R>,
-    weight: &Weight<I, O>,
-    Landed {
-        scales,
-        slab: mut next,
-    }: Landed<I, O>,
-    rows: &Quantized<I, R>,
-) -> Projected<I, O, R> {
-    let mut output = DmTensor::new();
-    let mut run = |device: &mut Device, weight: &Sliced<f8e4m3, _, _, _>, slab: usize| {
-        let scale = hold(device, &scales, slab);
-        for tile in 0..live.count::<Eight>() {
-            let (lanes, activation) = fill(device, rows, tile);
-            let into = place(&mut output, (tile, slab));
-            multiply(device, (weight, &scale), (&lanes, &activation), into);
+impl<I: AxisName, O: AxisName, R: AxisName> Linear<Projected<I, O, R>>
+    for (Live<(), R>, &Quantized<I, R>, &Weight<I, O>, Landed<I, O>)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Projected<I, O, R> {
+        let (
+            live,
+            rows,
+            weight,
+            Landed {
+                scales,
+                slab: mut next,
+            },
+        ) = self;
+        let mut output = DmTensor::new();
+        let mut run = |device: &mut Device, weight: &Sliced<f8e4m3, _, _, _>, slab: usize| {
+            let scale = hold(device, &scales, slab);
+            for tile in 0..live.count::<Eight>() {
+                let (lanes, activation) = fill(device, rows, tile);
+                let into = place(&mut output, (tile, slab));
+                multiply(device, (weight, &scale), (&lanes, &activation), into);
+            }
+        };
+        #[unroll]
+        for slab in 1..<Slabs<I, O> as M>::SIZE {
+            let held = next;
+            next = weight.land(device, slab);
+            run(device, &held, slab - 1);
         }
-    };
-    #[unroll]
-    for slab in 1..<Slabs<I, O> as M>::SIZE {
-        let held = next;
-        next = weight.land(device, slab);
-        run(device, &held, slab - 1);
+        run(device, &next, const { <Slabs<I, O> as M>::SIZE - 1 });
+        output
     }
-    run(device, &next, const { <Slabs<I, O> as M>::SIZE - 1 });
-    output
 }
 
 /// Projected rows as a launch holds them, eight live rows a transfer.

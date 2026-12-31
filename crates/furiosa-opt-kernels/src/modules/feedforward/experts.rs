@@ -1,7 +1,8 @@
 //! The expert matrices of a routed feed-forward, evaluated at the router's indices.
 
 use crate::Module;
-use crate::functional::linear::experts::{Indices, Rows, linear};
+use crate::functional::linear::experts::{Indices, Rows};
+use crate::functional::linear::linear;
 use crate::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 
@@ -27,10 +28,12 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
     ) -> Self::Output {
         linear(
             device,
-            |r, _| input.view().tile::<m![R], 1, m![R = 1 # R, I]>(r),
-            indices,
-            &self.weights,
-            &self.first,
+            (
+                indices,
+                |r, _| input.view().tile::<m![R], 1, m![R = 1 # R, I]>(r),
+                &self.weights,
+                &self.first,
+            ),
         )
     }
 }
@@ -47,15 +50,17 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
     ) -> Self::Output {
         linear(
             device,
-            |r, k| {
-                input
-                    .view()
-                    .tile::<m![R], 1, m![R = 1 # R, K, I]>(r)
-                    .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, I]>(k)
-            },
-            indices,
-            &self.weights,
-            &self.first,
+            (
+                indices,
+                |r, k| {
+                    input
+                        .view()
+                        .tile::<m![R], 1, m![R = 1 # R, K, I]>(r)
+                        .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, I]>(k)
+                },
+                &self.weights,
+                &self.first,
+            ),
         )
     }
 }

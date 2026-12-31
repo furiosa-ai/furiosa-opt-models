@@ -11,6 +11,7 @@
 //!   FP32 sums add before the output scale, once, as for one row.
 
 use crate::Module;
+use crate::functional::linear::Linear;
 use crate::functional::linear::decode::Coded;
 use crate::functional::linear::decode::Height;
 use crate::functional::linear::kernel::Contraction;
@@ -299,29 +300,29 @@ pub(crate) fn quantize_rows<I: AxisName, O: AxisName, R: AxisName>(
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-pub(crate) fn linear<
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    A,
-    const Q: quantization::Quantization,
->(
-    device: &mut Device,
-    live: Live<(), R>,
-    input: &Rows<R, I>,
-    weight: &Scaled<
-        HbmTensor<f4e2m1, Chip, m![O, I]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
-        Q,
-        (TensorScale, A),
-    >,
-) -> Rows<R, O>
+impl<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization>
+    Linear<Rows<R, O>>
+    for (
+        Live<(), R>,
+        &Rows<R, I>,
+        &Scaled<
+            HbmTensor<f4e2m1, Chip, m![O, I]>,
+            HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+            Q,
+            (TensorScale, A),
+        >,
+    )
 where
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
-    let staged = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input);
-    let projected = weight.project(device, live, staged);
-    contramap::<Rows<R, O>, { Transport::Tdma }, (), _>(device, &projected)
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Rows<R, O> {
+        let (live, input, weight) = self;
+        let staged =
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input);
+        let projected = weight.project(device, live, staged);
+        contramap::<Rows<R, O>, { Transport::Tdma }, (), _>(device, &projected)
+    }
 }
 
 /// `value` in every slice's vector registers: written in one slice a cluster, then copied by the

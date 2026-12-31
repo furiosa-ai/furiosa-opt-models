@@ -17,6 +17,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::rows::broadcast;
+use crate::functional::linear::Linear;
 use crate::functional::linear::kernel::Contraction;
 use crate::functional::linear::owners::{self, Copies, Halves};
 use crate::functional::quantization::nvfp4::{Group, Quantization};
@@ -502,14 +503,16 @@ fn place<'o, I: AxisName, O: AxisName, R: AxisName, Runs: M + Count, Own: M>(
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-pub(crate) fn linear<I: AxisName, O: AxisName, R: AxisName, const Q: quantization::Quantization>(
-    device: &mut Device,
-    weight: &Weight<I, O, Q, InputScales>,
-    (live, rows): (Live<(), R>, &Rows<R, I>),
-) -> Rows<R, O> {
-    let staged = stage(&mut *device, live, rows);
-    let staged = quantize::<Eight, _, _, _, _>(&mut *device, live, &weight.extra.1, &staged);
-    let landed = weight.land(&mut *device);
-    let projected = weight.project(&mut *device, live, landed, &staged);
-    store(device, live, &projected)
+impl<I: AxisName, O: AxisName, R: AxisName, const Q: quantization::Quantization> Linear<Rows<R, O>>
+    for ((Live<(), R>, &Rows<R, I>), &Weight<I, O, Q, InputScales>)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Rows<R, O> {
+        let ((live, rows), weight) = self;
+        let staged = stage(&mut *device, live, rows);
+        let staged = quantize::<Eight, _, _, _, _>(&mut *device, live, &weight.extra.1, &staged);
+        let landed = weight.land(&mut *device);
+        let projected = weight.project(&mut *device, live, landed, &staged);
+        store(device, live, &projected)
+    }
 }

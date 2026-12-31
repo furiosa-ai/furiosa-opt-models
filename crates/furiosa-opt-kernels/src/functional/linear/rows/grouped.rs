@@ -96,67 +96,68 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     }
 }
 
-/// `rows` projected by the packed `weight`, block by block, into the rows of `output`.
-pub(crate) fn linear<I, O, R, Chips, Out, SourceOrder, SinkOrder, S, T>(
-    device: &mut Device,
-    weight: &Packed<'_, I, O, Chips>,
-    rows: &S,
-    output: &mut T,
-) where
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
-    SourceOrder: M,
-    SinkOrder: M,
-    S: Load<I, O, R, Chips, Order = SourceOrder>,
-    T: Store<Out, I, O, R, Chips, Order = SinkOrder>,
-{
-    let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, SourceOrder>| {
-        contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            landed.view(),
-        )
-    };
-    let last = <Bs<R> as M>::SIZE - 1;
-    for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-        let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-        let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-        rows.to_dm(device, 0, &mut first);
-        let slab = weight.slab(device, pass);
-        if const { <Bs<R> as M>::SIZE > 1 } {
-            rows.to_dm(device, 1, &mut second);
-        }
-        let contract = |device: &mut Device,
-                        register: &Register<I, O, R, Chips>,
-                        kept: &mut Result<Out, I, O, R, Chips, SinkOrder>| {
-            <() as Offset<I, O, R, Chips>>::contract(device, (&slab, &()), register, kept)
+impl<I: AxisName, O: AxisName, Chips: M> Packed<'_, I, O, Chips> {
+    /// `rows` projected by the packed `weight`, block by block, into the rows of `output`.
+    #[inline(always)]
+    pub(crate) fn project<R, Out, SourceOrder, SinkOrder, S, T>(
+        &self,
+        device: &mut Device,
+        rows: &S,
+        output: &mut T,
+    ) where
+        R: AxisName,
+        Out: CommitScalar<Lane = f32> + FetchCast<f32>,
+        SourceOrder: M,
+        SinkOrder: M,
+        S: Load<I, O, R, Chips, Order = SourceOrder>,
+        T: Store<Out, I, O, R, Chips, Order = SinkOrder>,
+    {
+        let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, SourceOrder>| {
+            contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                landed.view(),
+            )
         };
-        // Two results, so that a block contracts while the block before it is stored.
-        let mut kept: Result<Out, I, O, R, Chips, SinkOrder> = DmTensor::new();
-        let mut held: Result<Out, I, O, R, Chips, SinkOrder> = DmTensor::new();
-        let register = fill(device, &first);
-        contract(device, &register, &mut kept);
-        rows.to_dm(device, 2.min(last), &mut first);
-        for pair in 0..last / 2 {
-            let block = 2 * pair + 1;
-            let next = fill(device, &second);
-            contract(device, &next, &mut held);
-            rows.to_dm(device, (block + 2).min(last), &mut second);
-            output.store(device, &kept, (block - 1, pass));
+        let last = <Bs<R> as M>::SIZE - 1;
+        for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
+            let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+            let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+            rows.to_dm(device, 0, &mut first);
+            let slab = self.slab(device, pass);
+            if const { <Bs<R> as M>::SIZE > 1 } {
+                rows.to_dm(device, 1, &mut second);
+            }
+            let contract =
+                |device: &mut Device,
+                 register: &Register<I, O, R, Chips>,
+                 kept: &mut Result<Out, I, O, R, Chips, SinkOrder>| {
+                    <() as Offset<I, O, R, Chips>>::contract(device, (&slab, &()), register, kept)
+                };
+            // Two results, so that a block contracts while the block before it is stored.
+            let mut kept: Result<Out, I, O, R, Chips, SinkOrder> = DmTensor::new();
+            let mut held: Result<Out, I, O, R, Chips, SinkOrder> = DmTensor::new();
             let register = fill(device, &first);
             contract(device, &register, &mut kept);
-            rows.to_dm(device, (block + 3).min(last), &mut first);
-            output.store(device, &held, (block, pass));
-        }
-        if const { <Bs<R> as M>::SIZE % 2 == 0 } {
-            let register = fill(device, &second);
-            contract(device, &register, &mut held);
-            output.store(device, &kept, (last - 1, pass));
-            output.store(device, &held, (last, pass));
-        } else {
-            output.store(device, &kept, (last, pass));
+            rows.to_dm(device, 2.min(last), &mut first);
+            for pair in 0..last / 2 {
+                let block = 2 * pair + 1;
+                let next = fill(device, &second);
+                contract(device, &next, &mut held);
+                rows.to_dm(device, (block + 2).min(last), &mut second);
+                output.store(device, &kept, (block - 1, pass));
+                let register = fill(device, &first);
+                contract(device, &register, &mut kept);
+                rows.to_dm(device, (block + 3).min(last), &mut first);
+                output.store(device, &held, (block, pass));
+            }
+            if const { <Bs<R> as M>::SIZE % 2 == 0 } {
+                let register = fill(device, &second);
+                contract(device, &register, &mut held);
+                output.store(device, &kept, (last - 1, pass));
+                output.store(device, &held, (last, pass));
+            } else {
+                output.store(device, &kept, (last, pass));
+            }
         }
     }
 }

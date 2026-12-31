@@ -7,6 +7,7 @@
 //! - Every row of the input's envelope is projected. Candidates stage the rows' lanes once a
 //!   call; scores stage a 32-row tile's lanes each pass, the most a transposition takes.
 
+use crate::functional::linear::Linear;
 use crate::functional::linear::argmax::Candidates;
 use crate::functional::linear::{Groups, kernel};
 use crate::functional::normalization;
@@ -168,133 +169,142 @@ pub(crate) type Column<Hidden, V> = m![
 ];
 
 /// Every row's logits into `candidates`, pass by pass while each pass is live.
-pub(crate) fn linear_argmax<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
-    device: &mut Device,
-    input: &Spread<Hidden, Rows, Chips>,
-    candidates: &mut Candidates<'_, Hidden, V, Rows, Chips>,
-    weight: &Matrix,
-    bias: &Offset,
-) where
+impl<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static> Linear<()>
+    for (
+        &Spread<Hidden, Rows, Chips>,
+        &mut Candidates<'_, Hidden, V, Rows, Chips>,
+        &Matrix,
+        &Offset,
+    )
+where
     Hidden: AxisName,
     V: AxisName,
     Rows: AxisName,
     Matrix: Borrow<HbmTensor<bf16, Chips, m![V, Hidden]>>,
     Offset: Borrow<Columns<Hidden, V, f32, Chips>>,
 {
-    let bias = bias.borrow();
-    let lanes = stage::<Hidden, V, Rows, Groups<Rows>, _, _>(device, input.view());
-    stream(device, weight.borrow(), |device, weight, pass| {
-        let bias = offsets(device, bias, pass);
-        let logits: Logits<Hidden, V, Rows, Chips> =
-            kernel::Contraction::<Hidden, V>::contract_then::<
-                m![{ Layout<Rows>::Lanes } # 8],
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-            >(
-                &mut *device,
-                (weight, &lanes),
-                |x| {
-                    x.reduce_slices::<{ ReduceOp::Sum }, _, m![
-                        V % ({ PassRows<Hidden, V> }),
-                        { Groups<Rows> }
-                    ]>()
-                    .plain()
-                    .narrow()
-                    .add(&bias)
-                    .widen()
-                },
-                (),
-            );
-        candidates.push(device, &logits, pass);
-    });
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (input, candidates, weight, bias) = self;
+        let bias = bias.borrow();
+        let lanes = stage::<Hidden, V, Rows, Groups<Rows>, _, _>(device, input.view());
+        stream(device, weight.borrow(), |device, weight, pass| {
+            let bias = offsets(device, bias, pass);
+            let logits: Logits<Hidden, V, Rows, Chips> =
+                kernel::Contraction::<Hidden, V>::contract_then::<
+                    m![{ Layout<Rows>::Lanes } # 8],
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                >(
+                    &mut *device,
+                    (weight, &lanes),
+                    |x| {
+                        x.reduce_slices::<{ ReduceOp::Sum }, _, m![
+                            V % ({ PassRows<Hidden, V> }),
+                            { Groups<Rows> }
+                        ]>()
+                        .plain()
+                        .narrow()
+                        .add(&bias)
+                        .widen()
+                    },
+                    (),
+                );
+            candidates.push(device, &logits, pass);
+        });
+    }
 }
 
 /// Every row's scores into `scores`, a pass's columns while the pass is live.
-pub(crate) fn linear<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
-    device: &mut Device,
-    input: &Spread<Hidden, Rows, Chips>,
-    scores: &mut HbmTensor<f32, Chips, m![Rows, V]>,
-    weight: &Matrix,
-    bias: &Offset,
-) where
+impl<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static> Linear<()>
+    for (
+        &Spread<Hidden, Rows, Chips>,
+        &mut HbmTensor<f32, Chips, m![Rows, V]>,
+        &Matrix,
+        &Offset,
+    )
+where
     Hidden: AxisName,
     V: AxisName,
     Rows: AxisName,
     Matrix: Borrow<HbmTensor<bf16, Chips, m![V, Hidden]>>,
     Offset: Borrow<Columns<Hidden, V, f32, Chips>>,
 {
-    let bias = bias.borrow();
-    stream(device, weight.borrow(), |device, weight, pass| {
-        for tile in 0..<m![Rows / ({ RowTile<Rows> })] as M>::SIZE {
-            let input = input.view().tile::<m![Rows / ({ RowTile<Rows> })], 1, m![
-                Rows / ({ RowTile<Rows> }) = 1 # (Rows / ({ RowTile<Rows> })),
-                Rows % ({ RowTile<Rows> }),
-                Hidden % ({ Feature<Hidden> })
-            ]>(tile);
-            let lanes = stage::<Hidden, V, Rows, m![Rows % ({ RowTile<Rows> }) / 8], _, _>(
-                &mut *device,
-                input,
-            );
-            let bias = offsets(&mut *device, bias, pass);
-            let logits: DmTensor<
-                f32,
-                Chips,
-                Cluster<V>,
-                Reduced<Hidden, V>,
-                m![Rows % ({ RowTile<Rows> }), V % ({ PassRows<Hidden, V> })],
-            > = kernel::Contraction::<Hidden, V>::contract_then::<
-                Turned<
-                    m![V % ({ PassRows<Hidden, V> }) / 2, Rows % ({ RowTile<Rows> })],
-                    m![V % 2],
-                >,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-            >(
-                &mut *device,
-                (weight, &lanes),
-                |x| {
-                    x.reduce_slices::<{ ReduceOp::Sum }, _, m![
-                        V % ({ PassRows<Hidden, V> }),
-                        Rows % ({ RowTile<Rows> }) / 8
-                    ]>()
-                    .plain()
-                    .narrow()
-                    .add(&bias)
-                    .widen()
-                },
-                (),
-            );
-            contramap::<_, { Transport::Tdma }, (), _>(
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (input, scores, weight, bias) = self;
+        let bias = bias.borrow();
+        stream(device, weight.borrow(), |device, weight, pass| {
+            for tile in 0..<m![Rows / ({ RowTile<Rows> })] as M>::SIZE {
+                let input = input.view().tile::<m![Rows / ({ RowTile<Rows> })], 1, m![
+                    Rows / ({ RowTile<Rows> }) = 1 # (Rows / ({ RowTile<Rows> })),
+                    Rows % ({ RowTile<Rows> }),
+                    Hidden % ({ Feature<Hidden> })
+                ]>(tile);
+                let lanes = stage::<Hidden, V, Rows, m![Rows % ({ RowTile<Rows> }) / 8], _, _>(
+                    &mut *device,
+                    input,
+                );
+                let bias = offsets(&mut *device, bias, pass);
+                let logits: DmTensor<
+                    f32,
+                    Chips,
+                    Cluster<V>,
+                    Reduced<Hidden, V>,
+                    m![Rows % ({ RowTile<Rows> }), V % ({ PassRows<Hidden, V> })],
+                > = kernel::Contraction::<Hidden, V>::contract_then::<
+                    Turned<
+                        m![V % ({ PassRows<Hidden, V> }) / 2, Rows % ({ RowTile<Rows> })],
+                        m![V % 2],
+                    >,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                >(
+                    &mut *device,
+                    (weight, &lanes),
+                    |x| {
+                        x.reduce_slices::<{ ReduceOp::Sum }, _, m![
+                            V % ({ PassRows<Hidden, V> }),
+                            Rows % ({ RowTile<Rows> }) / 8
+                        ]>()
+                        .plain()
+                        .narrow()
+                        .add(&bias)
+                        .widen()
+                    },
+                    (),
+                );
+                contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     logits.view(),
@@ -315,8 +325,9 @@ pub(crate) fn linear<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
                         ]>(tile),
                 ),
             );
-        }
-    });
+            }
+        });
+    }
 }
 
 /// Writes a per-vocabulary vector in DM as columns.

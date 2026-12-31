@@ -1,9 +1,9 @@
 //! Quantized weights over live rows, and the input quantizers their contractions take.
 
 use crate::Module;
-use crate::functional::linear::fp8;
 use crate::functional::linear::fp8::rows::Rows;
 use crate::functional::linear::fp8::rows::Weight;
+use crate::functional::linear::linear;
 use crate::functional::linear::nvfp4::rows::Staged;
 use crate::functional::linear::nvfp4::{self, Half};
 use crate::tensor::live::Live;
@@ -14,7 +14,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, &Rows<R, I>)> f
     type Output = Rows<R, O>;
 
     fn forward(&self, device: &mut Device, (live, rows): (Live<(), R>, &Rows<R, I>)) -> Rows<R, O> {
-        fp8::rows::linear(device, live, self, rows)
+        linear(device, (live, rows, self))
     }
 }
 

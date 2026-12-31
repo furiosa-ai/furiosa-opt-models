@@ -17,7 +17,7 @@ use std::marker::ConstParamTy;
 
 use super::kernel::Tiling;
 use super::panels::Count;
-use super::{Matrix, tiling};
+use super::{Linear, linear, tiling};
 use crate::primitives;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve;
@@ -25,7 +25,7 @@ use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, contramap, map};
 use crate::tensor::layout;
 use crate::tensor::view;
-pub(crate) use live::Projection as LiveProjection;
+pub(crate) use live::Projection;
 
 pub(crate) mod grouped;
 mod live;
@@ -479,161 +479,153 @@ where
     }
 }
 
-/// `rows` projected by the dense `weight` plus `bias`, block by block, into the rows of `output`.
-pub(crate) fn linear<I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T>(
-    device: &mut Device,
-    (weight, bias): (&HbmTensor<bf16, Chips, m![O, I]>, &Bias),
-    rows: &S,
-    output: &mut T,
-) where
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    Bias: Offset<I, O, R, Chips>,
-    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
-    SourceOrder: M,
-    SinkOrder: M,
-    S: Load<I, O, R, Chips, Order = SourceOrder>,
-    T: Store<Out, I, O, R, Chips, Order = SinkOrder>,
+/// Rows in HBM into rows, block by block; the bias joins each sum before its one rounding.
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, D: CommitScalar<Lane = f32> + FetchCast<f32>>
+    Linear<()>
+    for (
+        &HbmTensor<bf16, Chips, m![R, I]>,
+        &mut HbmTensor<D, Chips, m![R, O]>,
+        &HbmTensor<bf16, Chips, m![O, I]>,
+        &HbmTensor<f32, Chips, m![O]>,
+    )
 {
-    for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-        project_pass(
-            device,
-            (weight, bias),
-            rows,
-            pass,
-            |device: &mut Device, kept: &Result<Out, I, O, R, Chips, SinkOrder>, block| {
-                output.store(device, kept, (block, pass))
-            },
-        );
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (input, output, weight, bias) = self;
+        Projection::<I, O, R, Chips, _, D>::new(weight, bias).whole(device, input, output)
     }
 }
 
-/// `input` projected by a `weight` whose output columns are three equal parts, each part of a row
+/// Rows in HBM into head-major rows, block by block.
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear<()>
+    for (
+        &HbmTensor<bf16, Chips, m![R, I]>,
+        &mut HbmTensor<bf16, Chips, m![O / ({ Symbol<H> }), R, O % ({ Symbol<H> })]>,
+        &HbmTensor<bf16, Chips, m![O, I]>,
+        &HbmTensor<f32, Chips, m![O]>,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (input, output, weight, bias) = self;
+        Projection::<I, O, R, Chips, _, bf16>::new(weight, bias).whole(device, input, output)
+    }
+}
+
+/// Head-major rows in HBM into rows, block by block.
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear<()>
+    for (
+        &HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>,
+        &mut HbmTensor<bf16, Chips, m![R, O]>,
+        &HbmTensor<bf16, Chips, m![O, I]>,
+        &HbmTensor<f32, Chips, m![O]>,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (input, output, weight, bias) = self;
+        Projection::<I, O, R, Chips, _, bf16>::new(weight, bias).whole(device, input, output)
+    }
+}
+
+/// Rows in HBM into rows without a bias, block by block.
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Linear<()>
+    for (
+        &HbmTensor<bf16, Chips, m![R, I]>,
+        &mut HbmTensor<bf16, Chips, m![R, O]>,
+        &HbmTensor<bf16, Chips, m![O, I]>,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (input, output, weight) = self;
+        Projection::<I, O, R, Chips, _, bf16>::new(weight, &()).whole(device, input, output)
+    }
+}
+
+/// Rows in HBM through a `weight` whose output columns are three equal parts, each part of a row
 /// into its own output; a pass that computes one part's columns stores them there directly.
-pub(crate) fn linear_parts<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, Chips, m![O, I]>,
-    input: &HbmTensor<bf16, Chips, m![R, I]>,
-    (first, second, third): (
-        &mut HbmTensor<bf16, Chips, m![R, W]>,
-        &mut HbmTensor<bf16, Chips, m![R, W]>,
-        &mut HbmTensor<bf16, Chips, m![R, W]>,
-    ),
-) {
-    const { assert!(O::SIZE == 3 * W::SIZE) };
-    if const {
-        <Passes<I, O, R> as AxisName>::SIZE == 3
-            && <PassOutputs<I, O, R> as AxisName>::SIZE == W::SIZE
-    } {
-        let part = |device: &mut Device,
-                    pass: usize,
-                    output: &mut HbmTensor<bf16, Chips, m![R, W]>| {
-            project_pass(
-                device,
-                (weight, &()),
-                input,
-                pass,
-                |device: &mut Device, kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>, block| {
-                    let blocked: HbmTensorViewMut<
-                        bf16,
-                        Chips,
-                        m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })],
-                    > = view::relabel(output.view_mut());
-                    let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
-                        { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
-                    ]>(block);
-                    contramap::<_, { Transport::Tdma }, (), _>(device, (kept.view(), tile));
-                },
-            );
-        };
-        part(device, 0, first);
-        part(device, 1, second);
-        part(device, 2, third);
-    } else {
-        let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
-        linear(&mut *device, (weight, &()), input, &mut joint);
-        let parts = joint.view().relabel::<Chips, m![R, Parts, W]>();
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(0),
-                first.view_mut(),
-            ),
-        );
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(1),
-                second.view_mut(),
-            ),
-        );
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(2),
-                third.view_mut(),
-            ),
-        );
-    }
-}
-
-/// Weight pass `pass` over every block of `rows`, each block's result through `store`.
-fn project_pass<I, O, R, Chips, Bias, D, SourceOrder, SinkOrder, S, Write>(
-    device: &mut Device,
-    (weight, bias): (&HbmTensor<bf16, Chips, m![O, I]>, &Bias),
-    rows: &S,
-    pass: usize,
-    mut store: Write,
-) where
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    Bias: Offset<I, O, R, Chips>,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    SourceOrder: M,
-    SinkOrder: M,
-    S: Load<I, O, R, Chips, Order = SourceOrder>,
-    Write: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
+    Linear<(
+        HbmTensor<bf16, Chips, m![R, W]>,
+        HbmTensor<bf16, Chips, m![R, W]>,
+        HbmTensor<bf16, Chips, m![R, W]>,
+    )>
+    for (
+        &HbmTensor<bf16, Chips, m![R, I]>,
+        &HbmTensor<bf16, Chips, m![O, I]>,
+    )
 {
-    let fill = |device: &mut Device, in_dm: &InDm<I, O, R, Chips, SourceOrder>| {
-        contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            in_dm.view(),
-        )
-    };
-    let blocks = <Bs<R> as M>::SIZE;
-    let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-    let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-    // Two results, so that a block contracts while the block before it is stored.
-    let mut kept: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
-    let mut held: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
-    // The first rows are written ahead of the weight, which the first contraction waits for
-    // anyway.
-    rows.to_dm(device, 0, &mut first);
-    if const { <Bs<R> as M>::SIZE > 1 } {
-        rows.to_dm(device, 1, &mut second);
-    }
-    let slab: Weight<I, O, R, Chips> = weight.tile::<Chunked<I, O, R>>(device, pass);
-    let offsets = bias.pass(device, pass);
-    // Block b contracts while block b + 1 fills and block b + 2 arrives.
-    for pair in 0..blocks / 2 {
-        let block = 2 * pair;
-        let register = fill(device, &first);
-        Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
-        let next = fill(device, &second);
-        rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
-        store(device, &kept, block);
-        Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
-        rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
-        store(device, &held, block + 1);
-    }
-    if const { <Bs<R> as M>::SIZE % 2 == 1 } {
-        let register = fill(device, &first);
-        Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
-        store(device, &kept, blocks - 1);
+    #[inline(always)]
+    fn execute(
+        self,
+        device: &mut Device,
+    ) -> (
+        HbmTensor<bf16, Chips, m![R, W]>,
+        HbmTensor<bf16, Chips, m![R, W]>,
+        HbmTensor<bf16, Chips, m![R, W]>,
+    ) {
+        let (input, weight) = self;
+        let (mut first, mut second, mut third) =
+            (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
+        let projection = Projection::<I, O, R, Chips, (), bf16>::new(weight, &());
+        const { assert!(O::SIZE == 3 * W::SIZE) };
+        if const {
+            <Passes<I, O, R> as AxisName>::SIZE == 3
+                && <PassOutputs<I, O, R> as AxisName>::SIZE == W::SIZE
+        } {
+            let part = |device: &mut Device,
+                        pass: usize,
+                        output: &mut HbmTensor<bf16, Chips, m![R, W]>| {
+                projection.pass(
+                    device,
+                    input,
+                    pass,
+                    |device: &mut Device,
+                     kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
+                     block| {
+                        let blocked: HbmTensorViewMut<
+                            bf16,
+                            Chips,
+                            m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })],
+                        > = view::relabel(output.view_mut());
+                        let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
+                            { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
+                        ]>(block);
+                        contramap::<_, { Transport::Tdma }, (), _>(device, (kept.view(), tile));
+                    },
+                );
+            };
+            part(device, 0, &mut first);
+            part(device, 1, &mut second);
+            part(device, 2, &mut third);
+        } else {
+            let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
+            linear(&mut *device, (input, &mut joint, weight));
+            let parts = joint.view().relabel::<Chips, m![R, Parts, W]>();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(0),
+                    first.view_mut(),
+                ),
+            );
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(1),
+                    second.view_mut(),
+                ),
+            );
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(2),
+                    third.view_mut(),
+                ),
+            );
+        }
+        (first, second, third)
     }
 }
 

@@ -1,9 +1,10 @@
 use crate::Module;
 use crate::functional::elementwise::cast::CastTo;
-use crate::functional::linear::fp8::{Scale, Vector, block};
+use crate::functional::linear::Matrix;
+use crate::functional::linear::fp8::{Scale, Vector};
+use crate::functional::linear::linear;
+use crate::functional::linear::nvfp4::Half;
 use crate::functional::linear::nvfp4::rows::{Rows, Staged};
-use crate::functional::linear::nvfp4::{Half, rows};
-use crate::functional::linear::{Matrix, fp8, nvfp4};
 use crate::functional::normalization::Spread;
 use crate::modules::linear::Affine;
 use crate::primitives::{Transport, contramap};
@@ -136,12 +137,14 @@ where
         device: &mut Device,
         input: HbmTensorView<'_, bf16, Chips, m![I]>,
     ) -> Self::Output {
-        fp8::linear(
+        linear(
             device,
-            input,
-            self.weight.borrow(),
-            self.weight_scale.borrow(),
-            self.input_scale.borrow(),
+            (
+                input,
+                self.weight.borrow(),
+                self.weight_scale.borrow(),
+                self.input_scale.borrow(),
+            ),
         )
     }
 }
@@ -204,7 +207,7 @@ impl<I: AxisName, O: AxisName, Chips: M + 'static> Module<HbmTensorView<'_, bf16
         device: &mut Device,
         input: HbmTensorView<'_, bf16, Chips, m![I]>,
     ) -> Self::Output {
-        block::linear(device, input, &self.codes, &self.scales)
+        linear(device, (input, &self.codes, &self.scales))
     }
 }
 
@@ -256,7 +259,7 @@ where
     type Output = Vector<O>;
 
     fn forward(&self, device: &mut Device, input: &Vector<I>) -> Self::Output {
-        nvfp4::linear(device, input, self)
+        linear(device, (input, self))
     }
 }
 
@@ -278,7 +281,7 @@ where
         device: &mut Device,
         (live, input): (Live<(), R>, &Rows<R, I>),
     ) -> Self::Output {
-        rows::linear(device, live, input, self)
+        linear(device, (live, input, self))
     }
 }
 

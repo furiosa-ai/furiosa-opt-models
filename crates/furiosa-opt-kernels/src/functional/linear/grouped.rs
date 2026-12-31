@@ -1,5 +1,8 @@
 //! K-grouped BF16 coefficients and row projections whose Linear retains them.
 
+use super::Linear;
+use super::rows::Projection;
+use super::rows::grouped::{Output, Packed};
 use crate::tensor::Parameter;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
@@ -58,55 +61,52 @@ where
 }
 
 /// Rows in HBM through the packed `weight` into the caller's rows.
-pub fn linear<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>(
-    device: &mut Device,
-    input: &HbmTensor<bf16, Chips, m![R, In]>,
-    output: &mut HbmTensor<bf16, Chips, m![R, Out]>,
-    weight: &Grouped<In, Out, Chips, X>,
-) where
+impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory> Linear<()>
+    for (
+        &HbmTensor<bf16, Chips, m![R, In]>,
+        &mut HbmTensor<bf16, Chips, m![R, Out]>,
+        &Grouped<In, Out, Chips, X>,
+    )
+where
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
-    let weight = super::rows::grouped::Packed(weight.tensor());
-    super::rows::grouped::linear(
-        device,
-        &weight,
-        input,
-        &mut super::rows::grouped::Output(output),
-    );
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (input, output, weight) = self;
+        Packed(weight.tensor()).project(device, input, &mut Output(output));
+    }
 }
 
 /// Project a checked prefix into caller-owned storage. The grouped coefficient layout always
 /// uses 256-row blocks; a different block size fails at compilation. Rows outside the returned
 /// interval are untouched, and an empty prefix issues no row or coefficient transfer.
-pub fn linear_prefix<
-    In: AxisName,
-    Out: AxisName,
-    R: AxisName,
-    B: AxisName,
-    Chips: M + 'static,
-    X: Memory,
->(
-    device: &mut Device,
-    input: &Live<&HbmTensor<bf16, Chips, m![R, In]>, R, B>,
-    output: &mut HbmTensor<bf16, Chips, m![R, Out]>,
-    weight: &Grouped<In, Out, Chips, X>,
-) -> Live<(), R>
+impl<In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M + 'static, X: Memory>
+    Linear<Live<(), R>>
+    for (
+        &Live<&HbmTensor<bf16, Chips, m![R, In]>, R, B>,
+        &mut HbmTensor<bf16, Chips, m![R, Out]>,
+        &Grouped<In, Out, Chips, X>,
+    )
 where
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
-    const {
-        assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
-        assert!(R::SIZE.is_multiple_of(256));
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Live<(), R> {
+        let (input, output, weight) = self;
+        const {
+            assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
+            assert!(R::SIZE.is_multiple_of(256));
+        }
+        let weight = Packed(weight.tensor());
+        Projection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
+            .prefix::<bf16, _, _, _, _, B>(
+                device,
+                *input.value(),
+                input.with(()),
+                &mut Output(output),
+            );
+        input.interval()
     }
-    let weight = super::rows::grouped::Packed(weight.tensor());
-    super::rows::LiveProjection::<In, Out, R, Chips, (), bf16, _>::new(&weight, &())
-        .prefix::<bf16, _, _, _, _, B>(
-            device,
-            *input.value(),
-            input.with(()),
-            &mut super::rows::grouped::Output(output),
-        );
-    input.interval()
 }
 
 #[cfg(test)]

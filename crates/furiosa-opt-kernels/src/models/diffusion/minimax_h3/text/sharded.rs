@@ -1,9 +1,9 @@
 //! A projection by the part of a weight that each chip holds.
 
 use crate::Module;
+use crate::functional::linear::linear;
 use crate::functional::linear::panels::FeaturePanels;
-use crate::functional::linear::rows::panels;
-use crate::functional::linear::rows::panels::{PromptRows, linear, linear_blocked};
+use crate::functional::linear::rows::panels::PromptRows;
 use crate::functional::linear::sharded::Sharded;
 use crate::modules::linear::Affine;
 use crate::tensor::live::Live;
@@ -42,9 +42,7 @@ where
     ) -> Self::Output {
         input.with(linear(
             device,
-            self.weight.tensor(),
-            input.value(),
-            &input.with(()),
+            (input.value(), &input.with(()), self.weight.tensor()),
         ))
     }
 }
@@ -72,7 +70,7 @@ where
         device: &mut Device,
         input: &Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
     ) -> Self::Output {
-        panels::linear_heads(device, input, self.weight.tensor())
+        linear(device, (input, self.weight.tensor()))
     }
 }
 
@@ -99,11 +97,13 @@ where
         device: &mut Device,
         input: &Live<FeaturePanels<I, H, R, T, C>, R, T>,
     ) -> Self::Output {
-        input.with(linear_blocked(
+        input.with(linear(
             device,
-            self.operation.weight.tensor(),
-            input.value(),
-            &input.with(()),
+            (
+                input.value(),
+                &input.with(()),
+                self.operation.weight.tensor(),
+            ),
         ))
     }
 }

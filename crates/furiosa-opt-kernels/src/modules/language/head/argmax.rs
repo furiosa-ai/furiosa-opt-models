@@ -79,7 +79,7 @@ impl<V: AxisName, Chip: M> Module<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, C
     type Output = HbmTensor<i32, Chip, m![1 # 4]>;
 
     fn forward(&self, device: &mut Device, logits: &HbmTensor<bf16, Chip, m![V]>) -> Self::Output {
-        argmax::argmax(device, logits, &self.indices)
+        argmax(device, (logits, &self.indices))
     }
 }
 
@@ -103,6 +103,6 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
         device: &mut Device,
         candidates: Candidates<'_, Hidden, V, Rows, Chips>,
     ) -> Self::Output {
-        argmax::argmax_candidates(device, candidates)
+        argmax(device, candidates)
     }
 }

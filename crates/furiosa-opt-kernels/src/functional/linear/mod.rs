@@ -2,9 +2,9 @@
 
 use crate::tensor::layout::Lanes;
 pub use affine::Bias;
+use argmax::Argmax;
 pub(crate) use decode::Matrix;
 use furiosa_opt_std::prelude::*;
-pub(crate) use rows::linear_parts;
 
 pub mod affine;
 pub mod argmax;
@@ -13,7 +13,6 @@ pub(crate) mod experts;
 pub mod fp8;
 pub mod grouped;
 pub(crate) mod kernel;
-pub mod modulation;
 pub mod nvfp4;
 mod owners;
 pub mod panels;
@@ -24,11 +23,28 @@ pub mod sharded;
 pub(crate) mod stream;
 pub(crate) mod tiling;
 
+/// Features, the weight that projects them and what the sums take, by how each lies: [`linear`].
+pub trait Linear<Out> {
+    fn execute(self, device: &mut Device) -> Out;
+}
+
 /// The lane groups of `Rows`, spelled as a mapping so that a row type naming them names `Rows`.
 pub(crate) type Groups<Rows> = m![Rows / ({ Symbol<Lanes<Rows>> })];
 
 /// Projected rows in the resident contraction's native mapping.
 pub(crate) type Projected<In, Out, Rows> = kernel::Result<In, Out, Rows>;
+
+/// The first token of the highest score, in every row.
+#[inline(always)]
+pub fn argmax<A: Argmax>(device: &mut Device, args: A) -> A::Output {
+    args.execute(device)
+}
+
+/// `x @ weightᵀ + bias`, a row of features at a time.
+#[inline(always)]
+pub fn linear<Out, A: Linear<Out>>(device: &mut Device, args: A) -> Out {
+    args.execute(device)
+}
 
 // Rows stay explicit while the feature partition belongs to the input tensor. A consumer does
 // not require the producer's hidden width or a particular cluster/slice placement.

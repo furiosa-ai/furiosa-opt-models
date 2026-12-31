@@ -2,7 +2,8 @@
 
 use super::Affine;
 use crate::Module;
-use crate::functional::linear::{Matrix, Projected, kernel, rows};
+use crate::functional::linear::linear;
+use crate::functional::linear::{Matrix, Projected};
 use crate::tensor::Parameter;
 use crate::tensor::layout;
 use crate::tensor::live::Live;
@@ -112,7 +113,7 @@ where
             &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
         ),
     ) {
-        rows::linear(device, (self.tensor(), &()), input, output);
+        linear(device, (input, output, self.tensor()));
     }
 }
 
@@ -197,6 +198,6 @@ where
             &'o mut HbmTensor<f32, Chips, m![Rows, Out]>,
         ),
     ) {
-        kernel::linear_sums(device, input, output, self.tensor())
+        linear(device, (input, output, self.tensor()))
     }
 }

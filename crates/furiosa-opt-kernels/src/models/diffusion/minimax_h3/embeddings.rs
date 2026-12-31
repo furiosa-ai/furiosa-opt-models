@@ -9,7 +9,6 @@
 
 use crate::functional::collective::ChipMap;
 pub use crate::functional::embedding::gather::RowStorage;
-use crate::functional::linear::modulation;
 use crate::models::diffusion::minimax_h3::final_norm::FinalNorm;
 use crate::models::diffusion::minimax_h3::split;
 use crate::models::diffusion::minimax_h3::split::{Sides, Stacked};
@@ -109,8 +108,8 @@ pub type Modulation<const STEP: usize, In = Time, W = Width, C = Chips, X = Dram
     W,
     STEP,
     C,
-    <X as Memory>::Tensor<bf16, C, m![{ Symbol<modulation::ShiftScale<W>> }, In]>,
-    <X as Memory>::Tensor<f32, C, m![{ Symbol<modulation::ShiftScale<W>> }, 1 # 8]>,
+    <X as Memory>::Tensor<bf16, C, m![{ Symbol<diffusion::ShiftScale<W>> }, In]>,
+    <X as Memory>::Tensor<f32, C, m![{ Symbol<diffusion::ShiftScale<W>> }, 1 # 8]>,
 >;
 
 /// RMS normalization rounds to BF16 before shift/scale modulation, which rounds again.

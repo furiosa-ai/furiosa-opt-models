@@ -4,6 +4,7 @@ use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Reduced, Slices};
 use crate::functional::elementwise::cast;
 use crate::functional::elementwise::cast::CastTo;
+use crate::functional::linear::Linear;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 use crate::tensor::Chip;
@@ -35,32 +36,38 @@ pub(crate) mod block;
 pub(crate) mod rows;
 
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.
-pub fn linear<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>(
-    device: &mut Device,
-    input: HbmTensorView<'_, bf16, Chips, m![I]>,
-    weight: &HbmTensor<f8e4m3, Chips, m![Out, I]>,
-    weight_scale: &Scale<Chips>,
-    input_scale: &Scale<Chips>,
-) -> Vector<Out, D, Chips>
+impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>
+    Linear<Vector<Out, D, Chips>>
+    for (
+        HbmTensorView<'_, bf16, Chips, m![I]>,
+        &HbmTensor<f8e4m3, Chips, m![Out, I]>,
+        &Scale<Chips>,
+        &Scale<Chips>,
+    )
 where
     bf16: CastTo<D>,
     f32: CastEngineCast<D>,
 {
-    if const { D::BITS != 8 } {
-        tiled::<_, _, _, D, 4>(device, input, weight, weight_scale, input_scale)
-    } else if const { Out::SIZE.is_multiple_of(64 * 8) } {
-        tiled::<_, _, _, D, 8>(device, input, weight, weight_scale, input_scale)
-    } else {
-        // Too few rows per slice for eight-byte tiles of 8-bit values: narrow after the fact.
-        let output = tiled::<_, _, _, bf16, 4>(device, input, weight, weight_scale, input_scale);
-        let wide = contramap::<
-            DmTensor<bf16, Chips, Cluster, m![1 # 256], m![Out]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, &output);
-        let output = cast(device, wide);
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &output)
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Vector<Out, D, Chips> {
+        let (input, weight, weight_scale, input_scale) = self;
+        if const { D::BITS != 8 } {
+            tiled::<_, _, _, D, 4>(device, input, weight, weight_scale, input_scale)
+        } else if const { Out::SIZE.is_multiple_of(64 * 8) } {
+            tiled::<_, _, _, D, 8>(device, input, weight, weight_scale, input_scale)
+        } else {
+            // Too few rows per slice for eight-byte tiles of 8-bit values: narrow after the fact.
+            let output =
+                tiled::<_, _, _, bf16, 4>(device, input, weight, weight_scale, input_scale);
+            let wide = contramap::<
+                DmTensor<bf16, Chips, Cluster, m![1 # 256], m![Out]>,
+                { Transport::Tdma },
+                (),
+                _,
+            >(device, &output);
+            let output = cast(device, wide);
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &output)
+        }
     }
 }
 

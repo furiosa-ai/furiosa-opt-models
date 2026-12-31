@@ -1,8 +1,9 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
-use super::{InDm, KeptOutputs, LiveProjection, Load, PassOutputs, Result, RowBlock, Rows, Store};
+use super::{InDm, KeptOutputs, Load, PassOutputs, Projection, Result, RowBlock, Rows, Store};
 use crate::functional::activation::Swiglu;
 use crate::functional::linear::panels::{Count, FeatureBlock, FeaturePanels};
+use crate::functional::linear::{Linear, linear};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
@@ -181,7 +182,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M, X: Load<I, O, T, 
     fn execute(self, device: &mut Device) -> Self::Output {
         let (gate, up, input, work) = self;
         let mut output = FeaturePanels::new();
-        LiveProjection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(
+        Projection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(
             device,
             up,
             input,
@@ -193,11 +194,11 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M, X: Load<I, O, T, 
 }
 
 /// The live rows, each its heads in order, through `weight`.
-pub(crate) fn linear_heads<I, O, Heads, Head, R, T, C>(
-    device: &mut Device,
-    input: &Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
-    weight: &HbmTensor<bf16, C, m![O, I]>,
-) -> Live<PromptRows<R, O, C>, R, T>
+impl<I, O, Heads, Head, R, T, C> Linear<Live<PromptRows<R, O, C>, R, T>>
+    for (
+        &Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
+        &HbmTensor<bf16, C, m![O, I]>,
+    )
 where
     I: AxisName,
     O: AxisName,
@@ -207,24 +208,22 @@ where
     T: AxisName,
     C: M + 'static,
 {
-    const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
-    // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
-    let flat: PromptRows<R, I, C> =
-        unsafe { input.value().view().relabel::<C, m![R, I]>().alias() };
-    input.with(linear::<I, O, R, T, C, _>(
-        device,
-        weight,
-        &Input(&flat, PhantomData::<T>),
-        &input.with(()),
-    ))
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Live<PromptRows<R, O, C>, R, T> {
+        let (input, weight) = self;
+        const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
+        // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
+        let flat: PromptRows<R, I, C> =
+            unsafe { input.value().view().relabel::<C, m![R, I]>().alias() };
+        input.with(linear::<PromptRows<R, O, C>, _>(
+            device,
+            (&Input(&flat, PhantomData::<T>), &input.with(()), weight),
+        ))
+    }
 }
 
-pub(crate) fn linear_blocked<I, O, H, R, T, C, X>(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, C, m![O, I]>,
-    input: &X,
-    work: &Live<(), R, T>,
-) -> FeaturePanels<O, H, R, T, C>
+impl<I, O, H, R, T, C, X> Linear<FeaturePanels<O, H, R, T, C>>
+    for (&X, &Live<(), R, T>, &HbmTensor<bf16, C, m![O, I]>)
 where
     I: AxisName,
     O: AxisName,
@@ -234,33 +233,31 @@ where
     C: M,
     X: Load<I, O, T, C, Envelope = R>,
 {
-    let mut output = FeaturePanels::<O, H, R, T, C>::new();
-    project(device, weight, input, work, &mut HeadOutput(&mut output));
-    output
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> FeaturePanels<O, H, R, T, C> {
+        let (input, work, weight) = self;
+        let mut output = FeaturePanels::<O, H, R, T, C>::new();
+        project(device, weight, input, work, &mut HeadOutput(&mut output));
+        output
+    }
 }
 
-pub(crate) fn linear<
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M,
-    X: Load<I, O, T, C, Envelope = R>,
->(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, C, m![O, I]>,
-    input: &X,
-    work: &Live<(), R, T>,
-) -> PromptRows<R, O, C> {
-    let mut output = PromptRows::<R, O, C>::new();
-    project(
-        device,
-        weight,
-        input,
-        work,
-        &mut Output(&mut output, core::marker::PhantomData::<T>),
-    );
-    output
+impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M, X: Load<I, O, T, C, Envelope = R>>
+    Linear<PromptRows<R, O, C>> for (&X, &Live<(), R, T>, &HbmTensor<bf16, C, m![O, I]>)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> PromptRows<R, O, C> {
+        let (input, work, weight) = self;
+        let mut output = PromptRows::<R, O, C>::new();
+        project(
+            device,
+            weight,
+            input,
+            work,
+            &mut Output(&mut output, core::marker::PhantomData::<T>),
+        );
+        output
+    }
 }
 
 fn project<I, O, R, T, C, X, Y>(
@@ -278,7 +275,7 @@ fn project<I, O, R, T, C, X, Y>(
     X: Load<I, O, T, C, Envelope = R>,
     Y: Store<bf16, I, O, T, C, Envelope = R>,
 {
-    LiveProjection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
+    Projection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
         device,
         input,
         work.with(()),

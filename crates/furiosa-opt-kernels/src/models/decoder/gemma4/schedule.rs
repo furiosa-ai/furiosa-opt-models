@@ -21,6 +21,7 @@ use super::{
 };
 use crate::functional::attention::gqa::tile::{self, History};
 use crate::functional::linear::kernel::{self as dense, Staged};
+use crate::functional::linear::linear;
 use crate::functional::linear::nvfp4::panels::{self as coded, Projected};
 use crate::functional::normalization::{self, EPSILON};
 use crate::functional::rotary::Rotation;
@@ -365,7 +366,7 @@ where
     );
     let attended: Rows<Width> = attended.relabel();
     let staged = stage(device, live, &attended);
-    let branch = dense::linear_staged(device, live, &output.affine.weight, landed, &staged);
+    let branch = linear(device, (live, &staged, &output.affine.weight, landed));
     let branch = unstage::<Width, Hidden>(device, live, &branch);
     let rows = spread(device, live, &branch);
     let branch = layer
@@ -458,12 +459,9 @@ fn through<I: AxisName, O: AxisName>(
     (projection, landed): (&Linear<I, O>, dense::Landed<I, O>),
     staged: &Staged<I, O, Batch>,
 ) -> Rows<O> {
-    let projected = dense::linear_staged(
+    let projected = linear(
         &mut *device,
-        live,
-        &projection.affine.weight,
-        landed,
-        staged,
+        (live, staged, &projection.affine.weight, landed),
     );
     unstage::<I, O>(device, live, &projected)
 }

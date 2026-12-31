@@ -2,8 +2,8 @@
 
 use super::Linear;
 use crate::Module;
-use crate::functional::linear::grouped;
 pub use crate::functional::linear::grouped::{Chunk, Grouped, Layout};
+use crate::functional::linear::linear;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
 use core::borrow::Borrow;
@@ -27,7 +27,7 @@ where
             &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
         ),
     ) {
-        grouped::linear(device, input, output, &self.affine.weight)
+        linear(device, (input, output, &self.affine.weight))
     }
 }
 
@@ -78,7 +78,7 @@ where
             &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
         ),
     ) -> Self::Output {
-        grouped::linear_prefix(device, input, output, &self.affine.weight)
+        linear(device, (input, output, &self.affine.weight))
     }
 }
 

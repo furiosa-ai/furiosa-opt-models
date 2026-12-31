@@ -1,6 +1,7 @@
 //! Dense, gated and routed feed-forward networks.
 
 use crate::Module;
+use crate::functional::linear::linear;
 use crate::functional::linear::nvfp4::panels::{self, Rows};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
@@ -132,6 +133,6 @@ impl<I: AxisName, O: AxisName, R: AxisName, const Q: Quantization>
     type Output = Rows<R, O>;
 
     fn forward(&self, device: &mut Device, input: (Live<(), R>, &Rows<R, I>)) -> Rows<R, O> {
-        panels::linear(device, self, input)
+        linear(device, (input, self))
     }
 }

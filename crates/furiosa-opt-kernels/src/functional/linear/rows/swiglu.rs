@@ -56,6 +56,7 @@ mod tests {
     use super::super::Passes;
     use super::*;
     use crate::Module;
+    use crate::functional::linear::linear;
     use crate::functional::linear::panels::FeaturePanels;
     use crate::functional::normalization::EPSILON;
     use crate::modules::normalization::UnitRmsNorm;
@@ -92,7 +93,7 @@ mod tests {
             &work,
         );
         let product = crate::functional::activation::swiglu(device, (gate, up, &normalized, &work));
-        super::super::panels::linear(device, down, &product, &work)
+        linear(device, (&product, &work, down))
     }
 
     fn dense<I: AxisName, O: AxisName>(seed: usize) -> Vec<bf16> {

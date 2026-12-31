@@ -2,6 +2,7 @@
 
 use super::Matrix;
 use super::kernel::{Contraction, Tiling};
+use crate::functional::linear::Linear;
 use crate::primitives::order::Turned;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
@@ -44,63 +45,67 @@ impl<I: AxisName, O: AxisName> Tiling<I, O> for OneRow<I, O> {
 }
 
 /// Project one contiguous BF16 input row; both widths must be positive multiples of 256.
-pub(crate) fn linear<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>(
-    device: &mut Device,
-    input: HbmTensorView<'_, bf16, Chip, m![I]>,
-    weight: &W,
-) -> Vector<O, Chip> {
-    const {
-        assert!(
-            I::SIZE > 0
-                && O::SIZE > 0
-                && I::SIZE.is_multiple_of(256)
-                && O::SIZE.is_multiple_of(256)
-        )
-    };
-    let input = contramap::<
-        DmTensor<bf16, Chip, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, input);
-    let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> = input.relabel();
-    let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> =
-        contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            input.view(),
-        );
-    let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
-        DmTensor::new();
-    for block in 0..(O::SIZE / 256) {
-        let index = 4 * block;
-        let tile = weight.tile::<OneRow<I, O>>(device, index);
-        Contraction::<I, O>::contract_then::<
-            Turned<m![1], Elements<O>>,
-            Reduced<O>,
-            m![1],
+impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>> Linear<Vector<O, Chip>>
+    for (HbmTensorView<'_, bf16, Chip, m![I]>, &W)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Vector<O, Chip> {
+        let (input, weight) = self;
+        const {
+            assert!(
+                I::SIZE > 0
+                    && O::SIZE > 0
+                    && I::SIZE.is_multiple_of(256)
+                    && O::SIZE.is_multiple_of(256)
+            )
+        };
+        let input = contramap::<
+            DmTensor<bf16, Chip, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]>,
+            { Transport::Tdma },
+            (),
             _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(
-            &mut *device,
-            (&tile, &input),
-            |x| x.reduce_slices::<{ ReduceOp::Sum }, _, m![{ Elements<O> }, 1]>(),
-            output
-                .view_mut()
-                .tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })]>(index),
-        );
+        >(device, input);
+        let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> = input.relabel();
+        let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> =
+            contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                input.view(),
+            );
+        let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
+            DmTensor::new();
+        for block in 0..(O::SIZE / 256) {
+            let index = 4 * block;
+            let tile = weight.tile::<OneRow<I, O>>(device, index);
+            Contraction::<I, O>::contract_then::<
+                Turned<m![1], Elements<O>>,
+                Reduced<O>,
+                m![1],
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                &mut *device,
+                (&tile, &input),
+                |x| x.reduce_slices::<{ ReduceOp::Sum }, _, m![{ Elements<O> }, 1]>(),
+                output
+                    .view_mut()
+                    .tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })]>(
+                        index,
+                    ),
+            );
+        }
+        contramap::<Vector<O, Chip>, { Transport::Tdma }, (), _>(device, &output)
     }
-    contramap::<Vector<O, Chip>, { Transport::Tdma }, (), _>(device, &output)
 }

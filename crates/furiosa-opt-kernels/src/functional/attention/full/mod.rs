@@ -1,7 +1,6 @@
 //! Dense attention over caller-supplied visible keys.
 
 use super::flash;
-use crate::functional::linear;
 use crate::functional::shape::packed;
 use crate::primitives::{Transport, contramap};
 use core::marker::PhantomData;
@@ -51,21 +50,6 @@ impl<const N: usize> AxisName for Run<N> {
 pub(crate) type Text<const LIVE: usize, const ROWS: usize> = packed::Span<LIVE, ROWS>;
 
 pub(crate) mod heads;
-
-/// Rows projected once by the joint `weight`, each of its query, key and value columns as rows.
-pub fn linear_joint<In: AxisName, W: AxisName, R: AxisName, Chips: M>(
-    device: &mut Device,
-    input: &HbmTensor<bf16, Chips, m![R, In]>,
-    weight: &HbmTensor<bf16, Chips, m![{ Symbol<Joint<W>> }, In]>,
-) -> (
-    HbmTensor<bf16, Chips, m![R, W]>,
-    HbmTensor<bf16, Chips, m![R, W]>,
-    HbmTensor<bf16, Chips, m![R, W]>,
-) {
-    let (mut query, mut key, mut value) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
-    linear::linear_parts(device, weight, input, (&mut query, &mut key, &mut value));
-    (query, key, value)
-}
 
 /// Copies the `N` rows of `rows` from row `from` into `tokens` as its keys from key `to`.
 pub(crate) fn copy_tokens<Spans: AxisName, const N: usize, R: AxisName, W: AxisName, Chips: M>(

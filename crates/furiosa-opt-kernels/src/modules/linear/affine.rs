@@ -6,7 +6,7 @@ use crate::functional::linear::argmax::Candidates;
 use crate::functional::linear::kernel::{Result, Source, Stored};
 use crate::functional::linear::projection::Vector;
 use crate::functional::linear::stream::Columns;
-use crate::functional::linear::{Matrix, affine, kernel, projection, stream};
+use crate::functional::linear::{Matrix, affine, linear};
 use crate::functional::normalization::Spread;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::layout;
@@ -100,7 +100,7 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
             &mut HbmTensor<f32, m![1], m![Rows, { Symbol<affine::Columns> }]>,
         ),
     ) {
-        affine::linear(device, input, output, &self.weight, &self.bias)
+        linear(device, (input, output, &self.weight, &self.bias))
     }
 }
 
@@ -176,13 +176,7 @@ where
         device: &mut Device,
         (live, input, group): (Live<PhantomData<Rows>, Rows>, V, Group),
     ) -> Self::Output {
-        kernel::linear_groups::<In, Out, Rows, V, U, W, Group>(
-            device,
-            live,
-            input,
-            group,
-            &self.weight,
-        )
+        linear(device, (live, input, group, &self.weight))
     }
 }
 
@@ -204,7 +198,7 @@ where
         device: &mut Device,
         (live, input, output): (Live<(), Rows>, &'i S, &'o mut O),
     ) {
-        kernel::linear_bands(device, live, input, output, &self.weight)
+        linear(device, (live, input, output, &self.weight))
     }
 }
 
@@ -218,7 +212,7 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
         device: &mut Device,
         input: HbmTensorView<'_, bf16, Chip, m![I]>,
     ) -> Self::Output {
-        projection::linear::<I, O, Chip, W>(device, input, &self.weight)
+        linear(device, (input, &self.weight))
     }
 }
 
@@ -274,7 +268,7 @@ where
             &mut Candidates<'c, Hidden, V, Rows, Chips>,
         ),
     ) {
-        stream::linear_argmax(device, input, candidates, &self.weight, &self.bias)
+        linear(device, (input, candidates, &self.weight, &self.bias))
     }
 }
 
@@ -300,6 +294,6 @@ where
             &mut HbmTensor<f32, Chips, m![Rows, V]>,
         ),
     ) {
-        stream::linear(device, input, scores, &self.weight, &self.bias)
+        linear(device, (input, scores, &self.weight, &self.bias))
     }
 }

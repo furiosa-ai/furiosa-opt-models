@@ -2,6 +2,7 @@ use super::panels::Count;
 use super::tiling;
 use super::tiling::{BAND, Routing};
 use crate::functional::linear::{Groups, Matrix};
+use crate::functional::linear::{Linear, linear};
 use crate::functional::normalization;
 use crate::functional::normalization::Part;
 use crate::primitives::contract::Nest;
@@ -1091,40 +1092,36 @@ pub(crate) fn land<In: AxisName, Out: AxisName>(
 
 /// The live rows of `staged` through `weight`, whose first slab has `landed`: each slab issues
 /// before the one before it contracts, so it arrives meanwhile.
-pub(crate) fn linear_staged<In: AxisName, Out: AxisName, Rows: AxisName>(
-    device: &mut Device,
-    live: Live<(), Rows>,
-    weight: &impl Matrix<In = In, Out = Out>,
-    landed: Landed<In, Out>,
-    staged: &Staged<In, Out, Rows>,
-) -> Result<In, Out, Rows> {
-    let mut result = DmTensor::new();
-    let mut run = |device: &mut Device, weight: &Resident<In, Out>, slab: usize| {
-        for group in 0..live.count::<layout::Lanes<Rows>>() {
-            let lanes = staged.lanes::<layout::Lanes<Rows>>(device, group);
-            Rounded.store(&mut *device, (weight, &lanes), &mut result, (slab, group));
+impl<In: AxisName, Out: AxisName, Rows: AxisName, W: Matrix<In = In, Out = Out>>
+    Linear<Result<In, Out, Rows>>
+    for (Live<(), Rows>, &Staged<In, Out, Rows>, &W, Landed<In, Out>)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Result<In, Out, Rows> {
+        let (live, staged, weight, landed) = self;
+        let mut result = DmTensor::new();
+        let mut run = |device: &mut Device, weight: &Resident<In, Out>, slab: usize| {
+            for group in 0..live.count::<layout::Lanes<Rows>>() {
+                let lanes = staged.lanes::<layout::Lanes<Rows>>(device, group);
+                Rounded.store(&mut *device, (weight, &lanes), &mut result, (slab, group));
+            }
+        };
+        let mut next = landed;
+        #[unroll]
+        for slab in 1..<Passes<In, Out> as M>::SIZE {
+            let held = next;
+            next = weight.tile::<Contraction<In, Out>>(device, slab);
+            run(device, &held, slab - 1);
         }
-    };
-    let mut next = landed;
-    #[unroll]
-    for slab in 1..<Passes<In, Out> as M>::SIZE {
-        let held = next;
-        next = weight.tile::<Contraction<In, Out>>(device, slab);
-        run(device, &held, slab - 1);
+        run(device, &next, const { <Passes<In, Out> as M>::SIZE - 1 });
+        result
     }
-    run(device, &next, const { <Passes<In, Out> as M>::SIZE - 1 });
-    result
 }
 
 /// The live row groups of `input` through the contraction, `group(at)` the rows of group `at`:
 /// every row at once when all are live, else each live group in its lanes.
-pub(crate) fn linear_groups<In, Out, Rows, V, U, W, Group>(
-    device: &mut Device,
-    live: Live<PhantomData<Rows>, Rows>,
-    input: V,
-    group: Group,
-    weight: &W,
-) -> Result<In, Out, Rows>
+impl<In, Out, Rows, V, U, W, Group> Linear<Result<In, Out, Rows>>
+    for (Live<PhantomData<Rows>, Rows>, V, Group, &W)
 where
     In: AxisName,
     Out: AxisName,
@@ -1134,20 +1131,24 @@ where
     W: Matrix<In = In, Out = Out>,
     Group: Fn(usize) -> U,
 {
-    if live.count::<layout::Lanes<Rows>>() == <Groups<Rows> as M>::SIZE {
-        return Contraction::<In, Out>::resident(device, weight, input, |_, _| Rounded);
-    }
-    let rows = Staged::<In, Out, Rows>::of(device, live.with(()), group);
-    let mut result = DmTensor::new();
-    #[unroll]
-    for slab in 0..<Passes<In, Out> as M>::SIZE {
-        let weight = weight.tile::<Contraction<In, Out>>(device, slab);
-        for group in 0..live.count::<layout::Lanes<Rows>>() {
-            let lanes = rows.lanes::<layout::Lanes<Rows>>(&mut *device, group);
-            Rounded.store(&mut *device, (&weight, &lanes), &mut result, (slab, group));
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Result<In, Out, Rows> {
+        let (live, input, group, weight) = self;
+        if live.count::<layout::Lanes<Rows>>() == <Groups<Rows> as M>::SIZE {
+            return Contraction::<In, Out>::resident(device, weight, input, |_, _| Rounded);
         }
+        let rows = Staged::<In, Out, Rows>::of(device, live.with(()), group);
+        let mut result = DmTensor::new();
+        #[unroll]
+        for slab in 0..<Passes<In, Out> as M>::SIZE {
+            let weight = weight.tile::<Contraction<In, Out>>(device, slab);
+            for group in 0..live.count::<layout::Lanes<Rows>>() {
+                let lanes = rows.lanes::<layout::Lanes<Rows>>(&mut *device, group);
+                Rounded.store(&mut *device, (&weight, &lanes), &mut result, (slab, group));
+            }
+        }
+        result
     }
-    result
 }
 
 /// The live rows of an HBM envelope projected into BF16 rows of a window of it, a band of rows at
@@ -1155,13 +1156,8 @@ where
 /// stored, and the projected rows are written at their rows of the window, which starts with the
 /// live rows' first band. The live rows start at a band, and a band past them costs nothing, so a
 /// few live rows of a wide envelope cost one band.
-pub(crate) fn linear_bands<In, Out, Rows, Window, S, O, W>(
-    device: &mut Device,
-    live: Live<(), Rows>,
-    input: &S,
-    output: &mut O,
-    weight: &W,
-) where
+impl<In, Out, Rows, Window, S, O, W> Linear<()> for (Live<(), Rows>, &S, &mut O, &W)
+where
     In: AxisName,
     Out: AxisName,
     Rows: AxisName,
@@ -1170,80 +1166,91 @@ pub(crate) fn linear_bands<In, Out, Rows, Window, S, O, W>(
     O: Stored<Rows = Window>,
     W: Matrix<In = In, Out = Out>,
 {
-    let (first, bands) = live.groups::<Line>();
-    for band in 0..bands {
-        let rows = live.subrange(band * BAND, BAND).rows();
-        let projected = linear_groups(
-            &mut *device,
-            Live::<(), Line>::all().subrange(0, rows).with(PhantomData),
-            input.band(first + band),
-            |at| input.group(first + band, at),
-            weight,
-        );
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (projected.view(), output.band_mut(band)),
-        );
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (live, input, output, weight) = self;
+        let (first, bands) = live.groups::<Line>();
+        for band in 0..bands {
+            let rows = live.subrange(band * BAND, BAND).rows();
+            let projected = linear(
+                &mut *device,
+                (
+                    Live::<(), Line>::all().subrange(0, rows).with(PhantomData),
+                    input.band(first + band),
+                    |at| input.group(first + band, at),
+                    weight,
+                ),
+            );
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (projected.view(), output.band_mut(band)),
+            );
+        }
     }
 }
 
 /// Every row of an HBM envelope into `output` as unrounded FP32 sums: each weight tile `tile(at)`
 /// loads once, and every band of rows is written beside it.
-pub(crate) fn linear_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName>(
-    device: &mut Device,
-    input: &HbmTensor<bf16, Chips, m![Rows, In]>,
-    output: &mut HbmTensor<f32, Chips, m![Rows, Out]>,
-    weight: &HbmTensor<bf16, Chips, m![Out, In]>,
-) {
-    type Slab<In, Out, Rows> = m![
-        { SlabIndex<In, Out> } = 1 # ({ SlabIndex<In, Out> }),
-        Rows,
-        Out % ({ Block<In, Out> }) / 2,
-        Out % 2
-    ];
-    let input = input.view().relabel::<Chips, Banded<Rows, In>>();
-    for at in 0..<Passes<In, Out> as M>::SIZE {
-        let weight = weight.tile::<Contraction<In, Out>>(device, at);
-        for band in 0..<Of<Rows> as M>::SIZE {
-            let rows = project::<In, Out, Line, Batch<In, Out, Line>, _>(
-                device,
-                input.tile::<m![{ Of<Rows> }], 1, m![
-                    { Of<Rows> } = 1 # ({ Of<Rows> }),
-                    Line,
-                    In
-                ]>(band),
-            );
-            let mut result: Wide<In, Out, Line, Chips> = DmTensor::new();
-            Contraction::<In, Out>::batches::<_, Batch<In, Out, Line>, _, _>(
-                device,
-                &rows,
-                &weight,
-                &Unrounded,
-                &mut result,
-                at,
-            );
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    result
-                        .view()
-                        .tile::<SlabIndex<In, Out>, 1, Slab<In, Out, Line>>(at),
-                    output
-                        .view_mut()
-                        .relabel::<Chips, Banded<Rows, Out>>()
-                        .tile::<m![{ Of<Rows> }], 1, m![
-                            { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
-                            Line,
-                            Out
-                        ]>(band)
-                        .tile::<SlabIndex<In, Out>, 1, m![
-                            { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
-                            Line,
-                            { SlabSelected<In, Out> },
-                            Out % (Out / ({ Passes<In, Out> }))
-                        ]>(at),
-                ),
-            );
+impl<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName> Linear<()>
+    for (
+        &HbmTensor<bf16, Chips, m![Rows, In]>,
+        &mut HbmTensor<f32, Chips, m![Rows, Out]>,
+        &HbmTensor<bf16, Chips, m![Out, In]>,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (input, output, weight) = self;
+        type Slab<In, Out, Rows> = m![
+            { SlabIndex<In, Out> } = 1 # ({ SlabIndex<In, Out> }),
+            Rows,
+            Out % ({ Block<In, Out> }) / 2,
+            Out % 2
+        ];
+        let input = input.view().relabel::<Chips, Banded<Rows, In>>();
+        for at in 0..<Passes<In, Out> as M>::SIZE {
+            let weight = weight.tile::<Contraction<In, Out>>(device, at);
+            for band in 0..<Of<Rows> as M>::SIZE {
+                let rows = project::<In, Out, Line, Batch<In, Out, Line>, _>(
+                    device,
+                    input.tile::<m![{ Of<Rows> }], 1, m![
+                        { Of<Rows> } = 1 # ({ Of<Rows> }),
+                        Line,
+                        In
+                    ]>(band),
+                );
+                let mut result: Wide<In, Out, Line, Chips> = DmTensor::new();
+                Contraction::<In, Out>::batches::<_, Batch<In, Out, Line>, _, _>(
+                    device,
+                    &rows,
+                    &weight,
+                    &Unrounded,
+                    &mut result,
+                    at,
+                );
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        result
+                            .view()
+                            .tile::<SlabIndex<In, Out>, 1, Slab<In, Out, Line>>(at),
+                        output
+                            .view_mut()
+                            .relabel::<Chips, Banded<Rows, Out>>()
+                            .tile::<m![{ Of<Rows> }], 1, m![
+                                { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
+                                Line,
+                                Out
+                            ]>(band)
+                            .tile::<SlabIndex<In, Out>, 1, m![
+                                { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
+                                Line,
+                                { SlabSelected<In, Out> },
+                                Out % (Out / ({ Passes<In, Out> }))
+                            ]>(at),
+                    ),
+                );
+            }
         }
     }
 }
@@ -1302,23 +1309,28 @@ fn project<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, V: Source>(
 
 /// Each output `bf16(x . w + bias)` with the bias added to the FP32 sum, so the output rounds
 /// once; each offset is an eight-element FP32 vector.
-pub(crate) fn add_bias<Rows: AxisName, In: AxisName, Out: AxisName, Chips: M, S: M, E: M, X: M>(
-    device: &mut Device,
-    (weight, bias): (
-        &HbmTensor<bf16, X, m![Out, In]>,
-        &HbmTensor<f32, X, m![Out, 1 # 8]>,
-    ),
-    input: DmTensorView<'_, bf16, X, Chips, S, E>,
-) -> Result<In, Out, Rows, X> {
-    Contraction::<In, Out>::resident(device, weight, input, |device, slab| {
-        let in_dm: DmTensor<
-            f32,
-            X,
-            Cluster<In, Out>,
-            ProjectionSlices<In, Out>,
-            m![Out % ({ Block<In, Out> }), 1 # 8],
-        > = Contraction::<In, Out>::to_dm(device, bias, slab);
-        Offset(
+impl<Rows: AxisName, In: AxisName, Out: AxisName, Chips: M, S: M, E: M, X: M>
+    Linear<Result<In, Out, Rows, X>>
+    for (
+        DmTensorView<'_, bf16, X, Chips, S, E>,
+        (
+            &HbmTensor<bf16, X, m![Out, In]>,
+            &HbmTensor<f32, X, m![Out, 1 # 8]>,
+        ),
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Result<In, Out, Rows, X> {
+        let (input, (weight, bias)) = self;
+        Contraction::<In, Out>::resident(device, weight, input, |device, slab| {
+            let in_dm: DmTensor<
+                f32,
+                X,
+                Cluster<In, Out>,
+                ProjectionSlices<In, Out>,
+                m![Out % ({ Block<In, Out> }), 1 # 8],
+            > = Contraction::<In, Out>::to_dm(device, bias, slab);
+            Offset(
                 map(
                     device,
                     Map::<
@@ -1332,7 +1344,8 @@ pub(crate) fn add_bias<Rows: AxisName, In: AxisName, Out: AxisName, Chips: M, S:
                     in_dm.view(),
                 ),
             )
-    })
+        })
+    }
 }
 
 /// Whether a part's lanes and whole packets fill the slices, as a transposed route needs.
