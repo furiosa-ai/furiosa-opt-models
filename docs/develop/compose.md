@@ -42,7 +42,7 @@ The shape of the API follows from four choices.
 |---|---|---|
 | Primitive | [`primitives/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/primitives/mod.rs) | `contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`, with `Fill`, `upload` and `Sink` |
 | Function | [`functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) | `gelu_tanh`, `clamp`, `topk`, `add` |
-| Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Backbone`, `HybridLayers` |
+| Module | `modules/` | `Linear`, `RmsNorm`, `DotProduct`, `Attention`, `Residual`, `PreNorm`, `Backbone` |
 | Model definition | `models/<kind>/<model_type>/` | `mistral::MistralForCausalLM`, `qwen3::CatalogBody` |
 | Schedule | `models/<kind>/<model_type>/schedule.rs` | `Scheduled<M>` |
 
@@ -146,7 +146,7 @@ A partial update is a `host::Storage` tree whose unchanged leaves are absent.
 - **The model and its weights are one type.** A tree is generic over its memory `X: Memory` ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/memory.rs)): `T<Dram>` owns its leaves in HBM, and a call borrows it as `T<&Dram>`, which kernels run on.
 - **A stack of equal layers is one tree.** In `(Depth<N>, X)` each leaf holds its `N` layers in one tensor with `Depth<N>` outermost, and `Depth::layer` takes one of them, so a device loop indexes layers without a second tree type.
 - **Direct loads keep nothing on host.** `host::Storage -> device::Dram` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
-- **A load names each field.** `Loader::rename` lists the children whose checkpoint names differ from their fields, such as `("query", "q_proj")` ([`attention.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/modules/attention.rs)), so kernels hold no checkpoint name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/quantization/mod.rs).
+- **A load names each field.** `Loader::rename` lists the children whose checkpoint names differ from their fields, such as `("attention", "attn")` ([`diffusion.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/modules/diffusion.rs)); every other field loads under its own name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/quantization/mod.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
 - **Tying is decided by type.** A size's type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
 - **Overwrites write in place; replacements share unchanged leaves.** [`tree::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/tree/motion.rs) takes a partial `host::Storage` tree and writes present leaves in place, while `tree::replace` builds a new tree that aliases untouched leaves zero-copy.
@@ -159,10 +159,10 @@ A model's order takes one of two forms, chosen by the [registry](#the-model-regi
 
 | Form | Where | Runs |
 |---|---|---|
-| [`Sequential<M>`](https://github.com/furiosa-ai/furiosa-opt-kernels/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | Nowhere: the tree is the order | The whole model `M` by its own `forward`, one module after the next |
-| [`Scheduled<M>`](https://github.com/furiosa-ai/furiosa-opt-kernels/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | The model type's `models/<kind>/<model_type>/schedule.rs` | The whole model `M` as one flat device schedule for its sizes |
+| [`Sequential<M>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | Nowhere: the tree is the order | The whole model `M` by its own `forward`, one module after the next |
+| [`Scheduled<M>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | The model type's `models/<kind>/<model_type>/schedule.rs` | The whole model `M` as one flat device schedule for its sizes |
 
-Both are `Module`s over the same arguments as `M`, and both are [transparent](https://github.com/furiosa-ai/furiosa-opt-kernels/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) wrappers: `Sequential::of(&model)` and `Scheduled::of(&model)` view the model in place, with no weight copied.
+Both are `Module`s over the same arguments as `M`, and both are [transparent](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) wrappers: `Sequential::of(&model)` and `Scheduled::of(&model)` view the model in place, with no weight copied.
 
 ### One schedule for a whole model
 

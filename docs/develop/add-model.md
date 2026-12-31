@@ -42,7 +42,7 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 Three rules fix a model's place in `models/`:
 
 1. **A directory directly under `models/` is a `model_kind`.** There are five: `decoder`, `encoder`, `encoder_decoder`, `vision_language` and `diffusion`. A block that several models of other kinds share goes to `modules`. The shared decoder programs, `dense.rs` and `channel_scaled.rs`, stay in `models/decoder/` beside the decoders that run them.
-2. **A model's module is named by its upstream.** Use the `model_type` of its Hugging Face config as it is, such as `qwen3_moe`, or for a Diffusers model its `_class_name` in snake case, such as `autoencoder_kl`. Every model is a directory `<model_type>/` holding `mod.rs`, its composition, and `schedule.rs`, its flat program.
+2. **A model's module is named by its upstream.** Use the `model_type` of its Hugging Face config as it is, such as `qwen3_moe`, or for a Diffusers model its `_class_name` in snake case, such as `autoencoder_kl`. A model is a directory `<model_type>/` holding `mod.rs`, its composition, and `schedule.rs`, its flat program, or one file `<model_type>.rs` while no schedule runs it.
 3. **The kernels name no checkpoint size.** They state dimensions, and a name such as `8B` appears in the registry alone. Weight formats are types inside the model, never part of its name either.
 
 ### Dimensions
@@ -79,7 +79,7 @@ Compose existing modules at those dimensions:
 - Derive `DeviceSend` and `Transfer` on each struct the composition adds: `#[derive(DeviceSend, Transfer)]`. The first lets a launch take the struct, and the second moves its leaves between memories, so a model writes no transfer code.
 - Name fields as Hugging Face does, such as `lm_head`, so that they load under their own names.
 - A decoder runs in the order a schedule writes. One whose layers have a shape that no schedule runs yet needs that order written too ([Execution order](compose.md#execution-order)).
-- A decoder that mixes attention with recurrent layers holds them as `language::HybridLayers { attention, recurrent }`, each kind in checkpoint order, and its `forward` runs them in the order the checkpoint interleaves them.
+- A decoder that mixes attention with recurrent layers holds one array of each kind in checkpoint order, as `HybridLayers` of [`bamba.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/bamba.rs) does, and its `forward` runs them in the order the checkpoint interleaves them.
 
 ### Weights
 
@@ -135,10 +135,10 @@ When the checkpoint names some of them otherwise, mark the struct `#[transfer(ma
 The derived `build` asks for each field, so the impl states only the names that differ:
 
 ```rust
-impl<Query: Load, Key: Load, Value: Load> Load for Projection<Query, Key, Value> {
+impl<Attention: Load, FeedForward: Load> Load for Block<Attention, FeedForward> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.rename(
-            &[("query", "q_proj"), ("key", "k_proj"), ("value", "v_proj")],
+            &[("attention", "attn"), ("feedforward", "mlp")],
             Self::build,
         )
     }
@@ -160,15 +160,22 @@ This is where a size gets its name:
 | `chips` | The chips the model compiles for, read from its topology |
 | `scope` | The prefix the checkpoint stores the model's tensors under, empty when there is none |
 | `check` | The function that refuses a checkpoint or option this entry does not serve |
-| `calls` | How its model is opened, packed and launched |
+| `program` | How its parameters move and its calls are packed and launched |
 
-Exactly one entry must accept a checkpoint: `check` reads the config and tensor names, and two candidates that both accept one are an error.
-[`registry/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/decoder.rs) has a constructor for each way a decoder is launched (`adapted`, `plain` and `launched`), so a row names only the model type, its architecture, its size and its check.
+Exactly one entry must accept a checkpoint: `check` reads the config and tensor names, and two entries that both accept one are an error.
+[`registry/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/decoder.rs) calls a constructor for each way a decoder is launched, so a row names only the model type, its architecture, its size and its check:
+
+| Constructor | Launches |
+|---|---|
+| `Entry::dense` | Each part of a call at once |
+| `Entry::adapted` | As `dense`, and its calls may run LoRA adapters |
+| `Entry::windowed_gemma`, `Entry::windowed_muse` | The rows of a decoder whose sliding and full attention layers cache apart |
+| `Entry::chunked` | One prompt chunk, or rows that each attend alone |
 
 The registry alone chooses how a model runs: `Sequential<M>` walks its tree, or `Scheduled<M>` runs its `schedule.rs` ([Execution order](compose.md#execution-order)).
 
 The model's type ends here.
-[`registry`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) pairs its parameters with the function that runs its calls as a `Model`, and a root holds that as a `registry::Entry`.
+[`registry`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) names it only inside the functions of an entry's `program`, and a root holds that `registry::Entry` beside its parameters.
 Roots and the Python binding therefore need no change for a new model.
 
 ## Pack its calls

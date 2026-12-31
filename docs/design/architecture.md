@@ -93,7 +93,7 @@ A call takes three steps:
 | Family | `metadata` packs | `to_device` | `forward` |
 | --- | --- | --- | --- |
 | `decoder` | From `sequences` and `caches`: each row's position and cache entry, its attention work, the rows to return | One transfer for each call | `forward(device, &input, &metadata, &mut caches)` |
-| `encoder` | From `inputs`: the launches that embed them, each patch's place in its frame | One transfer for each call | `forward(device, &metadata)`, whose metadata holds the inputs |
+| `encoder` | From `images`: the launches that embed them, each patch's place in its frame | One transfer for each call | `forward(device, &images, &metadata)`; `Audio` packs nothing and takes its `clips` alone |
 | `diffusion` | From `input`: the positions and prompt every denoising step of a request shares | Places the arrays and conditions the prompt, once for each request | `denoiser.forward(device, &step, &metadata)`, once for each step |
 
 **Overlap.** A decoder's metadata names no token ID, because the IDs a call samples stay on the device and become the next call's input.
@@ -104,7 +104,7 @@ Call `t + 1` can therefore be packed and its copy submitted while call `t` runs,
 | Host | Packs call `t + 1`, submits its copy and its launch | Prepares call `t + 2` |
 | Device | Runs call `t` | Starts call `t + 1` |
 
-**No hidden transfer.** `forward` of a decoder or an encoder waits for no transfer: it returns once the device accepts the launch.
+**No hidden transfer.** `forward` of a decoder or an encoder waits for no transfer: it returns once the device accepts the launch, but for a decoder's last launch that returns no row ([Calls](#calls)).
 A `Denoiser` differs. Each step's latents pass through host memory to be laid out for the kernels, so its `forward` is asynchronous in Rust and completes that work before it returns.
 
 **Waiting.** Metadata's `to_device` in Python returns once the copy is submitted for a decoder or an encoder, and a launch that reads the metadata waits for it on the device.
@@ -161,7 +161,7 @@ Both are crate-internal ([`checkpoint/mod.rs`](https://github.com/furiosa-ai/fur
 ### Registry and sizing
 
 - **One source of truth.** Decoders, vision encoders, audio encoders and diffusion pipelines have one table each of their implementations, by upstream architecture and size; an architecture no table lists is refused ([The model registry](../develop/compose.md#the-model-registry)).
-- **Types end at the registry.** A decoder or encoder root holds its model as a `registry::Entry`, which names only what a call takes and returns, so no root is generic over a model's dimensions. `registry::select` alone chooses between `Sequential<M>` and `Scheduled<M>`.
+- **Types end at the registry.** A decoder or encoder root holds its model as a `registry::Entry`, which names only what a call takes and returns, so no root is generic over a model's dimensions. Its tables alone choose between `Sequential<M>` and `Scheduled<M>`, and `registry::select` picks the one entry that serves a checkpoint.
 - **Sizing comes before weights.** A root's `spec` fixes the chip count and a `cache::Spec` for each cache while HBM is still empty.
   A spec gives the entries that fit a memory budget (`fit`) and the most a cache can address (`capacity`), so a caller can allocate its caches first.
 
@@ -170,7 +170,7 @@ Both are crate-internal ([`checkpoint/mod.rs`](https://github.com/furiosa-ai/fur
 - **Decoder:** `CausalLM`, `Decoder` and `Classifier` take an `Input` of token IDs, or of embeddings in place of some, and the call's [metadata](#metadata). Each `Sequence` of the metadata names its cached positions, a `cache::Table` for each cache, the rows to keep and its `Adapter`.
 - **Cache:** one `Cache` stores the layers of one `cache::Spec`, either paged blocks of keys and values or recurrent states, back to back in one HBM allocation. A hybrid model lists several specs, and a call takes one cache for each.
   A cache allocates its layers or shares tensors the framework owns (`from_layers`), and exposes them for offload and RDMA.
-- **Decoder launches:** the three forms of a decoder, `dense`, `windowed` and `chunked`, sit behind `Model::metadata` and `Model::forward`. A call that needs several launches partitions its steps there, and an empty output retires without a launch.
+- **Decoder launches:** the three forms of a decoder, `dense`, `windowed` and `chunked`, sit behind `Model::metadata` and `Model::forward`. `metadata` splits a call that one launch cannot hold over several, and `forward` runs them in order. When the last of them returns no row, `forward` waits for it, since no output tells the caller when its cache writes end.
 - **Shared parameters:** decoder, encoder and diffusion models hold their weights in one `Parameters<X>` type, operated on through `parameters::Ops`.
 - **Encoder:** `Vision` and `Audio` turn `Image` and `Clip` inputs into rows of the language model's width.
 - **Diffusion:** a `Diffusion` holds several components that share its memory. `Text` encodes token IDs, a `Denoiser` maps a `Step` (`time` and `Latent`) to an `Output` and exposes its `embed`, `blocks` and `head` stages, and a `Vae` decodes latents.
