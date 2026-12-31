@@ -29,18 +29,29 @@ class LicenseParser:
         return LicenseSymbol(expression)
 
 
-def import_component_audit(monkeypatch: pytest.MonkeyPatch):
+def import_component_audit(
+    monkeypatch: pytest.MonkeyPatch,
+    component_evidence: list[tuple[dict, str, bytes]] | None = None,
+):
     """Load the scanner without requiring audit-only SPDX tooling in wheel tests."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     metadata = types.ModuleType("audit_python_license_metadata")
     metadata.normalized = lambda name: re.sub(r"[-_.]+", "-", name).lower()
     metadata.expression_is_allowed = lambda expression, allowed: expression.key in allowed
-    metadata.verified_additional_license_evidence = lambda clarification, allowed: []
+
+    def additional_license_evidence(clarification, allowed):
+        del allowed
+        if clarification.get("test_component_evidence"):
+            return component_evidence or []
+        return []
+
+    metadata.verified_additional_license_evidence = additional_license_evidence
     monkeypatch.setitem(sys.modules, "audit_python_license_metadata", metadata)
     source = REPO_ROOT / "scripts/audit_python_bundle_components.py"
     spec = importlib.util.spec_from_file_location("audit_python_bundle_components_test", source)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "audit_python_bundle_components_test", module)
     spec.loader.exec_module(module)
 
     return module.audit_bundled_components
@@ -84,6 +95,150 @@ def test_soundfile_environment_clarification_loads_the_pinned_wheel_evidence(
     assert clarification["artifact-url"].endswith(
         "soundfile-0.14.0-py2.py3-none-manylinux_2_28_x86_64.whl"
     )
+
+
+def test_legacy_soundfile_wheel_uses_inventory_for_its_exact_reviewed_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reuse codec evidence only for the exact 0.13.1 libsndfile binary."""
+    binary_path = "_soundfile_data/libsndfile_x86_64.so"
+    binary_sha256 = "c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7"
+    reported_binary_sha256 = binary_sha256
+    codec_versions = {
+        "libflac": "1.4.3",
+        "libmp3lame": "3.100",
+        "libmpg123": "1.32.3",
+        "libogg": "1.3.5",
+        "libopus": "1.4",
+        "libvorbis": "1.3.7",
+    }
+    component_evidence = [
+        (
+            {
+                "name": name,
+                "expression": (
+                    "BSD-3-Clause"
+                    if name in {"libflac", "libogg", "libopus", "libvorbis"}
+                    else "LGPL-2.1-or-later"
+                ),
+                "applies-to": f"exact reviewed binary SHA-256 {binary_sha256}",
+                "evidence-url": f"https://example.test/{name}/LICENSE",
+                "evidence-sha256": hashlib.sha256(name.encode()).hexdigest(),
+                "artifact-url": f"https://example.test/{name}/source.tar.gz",
+                "artifact-sha256": hashlib.sha256(f"{name}-source".encode()).hexdigest(),
+            },
+            "LICENSE",
+            f"{name} license text\n".encode(),
+        )
+        for name in codec_versions
+    ]
+    audit_bundled_components = import_component_audit(monkeypatch, component_evidence)
+    module = sys.modules["audit_python_bundle_components_test"]
+    original_file_evidence = module._file_evidence
+
+    def file_evidence(distribution, files, paths):
+        if paths == [binary_path]:
+            return [
+                {
+                    "path": binary_path,
+                    "size_bytes": 10,
+                    "sha256": reported_binary_sha256,
+                }
+            ]
+        return original_file_evidence(distribution, files, paths)
+
+    monkeypatch.setattr(module, "_file_evidence", file_evidence)
+
+    copying_path = PurePosixPath("_soundfile_data/COPYING")
+    binary_file_path = PurePosixPath(binary_path)
+
+    class Distribution:
+        metadata = {"Name": "soundfile"}
+        version = "0.13.1"
+        files = [copying_path, binary_file_path]
+
+        def __init__(self) -> None:
+            copying = (
+                "GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n"
+                "or any later version\n"
+            )
+            (tmp_path / copying_path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / copying_path).write_text(copying)
+            (tmp_path / binary_file_path).write_bytes(b"exact wheel binary")
+
+        def locate_file(self, path: PurePosixPath) -> Path:
+            return tmp_path / path
+
+    clarifications = {
+        ("soundfile", "0.13.1"): {"scope": "environment"},
+        ("soundfile", "0.14.0"): {"test_component_evidence": True},
+    }
+    components, errors = audit_bundled_components(
+        [Distribution()],
+        {"BSD-3-Clause", "LGPL-2.1-or-later"},
+        LicenseParser(),
+        audit_archive_path,
+        clarifications,
+    )
+    by_name = {component["name"]: component for component in components}
+
+    assert errors == []
+    assert set(codec_versions) <= set(by_name)
+    for name in codec_versions:
+        component = by_name[name]
+        assert component["license_status"] == "Source-reviewed"
+        assert component["license_files"][0]["path"] == (
+            f"source-reviewed/{name}/LICENSE"
+        )
+
+    reported_binary_sha256 = "0" * 64
+    _, unresolved_errors = audit_bundled_components(
+        [Distribution()],
+        {"BSD-3-Clause", "LGPL-2.1-or-later"},
+        LicenseParser(),
+        audit_archive_path,
+        clarifications,
+    )
+    assert any(
+        error[0] == "component:soundfile/bundled codec inventory"
+        for error in unresolved_errors
+    )
+
+
+def test_legacy_soundfile_clarification_pins_exact_release_wheel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old SoundFile inventory exception is anchored to its release artifact."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import audit_python_license_metadata as metadata
+
+    clarification = metadata.load_clarifications()[("soundfile", "0.13.1")]
+
+    assert clarification["artifact-sha256"] == (
+        "03267c4e493315294834a0870f31dbb3b28a95561b80b134f0bd3cf2d5f0e618"
+    )
+    assert clarification["evidence-file"] == "soundfile-0.13.1.dist-info/LICENSE"
+
+
+def test_allowlisted_supervisor_license_ref_is_parsed_but_unknown_refs_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a policy-allowed, source-reviewed custom LicenseRef parses as a known term."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    from license_expression import ExpressionError
+
+    import audit_python_license_metadata as metadata
+
+    license_ref = "LicenseRef-Supervisor-4.3.0"
+    licensing = metadata.spdx_licensing({license_ref})
+    parsed = licensing.parse(license_ref, validate=True)
+
+    assert metadata.expression_is_allowed(parsed, {license_ref})
+    assert metadata.distribution_obligation_status(license_ref, licensing) == (
+        "preserve BSD-derived notices and mark modified files"
+    )
+    with pytest.raises(ExpressionError, match="Unknown license key"):
+        licensing.parse("LicenseRef-Unreviewed", validate=True)
 
 
 def test_source_reviewed_wheel_license_evidence_checks_archive_hash(
@@ -189,7 +344,7 @@ def test_embedded_python_component_license_is_written_to_archive(
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     metadata = types.ModuleType("audit_python_license_metadata")
     metadata.ROOT = REPO_ROOT
-    metadata.distribution_obligation_status = lambda expression: (
+    metadata.distribution_obligation_status = lambda expression, licensing: (
         "preserve applicable license notices"
     )
     metadata.expression_is_allowed = lambda expression, allowed: True
@@ -198,6 +353,7 @@ def test_embedded_python_component_license_is_written_to_archive(
     metadata.normalized = lambda name: re.sub(r"[-_.]+", "-", name).lower()
     metadata.project_manifests = lambda: []
     metadata.pypi_info = lambda name, requirements: (None, None, None)
+    metadata.spdx_licensing = lambda allowed: object()
     metadata.verified_additional_license_evidence = lambda clarification, allowed: []
     metadata.verified_license_evidence = lambda clarification: ("", b"")
     metadata.verify_license_evidence = lambda clarification: None
@@ -348,13 +504,23 @@ def test_tvm_ffi_libbacktrace_license_is_audited_separately(
     ]
 
 
+@pytest.mark.parametrize(
+    ("version", "license_path"),
+    [
+        ("2.4.6", PurePosixPath("numpy-2.4.6.dist-info/licenses/LICENSE.txt")),
+        ("2.3.5", PurePosixPath("numpy-2.3.5.dist-info/LICENSE.txt")),
+    ],
+)
 def test_numpy_bundled_runtime_licenses_are_not_hidden_by_bsd_parent_license(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    license_path: PurePosixPath,
 ) -> None:
-    """The NumPy wheel inventory keeps GCC runtime terms visible as separate components."""
+    """Current and legacy NumPy inventory paths keep bundled runtime terms visible."""
     audit_bundled_components = import_component_audit(monkeypatch)
+    package_version = version
 
-    license_path = PurePosixPath("numpy-2.4.6.dist-info/licenses/LICENSE.txt")
     binaries = [
         PurePosixPath("numpy.libs/libscipy_openblas64_.so"),
         PurePosixPath("numpy.libs/libgfortran-abc.so.5"),
@@ -379,7 +545,7 @@ def test_numpy_bundled_runtime_licenses_are_not_hidden_by_bsd_parent_license(
 
     class Distribution:
         metadata = {"Name": "numpy"}
-        version = "2.4.6"
+        version = package_version
         files = [license_path, *binaries]
 
         def __init__(self) -> None:

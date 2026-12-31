@@ -239,6 +239,21 @@ def audit_bundled_components(
                 # The owning package audit also reports failed source evidence. Any bundled
                 # component that depends on it remains unresolved below.
                 additional_evidence = []
+        if name == "soundfile" and distribution.version == "0.13.1" and not additional_evidence:
+            files = {item.as_posix(): item for item in distribution.files or ()}
+            binary_evidence = _file_evidence(
+                distribution, files, ["_soundfile_data/libsndfile_x86_64.so"]
+            )
+            shared_binary_clarification = clarifications.get(("soundfile", "0.14.0"))
+            if shared_binary_clarification and _is_reviewed_soundfile_binary(binary_evidence):
+                try:
+                    additional_evidence = verified_additional_license_evidence(
+                        shared_binary_clarification, allowed
+                    )
+                except Exception:
+                    # The component audit below fails closed if the shared source evidence is
+                    # incomplete or cannot be verified.
+                    additional_evidence = []
         if name == "scipy":
             scipy_components, scipy_errors = _audit_scipy_components(
                 distribution, allowed, licensing, archive_path
@@ -626,12 +641,7 @@ def _audit_soundfile_components(
         return components, errors
 
     binary_evidence = _file_evidence(distribution, files, binary_paths)
-    exact_linux_binary = (
-        len(binary_evidence) == 1
-        and binary_evidence[0]["path"] == "_soundfile_data/libsndfile_x86_64.so"
-        and binary_evidence[0]["sha256"]
-        == "c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7"
-    )
+    exact_linux_binary = _is_reviewed_soundfile_binary(binary_evidence)
 
     copying_path = "_soundfile_data/COPYING"
     try:
@@ -671,6 +681,44 @@ def _audit_soundfile_components(
         notes = distribution.locate_file(files[notes_path]).read_text()
     except (KeyError, OSError, UnicodeError):
         notes = ""
+
+    codec_versions = {
+        "libflac": "1.4.3",
+        "libmp3lame": "3.100",
+        "libmpg123": "1.32.3",
+        "libogg": "1.3.5",
+        "libopus": "1.4",
+        "libvorbis": "1.3.7",
+    }
+    if not notes and exact_linux_binary and len(additional_evidence) == len(codec_versions):
+        evidence_by_name = {
+            normalized(item["name"]): (item, filename, content)
+            for item, filename, content in additional_evidence
+        }
+        if set(evidence_by_name) == set(codec_versions):
+            for name, version in codec_versions.items():
+                evidence = evidence_by_name[name]
+                item, error = _component(
+                    distribution=distribution,
+                    name=evidence[0]["name"],
+                    expression=evidence[0]["expression"],
+                    license_paths=[],
+                    evidence_paths=[],
+                    binary_paths=binary_paths,
+                    version=version,
+                    allowed=allowed,
+                    licensing=licensing,
+                    archive_path=archive_path,
+                )
+                if _attach_source_reviewed_license_material(
+                    item, [evidence], distribution, archive_path
+                ):
+                    error = None
+                components.append(item)
+                if error:
+                    errors.append(error)
+            return components, errors
+
     if not notes:
         missing, error = _component(
             distribution=distribution,
@@ -689,14 +737,6 @@ def _audit_soundfile_components(
         errors.append(error)
         return components, errors
 
-    codec_versions = {
-        "libflac": "1.4.3",
-        "libmp3lame": "3.100",
-        "libmpg123": "1.32.3",
-        "libogg": "1.3.5",
-        "libopus": "1.4",
-        "libvorbis": "1.3.7",
-    }
     sections = re.split(r"(?m)^##\s+([^\n]+)\s*$", notes)
     for index in range(1, len(sections), 2):
         name = sections[index].strip()
@@ -729,6 +769,15 @@ def _audit_soundfile_components(
     return components, errors
 
 
+def _is_reviewed_soundfile_binary(binary_evidence: list[dict]) -> bool:
+    return (
+        len(binary_evidence) == 1
+        and binary_evidence[0]["path"] == "_soundfile_data/libsndfile_x86_64.so"
+        and binary_evidence[0]["sha256"]
+        == "c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7"
+    )
+
+
 def _audit_scipy_components(distribution, allowed, licensing, archive_path):
     """Audit native libraries named in the SciPy wheel's combined license inventory."""
     return _audit_native_license_inventory(
@@ -749,7 +798,7 @@ def _audit_numpy_components(distribution, allowed, licensing, archive_path):
         licensing,
         archive_path,
         directory="numpy.libs/",
-        license_suffix=".dist-info/licenses/LICENSE.txt",
+        license_suffix=(".dist-info/licenses/LICENSE.txt", ".dist-info/LICENSE.txt"),
     )
 
 
@@ -760,7 +809,7 @@ def _audit_native_license_inventory(
     archive_path,
     *,
     directory: str,
-    license_suffix: str,
+    license_suffix: str | tuple[str, ...],
 ):
     """Audit native libraries against the component records in a wheel license inventory."""
     components = []
@@ -772,10 +821,11 @@ def _audit_native_license_inventory(
         if path.startswith(directory)
         and any(extension in PurePosixPath(path).name for extension in (".so", ".dylib", ".dll"))
     )
+    license_suffixes = (license_suffix,) if isinstance(license_suffix, str) else license_suffix
     license_paths = sorted(
         path
         for path in files
-        if path.endswith(license_suffix)
+        if any(path.endswith(suffix) for suffix in license_suffixes)
         and path.startswith(f"{normalized(distribution.metadata['Name'])}-")
     )
     family = distribution.metadata.get("Name", "Python")

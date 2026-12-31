@@ -28,13 +28,12 @@ from audit_python_license_metadata import (
     normalized,
     project_manifests,
     pypi_info,
+    spdx_licensing,
     verified_additional_license_evidence,
     verified_license_evidence,
     verify_license_evidence,
     verify_release_wheel_claim,
 )
-from license_expression import get_spdx_licensing
-
 NOTICE_FREE_LICENSES = frozenset({"0BSD", "CC0-1.0"})
 SOURCE_FILE_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".h", ".js", ".cjs", ".mjs", ".py", ".ts"})
 EMBEDDED_TOOL_SCOPE = {
@@ -70,6 +69,7 @@ def audit_distribution(
     distribution: importlib.metadata.Distribution,
     allowed: set[str],
     clarifications: dict[tuple[str, str], dict[str, str]],
+    licensing,
 ) -> tuple[str, str, str, str]:
     """Return one exact installed package's audit result."""
     name = distribution.metadata.get("Name") or "unknown"
@@ -113,7 +113,7 @@ def audit_distribution(
             if expression or not legacy:
                 continue
             try:
-                get_spdx_licensing().parse(legacy, validate=True)
+                licensing.parse(legacy, validate=True)
             except Exception:
                 continue
             expression = legacy
@@ -133,7 +133,7 @@ def audit_distribution(
             return name, version, "Unresolved", detail
 
     try:
-        parsed = get_spdx_licensing().parse(expression, validate=True)
+        parsed = licensing.parse(expression, validate=True)
     except Exception as error:
         return name, version, "Unresolved", f"invalid SPDX expression {expression!r}: {error}"
     if not expression_is_allowed(parsed, allowed):
@@ -413,6 +413,7 @@ def main() -> int:
 
     policy = tomllib.loads((ROOT / "deny.toml").read_text())
     allowed = set(policy["licenses"]["allow"])
+    licensing = spdx_licensing(allowed)
     clarifications = load_clarifications()
     internal_projects = set()
     internal_project_licenses = {}
@@ -439,7 +440,7 @@ def main() -> int:
     with ThreadPoolExecutor(max_workers=12) as workers:
         rows = list(
             workers.map(
-                lambda package: audit_distribution(package, allowed, clarifications),
+                lambda package: audit_distribution(package, allowed, clarifications, licensing),
                 (
                     package
                     for package in installed_distributions
@@ -447,7 +448,6 @@ def main() -> int:
                 ),
             )
         )
-    licensing = get_spdx_licensing()
     embedded_components, npm_errors = audit_npm_payload(
         installed_distributions,
         allowed,
@@ -463,7 +463,7 @@ def main() -> int:
     embedded_components.extend(bundled_components)
     for component in embedded_components:
         component["distribution_obligation_status"] = distribution_obligation_status(
-            component.get("license_expression")
+            component.get("license_expression"), licensing
         )
     rows.extend(npm_errors)
     rows.extend(bundled_errors)
@@ -648,7 +648,7 @@ def main() -> int:
                 f"; retained license text from {source_evidence['url']} "
                 f"(SHA-256 {source_evidence['sha256']})"
             )
-        obligation_status = distribution_obligation_status(expression)
+        obligation_status = distribution_obligation_status(expression, licensing)
         if additional_evidence:
             obligation_status += "; " + "; ".join(
                 f"preserve {item['expression']} notices for {item['applies_to']}"

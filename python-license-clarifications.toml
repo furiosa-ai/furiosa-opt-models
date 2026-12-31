@@ -178,8 +178,15 @@ name = "soundfile"
 version = "0.13.1"
 expression = "BSD-3-Clause"
 scope = "environment"
-evidence-url = "https://raw.githubusercontent.com/bastibe/python-soundfile/0.13.1/LICENSE"
+evidence-url = "https://files.pythonhosted.org/packages/57/5e/70bdd9579b35003a489fc850b5047beeda26328053ebadc1fb60f320f7db/soundfile-0.13.1-py2.py3-none-manylinux_2_28_x86_64.whl"
+evidence-file = "soundfile-0.13.1.dist-info/LICENSE"
 evidence-sha256 = "0dd2e411fed553ba891845077e5a32c5b726d1bbc46ff31a2118ae1ccf816752"
+artifact-url = "https://files.pythonhosted.org/packages/57/5e/70bdd9579b35003a489fc850b5047beeda26328053ebadc1fb60f320f7db/soundfile-0.13.1-py2.py3-none-manylinux_2_28_x86_64.whl"
+artifact-sha256 = "03267c4e493315294834a0870f31dbb3b28a95561b80b134f0bd3cf2d5f0e618"
+release-wheel-filename = "soundfile-0.13.1-py2.py3-none-manylinux_2_28_x86_64.whl"
+release-wheel-sha256 = "03267c4e493315294834a0870f31dbb3b28a95561b80b134f0bd3cf2d5f0e618"
+release-license-classifier = "License :: OSI Approved :: BSD License"
+source-provenance-note = "The exact wheel's bundled _soundfile_data/libsndfile_x86_64.so SHA-256 is c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7, identical to the 0.14.0 wheel; its codec inventory reuses the source review pinned to that same binary hash."
 
 [[clarification]]
 name = "sentencepiece"
@@ -1250,12 +1257,12 @@ artifact-sha256 = "1e38bac1853412871318e82a1ba69a8be677619b56025bbfcccdb41b6cafe
 release-wheel-filename = "soundfile-0.14.0-py2.py3-none-manylinux_2_28_x86_64.whl"
 release-wheel-sha256 = "1e38bac1853412871318e82a1ba69a8be677619b56025bbfcccdb41b6cafe82d"
 release-license-classifier = "License :: OSI Approved :: BSD License"
-source-provenance-note = "The exact wheel's bundled libsndfile_x86_64.so SHA-256 is c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7. The python-soundfile 0.14.0 linux binary submodule, https://github.com/bastibe/libsndfile-binaries, is pinned at a3e6f9769d0c7e91d2d036cf0fdbe5b4bbf18b87; its build script pins the codec source releases audited below."
+source-provenance-note = "The exact 0.13.1 and 0.14.0 x86_64 wheels each bundle libsndfile_x86_64.so with SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7. The python-soundfile 0.14.0 linux binary submodule, https://github.com/bastibe/libsndfile-binaries, is pinned at a3e6f9769d0c7e91d2d036cf0fdbe5b4bbf18b87; its build script pins the codec source releases audited below."
 
 [[clarification.additional_license_evidence]]
 name = "libflac"
 expression = "BSD-3-Clause"
-applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+applies-to = "SoundFile 0.13.1 and 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
 evidence-url = "https://downloads.xiph.org/releases/flac/flac-1.4.3.tar.xz"
 evidence-file = "flac-1.4.3/COPYING.Xiph"
 evidence-sha256 = "12600ea1a7affcbf469bd0d8b2cd725e4167114a2ee834b88f5d2857bfd7ddbf"
@@ -1265,7 +1272,7 @@ artifact-sha256 = "6c58e69cd22348f441b861092b825e591d0b822e106de6eb0ee4d05d27205
 [[clarification.additional_license_evidence]]
 name = "libmp3lame"
 expression = "LGPL-2.0-or-later"
-applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+applies-to = "SoundFile 0.13.1 and 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
 evidence-url = "https://downloads.sourceforge.net/lame/lame-3.100.tar.gz"
 evidence-file = "lame-3.100/COPYING"
 evidence-sha256 = "bfe4a52dc4645385f356a8e83cc54216a293e3b6f1cb4f79f5fc0277abf937fd"
@@ -1275,7 +1282,7 @@ artifact-sha256 = "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1d
 [[clarification.additional_license_evidence]]
 name = "libmpg123"
 expression = "LGPL-2.1-or-later"
-applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+applies-to = "SoundFile 0.13.1 and 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
 evidence-url = "https://www.mpg123.de/download/mpg123-1.32.3.tar.bz2"
 evidence-file = "mpg123-1.32.3/COPYING"
 evidence-sha256 = "c22482728a634a8dfdb4ff72a96d4c1ed64cd8f3e79335c401751ac591609366"
@@ -1285,7 +1292,7 @@ artifact-sha256 = "2d9913a57d4ee8f497a182c6e82582602409782a4fb481e989feebf443586
 [[clarification.additional_license_evidence]]
 name = "libogg"
 expression = "BSD-3-Clause"
-applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+applies-to = "SoundFile 0.13.1 and 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
 evidence-url = "https://downloads.xiph.org/releases/ogg/libogg-1.3.5.tar.xz"
 evidence-file = "libogg-1.3.5/COPYING"
 evidence-sha256 = "d2ab5758336489da61c12cc5bb757da5339c4ae9001f9bb0562b4370249af814"
@@ -1295,7 +1302,7 @@ artifact-sha256 = "c4d91be36fc8e54deae7575241e03f4211eb102afb3fc0775fbbc1b740016
 [[clarification.additional_license_evidence]]
 name = "libopus"
 expression = "BSD-3-Clause"
-applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+applies-to = "SoundFile 0.13.1 and 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
 evidence-url = "https://downloads.xiph.org/releases/opus/opus-1.4.tar.gz"
 evidence-file = "opus-1.4/COPYING"
 evidence-sha256 = "8338ce8d922bb4416ce3dd1e5680173332435e3f0755007ac7801ccd674fe682"
@@ -1305,7 +1312,7 @@ artifact-sha256 = "c9b32b4253be5ae63d1ff16eea06b94b5f0f2951b7a02aceef58e3a3ce49c
 [[clarification.additional_license_evidence]]
 name = "libvorbis"
 expression = "BSD-3-Clause"
-applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+applies-to = "SoundFile 0.13.1 and 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
 evidence-url = "https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.xz"
 evidence-file = "libvorbis-1.3.7/COPYING"
 evidence-sha256 = "ec1815db59fcd302846df949d7424876cb2e2dc5ed1606c5fb0b36787b1cf43a"

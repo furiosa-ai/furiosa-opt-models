@@ -204,13 +204,26 @@ def expression_is_allowed(expression, allowed: set[str]) -> bool:
     return key in allowed
 
 
-def distribution_obligation_status(expression: str | None) -> str:
+def spdx_licensing(allowed: set[str]):
+    """Parse SPDX terms plus only custom LicenseRefs that policy explicitly allows."""
+    from license_expression import LicenseSymbol, Licensing, get_spdx_licensing
+
+    licensing = get_spdx_licensing()
+    custom_refs = sorted(key for key in allowed if key.startswith("LicenseRef-"))
+    if not custom_refs:
+        return licensing
+    symbols = [
+        *licensing.known_symbols.values(),
+        *(LicenseSymbol(key) for key in custom_refs),
+    ]
+    return Licensing(symbols)
+
+
+def distribution_obligation_status(expression: str | None, licensing) -> str:
     """Describe distribution duties separately from license identification and clearance."""
     if not expression:
         return "License evidence unresolved"
-    from license_expression import get_spdx_licensing
-
-    parsed = get_spdx_licensing().parse(expression, validate=True)
+    parsed = licensing.parse(expression, validate=True)
 
     def obligation(term) -> str:
         operator = str(getattr(term, "operator", "")).strip()
@@ -409,15 +422,13 @@ def verified_additional_license_evidence(
 
 
 def main() -> int:
-    from license_expression import get_spdx_licensing
-
     deny = tomllib.loads((ROOT / "deny.toml").read_text())
     allowed_python = set(deny["licenses"]["allow"])
     clarifications = load_clarifications()
     used_clarifications: set[tuple[str, str]] = set()
 
     requirements, _ = external_requirements()
-    licensing = get_spdx_licensing()
+    licensing = spdx_licensing(allowed_python)
     rows: list[tuple[str, str, str, str]] = []
     verified_clarifications: set[tuple[str, str]] = set()
     disallowed = False
