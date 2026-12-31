@@ -699,14 +699,6 @@ evidence-url = "https://raw.githubusercontent.com/apache/tvm-ffi/v0.1.16/LICENSE
 evidence-sha256 = "bb354d8b94589ad8817f2dff029d39a1133d217407f73679d0b0311c980e511f"
 
 [[clarification]]
-name = "llvmlite"
-version = "0.50.0"
-expression = "BSD-2-Clause"
-scope = "environment"
-evidence-url = "https://raw.githubusercontent.com/numba/llvmlite/v0.50.0/LICENSE"
-evidence-sha256 = "5d0772f4dc4cb16e6bee2419bfa57c0a129808400e341b87fd9f87cbe6a5963d"
-
-[[clarification]]
 name = "loguru"
 version = "0.8.0"
 expression = "MIT"
