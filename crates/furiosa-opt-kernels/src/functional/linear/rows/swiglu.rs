@@ -93,7 +93,7 @@ mod tests {
             &work,
         );
         let product = crate::functional::activation::swiglu(device, (gate, up, &normalized, &work));
-        linear(device, (&product, &work, down))
+        linear(device, (&work.with(product), down, &())).into_value()
     }
 
     fn dense<I: AxisName, O: AxisName>(seed: usize) -> Vec<bf16> {

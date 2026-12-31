@@ -2,7 +2,7 @@
 
 use super::Matrix;
 use super::kernel::{Contraction, Tiling};
-use crate::functional::linear::Linear;
+use crate::functional::linear::{Linear, linear};
 use crate::primitives::order::Turned;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
@@ -44,13 +44,50 @@ impl<I: AxisName, O: AxisName> Tiling<I, O> for OneRow<I, O> {
     }
 }
 
-/// Project one contiguous BF16 input row; both widths must be positive multiples of 256.
-impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>> Linear<Vector<O, Chip>>
-    for (HbmTensorView<'_, bf16, Chip, m![I]>, &W)
+/// A row projects through its view, whatever the form of its weight.
+impl<'x, 'w, 'b, I: AxisName, Chip: M, W, B> Linear for (&'x Vector<I, Chip>, &'w W, &'b B)
+where
+    (HbmTensorView<'x, bf16, Chip, m![I]>, &'w W, &'b B): Linear,
 {
+    type Output = <(HbmTensorView<'x, bf16, Chip, m![I]>, &'w W, &'b B) as Linear>::Output;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias) = self;
+        linear(device, (input.view(), weight, bias))
+    }
+}
+
+/// A row read as its heads in order.
+impl<I, O, Heads, Head, Chip, W> Linear for (&HbmTensor<bf16, Chip, m![Heads, Head]>, &W, &())
+where
+    I: AxisName,
+    O: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    Chip: M,
+    W: Matrix<Chip, In = I, Out = O>,
+{
+    type Output = Vector<O, Chip>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Vector<O, Chip> {
-        let (input, weight) = self;
+        const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
+        let (input, weight, bias) = self;
+        let input: HbmTensorView<'_, bf16, Chip, m![I]> = input.view().relabel();
+        linear(device, (input, weight, bias))
+    }
+}
+
+/// Project one contiguous BF16 input row; both widths must be positive multiples of 256.
+impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>> Linear
+    for (HbmTensorView<'_, bf16, Chip, m![I]>, &W, &())
+{
+    type Output = Vector<O, Chip>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Vector<O, Chip> {
+        let (input, weight, ()) = self;
         const {
             assert!(
                 I::SIZE > 0

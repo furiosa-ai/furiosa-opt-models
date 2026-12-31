@@ -2,13 +2,14 @@
 
 use crate::Module;
 use crate::functional::convolution::image::{Grid, Image};
+use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product;
 use crate::modules::diffusion::{self, AdaptiveNorm};
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
 use crate::modules::image::Unpatch;
-use crate::modules::linear::Coefficients;
+use crate::modules::linear::Affine;
 use crate::modules::shape::Split;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language};
@@ -110,7 +111,10 @@ pub type Conditioning = language::ConditionedEmbedding<
 type Mlp<In, Intermediate, Out, A> =
     feedforward::Mlp<Linear<In, Intermediate>, A, Linear<Intermediate, Out>>;
 
-pub type Linear<In, Out> = Coefficients<f32, In, Out, 1>;
+pub type Linear<In, Out> = Affine<
+    HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }, { Symbol<Inputs<In>> }]>,
+    [HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }]>; 1],
+>;
 
 type Attention = attention::Attention<
     attention::Projection<Linear<Hidden, Hidden>>,

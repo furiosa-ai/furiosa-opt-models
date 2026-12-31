@@ -208,7 +208,7 @@ pub type FinalNorm<C = Chips, X = Dram> = parameters::FinalNorm<
     <X as Memory>::Tensor<f32, C, m![1]>,
 >;
 
-/// BF16 coefficients and rounded FP32 bias, with FP32 sums returned by public `Unrounded`.
+/// BF16 coefficients and rounded FP32 bias, whose FP32 sums come out unrounded.
 pub type Head<C = Chips, X = Dram> = parameters::Readout<Hidden, Patch, C, X>;
 
 /// Split-BF16 latent parts; callers initialize padding rows to finite zero values.

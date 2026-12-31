@@ -23,9 +23,26 @@ pub mod sharded;
 pub(crate) mod stream;
 pub(crate) mod tiling;
 
-/// Features, the weight that projects them and what the sums take, by how each lies: [`linear`].
-pub trait Linear<Out> {
-    fn execute(self, device: &mut Device) -> Out;
+/// Features, the weight that projects them, its bias or `()`, and the output when the caller holds
+/// it, in this order, by how each lies: [`linear`]. Rows that are not all live lie in a `Live`.
+pub trait Linear {
+    type Output;
+
+    fn execute(self, device: &mut Device) -> Self::Output;
+}
+
+/// A module's caller hands the output over beside the features.
+impl<'w, 'b, 'o, X, W, B, O> Linear for ((X, &'o mut O), &'w W, &'b B)
+where
+    (X, &'w W, &'b B, &'o mut O): Linear,
+{
+    type Output = <(X, &'w W, &'b B, &'o mut O) as Linear>::Output;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let ((input, output), weight, bias) = self;
+        linear(device, (input, weight, bias, output))
+    }
 }
 
 /// The lane groups of `Rows`, spelled as a mapping so that a row type naming them names `Rows`.
@@ -40,9 +57,9 @@ pub fn argmax<A: Argmax>(device: &mut Device, args: A) -> A::Output {
     args.execute(device)
 }
 
-/// `x @ weightᵀ + bias`, a row of features at a time.
+/// `x @ weightᵀ + bias`, a row of features at a time, over `(input, weight, bias, output)`.
 #[inline(always)]
-pub fn linear<Out, A: Linear<Out>>(device: &mut Device, args: A) -> Out {
+pub fn linear<A: Linear>(device: &mut Device, args: A) -> A::Output {
     args.execute(device)
 }
 
@@ -64,7 +81,6 @@ pub(crate) mod tests {
     use crate::tensor::{Parameter, live};
     use crate::tests::DEVICE;
     use crate::{Module, modules};
-    use core::marker::PhantomData;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
@@ -142,13 +158,13 @@ pub(crate) mod tests {
                 .iter()
                 .map(|v| v.to_f32() * 4.0)
                 .collect();
-            let linear = modules::linear::Biased::<In, Out>::new(
+            let linear = modules::linear::Affine::new(
                 HostTensor::<bf16, m![Out, In]>::from_vec(weight.clone())
-                    .to_hbm(&mut device.pdma)
+                    .to_hbm::<Chip, m![Out, In]>(&mut device.pdma)
                     .await
                     .unwrap(),
                 HostTensor::<f32, m![Out]>::from_vec(bias.clone())
-                    .to_hbm(&mut device.pdma)
+                    .to_hbm::<Chip, m![Out]>(&mut device.pdma)
                     .await
                     .unwrap(),
             );
@@ -465,7 +481,10 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn project_biased<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &modules::linear::Biased<In, Out>,
+        linear: &modules::linear::Affine<
+            HbmTensor<bf16, Chip, m![Out, In]>,
+            HbmTensor<f32, Chip, m![Out]>,
+        >,
         input: &HbmTensor<bf16, Chip, m![R, In]>,
     ) -> HbmTensor<bf16, Chip, m![R, Out]> {
         linear.forward(device, input)
@@ -473,10 +492,15 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn project_unrounded<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &modules::linear::Unrounded<In, Out>,
+        linear: &modules::linear::Affine<
+            HbmTensor<bf16, Chip, m![Out, In]>,
+            HbmTensor<f32, Chip, m![Out]>,
+        >,
         input: &HbmTensor<bf16, Chip, m![R, In]>,
     ) -> HbmTensor<f32, Chip, m![R, Out]> {
-        linear.forward(device, input)
+        let mut output = HbmTensor::new();
+        linear.forward(device, (input, &mut output));
+        output
     }
 
     /// A 2,048-row tile's 2048 -> 3072 projection gives every FP32 sum plus its bias unrounded,
@@ -494,18 +518,15 @@ pub(crate) mod tests {
             .iter()
             .map(|v| v.to_f32() * 4.0)
             .collect();
-        let linear = modules::linear::Unrounded::<In, Out>(
-            modules::linear::Biased::new(
-                HostTensor::<bf16, m![Out, In]>::from_vec(weight.clone())
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-                HostTensor::<f32, m![Out]>::from_vec(bias.clone())
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-            ),
-            PhantomData,
+        let linear = modules::linear::Affine::new(
+            HostTensor::<bf16, m![Out, In]>::from_vec(weight.clone())
+                .to_hbm::<Chip, m![Out, In]>(&mut device.pdma)
+                .await
+                .unwrap(),
+            HostTensor::<f32, m![Out]>::from_vec(bias.clone())
+                .to_hbm::<Chip, m![Out]>(&mut device.pdma)
+                .await
+                .unwrap(),
         );
         let input = HostTensor::<bf16, m![R, In]>::from_vec(inputs.clone())
             .to_hbm::<Chip, m![R, In]>(&mut device.pdma)

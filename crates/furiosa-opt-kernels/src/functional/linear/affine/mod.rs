@@ -1,7 +1,7 @@
 //! Rows times transposed projection weights, with an optional per-output bias.
 
 use crate::functional::embedding::gather;
-use crate::functional::linear::Linear;
+use crate::functional::linear::{Linear, linear};
 use crate::functional::normalization;
 use crate::functional::normalization::{Cluster, FeatureSlices};
 use crate::primitives::order::Packets;
@@ -61,19 +61,35 @@ pub struct Context<'a, D: Scalar, In: AxisName, Rows: AxisName> {
     pub output: HbmTensor<f32, m![1], m![Rows, Columns]>,
 }
 
-/// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
-/// is not empty, in FP32; columns past the weight rows are left as they were.
-impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Linear<()>
-    for (
-        &HbmTensor<X, m![1], m![Rows, In]>,
-        &mut HbmTensor<f32, m![1], m![Rows, Columns]>,
-        &Weights<In>,
-        &Bias,
-    )
+/// The live input rows of a context, into its output rows.
+impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Linear
+    for (&mut Context<'_, X, In, Rows>, &Weights<In>, &Bias)
 {
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (input, output, weight, bias) = self;
+        let (context, weight, bias) = self;
+        let (input, _) = context.input.stage(device);
+        linear(device, (&input, weight, bias, &mut context.output))
+    }
+}
+
+/// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
+/// is not empty, in FP32; columns past the weight rows are left as they were.
+impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Linear
+    for (
+        &HbmTensor<X, m![1], m![Rows, In]>,
+        &Weights<In>,
+        &Bias,
+        &mut HbmTensor<f32, m![1], m![Rows, Columns]>,
+    )
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let (input, weight, bias, output) = self;
         type Chunk<In> = Symbol<normalization::Chunk<In>>;
         let input = contramap::<
             DmTensor<X, m![1], Cluster, FeatureSlices<In>, m![Rows, In % ({ Chunk<In> })]>,

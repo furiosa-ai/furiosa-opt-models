@@ -8,6 +8,7 @@ use crate::functional::linear::linear;
 use crate::functional::normalization::Shift;
 use crate::functional::shape::packed::{Modality, Timestep};
 use crate::primitives::{Transport, contramap};
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -71,9 +72,10 @@ where
         time: &'x HbmTensor<f32, Chips, m![Timestep, In]>,
     ) -> Self::Output {
         let activated = silu(&mut *device, time.view());
+        let activated = Live::<(), Timestep>::all().with(activated.view());
         let projected: Projected<In, ShiftScale<W>, Timestep, Chips> = linear(
             &mut *device,
-            (activated.view(), (self.weight.borrow(), self.bias.borrow())),
+            (activated, self.weight.borrow(), self.bias.borrow()),
         );
         let mut packed: HbmTensor<bf16, Chips, m![Timestep, { Symbol<ShiftScale<W>> }]> =
             HbmTensor::new();

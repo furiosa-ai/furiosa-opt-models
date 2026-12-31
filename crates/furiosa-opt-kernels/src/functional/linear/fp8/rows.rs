@@ -355,15 +355,16 @@ impl<I: AxisName, O: AxisName, R: AxisName> Swiglu
 }
 
 /// Each live row projected as it would be alone.
-impl<I: AxisName, O: AxisName, R: AxisName> Linear<Rows<R, O>>
-    for (Live<(), R>, &Rows<R, I>, &Weight<I, O>)
-{
+impl<I: AxisName, O: AxisName, R: AxisName> Linear for (Live<&Rows<R, I>, R>, &Weight<I, O>, &()) {
+    type Output = Rows<R, O>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Rows<R, O> {
-        let (live, rows, weight) = self;
-        let rows = Quantized::new(&mut *device, live, rows);
+        let (input, weight, bias) = self;
+        let live = input.with(());
+        let rows = Quantized::new(&mut *device, live, input.value());
         let landed = Landed::<I, O>::of(&mut *device, weight);
-        let projected = linear(&mut *device, (live, &rows, weight, landed));
+        let projected = linear(&mut *device, (live.with(&rows), (weight, landed), bias));
         Slab::<I, O>::store(device, live, &projected)
     }
 }
@@ -492,20 +493,29 @@ impl<I: AxisName, O: AxisName> Landed<I, O> {
 }
 
 /// The live rows through `weight`, whose first slab has landed.
-impl<I: AxisName, O: AxisName, R: AxisName> Linear<Projected<I, O, R>>
-    for (Live<(), R>, &Quantized<I, R>, &Weight<I, O>, Landed<I, O>)
+impl<I: AxisName, O: AxisName, R: AxisName> Linear
+    for (
+        Live<&Quantized<I, R>, R>,
+        (&Weight<I, O>, Landed<I, O>),
+        &(),
+    )
 {
+    type Output = Projected<I, O, R>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Projected<I, O, R> {
         let (
             live,
-            rows,
-            weight,
-            Landed {
-                scales,
-                slab: mut next,
-            },
+            (
+                weight,
+                Landed {
+                    scales,
+                    slab: mut next,
+                },
+            ),
+            (),
         ) = self;
+        let rows = *live.value();
         let mut output = DmTensor::new();
         let mut run = |device: &mut Device, weight: &Sliced<f8e4m3, _, _, _>, slab: usize| {
             let scale = Slab::<I, O>::hold(device, &scales, slab);
@@ -578,7 +588,7 @@ mod tests {
         linear: &Weight<I, O>,
         rows: &Rows<Eight, I>,
     ) -> Rows<Eight, O> {
-        linear.forward(device, (Live::all(), rows))
+        linear.forward(device, Live::all().with(rows))
     }
 
     async fn run<I: AxisName, O: AxisName>(

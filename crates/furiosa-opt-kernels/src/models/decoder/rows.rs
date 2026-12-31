@@ -142,13 +142,12 @@ impl<I, O, Codes, Scales, const Q: Quantization, Extra> Module<&Rows<I>>
 where
     I: AxisName,
     O: AxisName,
-    Scaled<Codes, Scales, Q, Extra>:
-        for<'x> Module<(Live<(), Capacity>, &'x Rows<I>), Output = Rows<O>>,
+    Scaled<Codes, Scales, Q, Extra>: for<'x> Module<Live<&'x Rows<I>, Capacity>, Output = Rows<O>>,
 {
     type Output = Rows<O>;
 
     fn forward(&self, device: &mut Device, rows: &Rows<I>) -> Rows<O> {
-        self.0.forward(device, (Live::all(), rows))
+        self.0.forward(device, Live::all().with(rows))
     }
 }
 

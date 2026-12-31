@@ -7,7 +7,7 @@
 //! Register and class-token rows belong to the parent tree.
 
 use crate::Module;
-use crate::modules::linear::{Affine, Unrounded};
+use crate::functional::linear::linear;
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use core::borrow::Borrow;
@@ -55,9 +55,9 @@ where
     ) -> Self::Output {
         let weight: &HbmTensor<bf16, C, Layout> = self.weight.borrow();
         let bias: &HbmTensor<f32, C, BiasLayout> = self.bias.borrow();
-        let projection: Unrounded<Parts, Hidden, C, _, _> =
-            Unrounded(Affine::new(weight, bias), PhantomData);
-        projection.forward(device, input)
+        let mut output = HbmTensor::new();
+        linear(device, (input, weight, bias, &mut output));
+        output
     }
 }
 

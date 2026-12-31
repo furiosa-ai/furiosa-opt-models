@@ -124,7 +124,7 @@ pub struct MultimodalEmbedder<Norm, Projection> {
 impl<X, Dest, Y, O, Norm, Projection> Module<(X, Dest)> for MultimodalEmbedder<Norm, Projection>
 where
     Norm: Module<X, Output = Y>,
-    Projection: Module<(Y, Dest), Output = O>,
+    Projection: for<'y> Module<(&'y Y, Dest), Output = O>,
 {
     type Output = O;
 
@@ -133,7 +133,7 @@ where
             .embedding_pre_projection_norm
             .forward(&mut *device, input);
         self.embedding_projection
-            .forward(device, (normalized, output))
+            .forward(device, (&normalized, output))
     }
 }
 

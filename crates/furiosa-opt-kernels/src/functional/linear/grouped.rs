@@ -61,18 +61,21 @@ where
 }
 
 /// Rows in HBM through the packed `weight` into the caller's rows.
-impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory> Linear<()>
+impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory> Linear
     for (
         &HbmTensor<bf16, Chips, m![R, In]>,
-        &mut HbmTensor<bf16, Chips, m![R, Out]>,
         &Grouped<In, Out, Chips, X>,
+        &(),
+        &mut HbmTensor<bf16, Chips, m![R, Out]>,
     )
 where
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (input, output, weight) = self;
+        let (input, weight, (), output) = self;
         Packed(weight.tensor()).project(device, input, &mut GroupedOut(output));
     }
 }
@@ -80,19 +83,21 @@ where
 /// Project a checked prefix into caller-owned storage. The grouped coefficient layout always
 /// uses 256-row blocks; a different block size fails at compilation. Rows outside the returned
 /// interval are untouched, and an empty prefix issues no row or coefficient transfer.
-impl<In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M + 'static, X: Memory>
-    Linear<Live<(), R>>
+impl<In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M + 'static, X: Memory> Linear
     for (
         &Live<&HbmTensor<bf16, Chips, m![R, In]>, R, B>,
-        &mut HbmTensor<bf16, Chips, m![R, Out]>,
         &Grouped<In, Out, Chips, X>,
+        &(),
+        &mut HbmTensor<bf16, Chips, m![R, Out]>,
     )
 where
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
+    type Output = Live<(), R>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Live<(), R> {
-        let (input, output, weight) = self;
+        let (input, weight, (), output) = self;
         const {
             assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
             assert!(R::SIZE.is_multiple_of(256));

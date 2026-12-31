@@ -251,7 +251,7 @@ fn layer<Position, Windows: AxisName>(
     let down = &layer.mlp.down_proj;
     let landed = Landed::of(device, &down.0);
     let rows = Quantized::new(&mut *device, live, &product);
-    let branch = linear(device, (live, &rows, &down.0, landed));
+    let branch = linear(device, (live.with(&rows), (&down.0, landed), &()));
     (hidden, branch)
 }
 
@@ -291,7 +291,10 @@ fn through<I: AxisName, O: AxisName>(
     (projection, landed): (&Linear<I, O>, Landed<I, O>),
     rows: &Quantized<I, Batch>,
 ) -> Rows<O> {
-    let projected = linear(&mut *device, (live, rows, &projection.0, landed));
+    let projected = linear(
+        &mut *device,
+        (live.with(rows), (&projection.0, landed), &()),
+    );
     projection::Slab::store(device, live, &projected)
 }
 

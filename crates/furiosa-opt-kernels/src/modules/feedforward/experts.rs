@@ -29,10 +29,13 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
         linear(
             device,
             (
-                indices,
-                |r, _| input.view().tile::<m![R], 1, m![R = 1 # R, I]>(r),
+                (
+                    |r, _| input.view().tile::<m![R], 1, m![R = 1 # R, I]>(r),
+                    indices,
+                    &self.first,
+                ),
                 &self.weights,
-                &self.first,
+                &(),
             ),
         )
     }
@@ -51,15 +54,18 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
         linear(
             device,
             (
-                indices,
-                |r, k| {
-                    input
-                        .view()
-                        .tile::<m![R], 1, m![R = 1 # R, K, I]>(r)
-                        .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, I]>(k)
-                },
+                (
+                    |r, k| {
+                        input
+                            .view()
+                            .tile::<m![R], 1, m![R = 1 # R, K, I]>(r)
+                            .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, I]>(k)
+                    },
+                    indices,
+                    &self.first,
+                ),
                 &self.weights,
-                &self.first,
+                &(),
             ),
         )
     }

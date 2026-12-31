@@ -3,13 +3,13 @@
 
 use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry;
+use crate::functional::linear::fp8::TensorWeight;
 use crate::models::decoder;
 use crate::models::decoder::{Config, ProjectedHeads};
 use crate::modules::activation::Silu;
 use crate::modules::elementwise::Add;
 use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
-use crate::modules::linear::scaled::TensorScaled;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
@@ -62,7 +62,7 @@ type KvHeadsOf<D> = ProjectedHeads<Scaled<Hidden, KvWidth, D>, decoder::HeadView
 
 /// A static per-tensor FP8 projection of `In` inputs to `Out` outputs of scalar `D`,
 /// as the served checkpoint stores it.
-type Scaled<In, Out, D = bf16> = TensorScaled<In, Out, D>;
+type Scaled<In, Out, D = bf16> = TensorWeight<In, Out, D>;
 
 type Norm<Hidden, const EPSILON: usize = NORM_EPSILON> = RmsNorm<Hidden, EPSILON>;
 

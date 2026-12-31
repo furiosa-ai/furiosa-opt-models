@@ -5,13 +5,14 @@
 pub use super::dit::Width;
 use crate::Module;
 use crate::functional::convolution::image;
+use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::functional::rotary;
 use crate::functional::shape::Sum;
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::diffusion::AdaptiveNorm;
 use crate::modules::elementwise::Add;
-use crate::modules::linear::Coefficients;
+use crate::modules::linear::Affine;
 use crate::modules::normalization::head::HeadNorm;
 use crate::modules::rotary::Adjacent;
 use crate::modules::sequence::Concat;
@@ -62,7 +63,10 @@ impl<I: AxisName, T: AxisName> Module<(&Sample<I>, &Encoded<T>)> for Embedding {
     }
 }
 
-type Linear<I, O> = Coefficients<bf16, I, O, 1>;
+type Linear<I, O> = Affine<
+    HbmTensor<bf16, m![1], m![{ Symbol<Outputs<O>> }, { Symbol<Inputs<I>> }]>,
+    [HbmTensor<bf16, m![1], m![{ Symbol<Outputs<O>> }]>; 1],
+>;
 
 /// Adds time, optional learned guidance, and pooled text embeddings.
 #[derive(DeviceSend)]

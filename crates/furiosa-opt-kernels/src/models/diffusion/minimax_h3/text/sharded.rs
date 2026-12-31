@@ -40,10 +40,7 @@ where
         device: &mut Device,
         input: &Live<FeaturePanels<I, H, R, T, C>, R, T>,
     ) -> Self::Output {
-        input.with(linear(
-            device,
-            (input.value(), &input.with(()), self.weight.tensor()),
-        ))
+        linear(device, (input, self.weight.tensor(), &()))
     }
 }
 
@@ -70,7 +67,7 @@ where
         device: &mut Device,
         input: &Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
     ) -> Self::Output {
-        linear(device, (input, self.weight.tensor()))
+        linear(device, (input, self.weight.tensor(), &()))
     }
 }
 
@@ -97,13 +94,9 @@ where
         device: &mut Device,
         input: &Live<FeaturePanels<I, H, R, T, C>, R, T>,
     ) -> Self::Output {
-        input.with(linear(
-            device,
-            (
-                input.value(),
-                &input.with(()),
-                self.operation.weight.tensor(),
-            ),
-        ))
+        let mut output = FeaturePanels::new();
+        let weight = self.operation.weight.tensor();
+        linear(device, (input, weight, &(), &mut output));
+        input.with(output)
     }
 }

@@ -4,11 +4,12 @@ use super::NormalizedEncoder;
 use crate::Module;
 use crate::functional::activation;
 use crate::functional::attention::table::Offset;
+use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::modules::attention::dot_product;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::{First, Identity};
 use crate::modules::language::{self, FeatureHead, Readout};
-use crate::modules::linear::Coefficients;
+use crate::modules::linear::Affine;
 use crate::modules::normalization::{LayerNorm, Normalize};
 use crate::modules::{attention, feedforward, transformer};
 use crate::tensor::memory::Transfer;
@@ -119,7 +120,10 @@ pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
     Add,
 >;
 
-pub type Linear<In, Out, const BIAS: usize = 1> = Coefficients<f32, In, Out, BIAS>;
+pub type Linear<In, Out, const BIAS: usize = 1> = Affine<
+    HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }, { Symbol<Inputs<In>> }]>,
+    [HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }]>; BIAS],
+>;
 
 pub type Norm<Width> = LayerNorm<Vector<Width>, Scalar<f32>>;
 

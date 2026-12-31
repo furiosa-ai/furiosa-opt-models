@@ -3,7 +3,7 @@ use super::tiling::{BAND, Routing, Shape};
 use crate::functional::linear::{Groups, Matrix};
 use crate::functional::linear::{Linear, linear};
 use crate::functional::normalization;
-use crate::functional::normalization::Part;
+use crate::functional::normalization::{Part, Spread};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, TRF};
 use crate::primitives::hardware::ve::{self, Packets, Routed, Sink, Turned};
@@ -11,6 +11,7 @@ use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
 use crate::tensor::layout;
 use crate::tensor::layout::RowGroups as Layout;
 use crate::tensor::live::Live;
+use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude;
 use furiosa_opt_std::prelude::*;
@@ -1127,13 +1128,19 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
 
 /// The live rows of `staged` through `weight`, whose first slab has `landed`: each slab issues
 /// before the one before it contracts, so it arrives meanwhile.
-impl<In: AxisName, Out: AxisName, Rows: AxisName, W: Matrix<In = In, Out = Out>>
-    Linear<Result<In, Out, Rows>>
-    for (Live<(), Rows>, &Staged<In, Out, Rows>, &W, Landed<In, Out>)
+impl<In: AxisName, Out: AxisName, Rows: AxisName, W: Matrix<In = In, Out = Out>> Linear
+    for (
+        Live<&Staged<In, Out, Rows>, Rows>,
+        (&W, Landed<In, Out>),
+        &(),
+    )
 {
+    type Output = Result<In, Out, Rows>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Result<In, Out, Rows> {
-        let (live, staged, weight, landed) = self;
+        let (live, (weight, landed), ()) = self;
+        let staged = *live.value();
         let mut result = DmTensor::new();
         let mut run = |device: &mut Device, weight: &Resident<In, Out>, slab: usize| {
             for group in 0..live.count::<layout::Lanes<Rows>>() {
@@ -1153,10 +1160,9 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, W: Matrix<In = In, Out = Out>>
     }
 }
 
-/// The live row groups of `input` through the contraction, `group(at)` the rows of group `at`:
-/// every row at once when all are live, else each live group in its lanes.
-impl<In, Out, Rows, V, U, W, Group> Linear<Result<In, Out, Rows>>
-    for (Live<PhantomData<Rows>, Rows>, V, Group, &W)
+/// The live row groups of an input through the contraction, given whole and by a function of the
+/// group: every row at once when all are live, else each live group in its lanes.
+impl<In, Out, Rows, V, U, W, Group> Linear for (Live<(V, Group), Rows>, &W, &())
 where
     In: AxisName,
     Out: AxisName,
@@ -1166,13 +1172,17 @@ where
     W: Matrix<In = In, Out = Out>,
     Group: Fn(usize) -> U,
 {
+    type Output = Result<In, Out, Rows>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Result<In, Out, Rows> {
-        let (live, input, group, weight) = self;
+        let (input, weight, ()) = self;
+        let live = input.with(());
+        let (input, group) = input.into_value();
         if live.count::<layout::Lanes<Rows>>() == <Groups<Rows> as M>::SIZE {
             return Contraction::<In, Out>::resident(device, weight, input, |_, _| Rounded);
         }
-        let rows = Staged::<In, Out, Rows>::of(device, live.with(()), group);
+        let rows = Staged::<In, Out, Rows>::of(device, live, group);
         let mut result = DmTensor::new();
         #[unroll]
         for slab in 0..<Passes<In, Out> as M>::SIZE {
@@ -1186,12 +1196,63 @@ where
     }
 }
 
+/// The live rows of a launch on chip, each group of rows read where it lies.
+impl<In, Out, Rows, C: M, S: M, F: M, W> Linear
+    for (
+        Live<&DmTensor<bf16, m![1], C, S, m![Rows, { F }]>, Rows>,
+        &W,
+        &(),
+    )
+where
+    In: AxisName,
+    Out: AxisName,
+    Rows: AxisName,
+    W: Matrix<In = In, Out = Out>,
+{
+    type Output = Result<In, Out, Rows>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (live, weight, bias) = self;
+        let input = *live.value();
+        let rows = live.with((input.view(), |at| {
+            layout::RowGroups::<Rows>::group(input.view(), at)
+        }));
+        linear(device, (rows, weight, bias))
+    }
+}
+
+/// The same rows into the feature slices the next projection reads, which keep them live.
+impl<In, Out, Rows, C: M, S: M, F: M, W> Linear
+    for (
+        &Live<DmTensor<bf16, m![1], C, S, m![Rows, { F }]>, Rows>,
+        &W,
+        &(),
+    )
+where
+    In: AxisName,
+    Out: AxisName,
+    Rows: AxisName,
+    W: Matrix<In = In, Out = Out>,
+{
+    type Output = Live<Spread<Out, Rows>, Rows>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias) = self;
+        let mut output = DmTensor::new();
+        let projected = linear(&mut *device, (input.with(input.value()), weight, bias));
+        contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), output.view_mut()));
+        input.with(output)
+    }
+}
+
 /// The live rows of an HBM envelope projected into BF16 rows of a window of it, a band of rows at
 /// a time: the dense live contraction stages each band's live lane groups from where they are
 /// stored, and the projected rows are written at their rows of the window, which starts with the
 /// live rows' first band. The live rows start at a band, and a band past them costs nothing, so a
 /// few live rows of a wide envelope cost one band.
-impl<In, Out, Rows, Window, S, O, W> Linear<()> for (Live<(), Rows>, &S, &mut O, &W)
+impl<In, Out, Rows, Window, S, O, W> Linear for (Live<&S, Rows>, &W, &(), &mut O)
 where
     In: AxisName,
     Out: AxisName,
@@ -1201,19 +1262,23 @@ where
     O: Stored<Rows = Window>,
     W: Matrix<In = In, Out = Out>,
 {
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (live, input, output, weight) = self;
+        let (live, weight, bias, output) = self;
+        let input = *live.value();
         let (first, bands) = live.groups::<Line>();
         for band in 0..bands {
             let rows = live.subrange(band * BAND, BAND).rows();
             let projected = linear(
                 &mut *device,
                 (
-                    Live::<(), Line>::all().subrange(0, rows).with(PhantomData),
-                    input.band(first + band),
-                    |at| input.group(first + band, at),
+                    Live::<(), Line>::all()
+                        .subrange(0, rows)
+                        .with((input.band(first + band), |at| input.group(first + band, at))),
                     weight,
+                    bias,
                 ),
             );
             contramap::<_, { Transport::Tdma }, (), _>(
@@ -1226,16 +1291,22 @@ where
 
 /// Every row of an HBM envelope into `output` as unrounded FP32 sums: each weight tile `tile(at)`
 /// loads once, and every band of rows is written beside it.
-impl<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName> Linear<()>
+impl<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName, W> Linear
     for (
         &HbmTensor<bf16, Chips, m![Rows, In]>,
+        &W,
+        &(),
         &mut HbmTensor<f32, Chips, m![Rows, Out]>,
-        &HbmTensor<bf16, Chips, m![Out, In]>,
     )
+where
+    W: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
 {
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (input, output, weight) = self;
+        let (input, weight, (), output) = self;
+        let weight = weight.borrow();
         type Slab<In, Out, Rows> = m![
             { SlabIndex<In, Out> } = 1 # ({ SlabIndex<In, Out> }),
             Rows,
@@ -1316,20 +1387,19 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
 
 /// Each output `bf16(x . w + bias)` with the bias added to the FP32 sum, so the output rounds
 /// once; each offset is an eight-element FP32 vector.
-impl<Rows: AxisName, In: AxisName, Out: AxisName, Chips: M, S: M, E: M, X: M>
-    Linear<Result<In, Out, Rows, X>>
+impl<Rows: AxisName, In: AxisName, Out: AxisName, Chips: M, S: M, E: M, X: M> Linear
     for (
-        DmTensorView<'_, bf16, X, Chips, S, E>,
-        (
-            &HbmTensor<bf16, X, m![Out, In]>,
-            &HbmTensor<f32, X, m![Out, 1 # 8]>,
-        ),
+        Live<DmTensorView<'_, bf16, X, Chips, S, E>, Rows>,
+        &HbmTensor<bf16, X, m![Out, In]>,
+        &HbmTensor<f32, X, m![Out, 1 # 8]>,
     )
 {
+    type Output = Result<In, Out, Rows, X>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Result<In, Out, Rows, X> {
-        let (input, (weight, bias)) = self;
-        Contraction::<In, Out>::resident(device, weight, input, |device, slab| {
+        let (input, weight, bias) = self;
+        Contraction::<In, Out>::resident(device, weight, input.into_value(), |device, slab| {
             let in_dm: DmTensor<
                 f32,
                 X,
@@ -1424,7 +1494,7 @@ mod tests {
         );
         let mut output = RowMajor::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (before.view(), output.view_mut()));
-        weight.forward(&mut *device, (live, input, &mut output));
+        weight.forward(&mut *device, (live.with(input), &mut output));
         output
     }
 
@@ -1444,7 +1514,7 @@ mod tests {
         );
         let mut output = Grouped::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (before.view(), output.view_mut()));
-        weight.forward(&mut *device, (live, input, &mut output));
+        weight.forward(&mut *device, (live.with(input), &mut output));
         output
     }
 

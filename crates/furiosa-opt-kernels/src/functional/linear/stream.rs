@@ -192,12 +192,12 @@ pub(crate) type Column<Hidden, V> = m![
 ];
 
 /// Every row's logits into `candidates`, pass by pass while each pass is live.
-impl<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static> Linear<()>
+impl<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static> Linear
     for (
         &Spread<Hidden, Rows, Chips>,
-        &mut Candidates<'_, Hidden, V, Rows, Chips>,
         &Matrix,
         &Offset,
+        &mut Candidates<'_, Hidden, V, Rows, Chips>,
     )
 where
     Hidden: AxisName,
@@ -206,9 +206,11 @@ where
     Matrix: Borrow<HbmTensor<bf16, Chips, m![V, Hidden]>>,
     Offset: Borrow<Columns<Hidden, V, f32, Chips>>,
 {
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (input, candidates, weight, bias) = self;
+        let (input, weight, bias, candidates) = self;
         let bias = bias.borrow();
         let lanes = Pass::<Hidden, V>::lanes::<Rows, Groups<Rows>, _, _>(device, input.view());
         Pass::<Hidden, V>::each(device, weight.borrow(), |device, weight, pass| {
@@ -254,12 +256,12 @@ where
 }
 
 /// Every row's scores into `scores`, a pass's columns while the pass is live.
-impl<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static> Linear<()>
+impl<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static> Linear
     for (
         &Spread<Hidden, Rows, Chips>,
-        &mut HbmTensor<f32, Chips, m![Rows, V]>,
         &Matrix,
         &Offset,
+        &mut HbmTensor<f32, Chips, m![Rows, V]>,
     )
 where
     Hidden: AxisName,
@@ -268,9 +270,11 @@ where
     Matrix: Borrow<HbmTensor<bf16, Chips, m![V, Hidden]>>,
     Offset: Borrow<Columns<Hidden, V, f32, Chips>>,
 {
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (input, scores, weight, bias) = self;
+        let (input, weight, bias, scores) = self;
         let bias = bias.borrow();
         Pass::<Hidden, V>::each(device, weight.borrow(), |device, weight, pass| {
             for tile in 0..<m![Rows / ({ RowTile<Rows> })] as M>::SIZE {
@@ -554,7 +558,7 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::functional::attention::geometry::Hidden;
-    use crate::modules::linear::{Affine, Biased};
+    use crate::modules::linear::Affine;
     use crate::tensor::live::Rows;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -564,7 +568,7 @@ mod tests {
     #[device(chip = 1)]
     fn scored<H: AxisName, V: AxisName, R: AxisName>(
         device: &mut Device,
-        head: &Biased<H, V>,
+        head: &Affine<HbmTensor<bf16, Chip, m![V, H]>, HbmTensor<f32, Chip, m![V]>>,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
     ) -> HbmTensor<f32, Chip, m![R, V]> {
         let input = contramap::<Spread<H, R>, { Transport::Tdma }, (), _>(device, input);
@@ -610,13 +614,13 @@ mod tests {
             input[row * H::SIZE + second] = bf16::from_f32(2.0);
         }
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let head = Biased::<H, Vocabulary>::new(
+        let head = Affine::new(
             HostTensor::<bf16, m![Vocabulary, H]>::from_vec(weight.clone())
-                .to_hbm(&mut device.pdma)
+                .to_hbm::<Chip, m![Vocabulary, H]>(&mut device.pdma)
                 .await
                 .unwrap(),
             HostTensor::<f32, m![Vocabulary]>::from_vec(bias.clone())
-                .to_hbm(&mut device.pdma)
+                .to_hbm::<Chip, m![Vocabulary]>(&mut device.pdma)
                 .await
                 .unwrap(),
         );

@@ -63,7 +63,7 @@ impl<R: AxisName, K: AxisName, W: AxisName>
         device: &mut Device,
         (rows, probabilities): (&Rows<R, K, W, m![1]>, &Probabilities<R, K, m![1]>),
     ) -> Self::Output {
-        linear(device, (rows, probabilities))
+        linear(device, (rows, probabilities, &()))
     }
 }
 
@@ -78,6 +78,6 @@ impl<R: AxisName, K: AxisName, W: AxisName, const N: usize>
         (rows, probabilities): (&Rows<R, K, W, ChipMap<N>>, &Probabilities<R, K, ChipMap<N>>),
     ) -> Self::Output {
         let rows = all_reduce(&mut *device, rows);
-        linear(device, (&rows, probabilities))
+        linear(device, (&rows, probabilities, &()))
     }
 }

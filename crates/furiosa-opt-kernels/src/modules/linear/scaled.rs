@@ -1,363 +1,61 @@
+//! Quantized weights as projections of themselves without a bias, and the input quantizers their
+//! contractions take.
+
 use crate::Module;
-use crate::functional::elementwise::cast::CastTo;
-use crate::functional::linear::Matrix;
-use crate::functional::linear::fp8::{Scale, Vector};
-use crate::functional::linear::linear;
 use crate::functional::linear::nvfp4::Half;
-use crate::functional::linear::nvfp4::rows::{Rows, Staged};
-use crate::functional::normalization::Spread;
-use crate::modules::linear::Affine;
-use crate::primitives::{Transport, contramap};
+use crate::functional::linear::nvfp4::rows::Staged;
+use crate::functional::linear::{self, linear};
+use crate::functional::quantization::quantize;
 use crate::tensor::live::Live;
-use crate::tensor::quantization::{BlockScales, GroupScales, Quantization, Scaled, TensorScale};
-use crate::tensor::{Chip, quantization};
-use core::borrow::Borrow;
-use core::marker::PhantomData;
+use crate::tensor::quantization::{InputScales, Quantization, Scaled};
 use furiosa_opt_std::prelude::*;
 
-/// A quantized weight a contraction reads as BF16 tiles projects as the affine projection of
-/// itself without a bias: the live rows of a launch.
-impl<
-    'x,
-    I: AxisName,
-    O: AxisName,
-    Codes,
-    Scales,
-    const Q: Quantization,
-    Extra,
-    Rows: AxisName,
-    Chips: M,
-    P: M,
-    F: M,
-> Module<&'x Live<DmTensor<bf16, m![1], Chips, P, m![Rows, { F }]>, Rows>>
+impl<X, Y, Codes, Scales, const Q: Quantization, Extra> Module<X>
     for Scaled<Codes, Scales, Q, Extra>
 where
-    Self: Matrix<In = I, Out = O>,
+    for<'a> (X, &'a Self, &'a ()): linear::Linear<Output = Y>,
 {
-    type Output = Live<Spread<O, Rows>, Rows>;
+    type Output = Y;
+
+    fn forward(&self, device: &mut Device, input: X) -> Y {
+        linear(device, (input, self, &()))
+    }
+}
+
+/// BF16 inputs enter the contraction as they are.
+impl<I: AxisName> Module<Half<I>> for () {
+    type Output = Half<I>;
+
+    fn forward(&self, _: &mut Device, input: Half<I>) -> Half<I> {
+        input
+    }
+}
+
+impl<I: AxisName> Module<Half<I>> for InputScales {
+    type Output = Half<I>;
+
+    fn forward(&self, device: &mut Device, input: Half<I>) -> Self::Output {
+        quantize(device, (input, self))
+    }
+}
+
+/// BF16 rows enter the contraction as they are.
+impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>)> for () {
+    type Output = Staged<I, O, R>;
+
+    fn forward(&self, _: &mut Device, (_, rows): (Live<(), R>, Staged<I, O, R>)) -> Self::Output {
+        rows
+    }
+}
+
+impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>)> for InputScales {
+    type Output = Staged<I, O, R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &'x Live<DmTensor<bf16, m![1], Chips, P, m![Rows, { F }]>, Rows>,
+        (live, rows): (Live<(), R>, Staged<I, O, R>),
     ) -> Self::Output {
-        Affine::new(self, ()).forward(device, input)
-    }
-}
-
-/// One contiguous row through a quantized weight, as through its affine projection.
-impl<I: AxisName, O: AxisName, Codes, Scales, const Q: Quantization, Extra>
-    Module<HbmTensorView<'_, bf16, Chip, m![I]>> for Scaled<Codes, Scales, Q, Extra>
-where
-    Self: Matrix<Chip, In = I, Out = O>,
-{
-    type Output = Vector<O>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: HbmTensorView<'_, bf16, Chip, m![I]>,
-    ) -> Self::Output {
-        Affine::new(self, ()).forward(device, input)
-    }
-}
-
-/// A row in HBM through a quantized weight, as through its affine projection.
-impl<I: AxisName, O: AxisName, Codes, Scales, const Q: Quantization, Extra> Module<&Vector<I>>
-    for Scaled<Codes, Scales, Q, Extra>
-where
-    Self: Matrix<Chip, In = I, Out = O>,
-{
-    type Output = Vector<O>;
-
-    fn forward(&self, device: &mut Device, input: &Vector<I>) -> Self::Output {
-        Affine::new(self, ()).forward(device, input)
-    }
-}
-
-/// A row read as its heads in order through a quantized weight.
-impl<
-    I: AxisName,
-    O: AxisName,
-    Codes,
-    Scales,
-    const Q: Quantization,
-    Extra,
-    Heads: AxisName,
-    Head: AxisName,
-> Module<&HbmTensor<bf16, Chip, m![Heads, Head]>> for Scaled<Codes, Scales, Q, Extra>
-where
-    Self: Matrix<Chip, In = I, Out = O>,
-{
-    type Output = Vector<O>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chip, m![Heads, Head]>,
-    ) -> Self::Output {
-        Affine::new(self, ()).forward(device, input)
-    }
-}
-
-/// Static per-tensor activation and weight scales: its checkpoint's `weight`, `weight_scale` and
-/// `input_scale`, the coefficients held as `W` and the scales as `S`, owned or borrowed.
-#[derive(DeviceSend)]
-pub struct TensorScaled<
-    In: AxisName,
-    Out: AxisName,
-    D: Scalar = bf16,
-    Chips: M = Chip,
-    W = HbmTensor<f8e4m3, Chips, m![Out, In]>,
-    S = Scale<Chips>,
-> {
-    /// Compile-time output dtype; the final projection casts its FP32 result to D.
-    pub output: PhantomData<D>,
-    /// E4M3 coefficients in [output, input] order.
-    pub weight: W,
-    /// Multiply the contracted result by this scale to restore weight units.
-    pub weight_scale: S,
-    /// Divide BF16 activations before E4M3 quantization, then multiply the result by this scale.
-    pub input_scale: S,
-    pub shape: PhantomData<fn() -> (In, Out, Chips)>,
-}
-
-impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M, W, S>
-    Module<HbmTensorView<'_, bf16, Chips, m![I]>> for TensorScaled<I, Out, D, Chips, W, S>
-where
-    bf16: CastTo<D>,
-    f32: CastEngineCast<D>,
-    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
-    S: Borrow<Scale<Chips>>,
-{
-    type Output = Vector<Out, D, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: HbmTensorView<'_, bf16, Chips, m![I]>,
-    ) -> Self::Output {
-        linear(
-            device,
-            (
-                input,
-                self.weight.borrow(),
-                self.weight_scale.borrow(),
-                self.input_scale.borrow(),
-            ),
-        )
-    }
-}
-
-impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M, W, S>
-    Module<&Vector<I, bf16, Chips>> for TensorScaled<I, Out, D, Chips, W, S>
-where
-    bf16: CastTo<D>,
-    f32: CastEngineCast<D>,
-    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
-    S: Borrow<Scale<Chips>>,
-{
-    type Output = Vector<Out, D, Chips>;
-
-    fn forward(&self, device: &mut Device, input: &Vector<I, bf16, Chips>) -> Self::Output {
-        self.forward(device, input.view())
-    }
-}
-
-impl<
-    I: AxisName,
-    Out: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M,
-    W,
-    S,
-> Module<&HbmTensor<bf16, Chips, m![Heads, Head]>> for TensorScaled<I, Out, D, Chips, W, S>
-where
-    bf16: CastTo<D>,
-    f32: CastEngineCast<D>,
-    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
-    S: Borrow<Scale<Chips>>,
-{
-    type Output = Vector<Out, D, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chips, m![Heads, Head]>,
-    ) -> Self::Output {
-        const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
-        let input: HbmTensorView<'_, bf16, Chips, m![I]> = input.view().relabel();
-        self.forward(device, input)
-    }
-}
-
-impl<I: AxisName, O: AxisName, Chips: M + 'static> Module<HbmTensorView<'_, bf16, Chips, m![I]>>
-    for Scaled<
-        HbmTensor<f8e4m3, Chips, m![O, I]>,
-        HbmTensor<f32, Chips, BlockScales<I, O>>,
-        { Quantization::FP8_BLOCK },
-    >
-{
-    type Output = Vector<O, bf16, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: HbmTensorView<'_, bf16, Chips, m![I]>,
-    ) -> Self::Output {
-        linear(device, (input, &self.codes, &self.scales))
-    }
-}
-
-impl<I: AxisName, O: AxisName, Chips: M + 'static> Module<&Vector<I, bf16, Chips>>
-    for Scaled<
-        HbmTensor<f8e4m3, Chips, m![O, I]>,
-        HbmTensor<f32, Chips, BlockScales<I, O>>,
-        { Quantization::FP8_BLOCK },
-    >
-{
-    type Output = Vector<O, bf16, Chips>;
-
-    fn forward(&self, device: &mut Device, input: &Vector<I, bf16, Chips>) -> Self::Output {
-        self.forward(device, input.view())
-    }
-}
-
-impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
-    Module<&HbmTensor<bf16, Chips, m![Heads, Head]>>
-    for Scaled<
-        HbmTensor<f8e4m3, Chips, m![O, I]>,
-        HbmTensor<f32, Chips, BlockScales<I, O>>,
-        { Quantization::FP8_BLOCK },
-    >
-{
-    type Output = Vector<O, bf16, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chips, m![Heads, Head]>,
-    ) -> Self::Output {
-        const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
-        let input: HbmTensorView<'_, bf16, Chips, m![I]> = input.view().relabel();
-        self.forward(device, input)
-    }
-}
-
-impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Module<&Vector<I>>
-    for Scaled<
-        HbmTensor<f4e2m1, Chip, m![O, I]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
-        Q,
-        (TensorScale, A),
-    >
-where
-    A: Module<Half<I>, Output = Half<I>>,
-{
-    type Output = Vector<O>;
-
-    fn forward(&self, device: &mut Device, input: &Vector<I>) -> Self::Output {
-        linear(device, (input, self))
-    }
-}
-
-impl<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization>
-    Module<(Live<(), R>, &Rows<R, I>)>
-    for Scaled<
-        HbmTensor<f4e2m1, Chip, m![O, I]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
-        Q,
-        (TensorScale, A),
-    >
-where
-    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
-{
-    type Output = Rows<R, O>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (live, input): (Live<(), R>, &Rows<R, I>),
-    ) -> Self::Output {
-        linear(device, (live, input, self))
-    }
-}
-
-/// The live rows of a launch on chip through one projection, into the feature slices the next
-/// projection reads; the projected rows keep the launch's live rows.
-impl<
-    'x,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    A,
-    C: M,
-    S: M,
-    F: M,
-    const Q: quantization::Quantization,
-> Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
-    for Scaled<
-        HbmTensor<f4e2m1, Chip, m![O, I]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
-        Q,
-        (TensorScale, A),
-    >
-where
-    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
-{
-    type Output = Live<Spread<O, R>, R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>,
-    ) -> Self::Output {
-        let staged =
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input.value());
-        self.spread(device, input.with(()), staged)
-    }
-}
-
-/// The live rows of a launch read in place from any on-chip placement through one projection,
-/// into the feature slices the next projection reads.
-impl<
-    'v,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    A,
-    C: M,
-    S: M,
-    E: M,
-    const Q: quantization::Quantization,
->
-    Module<(
-        Live<PhantomData<R>, R>,
-        DmTensorView<'v, bf16, Chip, C, S, E>,
-    )>
-    for Scaled<
-        HbmTensor<f4e2m1, Chip, m![O, I]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
-        Q,
-        (TensorScale, A),
-    >
-where
-    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
-{
-    type Output = Live<Spread<O, R>, R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (live, input): (
-            Live<PhantomData<R>, R>,
-            DmTensorView<'v, bf16, Chip, C, S, E>,
-        ),
-    ) -> Self::Output {
-        let mut staged = DmTensor::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (input, staged.view_mut()));
-        self.spread(device, live.with(()), staged)
+        quantize(device, (live, rows, self))
     }
 }

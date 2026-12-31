@@ -367,7 +367,10 @@ where
     );
     let attended: Rows<Width> = attended.relabel();
     let staged = stage(device, live, &attended);
-    let branch = linear(device, (live, &staged, &output.affine.weight, landed));
+    let branch = linear(
+        device,
+        (live.with(&staged), (&output.affine.weight, landed), &()),
+    );
     let branch = unstage::<Width, Hidden>(device, live, &branch);
     let rows = spread(device, live, &branch);
     let branch = layer.post_attention_layernorm.forward(&mut *device, &rows);
@@ -461,7 +464,7 @@ fn through<I: AxisName, O: AxisName>(
 ) -> Rows<O> {
     let projected = linear(
         &mut *device,
-        (live, staged, &projection.affine.weight, landed),
+        (live.with(staged), (&projection.affine.weight, landed), &()),
     );
     unstage::<I, O>(device, live, &projected)
 }

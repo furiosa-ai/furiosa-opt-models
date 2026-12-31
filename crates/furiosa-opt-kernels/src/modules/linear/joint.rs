@@ -36,6 +36,9 @@ where
         device: &mut Device,
         input: &'x HbmTensor<bf16, Chips, m![R, In]>,
     ) -> Self::Output {
-        linear(device, (input, self.0.tensor()))
+        let mut parts = [HbmTensor::new(), HbmTensor::new(), HbmTensor::new()];
+        linear(device, (input, self.0.tensor(), &(), &mut parts));
+        let [query, key, value] = parts;
+        (query, key, value)
     }
 }

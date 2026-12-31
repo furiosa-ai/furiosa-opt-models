@@ -2,8 +2,8 @@
 
 use super::{EPSILON, Hidden};
 use crate::Module;
+use crate::functional::linear::{self, linear};
 use crate::modules::elementwise::Add;
-use crate::modules::linear::{Affine, Unrounded};
 use crate::modules::normalization::LayerNorm;
 use crate::tensor::layout::Single;
 use crate::tensor::memory::{Dram, Memory, Transfer};
@@ -27,35 +27,25 @@ impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> fmt::Debug for Dens
     }
 }
 
-type Borrowed<'a, In, Out, C> =
-    Affine<&'a HbmTensor<bf16, C, m![Out, In]>, &'a HbmTensor<f32, C, m![Out]>>;
-
-impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Dense<In, Out, C, X>
-where
-    X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
-    X::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
-{
-    /// Lend the exact ordinary affine form used by both row-major and head-major projections.
-    pub fn view(&self) -> Borrowed<'_, In, Out, C> {
-        Affine::new(self.weight.borrow(), self.bias.borrow())
-    }
-}
-
 impl<I, O, In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Module<I>
     for Dense<In, Out, C, X>
 where
     X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
     X::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
-    for<'a> Borrowed<'a, In, Out, C>: Module<I, Output = O>,
+    for<'a> (
+        I,
+        &'a HbmTensor<bf16, C, m![Out, In]>,
+        &'a HbmTensor<f32, C, m![Out]>,
+    ): linear::Linear<Output = O>,
 {
     type Output = O;
 
     fn forward(&self, device: &mut Device, input: I) -> O {
-        self.view().forward(device, input)
+        linear(device, (input, self.weight.borrow(), self.bias.borrow()))
     }
 }
 
-/// The same converted affine parameters, evaluated by public `Unrounded` into FP32 rows.
+/// The same converted affine parameters, whose sums come out unrounded.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Readout<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Dram>(
@@ -77,8 +67,9 @@ where
     type Output = HbmTensor<f32, C, m![R, Out]>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<bf16, C, m![R, In]>) -> Self::Output {
-        let readout: Unrounded<In, Out, C, _, _> = Unrounded(self.0.view(), PhantomData);
-        readout.forward(device, input)
+        let mut output = HbmTensor::new();
+        self.0.forward(device, (input, &mut output));
+        output
     }
 }
 

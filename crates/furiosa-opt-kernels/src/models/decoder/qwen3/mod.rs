@@ -203,8 +203,7 @@ type HeadWidth<Count> = linear::HeadWidth<Count, Head>;
 /// A projection of dense heads: the live rows of a tile.
 impl<'x, In: AxisName, Count: AxisName>
     Module<(
-        Live<(), Capacity>,
-        &'x Rows<In>,
+        Live<&'x Rows<In>, Capacity>,
         &'x mut Lines<HeadWidth<Count>>,
     )> for DenseHeads<In, Count>
 {
@@ -213,28 +212,27 @@ impl<'x, In: AxisName, Count: AxisName>
     fn forward(
         &self,
         device: &mut Device,
-        (tile, rows, heads): (
-            Live<(), Capacity>,
-            &'x Rows<In>,
+        (rows, heads): (
+            Live<&'x Rows<In>, Capacity>,
             &'x mut Lines<HeadWidth<Count>>,
         ),
     ) {
         // SAFETY: the heads' features follow each other in head order; the alias ends with the call.
         let weight: HbmTensor<bf16, Chip, m![{ Symbol<HeadWidth<Count>> }, In]> =
             unsafe { self.weight.view().alias() };
-        Affine::new(&weight, ()).forward(device, (tile, rows, heads));
+        Affine::new(&weight, ()).forward(device, (rows, heads));
     }
 }
 
 /// A projection of channel-scaled weights: the live rows of a tile.
-impl<'x, Shape: M, R: AxisName, W, S, O> Module<(Live<(), R>, &'x S, &'x mut O)>
+impl<'x, Shape: M, R: AxisName, W, S, O> Module<(Live<&'x S, R>, &'x mut O)>
     for Parameter<Shape, Chip, W>
 where
-    for<'w> Affine<&'w W, ()>: Module<(Live<(), R>, &'x S, &'x mut O), Output = ()>,
+    for<'w> Affine<&'w W, ()>: Module<(Live<&'x S, R>, &'x mut O), Output = ()>,
 {
     type Output = ();
 
-    fn forward(&self, device: &mut Device, args: (Live<(), R>, &'x S, &'x mut O)) {
+    fn forward(&self, device: &mut Device, args: (Live<&'x S, R>, &'x mut O)) {
         Affine::new(&self.tensor, ()).forward(device, args);
     }
 }
@@ -307,48 +305,45 @@ impl<
 where
     Q: for<'x> Module<
             (
-                Live<(), Capacity>,
-                &'x Rows<Hidden<C>>,
+                Live<&'x Rows<Hidden<C>>, Capacity>,
                 &'x mut Lines<HeadWidth<QueryHeads<C>>>,
             ),
             Output = (),
         >,
     K: for<'x> Module<
             (
-                Live<(), Capacity>,
-                &'x Rows<Hidden<C>>,
+                Live<&'x Rows<Hidden<C>>, Capacity>,
                 &'x mut Lines<HeadWidth<KvHeads>>,
             ),
             Output = (),
         >,
     V: for<'x> Module<
             (
-                Live<(), Capacity>,
-                &'x Rows<Hidden<C>>,
+                Live<&'x Rows<Hidden<C>>, Capacity>,
                 &'x mut Lines<HeadWidth<KvHeads>>,
             ),
             Output = (),
         >,
     O: for<'x> Module<
             (
-                Live<(), Reach>,
-                &'x HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>,
+                Live<
+                    &'x HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>,
+                    Reach,
+                >,
                 &'x mut Lines<Hidden<C>>,
             ),
             Output = (),
         >,
     for<'w, 'x> Affine<&'w GateMatrix, ()>: Module<
             (
-                Live<(), Capacity>,
-                &'x Rows<Hidden<C>>,
+                Live<&'x Rows<Hidden<C>>, Capacity>,
                 &'x mut Lines<GateUp<Intermediate<C>>>,
             ),
             Output = (),
         >,
     for<'w, 'x> Affine<&'w DownMatrix, ()>: Module<
             (
-                Live<(), RowTile>,
-                &'x Lines<Intermediate<C>>,
+                Live<&'x Lines<Intermediate<C>>, RowTile>,
                 &'x mut Lines<Hidden<C>>,
             ),
             Output = (),
@@ -420,7 +415,7 @@ where
             );
 
             let mut heads = HbmTensor::new();
-            query.forward(&mut *device, (tile, &normalized, &mut heads));
+            query.forward(&mut *device, (tile.with(&normalized), &mut heads));
             let heads = adapters
                 .q_proj
                 .add(device, tile, &normalized, tile.start(), heads);
@@ -437,7 +432,7 @@ where
             queries = contramap::<_, { Transport::Tdma }, (), _>(device, (queries, at, &heads));
 
             let mut heads = HbmTensor::new();
-            key.forward(&mut *device, (tile, &normalized, &mut heads));
+            key.forward(&mut *device, (tile.with(&normalized), &mut heads));
             let heads = adapters
                 .k_proj
                 .add(device, tile, &normalized, tile.start(), heads);
@@ -450,7 +445,7 @@ where
             keys = contramap::<_, { Transport::Tdma }, (), _>(device, (keys, at, &heads));
 
             let mut heads = HbmTensor::new();
-            value.forward(&mut *device, (tile, &normalized, &mut heads));
+            value.forward(&mut *device, (tile.with(&normalized), &mut heads));
             let heads = adapters
                 .v_proj
                 .add(device, tile, &normalized, tile.start(), heads);
@@ -477,7 +472,7 @@ where
             let own = Live::<(), RowTile>::all().subrange(0, tile.rows());
             let reach = Live::<(), Reach>::all().subrange(tile.start(), tile.rows());
             let mut projected = HbmTensor::new();
-            (attention.o_proj).forward(&mut *device, (reach, &attended, &mut projected));
+            (attention.o_proj).forward(&mut *device, (reach.with(&attended), &mut projected));
             let projected = adapters
                 .o_proj
                 .add(device, reach, &attended, tile.start(), projected);
@@ -492,13 +487,14 @@ where
 
             let mut projected = HbmTensor::new();
             Affine::new(&gate_up.affine.weight, ())
-                .forward(&mut *device, (tile, &normalized, &mut projected));
+                .forward(&mut *device, (tile.with(&normalized), &mut projected));
             let projected =
                 (adapters.gate_up).add(device, tile, &normalized, tile.start(), projected);
             let mut product = HbmTensor::new();
             SwiGlu.forward(&mut *device, (&projected, &mut product, tile));
             let mut fed = HbmTensor::new();
-            Affine::new(&down.affine.weight, ()).forward(&mut *device, (own, &product, &mut fed));
+            Affine::new(&down.affine.weight, ())
+                .forward(&mut *device, (own.with(&product), &mut fed));
             let fed = adapters
                 .down_proj
                 .add(device, own, &product, tile.start(), fed);

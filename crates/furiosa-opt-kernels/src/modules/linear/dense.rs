@@ -5,7 +5,6 @@ use crate::Module;
 use crate::functional::linear::linear;
 use crate::functional::linear::{Matrix, Projected};
 use crate::tensor::Parameter;
-use crate::tensor::layout;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
@@ -46,6 +45,7 @@ where
     }
 }
 
+/// Rows on chip, all of them live.
 impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
     Module<&'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
 where
@@ -58,85 +58,20 @@ where
         device: &mut Device,
         input: &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
     ) -> Projected<In, Out, Rows> {
-        self.affine.forward(
-            device,
-            (Live::all().with(PhantomData), input.view(), |at| {
-                layout::RowGroups::<Rows>::group(input.view(), at)
-            }),
-        )
+        self.affine.forward(device, Live::all().with(input))
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Module<(
-        Live<(), Rows>,
-        &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-    )> for Linear<In, Out, m![1], T>
+/// Rows into the caller's.
+impl<'o, X, Y, In: AxisName, Out: AxisName, Chips: M, T, O> Module<(X, &'o mut O)>
+    for Linear<In, Out, Chips, T>
 where
-    T: Matrix<In = In, Out = Out>,
+    Affine<T, ()>: Module<(X, &'o mut O), Output = Y>,
 {
-    type Output = Projected<In, Out, Rows>;
+    type Output = Y;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (live, input): (
-            Live<(), Rows>,
-            &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-        ),
-    ) -> Projected<In, Out, Rows> {
-        self.affine.forward(
-            device,
-            (live.with(PhantomData), input.view(), |at| {
-                layout::RowGroups::<Rows>::group(input.view(), at)
-            }),
-        )
-    }
-}
-
-/// Rows in HBM, too many for data memory, project block by block into the caller's rows.
-impl<'x, 'o, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
-    Module<(
-        &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-        &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
-    )> for Linear<In, Out, Chips, T>
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-            &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
-        ),
-    ) {
-        linear(device, (input, output, self.tensor()));
-    }
-}
-
-/// Rows a composition moves in project as borrowed rows do.
-impl<'o, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
-    Module<(
-        HbmTensor<bf16, Chips, m![Rows, In]>,
-        &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
-    )> for Linear<In, Out, Chips, T>
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            HbmTensor<bf16, Chips, m![Rows, In]>,
-            &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
-        ),
-    ) {
-        self.forward(device, (&input, output));
+    fn forward(&self, device: &mut Device, args: (X, &'o mut O)) -> Y {
+        self.affine.forward(device, args)
     }
 }
 
@@ -154,50 +89,7 @@ where
         input: &'x HbmTensor<bf16, Chips, m![Rows, In]>,
     ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
         let mut output = HbmTensor::new();
-        self.forward(device, (input, &mut output));
+        linear(device, (input, self.tensor(), &(), &mut output));
         output
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Module<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
-where
-    T: Matrix<In = In, Out = Out>,
-{
-    type Output = Projected<In, Out, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-    ) -> Projected<In, Out, Rows> {
-        self.affine.forward(
-            device,
-            (Live::all().with(PhantomData), input.view(), |at| {
-                layout::RowGroups::<Rows>::group(input.view(), at)
-            }),
-        )
-    }
-}
-
-impl<'i, 'o, In: AxisName, Out: AxisName, Chips: M, Rows: AxisName, T>
-    Module<(
-        &'i HbmTensor<bf16, Chips, m![Rows, In]>,
-        &'o mut HbmTensor<f32, Chips, m![Rows, Out]>,
-    )> for Linear<In, Out, Chips, T>
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            &'i HbmTensor<bf16, Chips, m![Rows, In]>,
-            &'o mut HbmTensor<f32, Chips, m![Rows, Out]>,
-        ),
-    ) {
-        linear(device, (input, output, self.tensor()))
     }
 }

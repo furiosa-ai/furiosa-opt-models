@@ -10,6 +10,7 @@
 //! - A bias adds `bias / parts` to every K group's partial sums before the reduction, so each
 //!   output still rounds once; FP32 outputs hold the reduced sums unrounded.
 
+use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -444,94 +445,134 @@ where
 
 /// Rows in HBM into rows, block by block; the bias joins each sum before its one rounding.
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, D: CommitScalar<Lane = f32> + FetchCast<f32>>
-    Linear<()>
+    Linear
     for (
         &HbmTensor<bf16, Chips, m![R, I]>,
-        &mut HbmTensor<D, Chips, m![R, O]>,
         &HbmTensor<bf16, Chips, m![O, I]>,
         &HbmTensor<f32, Chips, m![O]>,
+        &mut HbmTensor<D, Chips, m![R, O]>,
     )
 {
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (input, output, weight, bias) = self;
+        let (input, weight, bias, output) = self;
         Projection::<I, O, R, Chips, _, D>::new(weight, bias).whole(device, input, output)
     }
 }
 
 /// Rows in HBM into head-major rows, block by block.
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear<()>
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear
     for (
         &HbmTensor<bf16, Chips, m![R, I]>,
-        &mut HbmTensor<bf16, Chips, m![O / ({ Symbol<H> }), R, O % ({ Symbol<H> })]>,
         &HbmTensor<bf16, Chips, m![O, I]>,
         &HbmTensor<f32, Chips, m![O]>,
+        &mut HbmTensor<bf16, Chips, m![O / ({ Symbol<H> }), R, O % ({ Symbol<H> })]>,
     )
 {
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (input, output, weight, bias) = self;
+        let (input, weight, bias, output) = self;
         Projection::<I, O, R, Chips, _, bf16>::new(weight, bias).whole(device, input, output)
     }
 }
 
 /// Head-major rows in HBM into rows, block by block.
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear<()>
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear
     for (
         &HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>,
-        &mut HbmTensor<bf16, Chips, m![R, O]>,
         &HbmTensor<bf16, Chips, m![O, I]>,
         &HbmTensor<f32, Chips, m![O]>,
+        &mut HbmTensor<bf16, Chips, m![R, O]>,
     )
 {
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (input, output, weight, bias) = self;
+        let (input, weight, bias, output) = self;
         Projection::<I, O, R, Chips, _, bf16>::new(weight, bias).whole(device, input, output)
     }
 }
 
-/// Rows in HBM into rows without a bias, block by block.
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Linear<()>
+/// Rows in HBM into new rows.
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Linear
     for (
         &HbmTensor<bf16, Chips, m![R, I]>,
-        &mut HbmTensor<bf16, Chips, m![R, O]>,
         &HbmTensor<bf16, Chips, m![O, I]>,
+        &HbmTensor<f32, Chips, m![O]>,
     )
 {
+    type Output = HbmTensor<bf16, Chips, m![R, O]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias) = self;
+        let mut output: Self::Output = HbmTensor::new();
+        linear(device, (input, weight, bias, &mut output));
+        output
+    }
+}
+
+/// Head-major rows in HBM into new rows.
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear
+    for (
+        &HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>,
+        &HbmTensor<bf16, Chips, m![O, I]>,
+        &HbmTensor<f32, Chips, m![O]>,
+    )
+{
+    type Output = HbmTensor<bf16, Chips, m![R, O]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias) = self;
+        let mut output: Self::Output = HbmTensor::new();
+        linear(device, (input, weight, bias, &mut output));
+        output
+    }
+}
+
+/// Rows in HBM into rows without a bias, block by block.
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, W> Linear
+    for (
+        &HbmTensor<bf16, Chips, m![R, I]>,
+        &W,
+        &(),
+        &mut HbmTensor<bf16, Chips, m![R, O]>,
+    )
+where
+    W: Borrow<HbmTensor<bf16, Chips, m![O, I]>>,
+{
+    type Output = ();
+
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let (input, output, weight) = self;
-        Projection::<I, O, R, Chips, _, bf16>::new(weight, &()).whole(device, input, output)
+        let (input, weight, bias, output) = self;
+        Projection::<I, O, R, Chips, _, bf16>::new(weight.borrow(), bias)
+            .whole(device, input, output)
     }
 }
 
 /// Rows in HBM through a `weight` whose output columns are three equal parts, each part of a row
 /// into its own output; a pass that computes one part's columns stores them there directly.
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
-    Linear<(
-        HbmTensor<bf16, Chips, m![R, W]>,
-        HbmTensor<bf16, Chips, m![R, W]>,
-        HbmTensor<bf16, Chips, m![R, W]>,
-    )>
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName> Linear
     for (
         &HbmTensor<bf16, Chips, m![R, I]>,
         &HbmTensor<bf16, Chips, m![O, I]>,
+        &(),
+        &mut [HbmTensor<bf16, Chips, m![R, W]>; 3],
     )
 {
+    type Output = ();
+
     #[inline(always)]
-    fn execute(
-        self,
-        device: &mut Device,
-    ) -> (
-        HbmTensor<bf16, Chips, m![R, W]>,
-        HbmTensor<bf16, Chips, m![R, W]>,
-        HbmTensor<bf16, Chips, m![R, W]>,
-    ) {
-        let (input, weight) = self;
-        let (mut first, mut second, mut third) =
-            (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
-        let projection = Projection::<I, O, R, Chips, (), bf16>::new(weight, &());
+    fn execute(self, device: &mut Device) {
+        let (input, weight, bias, [first, second, third]) = self;
+        let projection = Projection::<I, O, R, Chips, (), bf16>::new(weight, bias);
         const { assert!(O::SIZE == 3 * W::SIZE) };
         if const {
             <Passes<I, O, R> as AxisName>::SIZE == 3
@@ -559,12 +600,12 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
                     },
                 );
             };
-            part(device, 0, &mut first);
-            part(device, 1, &mut second);
-            part(device, 2, &mut third);
+            part(device, 0, first);
+            part(device, 1, second);
+            part(device, 2, third);
         } else {
             let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
-            linear(&mut *device, (input, &mut joint, weight));
+            linear(&mut *device, (input, weight, bias, &mut joint));
             let parts = joint.view().relabel::<Chips, m![R, Parts, W]>();
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
@@ -588,7 +629,6 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
                 ),
             );
         }
-        (first, second, third)
     }
 }
 

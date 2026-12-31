@@ -3,33 +3,10 @@
 use super::Linear;
 use crate::Module;
 pub use crate::functional::linear::grouped::{Chunk, Grouped, Layout};
-use crate::functional::linear::linear;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
-
-impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
-    Module<(
-        &'x HbmTensor<bf16, Chips, m![R, In]>,
-        &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
-where
-    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            &'x HbmTensor<bf16, Chips, m![R, In]>,
-            &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-        ),
-    ) {
-        linear(device, (input, output, &self.affine.weight))
-    }
-}
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
     Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
@@ -47,38 +24,6 @@ where
         let mut output = HbmTensor::new();
         self.forward(device, (input, &mut output));
         output
-    }
-}
-
-impl<
-    'x,
-    'r,
-    'o,
-    In: AxisName,
-    Out: AxisName,
-    R: AxisName,
-    B: AxisName,
-    Chips: M + 'static,
-    X: Memory,
->
-    Module<(
-        &'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
-        &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
-where
-    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
-{
-    type Output = Live<(), R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, output): (
-            &'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
-            &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-        ),
-    ) -> Self::Output {
-        linear(device, (input, output, &self.affine.weight))
     }
 }
 

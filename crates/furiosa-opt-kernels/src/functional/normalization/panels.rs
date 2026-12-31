@@ -155,10 +155,8 @@ mod tests {
     ) -> HbmTensor<bf16, Chip, m![Heads, Panel, Head]> {
         let input: Input = FeaturePanels::from_tensor(input);
         let work = Live::<(), Capacity, Panel>::try_blocks(Capacity::SIZE).unwrap();
-        let panels = linear::<FeaturePanels<Projected, Chunk<Head>, Capacity, Panel, Chip>, _>(
-            device,
-            (&input, &work, weight),
-        );
+        let mut panels = FeaturePanels::<Projected, Chunk<Head>, Capacity, Panel, Chip>::new();
+        linear(device, (&work.with(input), weight, &(), &mut panels));
         let heads = Module::forward(
             &Reshape::<m![Heads, Head]>::default(),
             device,

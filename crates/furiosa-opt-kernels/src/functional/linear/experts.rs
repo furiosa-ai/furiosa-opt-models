@@ -113,17 +113,18 @@ impl<
     E: M,
     const N: usize,
     C: M,
-> Linear<Rows<R, K, Out, C>>
+> Linear
     for (
-        &Indices<R, K, C>,
-        Row,
+        (Row, &Indices<R, K, C>, &HbmTensor<i32, C, m![1 # 8]>),
         &[HbmTensor<bf16, C, m![Out, I]>; N],
-        &HbmTensor<i32, C, m![1 # 8]>,
+        &(),
     )
 {
+    type Output = Rows<R, K, Out, C>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Rows<R, K, Out, C> {
-        let (indices, row, weights, first) = self;
+        let ((row, indices, first), weights, bias) = self;
         type Cs<W> = Symbol<Chunk<W>>;
         const { assert!(N > 0 && K::SIZE > 0) };
         let (index, mask) = Selections::locate::<N, _>(device, indices, first);
@@ -153,7 +154,7 @@ impl<
                 let expert =
                     contramap::<i32, { Transport::Tdma }, (), _>(device, at.view()) as usize;
                 let mut sums: HbmTensor<f32, C, m![Band, Out]> = HbmTensor::new();
-                linear(&mut *device, (&band, &mut sums, &weights[expert]));
+                linear(&mut *device, (&band, &weights[expert], bias, &mut sums));
                 let mut first: HbmTensor<f32, C, m![Out]> = HbmTensor::new();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
@@ -233,12 +234,14 @@ impl<
 
 /// Each row's selected rows weighted by their probabilities, folded in FP32 in choice order and
 /// rounded once, on every chip of `C` its own rows.
-impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear<HbmTensor<bf16, C, m![R, W]>>
-    for (&Rows<R, K, W, C>, &Probabilities<R, K, C>)
+impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear
+    for (&Rows<R, K, W, C>, &Probabilities<R, K, C>, &())
 {
+    type Output = HbmTensor<bf16, C, m![R, W]>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> HbmTensor<bf16, C, m![R, W]> {
-        let (rows, probabilities) = self;
+        let (rows, probabilities, ()) = self;
         type Cs<W> = Symbol<Chunk<W>>;
         type Lanes<R> = m![{ Layout<R>::Lanes }];
         let rows = contramap::<

@@ -313,28 +313,90 @@ impl<I: AxisName, O: AxisName, R: AxisName> Quantize<Staged<I, O, R>>
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization>
-    Linear<Rows<R, O>>
+impl<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization> Linear
     for (
-        Live<(), R>,
-        &Rows<R, I>,
+        Live<&Rows<R, I>, R>,
         &Scaled<
             HbmTensor<f4e2m1, Chip, m![O, I]>,
             HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
             Q,
             (TensorScale, A),
         >,
+        &(),
     )
 where
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
+    type Output = Rows<R, O>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Rows<R, O> {
-        let (live, input, weight) = self;
-        let staged =
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input);
-        let projected = weight.project(device, live, staged);
+        let (input, weight, ()) = self;
+        let staged = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+            device,
+            *input.value(),
+        );
+        let projected = weight.project(device, input.with(()), staged);
         contramap::<Rows<R, O>, { Transport::Tdma }, (), _>(device, &projected)
+    }
+}
+
+/// The live rows of a launch on chip, into the feature slices the next projection reads.
+impl<I, O, R, A, C: M, S: M, F: M, const Q: quantization::Quantization> Linear
+    for (
+        &Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>,
+        &Scaled<
+            HbmTensor<f4e2m1, Chip, m![O, I]>,
+            HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+            Q,
+            (TensorScale, A),
+        >,
+        &(),
+    )
+where
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
+{
+    type Output = Live<Spread<O, R>, R>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, ()) = self;
+        let staged =
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input.value());
+        weight.spread(device, input.with(()), staged)
+    }
+}
+
+/// The same rows read in place from any on-chip placement.
+impl<I, O, R, A, C: M, S: M, E: M, const Q: quantization::Quantization> Linear
+    for (
+        Live<DmTensorView<'_, bf16, Chip, C, S, E>, R>,
+        &Scaled<
+            HbmTensor<f4e2m1, Chip, m![O, I]>,
+            HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+            Q,
+            (TensorScale, A),
+        >,
+        &(),
+    )
+where
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
+{
+    type Output = Live<Spread<O, R>, R>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, ()) = self;
+        let live = input.with(());
+        let mut staged = DmTensor::new();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (input.into_value(), staged.view_mut()));
+        weight.spread(device, live, staged)
     }
 }
 
@@ -365,7 +427,7 @@ mod tests {
         >,
         input: &Rows<R, I>,
     ) -> Rows<R, O> {
-        linear.forward(&mut *device, (Live::<(), R>::read(rows), input))
+        linear.forward(&mut *device, Live::<(), R>::read(rows).with(input))
     }
 
     #[device(chip = 1)]

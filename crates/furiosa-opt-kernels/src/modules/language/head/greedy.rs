@@ -5,7 +5,7 @@ use crate::functional::linear;
 use crate::functional::linear::stream::{Columns, Pass};
 use crate::functional::normalization::Spread;
 use crate::modules::language::Argmax;
-use crate::modules::linear::{Affine, Biased};
+use crate::modules::linear::Affine;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -15,7 +15,12 @@ use std::marker::PhantomData;
 /// pass by pass, as candidates, so no row's logits are stored whole.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
-pub struct Greedy<H: AxisName, V: AxisName, Head = Biased<H, V>, Select = Argmax<V>> {
+pub struct Greedy<
+    H: AxisName,
+    V: AxisName,
+    Head = Affine<HbmTensor<bf16, m![1], m![V, H]>, HbmTensor<f32, m![1], m![V]>>,
+    Select = Argmax<V>,
+> {
     /// The projection onto the padded vocabulary; its bias is zero for the checkpoint's tokens and
     /// the lowest finite score for the padded rows.
     pub head: Head,

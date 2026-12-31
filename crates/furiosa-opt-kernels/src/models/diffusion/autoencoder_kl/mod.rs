@@ -5,12 +5,13 @@
 
 use crate::functional::convolution::image::Image;
 use crate::functional::convolution::{Bias, Spatial};
+use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::modules::activation::Silu;
 use crate::modules::attention::{self, dot_product};
 use crate::modules::convolution::{Convolution, Upsample};
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
-use crate::modules::linear::Coefficients;
+use crate::modules::linear::Affine;
 use crate::modules::{language, residual};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory;
@@ -120,7 +121,10 @@ pub type Attention<C, G> = VaeAttention<
     Restore,
 >;
 
-pub type Linear<C> = Coefficients<f32, C, C, 1>;
+pub type Linear<C> = Affine<
+    HbmTensor<f32, m![1], m![{ Symbol<Outputs<C>> }, { Symbol<Inputs<C>> }]>,
+    [HbmTensor<f32, m![1], m![{ Symbol<Outputs<C>> }]>; 1],
+>;
 
 pub type Head<I, O, G> =
     VaeHead<Norm<I, G>, Silu, Convolution<Spatial<I, O, Kernel>, Bias<O, m![1]>>>;

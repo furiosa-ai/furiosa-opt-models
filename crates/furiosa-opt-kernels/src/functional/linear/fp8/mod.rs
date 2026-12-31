@@ -11,6 +11,7 @@ use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::quantization::{Quantization, Scaled};
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 /// FP32 tensor scale in the first lane of an eight-element padded vector.
 pub type Scale<Chips = Chip> = HbmTensor<f32, Chips, m![1 # 8]>;
@@ -35,22 +36,36 @@ pub(crate) type ChannelScaled<In, Out, X = Dram> = Scaled<
 pub(crate) mod block;
 pub(crate) mod rows;
 
+/// E4M3 coefficients in [output, input] order under static tensor scales, whose sums round to `D`:
+/// the first scale restores weight units, and the second quantizes the features and restores theirs.
+pub type TensorWeight<I, Out, D = bf16> = Scaled<
+    HbmTensor<f8e4m3, Chip, m![Out, I]>,
+    Scale,
+    { Quantization::Fp8Tensor },
+    (Scale, PhantomData<D>),
+>;
+
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.
-impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>
-    Linear<Vector<Out, D, Chips>>
+impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>> Linear
     for (
-        HbmTensorView<'_, bf16, Chips, m![I]>,
-        &HbmTensor<f8e4m3, Chips, m![Out, I]>,
-        &Scale<Chips>,
-        &Scale<Chips>,
+        HbmTensorView<'_, bf16, Chip, m![I]>,
+        &TensorWeight<I, Out, D>,
+        &(),
     )
 where
     bf16: CastTo<D>,
     f32: CastEngineCast<D>,
 {
+    type Output = Vector<Out, D>;
+
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Vector<Out, D, Chips> {
-        let (input, weight, weight_scale, input_scale) = self;
+    fn execute(self, device: &mut Device) -> Vector<Out, D> {
+        let (input, weight, ()) = self;
+        let Scaled {
+            codes: weight,
+            scales: weight_scale,
+            extra: (input_scale, _),
+        } = weight;
         if const { D::BITS != 8 } {
             OneRow::<I, Out>::tiled::<_, D, 4>(device, input, weight, weight_scale, input_scale)
         } else if const { Out::SIZE.is_multiple_of(64 * 8) } {
@@ -65,7 +80,7 @@ where
                 input_scale,
             );
             let wide = contramap::<
-                DmTensor<bf16, Chips, Cluster, m![1 # 256], m![Out]>,
+                DmTensor<bf16, Chip, Cluster, m![1 # 256], m![Out]>,
                 { Transport::Tdma },
                 (),
                 _,
@@ -211,7 +226,6 @@ mod tests {
     use crate::functional::attention::geometry;
     use crate::functional::normalization::tests::random;
     use crate::functional::normalization::{RowMajor, Spread};
-    use crate::modules::linear::scaled::TensorScaled;
     use crate::tensor::layout::Sixteen;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
@@ -227,7 +241,7 @@ mod tests {
     #[device(chip = 1)]
     fn projected<I: AxisName, O: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>>(
         device: &mut Device,
-        linear: &TensorScaled<I, O, D>,
+        linear: &TensorWeight<I, O, D>,
         input: &Vector<I>,
     ) -> Vector<O, D>
     where
@@ -303,26 +317,12 @@ mod tests {
                     )
                 })
                 .collect();
-            let linear: TensorScaled<Input, Output> = TensorScaled {
-                output: Default::default(),
-                weight: HostTensor::<f8e4m3, m![Output, Input]>::from_vec(weight)
+            let linear: TensorWeight<Input, Output> = Scaled {
+                codes: HostTensor::<f8e4m3, m![Output, Input]>::from_vec(weight)
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
-                input_scale: HostTensor::<f32, m![1 # 8]>::from_vec([
-                    input_scale,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ])
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap(),
-                weight_scale: HostTensor::<f32, m![1 # 8]>::from_vec([
+                scales: HostTensor::<f32, m![1 # 8]>::from_vec([
                     weight_scale,
                     0.0,
                     0.0,
@@ -335,7 +335,22 @@ mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-                shape: PhantomData,
+                extra: (
+                    HostTensor::<f32, m![1 # 8]>::from_vec([
+                        input_scale,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ])
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap(),
+                    PhantomData,
+                ),
             };
             let input = HostTensor::<bf16, m![Input]>::from_vec(input)
                 .to_hbm(&mut device.pdma)

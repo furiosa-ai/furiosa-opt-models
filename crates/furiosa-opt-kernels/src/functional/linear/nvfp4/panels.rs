@@ -519,13 +519,16 @@ impl<I: AxisName, O: AxisName> Height<I, O> {
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, const Q: quantization::Quantization> Linear<Rows<R, O>>
-    for ((Live<(), R>, &Rows<R, I>), &Weight<I, O, Q, InputScales>)
+impl<I: AxisName, O: AxisName, R: AxisName, const Q: quantization::Quantization> Linear
+    for (Live<&Rows<R, I>, R>, &Weight<I, O, Q, InputScales>, &())
 {
+    type Output = Rows<R, O>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Rows<R, O> {
-        let ((live, rows), weight) = self;
-        let staged = Part::<I>::stage(&mut *device, live, rows);
+        let (input, weight, ()) = self;
+        let live = input.with(());
+        let staged = Part::<I>::stage(&mut *device, live, input.value());
         let staged = quantize(
             &mut *device,
             (live, &staged, &weight.extra.1, PhantomData::<Eight>),

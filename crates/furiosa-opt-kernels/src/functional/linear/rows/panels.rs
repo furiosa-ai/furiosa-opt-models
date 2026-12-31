@@ -2,8 +2,8 @@
 
 use super::{InDm, KeptOutputs, Load, PassOutputs, Projection, Result, RowBlock, Rows, Store};
 use crate::functional::activation::Swiglu;
+use crate::functional::linear::Linear;
 use crate::functional::linear::panels::{Count, FeatureBlock, FeaturePanels};
-use crate::functional::linear::{Linear, linear};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
@@ -187,11 +187,12 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M, X: Load<I, O, T, 
     }
 }
 
-/// The live rows, each its heads in order, through `weight`.
-impl<I, O, Heads, Head, R, T, C> Linear<Live<PromptRows<R, O, C>, R, T>>
+/// The live rows, each its heads in order.
+impl<I, O, Heads, Head, R, T, C> Linear
     for (
         &Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
         &HbmTensor<bf16, C, m![O, I]>,
+        &(),
     )
 where
     I: AxisName,
@@ -202,58 +203,77 @@ where
     T: AxisName,
     C: M + 'static,
 {
+    type Output = Live<PromptRows<R, O, C>, R, T>;
+
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Live<PromptRows<R, O, C>, R, T> {
-        let (input, weight) = self;
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias) = self;
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
         // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
         let flat: PromptRows<R, I, C> =
             unsafe { input.value().view().relabel::<C, m![R, I]>().alias() };
-        input.with(linear::<PromptRows<R, O, C>, _>(
+        let mut output = PromptRows::<R, O, C>::new();
+        Projection::<I, O, T, C, ()>::new(weight, bias).prefix::<bf16, _, _, _, _, _>(
             device,
-            (&Input(&flat, PhantomData::<T>), &input.with(()), weight),
-        ))
+            &Input(&flat, PhantomData::<T>),
+            input.with(()),
+            &mut PanelOut(&mut output, PhantomData::<T>),
+        );
+        input.with(output)
     }
 }
 
-impl<I, O, H, R, T, C, X> Linear<FeaturePanels<O, H, R, T, C>>
-    for (&X, &Live<(), R, T>, &HbmTensor<bf16, C, m![O, I]>)
+/// The live rows of `input`'s panels, into panels of `H` features a block.
+impl<I, O, Kept, H, R, T, C> Linear
+    for (
+        &Live<FeaturePanels<I, Kept, R, T, C>, R, T>,
+        &HbmTensor<bf16, C, m![O, I]>,
+        &(),
+        &mut FeaturePanels<O, H, R, T, C>,
+    )
 where
     I: AxisName,
     O: AxisName,
+    Kept: AxisName,
     H: AxisName,
     R: AxisName,
     T: AxisName,
     C: M,
-    X: Load<I, O, T, C, Envelope = R>,
 {
+    type Output = ();
+
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> FeaturePanels<O, H, R, T, C> {
-        let (input, work, weight) = self;
-        let mut output = FeaturePanels::<O, H, R, T, C>::new();
-        Projection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
+    fn execute(self, device: &mut Device) {
+        let (input, weight, bias, output) = self;
+        Projection::<I, O, T, C, ()>::new(weight, bias).prefix::<bf16, _, _, _, _, _>(
             device,
-            input,
-            work.with(()),
-            &mut HeadOutput(&mut output),
+            input.value(),
+            input.with(()),
+            &mut HeadOutput(output),
         );
-        output
     }
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M, X: Load<I, O, T, C, Envelope = R>>
-    Linear<PromptRows<R, O, C>> for (&X, &Live<(), R, T>, &HbmTensor<bf16, C, m![O, I]>)
+/// The live rows of `input`'s panels, into rows.
+impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Linear
+    for (
+        &Live<FeaturePanels<I, H, R, T, C>, R, T>,
+        &HbmTensor<bf16, C, m![O, I]>,
+        &(),
+    )
 {
+    type Output = Live<PromptRows<R, O, C>, R, T>;
+
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> PromptRows<R, O, C> {
-        let (input, work, weight) = self;
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias) = self;
         let mut output = PromptRows::<R, O, C>::new();
-        Projection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
+        Projection::<I, O, T, C, ()>::new(weight, bias).prefix::<bf16, _, _, _, _, _>(
             device,
-            input,
-            work.with(()),
-            &mut PanelOut(&mut output, core::marker::PhantomData::<T>),
+            input.value(),
+            input.with(()),
+            &mut PanelOut(&mut output, PhantomData::<T>),
         );
-        output
+        input.with(output)
     }
 }

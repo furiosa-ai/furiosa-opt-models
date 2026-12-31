@@ -75,22 +75,25 @@ impl<I: AxisName> Quantize<Half<I>> for (Half<I>, &InputScales) {
 
 /// One contiguous row, both widths positive multiples of 256; two rows' block scales of each
 /// slice's input half must fit its 8 KiB of vector registers.
-impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Linear<Vector<O>>
+impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Linear
     for (
-        &Vector<I>,
+        HbmTensorView<'_, bf16, Chip, m![I]>,
         &Scaled<
             HbmTensor<f4e2m1, Chip, m![O, I]>,
             HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
             Q,
             (TensorScale, A),
         >,
+        &(),
     )
 where
     A: Module<Half<I>, Output = Half<I>>,
 {
+    type Output = Vector<O>;
+
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Vector<O> {
-        let (input, weight) = self;
+        let (input, weight, ()) = self;
         const {
             assert!(matches!(
                 Q,

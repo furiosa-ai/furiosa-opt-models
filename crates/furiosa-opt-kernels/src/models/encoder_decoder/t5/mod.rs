@@ -6,13 +6,14 @@
 //! - Heads have 64 features, and 32 relative-position buckets reach 128 positions.
 
 use crate::Module;
+use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::models::encoder::NormalizedEncoder;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::Store;
-use crate::modules::linear::Coefficients;
+use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::tensor::memory::{Ids, Rows};
@@ -140,7 +141,10 @@ type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
 >;
 
 /// Bias-free F32 feature projection.
-pub type Linear<In, Out> = Coefficients<f32, In, Out, 0>;
+pub type Linear<In, Out> = Affine<
+    HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }, { Symbol<Inputs<In>> }]>,
+    [HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }]>; 0],
+>;
 
 /// Per-row RMS normalization with a placed epsilon.
 pub type Norm<Width> = Rms<HbmTensor<f32, m![1], m![Width]>, Scalar<f32>>;
