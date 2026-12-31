@@ -145,25 +145,37 @@ impl Tensor {
     }
 
     /// A tensor of `shape` on each chip of `device`, whose values are undefined until written, or a
-    /// zeroed one in host memory, page-locked where the system provides it.
+    /// zeroed one in host memory (`pinned=True` requires page-locked memory; `pinned=False`
+    /// allocates pageable host memory).
     ///
     /// Raises:
-    ///     ValueError: The size of `shape` overflows, or `dtype` is unsupported.
-    ///     RuntimeError: The allocation on `device` fails.
+    ///     ValueError: The size of `shape` overflows, `dtype` is unsupported, or `pinned=False` is
+    ///         passed with a `device`.
+    ///     RuntimeError: The allocation fails, including when `pinned=True` cannot page-lock memory.
     #[staticmethod]
-    #[pyo3(signature = (shape, dtype, *, device=None))]
+    #[pyo3(signature = (shape, dtype, *, device=None, pinned=true))]
     #[gen_stub(override_return_type(type_repr = "Tensor[host.Dram] | Tensor[device.Dram]"))]
     fn empty(
         py: Python<'_>,
         #[gen_stub(override_type(type_repr = "list[int]"))] shape: Vec<usize>,
         dtype: Element,
         #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
+        pinned: bool,
     ) -> Result<Self, Error> {
         let Element(dtype) = dtype;
         let Some(device) = device else {
-            let host = models::Tensor::<models::host::Dram>::empty(shape, dtype)?;
+            let host = if pinned {
+                models::Tensor::<models::host::Dram>::empty(shape, dtype)?
+            } else {
+                models::Tensor::<models::host::Dram>::pageable(shape, dtype)?
+            };
             return Ok(Self::from_host(host));
         };
+        if !pinned {
+            return Err(
+                models::Error::InvalidInput("pinned applies only to host memory".into()).into(),
+            );
+        }
         let context = device.lock(py)?;
         let placed = models::Tensor::<models::device::Dram>::empty(&context.device, shape, dtype)?;
         Ok(Self::from_device(placed))
@@ -222,7 +234,12 @@ impl Tensor {
         let copied = copy == Some(true);
         let export = if copied {
             let bytes = self.read_host_bytes(py)?;
-            dlpack::Export::new(py, &prelude::HostBuffer::from(bytes).into(), shape, dtype)?
+            dlpack::Export::new(
+                py,
+                &prelude::HostBuffer::from_vec(bytes.to_vec()).into(),
+                shape,
+                dtype,
+            )?
         } else {
             dlpack::Export::new(py, view, shape, dtype)?
         };
@@ -355,7 +372,7 @@ impl Tensor {
                     return Self::submit_to_host(py, device, tensor, host)?.into_py_any(py);
                 }
                 let host = Self::from_host_buffer(
-                    prelude::HostBuffer::zero(nbytes(tensor)),
+                    prelude::HostBuffer::zero(nbytes(tensor)).map_err(Error::from)?,
                     tensor.shape().to_vec(),
                     tensor.dtype(),
                 );
@@ -634,8 +651,11 @@ pub(super) mod tests {
     fn refuses_shapes_whose_size_overflows() {
         run(c"
 empty = Tensor.empty([2, 3], 'float32')
-assert empty.shape == [2, 3] and empty.dtype == 'float32'
+assert empty.shape == [2, 3] and empty.dtype == 'float32' and empty.is_pinned is True
 np.testing.assert_array_equal(empty.numpy(), np.zeros((2, 3), dtype=np.float32))
+pageable = Tensor.empty([2, 3], 'float32', pinned=False)
+assert pageable.shape == [2, 3] and pageable.dtype == 'float32' and pageable.is_pinned is False
+np.testing.assert_array_equal(pageable.numpy(), np.zeros((2, 3), dtype=np.float32))
 for rows in (2**62, 2**61):
     try:
         Tensor.empty([rows], 'float32')

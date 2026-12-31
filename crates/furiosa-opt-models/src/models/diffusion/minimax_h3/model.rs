@@ -81,7 +81,7 @@ impl Model {
         };
         Ok(Self::Dram(Placed {
             components: Components::place(host, device)?,
-            state: Mutex::new(State::new()),
+            state: Mutex::new(State::new()?),
             ownership: Arc::default(),
             poisoned: false,
         }))
@@ -99,7 +99,7 @@ impl Model {
                 let delta = updates.read(|source| placed.components.parse_delta(source))?;
                 Ok(Self::Dram(Placed {
                     components: placed.components.replace(device, &delta)?,
-                    state: Mutex::new(State::new()),
+                    state: Mutex::new(State::new()?),
                     ownership: Arc::clone(&placed.ownership),
                     poisoned: false,
                 }))
@@ -291,11 +291,11 @@ struct State {
 }
 
 impl State {
-    fn new() -> Self {
-        Self {
-            video: Staging::new::<VideoRows, Patch>(),
-            audio: Staging::new::<AudioRows, AudioLatent>(),
-        }
+    fn new() -> Result<Self, Error> {
+        Ok(Self {
+            video: Staging::new::<VideoRows, Patch>()?,
+            audio: Staging::new::<AudioRows, AudioLatent>()?,
+        })
     }
 
     /// Uploads the noisy media and timesteps of `step`, laid out as `packing` says.
@@ -460,12 +460,12 @@ struct Staging {
 }
 
 impl Staging {
-    fn new<R: AxisName, W: AxisName>() -> Self {
+    fn new<R: AxisName, W: AxisName>() -> Result<Self, Error> {
         let bytes = PARTS * R::SIZE * W::SIZE * size_of::<f32>();
-        Self {
-            rows: HostBuffer::zero(bytes),
-            velocities: HostBuffer::zero(bytes),
-        }
+        Ok(Self {
+            rows: HostBuffer::zero(bytes)?,
+            velocities: HostBuffer::zero(bytes)?,
+        })
     }
 
     fn split<R: AxisName>(
@@ -499,7 +499,7 @@ impl Staging {
             .await;
         if let Err(error) = read {
             // A failed read leaves this memory unreadable, so the next step takes new memory.
-            self.velocities = HostBuffer::zero(self.velocities.len());
+            self.velocities = HostBuffer::zero(self.velocities.len())?;
             return Err(error.into());
         }
         bytemuck::try_cast_slice::<u8, f32>(&self.velocities)

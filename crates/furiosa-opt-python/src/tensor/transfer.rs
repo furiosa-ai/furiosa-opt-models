@@ -112,7 +112,14 @@ assert stored.to_device(device).to_host(device).numpy().tolist() == [97, 98]
 assert placed.to_host(device).numpy().tolist() == [97, 98]
 assert bytes(stored.detach()) == bytes(stored) == bytes(host) == b'ab'
 assert stored.nbytes == host.nbytes == placed.nbytes == 2
-assert host.is_pinned in (True, False)
+assert host.is_pinned is True
+assert engine.Tensor.empty([2], 'uint8', pinned=False).is_pinned is False
+try:
+    engine.Tensor.empty([2], 'uint8', device=device, pinned=False)
+except ValueError as error:
+    assert str(error) == 'pinned applies only to host memory', error
+else:
+    raise AssertionError('pinned=False with a device must be refused')
 back = placed.to_host(device)
 for moved in (host, placed, back):
     moved.wait()

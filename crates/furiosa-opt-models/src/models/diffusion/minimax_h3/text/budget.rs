@@ -63,7 +63,7 @@ mod tests {
         axes![Out = 3, In = 100];
         type Leaf = HbmTensor<bf16, m![1], m![Out, In]>;
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let image = Image::new(HostBuffer::zero(Out::SIZE * In::SIZE * 2), 1);
+        let image = Image::new(HostBuffer::zero(Out::SIZE * In::SIZE * 2)?, 1);
         let host = HostLeaf::<bf16, m![1], m![Out, In]>::new(vec![image], None);
         let before = device.memory().usage().available;
         let leaf = crate::checkpoint::transfer::upload::<Leaf>(&host, &mut device)?;
