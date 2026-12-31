@@ -1,35 +1,37 @@
 //! The input of a decoder's call (`Input`): token IDs, or embeddings in their place.
 
-use crate::tensor::{Tensor, describe};
+use crate::tensor::Tensor;
 use furiosa_opt_models::{self as models, Dtype, decoder};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-/// The one-dimensional I32 token IDs `tensor` holds on a device.
-fn token_ids(tensor: &Tensor) -> PyResult<models::Tensor> {
-    let ids = tensor.as_device()?;
-    match (ids.dtype(), ids.shape()) {
-        (Dtype::I32, [_]) => Ok(ids.clone()),
-        _ => Err(PyValueError::new_err("tokens are one-dimensional I32 IDs")),
-    }
-}
-
-/// The two-dimensional BF16 embedding rows `tensor` holds on a device.
-fn embedding_rows(tensor: &Tensor) -> PyResult<models::Tensor> {
-    let rows = tensor.as_device()?;
-    match (rows.dtype(), rows.shape()) {
-        (Dtype::Bf16, [_, _]) => Ok(rows.clone()),
-        _ => Err(PyValueError::new_err(
-            "embeddings are two-dimensional BF16 rows",
-        )),
-    }
-}
-
 /// The input of a call's rows, those of each of its sequences in turn.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "furiosa_opt_models.decoder")]
 pub(crate) struct Input(pub(super) decoder::Input);
+
+impl Input {
+    /// The one-dimensional I32 token IDs `tensor` holds on a device.
+    fn token_ids(tensor: &Tensor) -> PyResult<models::Tensor> {
+        let ids = tensor.as_device()?;
+        match (ids.dtype(), ids.shape()) {
+            (Dtype::I32, [_]) => Ok(ids.clone()),
+            _ => Err(PyValueError::new_err("tokens are one-dimensional I32 IDs")),
+        }
+    }
+
+    /// The two-dimensional BF16 embedding rows `tensor` holds on a device.
+    fn embedding_rows(tensor: &Tensor) -> PyResult<models::Tensor> {
+        let rows = tensor.as_device()?;
+        match (rows.dtype(), rows.shape()) {
+            (Dtype::Bf16, [_, _]) => Ok(rows.clone()),
+            _ => Err(PyValueError::new_err(
+                "embeddings are two-dimensional BF16 rows",
+            )),
+        }
+    }
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -44,7 +46,7 @@ impl Input {
         #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         ids: &Tensor,
     ) -> PyResult<Self> {
-        token_ids(ids).map(decoder::Input::Ids).map(Self)
+        Self::token_ids(ids).map(decoder::Input::Ids).map(Self)
     }
 
     /// One-dimensional I32 token IDs, of which some rows take embeddings instead: each of
@@ -62,10 +64,10 @@ impl Input {
         overrides: Vec<(usize, PyRef<'_, Tensor>)>,
     ) -> PyResult<Self> {
         let overrides = (overrides.iter())
-            .map(|(offset, rows)| Ok((*offset, embedding_rows(rows)?)))
+            .map(|(offset, rows)| Ok((*offset, Self::embedding_rows(rows)?)))
             .collect::<PyResult<_>>()?;
         Ok(Self(decoder::Input::Mixed {
-            ids: token_ids(ids)?,
+            ids: Self::token_ids(ids)?,
             overrides,
         }))
     }
@@ -79,22 +81,28 @@ impl Input {
         #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         embeddings: &Tensor,
     ) -> PyResult<Self> {
-        embedding_rows(embeddings)
+        Self::embedding_rows(embeddings)
             .map(decoder::Input::Embeddings)
             .map(Self)
     }
 
     fn __repr__(&self) -> String {
         match &self.0 {
-            decoder::Input::Ids(ids) => format!("Input.ids({})", describe(ids)),
+            decoder::Input::Ids(ids) => format!("Input.ids({})", Tensor::describe(ids)),
             decoder::Input::Mixed { ids, overrides } => {
                 let overrides: Vec<_> = overrides
                     .iter()
-                    .map(|(offset, rows)| format!("({offset}, {})", describe(rows)))
+                    .map(|(offset, rows)| format!("({offset}, {})", Tensor::describe(rows)))
                     .collect();
-                format!("Input.mixed({}, [{}])", describe(ids), overrides.join(", "))
+                format!(
+                    "Input.mixed({}, [{}])",
+                    Tensor::describe(ids),
+                    overrides.join(", ")
+                )
             }
-            decoder::Input::Embeddings(rows) => format!("Input.embeddings({})", describe(rows)),
+            decoder::Input::Embeddings(rows) => {
+                format!("Input.embeddings({})", Tensor::describe(rows))
+            }
             input => format!("{input:?}"),
         }
     }

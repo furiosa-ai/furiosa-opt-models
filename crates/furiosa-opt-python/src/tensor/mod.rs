@@ -40,7 +40,6 @@ mod transfer;
 pub(super) use device::{Context, Device, Placement};
 pub(super) use element::Element;
 pub(super) use host::Submitted;
-use list::Listed;
 
 enum TensorMemory {
     Storage(models::Tensor<models::host::Storage>),
@@ -131,12 +130,7 @@ impl Tensor {
         values: &Bound<'_, PyAny>,
         dtype: Option<Element>,
     ) -> PyResult<Self> {
-        let Listed {
-            bytes,
-            shape,
-            dtype,
-        } = Listed::read(values, dtype)?;
-        Ok(Self::from_host_buffer(bytes.into(), shape, dtype))
+        Self::from_list(values, dtype)
     }
 
     /// A tensor of `shape` on each chip of `device`, whose values are undefined until written, or a
@@ -595,15 +589,15 @@ impl Tensor {
             _ => Err(PyTypeError::new_err("expected a Tensor[device.Dram]")),
         }
     }
-}
 
-/// `tensor` as a value's `repr` shows it: its dtype and shape, without its elements.
-pub(super) fn describe(tensor: &models::Tensor) -> String {
-    let dtype = tensor.dtype();
-    let name = Element(dtype).name().map(str::to_owned);
-    // Python names only the dtypes it can make a tensor of.
-    let name = name.unwrap_or_else(|_| dtype.to_string());
-    format!("<{name} {:?}>", tensor.shape())
+    /// `tensor` as a value's `repr` shows it: its dtype and shape, without its elements.
+    pub(crate) fn describe(tensor: &models::Tensor) -> String {
+        let dtype = tensor.dtype();
+        let name = Element(dtype).name().map(str::to_owned);
+        // Python names only the dtypes it can make a tensor of.
+        let name = name.unwrap_or_else(|_| dtype.to_string());
+        format!("<{name} {:?}>", tensor.shape())
+    }
 }
 
 #[cfg(test)]

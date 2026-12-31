@@ -110,14 +110,25 @@ macro_rules! decoder {
                     quantization: Option<Quantization>,
                     adapters: bool,
                 ) -> Result<Self, Error> {
-                    let options = decoder_options(
-                        chips,
-                        kv_cache,
-                        architecture,
-                        batch_invariant,
-                        quantization,
-                        adapters,
-                    );
+                    let mut options = decoder::Options::new();
+                    if let Some(chips) = chips {
+                        options = options.chips(chips);
+                    }
+                    if let Some(dtype) = kv_cache {
+                        options = options.kv_cache(dtype.0);
+                    }
+                    if let Some(name) = architecture {
+                        options = options.architecture(name);
+                    }
+                    if batch_invariant {
+                        options = options.batch_invariant();
+                    }
+                    if let Some(quantization) = quantization {
+                        options = options.quantization(quantization.into());
+                    }
+                    if adapters {
+                        options = options.adapters();
+                    }
                     let model = models::$class::<models::host::Storage>::new(&checkpoint.0, options)?;
                     Ok(Self(ModelMemory::stored($kind, model)))
                 }
@@ -208,36 +219,6 @@ decoder! {
     /// Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
     /// on the `caches` it was packed on, returning `[rows, columns]` FP32 scores of the kept rows
     /// with the label columns first once the device accepted the call; reading them waits for it.
-}
-
-fn decoder_options(
-    chips: Option<usize>,
-    kv_cache: Option<Element>,
-    architecture: Option<String>,
-    batch_invariant: bool,
-    quantization: Option<Quantization>,
-    adapters: bool,
-) -> decoder::Options {
-    let mut opts = decoder::Options::new();
-    if let Some(chips) = chips {
-        opts = opts.chips(chips);
-    }
-    if let Some(dtype) = kv_cache {
-        opts = opts.kv_cache(dtype.0);
-    }
-    if let Some(name) = architecture {
-        opts = opts.architecture(name);
-    }
-    if batch_invariant {
-        opts = opts.batch_invariant();
-    }
-    if let Some(quantization) = quantization {
-        opts = opts.quantization(quantization.into());
-    }
-    if adapters {
-        opts = opts.adapters();
-    }
-    opts
 }
 
 fn optional(value: Option<impl ToString>) -> String {

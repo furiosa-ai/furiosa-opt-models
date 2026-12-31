@@ -213,6 +213,35 @@ impl Device {
             context.runtime.block_on(task(&mut context.device))
         })
     }
+
+    /// The device and host tensors of a batch, without the pairs that move no bytes.
+    fn moved<'a, 'py: 'a>(
+        pairs: impl Iterator<Item = (&'a PyRef<'py, Tensor>, &'a PyRef<'py, Tensor>)>,
+    ) -> PyResult<(Vec<models::Tensor>, Vec<HostView>)> {
+        let pairs = pairs
+            .map(|(placed, host)| Ok((placed.as_device()?.clone(), host.as_host()?.0.clone())))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok((pairs.into_iter())
+            .filter(|(placed, host)| placed.nbytes() != 0 || host.len() != 0)
+            .unzip())
+    }
+
+    /// The distinct allocations of `hosts` in address order, which every batch locks them in, and each
+    /// one's place among them and bytes of it.
+    fn owners(hosts: &[HostView]) -> (Vec<Arc<HostAllocation>>, Vec<(usize, Range<usize>)>) {
+        let address = |owner: &Arc<HostAllocation>| Arc::as_ptr(owner).addr();
+        let mut owners: Vec<_> = hosts.iter().map(|host| Arc::clone(&host.memory)).collect();
+        owners.sort_by_key(address);
+        owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let ranges = (hosts.iter())
+            .map(|host| {
+                let owner = owners.binary_search_by_key(&address(&host.memory), address);
+                let owner = owner.expect("every host tensor's owner was collected");
+                (owner, host.bytes.clone())
+            })
+            .collect();
+        (owners, ranges)
+    }
 }
 
 /// The device while one thread holds it, which `Device::refuse_reentry` knows by its ID.
@@ -311,16 +340,12 @@ impl Device {
         ))]
         pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
     ) -> PyResult<Submitted> {
-        let (sources, hosts) = moved(pairs.iter().map(|(source, host)| (source, host)))?;
+        let (sources, hosts) = Self::moved(pairs.iter().map(|(source, host)| (source, host)))?;
         drop(pairs);
         if hosts.is_empty() {
             return Ok(Submitted::ended());
         }
-        let owners = host_owners(&hosts);
-        let ranges: Vec<_> = hosts
-            .iter()
-            .map(|host| (owner_index(&owners, &host.memory), host.bytes.clone()))
-            .collect();
+        let (owners, ranges) = Self::owners(&hosts);
         let copy = self.transfer(py, async move |device| {
             let mut guards = owners
                 .iter()
@@ -376,16 +401,12 @@ impl Device {
         ))]
         pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
     ) -> PyResult<Submitted> {
-        let (mut targets, hosts) = moved(pairs.iter().map(|(host, target)| (target, host)))?;
+        let (mut targets, hosts) = Self::moved(pairs.iter().map(|(host, target)| (target, host)))?;
         drop(pairs);
         if hosts.is_empty() {
             return Ok(Submitted::ended());
         }
-        let owners = host_owners(&hosts);
-        let ranges: Vec<_> = hosts
-            .iter()
-            .map(|host| (owner_index(&owners, &host.memory), host.bytes.clone()))
-            .collect();
+        let (owners, ranges) = Self::owners(&hosts);
         let copy = self.transfer(py, async move |device| {
             let guards = owners
                 .iter()
@@ -433,32 +454,6 @@ impl Device {
         })?;
         Submitted::new(py, copy)
     }
-}
-
-/// The device and host tensors of a batch, without the pairs that move no bytes.
-fn moved<'a, 'py: 'a>(
-    pairs: impl Iterator<Item = (&'a PyRef<'py, Tensor>, &'a PyRef<'py, Tensor>)>,
-) -> PyResult<(Vec<models::Tensor>, Vec<HostView>)> {
-    let pairs = pairs
-        .map(|(placed, host)| Ok((placed.as_device()?.clone(), host.as_host()?.0.clone())))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok((pairs.into_iter())
-        .filter(|(placed, host)| placed.nbytes() != 0 || host.len() != 0)
-        .unzip())
-}
-
-fn host_owners(hosts: &[HostView]) -> Vec<Arc<HostAllocation>> {
-    let mut owners: Vec<_> = hosts.iter().map(|host| Arc::clone(&host.memory)).collect();
-    owners.sort_by_key(|owner| Arc::as_ptr(owner).addr());
-    owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
-    owners
-}
-
-fn owner_index(owners: &[Arc<HostAllocation>], memory: &Arc<HostAllocation>) -> usize {
-    let addr = Arc::as_ptr(memory).addr();
-    owners
-        .binary_search_by_key(&addr, |owner| Arc::as_ptr(owner).addr())
-        .expect("every host tensor's owner was collected")
 }
 
 #[cfg(test)]

@@ -202,24 +202,22 @@ impl Exchange for Versioned {
     }
 }
 
+const TOO_LARGE: &str = "the tensor's shape exceeds DLPack's 64-bit axes";
+
 /// The strides, in elements, of a C-contiguous tensor of `shape`.
 fn contiguous(shape: &[usize]) -> PyResult<Vec<i64>> {
     let mut strides = vec![1_i64; shape.len()];
     for at in (1..shape.len()).rev() {
         strides[at - 1] = strides[at]
             .checked_mul(axis(shape[at])?.max(1))
-            .ok_or_else(too_large)?;
+            .ok_or_else(|| PyValueError::new_err(TOO_LARGE))?;
     }
     Ok(strides)
 }
 
 /// `size` as DLPack counts an axis.
 fn axis(size: usize) -> PyResult<i64> {
-    i64::try_from(size).map_err(|_| too_large())
-}
-
-fn too_large() -> PyErr {
-    PyValueError::new_err("the tensor's shape exceeds DLPack's 64-bit axes")
+    i64::try_from(size).map_err(|_| PyValueError::new_err(TOO_LARGE))
 }
 
 #[repr(C)]

@@ -1,7 +1,7 @@
 //! The LoRA `Adapter` a decoder root opens and its calls bind to their sequences.
 
 use crate::Error;
-use crate::models::{ModelMemory, shared};
+use crate::models::ModelMemory;
 use crate::tensor::Device;
 use furiosa_opt_models as models;
 use pyo3::prelude::*;
@@ -27,7 +27,7 @@ impl Adapter {
 
     /// The adapter a call binds, refused unless it lies on a device.
     pub(super) fn as_device(&self) -> PyResult<models::Adapter> {
-        Ok(shared(self.0.placed()?).clone())
+        Ok(self.0.placed()?.read().clone())
     }
 }
 

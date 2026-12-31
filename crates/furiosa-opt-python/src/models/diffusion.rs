@@ -6,10 +6,10 @@
 //!   the host alone, `to_device(device)` copies it, and every `Step` runs beside it. The first step
 //!   refines the prompt, once for all of them.
 
-use super::{InMemory, ModelMemory, shared};
+use super::{InMemory, ModelMemory};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::tensor::{Context, Device, Tensor, describe};
+use crate::tensor::{Context, Device, Tensor};
 use furiosa_opt_models::{self as root, diffusion};
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -94,7 +94,7 @@ root! {
         #[gen_stub(override_return_type(type_repr = "diffusion.Metadata[host.Dram]"))]
         fn metadata(&self, py: Python<'_>, input: &Input) -> Result<Metadata, Error> {
             let model = self.0.placed()?;
-            let packed = py.detach(|| shared(model).metadata(&input.0))?;
+            let packed = py.detach(|| model.read().metadata(&input.0))?;
             Ok(Metadata(InMemory::Host(packed)))
         }
 
@@ -238,21 +238,23 @@ impl Latent {
 
     fn __repr__(&self) -> String {
         match &self.0 {
-            diffusion::Latent::Video(latent) => format!("Latent.video({})", describe(latent)),
+            diffusion::Latent::Video(latent) => {
+                format!("Latent.video({})", Tensor::describe(latent))
+            }
             diffusion::Latent::Guided {
                 latent,
                 image,
                 reference,
             } => format!(
                 "Latent.guided({}, {}, {})",
-                describe(latent),
-                describe(image),
-                describe(reference)
+                Tensor::describe(latent),
+                Tensor::describe(image),
+                Tensor::describe(reference)
             ),
             diffusion::Latent::AudioVideo { video, audio } => format!(
                 "Latent.audio_video({}, {})",
-                describe(video),
-                describe(audio)
+                Tensor::describe(video),
+                Tensor::describe(audio)
             ),
         }
     }
@@ -371,12 +373,12 @@ impl Output {
 
     fn __repr__(&self) -> String {
         match &self.0 {
-            diffusion::Output::Video(video) => format!("Output(video={})", describe(video)),
+            diffusion::Output::Video(video) => format!("Output(video={})", Tensor::describe(video)),
             diffusion::Output::AudioVideo { video, audio } => {
                 format!(
                     "Output(video={}, audio={})",
-                    describe(video),
-                    describe(audio)
+                    Tensor::describe(video),
+                    Tensor::describe(audio)
                 )
             }
         }

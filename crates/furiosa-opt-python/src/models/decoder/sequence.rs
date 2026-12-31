@@ -4,7 +4,7 @@
 use super::cache::Table;
 use super::{Adapter, optional};
 use crate::Error;
-use crate::tensor::{Tensor, describe};
+use crate::tensor::Tensor;
 use furiosa_opt_models::{self as models, decoder};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -157,7 +157,9 @@ impl Position {
     fn __repr__(&self) -> String {
         match &self.0 {
             decoder::Position::Sequential => "Position.sequential()".to_owned(),
-            decoder::Position::Explicit(rows) => format!("Position.explicit({})", describe(rows)),
+            decoder::Position::Explicit(rows) => {
+                format!("Position.explicit({})", Tensor::describe(rows))
+            }
             position => format!("{position:?}"),
         }
     }
@@ -230,7 +232,7 @@ impl Mask {
                     .collect();
                 format!("Mask.spans([{}])", spans.join(", "))
             }
-            decoder::Mask::Custom(mask) => format!("Mask.custom({})", describe(mask)),
+            decoder::Mask::Custom(mask) => format!("Mask.custom({})", Tensor::describe(mask)),
             mask => format!("{mask:?}"),
         }
     }

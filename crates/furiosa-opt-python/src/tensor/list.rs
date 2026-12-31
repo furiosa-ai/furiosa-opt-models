@@ -1,25 +1,18 @@
 //! Nested Python lists of numbers as the values of a tensor.
 
-use super::Element;
+use super::{Element, Tensor};
 use furiosa_opt_models::Dtype;
 use half::bf16;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyTuple};
 
-/// The little-endian values of nested lists or tuples, whose nesting is their shape.
-pub(super) struct Listed {
-    pub(super) bytes: Vec<u8>,
-    pub(super) shape: Vec<usize>,
-    pub(super) dtype: Dtype,
-}
-
-impl Listed {
-    /// Reads `values` as `dtype`, by default int32 when every value is an integer and float32
-    /// otherwise.
-    pub(super) fn read(values: &Bound<'_, PyAny>, dtype: Option<Element>) -> PyResult<Self> {
+impl Tensor {
+    /// The host tensor of nested lists or tuples, whose nesting is their shape, as `dtype`: by default
+    /// int32 when every value is an integer and float32 otherwise.
+    pub(super) fn from_list(values: &Bound<'_, PyAny>, dtype: Option<Element>) -> PyResult<Self> {
         let (mut shape, mut leaves) = (Vec::new(), Vec::new());
-        walk(values, 0, &mut shape, &mut leaves)?;
+        Self::walk(values, 0, &mut shape, &mut leaves)?;
         let dtype = match dtype {
             Some(Element(dtype)) => dtype,
             None if leaves.iter().all(|leaf| leaf.is_instance_of::<PyInt>()) => Dtype::I32,
@@ -55,41 +48,37 @@ impl Listed {
             })
             .collect::<PyResult<Vec<_>>>()?
             .concat();
-        Ok(Self {
-            bytes,
-            shape,
-            dtype,
-        })
+        Ok(Self::from_host_buffer(bytes.into(), shape, dtype))
     }
-}
 
-/// Collects the numbers of `value` into `leaves` in order and the lengths of its nesting into
-/// `shape`, refusing lists of unequal lengths at one `depth`.
-fn walk<'py>(
-    value: &Bound<'py, PyAny>,
-    depth: usize,
-    shape: &mut Vec<usize>,
-    leaves: &mut Vec<Bound<'py, PyAny>>,
-) -> PyResult<()> {
-    let items = match value.cast::<PyList>() {
-        Ok(list) => list.iter().collect::<Vec<_>>(),
-        Err(_) => match value.cast::<PyTuple>() {
-            Ok(tuple) => tuple.iter().collect(),
-            Err(_) if depth == shape.len() => {
-                leaves.push(value.clone());
-                return Ok(());
-            }
-            Err(_) => return Err(PyValueError::new_err("values must not be ragged")),
-        },
-    };
-    if depth == shape.len() && leaves.is_empty() {
-        shape.push(items.len());
-    } else if shape.get(depth) != Some(&items.len()) {
-        return Err(PyValueError::new_err("values must not be ragged"));
+    /// Collects the numbers of `value` into `leaves` in order and the lengths of its nesting into
+    /// `shape`, refusing lists of unequal lengths at one `depth`.
+    fn walk<'py>(
+        value: &Bound<'py, PyAny>,
+        depth: usize,
+        shape: &mut Vec<usize>,
+        leaves: &mut Vec<Bound<'py, PyAny>>,
+    ) -> PyResult<()> {
+        let items = match value.cast::<PyList>() {
+            Ok(list) => list.iter().collect::<Vec<_>>(),
+            Err(_) => match value.cast::<PyTuple>() {
+                Ok(tuple) => tuple.iter().collect(),
+                Err(_) if depth == shape.len() => {
+                    leaves.push(value.clone());
+                    return Ok(());
+                }
+                Err(_) => return Err(PyValueError::new_err("values must not be ragged")),
+            },
+        };
+        if depth == shape.len() && leaves.is_empty() {
+            shape.push(items.len());
+        } else if shape.get(depth) != Some(&items.len()) {
+            return Err(PyValueError::new_err("values must not be ragged"));
+        }
+        items
+            .iter()
+            .try_for_each(|item| Self::walk(item, depth + 1, shape, leaves))
     }
-    items
-        .iter()
-        .try_for_each(|item| walk(item, depth + 1, shape, leaves))
 }
 
 #[cfg(test)]

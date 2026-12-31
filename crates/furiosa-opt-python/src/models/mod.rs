@@ -8,14 +8,14 @@
 
 use crate::Error;
 use crate::checkpoint::named_tensors;
-use crate::tensor::{Device, Submitted};
+use crate::tensor::{Context, Device, Submitted};
 use furiosa_opt_models as models;
 use furiosa_opt_std::prelude;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::collections::BTreeMap;
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 /// Evaluates `$use` with the value of `$held`, an [`InMemory`], bound to `$model` whichever memory
 /// holds it; the second form also binds `$memory` to that memory's variant.
@@ -197,7 +197,7 @@ macro_rules! metadata {
             $crate::models::InMemory<
                 std::convert::Infallible,
                 $held::Metadata<furiosa_opt_models::host::Dram>,
-                std::sync::RwLock<$held::Metadata>,
+                $crate::models::Shared<$held::Metadata>,
             >,
         );
 
@@ -220,7 +220,7 @@ macro_rules! metadata {
             ) -> Result<Self, $crate::Error> {
                 let packed = packed.0.staged("packed")?;
                 let placed = furiosa_opt_models::Metadata::empty(&device.lock(py)?.device, packed)?;
-                Ok(Self($crate::models::InMemory::Device(placed.into())))
+                Ok(Self($crate::models::InMemory::Device($crate::models::Shared::new(placed))))
             }
 
             /// Copy to the memory of `device` in one transfer: into new memory, returned once the
@@ -244,10 +244,10 @@ macro_rules! metadata {
 
                 let packed = self.0.staged("metadata")?;
                 if let Some(out) = out {
-                    let copy = $crate::models::refill(py, packed, device, out.0.placed("out")?)?;
+                    let copy = device.refill_metadata(py, packed, out.0.placed("out")?)?;
                     return copy.into_py_any(py);
                 }
-                let placed = $crate::models::place(py, packed, device)?;
+                let placed = device.place_metadata(py, packed)?;
                 Self($crate::models::InMemory::Device(placed)).into_py_any(py)
             }
         }
@@ -299,7 +299,9 @@ impl<S, H, D> InMemory<S, H, D> {
             Self::Storage(_) => Err(PyTypeError::new_err(format!(
                 "{kind} is in host.Storage; call to_host() first"
             ))),
-            Self::Device(_) => Err(already(kind, "device.Dram")),
+            Self::Device(_) => Err(PyTypeError::new_err(format!(
+                "{kind} is already in device.Dram"
+            ))),
         }
     }
 
@@ -314,11 +316,43 @@ impl<S, H, D> InMemory<S, H, D> {
     }
 }
 
+/// A value that threads without the GIL read, and one at a time overwrites; a panic in one leaves it to
+/// the next.
+struct Shared<M>(RwLock<M>);
+
+impl<M: Send + Sync> Shared<M> {
+    fn new(value: M) -> Self {
+        Self(RwLock::new(value))
+    }
+
+    /// The value, for a thread without the GIL.
+    fn read(&self) -> RwLockReadGuard<'_, M> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The value, for a thread that holds the GIL: while another thread overwrites it, this one waits
+    /// for it without the GIL.
+    fn read_attached(&self, py: Python<'_>) -> RwLockReadGuard<'_, M> {
+        loop {
+            match self.0.try_read() {
+                Ok(value) => return value,
+                Err(TryLockError::Poisoned(value)) => return value.into_inner(),
+                Err(TryLockError::WouldBlock) => py.detach(|| drop(self.0.read())),
+            }
+        }
+    }
+
+    /// The value to overwrite, for a thread without the GIL.
+    fn write(&self) -> RwLockWriteGuard<'_, M> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// A root or an adapter in any memory, which another thread may overwrite outside `host.Storage`.
 struct ModelMemory<S, H, D> {
     /// What messages call the model.
     kind: &'static str,
-    held: InMemory<S, RwLock<H>, RwLock<D>>,
+    held: InMemory<S, Shared<H>, Shared<D>>,
 }
 
 impl<S: Sync, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
@@ -328,7 +362,7 @@ impl<S: Sync, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
     }
 
     /// The model, refused unless it lies on a device.
-    fn placed(&self) -> PyResult<&RwLock<D>> {
+    fn placed(&self) -> PyResult<&Shared<D>> {
         self.held.placed(self.kind)
     }
 
@@ -346,13 +380,13 @@ impl<S: Sync, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
                 Device::refuse(device, self.kind)?;
                 py.detach(|| stage(model))?
             }
-            InMemory::Host(_) => return Err(already(self.kind, "host.Dram").into()),
+            InMemory::Host(_) => return Err(self.already("host.Dram")),
             InMemory::Device(model) => Device::require(device, self.kind)?
-                .run(py, |context| download(&shared(model), &mut context.device))?,
+                .run(py, |context| download(&model.read(), &mut context.device))?,
         };
         Ok(Self {
             kind: self.kind,
-            held: InMemory::Host(RwLock::new(host)),
+            held: InMemory::Host(Shared::new(host)),
         })
     }
 
@@ -369,36 +403,37 @@ impl<S: Sync, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
                 device.run(py, |context| load(model, &mut context.device))?
             }
             InMemory::Host(model) => {
-                device.run(py, |context| upload(&shared(model), &mut context.device))?
+                device.run(py, |context| upload(&model.read(), &mut context.device))?
             }
-            InMemory::Device(_) => return Err(already(self.kind, "device.Dram").into()),
+            InMemory::Device(_) => return Err(self.already("device.Dram")),
         };
         Ok(Self {
             kind: self.kind,
-            held: InMemory::Device(RwLock::new(placed)),
+            held: InMemory::Device(Shared::new(placed)),
         })
     }
 
-    /// The model, for a thread that holds the GIL: while another thread overwrites it, this one
-    /// waits for it without the GIL.
+    /// The model, for a thread that holds the GIL.
     fn read(&self, py: Python<'_>) -> InMemory<&S, RwLockReadGuard<'_, H>, RwLockReadGuard<'_, D>> {
-        fn read<'a, M: Send + Sync>(
-            model: &'a RwLock<M>,
-            py: Python<'_>,
-        ) -> RwLockReadGuard<'a, M> {
-            loop {
-                match model.try_read() {
-                    Ok(model) => return model,
-                    Err(TryLockError::Poisoned(model)) => return model.into_inner(),
-                    Err(TryLockError::WouldBlock) => py.detach(|| drop(model.read())),
-                }
-            }
-        }
         match &self.held {
             InMemory::Storage(model) => InMemory::Storage(model),
-            InMemory::Host(model) => InMemory::Host(read(model, py)),
-            InMemory::Device(model) => InMemory::Device(read(model, py)),
+            InMemory::Host(model) => InMemory::Host(model.read_attached(py)),
+            InMemory::Device(model) => InMemory::Device(model.read_attached(py)),
         }
+    }
+
+    /// The refusal to move the model into `memory`, where it already lies.
+    fn already(&self, memory: &str) -> Error {
+        PyTypeError::new_err(format!("{} is already in {memory}", self.kind)).into()
+    }
+
+    /// The refusal to update the weights of a model that has loaded none.
+    fn unloaded(&self) -> Error {
+        PyTypeError::new_err(format!(
+            "{} is in host.Storage; load it with to_host() or to_device(device) first",
+            self.kind
+        ))
+        .into()
     }
 }
 
@@ -434,18 +469,18 @@ impl<K: Clone + Send + Sync>
         device: Option<&Device>,
     ) -> Result<Self, Error> {
         let held = match &self.held {
-            InMemory::Storage(_) => return Err(unloaded(self.kind)),
+            InMemory::Storage(_) => return Err(self.unloaded()),
             InMemory::Host(model) => {
                 Device::refuse(device, self.kind)?;
-                let next = py.detach(|| shared(model).replace(&updates.0))?;
-                InMemory::Host(RwLock::new(next))
+                let next = py.detach(|| model.read().replace(&updates.0))?;
+                InMemory::Host(Shared::new(next))
             }
             InMemory::Device(model) => {
                 let device = Device::require(device, self.kind)?;
                 let next = device.run(py, |context| {
-                    shared(model).replace(&mut context.device, &updates.0)
+                    model.read().replace(&mut context.device, &updates.0)
                 })?;
-                InMemory::Device(RwLock::new(next))
+                InMemory::Device(Shared::new(next))
             }
         };
         Ok(Self {
@@ -461,17 +496,17 @@ impl<K: Clone + Send + Sync>
         device: Option<&Device>,
     ) -> Result<(), Error> {
         match &self.held {
-            InMemory::Storage(_) => return Err(unloaded(self.kind)),
+            InMemory::Storage(_) => return Err(self.unloaded()),
             InMemory::Host(model) => {
                 Device::refuse(device, self.kind)?;
                 py.detach(|| {
-                    let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
+                    let mut model = model.write();
                     model.overwrite(&updates.0)
                 })?;
             }
             InMemory::Device(model) => {
                 Device::require(device, self.kind)?.run(py, |context| {
-                    let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
+                    let mut model = model.write();
                     model.overwrite(&mut context.device, &updates.0)
                 })?;
             }
@@ -480,53 +515,53 @@ impl<K: Clone + Send + Sync>
     }
 }
 
-/// The model in `model`, for a thread without the GIL.
-fn shared<M>(model: &RwLock<M>) -> RwLockReadGuard<'_, M> {
-    model.read().unwrap_or_else(PoisonError::into_inner)
-}
+impl Device {
+    /// Submits the copy of the `packed` metadata of a call and returns the placed one, which the device
+    /// fills before a call reads it.
+    fn place_metadata<L: Send + Sync + 'static>(
+        &self,
+        py: Python<'_>,
+        packed: &models::Metadata<L, models::host::Dram>,
+    ) -> Result<Shared<models::Metadata<L>>, Error> {
+        let (placed, copy) = self.transfer(py, async |device| {
+            let mut placed = models::Metadata::<L>::empty(device, packed)?;
+            let copy = packed.to_device(device).output(&mut placed).submit();
+            Ok::<_, Error>((placed, copy))
+        })?;
+        // A copy that already failed raises here; a later failure raises where a result is read.
+        Submitted::new(py, copy)?;
+        Ok(Shared::new(placed))
+    }
 
-/// Submits the copy of the `packed` metadata of a call to `device` and returns the placed one,
-/// which the device fills before a call reads it.
-fn place<L: Send + Sync + 'static>(
-    py: Python<'_>,
-    packed: &models::Metadata<L, models::host::Dram>,
-    device: &Device,
-) -> Result<RwLock<models::Metadata<L>>, Error> {
-    let (placed, copy) = device.transfer(py, async |device| {
-        let mut placed = models::Metadata::<L>::empty(device, packed)?;
-        let copy = packed.to_device(device).output(&mut placed).submit();
-        Ok::<_, Error>((placed, copy))
-    })?;
-    // A copy that already failed raises here; a later failure raises where a result is read.
-    Submitted::new(py, copy)?;
-    Ok(RwLock::new(placed))
-}
+    /// Submits the copy of the `packed` metadata of a call into `placed`, which lies on this device.
+    fn refill_metadata<L: Send + Sync + 'static>(
+        &self,
+        py: Python<'_>,
+        packed: &models::Metadata<L, models::host::Dram>,
+        placed: &Shared<models::Metadata<L>>,
+    ) -> Result<Submitted, Error> {
+        let copy = self.transfer(py, async |device| {
+            Ok::<_, Error>(
+                packed
+                    .to_device(device)
+                    .output(&mut *placed.write())
+                    .submit(),
+            )
+        })?;
+        Ok(Submitted::new(py, copy)?)
+    }
 
-/// Submits the copy of the `packed` metadata of a call into `placed`, which lies on `device`.
-fn refill<L: Send + Sync + 'static>(
-    py: Python<'_>,
-    packed: &models::Metadata<L, models::host::Dram>,
-    device: &Device,
-    placed: &RwLock<models::Metadata<L>>,
-) -> Result<Submitted, Error> {
-    let copy = device.transfer(py, async |device| {
-        let mut placed = placed.write().unwrap_or_else(PoisonError::into_inner);
-        Ok::<_, Error>(packed.to_device(device).output(&mut *placed).submit())
-    })?;
-    Ok(Submitted::new(py, copy)?)
-}
-
-/// The refusal to move a `kind` into `memory`, where it already lies.
-fn already(kind: &str, memory: &str) -> PyErr {
-    PyTypeError::new_err(format!("{kind} is already in {memory}"))
-}
-
-/// The refusal to update the weights of a `kind` that has loaded none.
-fn unloaded(kind: &str) -> Error {
-    PyTypeError::new_err(format!(
-        "{kind} is in host.Storage; load it with to_host() or to_device(device) first"
-    ))
-    .into()
+    /// What `call` returns of the launches it submits, which the device's runtime drives.
+    fn launch<T: Send>(
+        &self,
+        py: Python<'_>,
+        call: impl FnOnce(&mut prelude::Device) -> Result<T, models::Error> + Send,
+    ) -> Result<T, Error> {
+        self.run(py, |Context { device, runtime }| {
+            let _entered = runtime.enter();
+            call(device)
+        })
+    }
 }
 
 #[cfg(test)]

@@ -12,10 +12,10 @@
 //! These inputs cover positioned patch features and audio-frame rows. Another processor input form
 //! needs its own typed API; these classes are not a universal media container.
 
-use super::{InMemory, ModelMemory, shared};
+use super::{InMemory, ModelMemory};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::tensor::{Context, Device, Element, Tensor, describe};
+use crate::tensor::{Element, Tensor};
 use furiosa_opt_models::{self as models, encoder};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -51,7 +51,13 @@ macro_rules! encoder {
                     chips: Option<usize>,
                     architecture: Option<String>,
                 ) -> Result<Self, Error> {
-                    let options = encoder_options(chips, architecture);
+                    let mut options = encoder::Options::new();
+                    if let Some(chips) = chips {
+                        options = options.chips(chips);
+                    }
+                    if let Some(architecture) = architecture {
+                        options = options.architecture(architecture);
+                    }
                     let model = models::$class::<models::host::Storage>::new(&checkpoint.0, options)?;
                     Ok(Self(ModelMemory::stored($kind, model)))
                 }
@@ -110,9 +116,10 @@ encoder! {
         let model = self.0.placed()?;
         let metadata = metadata.0.placed("metadata")?;
         let images: Vec<_> = images.iter().map(|image| image.image.clone()).collect();
-        embed(py, device, |device| {
-            shared(model).forward(device, &images, &shared(metadata))
-        })
+        let rows = device.launch(py, |device| {
+            model.read().forward(device, &images, &metadata.read())
+        })?;
+        Ok(rows.into_iter().map(Tensor::from_device).collect())
     }
 }
 
@@ -136,42 +143,15 @@ encoder! {
     {
         let model = self.0.placed()?;
         let clips: Vec<_> = clips.iter().map(|clip| clip.clip.clone()).collect();
-        embed(py, device, |device| shared(model).forward(device, &clips))
+        let rows = device.launch(py, |device| model.read().forward(device, &clips))?;
+        Ok(rows.into_iter().map(Tensor::from_device).collect())
     }
-}
-
-fn encoder_options(chips: Option<usize>, architecture: Option<String>) -> encoder::Options {
-    let mut opts = encoder::Options::new();
-    if let Some(chips) = chips {
-        opts = opts.chips(chips);
-    }
-    if let Some(name) = architecture {
-        opts = opts.architecture(name);
-    }
-    opts
 }
 
 metadata! {
     /// The metadata of one call of a `Vision` encoder in the memory its type names, which `metadata`
     /// packs and `forward` reads: the launches that embed its images, and where each patch lies.
     encoder in "furiosa_opt_models.encoder"
-}
-
-/// The rows `call` submits on `device`, a tensor for each input.
-fn embed(
-    py: Python<'_>,
-    device: &Device,
-    call: impl FnOnce(
-        &mut furiosa_opt_std::prelude::Device,
-    ) -> Result<Vec<models::Tensor>, models::Error>
-    + Send,
-) -> Result<Vec<Tensor>, Error> {
-    let rows = device.run(py, |Context { device, runtime }| {
-        // The runtime drives the launches the call submits.
-        let _entered = runtime.enter();
-        call(device)
-    })?;
-    Ok(rows.into_iter().map(Tensor::from_device).collect())
 }
 
 /// Capabilities, topology and tensor widths of a `Vision` or `Audio` encoder.
@@ -258,7 +238,7 @@ impl Image {
         positions: Vec<[i32; 2]>,
     ) -> Result<Self, Error> {
         let tensor = patches.as_device()?;
-        let patches = describe(tensor);
+        let patches = Tensor::describe(tensor);
         let image = encoder::Image::new(tensor.clone(), positions)?;
         Ok(Self { image, patches })
     }
@@ -290,7 +270,7 @@ impl Clip {
         frames: &Tensor,
     ) -> Result<Self, Error> {
         let tensor = frames.as_device()?;
-        let frames = describe(tensor);
+        let frames = Tensor::describe(tensor);
         let clip = encoder::Clip::new(tensor.clone())?;
         Ok(Self { clip, frames })
     }
