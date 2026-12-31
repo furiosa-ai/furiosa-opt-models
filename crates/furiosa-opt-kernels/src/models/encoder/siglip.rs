@@ -13,10 +13,7 @@ use crate::modules::language::{self, Readout, SelectRow};
 use crate::modules::normalization::Normalize;
 use crate::modules::residual::Residual;
 use crate::modules::vision::{self, Patch};
-use crate::tensor::layout::Single;
-use crate::tensor::memory::Rows;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{layout::Single, memory::Rows, prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 /// Source: vLLM `vllm/model_executor/models/siglip.py`.

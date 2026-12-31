@@ -5,11 +5,9 @@ use crate::functional::attention::Rows;
 pub use crate::functional::attention::full::head::Replicated;
 use crate::functional::attention::full::heads::tiles::Major;
 use crate::functional::normalization::{self, rms_norm};
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{hbm, live::Live, memory::Transfer, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Each head normalized alone over flattened feature columns, its `weight` gain in the order the
 /// `Rotated` rotation pairs the features; `EPSILON` holds epsilon's FP32 bits, which a load places.
@@ -87,7 +85,7 @@ where
         device: &mut Device,
         input: Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>,
     ) -> Self::Output {
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         rms_norm(
             device,
             (

@@ -7,14 +7,14 @@ use furiosa_opt_std::prelude::*;
 pub(crate) use collective::AllGather;
 pub(crate) use exchange::{ClusterSwap, Permute};
 pub use fill::Fill;
+pub use furiosa_opt_std::prelude::SwitchConfig;
 pub use transpose::Columns;
 pub use upload::upload;
 
 use super::Command;
 use super::hardware::engine::Transport;
-use crate::tensor::layout::Packet;
-use crate::tensor::memory::Depth;
 use crate::tensor::quantization::{Quantization, Scaled};
+use crate::tensor::{layout::Packet, memory::Depth};
 
 mod collective;
 mod direct;

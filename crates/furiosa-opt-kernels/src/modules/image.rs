@@ -3,8 +3,7 @@
 use crate::Module;
 use crate::functional::convolution::image::{ChannelFirst, ChannelLast, Grid, Image};
 use crate::functional::shape::reshape;
-use crate::tensor::memory::Rows;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Rows, prelude::*};
 use std::marker::PhantomData;
 
 /// Restore CHW images from row-major patches whose payload is packed in `Order`.

@@ -2,9 +2,7 @@
 //! causal convolution and gating around their selective scan.
 
 use crate::Module;
-use crate::tensor::memory::Rows;
-use crate::tensor::scalar::Index;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Rows, prelude::*, scalar::Index};
 
 /// HF's selective scan over `(x, dt, B, C)`: `h = exp(dt A) h + dt B x` and `y = C h + D x`, with
 /// `A = -exp(decay)` and the time steps `dt` given. History and output remain FP32 until gating.

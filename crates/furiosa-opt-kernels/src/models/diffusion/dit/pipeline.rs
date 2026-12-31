@@ -6,8 +6,7 @@ use crate::functional::elementwise::lerp::Weight;
 use crate::models::diffusion::autoencoder_kl;
 use crate::modules::diffusion::{self, Values, guidance};
 use crate::modules::elementwise::{Denormalize, Scale};
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::Scalar};
 
 /// Passes the caller's class conditioning directly to the denoiser.
 #[derive(Clone, Copy, Default, DeviceSend)]

@@ -10,10 +10,9 @@ use crate::functional::convolution::{
     Band, Bias, Coefficients, Double, DownBand, Half, Lag, Lane, Produced, Spatial, Temporal, Term,
     conv1d, interpolate,
 };
-use crate::tensor::memory::Transfer;
+use crate::tensor::{memory::Transfer, prelude::*, scalar::Bf16In, view};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// torch's convolution `y[o, t] = b[o] + sum_k sum_c w[o, c, k] x[c, STRIDE t + DILATION k - pad]`,
 /// `W` in its strategy's mapping; returned padding rows hold what `P` reads.
@@ -30,7 +29,7 @@ pub struct Convolution<W, B = (), const STRIDE: usize = 1, const DILATION: usize
 impl<'x, D, In, Out, Tap, const DILATION: usize, P, S, X, T, B> Module<&'x Frames<D, In, S, X>>
     for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, DILATION, P>
 where
-    D: MaterializableScalar + FetchCast<bf16>,
+    D: Bf16In,
     In: AxisName,
     Out: AxisName,
     Tap: AxisName,
@@ -54,7 +53,7 @@ where
             &mut *device,
             (input, DILATION, self.weight.tensor(), self.bias.borrow()),
         );
-        let mut output: Frames<f32, Out, S, X> = output.relabel();
+        let mut output: Frames<f32, Out, S, X> = view::relabel(output);
         P::fill(device, &mut output, S::SAMPLES);
         output
     }

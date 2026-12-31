@@ -10,19 +10,19 @@ use super::denoiser::Denoiser;
 use super::embeddings;
 use crate::functional::shape::packed::Timestep;
 use crate::modules::activation::Silu;
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::contramap::{AllGather, Fill};
 use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::Lanes as _;
 use crate::primitives::reduce::{Along, SliceReduce};
+use crate::primitives::stage::Stash;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
-use crate::tensor::layout::SizeOf;
-use crate::tensor::memory;
+use crate::tensor::{alloc, layout::SizeOf, memory, prelude::*};
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 mod attend;
 
@@ -98,7 +98,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             let t_dm = contramap::<TimeParts, { Transport::Tdma }, (), _>(device, time);
             let t_trf =
                 contramap::<TimeRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, &t_dm);
-            let mut local = LocalModulation::new();
+            let mut local = alloc::<LocalModulation>();
             for tile in 0..const { LocalMod::SIZE / 2688 } {
                 let panel = weights.adaln.view().tile::<m![LocalMod / 2688], 1, m![
                     LocalMod / 2688 = 1 # 9,
@@ -143,7 +143,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             ]>();
             let audio = text_groups.min(MAX_TEXT_GROUPS);
             let video_tile = (audio + AUDIO_GROUPS).div_ceil(GroupTile::SIZE);
-            let mut tiles = ModulationTiles::new();
+            let mut tiles = alloc::<ModulationTiles>();
             for run in 0..(video_tile + 1) * const { GroupTile::SIZE / GroupRun::SIZE } {
                 let runs = const { GroupTile::SIZE / GroupRun::SIZE };
                 let to = at_mut::<
@@ -307,8 +307,10 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             };
             let first = load(device, 0);
             let first = norm(device, &first);
-            let normed =
-                contramap::<Hidden, { Transport::Tdma }, (), _>(device, (Hidden::new(), 0, &first));
+            let normed = contramap::<Hidden, { Transport::Tdma }, (), _>(
+                device,
+                (alloc::<Hidden>(), 0, &first),
+            );
             let second = load(device, 1.min(last));
             let second = norm(device, &second);
             let mut normed = contramap::<Hidden, { Transport::Tdma }, (), _>(
@@ -318,7 +320,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             // The rows of an early exchange lie in a buffer of their own, which no later store
             // touches.
             let even_window: Window = {
-                let alone = RowGroups::<GroupTile>::new();
+                let alone = alloc::<RowGroups<GroupTile>>();
                 let alone = contramap::<RowGroups<GroupTile>, { Transport::Tdma }, (), _>(
                     device,
                     (alone, 0, &first),
@@ -329,7 +331,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 )
             };
             let odd_window: Window = {
-                let alone = RowGroups::<GroupTile>::new();
+                let alone = alloc::<RowGroups<GroupTile>>();
                 let alone = contramap::<RowGroups<GroupTile>, { Transport::Tdma }, (), _>(
                     device,
                     (alone, 0, &second),
@@ -369,7 +371,11 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             let gain =
                 contramap::<HeadGainCopies, { Transport::Tdma }, (), _>(device, &weights.qk_norm);
             let gain: HeadGain = gain.relabel();
-            let mut heads: HeadStore = (Heads::new(), Heads::new(), ValueHeads::new());
+            let mut heads: HeadStore = (
+                alloc::<Heads<_>>(),
+                alloc::<Heads<_>>(),
+                alloc::<ValueHeads>(),
+            );
 
             // Stores a block's rotated queries and keys.
             let store = |device: &mut Device,
@@ -525,7 +531,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                             Turned<m![Row % 8 / 2], m![Row % 8 % 2]>,
                         >,
                     >::on(
-                        |x| x.narrow().square(),
+                        |x| x.fours().square(),
                         |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(EPSILON),
                     ),
                     raw.view(),
@@ -540,7 +546,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     ZipWith::<PartHeads>::on(|x, (inverse, gain)| x.mul(inverse).mul1(gain)),
                     (raw.view(), (&inverse, gain)),
                 );
-                let mut turned = PartHeads::new();
+                let mut turned = alloc::<PartHeads>();
                 let half = |half: usize| heads.view().tile::<m![Head / 64], 1, HalfHead>(half);
                 let low = turned.view_mut().tile::<m![Head / 64], 1, HalfHeadMut>(0);
                 zip_with(
@@ -567,7 +573,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                          (block, turned_block): (usize, usize),
                          heads: &mut HeadStore|
              -> Step {
-                let mut projected = Lanes::new();
+                let mut projected = alloc::<Lanes>();
                 project::<168, _, _, _, _, _, _, _, _, _, _>(
                     device,
                     register,
@@ -781,7 +787,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 count: tails % 4 * const { ClusterHeads::SIZE.div_ceil(HeadQuad::SIZE) },
                 slots: PhantomData,
             };
-            let mut attended = JoinedHeads::new();
+            let mut attended = alloc::<JoinedHeads>();
             if weights.bounded.extent::<m![1]>() == 0 {
                 attended = whole.attend_online(device, attended);
                 attended = rest.attend_online(device, attended);
@@ -800,11 +806,11 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 contramap::<OutPanelCopies, { Transport::Tdma }, (), _>(device, &weights.out_proj);
             let weight: OutPanel = weight.relabel();
 
-            let (mut residual, mut normed) = (Hidden::new(), Hidden::new());
+            let (mut residual, mut normed) = (alloc::<Hidden>(), alloc::<Hidden>());
             let last = row_tiles - 1;
             // Copies compact row tile `tile` of every chip to the rows its owner holds.
             let own = |device: &mut Device, tile: usize| -> OwnedTile {
-                let mut owned = OwnedTile::new();
+                let mut owned = alloc::<OwnedTile>();
                 for peer in 0..Source::SIZE {
                     let from = peer * row_tiles + tile.min(last);
                     let rows = attended
@@ -950,7 +956,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             );
             for pair in 0..row_tiles / 2 {
                 let (even, odd) = (2 * pair, 2 * pair + 1);
-                let mut out = Parts::new();
+                let mut out = alloc::<Parts>();
                 project::<168, _, _, _, _, _, _, _, _, _, _>(
                     device,
                     &register,
@@ -977,7 +983,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     odd_act.view().tile::<m![Row / 8], 1, OutHalf>(0),
                 );
 
-                let mut odd_out = Parts::new();
+                let mut odd_out = alloc::<Parts>();
                 project::<168, _, _, _, _, _, _, _, _, _, _>(
                     device,
                     &third,
@@ -1010,9 +1016,9 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 (residual, normed) = close(device, staged, odd, (residual, normed));
             }
             // Of an even number of tiles the last is not alone in its trip, and the weight follows.
-            let mut gate_weight = UpPanel::new();
+            let mut gate_weight = alloc::<UpPanel>();
             for _ in 0..row_tiles % 2 {
-                let mut out = Parts::new();
+                let mut out = alloc::<Parts>();
                 project::<168, _, _, _, _, _, _, _, _, _, _>(
                     device,
                     &register,
@@ -1044,7 +1050,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
         device.scope("feed_forward", |device| {
             // `silu(gate) * up`, half of the rows at a time: registers hold no more of `up`.
             let swiglu = |device: &mut Device, gate: &InterRows, up: &InterRows| -> InterRows {
-                let mut gated = InterRows::new();
+                let mut gated = alloc::<InterRows>();
                 #[unroll]
                 for half in 0..2 {
                     let up = up.view().tile::<m![Row / 8], 1, InterHalfRow>(half);
@@ -1067,7 +1073,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 // before it, and the next tile starts before `Sub` gates this one.
                 let inter = {
                     let bands = row_tiles * const { GroupTile::SIZE / Band::SIZE };
-                    let mut inter = Intermediate::new();
+                    let mut inter = alloc::<Intermediate>();
                     // The first gates need the first rows and one weight, so the other weight loads
                     // under them.
                     let mut act: UpRows = contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, 0)).relabel();
@@ -1076,7 +1082,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     let up_w = &contramap::<UpPanel, { Transport::Tdma }, (), _>(device, &weights.up_proj[half]);
                     for pair in 0..bands / 2 {
                         let (even, odd) = (2 * pair, 2 * pair + 1);
-                        let (mut gate, mut up) = (InterRows::new(), InterRows::new());
+                        let (mut gate, mut up) = (alloc::<InterRows>(), alloc::<InterRows>());
                         project::<112, _, _, _, _, _, _, _, _, _, _>(device, &first, gate_w, gate.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(0));
                         let odd_act: UpRows = contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, odd)).relabel();
                         project::<112, _, _, _, _, _, _, _, _, _, _>(device, &first, up_w, up.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(0));
@@ -1085,7 +1091,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                         let third = contramap::<UpRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, odd_act.view().tile::<m![Row / 8], 1, UpHalf>(0));
                         project::<112, _, _, _, _, _, _, _, _, _, _>(device, &second, up_w, up.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(1));
 
-                        let (mut odd_gate, mut odd_up) = (InterRows::new(), InterRows::new());
+                        let (mut odd_gate, mut odd_up) = (alloc::<InterRows>(), alloc::<InterRows>());
                         project::<112, _, _, _, _, _, _, _, _, _, _>(device, &third, gate_w, odd_gate.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(0));
                         act = contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, odd + 1)).relabel();
                         let gated = swiglu(device, &gate, &up);
@@ -1099,7 +1105,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                         inter = contramap::<Intermediate, { Transport::Tdma }, (), _>(device, (inter, odd, &gated));
                     }
                     for _ in 0..bands % 2 {
-                        let (mut gate, mut up) = (InterRows::new(), InterRows::new());
+                        let (mut gate, mut up) = (alloc::<InterRows>(), alloc::<InterRows>());
                         project::<112, _, _, _, _, _, _, _, _, _, _>(device, &first, gate_w, gate.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(0));
                         project::<112, _, _, _, _, _, _, _, _, _, _>(device, &first, up_w, up.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(0));
                         let second = contramap::<UpRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, UpHalf>(1));
@@ -1138,7 +1144,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 let mut first = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, DownHalf>(0));
                 for pair in 0..row_tiles / 2 {
                     let (even, odd) = (2 * pair, 2 * pair + 1);
-                    let mut down = Parts::new();
+                    let mut down = alloc::<Parts>();
                     project::<168, _, _, _, _, _, _, _, _, _, _>(device, &first, &weight, down.view_mut().tile::<m![Row / 8], 1, PartsHalf>(0));
                     let odd_act: DownRows = contramap::<DownRowsCopies, { Transport::Tdma }, (), _>(device, (&inter, odd)).relabel();
                     let second = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, DownHalf>(1));
@@ -1146,7 +1152,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     let base = load(device, &residual, even);
                     let third = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, odd_act.view().tile::<m![Row / 8], 1, DownHalf>(0));
 
-                    let mut odd_down = Parts::new();
+                    let mut odd_down = alloc::<Parts>();
                     project::<168, _, _, _, _, _, _, _, _, _, _>(device, &third, &weight, odd_down.view_mut().tile::<m![Row / 8], 1, PartsHalf>(0));
                     act = contramap::<DownRowsCopies, { Transport::Tdma }, (), _>(device, (&inter, odd + 1)).relabel();
                     let fourth = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, odd_act.view().tile::<m![Row / 8], 1, DownHalf>(1));
@@ -1156,10 +1162,10 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     first = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, DownHalf>(0));
                     residual = close(device, &odd_down, &base, residual, odd);
                 }
-                let mut next = UpPanel::new();
+                let mut next = alloc::<UpPanel>();
                 for _ in 0..row_tiles % 2 {
                     let tile = row_tiles - 1;
-                    let mut down = Parts::new();
+                    let mut down = alloc::<Parts>();
                     project::<168, _, _, _, _, _, _, _, _, _, _>(device, &first, &weight, down.view_mut().tile::<m![Row / 8], 1, PartsHalf>(0));
                     let second = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, DownHalf>(1));
                     if half == 0 {
@@ -1201,7 +1207,7 @@ impl Module<(&Request, &Packed, &EmbeddedTime)> for Enter {
             .view()
             .relabel::<Chip, m![Timestep, { Symbol<embeddings::Time> }]>();
         let active = Silu.forward(device, time);
-        let mut table = TimeTable::new();
+        let mut table = alloc::<TimeTable>();
         contramap::<_, { Transport::Tdma }, (), _>(device, (request.time.view(), table.view_mut()));
         #[unroll]
         for row in 0..ModRows::SIZE {
@@ -1219,7 +1225,7 @@ impl Module<(&Request, &Packed, &EmbeddedTime)> for Enter {
                 .tile::<m![Time / 96], 28, TimeRowMut>(0);
             contramap::<_, { Transport::Tdma }, (), _>(device, (from, to));
         }
-        let mut hidden = Hidden::new();
+        let mut hidden = alloc::<Hidden>();
         for tile in 0..row_tiles {
             let rows = contramap::<Rows, { Transport::Tdma }, (), _>(device, input
                     .view().relabel::<Chip, m![PackedCap / 256, GroupTile, Row, Width]>()
@@ -1244,7 +1250,7 @@ impl Module<(&Request, &Hidden)> for Leave {
             .extent::<m![LocalCap]>()
             .div_ceil(RowTile::SIZE);
 
-        let mut packed = Packed::new();
+        let mut packed = alloc::<Packed>();
         for tile in 0..row_tiles {
             let rows = contramap::<Rows, { Transport::Tdma }, (), _>(device, (input, tile));
             let to = packed
@@ -1309,7 +1315,7 @@ fn mean_square(device: &mut Device, rows: &Rows) -> RowsMean {
                 true,
             >,
         >::on(
-            |x| x.narrow().square(),
+            |x| x.fours().square(),
             |sum| {
                 sum.div(const { Width::SIZE as f32 })
                     .pad()

@@ -4,18 +4,19 @@ use crate::functional::linear::{Groups, Matrix};
 use crate::functional::linear::{Linear, linear};
 use crate::functional::normalization;
 use crate::functional::normalization::{Part, Spread};
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::hardware::engine::{SLICES, TRF};
 use crate::primitives::hardware::ve::{self, Packets, Routed, Sink, Turned};
+use crate::primitives::stage;
+use crate::primitives::stage::{StashState, VectorInitTensor};
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
-use crate::tensor::Parameter;
-use crate::tensor::layout;
-use crate::tensor::layout::RowGroups as Layout;
-use crate::tensor::live::Live;
+use crate::tensor::{
+    Parameter, dm, layout, layout::RowGroups as Layout, live::Live, prelude, prelude::*,
+    scalar::Float, scalar::Multiplied, view,
+};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude;
-use furiosa_opt_std::prelude::*;
 use std::marker::ConstParamTy;
 
 /// A projection's tiling: the measured choices and the geometry they fix.
@@ -377,15 +378,28 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X>
     /// Batch `at` of `B` rows in the register file.
     fn lanes<B: AxisName>(&self, device: &mut Device, at: usize) -> Lanes<In, Out, Rows, B, X> {
         match self {
-            Self::Replicated(input) => contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(device, input
-                    .view()
-                    .tile::<m![Rows / B], 1, m![Rows / B = 1 # (Rows / B), Rows % B, { Chunked<In, Out> }]>(at)),
+            Self::Replicated(input) => {
+                contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                    device,
+                    view::tile::<
+                        m![Rows / B],
+                        1,
+                        m![Rows / B = 1 # (Rows / B), Rows % B, { Chunked<In, Out> }],
+                        _,
+                    >(input.view(), at),
+                )
+            }
 
-            Self::Transposed(input) => contramap::<TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>, { Transport::Switch(Tu::Sub) }, Routed<m![
-                            { Layout<Rows>::Lanes },
-                            { LaneGroups<Rows, B> },
-                            { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
-                        ], Packets<
+            Self::Transposed(input) => contramap::<
+                TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>,
+                { Transport::Switch(Tu::Sub) },
+                Routed<
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { LaneGroups<Rows, B> },
+                        { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
+                    ],
+                    Packets<
                         m![
                             { Layout<Rows>::Lanes },
                             { LaneGroups<Rows, B> },
@@ -395,60 +409,84 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X>
                         m![In % 16],
                         m![1],
                         m![{ Packeted<In, Out, Rows> } % ({ Packet<Rows> })],
-                    >>, _>(&mut *device, (
-                    input.view().tile::<
+                    >,
+                >,
+                _,
+            >(
+                &mut *device,
+                (
+                    view::tile::<
                         Layout<Rows>::Groups,
                         1,
-                        m![
-                            1,
-                            { Layout<Rows>::Selected },
-                            { Packeted<In, Out, Rows> } % ({ Packet<Rows> })
-                        ],
-                    >(at),
-                    SwitchConfig::TransposedBroadcast1 { slice1: <Parts<In, Out> as M>::SIZE, slice0: <Packeted<In, Out, Rows> as M>::SIZE / 16, },
-                )),
+                        m![ 1, { Layout<Rows>::Selected }, { Packeted<In, Out, Rows> } % ({ Packet<Rows> }) ],
+                        _,
+                    >(input.view(), at),
+                    SwitchConfig::TransposedBroadcast1 {
+                        slice1: <Parts<In, Out> as M>::SIZE,
+                        slice0: <Packeted<In, Out, Rows> as M>::SIZE / 16,
+                    },
+                ),
+            ),
 
-            Self::Ring(input) => contramap::<TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>, { Transport::Switch(Tu::Sub) }, Packets<
-                        m![
-                            { Layout<Rows>::Lanes },
-                            { LaneGroups<Rows, B> },
-                            { Chunked<In, Out> } / 16
-                        ],
-                        m![In % 16],
-                        m![In % 16],
-                        m![{ Layout<Rows>::Lanes }, { LaneGroups<Rows, B> }],
-                        m![In % 16],
-                    >, _>(&mut *device, (
-                    input.view().tile::<
+            Self::Ring(input) => contramap::<
+                TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>,
+                { Transport::Switch(Tu::Sub) },
+                Packets<
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { LaneGroups<Rows, B> },
+                        { Chunked<In, Out> } / 16
+                    ],
+                    m![In % 16],
+                    m![In % 16],
+                    m![{ Layout<Rows>::Lanes }, { LaneGroups<Rows, B> }],
+                    m![In % 16],
+                >,
+                _,
+            >(
+                &mut *device,
+                (
+                    view::tile::<
                         m![Rows / B],
                         1,
                         m![ 1, Rows / B = 1 # (Rows / B), Rows % B, In % 16 ],
-                    >(at),
+                        _,
+                    >(input.view(), at),
                     SwitchConfig::CustomBroadcast { ring_size: 256 },
-                )),
+                ),
+            ),
 
-            Self::Chunk(input) => contramap::<TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>, { Transport::Switch(Tu::Sub) }, Packets<
-                        m![
-                            { Layout<Rows>::Lanes },
-                            { LaneGroups<Rows, B> },
-                            { Chunked<In, Out> } / 16
-                        ],
-                        m![In % 16],
-                        m![In % 16],
-                        m![
-                            { Layout<Rows>::Lanes },
-                            { LaneGroups<Rows, B> },
-                            { Chunked<In, Out> } / 16
-                        ],
-                        m![In % 16],
-                    >, _>(&mut *device, (
-                    input.view().tile::<
+            Self::Chunk(input) => contramap::<
+                TrfTensor<_, _, _, ProjectionSlices<In, Out>, _, _>,
+                { Transport::Switch(Tu::Sub) },
+                Packets<
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { LaneGroups<Rows, B> },
+                        { Chunked<In, Out> } / 16
+                    ],
+                    m![In % 16],
+                    m![In % 16],
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { LaneGroups<Rows, B> },
+                        { Chunked<In, Out> } / 16
+                    ],
+                    m![In % 16],
+                >,
+                _,
+            >(
+                &mut *device,
+                (
+                    view::tile::<
                         m![Rows / B],
                         1,
                         m![ 1, Rows / B = 1 # (Rows / B), Rows % B, { Chunked<In, Out> } ],
-                    >(at),
+                        _,
+                    >(input.view(), at),
                     SwitchConfig::CustomBroadcast { ring_size: 256 },
-                )),
+                ),
+            ),
         }
     }
 }
@@ -462,57 +500,56 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName> Staged<In, Out, Rows> {
     ) -> Self {
         match const { Staged::<In, Out, Rows>::route::<layout::Lanes<Rows>>() } {
             Routing::Replicated => {
-                let mut rows: Replicated<In, Out, Rows> = DmTensor::new();
+                let mut rows: Replicated<In, Out, Rows> = dm();
                 for at in 0..live.count::<layout::Lanes<Rows>>() {
                     group(at).copy(
                         &mut *device,
-                        rows.view_mut().tile::<
+                        view::tile::<
                             Layout<Rows>::Groups,
                             1,
                             Layout<Rows>::GroupMut<Chunked<In, Out>>,
-                        >(at),
+                            _,
+                        >(rows.view_mut(), at),
                     );
                 }
                 Staged::<In, Out, Rows>::Replicated(rows)
             }
             Routing::Transposed => {
-                let mut rows: Transposed<In, Out, Rows> = DmTensor::new();
+                let mut rows: Transposed<In, Out, Rows> = dm();
                 for at in 0..live.count::<layout::Lanes<Rows>>() {
                     group(at).copy(
                         &mut *device,
-                        rows.view_mut().tile::<Layout<Rows>::Groups, 1, m![
-                            1,
-                            { Layout<Rows>::SelectedMut },
-                            { Packeted<In, Out, Rows> } % ({ Packet<Rows> })
-                        ]>(at),
+                        view::tile::<Layout<Rows>::Groups, 1, m![ 1, { Layout<Rows>::SelectedMut }, { Packeted<In, Out, Rows> } % ({ Packet<Rows> }) ], _>(rows.view_mut(), at),
                     );
                 }
                 Staged::<In, Out, Rows>::Transposed(rows)
             }
             Routing::Ring => {
-                let mut rows: Ring<In, Out, Rows> = DmTensor::new();
+                let mut rows: Ring<In, Out, Rows> = dm();
                 for at in 0..live.count::<layout::Lanes<Rows>>() {
                     group(at).copy(
                         &mut *device,
-                        rows.view_mut().tile::<
+                        view::tile::<
                             Layout<Rows>::Groups,
                             1,
                             m![1, { Layout<Rows>::GroupMut<m![In % 16]> }],
-                        >(at),
+                            _,
+                        >(rows.view_mut(), at),
                     );
                 }
                 Staged::<In, Out, Rows>::Ring(rows)
             }
             Routing::Chunk => {
-                let mut rows: ChunkRows<In, Out, Rows> = DmTensor::new();
+                let mut rows: ChunkRows<In, Out, Rows> = dm();
                 for at in 0..live.count::<layout::Lanes<Rows>>() {
                     group(at).copy(
                         &mut *device,
-                        rows.view_mut().tile::<
+                        view::tile::<
                             Layout<Rows>::Groups,
                             1,
                             m![1, { Layout<Rows>::GroupMut<Chunked<In, Out>> }],
-                        >(at),
+                            _,
+                        >(rows.view_mut(), at),
                     );
                 }
                 Staged::<In, Out, Rows>::Chunk(rows)
@@ -529,7 +566,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName> Staged<In, Out, Rows> {
             )
         };
         match self {
-            Self::Replicated(rows) => Staged::Replicated(rows.relabel()),
+            Self::Replicated(rows) => Staged::Replicated(view::relabel(rows)),
             Self::Transposed(_) | Self::Ring(_) | Self::Chunk(_) => {
                 unreachable!("only replicated rows are shared")
             }
@@ -598,32 +635,41 @@ impl<Rows: AxisName, In: AxisName> Stored for HbmTensor<bf16, m![1], m![Rows, In
     ];
 
     fn band(&self, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Band> {
-        self.view()
-            .relabel::<m![1], m![{ Of<Rows> }, Line, In]>()
-            .tile::<m![{ Of<Rows> }], 1, Self::Band>(at)
+        view::tile::<m![{ Of<Rows> }], 1, Self::Band, _>(
+            view::relabel::<HbmTensorView<_, m![1], m![{ Of<Rows> }, Line, In]>, _>(self.view()),
+            at,
+        )
     }
 
     fn group(&self, band: usize, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Group> {
-        self.view()
-            .relabel::<m![1], m![
-                { Of<Rows> },
-                { Layout<Line>::Groups },
-                { Layout<Line>::Lanes },
-                In
-            ]>()
-            .tile::<m![{ Of<Rows> }], 1, m![
-                { Of<Rows> } = 1 # ({ Of<Rows> }),
-                { Layout<Line>::Groups },
-                { Layout<Line>::Lanes },
-                In
-            ]>(band)
-            .tile::<Layout<Line>::Groups, 1, Self::Group>(at)
+        view::tile::<Layout<Line>::Groups, 1, Self::Group, _>(
+            view::tile::<
+                m![{ Of<Rows> }],
+                1,
+                m![ { Of<Rows> } = 1 # ({ Of<Rows> }), { Layout<Line>::Groups }, { Layout<Line>::Lanes }, In ],
+                _,
+            >(
+                view::relabel::<
+                    HbmTensorView<
+                        _,
+                        m![1],
+                        m![ { Of<Rows> }, { Layout<Line>::Groups }, { Layout<Line>::Lanes }, In ],
+                    >,
+                    _,
+                >(self.view()),
+                band,
+            ),
+            at,
+        )
     }
 
     fn band_mut(&mut self, at: usize) -> HbmTensorViewMut<'_, bf16, m![1], Self::BandMut> {
-        self.view_mut()
-            .relabel::<m![1], m![{ Of<Rows> }, Line, In]>()
-            .tile::<m![{ Of<Rows> }], 1, Self::BandMut>(at)
+        view::tile::<m![{ Of<Rows> }], 1, Self::BandMut, _>(
+            view::relabel::<HbmTensorViewMut<_, m![1], m![{ Of<Rows> }, Line, In]>, _>(
+                self.view_mut(),
+            ),
+            at,
+        )
     }
 }
 
@@ -657,32 +703,35 @@ impl<Rows: AxisName, In: AxisName> Stored
 
     fn band(&self, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Band> {
         const { assert!(layout::Lanes::<Line>::SIZE == 8) };
-        self.view()
-            .relabel::<m![1], m![
-                { Of<Rows> },
-                { Layout<Line>::Groups },
-                { Part<In> },
-                { Layout<Line>::Lanes },
-                { normalization::Offset<In> }
-            ]>()
-            .tile::<m![{ Of<Rows> }], 1, Self::Band>(at)
+        view::tile::<m![{ Of<Rows> }], 1, Self::Band, _>(
+            view::relabel::<
+                HbmTensorView<
+                    _,
+                    m![1],
+                    m![ { Of<Rows> }, { Layout<Line>::Groups }, { Part<In> }, { Layout<Line>::Lanes }, { normalization::Offset<In> } ],
+                >,
+                _,
+            >(self.view()),
+            at,
+        )
     }
 
     fn group(&self, band: usize, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Group> {
-        self.band(band)
-            .tile::<Layout<Line>::Groups, 1, Self::Group>(at)
+        view::tile::<Layout<Line>::Groups, 1, Self::Group, _>(self.band(band), at)
     }
 
     fn band_mut(&mut self, at: usize) -> HbmTensorViewMut<'_, bf16, m![1], Self::BandMut> {
-        self.view_mut()
-            .relabel::<m![1], m![
-                { Of<Rows> },
-                { Layout<Line>::Groups },
-                { Part<In> },
-                { Layout<Line>::Lanes },
-                { normalization::Offset<In> }
-            ]>()
-            .tile::<m![{ Of<Rows> }], 1, Self::BandMut>(at)
+        view::tile::<m![{ Of<Rows> }], 1, Self::BandMut, _>(
+            view::relabel::<
+                HbmTensorViewMut<
+                    _,
+                    m![1],
+                    m![ { Of<Rows> }, { Layout<Line>::Groups }, { Part<In> }, { Layout<Line>::Lanes }, { normalization::Offset<In> } ],
+                >,
+                _,
+            >(self.view_mut()),
+            at,
+        )
     }
 }
 
@@ -711,9 +760,15 @@ impl<In: AxisName, Out: AxisName> Tiling<In, Out> for Contraction<In, Out> {
         at: usize,
     ) -> DmTensor<D, X, Cluster<In, Out>, ProjectionSlices<In, Out>, E> {
         const { Self::TILED };
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, tensor
-            .view()
-            .tile::<SlabIndex<In, Out>, 1, m![Out % (Out / ({ Passes<In, Out> })) # Out, { K }]>(at))
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+            device,
+            view::tile::<
+                SlabIndex<In, Out>,
+                1,
+                m![Out % (Out / ({ Passes<In, Out> })) # Out, { K }],
+                _,
+            >(tensor.view(), at),
+        )
     }
 }
 
@@ -747,7 +802,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         sink: K,
     ) -> K::Output
     where
-        D: MaterializableScalar + ContractionCast<Output = f32> + ContractionWeight<D> + Cast<f32>,
+        D: Multiplied,
         K: Sink<f32, X, C, S, Elem>,
     {
         contract(
@@ -789,8 +844,8 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     ) -> K::Output
     where
         Kept: ve::Lays<T, m![{ Lane } # 8]>,
-        D: MaterializableScalar + ContractionCast<Output = f32> + ContractionWeight<D> + Cast<f32>,
-        T: CommitScalar<Lane = f32> + FetchCast<f32>,
+        D: Multiplied,
+        T: Float,
         F: for<'l> Fn(
             VectorInitTensor<
                 'l,
@@ -880,7 +935,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
             let epilogue = epilogue(device, slab);
             Self::batches(device, &rows, weight, &epilogue, result, slab);
         };
-        let mut result = DmTensor::new();
+        let mut result = dm();
         #[unroll]
         for slab in 0..<Passes<In, Out> as M>::SIZE {
             let weight = weight.tile::<Self>(device, slab);
@@ -1096,14 +1151,15 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
             Out % { P }
         ],
     > {
-        output
-            .tile::<SlabIndex<In, Out>, 1, m![
-                { SlabSelected<In, Out> },
-                Rows,
-                Out % ({ Block<In, Out> }) / { P },
-                Out % { P }
-            ]>(slab)
-            .tile::<m![Rows / B], 1, _>(at)
+        view::tile::<m![Rows / B], 1, _, _>(
+            view::tile::<
+                SlabIndex<In, Out>,
+                1,
+                m![ { SlabSelected<In, Out> }, Rows, Out % ({ Block<In, Out> }) / { P }, Out % { P } ],
+                _,
+            >(output, slab),
+            at,
+        )
     }
 }
 
@@ -1143,7 +1199,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, W: Matrix<Chips = m![1], In = 
     fn execute(self, device: &mut Device) -> Result<In, Out, Rows> {
         let (live, (weight, landed), ()) = self;
         let staged = *live.value();
-        let mut result = DmTensor::new();
+        let mut result = dm();
         let mut run = |device: &mut Device, weight: &Resident<In, Out>, slab: usize| {
             for group in 0..live.count::<layout::Lanes<Rows>>() {
                 let lanes = staged.lanes::<layout::Lanes<Rows>>(device, group);
@@ -1185,7 +1241,7 @@ where
             return Contraction::<In, Out>::resident(device, weight, input, |_, _| Rounded);
         }
         let rows = Staged::<In, Out, Rows>::of(device, live, group);
-        let mut result = DmTensor::new();
+        let mut result = dm();
         #[unroll]
         for slab in 0..<Passes<In, Out> as M>::SIZE {
             let weight = weight.tile::<Contraction<In, Out>>(device, slab);
@@ -1264,7 +1320,7 @@ where
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, weight, bias) = self;
-        let mut output = DmTensor::new();
+        let mut output = dm();
         let projected = linear(&mut *device, (input.with(input.value()), weight, bias));
         contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), output.view_mut()));
         input.with(output)
@@ -1337,19 +1393,20 @@ where
             Out % ({ Block<In, Out> }) / 2,
             Out % 2
         ];
-        let input = input.view().relabel::<Chips, Banded<Rows, In>>();
+        let input = view::relabel::<HbmTensorView<_, Chips, Banded<Rows, In>>, _>(input.view());
         for at in 0..<Passes<In, Out> as M>::SIZE {
             let weight = weight.tile::<Contraction<In, Out>>(device, at);
             for band in 0..<Of<Rows> as M>::SIZE {
                 let rows = Staged::<In, Out, Line, _>::whole::<Batch<In, Out, Line>, _>(
                     device,
-                    input.tile::<m![{ Of<Rows> }], 1, m![
-                        { Of<Rows> } = 1 # ({ Of<Rows> }),
-                        Line,
-                        In
-                    ]>(band),
+                    view::tile::<
+                        m![{ Of<Rows> }],
+                        1,
+                        m![ { Of<Rows> } = 1 # ({ Of<Rows> }), Line, In ],
+                        _,
+                    >(input.clone(), band),
                 );
-                let mut result: Wide<In, Out, Line, Chips> = DmTensor::new();
+                let mut result: Wide<In, Out, Line, Chips> = dm();
                 Contraction::<In, Out>::batches::<_, Batch<In, Out, Line>, _, _>(
                     device,
                     &rows,
@@ -1361,23 +1418,29 @@ where
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        result
-                            .view()
-                            .tile::<SlabIndex<In, Out>, 1, Slab<In, Out, Line>>(at),
-                        output
-                            .view_mut()
-                            .relabel::<Chips, Banded<Rows, Out>>()
-                            .tile::<m![{ Of<Rows> }], 1, m![
-                                { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
-                                Line,
-                                Out
-                            ]>(band)
-                            .tile::<SlabIndex<In, Out>, 1, m![
-                                { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
-                                Line,
-                                { SlabSelected<In, Out> },
-                                Out % (Out / ({ Passes<In, Out> }))
-                            ]>(at),
+                        view::tile::<SlabIndex<In, Out>, 1, Slab<In, Out, Line>, _>(
+                            result.view(),
+                            at,
+                        ),
+                        view::tile::<
+                            SlabIndex<In, Out>,
+                            1,
+                            m![ { Of<Rows> } = 1 #{!} ({ Of<Rows> }), Line, { SlabSelected<In, Out> }, Out % (Out / ({ Passes<In, Out> })) ],
+                            _,
+                        >(
+                            view::tile::<
+                                m![{ Of<Rows> }],
+                                1,
+                                m![ { Of<Rows> } = 1 #{!} ({ Of<Rows> }), Line, Out ],
+                                _,
+                            >(
+                                view::relabel::<HbmTensorViewMut<_, Chips, Banded<Rows, Out>>, _>(
+                                    output.view_mut(),
+                                ),
+                                band,
+                            ),
+                            at,
+                        ),
                     ),
                 );
             }
@@ -1405,7 +1468,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
             Out % 4
         ],
     > {
-        projected.view().tile::<Layout<Rows>::Groups, 1, _>(at)
+        view::tile::<Layout<Rows>::Groups, 1, _, _>(projected.view(), at)
     }
 }
 
@@ -1455,25 +1518,25 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X>
     fn whole<B: AxisName, V: Input<Chips = X>>(device: &mut Device, input: V) -> Self {
         match const { Self::route::<B>() } {
             Routing::Replicated => {
-                let mut rows = DmTensor::new();
+                let mut rows = dm();
                 input.copy(device, rows.view_mut());
                 Self::Replicated(rows)
             }
 
             Routing::Transposed => {
-                let mut rows = DmTensor::new();
+                let mut rows = dm();
                 input.copy(device, rows.view_mut());
                 Self::Transposed(rows)
             }
 
             Routing::Ring => {
-                let mut rows = DmTensor::new();
+                let mut rows = dm();
                 input.copy(device, rows.view_mut());
                 Self::Ring(rows)
             }
 
             Routing::Chunk => {
-                let mut rows = DmTensor::new();
+                let mut rows = dm();
                 input.copy(device, rows.view_mut());
                 Self::Chunk(rows)
             }
@@ -1487,8 +1550,7 @@ mod tests {
     use crate::Module;
     use crate::functional::normalization::tests::random;
     use crate::modules::linear::Linear;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{live::tests::count, scalar::Index};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

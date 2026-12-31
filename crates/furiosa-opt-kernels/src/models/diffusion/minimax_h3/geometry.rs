@@ -2,7 +2,7 @@
 
 use super::embeddings::Chips;
 use crate::functional::shape::packed::Span;
-use furiosa_opt_std::prelude::{M, Symbol};
+use crate::tensor::prelude::{M, Symbol};
 
 pub const DEFAULT_MAX_TEXT: usize = 2048;
 /// The rows of the longest prompt, all of them work.

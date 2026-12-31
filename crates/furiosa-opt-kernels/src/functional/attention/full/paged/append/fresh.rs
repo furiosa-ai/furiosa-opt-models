@@ -1,9 +1,10 @@
 use super::*;
-use crate::primitives::contract::Nest;
-use crate::primitives::contramap::Columns;
 
-use crate::primitives::order::Packets;
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::contramap::{Columns, SwitchConfig};
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
+use crate::tensor::{alloc, view};
 
 pub(crate) type ValueSlice<KvHeads, Head> = m![KvHeads % 4, Head / 16, Cache / 16];
 
@@ -185,7 +186,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     Packets<m![{ Tiles }, Cache / 64, Row % 2], m![Cache % 8]>,
                 >,
             >::then(LaneMode::Interleaved, |x| {
-                x.plain().narrow().mul(self.scale).widen()
+                x.plain().fp(|x| x.mul(self.scale))
             }),
             (projected, key, output),
         );
@@ -197,7 +198,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         context: &mut Device,
         values: HbmTensorView<'_, bf16, Chip, V>,
     ) -> Values<KvHeads, Groups, Head> {
-        let mut staged = Staged::<KvHeads, Head>::new();
+        let mut staged = alloc::<Staged<KvHeads, Head>>();
         Cached::stage_values(context, values, staged.view_mut());
         Scoring::<_, Groups, _>::fill_values(context, staged.view())
     }
@@ -330,7 +331,6 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
         let tokens = contramap::<history::Tokens<KvHeads, Head>, { Transport::Tdma }, (), _>(
             context, values,
         );
-        // SAFETY: the mask's first axis is its rows, though it names both `Cache`.
         let past = contramap::<
             DmTensor<i8, Chip, Cluster<KvHeads>, history::DmSlices<KvHeads>, m![Cache % Block]>,
             { Transport::Tdma },
@@ -338,8 +338,10 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
             _,
         >(
             context,
-            unsafe { causal.view().reshape::<Chip, m![Row, Cache]>() }
-                .tile::<m![Row], 1, m![Row = 1 # Row, Cache]>(last),
+            view::tile::<m![Row], 1, m![Row = 1 # Row, Cache], _>(
+                view::relabel::<HbmTensorView<_, Chip, m![Row, Cache]>, _>(causal.view()),
+                last,
+            ),
         );
         let distance: history::Distance<KvHeads> = map(
             &mut *context,

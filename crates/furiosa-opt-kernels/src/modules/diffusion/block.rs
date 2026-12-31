@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// Modulates pre-norm attention and feed-forward residuals from a shared condition; `norm` is the
 /// attention's, `feedforward_norm` the feed-forward's.

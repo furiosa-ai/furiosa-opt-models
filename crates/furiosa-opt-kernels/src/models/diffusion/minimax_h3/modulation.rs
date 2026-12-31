@@ -9,11 +9,10 @@ use crate::functional::normalization::Shift;
 use crate::functional::shape::packed::{Modality, Timestep};
 use crate::modules::linear::Linear;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
+use crate::tensor::{hbm, live::Live, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// One timestep's final shift and scale: FP32 SiLU, BF16 rounding, then a projection with an FP32
 /// bias rounded once, the shift features first.
@@ -48,12 +47,11 @@ where
         let Linear { weight, bias } = &self.linear;
         let projected: Projected<In, ShiftScale<W>, Timestep, C> =
             linear(&mut *device, (activated, weight.borrow(), bias.borrow()));
-        let mut packed: HbmTensor<bf16, C, m![Timestep, { Symbol<ShiftScale<W>> }]> =
-            HbmTensor::new();
+        let mut packed: HbmTensor<bf16, C, m![Timestep, { Symbol<ShiftScale<W>> }]> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), packed.view_mut()));
         let packed = packed.view().relabel::<C, m![Timestep, Part, W]>();
         let part = |device: &mut Device, part: usize| -> HbmTensor<bf16, C, m![W]> {
-            let mut vector = HbmTensor::new();
+            let mut vector = hbm();
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (

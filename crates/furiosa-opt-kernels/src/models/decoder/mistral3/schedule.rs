@@ -3,8 +3,8 @@
 
 use super::{CONFIG, DEPTH, Dense, EPSILON, Mistral3ForCausalLM};
 use crate::models::decoder::{self, dense, launch};
+use crate::tensor::prelude::*;
 use crate::{Module, Scheduled};
-use furiosa_opt_std::prelude::*;
 
 impl<'i, 'a, 's, 'b>
     Module<(

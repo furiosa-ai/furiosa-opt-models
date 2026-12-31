@@ -29,7 +29,7 @@ pub struct Interleave<
 /// How the halves of one tensor share a pass: `Inner` packets of the first half of `Axis`, then as
 /// many of the second, `Outer` times.
 ///
-/// `ZipWith::<Dst, Unzip<Half, Outer, Inner>>::eights(|pair| pair.narrow().zip_add().widen())`
+/// `ZipWith::<Dst, Unzip<Half, Outer, Inner>>::eights(|pair| pair.fp(|pair| pair.zip_add()))`
 ///
 /// With the route of a switch after it in the call, the tensor comes to the slices of the destination
 /// `Inner` pairs of packets at a time.

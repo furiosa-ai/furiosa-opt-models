@@ -12,7 +12,7 @@ pub use layout::{Dense, Turned};
 pub(crate) use layout::{Lays, Narrowed, Sink};
 pub(in crate::primitives) use stages::{Function, Quarter, Stages};
 pub(in crate::primitives) use stream::Four;
-pub(crate) use stream::{Eight, Lanes, Stream, cos_first};
+pub(crate) use stream::{Argument, Eight, Lanes, Stream, cos_first};
 
 mod fetch;
 mod layout;

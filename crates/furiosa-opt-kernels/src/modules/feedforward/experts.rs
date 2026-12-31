@@ -3,8 +3,7 @@
 use crate::Module;
 use crate::functional::linear::experts::{Indices, Rows};
 use crate::functional::linear::linear;
-use crate::tensor::Chip;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, prelude::*, view};
 
 /// `output[r][k] = weights[indices[r][k] - first] @ input[r]`, or `@ input[r][k]`; -0 for an
 /// index outside `first..first + COUNT`.
@@ -30,7 +29,7 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
             device,
             (
                 (
-                    |r, _| input.view().tile::<m![R], 1, m![R = 1 # R, I]>(r),
+                    |r, _| view::tile::<m![R], 1, m![R = 1 # R, I], _>(input.view(), r),
                     indices,
                     &self.first,
                 ),
@@ -56,10 +55,10 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
             (
                 (
                     |r, k| {
-                        input
-                            .view()
-                            .tile::<m![R], 1, m![R = 1 # R, K, I]>(r)
-                            .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, I]>(k)
+                        view::tile::<m![K], 1, m![R = 1 # R, K = 1 # K, I], _>(
+                            view::tile::<m![R], 1, m![R = 1 # R, K, I], _>(input.view(), r),
+                            k,
+                        )
                     },
                     indices,
                     &self.first,

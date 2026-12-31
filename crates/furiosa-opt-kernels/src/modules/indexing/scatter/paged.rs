@@ -5,9 +5,7 @@ use crate::Module;
 use crate::functional::attention;
 use crate::functional::embedding::scatter;
 use crate::functional::embedding::scatter::Rows;
-use crate::tensor::Chip;
-use crate::tensor::cache::Layer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, cache::Layer, prelude::*};
 use std::ops::Range;
 
 impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + 'static>

@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::modules::attention::Context;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// Joins projected QKV from two streams, attends jointly and projects each split output.
 #[derive(DeviceSend)]

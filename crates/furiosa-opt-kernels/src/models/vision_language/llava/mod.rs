@@ -13,8 +13,7 @@ use crate::modules::indexing::Gather;
 use crate::modules::shape::Reshape;
 use crate::modules::{attention, language as text};
 use crate::tensor::cache::{Block, Blocks};
-use crate::tensor::scalar::Index;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::Index};
 pub use language::{Head, Heads, Hidden, LAYERS, Vocabulary, Windows};
 
 pub mod embedding;

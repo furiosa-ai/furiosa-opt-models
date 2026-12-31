@@ -2,13 +2,12 @@ use super::{Chip, KeyValue, TileGroups};
 use crate::functional::attention::ScaledDotProductAttention;
 use crate::functional::attention::table::{BlockCounts, BlockIndex};
 use crate::functional::linear;
+use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::layout::{Lanes, RowGroups as Layout};
-use crate::tensor::live::Live;
-use crate::tensor::scalar::F32;
-use crate::tensor::scalar::Index;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::scalar::{F32, Index};
+use crate::tensor::{alloc, hbm, live::Live, prelude::*, view};
 pub use paged::{Pages, Read};
 use std::marker::PhantomData;
 
@@ -157,8 +156,18 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
 {
     fn window(&self, device: &mut Device, at: usize) -> Chunk<Rows, KvHeads, Head> {
         let mut chunk = Chunk::<Rows, KvHeads, Head>::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (self.view()
-            .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head]>(at), chunk.view_mut()));
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                view::tile::<
+                    m![Windows],
+                    1,
+                    m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head],
+                    _,
+                >(self.view(), at),
+                chunk.view_mut(),
+            ),
+        );
         chunk
     }
 
@@ -169,12 +178,26 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
         pass: Pass<N>,
     ) -> Chunk<Rows, KvHeads, Head, TileRows<Rows, N>> {
         let mut chunk = Chunk::<Rows, KvHeads, Head, TileRows<Rows, N>>::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (self.view()
-            .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head]>(at)
-            .tile::<Tiles<Rows, N>, 1, m![
-                { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> },
-                { Layout<Rows>::Lanes }, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head
-            ]>(pass.0), chunk.view_mut()));
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                view::tile::<
+                    Tiles<Rows, N>,
+                    1,
+                    m![ { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> }, { Layout<Rows>::Lanes }, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head ],
+                    _,
+                >(
+                    view::tile::<
+                        m![Windows],
+                        1,
+                        m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head],
+                        _,
+                    >(self.view(), at),
+                    pass.0,
+                ),
+                chunk.view_mut(),
+            ),
+        );
         chunk
     }
 }
@@ -185,23 +208,25 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
     /// A gather takes its index as a whole tensor, so one chunk's entries are copied out of the
     /// table before they address the pool.
     fn window(&self, device: &mut Device, at: usize) -> Chunk<Rows, KvHeads, Head> {
-        let mut entries = Entries::<Rows>::new();
+        let mut entries = alloc::<Entries<Rows>>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.table
-                    .view()
-                    .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex]>(at),
+                view::tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex], _>(
+                    self.table.view(),
+                    at,
+                ),
                 entries.view_mut(),
             ),
         );
-        let mut lengths: HbmTensor<i32, Chip, m![Rows]> = HbmTensor::new();
+        let mut lengths: HbmTensor<i32, Chip, m![Rows]> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.lengths
-                    .view()
-                    .tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows]>(at),
+                view::tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows], _>(
+                    self.lengths.view(),
+                    at,
+                ),
                 lengths.view_mut(),
             ),
         );
@@ -214,7 +239,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
                 Lengths::<m![BlockIndex], _, true>::new(&lengths, 0),
             ),
         );
-        in_dm.relabel()
+        view::relabel(in_dm)
     }
 
     /// Only the entries of the row groups of `pass` address the pool.
@@ -224,32 +249,42 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
         at: usize,
         pass: Pass<N>,
     ) -> Chunk<Rows, KvHeads, Head, TileRows<Rows, N>> {
-        let mut entries = TileEntries::<Rows, N>::new();
+        let mut entries = alloc::<TileEntries<Rows, N>>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.table
-                    .view()
-                    .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex]>(at)
-                    .tile::<Tiles<Rows, N>, 1, m![
-                        { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> },
-                        { Layout<Rows>::Lanes }, Windows = 1 # Windows, BlockIndex
-                    ]>(pass.0),
+                view::tile::<
+                    Tiles<Rows, N>,
+                    1,
+                    m![ { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> }, { Layout<Rows>::Lanes }, Windows = 1 # Windows, BlockIndex ],
+                    _,
+                >(
+                    view::tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex], _>(
+                        self.table.view(),
+                        at,
+                    ),
+                    pass.0,
+                ),
                 entries.view_mut(),
             ),
         );
         let mut lengths: HbmTensor<i32, Chip, m![{ TileRows<Rows, N> }, { Layout<Rows>::Lanes }]> =
-            HbmTensor::new();
+            hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.lengths
-                    .view()
-                    .tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows]>(at)
-                    .tile::<Tiles<Rows, N>, 1, m![
-                        Windows = 1 # Windows, { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
-                        { TileRows<Rows, N> }, { Layout<Rows>::Lanes }
-                    ]>(pass.0),
+                view::tile::<
+                    Tiles<Rows, N>,
+                    1,
+                    m![ Windows = 1 # Windows, { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> }, { Layout<Rows>::Lanes } ],
+                    _,
+                >(
+                    view::tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows], _>(
+                        self.lengths.view(),
+                        at,
+                    ),
+                    pass.0,
+                ),
                 lengths.view_mut(),
             ),
         );
@@ -261,7 +296,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
                 Lengths::<m![BlockIndex], _, true>::new(&lengths, 0),
             ),
         );
-        in_dm.relabel()
+        view::relabel(in_dm)
     }
 }
 
@@ -359,12 +394,14 @@ where
                     // Staged per window, not before the loop, a slice holds one window's bias
                     // however many a history spans, and a skipped window moves nothing.
                     let chunk = history.window(&mut *device, at);
-                    let mut admitted = Bias::<Rows, KvHeads, Groups>::new();
+                    let mut admitted = alloc::<Bias<Rows, KvHeads, Groups>>();
                     contramap::<_, { Transport::Tdma }, (), _>(
                         device,
                         (
-                            bias.view()
-                                .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at),
+                            view::tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache], _>(
+                                bias.view(),
+                                at,
+                            ),
                             admitted.view_mut(),
                         ),
                     );
@@ -378,7 +415,7 @@ where
             );
         }
         let rest = rest.extent::<m![{ Symbol<Rest<Windows>> }]>();
-        let mut attended = Attended::<Rows, KvHeads, Groups, Head>::new();
+        let mut attended = alloc::<Attended<Rows, KvHeads, Groups, Head>>();
         let inputs = (query, history, bias, rest);
         // Passes over 32-row tiles, then at most one over 16 rows and one over 8: most of a pass's
         // cost is paid once whatever its groups, so the live groups take the fewest passes.
@@ -433,36 +470,54 @@ impl<const N: usize> Pass<N> {
         S: Window<Rows, KvHeads, Head>,
     {
         let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>> = contramap::<
-        DmTensor<_, _, _, _, _>,
-        { Transport::Switch(Tu::Sub) },
-        (),
-        _,
-    >(
-        device,
-        (
-            query.view().tile::<Tiles<Rows, N>, 1, m![
-                { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> }, Groups, Head
-            ]>(self.0),
-            SwitchConfig::CustomBroadcast { ring_size: 8 },
-        ),
-    );
+            DmTensor<_, _, _, _, _>,
+            { Transport::Switch(Tu::Sub) },
+            (),
+            _,
+        >(
+            device,
+            (
+                view::tile::<
+                    Tiles<Rows, N>,
+                    1,
+                    m![ { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> }, Groups, Head ],
+                    _,
+                >(query.view(), self.0),
+                SwitchConfig::CustomBroadcast { ring_size: 8 },
+            ),
+        );
         let merged =
             <TileShards<Rows, KvHeads, Groups, Head, SCALE, N> as shard::Partition>::windows(
                 device,
                 rest,
                 |device, at| {
                     let chunk = history.window_of(&mut *device, at, self);
-                    let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>>::new();
-                    contramap::<_, { Transport::Tdma }, (), _>(device, (bias.view()
-                    .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
-                    .tile::<Tiles<Rows, N>, 1, m![
-                        { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> },
-                        { Layout<Rows>::Lanes }, Windows = 1 # Windows, Cache
-                    ]>(self.0), admitted.view_mut()));
-                    let mut partial =
-                        shard::Partial::<TileShards<Rows, KvHeads, Groups, Head, SCALE, N>>::new();
+                    let mut admitted = alloc::<Bias<Rows, KvHeads, Groups, TileRows<Rows, N>>>();
+                    contramap::<_, { Transport::Tdma }, (), _>(
+                        device,
+                        (
+                            view::tile::<
+                                Tiles<Rows, N>,
+                                1,
+                                m![ { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> }, { Layout<Rows>::Lanes }, Windows = 1 # Windows, Cache ],
+                                _,
+                            >(
+                                view::tile::<
+                                    m![Windows],
+                                    1,
+                                    m![Rows, Windows = 1 # Windows, Cache],
+                                    _,
+                                >(bias.view(), at),
+                                self.0,
+                            ),
+                            admitted.view_mut(),
+                        ),
+                    );
+                    let mut partial = alloc::<
+                        shard::Partial<TileShards<Rows, KvHeads, Groups, Head, SCALE, N>>,
+                    >();
                     let mut lse =
-                        shard::Local::<TileShards<Rows, KvHeads, Groups, Head, SCALE, N>>::new();
+                        alloc::<shard::Local<TileShards<Rows, KvHeads, Groups, Head, SCALE, N>>>();
                     <TileShards<Rows, KvHeads, Groups, Head, SCALE, N> as shard::Partition>::attend::<
                         TileRows<Rows, N>,
                         _,
@@ -473,12 +528,14 @@ impl<const N: usize> Pass<N> {
                     >(
                         device,
                         projected.view(),
-                        chunk
-                            .view()
-                            .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
-                        chunk
-                            .view()
-                            .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                        view::tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>, _>(
+                            chunk.view(),
+                            0,
+                        ),
+                        view::tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>, _>(
+                            chunk.view(),
+                            1,
+                        ),
                         admitted.view(),
                         partial.view_mut(),
                         lse.view_mut(),
@@ -490,10 +547,12 @@ impl<const N: usize> Pass<N> {
             device,
             (
                 merged.view(),
-                attended.view_mut().tile::<Tiles<Rows, N>, 1, m![
-                    { Tiles<Rows, N> } = 1 #{!} ({ Tiles<Rows, N> }), { TileRows<Rows, N> },
-                    Groups, Head
-                ]>(self.0),
+                view::tile::<
+                    Tiles<Rows, N>,
+                    1,
+                    m![ { Tiles<Rows, N> } = 1 #{!} ({ Tiles<Rows, N> }), { TileRows<Rows, N> }, Groups, Head ],
+                    _,
+                >(attended.view_mut(), self.0),
             ),
         );
     }
@@ -520,36 +579,62 @@ impl<Rows: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
         Local<Rows, KvHeads, Groups, Head, SCALE>,
     ) {
         let Self { query, chunk, bias } = self;
-        let mut partial = Partial::<Rows, KvHeads, Groups, Head, SCALE>::new();
-        let mut lse = Local::<Rows, KvHeads, Groups, Head, SCALE>::new();
+        let mut partial = alloc::<Partial<Rows, KvHeads, Groups, Head, SCALE>>();
+        let mut lse = alloc::<Local<Rows, KvHeads, Groups, Head, SCALE>>();
         #[unroll]
         for tile in 0..<Tiles<Rows> as M>::SIZE {
-            <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend::<TileRows<Rows>, _, _, _, _, _>(
-            device,
-            query
-                .view()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head]>(tile),
-            chunk
-                .view()
-                .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(0)
-                .tile::<Tiles<Rows>, 1, m![
-                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head
-                ]>(tile),
-            chunk
-                .view()
-                .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(1)
-                .tile::<Tiles<Rows>, 1, m![
-                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head
-                ]>(tile),
-            bias.view()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Cache % 64]>(tile),
-            partial
-                .view_mut()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head]>(tile),
-            lse.view_mut().tile::<Tiles<Rows>, 1, m![
-                { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, 1 # 8
-            ]>(tile),
-        );
+            <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend::<
+                TileRows<Rows>,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                device,
+                view::tile::<
+                    Tiles<Rows>,
+                    1,
+                    m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head],
+                    _,
+                >(query.view(), tile),
+                view::tile::<
+                    Tiles<Rows>,
+                    1,
+                    m![ { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head ],
+                    _,
+                >(
+                    view::tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>, _>(chunk.view(), 0),
+                    tile,
+                ),
+                view::tile::<
+                    Tiles<Rows>,
+                    1,
+                    m![ { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head ],
+                    _,
+                >(
+                    view::tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>, _>(chunk.view(), 1),
+                    tile,
+                ),
+                view::tile::<
+                    Tiles<Rows>,
+                    1,
+                    m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Cache % 64],
+                    _,
+                >(bias.view(), tile),
+                view::tile::<
+                    Tiles<Rows>,
+                    1,
+                    m![{ Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head],
+                    _,
+                >(partial.view_mut(), tile),
+                view::tile::<
+                    Tiles<Rows>,
+                    1,
+                    m![ { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, 1 # 8 ],
+                    _,
+                >(lse.view_mut(), tile),
+            );
         }
         (partial, lse)
     }
@@ -569,12 +654,9 @@ mod tests {
     use crate::functional::normalization::tests::random;
     use crate::modules::attention::dot_product::DotProduct;
     use crate::primitives::{Transport, contramap};
-    use crate::tensor::cache::Block;
     use crate::tensor::layout::{Eight, Single, Sixteen};
-    use crate::tensor::live::Rows;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::F32;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::scalar::{F32, Index};
+    use crate::tensor::{cache::Block, live::Rows, live::tests::count};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

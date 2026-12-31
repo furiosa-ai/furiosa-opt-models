@@ -21,11 +21,9 @@ use crate::modules::rotary::{Adjacent, Frequencies};
 use crate::modules::shape::{Reshape, Split};
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::tensor::layout::Single;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::Device;
-use furiosa_opt_std::prelude::DeviceSend;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{
+    layout::Single, memory::Transfer, prelude::Device, prelude::DeviceSend, prelude::*,
+};
 use std::marker::PhantomData;
 
 pub type DeepseekV2ForCausalLM = language::Decoder<
@@ -314,8 +312,7 @@ pub mod compressed {
     use crate::functional::attention::latent::{
         Bias, History, LatentKeyValue, ProjectionWidth, Query, Rows, Slot, Table,
     };
-    use crate::tensor::layout::Single;
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::{layout::Single, prelude::*};
     use std::marker::PhantomData;
 
     /// Multiply each query's nonrotary channels by the corresponding key up-projection.

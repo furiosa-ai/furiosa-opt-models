@@ -3,8 +3,7 @@
 use super::{Cast, Flat};
 use crate::primitives::order::Packets;
 use crate::primitives::{Map, map};
-use crate::tensor::{layout, view};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{layout, prelude::*, scalar::Float, view};
 
 /// How the flattened elements move: fetched as wide as `D` packs them.
 type Order<D, E> = Packets<
@@ -56,14 +55,8 @@ macro_rules! rounds {
 rounds!(f8e4m3 => bf16, bf16 => f8e4m3, f32 => bf16);
 
 /// Every element converted to `Out`, in the slices and order of the input.
-impl<
-    In: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
-    X: M,
-    C: M,
-    S: M,
-    E: M + 'static,
-> Cast<DmTensor<Out, X, C, S, E>> for &DmTensor<In, X, C, S, E>
+impl<In: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Cast<DmTensor<Out, X, C, S, E>>
+    for &DmTensor<In, X, C, S, E>
 {
     #[inline(always)]
     fn execute(self, device: &mut Device) -> DmTensor<Out, X, C, S, E> {

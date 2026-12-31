@@ -30,16 +30,14 @@ use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Backbone, Normalized, Readout};
 use crate::modules::normalization::RmsNorm;
 use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Lanes as _;
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
-use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, KeyValue};
 use crate::tensor::layout::{Eight, Sixteen as Pass};
-use crate::tensor::live::Live;
-use crate::tensor::scalar::F32;
+use crate::tensor::{Chip, alloc, hbm, live::Live, prelude::*, scalar::F32};
 use crate::{Module, Scheduled};
-use furiosa_opt_std::prelude::*;
 
 /// A launch's rows of `Width` features in DM, a slice a part of the features.
 type Spread<Width> = normalization::Spread<Width, Batch>;
@@ -214,10 +212,38 @@ fn layer<Position, Windows: AxisName>(
         ),
         None => (queries, keys),
     };
-    write(device, live, cache, &reads.slots, &keys, &values);
-    let queries = stored(device, &queries);
+    // Every live row's key and value in its slot of the cache.
+    {
+        type Written<E> = DmTensor<bf16, Chip, m![1 # 2], m![KvHeads, 1 # 128], E>;
+        let mut tokens = alloc::<Written<m![Batch, KeyValue, Head]>>();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                keys.view(),
+                tokens
+                    .view_mut()
+                    .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(0),
+            ),
+        );
+        let values = values.view().relabel::<Chip, m![Batch, KvHeads, Head]>();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                values,
+                tokens
+                    .view_mut()
+                    .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(1),
+            ),
+        );
+        Scatter.forward(device, (&mut *cache, (&reads.slots, live), &tokens));
+    }
+    let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> = {
+        let mut rows: HbmTensor<bf16, Chip, m![Batch, Queries, Head]> = hbm();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (queries.view(), rows.view_mut()));
+        rows.relabel()
+    };
 
-    let mut gated: Rows<Width> = HbmTensor::new();
+    let mut gated: Rows<Width> = hbm();
     let factors = (&layer.mlp.gate_proj.0, &layer.mlp.up_proj.0);
     let first = history.land(device, 0, &queries, cache);
     let slabs = (Landed::of(device, factors.0), Landed::of(device, factors.1));
@@ -232,7 +258,39 @@ fn layer<Position, Windows: AxisName>(
                 F32::<{ geometry::scale(Head::SIZE) }>,
             ),
         );
-        gate_heads(device, pass, &attended, &gate, &mut gated);
+        // The heads times the sigmoid of their gate, as rows for the output projection.
+        type Attended = tile::Heads<Batch, Pass, KvHeads, Groups, Head>;
+        let gate = gate
+            .view()
+            .relabel::<Chip, m![Batch, KvHeads, Groups, Head]>();
+        let gate = contramap::<Attended, { Transport::Tdma }, (), _>(
+            device,
+            gate.tile::<m![Batch / 16], 1, m![
+                Batch / 16 = 1 # (Batch / 16), Batch % 16, KvHeads, Groups, Head
+            ]>(pass),
+        );
+        let gate = map(
+            &mut *device,
+            Map::<Attended>::on(|x| x.sigmoid()),
+            gate.view(),
+        );
+        let product: Attended = zip_with(
+            &mut *device,
+            ZipWith::<Attended, Interleave<m![1, Groups], m![Head / 8]>>::on(|pair| pair.zip_mul()),
+            (attended.view(), gate.view()),
+        );
+        let gated = gated
+            .view_mut()
+            .relabel::<Chip, m![Batch, KvHeads, Groups, Head]>();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                product.view(),
+                gated.tile::<m![Batch / 16], 1, m![
+                    Batch / 16 = 1 #{!} (Batch / 16), Batch % 16, KvHeads, Groups, Head
+                ]>(pass),
+            ),
+        );
     };
     attend(device, 0, first);
     // The passes after the first: a launch holds a live row.
@@ -316,7 +374,7 @@ fn add(device: &mut Device, rows: &Spread<Hidden>, branch: &Spread<Hidden>) -> S
 #[inline]
 fn spread<W: AxisName>(device: &mut Device, live: Live<(), Batch>, rows: &Rows<W>) -> Spread<W> {
     type Chunk<W> = Symbol<normalization::Chunk<W>>;
-    let mut spread = Spread::<W>::new();
+    let mut spread = alloc::<Spread<W>>();
     for tile in 0..live.count::<Eight>() {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -338,17 +396,6 @@ fn whole<Count: AxisName, W: AxisName>(device: &mut Device, rows: &Rows<W>) -> H
     const { assert!(Count::SIZE * Head::SIZE == W::SIZE) };
     let rows = rows.view().relabel::<Chip, m![Batch, Count, Head]>();
     contramap::<Heads<Count>, { Transport::Tdma }, (), _>(device, rows)
-}
-
-/// Heads as the rows of a launch.
-#[inline]
-fn stored(
-    device: &mut Device,
-    heads: &Heads<Queries>,
-) -> HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> {
-    let mut rows: HbmTensor<bf16, Chip, m![Batch, Queries, Head]> = HbmTensor::new();
-    contramap::<_, { Transport::Tdma }, (), _>(device, (heads.view(), rows.view_mut()));
-    rows.relabel()
 }
 
 /// Heads over their root mean square, each rounded, then times `scale` where the norm has one.
@@ -388,7 +435,7 @@ fn normalize<Count: AxisName>(
                 m![Batch % 8, 1, Chunks],
             >,
         >::on(
-            |x| x.narrow().square(),
+            |x| x.fours().square(),
             |sum| sum.div(const { Head::SIZE as f32 }).pad(),
         ),
         parts,
@@ -413,7 +460,7 @@ fn normalize<Count: AxisName>(
     );
     let normed = map(
         &mut *device,
-        Map::<Heads<Count>, Eights>::on(|x| x.narrow().mul(&inverse).widen()),
+        Map::<Heads<Count>, Eights>::fours(|x| x.mul(&inverse)),
         heads.view(),
     );
     let Some(scale) = scale else {
@@ -427,84 +474,7 @@ fn normalize<Count: AxisName>(
         );
     map(
         device,
-        Map::<Heads<Count>, Eights>::on(|x| x.narrow().mul(&scale).widen()),
+        Map::<Heads<Count>, Eights>::fours(|x| x.mul(&scale)),
         normed.view(),
     )
-}
-
-/// Every live row's key and value in its slot of the cache.
-#[inline]
-fn write(
-    device: &mut Device,
-    live: Live<(), Batch>,
-    cache: &mut Blocks<KvHeads, Head>,
-    slots: &HbmTensor<i32, Chip, m![Batch]>,
-    keys: &Heads<KvHeads>,
-    values: &Rows<KvWidth>,
-) {
-    type Written<E> = DmTensor<bf16, Chip, m![1 # 2], m![KvHeads, 1 # 128], E>;
-    let mut tokens = Written::<m![Batch, KeyValue, Head]>::new();
-    contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            keys.view(),
-            tokens
-                .view_mut()
-                .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(0),
-        ),
-    );
-    let values = values.view().relabel::<Chip, m![Batch, KvHeads, Head]>();
-    contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            values,
-            tokens
-                .view_mut()
-                .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(1),
-        ),
-    );
-    Scatter.forward(device, (cache, (slots, live), &tokens));
-}
-
-/// The heads of a pass times the sigmoid of their gate, as rows for the output projection.
-#[inline]
-fn gate_heads(
-    device: &mut Device,
-    pass: usize,
-    heads: &tile::Heads<Batch, Pass, KvHeads, Groups, Head>,
-    gate: &Rows<Width>,
-    gated: &mut Rows<Width>,
-) {
-    type Attended = tile::Heads<Batch, Pass, KvHeads, Groups, Head>;
-    let gate = gate
-        .view()
-        .relabel::<Chip, m![Batch, KvHeads, Groups, Head]>();
-    let gate = contramap::<Attended, { Transport::Tdma }, (), _>(
-        device,
-        gate.tile::<m![Batch / 16], 1, m![
-            Batch / 16 = 1 # (Batch / 16), Batch % 16, KvHeads, Groups, Head
-        ]>(pass),
-    );
-    let gate = map(
-        &mut *device,
-        Map::<Attended>::on(|x| x.sigmoid()),
-        gate.view(),
-    );
-    let product: Attended = zip_with(
-        &mut *device,
-        ZipWith::<Attended, Interleave<m![1, Groups], m![Head / 8]>>::on(|pair| pair.zip_mul()),
-        (heads.view(), gate.view()),
-    );
-    let gated = gated
-        .view_mut()
-        .relabel::<Chip, m![Batch, KvHeads, Groups, Head]>();
-    contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            product.view(),
-            gated.tile::<m![Batch / 16], 1, m![
-                Batch / 16 = 1 #{!} (Batch / 16), Batch % 16, KvHeads, Groups, Head
-            ]>(pass),
-        ),
-    );
 }

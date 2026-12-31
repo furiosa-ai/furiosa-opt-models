@@ -10,9 +10,8 @@ use crate::functional::elementwise::cast::CastTo;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::{Block, Blocks};
-use crate::tensor::live::Live;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::scalar::{F32, Readable};
+use crate::tensor::{dm, live::Live, prelude::*};
 use std::marker::PhantomData;
 
 impl<
@@ -47,7 +46,7 @@ impl<
     Windows: AxisName,
     Queries: AxisName,
     const SCALE: usize,
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     Chip: M,
 >
     Module<(
@@ -103,7 +102,7 @@ impl<
             &Pages<Rows, Windows>,
         ),
     ) -> Self::Output {
-        let mut heads = DmTensor::new();
+        let mut heads = dm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (query.value().view(), heads.view_mut()),

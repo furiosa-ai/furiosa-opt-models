@@ -1,10 +1,8 @@
 //! Scaled dot-product attention: each query's softmax-weighted values over the keys it sees.
 
 use crate::functional::linear;
-use crate::tensor::Chip;
-use crate::tensor::cache::KeyValue;
 use crate::tensor::layout::{RowGroups as Layout, Tile};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, cache::KeyValue, prelude::*};
 use std::marker::PhantomData;
 #[cfg(test)]
 pub(crate) use strategy::HISTORY_WAVES;
@@ -37,7 +35,7 @@ pub(crate) type Scale = HbmTensor<f32, m![1], m![1]>;
 /// and window envelope are the model's own.
 pub mod geometry {
 
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::prelude::*;
 
     /// Hidden feature width of a decoder.
     #[derive(Clone, Debug)]

@@ -35,12 +35,8 @@ use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language, linear};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Weight;
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram, Transfer};
-use crate::tensor::scalar::F32;
-use crate::tensor::{Chip, Parameter};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, Parameter, Weight, hbm, live::Live, prelude::*, scalar::F32};
 pub use schedule::RowScaled;
 use std::marker::PhantomData;
 
@@ -399,14 +395,11 @@ where
             fc2: down,
             ..
         } = mlp;
-        let mut normalized: HiddenHbm<C> = HbmTensor::new();
-        let mut queries = HbmTensor::<
-            bf16,
-            Chip,
-            m![{ Symbol<Reach> }, KvHeads, { Symbol<Groups<C>> }, Head],
-        >::new();
-        let mut keys = HbmTensor::<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>::new();
-        let mut values = HbmTensor::<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>::new();
+        let mut normalized: HiddenHbm<C> = hbm();
+        let mut queries =
+            hbm::<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, { Symbol<Groups<C>> }, Head]>();
+        let mut keys = hbm::<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>();
+        let mut values = hbm::<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>();
 
         let gain = &input_layernorm.weight.tensor;
         let gain = contramap::<NormGainDm<C>, { Transport::Tdma }, (), _>(device, gain);
@@ -419,7 +412,7 @@ where
                 (normalized, at, &rows),
             );
 
-            let mut heads = HbmTensor::new();
+            let mut heads = hbm();
             query.forward(&mut *device, (tile.with(&normalized), &mut heads));
             let heads = adapters
                 .q_proj
@@ -436,7 +429,7 @@ where
                 .forward(&mut *device, (&heads, query_low, query_high, at));
             queries = contramap::<_, { Transport::Tdma }, (), _>(device, (queries, at, &heads));
 
-            let mut heads = HbmTensor::new();
+            let mut heads = hbm();
             key.forward(&mut *device, (tile.with(&normalized), &mut heads));
             let heads = adapters
                 .k_proj
@@ -449,7 +442,7 @@ where
                 Rotary::<Head, Head>::new().forward(&mut *device, (&heads, key_low, key_high, at));
             keys = contramap::<_, { Transport::Tdma }, (), _>(device, (keys, at, &heads));
 
-            let mut heads = HbmTensor::new();
+            let mut heads = hbm();
             value.forward(&mut *device, (tile.with(&normalized), &mut heads));
             let heads = adapters
                 .v_proj
@@ -476,7 +469,7 @@ where
             let tile = live.tile::<RowTile>(at);
             let own = Live::<(), RowTile>::all().subrange(0, tile.rows());
             let reach = Live::<(), Reach>::all().subrange(tile.start(), tile.rows());
-            let mut projected = HbmTensor::new();
+            let mut projected = hbm();
             (attention.o_proj).forward(&mut *device, (reach.with(&attended), &mut projected));
             let projected = adapters
                 .o_proj
@@ -490,14 +483,14 @@ where
                 (normalized, at, &rows),
             );
 
-            let mut projected = HbmTensor::new();
+            let mut projected = hbm();
             Linear::new(&gate_up.weight.tensor, ())
                 .forward(&mut *device, (tile.with(&normalized), &mut projected));
             let projected =
                 (adapters.gate_up).add(device, tile, &normalized, tile.start(), projected);
-            let mut product = HbmTensor::new();
+            let mut product = hbm();
             SwiGlu.forward(&mut *device, (&projected, &mut product, tile));
-            let mut fed = HbmTensor::new();
+            let mut fed = hbm();
             Linear::new(&down.weight.tensor, ())
                 .forward(&mut *device, (own.with(&product), &mut fed));
             let fed = adapters

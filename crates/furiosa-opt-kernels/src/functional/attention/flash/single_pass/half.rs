@@ -6,7 +6,7 @@
 //! - The product of the half span is the full span's [`Product`], so the unit finishes as before.
 
 use crate::primitives::{Transport, contramap};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, view};
 
 use super::{
     Attended, Copies, Groups, Head, Key, Keyed, Landed, Query, Ready, Rowed, Score, Seen, Softmax,
@@ -57,13 +57,23 @@ impl<
         let (softmax, previous, _sum) = Rowed::absorb(device, softmax, product);
         let (scored, values) = (next, half.1);
         let seen: Seen<Chips, Groups, HalfSpan, 32> = {
-            let seen = visible
-                .keys()
-                .view()
-                .tile::<m![Spans], 1, m![Spans = 1 # Spans, Span]>(live - 1)
-                .tile::<m![Span], { HalfSpan::SIZE }, m![Spans = 1 # Spans, Span = 1024 # Span]>(0);
+            let seen = view::tile::<
+                m![Span],
+                { HalfSpan::SIZE },
+                m![Spans = 1 # Spans, Span = 1024 # Span],
+                _,
+            >(
+                view::tile::<m![Spans], 1, m![Spans = 1 # Spans, Span], _>(
+                    visible.keys().view(),
+                    live - 1,
+                ),
+                0,
+            );
             // The tile's keys are the span's first half in order; only the axis is renamed.
-            let seen = seen.relabel::<Chips, m![Spans = 1 # Spans, HalfSpan # Span]>();
+            let seen = view::relabel::<
+                HbmTensorView<_, Chips, m![Spans = 1 # Spans, HalfSpan # Span]>,
+                _,
+            >(seen);
             let seen = contramap::<
                 DmTensor<bf16, Chips, m![2], Copies<HalfSpan, 32>, m![HalfSpan % 32]>,
                 { Transport::Tdma },
@@ -72,7 +82,7 @@ impl<
             >(device, seen);
             // Both clusters and every query group hold the same visibility; only broadcast
             // axes are named.
-            seen.relabel()
+            view::relabel(seen)
         };
         let Landed {
             rows: next_rows,
@@ -112,7 +122,7 @@ impl<
                 max: (held, top),
                 sum,
             } = softmax;
-            let raised = Rowed::maximum(device, &top);
+            let raised = Rowed::operand(device, &top);
             let factor = Rowed::decay::<16, _>(device, &held, &raised);
             drop((held, top, raised));
             let next = Rowed::accumulate(device, &sum, &product, &factor);

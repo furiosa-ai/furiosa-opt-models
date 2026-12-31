@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::modules::indexing::Store;
-use furiosa_opt_std::prelude::{
+use crate::tensor::prelude::{
     Broadcast, Device, DeviceSend, HbmTensor, M, MaterializableScalar, m, unroll,
 };
 

@@ -6,10 +6,8 @@ use crate::functional::attention::full::paged::{Cache, Context, Retained, Rows};
 use crate::functional::attention::gqa::Attended;
 use crate::functional::attention::scaled_dot_product_attention;
 use crate::modules::attention::dot_product::DotProduct;
-use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, Layer};
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, alloc, live::Live, prelude::*};
 use std::marker::PhantomData;
 
 impl<
@@ -85,7 +83,7 @@ impl<
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
         ),
     ) -> Self::Output {
-        let mut attended = Rows::new();
+        let mut attended = alloc::<Rows<_, _, _, _>>();
         self.forward(
             context,
             (

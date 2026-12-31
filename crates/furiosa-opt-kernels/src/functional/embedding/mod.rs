@@ -8,9 +8,7 @@ use crate::functional::normalization::{Blocked, Chunk, FeatureSlices, Part, Spre
 use crate::primitives;
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
 use crate::tensor::layout::{Clusters, Lanes, Packets, RowGroups as Layout};
-use crate::tensor::live::Live;
-use crate::tensor::{Chip, live};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, dm, live, live::Live, prelude::*, view};
 
 pub mod gather;
 pub mod scatter;
@@ -134,13 +132,10 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
         let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
         let live = count.rows();
         for span in 0..live / SPAN {
-            let offset = offsets.view().tile::<m![Capacity / Span], 1,
-                m![1, Capacity / Span = 1 # (Capacity / Span), Capacity % Span]
-            >(span);
-            // SAFETY: the selected window owns exactly a span of consecutive row indices.
-            let offset = unsafe { offset.alias::<Chips, m![Capacity % Span]>() };
-            // SAFETY: one index per row, in row order.
-            let offset = unsafe { offset.reshape::<Chips, m![Span]>() };
+            let offset =
+                view::alias_tile::<m![Capacity / Span], 1, m![Capacity % Span], m![Span], _, _, _>(
+                    &offsets, span,
+                );
             // Whole rows move as one DMA element each, where feature tiles chain an index pass
             // and a gather per tile ahead of the first layer.
             let whole = flat_map::<
@@ -153,7 +148,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
                 >,
                 Keyed<m![Vocabulary], m![Hidden]>,
                 _,
-            >(device, (weight, &offset));
+            >(device, (weight, &*offset));
             // Feature chunks lead each slice, so the relayout moves every chunk's rows as one run.
             let embedded = contramap::<
                 DmTensor<
@@ -171,25 +166,24 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
                 _,
             >(&mut *device, whole.view());
             // Each cluster's half of the rows, a chunk of features a slice.
-            let mut rows = DmTensor::<
+            let mut rows = dm::<
                 bf16,
                 Chips,
                 m![Span / (Span / 2)],
                 FeatureSlices<Hidden>,
                 m![Span % (Span / 2), { normalization::Offset<Hidden> }],
-            >::new();
+            >();
             contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     rows.view(),
-                    output
-                        .view_mut()
-                        .tile::<m![{ Symbol<Capacity> }], { SPAN }, m![
-                            { Part<Hidden> },
-                            { Symbol<Capacity> } = { SPAN } #{!} ({ Symbol<Capacity> }),
-                            { normalization::Offset<Hidden> }
-                        ]>(span * SPAN),
+                    view::tile::<
+                        m![{ Symbol<Capacity> }],
+                        { SPAN },
+                        m![ { Part<Hidden> }, { Symbol<Capacity> } = { SPAN } #{!} ({ Symbol<Capacity> }), { normalization::Offset<Hidden> } ],
+                        _,
+                    >(output.view_mut(), span * SPAN),
                 ),
             );
         }
@@ -197,67 +191,69 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
         let first = live / SPAN * (SPAN / BLOCK);
         for block in 0..live / BLOCK + (live % BLOCK + BLOCK - REST - 1) / BLOCK - first {
             let block = first + block;
-            let offset = offsets.view().tile::<m![Capacity / Block], 1,
-                m![1, Capacity / Block = 1 # (Capacity / Block), Capacity % Block]
-            >(block);
-            // SAFETY: the selected window owns exactly a block of consecutive row indices.
-            let offset = unsafe { offset.alias::<Chips, m![Capacity % Block]>() };
-            // SAFETY: packet groups reinterpret the same indices without changing their order.
-            let offset = unsafe { offset.reshape::<Chips, Packets<Block>>() };
-            let embedded = Table(weight).gather::<Block, _>(&mut *device, &offset);
+            let offset = view::alias_tile::<
+                m![Capacity / Block],
+                1,
+                m![Capacity % Block],
+                Packets<Block>,
+                _,
+                _,
+                _,
+            >(&offsets, block);
+            let embedded = Table(weight).gather::<Block, _>(&mut *device, &*offset);
             let mut rows: DmTensor<
                 bf16,
                 Chips,
                 m![Capacity % Block / (Block / 2)],
                 m![{ Part<Hidden> } # 256],
                 m![Capacity % (Block / 2), { normalization::Offset<Hidden> }],
-            > = DmTensor::new();
+            > = dm();
             contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     rows.view(),
-                    output.view_mut().tile::<m![Capacity / Block], 1, m![
-                        { Part<Hidden> }, Capacity / Block = 1 #{!} (Capacity / Block),
-                        Capacity % Block, { normalization::Offset<Hidden> },
-                    ]>(block),
+                    view::tile::<
+                        m![Capacity / Block],
+                        1,
+                        m![ { Part<Hidden> }, Capacity / Block = 1 #{!} (Capacity / Block), Capacity % Block, { normalization::Offset<Hidden> }, ],
+                        _,
+                    >(output.view_mut(), block),
                 ),
             );
         }
         for _ in 0..(live % BLOCK + BLOCK - REST - 1) % BLOCK / (BLOCK - REST) {
             let block = BLOCK / REST * (live / BLOCK);
-            let offset = offsets
-                .view()
-                .tile::<
-                    m![Capacity / Rest],
-                    1,
-                    m![1, Capacity / Rest = 1 # (Capacity / Rest), Capacity % Rest],
-                >(
-                    block,
-                );
-            // SAFETY: the selected window owns exactly a rest of consecutive row indices.
-            let offset = unsafe { offset.alias::<Chips, m![Capacity % Rest]>() };
-            // SAFETY: one packet group reinterprets the same indices in order.
-            let offset = unsafe { offset.reshape::<Chips, Packets<Rest>>() };
-            let embedded = Table(weight).gather::<Rest, _>(&mut *device, &offset);
+            let offset = view::alias_tile::<
+                m![Capacity / Rest],
+                1,
+                m![Capacity % Rest],
+                Packets<Rest>,
+                _,
+                _,
+                _,
+            >(&offsets, block);
+            let embedded = Table(weight).gather::<Rest, _>(&mut *device, &*offset);
             let mut rows: DmTensor<
                 bf16,
                 Chips,
                 m![1 # 2],
                 m![{ Part<Hidden> } # 256],
                 m![Capacity % Rest, { normalization::Offset<Hidden> }],
-            > = DmTensor::new();
+            > = dm();
             contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
             contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                rows.view(),
-                output.view_mut().tile::<m![Capacity / Rest], 1, m![
-                    { Part<Hidden> }, Capacity / Rest = 1 #{!} (Capacity / Rest), Capacity % Rest,
-                    { normalization::Offset<Hidden> },
-                ]>(block),
-            ),
-        );
+                device,
+                (
+                    rows.view(),
+                    view::tile::<
+                        m![Capacity / Rest],
+                        1,
+                        m![ { Part<Hidden> }, Capacity / Rest = 1 #{!} (Capacity / Rest), Capacity % Rest, { normalization::Offset<Hidden> }, ],
+                        _,
+                    >(output.view_mut(), block),
+                ),
+            );
         }
     }
 }
@@ -283,7 +279,7 @@ impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
         // Gathered rows split each step of `Lanes * Clusters` rows over clusters and slices, so a
         // step is the smallest copy.
         let step = Lanes::<Rows>::SIZE * Clusters::<Rows>::SIZE;
-        let mut output: Spread<Hidden, Rows, Chips> = DmTensor::new();
+        let mut output: Spread<Hidden, Rows, Chips> = dm();
         #[expect(
             clippy::manual_div_ceil,
             reason = "a loop over a sum is allocated for exactly the envelope's trips"
@@ -292,17 +288,18 @@ impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    value.view().tile::<Layout<Rows>::Serial, 1, m![
-                        Hidden / 512,
-                        { Layout<Rows>::Serial } = 1 # ({ Layout<Rows>::Serial }),
-                        Hidden % 16
-                    ]>(serial),
-                    output.view_mut().tile::<Layout<Rows>::Serial, 1, m![
-                        { Layout<Rows>::Serial } = 1 #{!} ({ Layout<Rows>::Serial }),
-                        { Layout<Rows>::Spatial },
-                        { Layout<Rows>::Lanes },
-                        Hidden % ({ Symbol<Chunk<Hidden>> })
-                    ]>(serial),
+                    view::tile::<
+                        Layout<Rows>::Serial,
+                        1,
+                        m![ Hidden / 512, { Layout<Rows>::Serial } = 1 # ({ Layout<Rows>::Serial }), Hidden % 16 ],
+                        _,
+                    >(value.view(), serial),
+                    view::tile::<
+                        Layout<Rows>::Serial,
+                        1,
+                        m![ { Layout<Rows>::Serial } = 1 #{!} ({ Layout<Rows>::Serial }), { Layout<Rows>::Spatial }, { Layout<Rows>::Lanes }, Hidden % ({ Symbol<Chunk<Hidden>> }) ],
+                        _,
+                    >(output.view_mut(), serial),
                 ),
             );
         }
@@ -326,7 +323,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M + 'static>
         device: &mut Device,
         offsets: &HbmTensor<i32, Chips, O>,
     ) -> Vectors<Hidden, Rows, Chips> {
-        let mut output = DmTensor::new();
+        let mut output = dm();
         for tile in 0..(Hidden::SIZE / FEATURES) {
             let gathered = flat_map::<
                 DmTensor<
@@ -344,10 +341,12 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M + 'static>
             >(
                 device,
                 (
-                    self.0.view().tile::<m![Hidden / { FEATURES }], 1, m![
-                        Vocabulary, Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }),
-                        Hidden % { FEATURES }
-                    ]>(tile),
+                    view::tile::<
+                        m![Hidden / { FEATURES }],
+                        1,
+                        m![ Vocabulary, Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }), Hidden % { FEATURES } ],
+                        _,
+                    >(self.0.view(), tile),
                     offsets,
                 ),
             );
@@ -355,9 +354,12 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M + 'static>
                 device,
                 (
                     gathered.view(),
-                    output.view_mut().tile::<m![Hidden / { FEATURES }], 1, m![
-                        1 #{!} (Hidden / { FEATURES }), { Layout<Rows>::Serial }, Hidden % 16
-                    ]>(tile),
+                    view::tile::<
+                        m![Hidden / { FEATURES }],
+                        1,
+                        m![ 1 #{!} (Hidden / { FEATURES }), { Layout<Rows>::Serial }, Hidden % 16 ],
+                        _,
+                    >(output.view_mut(), tile),
                 ),
             );
         }
@@ -384,11 +386,8 @@ mod tests {
     use crate::functional::normalization::{Blocked, RowMajor};
     use crate::modules::language::Embedding;
     use crate::primitives::{Transport, contramap};
-    use crate::tensor::Parameter;
     use crate::tensor::layout::{Eight, Packets, Single, Sixteen};
-    use crate::tensor::live::Live;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{Parameter, live::Live, live::tests::count, scalar::Index};
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::io;

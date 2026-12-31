@@ -1,8 +1,7 @@
 //! Residual connections distinguished by normalization placement.
 
 use crate::Module;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*};
 
 /// `x + branch(norm(x))`; state belongs to the branch, weights to the modules.
 #[derive(DeviceSend, Transfer)]

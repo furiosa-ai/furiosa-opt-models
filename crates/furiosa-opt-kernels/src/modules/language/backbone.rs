@@ -1,8 +1,7 @@
 //! The language backbone: embed the input, then run the body over the embedded rows.
 
 use crate::Module;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*};
 
 /// Embeds the input, then passes the hidden values to the layers, which may be a stack.
 #[derive(Clone, DeviceSend, Transfer)]

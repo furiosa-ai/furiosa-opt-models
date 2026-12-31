@@ -4,16 +4,13 @@
 use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
 use crate::functional::linear::Linear;
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::order::{Dense, Packets};
+use crate::primitives::order::{Dense, Lanes as _, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Contract, Map, Reduce, Transport, contract, contramap, map, reduce};
-use crate::tensor::Chip;
-use crate::tensor::quantization::Scaled;
 use crate::tensor::quantization::{BlockScales, Quantization};
-use crate::tensor::scalar::Finite;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, dm, prelude::*, quantization::Scaled, scalar::Finite, view};
 
 axes![
     Group = 128, // the inputs of one quantization group, apart from the group they belong to
@@ -85,8 +82,8 @@ impl<I: AxisName, O: AxisName> Linear
             (),
             _,
         >(device, input);
-        let input: Input<I, O, bf16, Chip> = input.relabel();
-        let input: Grouped<I, O, bf16, Chip> = input.relabel();
+        let input: Input<I, O, bf16, Chip> = view::relabel(input);
+        let input: Grouped<I, O, bf16, Chip> = view::relabel(input);
         let scales: DmTensor<f32, Chip, Cluster, Slices<I, O>, m![{ Half<I> }, 1 # 8]> =
             reduce(
                 &mut *device,
@@ -95,7 +92,7 @@ impl<I: AxisName, O: AxisName> Linear
                     DmTensor<f32, _, _, _, _>,
                     Along<Group, Eighths<I>, Half<I>>,
                 >::on(
-                    |x| x.abs().narrow().mul(RECIPROCAL),
+                    |x| x.abs().fours().mul(RECIPROCAL),
                     |largest| largest.pad().max(FLOOR),
                 ),
                 input.view(),
@@ -107,13 +104,10 @@ impl<I: AxisName, O: AxisName> Linear
             );
         let quantized: Grouped<I, O, f8e4m3, Chip> = map(
             &mut *device,
-            Map::<DmTensor<f8e4m3, _, _, _, _>, Eighths<I>>::on(|x| {
-                x.narrow().div(&activation).widen()
-            }),
+            Map::<DmTensor<f8e4m3, _, _, _, _>, Eighths<I>>::fours(|x| x.div(&activation)),
             input.view(),
         );
-        // SAFETY: the inverse of the grouping above.
-        let quantized: Input<I, O, f8e4m3, Chip> = unsafe { quantized.reshape() };
+        let quantized: Input<I, O, f8e4m3, Chip> = view::relabel(quantized);
         let quantized: TrfTensor<f8e4m3, Chip, Cluster, Slices<I, O>, m![1], m![I % (I / 2)]> =
             contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
@@ -126,25 +120,31 @@ impl<I: AxisName, O: AxisName> Linear
             _,
         >(device, weight_scales);
         let mut halves: DmTensor<f32, Chip, Cluster, Slices<I, O>, m![O % ({ Block<O> }), 1 # 8]> =
-            DmTensor::new();
+            dm();
         for tile in 0..(O::SIZE / 256) {
-            let weight = contramap::<DmTensor<
-                f8e4m3,
-                Chip,
-                Cluster,
-                Slices<I, O>,
-                m![{ Elements<O> }, I % (I / 2)],
-            >, { Transport::Tdma }, (), _>(device, codes.view().tile::<
-                m![O % ({ Block<O> })],
-                4,
-                m![O / ({ Block<O> }), { Elements<O> } # ({ Block<O> }), I],
-            >(4 * tile));
+            let weight = contramap::<
+                DmTensor<f8e4m3, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, I % (I / 2)]>,
+                { Transport::Tdma },
+                (),
+                _,
+            >(
+                device,
+                view::tile::<
+                    m![O % ({ Block<O> })],
+                    4,
+                    m![O / ({ Block<O> }), { Elements<O> } # ({ Block<O> }), I],
+                    _,
+                >(codes.view(), 4 * tile),
+            );
             let scale: Register<I, O, Chip> =
                 contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device,
-                    weight_scale.view().tile::<Tiles<O>, 1, m![
-                        { Tiles<O> } = 1 # ({ Tiles<O> }), { Half<I> }
-                    ]>(tile),
+                    view::tile::<
+                        Tiles<O>,
+                        1,
+                        m![ { Tiles<O> } = 1 # ({ Tiles<O> }), { Half<I> } ],
+                        _,
+                    >(weight_scale.view(), tile),
                 );
             // The two scale products sit in one vector chain with the block sum; the halves add up
             // after the loop, as a chain that also reduces across slices does not lower.
@@ -170,9 +170,12 @@ impl<I: AxisName, O: AxisName> Linear
                 (
                     weight.view(),
                     &quantized,
-                    halves.view_mut().tile::<m![O % ({ Block<O> })], 4, m![
-                        { Elements<O> } #{!} ({ Block<O> }), 1 # 8
-                    ]>(4 * tile),
+                    view::tile::<
+                        m![O % ({ Block<O> })],
+                        4,
+                        m![ { Elements<O> } #{!} ({ Block<O> }), 1 # 8 ],
+                        _,
+                    >(halves.view_mut(), 4 * tile),
                 ),
             );
         }
@@ -193,9 +196,9 @@ impl<I: AxisName, O: AxisName> Linear
 pub(super) mod tests {
     use super::*;
     use crate::Module;
-    use crate::tensor::Chip;
-    use crate::tensor::quantization::Scaled;
+    use crate::tensor::{Chip, quantization::Scaled};
     use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::launch;
 
     axes![
         Narrow = 1024,

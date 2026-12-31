@@ -1,7 +1,6 @@
 use super::shard::Partition;
-use crate::tensor::scalar::F32;
+use crate::tensor::{prelude::*, scalar::F32};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 pub(crate) struct Shards<
     Chip,

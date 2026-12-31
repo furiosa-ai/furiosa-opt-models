@@ -4,11 +4,9 @@ use crate::Module;
 use crate::functional::linear::argmax;
 use crate::functional::linear::argmax::{Candidates, Selected};
 use crate::functional::linear::stream::{Columns, Pass};
-use crate::tensor::Chip;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{Chip, memory::Transfer, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// First maximum of a finite vocabulary vector, or of each row's candidates over a projection's
 /// passes; ties choose the lowest index. The index tensor is bound once.

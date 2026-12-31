@@ -5,12 +5,11 @@ use crate::Module;
 use crate::functional::linear::{self, linear};
 use crate::modules::elementwise::Add;
 use crate::modules::normalization::LayerNorm;
-use crate::tensor::layout::Single;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::{hbm, layout::Single, prelude::*};
 use core::borrow::Borrow;
 use core::fmt;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// BF16 `[Out, In]` weights and a BF16-rounded FP32 `[Out]` bias.
 #[derive(DeviceSend, Transfer)]
@@ -67,7 +66,7 @@ where
     type Output = HbmTensor<f32, C, m![R, Out]>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<bf16, C, m![R, In]>) -> Self::Output {
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         self.0.forward(device, (input, &mut output));
         output
     }

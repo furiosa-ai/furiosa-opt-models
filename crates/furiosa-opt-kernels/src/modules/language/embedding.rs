@@ -5,11 +5,7 @@ use crate::functional::embedding;
 use crate::functional::embedding::{Ids, Launch, Vectors};
 use crate::functional::normalization::Spread;
 use crate::modules::indexing::ByteOffset;
-use crate::tensor::Parameter;
-use crate::tensor::layout::Packets;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Parameter, layout::Packets, live::Live, memory::Transfer, prelude::*};
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 

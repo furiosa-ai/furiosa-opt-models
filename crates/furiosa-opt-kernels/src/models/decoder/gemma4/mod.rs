@@ -25,16 +25,14 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::SandwichNorm;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::cache::Blocks;
 use crate::tensor::live::{self, Live};
-use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{
     Activations, CodePanels, InputScales, Quantization, ScalePanels, ScalePoint, TensorScale,
 };
-use crate::tensor::scalar::F32;
-use crate::tensor::{Chip, quantization};
-use crate::tensor::{Ones, Parameter, Weight};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{
+    Chip, Ones, Parameter, Weight, alloc, cache::Blocks, memory::Transfer, prelude::*,
+    quantization, scalar::F32,
+};
 use std::marker::PhantomData;
 
 mod schedule;
@@ -133,7 +131,7 @@ pub const FEED_FORWARD: Quantization = Quantization::nvfp4(Activations::Fp4, Sca
 /// Sliding attention geometry: 256-wide heads and three cache windows.
 pub mod sliding {
     use crate::functional::attention::geometry;
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::prelude::*;
 
     axes![Heads = 16, QueryWidth = 8192, KvWidth = 4096];
 
@@ -145,7 +143,7 @@ pub mod sliding {
 /// Full attention geometry: 512-wide heads, 128 rotated coordinates and 512 cache windows.
 pub mod full {
     use crate::functional::attention::geometry;
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::prelude::*;
 
     axes![Heads = 4, Groups = 8, QueryWidth = 16384, KvWidth = 2048];
 
@@ -343,7 +341,7 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Gemma4ForCausa
     ) -> Tokens {
         let live = Live::<(), Batch>::read(&input.live);
         let rows = &input.attention.rows;
-        let mut chosen = Tokens::new();
+        let mut chosen = alloc::<Tokens>();
         for tile in 0..live.count::<Capacity>() {
             let within = live.within::<Capacity>(tile);
             let (own, global) = (

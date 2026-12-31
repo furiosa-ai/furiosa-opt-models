@@ -3,9 +3,8 @@
 use crate::Module;
 use crate::functional::convolution::frames::{Blocked, Edge, Extent, Frames, LEAD, Pads, Zero};
 use crate::functional::elementwise::add;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{alloc, memory::Transfer, prelude::*};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// `x + y`: a residual update; the result's padding rows repeat its edge samples, for the
 /// activation that follows.
@@ -67,7 +66,7 @@ impl<'x, 'y, C: AxisName, S: Extent, X: M>
         (x, y): (&'x Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>),
     ) -> Self::Output {
         let rows = self.forward(&mut *device, (x, y, ()));
-        let mut output = Frames::<f32, C, S, X>::new();
+        let mut output = alloc::<Frames<f32, C, S, X>>();
         S::store(&mut *device, &rows, &mut output);
         Edge::fill(device, &mut output, S::SAMPLES);
         output
@@ -110,7 +109,7 @@ impl<'x, C: AxisName, S: Extent, P: Pads, X: M>
             let c = S::read(&mut *device, c, LEAD);
             add(&mut *device, (&partial, &c, 1.0 / 3.0))
         };
-        let mut output = Frames::<f32, C, S, X>::new();
+        let mut output = alloc::<Frames<f32, C, S, X>>();
         S::store(&mut *device, &rows, &mut output);
         P::fill(device, &mut output, S::SAMPLES);
         output

@@ -8,7 +8,7 @@
 use super::{block::BlockWeights, embeddings, transformer};
 use crate::Module;
 use crate::tensor::memory::{Dram, Transfer};
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 pub mod launch;
 

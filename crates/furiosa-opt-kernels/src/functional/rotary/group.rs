@@ -6,8 +6,7 @@ use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::layout::{BroadcastClusters, BroadcastSlices};
 use crate::tensor::memory::{Dram, Memory};
-use crate::tensor::{Chip, live};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, live, prelude::*, view};
 use std::marker::PhantomData;
 
 axes![InputHalf = 2, OutputHalf = 2];
@@ -78,9 +77,10 @@ impl<Position: AxisName, Half: AxisName, All: AxisName, S: AxisName> Embedding<(
             type Halves = m![Tile / (Tile / 2)];
             type Copies = m![Tile % (Tile / 2) / 2, 1024 / Tile];
             let (rotation, start) = (&mut *coefficients, wave * Tile::SIZE);
-            let positions = positions
-                .view()
-                .tile::<m![All], { Tile::SIZE }, m![All = { Tile::SIZE } # All]>(start);
+            let positions = view::tile::<m![All], { Tile::SIZE }, m![All = { Tile::SIZE } # All], _>(
+                positions.view(),
+                start,
+            );
             // Two positions a slice fill a DMA word. SAFETY: the window's rows are the wave's,
             // in order.
             let positions = contramap::<
@@ -88,9 +88,10 @@ impl<Position: AxisName, Half: AxisName, All: AxisName, S: AxisName> Embedding<(
                 { Transport::Tdma },
                 (),
                 _,
-            >(context, unsafe {
-                positions.reshape::<Chip, m![Tile # All]>()
-            });
+            >(
+                context,
+                view::relabel::<HbmTensorView<_, Chip, m![Tile # All]>, _>(positions),
+            );
             let coefficients: DmTensor<
                 bf16,
                 Chip,
@@ -120,11 +121,10 @@ impl<Position: AxisName, Half: AxisName, All: AxisName, S: AxisName> Embedding<(
                 context,
                 (
                     coefficients.view(),
-                    rotation
-                        .view_mut()
-                        .tile::<m![S], 1, m![S = 1 #{!} S, Tile, OutputHalf, InputHalf, Half]>(
-                            slot + wave,
-                        ),
+                    view::tile::<m![S], 1, m![S = 1 #{!} S, Tile, OutputHalf, InputHalf, Half], _>(
+                        rotation.view_mut(),
+                        slot + wave,
+                    ),
                 ),
             );
         }

@@ -7,10 +7,8 @@ use crate::functional::linear::affine;
 use crate::functional::normalization::Blocked;
 use crate::modules::linear::Linear;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Chip;
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, hbm, live::Live, prelude::*, scalar::Readable, view};
 
 /// A sequence classifier's score head: one FP32 row of `H` coefficients per label, at most
 /// [`affine::COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
@@ -34,15 +32,18 @@ impl<H: AxisName> Classifier<H> {
         for index in 0..chosen.count::<Span>() {
             let tile = chosen.tile::<Span>(index);
             let rows = selected.span(&mut *context, hidden, tile);
-            let mut span = HbmTensor::<f32, Chip, m![Span, { Symbol<affine::Columns> }]>::new();
+            let mut span = hbm::<f32, Chip, m![Span, { Symbol<affine::Columns> }]>();
             self.0.forward(&mut *context, (&rows, &mut span));
             contramap::<_, { Transport::Tdma }, (), _>(
                 context,
                 (
                     span.view(),
-                    scores.view_mut().tile::<m![Capacity], { Span::SIZE }, m![
-                        Capacity = { Span::SIZE } #{!} Capacity, { Symbol<affine::Columns> }
-                    ]>(tile.start()),
+                    view::tile::<
+                        m![Capacity],
+                        { Span::SIZE },
+                        m![ Capacity = { Span::SIZE } #{!} Capacity, { Symbol<affine::Columns> } ],
+                        _,
+                    >(scores.view_mut(), tile.start()),
                 ),
             );
         }
@@ -50,8 +51,8 @@ impl<H: AxisName> Classifier<H> {
 }
 
 /// The scores of the gathered rows, label columns first.
-impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
-    Module<&mut affine::Context<'_, X, H, R>> for Classifier<H>
+impl<X: Readable, H: AxisName, R: AxisName> Module<&mut affine::Context<'_, X, H, R>>
+    for Classifier<H>
 {
     type Output = ();
 

@@ -5,11 +5,9 @@ use crate::functional::shape::packed::Rows;
 use crate::functional::shape::{Cat, Run, cat};
 use crate::primitives::contramap::{Fill, upload};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::live::Live;
-use crate::tensor::scalar::Index;
+use crate::tensor::{hbm, live::Live, prelude::*, scalar::Index, view};
 use core::fmt;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 use std::ops::Range;
 
 /// Transfers from three input allocations into nonoverlapping, ordered destinations
@@ -316,7 +314,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (sources, layout) = self;
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         cat(device, (sources, &mut output, layout));
         layout.work().with(output)
     }
@@ -408,16 +406,11 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
         at: usize,
     ) {
         type Strip<const N: usize> = Symbol<Run<N>>;
-        let source = source
-            .view()
-            .tile::<m![S], N, m![S = ({ Strip<N> }) # S, W]>(from);
-        let target = output
-            .view_mut()
-            .tile::<m![O], N, m![O = ({ Strip<N> }) #{!} O, W]>(at);
-        // SAFETY: both checked intervals contain N rows; only their row axes are renamed.
-        let source = unsafe { source.reshape::<C, m![{ Strip<N> } # S, W]>() };
-        // SAFETY: as above; the destination retains its original allocation stride.
-        let target = unsafe { target.reshape::<C, m![{ Strip<N> } #{!} O, W]>() };
+        let source = view::tile::<m![S], N, m![S = ({ Strip<N> }) # S, W], _>(source.view(), from);
+        let target =
+            view::tile::<m![O], N, m![O = ({ Strip<N> }) #{!} O, W], _>(output.view_mut(), at);
+        let source = view::relabel::<HbmTensorView<_, C, m![{ Strip<N> } # S, W]>, _>(source);
+        let target = view::relabel::<HbmTensorViewMut<_, C, m![{ Strip<N> } #{!} O, W]>, _>(target);
         contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
     }
 
@@ -437,12 +430,14 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
                 Fill::<0>,
             );
             for row in 0..count {
-                let target = output
-                    .view_mut()
-                    .tile::<m![O], 1, m![O = 1 #{!} O, W]>(first + row);
+                let target =
+                    view::tile::<m![O], 1, m![O = 1 #{!} O, W], _>(output.view_mut(), first + row);
                 // Retain the single row and its allocation padding as a row axis.
                 // Flattening that padding into W would change the requested feature view.
-                let target = target.relabel::<C, m![{ Symbol<Run<1>> } #{!} O, W]>();
+                let target = view::relabel::<
+                    HbmTensorViewMut<_, C, m![{ Symbol<Run<1>> } #{!} O, W]>,
+                    _,
+                >(target);
                 contramap::<_, { Transport::Tdma }, (), _>(device, (zero.view(), target));
             }
         }

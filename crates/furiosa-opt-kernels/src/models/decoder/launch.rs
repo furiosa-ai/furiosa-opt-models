@@ -32,13 +32,10 @@ use crate::modules::normalization::{RmsNorm, head};
 use crate::modules::rotary::SplitHalf;
 use crate::modules::{attention, language, lora};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::cache::Blocks;
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::scalar::{F32, Index};
-use crate::tensor::{Chip, Parameter, live};
+use crate::tensor::{Chip, Parameter, alloc, cache::Blocks, hbm, live, live::Live, prelude::*};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// The rotary tiles of a launch's rows: the keys', then the queries' where they are
 /// [`tempered`](Config::tempered).
@@ -529,7 +526,34 @@ pub(crate) fn run_body<
             output: embedded,
         },
     );
-    let hidden = blocked_to_rows::<C>(&mut *device, embedded, live);
+    let hidden = {
+        let mut rows: HiddenHbm<C> = hbm();
+        for tile in 0..live.count::<RowTile>() {
+            let source = embedded
+                .view()
+                .tile::<m![{ Symbol<Capacity> } / RowTile], 1, m![
+                    { Part<Hidden<C>> },
+                    { Symbol<Capacity> } / RowTile = 1 # ({ Symbol<Capacity> } / RowTile),
+                    { Symbol<Capacity> } % RowTile,
+                    { Offset<Hidden<C>> }
+                ]>(tile);
+            // SAFETY: the source tile holds `RowTile` rows per feature part under the same outer stride.
+            let source = unsafe {
+                source.reshape::<Chip, m![
+                    { Part<Hidden<C>> },
+                    1 # ({ Symbol<Capacity> } / RowTile),
+                    RowTile,
+                    { Offset<Hidden<C>> }
+                ]>()
+            };
+            let parts = contramap::<PartsDm<C>, { Transport::Tdma }, (), _>(device, source);
+            // Through DM, so that neither side of HBM moves a part of a burst.
+            let mut dm = alloc::<RowsDm<C>>();
+            contramap::<_, { Transport::Tdma }, (), _>(device, (parts.view(), dm.view_mut()));
+            rows = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (rows, tile, &dm));
+        }
+        rows
+    };
     let stride = blocks.tokens.len() / DEPTH;
     let cache = paged::Cache {
         blocks: &mut **blocks,
@@ -545,7 +569,32 @@ pub(crate) fn run_body<
         work: &work_ctx,
     };
     let out = run_stack(&mut *device, stack, hidden, launch);
-    let head = normalize_to_blocked::<C, EPSILON>(&mut *device, norm, &out, live);
+    let gain = contramap::<NormGainDm<C>, { Transport::Tdma }, (), _>(device, &norm.weight.tensor);
+    let mut head: HbmTensor<bf16, Chip, Blocked<Hidden<C>, Capacity>> = hbm();
+    for tile in 0..live.count::<RowTile>() {
+        let x = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, (&out, tile));
+        let y = rms_norm(device, (&x, &gain, F32::<EPSILON>));
+        let mut parts = alloc::<PartsDm<C>>();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (y.view(), parts.view_mut()));
+        let dst = head
+            .view_mut()
+            .tile::<m![{ Symbol<Capacity> } / RowTile], 1, m![
+                { Part<Hidden<C>> },
+                { Symbol<Capacity> } / RowTile = 1 #{!} ({ Symbol<Capacity> } / RowTile),
+                { Symbol<Capacity> } % RowTile,
+                { Offset<Hidden<C>> }
+            ]>(tile);
+        // SAFETY: destination tile holds `RowTile` rows per feature chunk under the same outer stride.
+        let dst = unsafe {
+            dst.reshape::<Chip, m![
+                { Part<Hidden<C>> },
+                1 #{!} ({ Symbol<Capacity> } / RowTile),
+                RowTile,
+                { Offset<Hidden<C>> }
+            ]>()
+        };
+        contramap::<_, { Transport::Tdma }, (), _>(device, (parts.view(), dst));
+    }
     (head, selected)
 }
 
@@ -582,7 +631,7 @@ pub(crate) fn split_rotary<const C: Config, const SHIFT: usize>(
     type StageDm =
         DmTensor<bf16, Chip, m![Tile / 64], m![Tile % 64, OutputHalf, Half / 32], m![Half % 32]>;
     type HalvesHbm = HbmTensor<bf16, Chip, m![{ Tiles }, Tile, OutputHalf, Half]>;
-    let (mut low, mut high) = (HalvesHbm::new(), HalvesHbm::new());
+    let (mut low, mut high) = (alloc::<HalvesHbm>(), alloc::<HalvesHbm>());
     for tile in 0..live.count::<Tile>() {
         let slot = if const { SHIFT == 0 } {
             tile
@@ -622,76 +671,6 @@ pub(crate) fn split_rotary<const C: Config, const SHIFT: usize>(
     }
     // SAFETY: the tiles are the launch's rows, and the output halves of a row its head, in order.
     (unsafe { low.reshape() }, unsafe { high.reshape() })
-}
-
-#[inline]
-fn blocked_to_rows<const C: Config>(
-    device: &mut Device,
-    blocked: &HbmTensor<bf16, Chip, Blocked<Hidden<C>, Capacity>>,
-    live: Live<(), Capacity>,
-) -> HiddenHbm<C> {
-    let mut rows: HiddenHbm<C> = HbmTensor::new();
-    for tile in 0..live.count::<RowTile>() {
-        let source = blocked
-            .view()
-            .tile::<m![{ Symbol<Capacity> } / RowTile], 1, m![
-                { Part<Hidden<C>> },
-                { Symbol<Capacity> } / RowTile = 1 # ({ Symbol<Capacity> } / RowTile),
-                { Symbol<Capacity> } % RowTile,
-                { Offset<Hidden<C>> }
-            ]>(tile);
-        // SAFETY: the source tile holds `RowTile` rows per feature part under the same outer stride.
-        let source = unsafe {
-            source.reshape::<Chip, m![
-                { Part<Hidden<C>> },
-                1 # ({ Symbol<Capacity> } / RowTile),
-                RowTile,
-                { Offset<Hidden<C>> }
-            ]>()
-        };
-        let parts = contramap::<PartsDm<C>, { Transport::Tdma }, (), _>(device, source);
-        // Through DM, so that neither side of HBM moves a part of a burst.
-        let mut dm = RowsDm::<C>::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (parts.view(), dm.view_mut()));
-        rows = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (rows, tile, &dm));
-    }
-    rows
-}
-
-#[inline]
-fn normalize_to_blocked<const C: Config, const EPSILON: usize>(
-    device: &mut Device,
-    norm: &Norm<Hidden<C>, EPSILON>,
-    rows: &HiddenHbm<C>,
-    live: Live<(), Capacity>,
-) -> HbmTensor<bf16, Chip, Blocked<Hidden<C>, Capacity>> {
-    let gain = contramap::<NormGainDm<C>, { Transport::Tdma }, (), _>(device, &norm.weight.tensor);
-    let mut out: HbmTensor<bf16, Chip, Blocked<Hidden<C>, Capacity>> = HbmTensor::new();
-    for tile in 0..live.count::<RowTile>() {
-        let x = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, (rows, tile));
-        let y = rms_norm(device, (&x, &gain, F32::<EPSILON>));
-        let mut parts = PartsDm::<C>::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (y.view(), parts.view_mut()));
-        let dst = out
-            .view_mut()
-            .tile::<m![{ Symbol<Capacity> } / RowTile], 1, m![
-                { Part<Hidden<C>> },
-                { Symbol<Capacity> } / RowTile = 1 #{!} ({ Symbol<Capacity> } / RowTile),
-                { Symbol<Capacity> } % RowTile,
-                { Offset<Hidden<C>> }
-            ]>(tile);
-        // SAFETY: destination tile holds `RowTile` rows per feature chunk under the same outer stride.
-        let dst = unsafe {
-            dst.reshape::<Chip, m![
-                { Part<Hidden<C>> },
-                1 #{!} ({ Symbol<Capacity> } / RowTile),
-                RowTile,
-                { Offset<Hidden<C>> }
-            ]>()
-        };
-        contramap::<_, { Transport::Tdma }, (), _>(device, (parts.view(), dst));
-    }
-    out
 }
 
 /// The rows of a launch through the base model's layers in turn, each layer's projections run with

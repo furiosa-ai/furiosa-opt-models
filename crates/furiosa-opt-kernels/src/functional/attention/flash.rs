@@ -14,18 +14,17 @@
 //!   first half takes that half alone, 32 keys a slice.
 
 use crate::Error;
-use crate::primitives::contract::Nest;
-use crate::primitives::contramap::{Columns, Fill, upload};
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::contramap::{Columns, Fill, SwitchConfig, upload};
 use crate::primitives::hardware::engine::SLICES;
-use crate::primitives::order::{Narrowed, Packets, Routed, Turned};
+use crate::primitives::order::{Lanes as _, Narrowed, Packets, Routed, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
     Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
 };
-use crate::tensor::{Chip, scalar};
+use crate::tensor::{Chip, alloc, dm, prelude::*, scalar, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 pub(crate) mod single_pass;
 
@@ -170,15 +169,9 @@ type Scores<
     K = Span,
     const KEYS: usize = 64,
 > = DmTensor<bf16, Chips, Cluster, Slices<G, K, KEYS>, m![R % { GROUP }, K % { KEYS }]>;
-/// One statistic a row of the group, in every key slice.
-type Peak<
-    Chips = Chip,
-    G = Groups,
-    R = Rows,
-    const GROUP: usize = { GROUP_ROWS },
-    K = Span,
-    const KEYS: usize = 64,
-> = DmTensor<f32, Chips, Cluster, Slices<G, K, KEYS>, m![R % { GROUP }]>;
+/// One statistic a row of the group, in every key slice as the slices agree on it.
+type Peak<Chips = Chip, G = Groups, R = Rows, const GROUP: usize = { GROUP_ROWS }> =
+    DmTensor<f32, Chips, Cluster, Agreed<G>, m![R % { GROUP }]>;
 type Top<
     Chips = Chip,
     G = Groups,
@@ -195,7 +188,7 @@ type DecayOperand<
     const GROUP: usize = { GROUP_ROWS },
     const SLICE: usize = { SLICE_ROWS },
 > = VrfTensor<f32, Chips, Cluster, QuerySlices<G, R, GROUP, SLICE>, m![R % { SLICE }]>;
-/// One statistic a row of the group, in every key slice as the slices agree on it.
+/// [`Peak`] in registers.
 type AgreedTop<Chips = Chip, G = Groups, R = Rows, const GROUP: usize = { GROUP_ROWS }> =
     VrfTensor<f32, Chips, Cluster, Agreed<G>, m![R % { GROUP }]>;
 /// A row's weighted values, then its mass in the channels of ones.
@@ -255,7 +248,7 @@ trait Unit<Pairs: AxisName> {
         unit: usize,
         span: usize,
     ) -> Key<Chips, Groups, Head, K, KEYS> {
-        let mut in_dm = Key::new();
+        let mut in_dm = dm();
         Self::stage::<_, _, _, KEYS, WIDTH>(device, tokens, (unit, span), &mut in_dm);
         in_dm
     }
@@ -290,14 +283,15 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         from: usize,
         pair: usize,
     ) -> Query<Chips> {
-        let tile = query
-            .view()
-            .tile::<m![Q], { Rows::SIZE }, m![Q = 4096 # Q, Pairs, Duo, Head]>(from);
-        // SAFETY: the tile's rows are the query tile's in order; `Q` may have their axis' name.
-        let tile = unsafe { tile.reshape::<Chips, m![Rows # Q, Pairs, Duo, Head]>() };
+        let tile = view::tile::<m![Q], { Rows::SIZE }, m![Q = 4096 # Q, Pairs, Duo, Head], _>(
+            query.view(),
+            from,
+        );
+        let tile =
+            view::relabel::<HbmTensorView<_, Chips, m![Rows # Q, Pairs, Duo, Head]>, _>(tile);
         contramap::<Query<Chips>, { Transport::Tdma }, (), _>(
             device,
-            tile.tile::<m![Pairs], 1, m![Rows # Q, Pairs = 1 # Pairs, Duo, Head]>(pair),
+            view::tile::<m![Pairs], 1, m![Rows # Q, Pairs = 1 # Pairs, Duo, Head], _>(tile, pair),
         )
     }
 
@@ -308,26 +302,30 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         in_dm: &mut Key<Chips, Groups, Head, K, KEYS>,
     ) {
         const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
-        let keys = tokens
-            .view()
-            .tile::<m![Pairs], 1, m![Pairs = 1 # Pairs, Duo, Spans, Span, Head]>(pair)
-            .tile::<m![Spans], 1, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, Span, Head]>(span)
-            .tile::<m![Span], WIDTH, m![
-                Pairs = 1 # Pairs,
-                Duo,
-                Spans = 1 # Spans,
-                Span = { WIDTH } # Span,
-                Head
-            ]>(0);
+        let keys = view::tile::<
+            m![Span],
+            WIDTH,
+            m![ Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, Span = { WIDTH } # Span, Head ],
+            _,
+        >(
+            view::tile::<m![Spans], 1, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, Span, Head], _>(
+                view::tile::<m![Pairs], 1, m![Pairs = 1 # Pairs, Duo, Spans, Span, Head], _>(
+                    tokens.view(),
+                    pair,
+                ),
+                span,
+            ),
+            0,
+        );
         // The tile's keys are the span's first `WIDTH` in order; only the axis is renamed.
-        let keys =
-            keys.relabel::<Chips, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>();
-        // SAFETY: the keys are written to every query group, so each copy is.
-        let in_dm = unsafe {
-            in_dm
-                .view_mut()
-                .reshape::<Chips, Cluster, Copies<K, KEYS>, m![K % { KEYS }, Head]>()
-        };
+        let keys = view::relabel::<
+            HbmTensorView<_, Chips, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>,
+            _,
+        >(keys);
+        let in_dm = view::relabel::<
+            DmTensorViewMut<_, Chips, Cluster, Copies<K, KEYS>, m![K % { KEYS }, Head]>,
+            _,
+        >(in_dm.view_mut());
         contramap::<_, { Transport::Tdma }, (), _>(device, (keys, in_dm));
     }
 
@@ -337,13 +335,15 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         (output, to): (&mut Queries<O, Pairs, Chips>, usize),
         pair: usize,
     ) {
-        let tile = output
-            .view_mut()
-            .tile::<m![O], { Rows::SIZE }, m![O = 4096 #{!} O, Pairs, Duo, Head]>(to);
-        // SAFETY: the tile's rows are the query tile's in order; `O` may have their axis' name.
-        let tile = unsafe { tile.reshape::<Chips, m![Rows #{!} O, Pairs, Duo, Head]>() };
-        let heads =
-            tile.tile::<m![Pairs], 1, m![Rows #{!} O, Pairs = 1 #{!} Pairs, Duo, Head]>(pair);
+        let tile = view::tile::<m![O], { Rows::SIZE }, m![O = 4096 #{!} O, Pairs, Duo, Head], _>(
+            output.view_mut(),
+            to,
+        );
+        let tile =
+            view::relabel::<HbmTensorViewMut<_, Chips, m![Rows #{!} O, Pairs, Duo, Head]>, _>(tile);
+        let heads = view::tile::<m![Pairs], 1, m![Rows #{!} O, Pairs = 1 #{!} Pairs, Duo, Head], _>(
+            tile, pair,
+        );
         contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
     }
 }
@@ -361,17 +361,21 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         from: usize,
         unit: usize,
     ) -> Query<Chips> {
-        let tile = query
-            .view()
-            .tile::<m![Q], { TailRows::SIZE }, m![Q = 1024 # Q, Pairs, Duo, Head]>(from);
-        // SAFETY: the tile's rows are each pair's in order; `Q` may have their axis' name.
-        let tile = unsafe { tile.reshape::<Chips, m![Rows % 1024 # Q, Pairs, Duo, Head]>() };
-        let tile = tile.tile::<m![Pairs], 4, m![Rows % 1024 # Q, Pairs = 4 # Pairs, Duo, Head]>(
+        let tile = view::tile::<m![Q], { TailRows::SIZE }, m![Q = 1024 # Q, Pairs, Duo, Head], _>(
+            query.view(),
+            from,
+        );
+        let tile = view::relabel::<HbmTensorView<_, Chips, m![Rows % 1024 # Q, Pairs, Duo, Head]>, _>(
+            tile,
+        );
+        let tile = view::tile::<m![Pairs], 4, m![Rows % 1024 # Q, Pairs = 4 # Pairs, Duo, Head], _>(
+            tile,
             (4 * unit).min(Pairs::SIZE - 4),
         );
-        // SAFETY: row r of the unit's pair p is query row p * 1024 + r.
-        let tile =
-            unsafe { tile.reshape::<Chips, m![Rows % 1024 # Q, Rows / 1024 # Pairs, Duo, Head]>() };
+        let tile = view::relabel::<
+            HbmTensorView<_, Chips, m![Rows % 1024 # Q, Rows / 1024 # Pairs, Duo, Head]>,
+            _,
+        >(tile);
         contramap::<Query<Chips>, { Transport::Tdma }, (), _>(device, tile)
     }
 
@@ -382,36 +386,39 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         in_dm: &mut Key<Chips, Groups, Head, K, KEYS>,
     ) {
         const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
-        let pairs = tokens
-            .view()
-            .tile::<m![Pairs], 4, m![Pairs = 4 # Pairs, Duo, Spans, Span, Head]>(
-                (4 * unit).min(Pairs::SIZE - 4),
-            );
-        // SAFETY: pair p of the unit serves query rows from p * 1024 on.
-        let pairs =
-            unsafe { pairs.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans, Span, Head]>() };
-        let keys = pairs
-            .tile::<m![Spans], 1, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, Span, Head]>(span)
-            .tile::<m![Span], WIDTH, m![
-                Rows / 1024 # Pairs,
-                Duo,
-                Spans = 1 # Spans,
-                Span = { WIDTH } # Span,
-                Head
-            ]>(0);
-        // SAFETY: the tile's keys are the span's first `WIDTH` in order.
-        let keys = unsafe {
-            keys.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>()
-        };
-        // SAFETY: the keys are written to both query groups of a pair, so each copy is.
-        let in_dm = unsafe {
-            in_dm.view_mut().reshape::<
+        let pairs = view::tile::<m![Pairs], 4, m![Pairs = 4 # Pairs, Duo, Spans, Span, Head], _>(
+            tokens.view(),
+            (4 * unit).min(Pairs::SIZE - 4),
+        );
+        let keys = view::tile::<
+            m![Span],
+            WIDTH,
+            m![ Pairs = 4 # Pairs, Duo, Spans = 1 # Spans, Span = { WIDTH } # Span, Head ],
+            _,
+        >(
+            view::tile::<m![Spans], 1, m![Pairs = 4 # Pairs, Duo, Spans = 1 # Spans, Span, Head], _>(
+                pairs, span,
+            ),
+            0,
+        );
+        let keys = view::relabel::<
+            HbmTensorView<
+                _,
+                Chips,
+                m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head],
+            >,
+            _,
+        >(keys);
+        let in_dm = view::relabel::<
+            DmTensorViewMut<
+                _,
                 Chips,
                 Cluster,
                 m![Rows / 1024, 2, K / { KEYS }],
                 m![K % { KEYS }, Head],
-            >()
-        };
+            >,
+            _,
+        >(in_dm.view_mut());
         contramap::<_, { Transport::Tdma }, (), _>(device, (keys, in_dm));
     }
 
@@ -421,21 +428,24 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         (output, to): (&mut Queries<O, Pairs, Chips>, usize),
         unit: usize,
     ) {
-        let tile = output
-            .view_mut()
-            .tile::<m![O], { TailRows::SIZE }, m![O = 1024 #{!} O, Pairs, Duo, Head]>(to);
-        // SAFETY: the tile's rows are each pair's in order; `O` may have their axis' name.
-        let tile = unsafe { tile.reshape::<Chips, m![Rows % 1024 #{!} O, Pairs, Duo, Head]>() };
-        let tile = tile.tile::<m![Pairs], 4, m![
-            Rows % 1024 #{!} O,
-            Pairs = 4 #{!} Pairs,
-            Duo,
-            Head
-        ]>((4 * unit).min(Pairs::SIZE - 4));
-        // SAFETY: row r of the unit's pair p is output row p * 1024 + r.
-        let tile = unsafe {
-            tile.reshape::<Chips, m![Rows % 1024 #{!} O, Rows / 1024 #{!} Pairs, Duo, Head]>()
-        };
+        let tile = view::tile::<m![O], { TailRows::SIZE }, m![O = 1024 #{!} O, Pairs, Duo, Head], _>(
+            output.view_mut(),
+            to,
+        );
+        let tile = view::relabel::<
+            HbmTensorViewMut<_, Chips, m![Rows % 1024 #{!} O, Pairs, Duo, Head]>,
+            _,
+        >(tile);
+        let tile = view::tile::<
+            m![Pairs],
+            4,
+            m![ Rows % 1024 #{!} O, Pairs = 4 #{!} Pairs, Duo, Head ],
+            _,
+        >(tile, (4 * unit).min(Pairs::SIZE - 4));
+        let tile = view::relabel::<
+            HbmTensorViewMut<_, Chips, m![Rows % 1024 #{!} O, Rows / 1024 #{!} Pairs, Duo, Head]>,
+            _,
+        >(tile);
         contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), tile));
     }
 }
@@ -544,13 +554,13 @@ impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: 
     /// The softmax before any key: the running maximum `START`, also as the operand of the key
     /// slices, and a zero sum.
     fn start(device: &mut Device) -> (Self, AgreedTop<Chips, G, R, GROUP>) {
-        let mut max = Peak::<Chips, G, R, GROUP>::new();
+        let mut max = alloc::<Peak<Chips, G, R, GROUP>>();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             (Fill::<{ START.to_bits() }>, max.view_mut()),
         );
-        let previous = Rowed::maximum(device, &max);
-        let mut sum = Product::<Chips, G, R, C, GROUP, SLICE>::new();
+        let previous = Rowed::operand(device, &max);
+        let mut sum = alloc::<Product<Chips, G, R, C, GROUP, SLICE>>();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             (Fill::<0>, sum.view_mut()),
@@ -625,7 +635,7 @@ impl<H: AxisName> SpanStep<H> {
         let (next, first) = score(device);
         let (weights, softmax) = Rowed::weigh(device, softmax, (scored, previous), scale);
         let vreg = register(device, &*transposed);
-        let mut product = Product::<Chips, G, R, C, GROUP, SLICE>::new();
+        let mut product = alloc::<Product<Chips, G, R, C, GROUP, SLICE>>();
         Rowed::multiply(device, weights, vreg, &mut product);
         stage(device, first, transposed);
         let (finished, sum) = {
@@ -633,7 +643,7 @@ impl<H: AxisName> SpanStep<H> {
                 max: (held, top),
                 sum,
             } = softmax;
-            let raised = Rowed::maximum(device, &top);
+            let raised = Rowed::operand(device, &top);
             let factor = Rowed::decay::<SLICE, _>(device, &held, &raised);
             drop((held, top, raised));
             let next = Rowed::accumulate(device, &sum, &product, &factor);
@@ -690,7 +700,7 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
             R % { GROUP } / { SLICE },
             K % 16 / 8
         ];
-        let mut scores = Scores::<Chips, G, R, GROUP, K, KEYS>::new();
+        let mut scores = alloc::<Scores<Chips, G, R, GROUP, K, KEYS>>();
         contract(
             device,
             Contract::<
@@ -740,12 +750,12 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
         scores: &Scores<Chips, G, R, GROUP, K, KEYS>,
         scale: f32,
         previous: &AgreedTop<Chips, G, R, GROUP>,
-    ) -> Peak<Chips, G, R, GROUP, K, KEYS> {
-        let local: Peak<Chips, G, R, GROUP, K, KEYS> = reduce(
+    ) -> Peak<Chips, G, R, GROUP> {
+        let local = reduce(
             device,
             Reduce::<
                 { ReduceOp::Max },
-                Peak<Chips, G, R, GROUP, K, KEYS>,
+                DmTensor<f32, Chips, Cluster, Slices<G, K, KEYS>, m![R % { GROUP }]>,
                 Along<
                     K,
                     Packets<
@@ -759,20 +769,19 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
                     Turned<m![R % { GROUP } / 2], m![R % 2]>,
                 >,
                 { Tu::Sub },
-            >::on(|x| x.narrow(), |m| m.pad()),
+            >::on(|x| x.fours(), |m| m.pad()),
             scores.view(),
         );
-        let raised: DmTensor<f32, Chips, Cluster, Agreed<G>, m![R % { GROUP }]> = reduce(
+        reduce(
             device,
             Reduce::<
                 { ReduceOp::Max },
-                DmTensor<f32, Chips, Cluster, Agreed<G>, m![R % { GROUP }]>,
+                Peak<Chips, G, R, GROUP>,
                 reduce::Slices<Packets<m![R % { GROUP } / 8], m![R % 8]>>,
                 { Tu::Sub },
-            >::after(|x| x.narrow().mul(scale).widen().max(previous)),
+            >::after(|x| x.fp(|x| x.mul(scale)).max(previous)),
             local.view(),
-        );
-        raised.relabel()
+        )
     }
 
     /// The weights e^(scale * score - top) of every row's scores, `top` the row's raised maximum.
@@ -803,13 +812,13 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
         scale: f32,
     ) -> (
         Weights<Chips, G, R, GROUP, K, KEYS>,
-        OnlineSoftmax<(Peak<Chips, G, R, GROUP>, Peak<Chips, G, R, GROUP, K, KEYS>), Sum>,
+        OnlineSoftmax<(Peak<Chips, G, R, GROUP>, Peak<Chips, G, R, GROUP>), Sum>,
     ) {
         let top = Rowed::raise(device, &scores, scale, &previous);
         drop(previous);
         let values = {
             let scores = scores;
-            let operand = Rowed::operand(device, &top);
+            let operand = view::relabel(Rowed::operand(device, &top));
             Rowed::exponentiate(device, &scores, &operand, scale)
         };
         (
@@ -831,37 +840,23 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
         held: &Peak<Chips, G, R, GROUP>,
         raised: &AgreedTop<Chips, G, R, GROUP>,
     ) -> DecayOperand<Chips, G, R, GROUP, SLICE> {
-        // SAFETY: every key slice of a group holds the same maximum.
-        let held = unsafe {
-            held.view()
-                .reshape::<Chips, Cluster, Agreed<G>, m![R % { GROUP }]>()
-        };
         reduce(
             device,
             Reduce::<
                 { ReduceOp::Max },
                 DecayOperand<Chips, G, R, GROUP, SLICE>,
                 reduce::Slices<Packets<m![R % { GROUP } / 8], m![R % 8]>, m![R % { SLICE } / 8]>,
-            >::before(|x| x.narrow().sub(raised).exp().widen()),
-            held,
+            >::before(|x| x.fp(|x| x.sub(raised).exp())),
+            held.view(),
         )
     }
 
-    /// The running maximum `held` as the operand of the group's key slices.
+    /// `peak` as the operand of the group's key slices.
     #[inline(always)]
-    fn maximum<Chips: M, K: AxisName, const KEYS: usize>(
+    fn operand<Chips: M>(
         device: &mut Device,
-        held: &Peak<Chips, G, R, GROUP, K, KEYS>,
+        peak: &Peak<Chips, G, R, GROUP>,
     ) -> AgreedTop<Chips, G, R, GROUP> {
-        // SAFETY: every key slice of a group holds the same maximum.
-        unsafe { Rowed::operand(device, held).reshape() }
-    }
-
-    #[inline(always)]
-    fn operand<Chips: M, K: AxisName, const KEYS: usize>(
-        device: &mut Device,
-        peak: &Peak<Chips, G, R, GROUP, K, KEYS>,
-    ) -> Top<Chips, G, R, GROUP, K, KEYS> {
         contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             peak.view(),
@@ -893,13 +888,14 @@ impl<G: M, K: AxisName, const KEYS: usize> Keyed<G, K, KEYS> {
         transposed: &mut ChannelMajor<Chips, G, C, K, KEYS>,
     ) {
         const { assert!(H::SIZE == HEAD, "the head is HEAD channels wide") };
-        let channels = transposed
-            .view_mut()
-            .tile::<m![C], HEAD, m![C = { HEAD } #{!} C, K % { KEYS }]>(0);
-        // SAFETY: a row's first `HEAD` channels are its values, in order.
-        let channels = unsafe {
-            channels.reshape::<Chips, Cluster, Slices<G, K, KEYS>, m![H #{!} C, K % { KEYS }]>()
-        };
+        let channels = view::tile::<m![C], HEAD, m![C = { HEAD } #{!} C, K % { KEYS }], _>(
+            transposed.view_mut(),
+            0,
+        );
+        let channels = view::relabel::<
+            DmTensorViewMut<_, Chips, Cluster, Slices<G, K, KEYS>, m![H #{!} C, K % { KEYS }]>,
+            _,
+        >(channels);
         contramap::<
             DmTensor<_, _, _, _, m![H, K % { KEYS }]>,
             { Transport::Te(Tu::Sub) },
@@ -924,11 +920,12 @@ impl<K: AxisName, const KEYS: usize> Keyed<Groups, K, KEYS> {
         Seen<Chips, Groups, K, KEYS>,
     ) {
         const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
-        let keys = visible
-            .view()
-            .tile::<m![Spans], 1, m![Spans = 1 # Spans, Span]>(span)
-            .tile::<m![Span], WIDTH, m![Spans = 1 # Spans, Span = { WIDTH } # Span]>(0);
-        let keys = keys.relabel::<Chips, m![Spans = 1 # Spans, K # Span]>();
+        let keys = view::tile::<m![Span], WIDTH, m![Spans = 1 # Spans, Span = { WIDTH } # Span], _>(
+            view::tile::<m![Spans], 1, m![Spans = 1 # Spans, Span], _>(visible.view(), span),
+            0,
+        );
+        let keys =
+            view::relabel::<HbmTensorView<_, Chips, m![Spans = 1 # Spans, K # Span]>, _>(keys);
         let seen = contramap::<
             DmTensor<bf16, Chips, m![2], Copies<K, KEYS>, m![K % { KEYS }]>,
             { Transport::Tdma },
@@ -937,7 +934,7 @@ impl<K: AxisName, const KEYS: usize> Keyed<Groups, K, KEYS> {
         >(device, keys);
         // Both clusters and every query group hold the same visibility; only broadcast axes
         // are named.
-        let seen: Seen<Chips, Groups, K, KEYS> = seen.relabel();
+        let seen: Seen<Chips, Groups, K, KEYS> = view::relabel(seen);
         (Keyed::clear(device, value, &seen), seen)
     }
 }
@@ -977,13 +974,14 @@ impl<G: M, K: AxisName, const KEYS: usize> Keyed<G, K, KEYS> {
         transposed: &mut ChannelMajor<Chips, G, C, K, KEYS>,
     ) {
         Keyed::transpose::<HEAD, _, _, _>(device, kept, &mut *transposed);
-        let mass = transposed
-            .view_mut()
-            .tile::<m![C], 16, m![C = 16 #{!} C, K % { KEYS }]>(HEAD);
-        // SAFETY: the visibility is written to every mass channel.
-        let mass = unsafe {
-            mass.reshape::<Chips, Cluster, Slices<G, K, KEYS>, m![[16] #{!} C, K % { KEYS }]>()
-        };
+        let mass = view::tile::<m![C], 16, m![C = 16 #{!} C, K % { KEYS }], _>(
+            transposed.view_mut(),
+            HEAD,
+        );
+        let mass = view::relabel::<
+            DmTensorViewMut<_, Chips, Cluster, Slices<G, K, KEYS>, m![[16] #{!} C, K % { KEYS }]>,
+            _,
+        >(mass);
         contramap::<
             DmTensor<bf16, Chips, Cluster, Slices<G, K, KEYS>, m![[16], K % { KEYS }]>,
             { Transport::Direct(Tu::Sub) },
@@ -1051,13 +1049,17 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
         sum: &Product<Chips, G, R, C, GROUP, SLICE>,
     ) -> Attended<Chips, G, R, H, GROUP, SLICE> {
         const { assert!(H::SIZE == HEAD, "the head is HEAD channels wide") };
-        let ones = sum
-            .view()
-            .tile::<m![C], 8, m![R % { SLICE }, C = 8 # C]>(HEAD);
-        // SAFETY: every ones channel holds the row's mass.
-        let mass = unsafe {
-            ones.reshape::<Chips, Cluster, QuerySlices<G, R, GROUP, SLICE>, m![R % { SLICE }, [1 # 8] # C]>()
-        };
+        let ones = view::tile::<m![C], 8, m![R % { SLICE }, C = 8 # C], _>(sum.view(), HEAD);
+        let mass = view::relabel::<
+            DmTensorView<
+                _,
+                Chips,
+                Cluster,
+                QuerySlices<G, R, GROUP, SLICE>,
+                m![R % { SLICE }, [1 # 8] # C],
+            >,
+            _,
+        >(ones);
         let total: VrfTensor<
             f32,
             Chips,
@@ -1067,14 +1069,18 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
         > = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device, mass,
         );
-        let values = sum
-            .view()
-            .tile::<m![C], HEAD, m![R % { SLICE }, C = { HEAD } # C]>(0);
-        // SAFETY: a row's first `HEAD` channels are its values, in order.
-        let values = unsafe {
-            values
-            .reshape::<Chips, Cluster, QuerySlices<G, R, GROUP, SLICE>, m![R % { SLICE }, H # C]>()
-        };
+        let values =
+            view::tile::<m![C], HEAD, m![R % { SLICE }, C = { HEAD } # C], _>(sum.view(), 0);
+        let values = view::relabel::<
+            DmTensorView<
+                _,
+                Chips,
+                Cluster,
+                QuerySlices<G, R, GROUP, SLICE>,
+                m![R % { SLICE }, H # C],
+            >,
+            _,
+        >(values);
         zip_with(
             device,
             ZipWith::<DmTensor<bf16, _, _, _, _>>::on(|x, total| x.div(total)),
@@ -1099,7 +1105,7 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
             max: (held, top),
             sum,
         } = softmax;
-        let raised = Rowed::maximum(device, &top);
+        let raised = Rowed::operand(device, &top);
         let factor = Rowed::decay::<SLICE, _>(device, &held, &raised);
         drop(held);
         let next = Rowed::accumulate(device, &sum, &product, &factor);
@@ -1141,11 +1147,8 @@ mod tests {
     use crate::functional::normalization::tests::random;
     use crate::modules::attention::dot_product::DotProduct;
     use crate::primitives::{Transport, contramap};
-    use crate::tensor::layout::Single;
-    use crate::tensor::live::Live;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::F32;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::scalar::{F32, Index};
+    use crate::tensor::{layout::Single, live::Live, live::tests::count};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

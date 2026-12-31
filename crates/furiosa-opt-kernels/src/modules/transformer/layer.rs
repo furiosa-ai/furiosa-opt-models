@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// Adds each branch to the residual after normalizing that branch's input.
 #[derive(Clone, DeviceSend, Transfer)]

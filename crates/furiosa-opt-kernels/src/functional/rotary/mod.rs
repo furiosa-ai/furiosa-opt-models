@@ -5,18 +5,16 @@ use crate::functional::On;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::elementwise::cast;
 use crate::functional::elementwise::cast::CastTo;
-use crate::primitives::order::Interleaved;
-use crate::primitives::order::Packets;
+use crate::primitives::contramap::SwitchConfig;
+use crate::primitives::order::{Interleaved, Packets};
 use crate::primitives::zip_with::{Interleave, Unzip};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::Chip;
-use crate::tensor::layout;
-use crate::tensor::layout::BroadcastClusters as Cluster;
-use crate::tensor::layout::Flat;
-use crate::tensor::live::Live;
+use crate::tensor::{
+    Chip, dm, layout, layout::BroadcastClusters as Cluster, layout::Flat, live::Live, prelude::*,
+    scalar::Float, view,
+};
 use core::fmt;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 pub(crate) use normalized_heads::NormalizedHeads;
 
 pub(crate) mod ahead;
@@ -416,13 +414,8 @@ impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M>
 }
 
 /// Head rows of `input`, a rotation shared by every row turning the first `Rotated` features.
-impl<
-    Head: AxisName,
-    Rotated: AxisName,
-    Chip: M,
-    Heads: M,
-    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
-> Rotate<HbmTensor<Out, Chip, m![{ Heads }, Head]>>
+impl<Head: AxisName, Rotated: AxisName, Chip: M, Heads: M, Out: Float>
+    Rotate<HbmTensor<Out, Chip, m![{ Heads }, Head]>>
     for (
         HbmTensor<bf16, Chip, m![{ Heads }, Head]>,
         &Rotation<Rotated, Chip>,
@@ -449,45 +442,43 @@ where
             _,
         >(device, &input);
         let heads: DmTensor<bf16, Chip, Cluster, HeadSlices<Heads>, m![Half, {Symbol<Row<Head>>}]> =
-            heads.relabel();
+            view::relabel(heads);
         let mut prefix: DmTensor<
             bf16,
             Chip,
             Cluster,
             HeadSlices<Heads>,
             m![Half, {Symbol<Row<Head>>} = (Rotated / 2)],
-        > = DmTensor::new();
+        > = dm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                heads
-                    .view()
-                    .tile::<m![{Symbol<Row<Head>>} / (Rotated / 2)], 1, m![
-                        Half,
-                        {Symbol<Row<Head>>} / (Rotated / 2) = 1 # (Head / Rotated),
-                        {Symbol<Row<Head>>} % (Rotated / 2)
-                    ]>(0),
+                view::tile::<
+                    m![{Symbol<Row<Head>>} / (Rotated / 2)],
+                    1,
+                    m![ Half, {Symbol<Row<Head>>} / (Rotated / 2) = 1 # (Head / Rotated), {Symbol<Row<Head>>} % (Rotated / 2) ],
+                    _,
+                >(heads.view(), 0),
                 prefix.view_mut(),
             ),
         );
-        // SAFETY: the prefix is the two halves of the rotated channels.
         let prefix: DmTensor<
             bf16,
             Chip,
             Cluster,
             HeadSlices<Heads>,
             m![1, 1, Half, {Symbol<Row<Rotated>>}],
-        > = unsafe { prefix.reshape() };
+        > = view::relabel(prefix);
         let mut output: DmTensor<
             Out,
             Chip,
             Cluster,
             HeadSlices<Heads>,
             m![1, 1, OutputHalf, {Symbol<Row<Rotated>>}],
-        > = DmTensor::new();
+        > = dm();
         let (low, high) = (
-            rotation.low.view().relabel::<Chip, m![Rotated]>(),
-            rotation.high.view().relabel::<Chip, m![Rotated]>(),
+            view::relabel::<HbmTensorView<_, Chip, m![Rotated]>, _>(rotation.low.view()),
+            view::relabel::<HbmTensorView<_, Chip, m![Rotated]>, _>(rotation.high.view()),
         );
         let low = contramap::<
             DmTensor<bf16, Chip, Cluster, m![256], m![Rotated]>,
@@ -501,39 +492,39 @@ where
             (),
             _,
         >(device, high);
-        // SAFETY: every slice holds the row, whose channels are two halves.
-        let low: Table<HeadSlices<Heads>, m![1], Row<Rotated>, Chip> = unsafe { low.reshape() };
-        // SAFETY: as the low coefficients.
-        let high: Table<HeadSlices<Heads>, m![1], Row<Rotated>, Chip> = unsafe { high.reshape() };
+        let low: Table<HeadSlices<Heads>, m![1], Row<Rotated>, Chip> = view::relabel(low);
+        let high: Table<HeadSlices<Heads>, m![1], Row<Rotated>, Chip> = view::relabel(high);
         let mut factors: DmTensor<
             bf16,
             Chip,
             Cluster,
             HeadSlices<Heads>,
             m![1, 1, OutputHalf, Half, {Symbol<Row<Rotated>>}],
-        > = DmTensor::new();
+        > = dm();
         contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            low.view(),
-            factors
-                .view_mut()
-                .tile::<m![Half], 1, m![1, 1, OutputHalf, Half = 1 #{!} 2, {Symbol<Row<Rotated>>}]>(
-                    0,
-                ),
-        ),
-    );
-        contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            high.view(),
-            factors
-                .view_mut()
-                .tile::<m![Half], 1, m![1, 1, OutputHalf, Half = 1 #{!} 2, {Symbol<Row<Rotated>>}]>(
+            device,
+            (
+                low.view(),
+                view::tile::<
+                    m![Half],
                     1,
-                ),
-        ),
-    );
+                    m![1, 1, OutputHalf, Half = 1 #{!} 2, {Symbol<Row<Rotated>>}],
+                    _,
+                >(factors.view_mut(), 0),
+            ),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                high.view(),
+                view::tile::<
+                    m![Half],
+                    1,
+                    m![1, 1, OutputHalf, Half = 1 #{!} 2, {Symbol<Row<Rotated>>}],
+                    _,
+                >(factors.view_mut(), 1),
+            ),
+        );
         type Order<Rotated> = Sixteens<m![OutputHalf, Half], Symbol<Row<Rotated>>>;
         let factors = contramap::<
             VrfTensor<
@@ -553,7 +544,7 @@ where
             Cluster,
             HeadSlices<Heads>,
             m![1, 1, OutputHalf, Half, {Symbol<Row<Rotated>>}],
-        > = DmTensor::new();
+        > = dm();
         contramap::<_, { Transport::Tdma }, (), _>(device, (prefix.view(), values.view_mut()));
         let products = map(
             &mut *device,
@@ -566,7 +557,7 @@ where
                     m![1, 1, OutputHalf, Half, {Symbol<Row<Rotated>>}],
                 >,
                 Order<Rotated>,
-            >::on(|x| x.narrow().mul(&factors).widen()),
+            >::fours(|x| x.mul(&factors)),
             values.view(),
         );
         zip_with(
@@ -580,18 +571,17 @@ where
                     m![1, 1, OutputHalf, {Symbol<Row<Rotated>>}],
                 >,
                 Unzip<Half, m![OutputHalf], m![{Symbol<Row<Rotated>>} / 16], 16>,
-            >::eights(|halves| halves.narrow().zip_add().widen()),
+            >::on(|halves| halves.zip_add()),
             (products.view(), output.view_mut()),
         );
-        // SAFETY: the two output halves are the prefix in order.
         let output: DmTensor<
             Out,
             Chip,
             Cluster,
             HeadSlices<Heads>,
             m![Half, {Symbol<Row<Head>>} = (Rotated / 2)],
-        > = unsafe { output.reshape() };
-        let heads: HeadTile<Heads, Head, bf16, Chip> = heads.relabel();
+        > = view::relabel(output);
+        let heads: HeadTile<Heads, Head, bf16, Chip> = view::relabel(heads);
         let heads: HeadTile<Heads, Head, Out, Chip> = cast(device, heads);
         let mut heads: DmTensor<
             Out,
@@ -599,21 +589,20 @@ where
             Cluster,
             HeadSlices<Heads>,
             m![Half, {Symbol<Row<Head>>}],
-        > = heads.relabel();
+        > = view::relabel(heads);
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 output.view(),
-                heads
-                    .view_mut()
-                    .tile::<m![{Symbol<Row<Head>>} / (Rotated / 2)], 1, m![
-                        Half,
-                        {Symbol<Row<Head>>} / (Rotated / 2) = 1 #{!} (Head / Rotated),
-                        {Symbol<Row<Head>>} % (Rotated / 2)
-                    ]>(0),
+                view::tile::<
+                    m![{Symbol<Row<Head>>} / (Rotated / 2)],
+                    1,
+                    m![ Half, {Symbol<Row<Head>>} / (Rotated / 2) = 1 #{!} (Head / Rotated), {Symbol<Row<Head>>} % (Rotated / 2) ],
+                    _,
+                >(heads.view_mut(), 0),
             ),
         );
-        let heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Head]> = heads.relabel();
+        let heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Head]> = view::relabel(heads);
         contramap::<HbmTensor<Out, Chip, m![{ Heads }, Head]>, { Transport::Tdma }, (), _>(
             device, &heads,
         )
@@ -672,20 +661,36 @@ impl<
             S::OutHalf,
             m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
         > {
-            let rows = contramap::<DmTensor<
-                bf16,
-                Chips,
-                C,
-                S::OutHalf,
-                m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
-            >, { Transport::Tdma }, (), _>(device, table.view().relabel::<Chips,
-                    m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, OutputHalf, { Symbol<Row<Head>> }],>()
-            .tile::<Tiles<RowTile, Part>, 1, m![
-                { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
-                { Chunk<RowTile, Part> },
-                OutputHalf,
-                { Symbol<Row<Head>> }
-            ]>(tile));
+            let rows = contramap::<
+                DmTensor<
+                    bf16,
+                    Chips,
+                    C,
+                    S::OutHalf,
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+                >,
+                { Transport::Tdma },
+                (),
+                _,
+            >(
+                device,
+                view::tile::<
+                    Tiles<RowTile, Part>,
+                    1,
+                    m![ { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }), { Chunk<RowTile, Part> }, OutputHalf, { Symbol<Row<Head>> } ],
+                    _,
+                >(
+                    view::relabel::<
+                        HbmTensorView<
+                            _,
+                            Chips,
+                            m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, OutputHalf, { Symbol<Row<Head>> }],
+                        >,
+                        _,
+                    >(table.view()),
+                    tile,
+                ),
+            );
             contramap::<
                 VrfTensor<
                     f32,
@@ -703,32 +708,28 @@ impl<
             >(device, rows.view())
         };
 
-        // SAFETY: relabels Head / Part into [Half, Row<Head> / Part] without moving coordinates.
-        let halves = unsafe {
-            input.view().reshape::<
-            Chips,
-            C,
-            S::WithHalf,
-            m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
-        >()
-        };
+        let halves = view::relabel::<
+            DmTensorView<
+                _,
+                Chips,
+                C,
+                S::WithHalf,
+                m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+            >,
+            _,
+        >(input.view());
         let mut output: DmTensor<
             bf16,
             Chips,
             C,
             S::OutHalf,
             m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
-        > = DmTensor::new();
+        > = dm();
         for tile in 0..const { RowTile::SIZE / RotaryVrf::<RowTile, Part>::SIZE } {
             let low = stage(device, &rotation.low, tile);
             let high = stage(device, &rotation.high, tile);
-            let in_tile = halves
-                .clone()
-                .tile::<Tiles<RowTile, Part>, 1, m![
-                    { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
-                    { Chunk<RowTile, Part> },
-                    { Symbol<Row<Head>> } % ({ Part })
-                ]>(tile)
+            let in_tile = view::tile::<Tiles<RowTile, Part>, 1, m![ { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }), { Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) ], _>(halves
+                .clone(), tile)
                 .unpad::<m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })]>();
             zip_with(
                 device,
@@ -754,16 +755,16 @@ impl<
                     in_tile,
                     S::SWITCH_CONFIG,
                     (&low, &high),
-                    output.view_mut().tile::<Tiles<RowTile, Part>, 1, m![
-                        { Tiles<RowTile, Part> } = 1 #{!} ({ Tiles<RowTile, Part> }),
-                        { Chunk<RowTile, Part> },
-                        { Symbol<Row<Head>> } % ({ Part })
-                    ]>(tile),
+                    view::tile::<
+                        Tiles<RowTile, Part>,
+                        1,
+                        m![ { Tiles<RowTile, Part> } = 1 #{!} ({ Tiles<RowTile, Part> }), { Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) ],
+                        _,
+                    >(output.view_mut(), tile),
                 ),
             );
         }
-        // SAFETY: inverse of the Head / Part relabel and row flattening above.
-        unsafe { output.reshape() }
+        view::relabel(output)
     }
 }
 
@@ -791,13 +792,10 @@ where
                 "coefficients lie in as many clusters and slices as the rows"
             );
         }
-        // SAFETY: as many clusters and slices, each holding the coefficients its own rows take.
-        let (low, high) = unsafe {
-            (
-                low.view().reshape::<Chips, C, S, m![{ RowElem }, Head]>(),
-                high.view().reshape::<Chips, C, S, m![{ RowElem }, Head]>(),
-            )
-        };
+        let (low, high) = (
+            view::relabel::<DmTensorView<_, Chips, C, S, m![{ RowElem }, Head]>, _>(low.view()),
+            view::relabel::<DmTensorView<_, Chips, C, S, m![{ RowElem }, Head]>, _>(high.view()),
+        );
         const {
             assert!(
                 Head::SIZE > 0 && Head::SIZE.is_multiple_of(32),
@@ -809,18 +807,26 @@ where
         type Tiles<RowElem, Head> = m![{ FlatRows<RowElem> } / ({ Step<RowElem, Head> })];
         type Chunk<RowElem, Head> = m![{ FlatRows<RowElem> } % ({ Step<RowElem, Head> })];
 
-        let low = low.relabel::<
-        Chips,
-        C,
-        S,
-        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
-    >();
-        let high = high.relabel::<
-        Chips,
-        C,
-        S,
-        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
-    >();
+        let low = view::relabel::<
+            DmTensorView<
+                _,
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+            >,
+            _,
+        >(low);
+        let high = view::relabel::<
+            DmTensorView<
+                _,
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+            >,
+            _,
+        >(high);
         let stage_chunk = |device: &mut Device,
                            rows: DmTensorView<
             '_,
@@ -850,19 +856,23 @@ where
                 _,
             >(device, rows)
         };
-        let halves = input.view().relabel::<
-        Chips,
-        C,
-        S,
-        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }],
-    >();
+        let halves = view::relabel::<
+            DmTensorView<
+                _,
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }],
+            >,
+            _,
+        >(input.view());
         let mut output: DmTensor<
             bf16,
             Chips,
             C,
             S,
             m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
-        > = DmTensor::new();
+        > = dm();
         let run_sub = |device: &mut Device,
                        output: &mut DmTensor<
             bf16,
@@ -881,26 +891,14 @@ where
                 S,
                 m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
             >| {
-                let rows = table
-                    .tile::<Tiles<RowElem, Head>, 1, m![
-                        { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }),
-                        { Chunk<RowElem, Head> },
-                        OutputHalf,
-                        { Symbol<Row<Head>> }
-                    ]>(sub)
+                let rows = view::tile::<Tiles<RowElem, Head>, 1, m![ { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }), { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } ], _>(table, sub)
                     .unpad::<m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }]>();
                 stage_chunk(device, rows)
             };
             let low = stage_sub(device, low.clone());
             let high = stage_sub(device, high.clone());
-            let in_tile = halves
-                .clone()
-                .tile::<Tiles<RowElem, Head>, 1, m![
-                    { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }),
-                    { Chunk<RowElem, Head> },
-                    Half,
-                    { Symbol<Row<Head>> }
-                ]>(sub)
+            let in_tile = view::tile::<Tiles<RowElem, Head>, 1, m![ { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }), { Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> } ], _>(halves
+                .clone(), sub)
                 .unpad::<m![{ Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }]>();
             type Place<RowElem, Head> = m![{ Tiles<RowElem, Head> } = 1 #{!} ({ Tiles<RowElem, Head> }), { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }];
             zip_with(
@@ -915,20 +913,14 @@ where
                         Interleaved<OutputHalf>,
                     >,
                     UNIT,
-                >::eights(|halves| {
-                    halves
-                        .narrow()
-                        .mul(&low, ())
-                        .mul1((), &high)
-                        .zip_add()
-                        .widen()
-                }),
+                >::on(|halves| halves.mul(&low, ()).mul1((), &high).zip_add()),
                 (
                     in_tile.clone(),
                     in_tile,
-                    output
-                        .view_mut()
-                        .tile::<Tiles<RowElem, Head>, 1, Place<RowElem, Head>>(sub),
+                    view::tile::<Tiles<RowElem, Head>, 1, Place<RowElem, Head>, _>(
+                        output.view_mut(),
+                        sub,
+                    ),
                 ),
             );
         };
@@ -942,8 +934,7 @@ where
                 run_sub(device, &mut output, sub);
             }
         }
-        // SAFETY: inverse of the row flattening and half split above.
-        unsafe { output.reshape() }
+        view::relabel(output)
     }
 }
 
@@ -996,22 +987,24 @@ impl<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
                 _,
             >(
                 device,
-                table
-                    .view()
-                    .relabel::<Chips, m![
-                        { CapTiles<Cap, RowElem> },
-                        { TileAxis<RowElem> },
-                        OutputHalf,
-                        { Symbol<Row<Head>> }
-                    ]>()
-                    .tile::<CapTiles<Cap, RowElem>, 1, m![
-                        { CapTiles<Cap, RowElem> } = 1 # ({ CapTiles<Cap, RowElem> }),
-                        { TileAxis<RowElem> },
-                        OutputHalf,
-                        { Symbol<Row<Head>> }
-                    ]>(row_tile),
+                view::tile::<
+                    CapTiles<Cap, RowElem>,
+                    1,
+                    m![ { CapTiles<Cap, RowElem> } = 1 # ({ CapTiles<Cap, RowElem> }), { TileAxis<RowElem> }, OutputHalf, { Symbol<Row<Head>> } ],
+                    _,
+                >(
+                    view::relabel::<
+                        HbmTensorView<
+                            _,
+                            Chips,
+                            m![ { CapTiles<Cap, RowElem> }, { TileAxis<RowElem> }, OutputHalf, { Symbol<Row<Head>> } ],
+                        >,
+                        _,
+                    >(table.view()),
+                    row_tile,
+                ),
             );
-            raw.relabel()
+            view::relabel(raw)
         };
         let low = load_table(device, low_table);
         let high = load_table(device, high_table);
@@ -1070,12 +1063,14 @@ impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
         TileCoefficients<Width, Head, Chips>,
     ) {
         let rows = |device: &mut Device, table: &CoefficientRows<R, Head, Chips>| {
-            let rows = table.view().relabel::<Chips, m![
-                { tiles::S<R, Width, Head> },
-                { tiles::T<Width, Head> },
-                OutputHalf,
-                { Symbol<Row<Head>> }
-            ]>();
+            let rows = view::relabel::<
+                HbmTensorView<
+                    _,
+                    Chips,
+                    m![ { tiles::S<R, Width, Head> }, { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } ],
+                >,
+                _,
+            >(table.view());
             let in_dm = contramap::<
                 DmTensor<
                     bf16,
@@ -1089,12 +1084,12 @@ impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
                 _,
             >(
                 device,
-                rows.tile::<m![{ tiles::S<R, Width, Head> }], 1, m![
-                    { tiles::S<R, Width, Head> } = 1 # ({ tiles::S<R, Width, Head> }),
-                    { tiles::T<Width, Head> },
-                    OutputHalf,
-                    { Symbol<Row<Head>> }
-                ]>(at),
+                view::tile::<
+                    m![{ tiles::S<R, Width, Head> }],
+                    1,
+                    m![ { tiles::S<R, Width, Head> } = 1 # ({ tiles::S<R, Width, Head> }), { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } ],
+                    _,
+                >(rows, at),
             );
             contramap::<
                 TileCoefficients<Width, Head, Chips>,
@@ -1117,24 +1112,26 @@ impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
         ),
         output: &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
     ) {
-        // SAFETY: a head is its two halves in order.
-        let halves = unsafe {
-            rows.view().reshape::<
-            Chips,
-            tiles::Half<Width, Head>,
-            tiles::Slices<Width, Head>,
-            m![{ Q }, Half, { Symbol<Row<Head>> }],
-        >()
-        };
-        // SAFETY: the two output halves are the head in order.
-        let rotated = unsafe {
-            output.view_mut().reshape::<
-            Chips,
-            tiles::Half<Width, Head>,
-            tiles::Slices<Width, Head>,
-            m![{ Q }, OutputHalf, { Symbol<Row<Head>> }],
-        >()
-        };
+        let halves = view::relabel::<
+            DmTensorView<
+                _,
+                Chips,
+                tiles::Half<Width, Head>,
+                tiles::Slices<Width, Head>,
+                m![{ Q }, Half, { Symbol<Row<Head>> }],
+            >,
+            _,
+        >(rows.view());
+        let rotated = view::relabel::<
+            DmTensorViewMut<
+                _,
+                Chips,
+                tiles::Half<Width, Head>,
+                tiles::Slices<Width, Head>,
+                m![{ Q }, OutputHalf, { Symbol<Row<Head>> }],
+            >,
+            _,
+        >(output.view_mut());
         zip_with(
             device,
             ZipWith::<
@@ -1152,14 +1149,7 @@ impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
                     Half,
                     Interleaved<OutputHalf>,
                 >,
-            >::eights(|halves| {
-                halves
-                    .narrow()
-                    .mul(low, ())
-                    .mul1((), high)
-                    .zip_add()
-                    .widen()
-            }),
+            >::on(|halves| halves.mul(low, ()).mul1((), high).zip_add()),
             (halves.clone(), halves, rotated),
         );
     }

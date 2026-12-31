@@ -3,10 +3,8 @@
 use crate::Module;
 use crate::functional::embedding::embedding;
 use crate::functional::rotary::group::{Gather, Table, Tempered};
-use crate::tensor::Chip;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{Chip, memory::Transfer, prelude::*};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Half-split rotary pairs with a load-time frequency spectrum.
 #[derive(DeviceSend, Transfer)]

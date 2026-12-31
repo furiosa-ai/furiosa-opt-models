@@ -9,8 +9,7 @@ use crate::modules::identity::First;
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::{language, transformer};
 use crate::tensor::memory::{Ids, Rows};
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 /// Relative-position causal decoder with final normalization and vocabulary scores.

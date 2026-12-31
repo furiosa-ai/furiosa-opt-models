@@ -7,10 +7,10 @@ use crate::functional::elementwise::cast::CastTo;
 use crate::functional::linear::Linear;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
-use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::quantization::{Quantization, Scaled};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::scalar::{Code, Float};
+use crate::tensor::{Chip, dm, prelude::*, view};
 use std::marker::PhantomData;
 
 /// FP32 tensor scale in the first lane of an eight-element padded vector.
@@ -46,7 +46,7 @@ pub type TensorWeight<I, Out, D = bf16> = Scaled<
 >;
 
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.
-impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>> Linear
+impl<I: AxisName, Out: AxisName, D: Float + Code> Linear
     for (
         HbmTensorView<'_, bf16, Chip, m![I]>,
         &TensorWeight<I, Out, D>,
@@ -54,7 +54,6 @@ impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>> L
     )
 where
     bf16: CastTo<D>,
-    f32: CastEngineCast<D>,
 {
     type Output = Vector<Out, D>;
 
@@ -105,8 +104,7 @@ impl<I: AxisName, Out: AxisName> OneRow<I, Out> {
         I: AxisName,
         Out: AxisName,
         Chips: M,
-        T: CommitScalar<Lane = f32> + FetchCast<f32>,
-        f32: CastEngineCast<T>,
+        T: Float + Code,
     {
         const {
             assert!(
@@ -124,7 +122,7 @@ impl<I: AxisName, Out: AxisName> OneRow<I, Out> {
             (),
             _,
         >(device, input);
-        let input: Input<I, Out, bf16, Chips> = input.relabel();
+        let input: Input<I, Out, bf16, Chips> = view::relabel(input);
         let scale = contramap::<
             DmTensor<f32, Chips, Cluster, Slices<I, Out>, m![1 # 8]>,
             { Transport::Tdma },
@@ -169,23 +167,22 @@ impl<I: AxisName, Out: AxisName> OneRow<I, Out> {
                 weight_scale.view(),
             );
         let mut output: DmTensor<T, Chips, Cluster, Reduced<Out>, m![Out % ({ Block<Out> })]> =
-            DmTensor::new();
+            dm();
         for index in 0..(Out::SIZE / (64 * ROWS)) {
             let index = if const { Out::SIZE == 64 * ROWS } {
                 0
             } else {
                 ROWS * index
             };
-            let weight = contramap::<Tile<
-            I,
-            Out,
-            ROWS,
-            Chips,
-        >, { Transport::Tdma }, (), _>(device, weight.view().tile::<
-            m![Out % ({ Block<Out> })],
-            ROWS,
-            m![Out / ({ Block<Out> }), { Elements<Out, ROWS> } # ({ Block<Out> }), I],
-        >(index));
+            let weight = contramap::<Tile<I, Out, ROWS, Chips>, { Transport::Tdma }, (), _>(
+                device,
+                view::tile::<
+                    m![Out % ({ Block<Out> })],
+                    ROWS,
+                    m![Out / ({ Block<Out> }), { Elements<Out, ROWS> } # ({ Block<Out> }), I],
+                    _,
+                >(weight.view(), index),
+            );
             let partial: DmTensor<
                 f32,
                 Chips,
@@ -204,15 +201,18 @@ impl<I: AxisName, Out: AxisName> OneRow<I, Out> {
                 >::after(|x| x.first().mul(&input_scale).mul1(&weight_scale).pad()),
                 partial.view(),
             );
-            contramap::<_, { Transport::Tdma }, (), _>(device, (value.view(), output
-                .view_mut()
-                .tile::<
-                    m![Out % ({ Block<Out> })],
-                    ROWS,
-                    m![{ Elements<Out, ROWS> } #{!} ({ Block<Out> })],
-                >(
-                    index,
-                )));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    value.view(),
+                    view::tile::<
+                        m![Out % ({ Block<Out> })],
+                        ROWS,
+                        m![{ Elements<Out, ROWS> } #{!} ({ Block<Out> })],
+                        _,
+                    >(output.view_mut(), index),
+                ),
+            );
         }
         contramap::<Vector<Out, T, Chips>, { Transport::Tdma }, (), _>(device, &output)
     }
@@ -226,10 +226,8 @@ mod tests {
     use crate::functional::attention::geometry;
     use crate::functional::normalization::tests::random;
     use crate::functional::normalization::{RowMajor, Spread};
-    use crate::tensor::layout::Sixteen;
-    use crate::tensor::live::Live;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{layout::Sixteen, live::Live, live::tests::count, scalar::Index};
+    use furiosa_opt_std::prelude::launch;
     use std::iter;
     use std::marker::PhantomData;
 
@@ -239,14 +237,13 @@ mod tests {
     const LIVE: usize = 11;
 
     #[device(chip = 1)]
-    fn projected<I: AxisName, O: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>>(
+    fn projected<I: AxisName, O: AxisName, D: Float + Code>(
         device: &mut Device,
         linear: &TensorWeight<I, O, D>,
         input: &Vector<I>,
     ) -> Vector<O, D>
     where
         bf16: CastTo<D>,
-        f32: CastEngineCast<D>,
     {
         linear.forward(device, input)
     }

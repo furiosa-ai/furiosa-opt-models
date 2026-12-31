@@ -8,8 +8,7 @@ use crate::functional::attention::full::paged::{LayerPool, Records};
 use crate::functional::attention::scaled_dot_product_attention;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::tensor::cache::{Block, Blocks, Layer};
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::F32};
 use std::marker::PhantomData;
 
 impl<

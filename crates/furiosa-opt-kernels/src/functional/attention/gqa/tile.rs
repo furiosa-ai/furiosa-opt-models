@@ -11,11 +11,8 @@ use crate::functional::attention::ScaledDotProductAttention;
 use crate::functional::attention::table::BlockIndex;
 use crate::primitives::hardware::engine::SLICES;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
-use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue};
-use crate::tensor::live::Live;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, dm, hbm, live::Live, prelude::*, scalar::F32, view};
 use std::marker::PhantomData;
 
 /// The keys of a window that one slice holds: a pass of `P` rows of `KvHeads` heads fills the slices.
@@ -223,7 +220,7 @@ impl<
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (live, queries, cache, history, _) = self;
-        let mut attended = HbmTensor::new();
+        let mut attended = hbm();
         let passes = live.count::<P>();
         let mut query = Window::<R, P, KvHeads, Groups, Head>::queries(device, 0, queries);
         let mut first =
@@ -263,16 +260,17 @@ impl<
                 (carry, running),
             );
             contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                heads.view(),
-                attended
-                    .view_mut()
-                    .tile::<m![R / P], 1, m![R / P = 1 #{!} (R / P), R % P, KvHeads, Groups, Head]>(
-                        pass,
-                    ),
-            ),
-        );
+                device,
+                (
+                    heads.view(),
+                    view::tile::<
+                        m![R / P],
+                        1,
+                        m![R / P = 1 #{!} (R / P), R % P, KvHeads, Groups, Head],
+                        _,
+                    >(attended.view_mut(), pass),
+                ),
+            );
             query = Window::queries(&mut *device, after, queries);
             first = next;
         }
@@ -290,29 +288,36 @@ impl<R: AxisName, P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisNa
         cache: &Blocks<KvHeads, Head>,
         history: &History<'_, R, P, Windows>,
     ) -> Window<R, P, KvHeads, Groups, Head> {
-        let mut blocks: HbmTensor<i32, Chip, m![R % P, BlockIndex]> = HbmTensor::new();
+        let mut blocks: HbmTensor<i32, Chip, m![R % P, BlockIndex]> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                history
-                    .blocks
-                    .view()
-                    .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, Windows, BlockIndex]>(pass)
-                    .tile::<m![Windows], 1, m![
-                        { At<R, P> }, R % P, Windows = 1 # Windows, BlockIndex
-                    ]>(at),
+                view::tile::<
+                    m![Windows],
+                    1,
+                    m![ { At<R, P> }, R % P, Windows = 1 # Windows, BlockIndex ],
+                    _,
+                >(
+                    view::tile::<m![R / P], 1, m![{ At<R, P> }, R % P, Windows, BlockIndex], _>(
+                        history.blocks.view(),
+                        pass,
+                    ),
+                    at,
+                ),
                 blocks.view_mut(),
             ),
         );
-        let mut lengths: HbmTensor<i32, Chip, m![R % P]> = HbmTensor::new();
+        let mut lengths: HbmTensor<i32, Chip, m![R % P]> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                history
-                    .lengths
-                    .view()
-                    .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, Windows]>(pass)
-                    .tile::<m![Windows], 1, m![{ At<R, P> }, R % P, Windows = 1 # Windows]>(at),
+                view::tile::<m![Windows], 1, m![{ At<R, P> }, R % P, Windows = 1 # Windows], _>(
+                    view::tile::<m![R / P], 1, m![{ At<R, P> }, R % P, Windows], _>(
+                        history.lengths.view(),
+                        pass,
+                    ),
+                    at,
+                ),
                 lengths.view_mut(),
             ),
         );
@@ -342,7 +347,7 @@ impl<R: AxisName, P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisNa
             Cluster<R, P>,
             Shards<R, P, KvHeads>,
             m![1, KeyValue, { Own<P, KvHeads> }, Head],
-        > = tokens.relabel();
+        > = view::relabel(tokens);
         let bias = contramap::<
             DmTensor<
                 f32,
@@ -356,11 +361,13 @@ impl<R: AxisName, P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisNa
             _,
         >(
             device,
-            history
-                .bias
-                .view()
-                .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, Windows, Cache]>(pass)
-                .tile::<m![Windows], 1, m![{ At<R, P> }, R % P, Windows = 1 # Windows, Cache]>(at),
+            view::tile::<m![Windows], 1, m![{ At<R, P> }, R % P, Windows = 1 # Windows, Cache], _>(
+                view::tile::<m![R / P], 1, m![{ At<R, P> }, R % P, Windows, Cache], _>(
+                    history.bias.view(),
+                    pass,
+                ),
+                at,
+            ),
         );
         Window { tokens, bias }
     }
@@ -370,11 +377,11 @@ impl<R: AxisName, P: AxisName, Windows: AxisName> History<'_, R, P, Windows> {
     /// The most windows after its first that a row of pass `pass` attends.
     #[inline(always)]
     fn rest(&self, device: &mut Device, pass: usize) -> usize {
-        let mut longest: HbmTensor<i32, Chip, m![1]> = HbmTensor::new();
+        let mut longest: HbmTensor<i32, Chip, m![1]> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.longest.view().tile::<m![R / P], 1, At<R, P>>(pass),
+                view::tile::<m![R / P], 1, At<R, P>, _>(self.longest.view(), pass),
                 longest.view_mut(),
             ),
         );
@@ -399,11 +406,12 @@ impl<R: AxisName, P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisNa
             _,
         >(
             device,
-            queries
-                .view()
-                .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, KvHeads, Groups, Head]>(pass),
+            view::tile::<m![R / P], 1, m![{ At<R, P> }, R % P, KvHeads, Groups, Head], _>(
+                queries.view(),
+                pass,
+            ),
         );
-        query.relabel()
+        view::relabel(query)
     }
 
     #[inline(always)]
@@ -413,11 +421,12 @@ impl<R: AxisName, P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisNa
         query: &Query<R, P, KvHeads, Groups, Head>,
     ) -> Part<R, P, KvHeads, Groups, Head, SCALE> {
         let Window { tokens, bias } = self;
-        let (mut partial, mut lse) = (DmTensor::new(), DmTensor::new());
+        let (mut partial, mut lse) = (dm(), dm());
         let half = |at: usize| {
-            tokens
-                .view()
-                .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, { Own<P, KvHeads> }, Head]>(at)
+            view::tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, { Own<P, KvHeads> }, Head], _>(
+                tokens.view(),
+                at,
+            )
         };
         <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend_precise::<
             m![1],

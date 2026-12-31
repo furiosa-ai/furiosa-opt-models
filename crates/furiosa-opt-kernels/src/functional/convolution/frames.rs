@@ -15,9 +15,8 @@
 
 use crate::primitives::contramap::Fill;
 use crate::primitives::{Transport, contramap};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, dm, prelude::*, view};
 
-use crate::tensor::Chip;
 use core::marker::PhantomData;
 
 axes![Stereo = 2, Phase = 2];
@@ -57,10 +56,19 @@ pub(crate) trait Extent: AxisName + Sized {
     const SAMPLES: usize;
 
     /// The span starting `offset` rows into each stereo channel's frame.
+    #[inline(always)]
     fn window<D: MaterializableScalar, C: AxisName, X: M>(
         frames: &Frames<D, C, Self, X>,
         offset: usize,
-    ) -> HbmTensorView<'_, D, X, Windowed<C, Self>>;
+    ) -> HbmTensorView<'_, D, X, Windowed<C, Self>> {
+        Self::within(frames.view(), offset)
+    }
+
+    /// The span of rows starting `offset` rows into each stereo channel of `rows`.
+    fn within<D: MaterializableScalar, Rows: AxisName, C: AxisName, X: M>(
+        rows: HbmTensorView<'_, D, X, m![Stereo, Rows, C]>,
+        offset: usize,
+    ) -> HbmTensorView<'_, D, X, m![Stereo, { Symbol<Self> } # Rows, C]>;
 
     /// The span after each stereo channel's leading padding, to write.
     fn interior<D: MaterializableScalar, C: AxisName, X: M>(
@@ -96,9 +104,10 @@ pub(crate) trait Extent: AxisName + Sized {
         frames: &Frames<D, C, Self, X>,
         row: usize,
     ) -> HbmTensorView<'_, D, X, m![Stereo, 1 # ({ FrameRows<Self> }), C]> {
-        frames
-            .view()
-            .tile::<m![{ FrameRows<Self> }], 1, m![Stereo, 1 # ({ FrameRows<Self> }), C]>(row)
+        view::tile::<m![{ FrameRows<Self> }], 1, m![Stereo, 1 # ({ FrameRows<Self> }), C], _>(
+            frames.view(),
+            row,
+        )
     }
 
     /// The `LEAD` rows of each stereo channel from row `start` on.
@@ -107,13 +116,13 @@ pub(crate) trait Extent: AxisName + Sized {
         frames: &mut Frames<D, C, Self, X>,
         start: usize,
     ) -> HbmTensorViewMut<'_, D, X, m![Stereo, PadAxis #{!} ({ FrameRows<Self> }), C]> {
-        let rows = frames.view_mut().tile::<m![{ FrameRows<Self> }], LEAD, m![
-            Stereo,
-            { FrameRows<Self> } = { LEAD } #{!} ({ FrameRows<Self> }),
-            C
-        ]>(start);
-        // SAFETY: the window's live rows are the `LEAD` rows from `start`, under another axis name.
-        unsafe { rows.reshape() }
+        let rows = view::tile::<
+            m![{ FrameRows<Self> }],
+            LEAD,
+            m![ Stereo, { FrameRows<Self> } = { LEAD } #{!} ({ FrameRows<Self> }), C ],
+            _,
+        >(frames.view_mut(), start);
+        view::relabel(rows)
     }
 }
 
@@ -255,9 +264,9 @@ impl Pads for Edge {
             (),
             _,
         >(device, S::edge(frames, LEAD + samples - 1));
-        let mut head: PadRows<D, C, X> = DmTensor::new();
+        let mut head: PadRows<D, C, X> = dm();
         contramap::<_, { Transport::Tdma }, (), _>(device, (first.view(), head.view_mut()));
-        let mut tail: PadRows<D, C, X> = DmTensor::new();
+        let mut tail: PadRows<D, C, X> = dm();
         contramap::<_, { Transport::Tdma }, (), _>(device, (last.view(), tail.view_mut()));
         contramap::<_, { Transport::Tdma }, (), _>(device, (head.view(), S::padding(frames, 0)));
         contramap::<_, { Transport::Tdma }, (), _>(
@@ -271,28 +280,27 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Extent for Span<R
     const BLOCK: usize = BLOCK;
     const SAMPLES: usize = LIVE;
 
-    fn window<D: MaterializableScalar, C: AxisName, X: M>(
-        frames: &Frames<D, C, Self, X>,
+    fn within<D: MaterializableScalar, Rows: AxisName, C: AxisName, X: M>(
+        rows: HbmTensorView<'_, D, X, m![Stereo, Rows, C]>,
         offset: usize,
-    ) -> HbmTensorView<'_, D, X, Windowed<C, Self>> {
-        let window = frames.view().tile::<m![{ FrameRows<Self> }], ROWS, m![
-            Stereo,
-            { FrameRows<Self> } = { ROWS } # ({ FrameRows<Self> }),
-            C
-        ]>(offset);
-        // SAFETY: the window's live rows are the span from `offset`; only the axis is renamed.
-        unsafe { window.reshape() }
+    ) -> HbmTensorView<'_, D, X, m![Stereo, { Symbol<Self> } # Rows, C]> {
+        view::relabel(view::tile::<
+            m![Rows],
+            ROWS,
+            m![Stereo, Rows = { ROWS } # Rows, C],
+            _,
+        >(rows, offset))
     }
 
     fn interior<D: MaterializableScalar, C: AxisName, X: M>(
         frames: &mut Frames<D, C, Self, X>,
     ) -> HbmTensorViewMut<'_, D, X, Written<C, Self>> {
-        let window = frames.view_mut().tile::<m![{ FrameRows<Self> }], ROWS, m![
-            Stereo,
-            { FrameRows<Self> } = { ROWS } #{!} ({ FrameRows<Self> }),
-            C
-        ]>(LEAD);
-        // SAFETY: the window's live rows are the span after the leading padding.
-        unsafe { window.reshape() }
+        let window = view::tile::<
+            m![{ FrameRows<Self> }],
+            ROWS,
+            m![ Stereo, { FrameRows<Self> } = { ROWS } #{!} ({ FrameRows<Self> }), C ],
+            _,
+        >(frames.view_mut(), LEAD);
+        view::relabel(window)
     }
 }

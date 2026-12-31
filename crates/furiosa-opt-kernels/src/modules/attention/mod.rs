@@ -4,8 +4,8 @@
 use crate::Module;
 use crate::modules::identity::Identity;
 use crate::tensor::memory::Transfer;
+use crate::tensor::prelude::{Device, DeviceSend};
 pub use cache::KeyValue;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
 pub use positioned::Positioned;
 pub use stored::Stored;
 

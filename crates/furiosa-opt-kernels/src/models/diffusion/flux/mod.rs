@@ -18,10 +18,11 @@ use crate::modules::rotary::Adjacent;
 use crate::modules::sequence::Concat;
 use crate::modules::shape::Split;
 use crate::modules::{attention, diffusion, feedforward};
-use crate::tensor::memory::Rows;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::backend::Runtime;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{
+    memory::{Optional, Rows},
+    prelude::*,
+    scalar::Scalar,
+};
 use std::marker::PhantomData;
 
 pub mod joint;
@@ -102,29 +103,18 @@ where
 type Mlp<I, O, A> = feedforward::Mlp<Linear<I, Width<3072>>, A, Linear<Width<3072>, O>>;
 
 /// What learned guidance adds to a model or its input: a `T` when `GUIDED`, nothing otherwise.
-pub struct Guidance<T, const GUIDED: bool>(Option<T>);
+#[derive(DeviceSend)]
+pub struct Guidance<T, const GUIDED: bool>(Optional<T>);
 
 impl<T> Guidance<T, true> {
     pub const fn new(value: T) -> Self {
-        Self(Some(value))
+        Self(Optional(Some(value)))
     }
 }
 
 impl<T> Default for Guidance<T, false> {
     fn default() -> Self {
-        Self(None)
-    }
-}
-
-impl<T: DeviceSend, const GUIDED: bool> DeviceSend for Guidance<T, GUIDED> {
-    fn prepare(&self, device: &<CurrentBackend as Runtime>::Device) -> Result<(), Error> {
-        self.0.iter().try_for_each(|value| value.prepare(device))
-    }
-
-    fn arguments<'a>(&'a self, access: Access, bind: &mut Bind<'a, '_>) -> Result<(), Error> {
-        self.0
-            .iter()
-            .try_for_each(|value| value.arguments(access, bind))
+        Self(Optional(None))
     }
 }
 

@@ -20,16 +20,13 @@ use crate::models::decoder::{
     self, Config, Head, Hidden, Intermediate, KvHeads, channel_scaled, dense,
 };
 use crate::modules::attention::NormalizedQkv;
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::order::{Looked, Packets, Turned};
+use crate::primitives::order::{Lanes as _, Looked, Packets, Turned};
 use crate::primitives::{Contract, Transport, contract, contramap};
-use crate::tensor::Chip;
-use crate::tensor::layout::AxisFactor;
 use crate::tensor::memory::{Dram, Transfer};
-use crate::tensor::quantization::Scaled;
+use crate::tensor::{Chip, dm, layout::AxisFactor, prelude::*, quantization::Scaled};
 use crate::{Module, Scheduled};
-use furiosa_opt_std::prelude::*;
 
 const DEPTH: usize = QWEN3_8B.layers;
 
@@ -257,7 +254,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Weights<C
 
     #[inline]
     fn unlanded() -> OutputWeight<C, Self> {
-        DmTensor::new()
+        dm()
     }
 
     #[inline]
@@ -364,8 +361,8 @@ impl<const C: Config> Weights<C> for ChannelScaled<C> {
     #[inline]
     fn unlanded() -> OutputWeight<C, Self> {
         Scaled {
-            codes: DmTensor::new(),
-            scales: DmTensor::new(),
+            codes: dm(),
+            scales: dm(),
             extra: (),
         }
     }
@@ -476,9 +473,7 @@ impl<const C: Config> Weights<C> for ChannelScaled<C> {
                 >,
             >::then(LaneMode::Interleaved, |x| {
                 x.plain()
-                    .narrow()
-                    .mul(&scales)
-                    .widen()
+                    .fp(|x| x.mul(&scales))
                     .reduce_slices::<{ ReduceOp::Sum }, _, Out>()
             }),
             (weight.codes.view(), rows, ()),

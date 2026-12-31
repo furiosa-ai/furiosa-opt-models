@@ -2,17 +2,13 @@
 //! source element type.
 
 use crate::primitives::hardware::engine::SLICES;
+use crate::primitives::order::Own;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::layout::Flat;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, layout::Flat, prelude::*, scalar::F32, scalar::Float, view};
 use std::marker::PhantomData;
-
-pub use clamp::clamp;
-pub use lerp::lerp;
 
 pub mod add;
 pub mod cast;
-pub mod clamp;
 pub mod lerp;
 pub mod multiply;
 
@@ -113,7 +109,7 @@ pub(super) type Registers<S, Chips = m![1]> =
 impl<S: M + 'static> Window<S> {
     /// `input` through `formula` window by window, computed in FP32 in DM and rounded once to `D`
     /// on its way back; a single element pads to a vector of eight.
-    pub(in crate::functional) fn map<D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>(
+    pub(in crate::functional) fn map<D: Float, Chips: M>(
         device: &mut Device,
         input: &HbmTensor<D, Chips, S>,
         formula: impl Fn(&mut Device, Rows<D, S, Chips>) -> Rows<f32, S, Chips>,
@@ -122,40 +118,44 @@ impl<S: M + 'static> Window<S> {
             // Padded to a part (eight cells here) rather than to 8: this branch is instantiated for
             // every `S`, and the reshape below asserts equal sizes for each.
             type Padded<S> = m![{ Symbol<Flat<S>> } = 1 # ({ Segment<S> })];
-            let input = input.view().relabel::<Chips, m![{ Symbol<Flat<S>> }]>();
+            let input =
+                view::relabel::<HbmTensorView<_, Chips, m![{ Symbol<Flat<S>> }]>, _>(input.view());
             let input = contramap::<
                 DmTensor<D, Chips, m![1 # 2], m![1 # 256], Padded<S>>,
                 { Transport::Tdma },
                 (),
                 _,
-            >(device, input.pad::<Padded<S>>());
-            // SAFETY: both mappings cover the same eight contiguous cells; only lane 0 reaches HBM.
-            let input: Rows<D, S, Chips> = unsafe { input.reshape() };
-            let mut result = HbmTensor::<D, Chips, m![{ Symbol<Flat<S>> }]>::new();
+            >(device, view::pad::<Padded<S>, _>(input));
+            let input: Rows<D, S, Chips> = view::relabel(input);
+            let mut result = hbm::<D, Chips, m![{ Symbol<Flat<S>> }]>();
             let output = formula(&mut *device, input);
             let output = map(&mut *device, Map::<Rows<D, S, Chips>>::round(), output);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    output
-                        .view()
-                        .tile::<m![{ Width<S> }], 1, m![{ Width<S> } = 1 # 8]>(0),
-                    result
-                        .view_mut()
-                        .tile::<m![{ Symbol<Flat<S>> }], 1, m![{ Symbol<Flat<S>> } = 1]>(0),
+                    view::tile::<m![{ Width<S> }], 1, m![{ Width<S> } = 1 # 8], _>(
+                        output.view(),
+                        0,
+                    ),
+                    view::tile::<m![{ Symbol<Flat<S>> }], 1, m![{ Symbol<Flat<S>> } = 1], _>(
+                        result.view_mut(),
+                        0,
+                    ),
                 ),
             );
-            return result.relabel();
+            return view::relabel(result);
         }
 
-        let mut result = HbmTensor::<D, Chips, m![{ Symbol<Flat<S>> }]>::new();
+        let mut result = hbm::<D, Chips, m![{ Symbol<Flat<S>> }]>();
         for index in 0..S::SIZE / Window::<Width<S>>::SIZE {
             let input = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
                 device,
-                input
-                    .view()
-                    .relabel::<Chips, m![{ Symbol<Flat<S>> }]>()
-                    .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
+                view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
+                    view::relabel::<HbmTensorView<_, Chips, m![{ Symbol<Flat<S>> }]>, _>(
+                        input.view(),
+                    ),
+                    index,
+                ),
             );
             let output = formula(&mut *device, input);
             let output = map(&mut *device, Map::<Rows<D, S, Chips>>::round(), output);
@@ -163,37 +163,36 @@ impl<S: M + 'static> Window<S> {
                 device,
                 (
                     output.view(),
-                    result
-                        .view_mut()
-                        .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>>(index),
+                    view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>, _>(
+                        result.view_mut(),
+                        index,
+                    ),
                 ),
             );
         }
-        result.relabel()
+        view::relabel(result)
     }
 
-    pub(in crate::functional) fn combine<
-        D: CommitScalar<Lane = f32> + FetchCast<f32>,
-        const MULTIPLY: bool,
-        Chips: M,
-    >(
+    pub(in crate::functional) fn combine<D: Float, const MULTIPLY: bool, Chips: M>(
         device: &mut Device,
         lhs: &HbmTensor<D, Chips, S>,
         rhs: &HbmTensor<D, Chips, S>,
     ) -> HbmTensor<D, Chips, S> {
-        let mut result = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
+        let mut result = hbm::<D, Chips, m![{ Width<S> }]>();
         for index in 0..S::SIZE / Window::<S>::SIZE {
             let lhs = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
                 device,
-                lhs.view()
-                    .relabel::<Chips, m![{ Width<S> }]>()
-                    .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
+                view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
+                    view::relabel::<HbmTensorView<_, Chips, m![{ Width<S> }]>, _>(lhs.view()),
+                    index,
+                ),
             );
             let rhs = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
                 device,
-                rhs.view()
-                    .relabel::<Chips, m![{ Width<S> }]>()
-                    .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
+                view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
+                    view::relabel::<HbmTensorView<_, Chips, m![{ Width<S> }]>, _>(rhs.view()),
+                    index,
+                ),
             );
             let rhs = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
                 &mut *device,
@@ -213,13 +212,14 @@ impl<S: M + 'static> Window<S> {
                 device,
                 (
                     output.view(),
-                    result
-                        .view_mut()
-                        .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>>(index),
+                    view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>, _>(
+                        result.view_mut(),
+                        index,
+                    ),
                 ),
             );
         }
-        result.relabel()
+        view::relabel(result)
     }
 }
 
@@ -247,18 +247,43 @@ pub fn cast<Out, A: Cast<Out>>(device: &mut Device, args: A) -> Out {
     args.execute(device)
 }
 
+/// `min(max(x, LOWER), UPPER)` of every element, the bounds given as FP32 bits.
+#[inline(always)]
+pub fn clamp<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>(
+    device: &mut Device,
+    (input, lower, upper): (&HbmTensor<D, Chips, S>, F32<LOWER>, F32<UPPER>),
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        map(
+            device,
+            Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| {
+                x.max(f32::from(lower)).min(f32::from(upper))
+            }),
+            input.view(),
+        )
+    })
+}
+
+/// `start + weight * (toward - start)` in FP32, over the first `S` elements of `[toward, start]`.
+#[inline(always)]
+pub fn lerp<P: M + 'static, S: M + 'static>(
+    device: &mut Device,
+    (ends, weight): (&[HbmTensor<f32, m![1], P>; 2], &lerp::Weight),
+) -> HbmTensor<f32, m![1], S> {
+    lerp::Planes::<P, S>::between(device, ends, weight)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::functional::normalization::Spread;
     use crate::functional::normalization::tests::random;
+    use crate::models::decoder::mamba2::Clamp;
     use crate::modules::activation::Silu;
     use crate::modules::elementwise::{Add, Multiply};
     use crate::modules::indexing::Store;
     use crate::primitives::{Transport, contramap};
-    use crate::tensor::layout::Sixteen;
-    use crate::tensor::live::tests::origins;
     use crate::tensor::live::{Live, Rows};
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{layout::Sixteen, live::tests::origins, scalar::F32, scalar::Index};
     use crate::tests::DEVICE;
     use crate::{Module, tensor};
     use furiosa_opt_std::prelude::*;
@@ -266,6 +291,8 @@ mod tests {
 
     type Envelope = Rows<8>;
     type Row = m![Features];
+    type Hardtanh =
+        Clamp<F32<{ (-1.0f32).to_bits() as usize }>, F32<{ 1.0f32.to_bits() as usize }>>;
     axes![Features = 4096];
 
     #[device(chip = 1)]
@@ -461,6 +488,36 @@ mod tests {
                     "{first}, {count}: row {row}"
                 );
             }
+        }
+    }
+
+    #[device(chip = 1)]
+    fn clamp(
+        device: &mut Device,
+        input: &HbmTensor<f32, m![1], m![Features]>,
+    ) -> HbmTensor<f32, m![1], m![Features]> {
+        Hardtanh::default().forward(device, input)
+    }
+
+    /// Every element equals torch's `clamp(x, -1, 1)`, bit for bit.
+    #[tokio::test(flavor = "current_thread")]
+    async fn clamp_matches_definition() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(clamp.topology());
+        let values: Vec<f32> = (0..4096).map(|i| (i as f32 - 2048.0) / 512.0).collect();
+        let input = HostTensor::<f32, m![Features]>::from_vec(values.iter().copied())
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let output = launch(clamp, (&mut device, &input))
+            .await
+            .unwrap()
+            .to_host::<m![Features]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (x, y) in values.iter().zip(&output) {
+            assert_eq!(y.to_bits(), x.clamp(-1.0, 1.0).to_bits(), "clamp({x})");
         }
     }
 }

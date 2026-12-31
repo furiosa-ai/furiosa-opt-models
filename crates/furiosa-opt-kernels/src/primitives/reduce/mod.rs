@@ -5,8 +5,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::Command;
-use crate::tensor::layout::SizeOf;
-use crate::tensor::layout::has_copies;
+use crate::tensor::{layout::SizeOf, layout::has_copies};
 pub use intra::{Along, Down};
 pub use slices::Slices;
 
@@ -94,7 +93,7 @@ impl<Width: AxisName, Part: Count, Outer: M + 'static, Inner: SliceReduce<Width,
 
 /// A function of every value of an axis, combined under `BY`, in the pass that `pass` names.
 ///
-/// `reduce(device, Reduce::<{ ReduceOp::Sum }, Dst, Along<Width, Order, Row>>::on(|x| x.narrow(),
+/// `reduce(device, Reduce::<{ ReduceOp::Sum }, Dst, Along<Width, Order, Row>>::on(|x| x.fours(),
 /// |x| x.pad()), source.view())`
 ///
 /// `args` is the source, then the part of a tensor that takes the result, if it is not a tensor of

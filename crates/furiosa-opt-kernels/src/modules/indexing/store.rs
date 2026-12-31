@@ -5,9 +5,7 @@ use crate::functional::embedding::scatter;
 use crate::functional::embedding::scatter::HiddenRows;
 use crate::functional::linear::argmax::Selected;
 use crate::functional::normalization::Spread;
-use crate::tensor::layout::Tile;
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, layout::Tile, live::Live, prelude::*};
 
 /// Store rows in HBM: projection feature slices as contiguous BF16 rows, a selection's tokens, or
 /// a tensor or a tile of rows into storage its caller owns.
@@ -55,7 +53,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
         device: &mut Device,
         input: (&Spread<Width, Rows, Chips>, Live<(), Rows>),
     ) -> Self::Output {
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         self.forward(device, (input, &mut output));
         output
     }

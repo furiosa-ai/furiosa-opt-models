@@ -10,12 +10,11 @@
 use super::frames::{Blocks, Extent, FrameAxis, Frames, Groups, LEAD, Phase, Stereo};
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Interpolate, Lag, Packet, Split, Term, frames};
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::order::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
-use crate::tensor::{Chip, Parameter};
+use crate::tensor::{Chip, Parameter, prelude::*, scalar::Bf16In, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 axes![Three = 3, Quad = 4, Half = 2];
 
@@ -53,7 +52,7 @@ pub type Bias<Out, const STRIDE: usize, X = Chip> =
     HbmTensor<f32, X, m![{ Symbol<Phased<Out, STRIDE>> }]>;
 
 /// A frame's rows counted in up-sampled rows.
-type Scaled<S, const STRIDE: usize> = Symbol<Phased<FrameAxis<S>, STRIDE>>;
+pub(super) type Scaled<S, const STRIDE: usize> = Symbol<Phased<FrameAxis<S>, STRIDE>>;
 
 /// Integer bits of the fixed-point copy of the up-sampled signal: `|u| < 2^9`.
 pub(crate) const INTEGER: u32 = 10;
@@ -64,8 +63,8 @@ pub type UpBand<X = Chip> = HbmTensor<bf16, X, m![Quad, Phase, Half, Split, Term
 
 /// `u[c, 2t + p] = sum_m w_p[m] x[c, clamp(t + m - 5)]`, then its Q10.21 fixed-point copy, for
 /// every row of each block; `input` repeats its edge samples over its padding rows.
-impl<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Extent, X: M>
-    Interpolate<frames::Upsampled<i32, C, S, X>> for (&Frames<D, C, S, X>, &UpBand<X>)
+impl<D: Bf16In, C: AxisName, S: Extent, X: M> Interpolate<frames::Upsampled<i32, C, S, X>>
+    for (&Frames<D, C, S, X>, &UpBand<X>)
 {
     #[inline(always)]
     fn execute(self, device: &mut Device) -> frames::Upsampled<i32, C, S, X> {
@@ -78,9 +77,8 @@ impl<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Extent, X: M>
         };
         let band: &UpBand<X> = weight;
         type Rows<D, C, S, X> = DmTensor<D, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Lag, C]>;
-        // SAFETY: a group's eight lags are the block's consecutive rows; only the axes are renamed.
-        let near: Rows<D, C, S, X> = unsafe { S::read(&mut *device, input, LEAD - 5).reshape() };
-        let far: Rows<D, C, S, X> = unsafe { S::read(&mut *device, input, LEAD - 5 + 8).reshape() };
+        let near: Rows<D, C, S, X> = view::relabel(S::read(&mut *device, input, LEAD - 5));
+        let far: Rows<D, C, S, X> = view::relabel(S::read(&mut *device, input, LEAD - 5 + 8));
         let band = contramap::<
             DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Quad, Phase, Half, Split, Term, Lag]>,
             { Transport::Tdma },
@@ -131,24 +129,8 @@ impl<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Extent, X: M>
                 >::then(LaneMode::Sequential, |x| x.plain().to_fixed(INTEGER)),
                 ((near.view(), far.view()), &register, ()),
             );
-        // SAFETY: a group's halves of quads are the block's consecutive rows; only the axes are renamed.
-        unsafe { fixed.reshape() }
+        view::relabel(fixed)
     }
-}
-
-/// The phases of `phased` as consecutive rows of `output`.
-#[inline(always)]
-pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Extent, U: Extent, X: M>(
-    device: &mut Device,
-    (phased, output): (
-        &Frames<f32, Phased<Out, STRIDE>, S, X>,
-        &mut Frames<f32, Out, U, X>,
-    ),
-) {
-    // SAFETY: the phased rows are consecutive output samples; only the row axis is renamed.
-    let rows: HbmTensorView<'_, f32, X, m![Stereo, { Symbol<U> } # ({ Scaled<S, STRIDE> }), Out]> =
-        unsafe { S::window(phased, LEAD).reshape() };
-    contramap::<_, { Transport::Tdma }, (), _>(device, (rows, U::interior(output)));
 }
 
 #[cfg(test)]
@@ -170,7 +152,7 @@ mod tests {
             phased: &Frames<f32, Phased<Out, STRIDE>, S>,
         ) -> Frames<f32, Out, U> {
             let mut output = Frames::<f32, Out, U>::new();
-            super::unfold(device, (phased, &mut output));
+            super::super::unfold(device, (phased, &mut output));
             output
         }
 

@@ -9,14 +9,13 @@ use crate::functional::convolution::transpose::{INTEGER, UpBand};
 use crate::functional::convolution::{DownBand, frames};
 use crate::modules::convolution::Convolution;
 use crate::primitives::hardware::ve::{Packets, cos_first};
+use crate::primitives::order::Lanes as _;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
-use crate::tensor::Chip;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{Chip, alloc, memory::Transfer, prelude::*, scalar::Bf16In};
 use core::borrow::Borrow;
 use core::f32::consts::TAU;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Per-channel SnakeBeta parameters in the fixed-point forms its activation reads, each held as
 /// `I` or `F`, owned or borrowed.
@@ -81,9 +80,9 @@ where
                     .shr1(11, ())
                     .add((), &offset)
                     .from_fixed(INTEGER)
-                    .narrow()
+                    .fours()
                     .mul(TAU, ());
-                cos_first(turns).mul1(&weight, ()).zip_add().widen()
+                cos_first(turns).mul1(&weight, ()).zip_add().eights()
             }),
             (fixed.view(), fixed.view()),
         )
@@ -107,17 +106,8 @@ pub struct AntiAliased<
     pub down: Convolution<D, (), 2>,
 }
 
-impl<
-    'x,
-    D: MaterializableScalar + FetchCast<bf16>,
-    C: AxisName,
-    S: Scaled<Doubled>,
-    X: M,
-    U,
-    B,
-    I,
-    F,
-> Module<&'x Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
+impl<'x, D: Bf16In, C: AxisName, S: Scaled<Doubled>, X: M, U, B, I, F>
+    Module<&'x Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
 where
     U: Borrow<UpBand<X>>,
     B: Borrow<DownBand<X>>,
@@ -138,13 +128,13 @@ where
         let activated = self.snake.forward(&mut *device, &fixed);
         // SAFETY: two phases of a block's rows are the doubled span's rows of that block.
         let activated: Blocked<bf16, C, S::Output, X> = unsafe { activated.reshape() };
-        let mut upsampled = Frames::<bf16, C, S::Output, X>::new();
+        let mut upsampled = alloc::<Frames<bf16, C, S::Output, X>>();
         <S::Output as Extent>::store(&mut *device, &activated, &mut upsampled);
         frames::Edge::fill(&mut *device, &mut upsampled, 2 * S::SAMPLES);
         let filtered = self
             .down
             .forward(&mut *device, (&upsampled, PhantomData::<S>));
-        let mut output = Frames::<bf16, C, S, X>::new();
+        let mut output = alloc::<Frames<bf16, C, S, X>>();
         S::store(&mut *device, &filtered, &mut output);
         frames::Zero::fill(&mut *device, &mut output, S::SAMPLES);
         output
@@ -152,18 +142,8 @@ where
 }
 
 /// Residual branches receive a reference to their input, which may already borrow its frame.
-impl<
-    'x,
-    'a,
-    D: MaterializableScalar + FetchCast<bf16>,
-    C: AxisName,
-    S: Scaled<Doubled>,
-    X: M,
-    U,
-    B,
-    I,
-    F,
-> Module<&'x &'a Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
+impl<'x, 'a, D: Bf16In, C: AxisName, S: Scaled<Doubled>, X: M, U, B, I, F>
+    Module<&'x &'a Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
 where
     U: Borrow<UpBand<X>>,
     B: Borrow<DownBand<X>>,

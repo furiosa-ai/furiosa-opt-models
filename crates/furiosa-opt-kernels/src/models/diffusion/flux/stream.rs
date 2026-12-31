@@ -4,7 +4,7 @@
 use crate::Module;
 use crate::modules::attention::Context;
 use crate::modules::identity::First;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// One stream's modulation, norms, feed-forward and gate in a dual-stream layer.
 #[derive(DeviceSend)]

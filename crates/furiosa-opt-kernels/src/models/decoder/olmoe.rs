@@ -19,8 +19,7 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::F32};
 use std::marker::PhantomData;
 
 pub type OlmoeForCausalLM = language::Decoder<

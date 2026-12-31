@@ -5,10 +5,8 @@ use crate::functional::linear::panels::FeaturePanels;
 use crate::functional::normalization::Chunk;
 use crate::functional::normalization::panels::ProjectedHeads;
 use crate::functional::shape;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{live::Live, memory::Transfer, prelude::*, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Reinterpret contiguous axes as Output: by value shares storage, by reference copies HBM.
 #[derive(DeviceSend, Transfer)]
@@ -101,7 +99,7 @@ impl<D: Scalar, Chips: M, R: AxisName, T: AxisName, O: AxisName, Heads: AxisName
     ) -> Self::Output {
         const { assert!(O::SIZE == Heads::SIZE * Head::SIZE) };
         let work = input.with(());
-        work.with(input.into_value().relabel())
+        work.with(view::relabel(input.into_value()))
     }
 }
 
@@ -157,9 +155,8 @@ where
             assert!(Head::SIZE.is_multiple_of(Chunk::<Head>::SIZE));
         }
         let work = input.with(());
-        // SAFETY: O == Heads * Head and each head holds whole norm feature chunks in stored order.
-        work.with(ProjectedHeads(unsafe {
-            input.into_value().into_tensor().reshape()
-        }))
+        work.with(ProjectedHeads(view::relabel(
+            input.into_value().into_tensor(),
+        )))
     }
 }

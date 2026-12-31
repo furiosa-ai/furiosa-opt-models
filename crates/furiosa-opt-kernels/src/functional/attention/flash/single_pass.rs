@@ -15,23 +15,20 @@
 //!   first half takes that half alone, 32 keys a slice.
 
 use super::{
-    Agreed, AgreedTop, Attended, ChannelMajor, Cluster, Copies, Groups, Head, Key, KeyCount,
-    KeyRegister, Keyed, OnlineSoftmax as Softmax, Peak, Queries, Query, QuerySlices, Rowed, Rows,
-    START, Scattered, Score, Scores, Seen, Slices, Span, Tail, TailRows, Tokens, Top, Unit,
-    Visible, Weights, Whole,
+    AgreedTop, Attended, ChannelMajor, Cluster, Copies, Groups, Head, Key, KeyCount, KeyRegister,
+    Keyed, OnlineSoftmax as Softmax, Peak, Queries, Query, QuerySlices, Rowed, Rows, START,
+    Scattered, Score, Scores, Seen, Slices, Span, Tail, TailRows, Tokens, Top, Unit, Visible,
+    Weights, Whole,
 };
 use crate::functional::attention::ScaledDotProductAttention;
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::contramap::Fill;
-use crate::primitives::order::{Packets, Turned};
+use crate::primitives::order::{Lanes as _, Packets, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::{
     Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
 };
-use crate::tensor::Chip;
-use crate::tensor::live::Live;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, alloc, dm, hbm, live::Live, prelude::*, scalar::F32, view};
 
 mod half;
 
@@ -150,9 +147,10 @@ impl<
         let pairs = const { Pairs::SIZE };
         let first_row = |tile: usize| start + (tile * Rows::SIZE).min(rows - Rows::SIZE);
         let mut transposed = Transposed::<Chips>::new();
-        let ones = transposed
-            .view_mut()
-            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, Span % 64]>(Head::SIZE);
+        let ones = view::tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, Span % 64], _>(
+            transposed.view_mut(),
+            Head::SIZE,
+        );
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             (Fill::<{ bf16::from_f32(1.0).to_bits() as u32 }>, ones),
@@ -306,13 +304,13 @@ impl<
             values,
         } = ready;
         let score = Trip::load_score::<{ Tu::Main }>(device, later);
-        let mut held = Peak::<Chips>::new();
+        let mut held = alloc::<Peak<Chips>>();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             (Fill::<{ START.to_bits() }>, held.view_mut()),
         );
-        let previous = Rowed::maximum(device, &held);
-        let mut sum = Product::<Chips>::new();
+        let previous = Rowed::operand(device, &held);
+        let mut sum = alloc::<Product<Chips>>();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             (Fill::<0>, sum.view_mut()),
@@ -338,11 +336,11 @@ impl<
             self.trip(device, trip, (&rows, staged), (keys, values))
         };
         for pair in 0..trips / 2 {
-            let (first, read) = run(device, trip, Key::new(), 2 * pair);
+            let (first, read) = run(device, trip, dm(), 2 * pair);
             (trip, _) = run(device, first, read, 2 * pair + 1);
         }
         for _ in 0..trips % 2 {
-            let (last, _) = run(device, trip, Key::new(), trips - 1);
+            let (last, _) = run(device, trip, dm(), trips - 1);
             trip = last.copied(device);
         }
         if const { HALF } {
@@ -411,7 +409,7 @@ impl<
                 max: (held, top),
                 sum,
             } = softmax;
-            let raised = Rowed::maximum(device, &top);
+            let raised = Rowed::operand(device, &top);
             let factor = Rowed::decay::<16, _>(device, &held, &raised);
             drop((held, top, raised));
             let next = Rowed::accumulate(device, &sum, &product, &factor);
@@ -606,7 +604,7 @@ impl<
         let (query, key, value, (visible, spans), _) = self;
         let interval = query.with(());
         let query = *query.value();
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         if interval.rows() == 0 {
             return interval.with(output);
         }
@@ -650,12 +648,12 @@ impl<Chips: M> Trip<Chips> {
         scale: f32,
     ) -> Peak<Chips> {
         // A group's key slices hold the same running maximum; only the slice axis is renamed.
-        let held: Top<Chips, Groups, Rows, 512, K, KEYS> = held.relabel();
-        let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> = reduce(
+        let held: Top<Chips, Groups, Rows, 512, K, KEYS> = view::relabel(held);
+        reduce(
             device,
             Reduce::<
                 { ReduceOp::Max },
-                DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]>,
+                Peak<Chips>,
                 Along<
                     K,
                     Packets<
@@ -670,11 +668,9 @@ impl<Chips: M> Trip<Chips> {
                     true,
                 >,
                 { Tu::Sub },
-            >::on(|x| x.narrow().mul(scale), |m| m.pad().max(&held)),
+            >::on(|x| x.fours().mul(scale), |m| m.pad().max(&held)),
             scores.view(),
-        );
-        // Every key slice of a group received the same maximum.
-        raised.relabel()
+        )
     }
 
     #[inline(always)]
@@ -689,9 +685,10 @@ impl<Chips: M> Trip<Chips> {
     ) {
         let values = {
             // A group's key slices hold the same maximum; only the slice axis is renamed.
-            let peak = top
-                .view()
-                .relabel::<Chips, Cluster, Slices<Groups, K, KEYS>, m![Rows % 512]>();
+            let peak = view::relabel::<
+                DmTensorView<_, Chips, Cluster, Slices<Groups, K, KEYS>, m![Rows % 512]>,
+                _,
+            >(top.view());
             let operand: Top<Chips, Groups, Rows, 512, K, KEYS> =
                 contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, peak,
@@ -738,14 +735,20 @@ impl<Chips: M> Trip<Chips> {
         transposed: &mut Transposed<Chips, K, KEYS>,
     ) {
         Keyed::transpose::<{ Head::SIZE }, _, _, _>(device, kept, &mut *transposed);
-        let mass = transposed
-            .view_mut()
-            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, K % { KEYS }]>(Head::SIZE);
-        // SAFETY: the visibility is written to every mass channel.
-        let mass = unsafe {
-            mass.reshape::<Chips, Cluster, Slices<Groups, K, KEYS>, m![[8] #{!} Channel, K % { KEYS }]>(
-        )
-        };
+        let mass = view::tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, K % { KEYS }], _>(
+            transposed.view_mut(),
+            Head::SIZE,
+        );
+        let mass = view::relabel::<
+            DmTensorViewMut<
+                _,
+                Chips,
+                Cluster,
+                Slices<Groups, K, KEYS>,
+                m![[8] #{!} Channel, K % { KEYS }],
+            >,
+            _,
+        >(mass);
         contramap::<
             DmTensor<bf16, Chips, Cluster, Slices<Groups, K, KEYS>, m![[8], K % { KEYS }]>,
             { Transport::Direct(Tu::Sub) },
@@ -767,7 +770,7 @@ impl<Chips: M> Trip<Chips> {
         type Fetch<K, const KEYS: usize> = m![Rows % 16 / 2, Rows % 512 / 16, K % { KEYS } / 16];
         type Steps<K, const KEYS: usize> = m![{ Fetch<K, KEYS> }, Channel / 8];
         type Sums = m![Rows % 16 / 2, Rows % 512 / 16, Channel / 8];
-        let mut product = Product::<Chips>::new();
+        let mut product = alloc::<Product<Chips>>();
         contract(
             &mut *device,
             Contract::<

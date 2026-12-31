@@ -1,7 +1,7 @@
 //! Media embeddings merged into token embeddings at the spans the caller supplies.
 
 use crate::Module;
-use furiosa_opt_std::prelude::{Device, DeviceSend, unroll};
+use crate::tensor::prelude::{Device, DeviceSend, unroll};
 
 /// Encodes and projects media, then merges its selected features into token embeddings.
 #[derive(Clone, DeviceSend)]

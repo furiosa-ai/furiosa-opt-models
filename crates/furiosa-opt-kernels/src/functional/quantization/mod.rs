@@ -1,16 +1,13 @@
 //! FP8 codes and their FP32 scales: a row's largest magnitude, the scale that takes it to the largest
 //! finite code, and the codes under it.
 
-use furiosa_opt_std::prelude::*;
-
 use crate::functional::On;
 use crate::primitives::order::{Dense, Lanes, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Command, Contramap, Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::layout::{AxisFactor, FetchWidth, same_mapping};
 use crate::tensor::quantization::{Quantization, Scaled};
-use crate::tensor::scalar::Finite;
-use crate::tensor::view;
+use crate::tensor::{prelude::*, scalar::Finite, view};
 
 pub(crate) mod nvfp4;
 
@@ -76,12 +73,12 @@ where
                     Along<K::Axis, Order<Lead, K>, Lead, Dense>,
                     T,
                 >::on(
-                    |x| x.abs().narrow(),
+                    |x| x.abs().fours(),
                     |largest| largest.div(f8e4m3::LARGEST).pad().max(FLOOR),
                 ),
                 rows.view(),
             );
-            view::regroup(scales)
+            view::relabel(scales)
         } else {
             reduce(
                 device,
@@ -91,7 +88,7 @@ where
                     Along<K::Axis, Order<Lead, K>, Lead, Dense, true>,
                     T,
                 >::on(
-                    |x| x.abs().narrow(),
+                    |x| x.abs().fours(),
                     |largest| largest.div(f8e4m3::LARGEST).pad().max(FLOOR),
                 ),
                 rows.view(),

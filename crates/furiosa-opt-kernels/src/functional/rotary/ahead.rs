@@ -3,8 +3,7 @@
 use super::{CoefficientRows, Lines, OutputHalf, Rotate, Rotation, Row, TileCoefficients, tiles};
 use crate::primitives::order::Packets;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{dm, live::Live, prelude::*, view};
 
 type LandedTable<Width, Head, Chips> = DmTensor<
     bf16,
@@ -49,8 +48,28 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Rotate<Live<(), R>>
                      coefficients: &CoefficientRows<R, Head, Chips>,
                      at: usize,
                      landed: &mut LandedTable<Width, Head, Chips>| {
-            contramap::<_, { Transport::Tdma }, (), _>(device, (coefficients.view().relabel::<Chips, m![{ tiles::S<R, Width, Head> }, { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }]>()
-        .tile::<m![{ tiles::S<R, Width, Head> }], 1, m![{ tiles::S<R, Width, Head> } = 1 # ({ tiles::S<R, Width, Head> }), { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }]>(at), landed.view_mut()));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    view::tile::<
+                        m![{ tiles::S<R, Width, Head> }],
+                        1,
+                        m![{ tiles::S<R, Width, Head> } = 1 # ({ tiles::S<R, Width, Head> }), { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+                        _,
+                    >(
+                        view::relabel::<
+                            HbmTensorView<
+                                _,
+                                Chips,
+                                m![{ tiles::S<R, Width, Head> }, { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+                            >,
+                            _,
+                        >(coefficients.view()),
+                        at,
+                    ),
+                    landed.view_mut(),
+                ),
+            );
         };
         let land = |device: &mut Device, at: usize, landing: &mut Landing<Width, Head, Chips>| {
             tiles::Layout::<R, Width, Head, Chips>::stage(query, device, at, &mut landing.0.0);
@@ -100,18 +119,10 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Rotate<Live<(), R>>
             tiles::Layout::<R, Width, Head, Chips>::store(rotated_query, device, &rotated.0, at);
             tiles::Layout::<R, Width, Head, Chips>::store(rotated_key, device, &rotated.1, at);
         };
-        let mut first: Landing<Width, Head, Chips> = (
-            (DmTensor::new(), DmTensor::new()),
-            (DmTensor::new(), DmTensor::new()),
-        );
-        let mut second: Landing<Width, Head, Chips> = (
-            (DmTensor::new(), DmTensor::new()),
-            (DmTensor::new(), DmTensor::new()),
-        );
-        let mut kept: (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>) =
-            (DmTensor::new(), DmTensor::new());
-        let mut held: (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>) =
-            (DmTensor::new(), DmTensor::new());
+        let mut first: Landing<Width, Head, Chips> = ((dm(), dm()), (dm(), dm()));
+        let mut second: Landing<Width, Head, Chips> = ((dm(), dm()), (dm(), dm()));
+        let mut kept: (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>) = (dm(), dm());
+        let mut held: (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>) = (dm(), dm());
         land(device, first_tile, &mut first);
         if count > 1 {
             land(device, first_tile + 1, &mut second);

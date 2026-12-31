@@ -1,7 +1,7 @@
 //! Diffusion pipelines: encode a condition, denoise prepared noise along a trajectory, decode.
 
 use crate::Module;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// Encodes the condition, denoises prepared noise along a trajectory and decodes the result.
 #[derive(Clone, DeviceSend)]

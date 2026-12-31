@@ -7,11 +7,11 @@ use crate::Module;
 use crate::functional::linear::Linear;
 use crate::functional::quantization::Quantize;
 use crate::functional::quantization::nvfp4::{Group, Layout};
+use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
 use crate::tensor::quantization::{GroupScales, InputScales, ScalePoint, Scaled, TensorScale};
-use crate::tensor::{Chip, quantization};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, dm, prelude::*, quantization, view};
 
 pub(crate) mod panels;
 pub(crate) mod rows;
@@ -53,7 +53,7 @@ impl<I: AxisName> Quantize<Half<I>> for (Half<I>, &InputScales) {
                 global, restore, ..
             },
         ) = self;
-        let input: Grouped<I, bf16> = input.relabel();
+        let input: Grouped<I, bf16> = view::relabel(input);
         let global = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, global);
         let global =
             contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -68,8 +68,7 @@ impl<I: AxisName> Quantize<Half<I>> for (Half<I>, &InputScales) {
             );
         let (codes, scale) = Single::<I>::codes(device, || input.view(), (&global, &restore));
         let quantized: Grouped<I, bf16> = Single::<I>::restored(device, codes.view(), &scale, ());
-        // SAFETY: the inverse of the relabel above.
-        unsafe { quantized.reshape() }
+        view::relabel(quantized)
     }
 }
 
@@ -131,7 +130,8 @@ where
         };
         let input = contramap::<Half<I>, { Transport::Tdma }, (), _>(device, input);
         let input = weight.extra.1.forward(&mut *device, input);
-        let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> = input.relabel();
+        let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> =
+            view::relabel(input);
         let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> =
             contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
@@ -148,8 +148,7 @@ where
                 device,
                 scale.view(),
             );
-        let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
-            DmTensor::new();
+        let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> = dm();
         for index in 0..(O::SIZE / 256) {
             let tile = read(device, 4 * index);
             let partial: DmTensor<f32, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, 1 # 8]> =
@@ -167,11 +166,12 @@ where
                 device,
                 (
                     value.view(),
-                    output
-                        .view_mut()
-                        .tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })]>(
-                            4 * index,
-                        ),
+                    view::tile::<
+                        m![O % ({ Block<O> })],
+                        4,
+                        m![{ Elements<O> } #{!} ({ Block<O> })],
+                        _,
+                    >(output.view_mut(), 4 * index),
                 ),
             );
         }

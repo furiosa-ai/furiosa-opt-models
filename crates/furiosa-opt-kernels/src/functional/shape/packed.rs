@@ -9,8 +9,7 @@
 
 use crate::functional::shape::Reshape;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, live::Live, prelude::*, view};
 pub use rows::{RowInputs, RowLayout};
 
 mod rows;
@@ -45,11 +44,15 @@ impl<const LIVE: usize, const ROWS: usize> Span<LIVE, ROWS> {
         packed: &mut Rows<R, W, Chips>,
         at: usize,
     ) {
-        let rows = packed
-            .view_mut()
-            .tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) #{!} R, W]>(at);
+        let rows = view::tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) #{!} R, W], _>(
+            packed.view_mut(),
+            at,
+        );
         // The tile's rows are the span's in order; only the row axis is renamed.
-        let rows = rows.relabel::<Chips, m![{ SpanRows<LIVE, ROWS> } #{!} R, W]>();
+        let rows = view::relabel::<
+            HbmTensorViewMut<_, Chips, m![{ SpanRows<LIVE, ROWS> } #{!} R, W]>,
+            _,
+        >(rows);
         contramap::<_, { Transport::Tdma }, (), _>(device, (span.view(), rows));
     }
 }
@@ -62,12 +65,14 @@ impl<const LIVE: usize, const ROWS: usize> Span<LIVE, ROWS> {
         packed: &Rows<R, W, Chips>,
         at: usize,
     ) -> Rows<Span<LIVE, ROWS>, W, Chips> {
-        let rows = packed
-            .view()
-            .tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) # R, W]>(at);
+        let rows = view::tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) # R, W], _>(
+            packed.view(),
+            at,
+        );
         // The tile's rows are the span's in order; only the row axis is renamed.
-        let rows = rows.relabel::<Chips, m![{ SpanRows<LIVE, ROWS> } # R, W]>();
-        let mut span = HbmTensor::new();
+        let rows =
+            view::relabel::<HbmTensorView<_, Chips, m![{ SpanRows<LIVE, ROWS> } # R, W]>, _>(rows);
+        let mut span = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows, span.view_mut()));
         span
     }
@@ -79,13 +84,13 @@ impl<R: AxisName, W: AxisName, Chips: M> Reshape<HbmTensor<f32, Chips, m![Timest
 {
     #[inline(always)]
     fn execute(self, device: &mut Device) -> HbmTensor<f32, Chips, m![Timestep, W]> {
-        let mut kept = HbmTensor::new();
-        let rows = self
-            .value()
-            .view()
-            .tile::<m![R], { Timestep::SIZE }, m![R = (Timestep) # R, W]>(self.start());
+        let mut kept = hbm();
+        let rows = view::tile::<m![R], { Timestep::SIZE }, m![R = (Timestep) # R, W], _>(
+            self.value().view(),
+            self.start(),
+        );
         // The tile's rows are the live ones in order; only the row axis is renamed.
-        let rows = rows.relabel::<Chips, m![Timestep # R, W]>();
+        let rows = view::relabel::<HbmTensorView<_, Chips, m![Timestep # R, W]>, _>(rows);
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows, kept.view_mut()));
         kept
     }

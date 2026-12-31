@@ -1,7 +1,8 @@
 use super::*;
 use crate::functional::embedding::embedding;
+use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
-use crate::tensor::cache::Block;
+use crate::tensor::{cache::Block, view};
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     /// Attends each packed row of `items` over its history in `pool` into `attended`, 64 columns a wave
@@ -28,16 +29,16 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         // on each of its token slices.
         let history = |context: &mut Device, wave: usize| -> Self::PackedInDm<Kv, Chips> {
             let tables = &items.tables;
-            let indices = &Table(&tables.entries).row(wave);
+            let indices = Table(&tables.entries).row(wave);
             let read = Read {
                 pool,
-                indices,
+                indices: &*indices,
                 output: PhantomData,
             };
-            let lengths = &Table(&tables.lengths).row(wave);
+            let lengths = Table(&tables.lengths).row(wave);
             let prefix = Prefix {
                 read,
-                lengths,
+                lengths: &*lengths,
                 offset: 0,
                 sparse: PhantomData::<m![Round]>,
             };
@@ -46,7 +47,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 m![Round, Block % 4, KeyValue, KvHeads % ({ Local<KvHeads> }), Head],
                 Chips,
             > = embedding(&mut *context, prefix);
-            in_dm.relabel()
+            view::relabel(in_dm)
         };
         // Pair `pair`'s queries and lane limits into their halves of `lanes`: a column's two rows
         // put a head on a token slice for its chain to spread, and its limits on each slice.
@@ -54,24 +55,27 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             |context: &mut Device,
              ((queries, limits), pair): (&mut Self::PackedLanes<Waves, Chips>, usize)| {
                 let rows = Table(&items.tables.queries).pair(pair);
-                flat_map::<DmTensor<_, _, _, _, _>, Keyed<m![QRows], m![KvHeads, Groups, Head]>, _>(context, (query, &rows, queries
-                            .view_mut()
-                            .tile::<
-                                m![Waves % 4 / 2],
-                                1,
-                                m![1 #{!} 2, Waves % 2, Pack, Groups, Head],
-                            >(
-                                pair % 2,
-                            )));
+                flat_map::<DmTensor<_, _, _, _, _>, Keyed<m![QRows], m![KvHeads, Groups, Head]>, _>(
+                    context,
+                    (
+                        query,
+                        &*rows,
+                        view::tile::<
+                            m![Waves % 4 / 2],
+                            1,
+                            m![1 #{!} 2, Waves % 2, Pack, Groups, Head],
+                            _,
+                        >(queries.view_mut(), pair % 2),
+                    ),
+                );
                 contramap::<_, { Transport::Tdma }, (), _>(
                     context,
                     (
                         Table(&items.limits).pair(pair).view(),
-                        limits
-                            .view_mut()
-                            .tile::<m![Waves % 4 / 2], 1, m![1 #{!} 2, Waves % 2, Pack, 1 # 8]>(
-                                pair % 2,
-                            ),
+                        view::tile::<m![Waves % 4 / 2], 1, m![1 #{!} 2, Waves % 2, Pack, 1 # 8], _>(
+                            limits.view_mut(),
+                            pair % 2,
+                        ),
                     ),
                 );
             };
@@ -86,7 +90,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             Chips,
             m![ORows, KvHeads, Groups, Head],
         >| {
-            // SAFETY: each slice of a group holds its lanes' rows, so each column's first does.
             let leads: DmTensorView<
                 '_,
                 bf16,
@@ -94,11 +97,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Self::ItemCluster,
                 m![Column, 1 # 4],
                 m![Waves % 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
-            > = unsafe { rounded.view().reshape() };
+            > = view::relabel(rounded.view());
             let outputs = Table(&items.tables.outputs).pair(pair);
             flat_map::<HbmTensor<_, _, _>, Keyed<m![ORows], m![KvHeads, Groups, Head]>, _>(
                 context,
-                (attended, &outputs, leads),
+                (attended, &*outputs, leads),
             );
         };
         // Wave `wave`'s rounded rows stored, the last wave of a launch and the first of its pair: a
@@ -112,7 +115,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             Chips,
             m![ORows, KvHeads, Groups, Head],
         >| {
-            // SAFETY: each slice of a group holds its lanes' rows, so each column's first does.
             let leads: DmTensorView<
                 '_,
                 bf16,
@@ -120,17 +122,17 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Self::ItemCluster,
                 m![Column, 1 # 4],
                 m![Waves % 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
-            > = unsafe { rounded.view().reshape() };
-            let lead =
-                    leads.tile::<
-                        m![Waves % 2],
-                        1,
-                        m![1 # 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
-                    >(wave % 2);
+            > = view::relabel(rounded.view());
+            let lead = view::tile::<
+                m![Waves % 2],
+                1,
+                m![1 # 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
+                _,
+            >(leads, wave % 2);
             let outputs = Table(&items.tables.outputs).row(wave);
             flat_map::<HbmTensor<_, _, _>, Keyed<m![ORows], m![KvHeads, Groups, Head]>, _>(
                 context,
-                (attended, &outputs, lead),
+                (attended, &*outputs, lead),
             );
         };
         // Wave `wave`'s chain: both lanes of every group scored and normalized over the group,
@@ -162,9 +164,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             let limit: Self::PackedVrf<i32, m![Pack, 1 # 8], Chips> =
                 contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     context,
-                    limits
-                        .view()
-                        .tile::<m![Waves % 4], 1, m![1 # 4, Pack, 1 # 8]>(wave % 4),
+                    view::tile::<m![Waves % 4], 1, m![1 # 4, Pack, 1 # 8], _>(
+                        limits.view(),
+                        wave % 4,
+                    ),
                 );
             self.attend::<m![Pack, Groups], _, _, _, _, _, _, _, _>(
                 context,

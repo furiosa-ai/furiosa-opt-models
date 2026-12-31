@@ -8,10 +8,8 @@ use crate::modules::indexing::Store;
 use crate::modules::language::{Argmax, Greedy};
 use crate::modules::linear::Linear;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
-use crate::tensor::scalar::Index;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, prelude::*, scalar::Index, view};
 use std::borrow::Borrow;
 
 /// The rows a launch returns tokens of: their count and each one's blocked hidden-row offset.
@@ -50,9 +48,12 @@ impl<Capacity: AxisName> Selected<Capacity> {
                 context,
                 (
                     span.view(),
-                    rows.view_mut().tile::<m![Capacity], { Span::SIZE }, m![
-                        Capacity = { Span::SIZE } #{!} Capacity, Width
-                    ]>(tile.start()),
+                    view::tile::<
+                        m![Capacity],
+                        { Span::SIZE },
+                        m![ Capacity = { Span::SIZE } #{!} Capacity, Width ],
+                        _,
+                    >(rows.view_mut(), tile.start()),
                 ),
             );
         }
@@ -136,6 +137,7 @@ mod tests {
     use super::*;
     use crate::functional::normalization::tests::blocked;
     use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::launch;
 
     axes![Hidden = 4096, Padded = 152064];
 

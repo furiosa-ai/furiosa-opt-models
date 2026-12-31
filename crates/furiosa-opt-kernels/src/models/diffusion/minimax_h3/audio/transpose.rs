@@ -6,10 +6,9 @@ use crate::functional::convolution::tiling::Strategy;
 pub use crate::functional::convolution::transpose::Coefficients;
 use crate::functional::convolution::transpose::{Bias, Phased, Three, UpBand};
 use crate::functional::convolution::{conv1d, frames, interpolate, unfold};
-use crate::tensor::memory::Transfer;
+use crate::tensor::{alloc, memory::Transfer, prelude::*, scalar::Bf16In};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// torch's transposed convolution `y[o, t] = b[o] + sum_c sum_k w[c, o, k] x[c, (t + pad - k) /
 /// STRIDE]` over `STRIDE`-divisible `t + pad - k`; padding rows hold what `P` reads.
@@ -49,15 +48,15 @@ where
             &mut *device,
             (input, 1, self.weight.tensor(), self.bias.borrow()),
         );
-        let mut output = Frames::<f32, Out, U, X>::new();
+        let mut output = alloc::<Frames<f32, Out, U, X>>();
         unfold(device, (&phased, &mut output));
         P::fill(device, &mut output, S::SAMPLES);
         output
     }
 }
 
-impl<'x, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Extent, X: M, U>
-    Module<&'x Frames<D, C, S, X>> for ConvolutionTranspose<U, (), 2>
+impl<'x, D: Bf16In, C: AxisName, S: Extent, X: M, U> Module<&'x Frames<D, C, S, X>>
+    for ConvolutionTranspose<U, (), 2>
 where
     U: Borrow<UpBand<X>>,
 {

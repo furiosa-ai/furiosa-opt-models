@@ -15,6 +15,7 @@
 
 use super::*;
 use crate::functional::attention::WAVES;
+use crate::tensor::Buffer;
 use std::io;
 
 mod attend;
@@ -71,7 +72,7 @@ pub(crate) struct Tables<Waves: AxisName, Chips: M = Chip> {
 
 impl<KvHeads: AxisName, Head: AxisName, Chips: M> Packed<KvHeads, Head, Chips> {
     /// The items whose arrays [`packing::Packing::reads`] lists, as `next` names each in turn.
-    pub(super) fn bind(next: &mut impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
+    pub(super) fn bind(next: &mut impl FnMut() -> io::Result<Buffer>) -> io::Result<Self> {
         let mut next = Arrays(next);
         Ok(Self {
             waves: next.tensor()?,

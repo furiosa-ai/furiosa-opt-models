@@ -1,11 +1,9 @@
 //! NVFP4 coefficients restored to the BF16 values a contraction multiplies.
 
-use crate::tensor::layout::Flat;
-
-use crate::primitives::order::{Looked, Packets};
+use crate::primitives::order::{Lanes as _, Looked, Packets};
 use crate::primitives::{Map, Transport, contramap, map};
+use crate::tensor::{dm, layout::Flat, prelude::*, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Features under one block scale.
 const BLOCK: usize = 16;
@@ -67,19 +65,20 @@ impl<X: M, C: M, S: M, E: M + 'static, B: M> Operands<'_, '_, X, C, S, E, B> {
         }
         type Tile<E> = m![{ Codes<E> } / ({ Window<E> })];
         type Scales<E> = m![{ Values<E> } / 16];
-        let codes = codes.relabel::<X, C, S, m![{ Tile<E> }, { Values<E> }]>();
-        let scales = scales.relabel::<X, C, S, m![{ Tile<E> }, { Scales<E> }]>();
-        let mut restored: DmTensor<bf16, X, C, S, m![{ Tile<E> }, { Values<E> }]> = DmTensor::new();
+        let codes =
+            view::relabel::<DmTensorView<_, X, C, S, m![{ Tile<E> }, { Values<E> }]>, _>(codes);
+        let scales =
+            view::relabel::<DmTensorView<_, X, C, S, m![{ Tile<E> }, { Scales<E> }]>, _>(scales);
+        let mut restored: DmTensor<bf16, X, C, S, m![{ Tile<E> }, { Values<E> }]> = dm();
         #[unroll]
         for tile in 0..<Tile<E> as M>::SIZE {
             let scales: VrfTensor<f32, X, C, S, Scales<E>> =
                 contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device,
-                    scales
-                        .clone()
-                        .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Scales<E> }]>(
-                            tile,
-                        ),
+                    view::tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Scales<E> }], _>(
+                        scales.clone(),
+                        tile,
+                    ),
                 );
             map(
                 &mut *device,
@@ -95,22 +94,21 @@ impl<X: M, C: M, S: M, E: M + 'static, B: M> Operands<'_, '_, X, C, S, E, B> {
                             m![{ Values<E> } % 32],
                         >,
                     >,
-                >::looked(|x| x.narrow().mul(&scales).mul1(factor).widen()),
+                >::looked(|x| x.fp(|x| x.mul(&scales).mul1(factor))),
                 (
-                    codes
-                        .clone()
-                        .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Values<E> }]>(
-                            tile,
-                        ),
-                    restored
-                        .view_mut()
-                        .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 #{!} ({ Tile<E> }), { Values<E> }]>(
-                            tile,
-                        ),
+                    view::tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Values<E> }], _>(
+                        codes.clone(),
+                        tile,
+                    ),
+                    view::tile::<
+                        Tile<E>,
+                        1,
+                        m![{ Tile<E> } = 1 #{!} ({ Tile<E> }), { Values<E> }],
+                        _,
+                    >(restored.view_mut(), tile),
                 ),
             );
         }
-        // SAFETY: inverse of the flattening above.
-        unsafe { restored.reshape() }
+        view::relabel(restored)
     }
 }

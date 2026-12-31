@@ -9,8 +9,7 @@ use crate::modules::feedforward::Mlp;
 use crate::modules::indexing::Gather;
 use crate::modules::language::SelectRow;
 use crate::modules::linear;
-use crate::tensor::memory::Rows;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Rows, prelude::*};
 
 /// Selected encoder depth with the class-token row removed.
 #[derive(DeviceSend)]

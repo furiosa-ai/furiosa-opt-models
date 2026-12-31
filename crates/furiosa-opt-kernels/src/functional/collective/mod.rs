@@ -6,8 +6,8 @@ use crate::functional::elementwise::add;
 use crate::functional::linear::panels::Count;
 use crate::primitives::order::Packets;
 use crate::primitives::{Map, Transport, contramap, map};
-use furiosa_opt_std::prelude::*;
-pub use gather::{InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
+use crate::tensor::{dm, hbm, prelude::*, scalar::Readable, view};
+pub use gather::{InTiles, Pieces, TileRows, Tiled, Whole};
 use std::marker::PhantomData;
 
 pub(crate) mod gather;
@@ -88,7 +88,7 @@ type Passes<R, W> = Symbol<Count<R, Tile<R, W>>>;
 
 impl<Lead: M + 'static, W: AxisName, const N: usize> Sum<Lead, W, N> {
     /// The chips' `input` summed in FP32, a pair of chips a round.
-    fn of<D: MaterializableScalar + FetchCast<f32>>(
+    fn of<D: Readable>(
         device: &mut Device,
         input: RowsLocal<D, ChipMap<N>, Lead, W>,
     ) -> RowsLocal<f32, ChipMap<N>, Lead, W> {
@@ -117,8 +117,8 @@ impl<Lead: M + 'static, W: AxisName, const N: usize> Sum<Lead, W, N> {
             // Both partners use low + high, including when NaN operand order matters.
             sum = map(
                 device,
-                Map::<RowsLocal<f32, ChipMap<N>, Lead, W>, RowColumns<Lead, W>>::on(|low| {
-                    low.narrow().add(&high).widen()
+                Map::<RowsLocal<f32, ChipMap<N>, Lead, W>, RowColumns<Lead, W>>::fours(|low| {
+                    low.add(&high)
                 }),
                 low.view(),
             );
@@ -142,32 +142,31 @@ impl<Lead: M + 'static, W: AxisName, const N: usize> Sum<Lead, W, N> {
 macro_rules! sums {
     ($($D:ty => |$device:ident, $sum:ident| $round:expr),*) => {$(
         /// The sum of the chips' vectors, on every chip.
-        impl<W: AxisName, const N: usize> AllReduce for HbmTensor<$D, ChipMap<N>, m![W]> {
-            type Output = Self;
+        impl<W: AxisName, const N: usize> AllReduce for &HbmTensor<$D, ChipMap<N>, m![W]> {
+            type Output = HbmTensor<$D, ChipMap<N>, m![W]>;
 
             #[inline(always)]
-            fn execute(self, $device: &mut Device) -> Self {
+            fn execute(self, $device: &mut Device) -> Self::Output {
                 let input = contramap::<
                     RowsLocal<$D, ChipMap<N>, m![1], W>, { Transport::Tdma }, (), _,
-                >($device, &self);
+                >($device, self);
                 let $sum = Sum::<m![1], W, N>::of($device, input);
                 let $sum = $round;
-                contramap::<Self, { Transport::Tdma }, (), _>($device, &$sum)
+                contramap::<Self::Output, { Transport::Tdma }, (), _>($device, &$sum)
             }
         }
 
         /// Every row summed over the chips as a vector is.
         impl<R: AxisName, W: AxisName, const N: usize> AllReduce
-            for HbmTensor<$D, ChipMap<N>, m![R, W]>
+            for &HbmTensor<$D, ChipMap<N>, m![R, W]>
         {
-            type Output = Self;
+            type Output = HbmTensor<$D, ChipMap<N>, m![R, W]>;
 
             #[inline(always)]
-            fn execute(self, $device: &mut Device) -> Self {
-                let rows = self
-                    .view()
-                    .relabel::<ChipMap<N>, m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W]>();
-                let mut output: Self = HbmTensor::new();
+            fn execute(self, $device: &mut Device) -> Self::Output {
+                type Tiles<R, W> = m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W];
+                let rows = view::relabel::<HbmTensorView<_, ChipMap<N>, Tiles<R, W>>, _>(self.view());
+                let mut output: Self::Output = hbm();
                 for pass in 0..<Passes<R, W> as M>::SIZE {
                     let tile = contramap::<
                         RowsLocal<$D, ChipMap<N>, m![{ Symbol<Tile<R, W>> }], W>,
@@ -176,26 +175,26 @@ macro_rules! sums {
                         _,
                     >(
                         $device,
-                        rows.tile::<Passes<R, W>, 1, m![
+                        view::tile::<Passes<R, W>, 1, m![
                             { Passes<R, W> } = 1 # ({ Passes<R, W> }),
                             { Symbol<Tile<R, W>> },
                             W
-                        ]>(pass),
+                        ], _>(rows.clone(), pass),
                     );
                     let $sum = Sum::<m![{ Symbol<Tile<R, W>> }], W, N>::of($device, tile);
-                    let target = output
-                        .view_mut()
-                        .relabel::<ChipMap<N>, m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W]>();
+                    let target = view::relabel::<
+                        HbmTensorViewMut<_, ChipMap<N>, Tiles<R, W>>, _,
+                    >(output.view_mut());
                     let $sum = $round;
                     contramap::<_, { Transport::Tdma }, (), _>(
                         $device,
                         (
                             $sum.view(),
-                            target.tile::<Passes<R, W>, 1, m![
+                            view::tile::<Passes<R, W>, 1, m![
                                 { Passes<R, W> } = 1 #{!} ({ Passes<R, W> }),
                                 { Symbol<Tile<R, W>> },
                                 W
-                            ]>(pass),
+                            ], _>(target, pass),
                         ),
                     );
                 }
@@ -263,21 +262,19 @@ impl<const N: usize> Shard<N> {
             device,
             (&input, const { Self::partners() }[round]),
         );
-        let mut pair = DmTensor::<f32, ChipMap<N>, Cluster, Slice, m![Two, { E }]>::new();
+        let mut pair = dm::<f32, ChipMap<N>, Cluster, Slice, m![Two, { E }]>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 input.view(),
-                pair.view_mut()
-                    .tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }]>(0),
+                view::tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }], _>(pair.view_mut(), 0),
             ),
         );
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 peer.view(),
-                pair.view_mut()
-                    .tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }]>(1),
+                view::tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }], _>(pair.view_mut(), 1),
             ),
         );
         let low = contramap::<DmTensor<_, _, _, _, E>, { Transport::Tdma }, (), _>(

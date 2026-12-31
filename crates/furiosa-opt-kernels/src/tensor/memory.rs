@@ -12,9 +12,10 @@ use std::convert::Infallible;
 use std::marker::PhantomData;
 
 pub use furiosa_opt_kernels_macros::Transfer;
+use furiosa_opt_std::backend::Runtime;
 use furiosa_opt_std::prelude::{
-    AxisName, Broadcast, HbmTensor, Ident, M, MaterializableScalar, Padding, PaddingKind, Pair,
-    Resize, Slice, Symbol, m,
+    Access, AxisName, Bind, Broadcast, CurrentBackend, DeviceSend, Error, HbmTensor, Ident, M,
+    MaterializableScalar, Padding, PaddingKind, Pair, Resize, Slice, Symbol, m,
 };
 
 /// One signed token, position or segment index per row of `Count`, a copy on each chip of `Chip`.
@@ -40,6 +41,20 @@ impl Memory for Dram {
 impl<'a, X: Memory> Memory for &'a X {
     type Tensor<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> =
         &'a X::Tensor<D, Chip, Element>;
+}
+
+/// A part that one variant of a tree lacks. A launch passes it where it is there.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Optional<T>(pub Option<T>);
+
+impl<T: DeviceSend> DeviceSend for Optional<T> {
+    fn prepare(&self, device: &<CurrentBackend as Runtime>::Device) -> Result<(), Error> {
+        self.0.iter().try_for_each(|part| part.prepare(device))
+    }
+
+    fn arguments<'a>(&'a self, access: Access, bind: &mut Bind<'a, '_>) -> Result<(), Error> {
+        (self.0.iter()).try_for_each(|part| part.arguments(access, bind))
+    }
 }
 
 /// The layers of a stack, its outermost axis.

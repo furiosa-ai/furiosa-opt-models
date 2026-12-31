@@ -14,10 +14,7 @@ use crate::modules::normalization::LayerNorm;
 use crate::modules::sequence::Concat;
 use crate::modules::vision::{self, Patch};
 use crate::modules::{attention, feedforward, language, transformer};
-use crate::tensor::layout::Single;
-use crate::tensor::memory::Rows;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{layout::Single, memory::Rows, prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 /// CLIP token features paired with their pooled class-token vector.

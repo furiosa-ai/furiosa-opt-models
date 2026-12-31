@@ -4,12 +4,10 @@
 use super::H;
 
 use crate::functional::normalization::RmsNorm;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
-use crate::tensor::live::Live;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{dm, hbm, live::Live, prelude::*, scalar::F32, view};
 use std::marker::PhantomData;
 
 /// The heads a slice holds of a row.
@@ -148,11 +146,11 @@ pub(crate) trait Layout<Count: AxisName, Width: AxisName, Head: AxisName, Chips:
         let (mut first, mut second): (
             Tile<bf16, Width, Head, Chips, Self::Order>,
             Tile<bf16, Width, Head, Chips, Self::Order>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         let (mut kept, mut held): (
             Tile<bf16, Width, Head, Chips, Self::Order>,
             Tile<bf16, Width, Head, Chips, Self::Order>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         input.value().stage(device, first_tile, &mut first);
         if tiles > 1 {
             input.value().stage(device, first_tile + 1, &mut second);
@@ -212,10 +210,10 @@ pub(crate) trait Layout<Count: AxisName, Width: AxisName, Head: AxisName, Chips:
                 first_out.store(device, &both.0, first_tile + at);
                 second_out.store(device, &both.1, first_tile + at);
             };
-        let mut first: Both<Width, Head, Chips, Self::Order> = (DmTensor::new(), DmTensor::new());
-        let mut second: Both<Width, Head, Chips, Self::Order> = (DmTensor::new(), DmTensor::new());
-        let mut kept: Both<Width, Head, Chips, Self::Order> = (DmTensor::new(), DmTensor::new());
-        let mut held: Both<Width, Head, Chips, Self::Order> = (DmTensor::new(), DmTensor::new());
+        let mut first: Both<Width, Head, Chips, Self::Order> = (dm(), dm());
+        let mut second: Both<Width, Head, Chips, Self::Order> = (dm(), dm());
+        let mut kept: Both<Width, Head, Chips, Self::Order> = (dm(), dm());
+        let mut held: Both<Width, Head, Chips, Self::Order> = (dm(), dm());
         both_to_dm(device, 0, &mut first);
         if tiles > 1 {
             both_to_dm(device, 1, &mut second);
@@ -269,7 +267,7 @@ impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M> Layout<Count, W
     type Order = Rows<Width, Head>;
 
     fn new() -> Self {
-        HbmTensor::new()
+        hbm()
     }
 
     fn stage(
@@ -281,14 +279,17 @@ impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M> Layout<Count, W
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.view()
-                    .relabel::<Chips, Banded<Count, Width, Head>>()
-                    .tile::<m![{ S<Count, Width, Head> }], 1, m![
-                        { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }),
-                        { T<Width, Head> },
-                        { H<Width, Head> },
-                        Head
-                    ]>(at),
+                view::tile::<
+                    m![{ S<Count, Width, Head> }],
+                    1,
+                    m![ { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }), { T<Width, Head> }, { H<Width, Head> }, Head ],
+                    _,
+                >(
+                    view::relabel::<HbmTensorView<_, Chips, Banded<Count, Width, Head>>, _>(
+                        self.view(),
+                    ),
+                    at,
+                ),
                 tile.view_mut(),
             ),
         );
@@ -304,14 +305,17 @@ impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M> Layout<Count, W
             device,
             (
                 tile.view(),
-                self.view_mut()
-                    .relabel::<Chips, Banded<Count, Width, Head>>()
-                    .tile::<m![{ S<Count, Width, Head> }], 1, m![
-                        { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }),
-                        { T<Width, Head> },
-                        { H<Width, Head> },
-                        Head
-                    ]>(at),
+                view::tile::<
+                    m![{ S<Count, Width, Head> }],
+                    1,
+                    m![ { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }), { T<Width, Head> }, { H<Width, Head> }, Head ],
+                    _,
+                >(
+                    view::relabel::<HbmTensorViewMut<_, Chips, Banded<Count, Width, Head>>, _>(
+                        self.view_mut(),
+                    ),
+                    at,
+                ),
             ),
         );
     }
@@ -323,7 +327,7 @@ impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M> Layout<Count, W
     type Order = Columns<Width, Head>;
 
     fn new() -> Self {
-        HbmTensor::new()
+        hbm()
     }
 
     fn stage(
@@ -335,14 +339,17 @@ impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M> Layout<Count, W
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.view()
-                    .relabel::<Chips, Headed<Count, Width, Head>>()
-                    .tile::<m![{ S<Count, Width, Head> }], 1, m![
-                        { H<Width, Head> },
-                        { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }),
-                        { T<Width, Head> },
-                        Head
-                    ]>(at),
+                view::tile::<
+                    m![{ S<Count, Width, Head> }],
+                    1,
+                    m![ { H<Width, Head> }, { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }), { T<Width, Head> }, Head ],
+                    _,
+                >(
+                    view::relabel::<HbmTensorView<_, Chips, Headed<Count, Width, Head>>, _>(
+                        self.view(),
+                    ),
+                    at,
+                ),
                 tile.view_mut(),
             ),
         );
@@ -358,14 +365,17 @@ impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M> Layout<Count, W
             device,
             (
                 tile.view(),
-                self.view_mut()
-                    .relabel::<Chips, Headed<Count, Width, Head>>()
-                    .tile::<m![{ S<Count, Width, Head> }], 1, m![
-                        { H<Width, Head> },
-                        { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }),
-                        { T<Width, Head> },
-                        Head
-                    ]>(at),
+                view::tile::<
+                    m![{ S<Count, Width, Head> }],
+                    1,
+                    m![ { H<Width, Head> }, { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }), { T<Width, Head> }, Head ],
+                    _,
+                >(
+                    view::relabel::<HbmTensorViewMut<_, Chips, Headed<Count, Width, Head>>, _>(
+                        self.view_mut(),
+                    ),
+                    at,
+                ),
             ),
         );
     }
@@ -404,13 +414,13 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M> RmsNorm
             { Transport::Tdma },
             (),
             _,
-        >(device, epsilon.view().pad::<m![1 # 8]>());
+        >(device, view::pad::<m![1 # 8], _>(epsilon.view()));
         let epsilon: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]> =
             contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
                 epsilon.view(),
             );
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         Layout::<Count, Width, Head, Chips>::sweep(
             device,
             |device, rows, _, normalized| {
@@ -422,7 +432,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M> RmsNorm
                         Statistic<Width, Head, Chips, Q<Width, Head>>,
                         Along<Head, super::Norm<Q<Width, Head>, Head>, m![{ Q<Width, Head> }]>,
                     >::on(
-                        |x| x.narrow().square(),
+                        |x| x.fours().square(),
                         |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
                     ),
                     rows.view(),
@@ -441,7 +451,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M> RmsNorm
                     Map::<
                         Tile<bf16, Width, Head, Chips, Q<Width, Head>>,
                         super::Norm<Q<Width, Head>, Head>,
-                    >::on(|x| x.narrow().mul(&inverse).mul1(&weight).widen()),
+                    >::fours(|x| x.mul(&inverse).mul1(&weight)),
                     (rows.view(), normalized.view_mut()),
                 );
             },
@@ -461,7 +471,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, epsilon) = self;
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         let epsilon = f32::from(epsilon);
         Layout::<Count, Width, Head, Chips>::sweep(
             device,
@@ -474,7 +484,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
                         Statistic<Width, Head, Chips, Q<Width, Head>>,
                         Along<Head, super::Norm<Q<Width, Head>, Head>, m![{ Q<Width, Head> }]>,
                     >::on(
-                        |x| x.narrow().square(),
+                        |x| x.fours().square(),
                         |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
                     ),
                     rows.view(),
@@ -493,7 +503,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
                     Map::<
                         DmTensor<bf16, _, _, _, m![1]>,
                         Packets<m![{ Q<Width, Head> }, Head / 8], m![Head % 8]>,
-                    >::on(|x| x.narrow().mul(1.0_f32).div(&rms).widen()),
+                    >::fours(|x| x.mul(1.0_f32).div(&rms)),
                     (rows.view(), normalized.view_mut()),
                 );
             },

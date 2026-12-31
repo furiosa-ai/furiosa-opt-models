@@ -7,7 +7,7 @@
 
 use crate::Module;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
-use furiosa_opt_std::prelude::Device;
+use crate::tensor::prelude::Device;
 
 impl<X, L, const N: usize, Ctx: Copy> Module<(X, Ctx)> for [L; N]
 where

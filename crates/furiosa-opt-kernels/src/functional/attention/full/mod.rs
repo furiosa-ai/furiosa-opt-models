@@ -4,11 +4,9 @@ use super::flash;
 use crate::functional::linear::{Linear, linear};
 use crate::functional::shape::packed;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Weight;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{Weight, hbm, memory::Transfer, prelude::*, view};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 pub mod head;
 pub mod paged;
@@ -59,7 +57,7 @@ where
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, weight, bias) = self;
-        let mut parts = [HbmTensor::new(), HbmTensor::new(), HbmTensor::new()];
+        let mut parts = [hbm(), hbm(), hbm()];
         linear(device, (input, weight.parts.tensor(), bias, &mut parts));
         let [query, key, value] = parts;
         (query, key, value)
@@ -113,26 +111,39 @@ impl<const LIVE: usize, const ROWS: usize> Text<LIVE, ROWS> {
         type K<Spans> = Symbol<KeyRows<Spans>>;
         type L<const N: usize> = Symbol<Run<N>>;
         // A row is its heads in order, two a pair.
-        let source = rows
-        .view()
-        .relabel::<Chips, m![{ R<LIVE, ROWS> }, { P<W> }, Duo, Head]>()
-        .tile::<m![{ R<LIVE, ROWS> }], ROWS, m![{ R<LIVE, ROWS> } = ({ L<ROWS> }) # ({ R<LIVE, ROWS> }), { P<W> }, Duo, Head]>(0);
+        let source = view::tile::<
+            m![{ R<LIVE, ROWS> }],
+            ROWS,
+            m![{ R<LIVE, ROWS> } = ({ L<ROWS> }) # ({ R<LIVE, ROWS> }), { P<W> }, Duo, Head],
+            _,
+        >(
+            view::relabel::<HbmTensorView<_, Chips, m![{ R<LIVE, ROWS> }, { P<W> }, Duo, Head]>, _>(
+                rows.view(),
+            ),
+            0,
+        );
         // The tile's rows are the run's in order; only the row axis is renamed.
-        let source =
-            source.relabel::<Chips, m![{ L<ROWS> } # ({ R<LIVE, ROWS> }), { P<W> }, Duo, Head]>();
+        let source = view::relabel::<
+            HbmTensorView<_, Chips, m![{ L<ROWS> } # ({ R<LIVE, ROWS> }), { P<W> }, Duo, Head]>,
+            _,
+        >(source);
         // A head's keys of every span are its keys in order.
-        let target = tokens
-            .view_mut()
-            .relabel::<Chips, m![{ P<W> }, Duo, { K<Spans> }, Head]>()
-            .tile::<m![{ K<Spans> }], ROWS, m![
-                { P<W> },
-                Duo,
-                { K<Spans> } = ({ L<ROWS> }) #{!} ({ K<Spans> }),
-                Head
-            ]>(to);
+        let target = view::tile::<
+            m![{ K<Spans> }],
+            ROWS,
+            m![ { P<W> }, Duo, { K<Spans> } = ({ L<ROWS> }) #{!} ({ K<Spans> }), Head ],
+            _,
+        >(
+            view::relabel::<HbmTensorViewMut<_, Chips, m![{ P<W> }, Duo, { K<Spans> }, Head]>, _>(
+                tokens.view_mut(),
+            ),
+            to,
+        );
         // The tile's keys are the run's in order; only the key axis is renamed.
-        let target =
-            target.relabel::<Chips, m![{ P<W> }, Duo, { L<ROWS> } #{!} ({ K<Spans> }), Head]>();
+        let target = view::relabel::<
+            HbmTensorViewMut<_, Chips, m![{ P<W> }, Duo, { L<ROWS> } #{!} ({ K<Spans> }), Head]>,
+            _,
+        >(target);
         contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
     }
 }
@@ -147,8 +158,7 @@ mod tests {
     use crate::modules::attention::dot_product::DotProduct;
     use crate::modules::linear::Linear;
     use crate::modules::normalization::head::HeadNorm;
-    use crate::tensor::Parameter;
-    use crate::tensor::scalar::F32;
+    use crate::tensor::{Parameter, scalar::F32};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use std::f32::consts::FRAC_1_SQRT_2;

@@ -16,11 +16,9 @@ use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::{attention, language, transformer};
-use crate::tensor::memory::Transfer;
 use crate::tensor::memory::{Ids, Rows};
-use crate::tensor::scalar::Index;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::scalar::{Index, Scalar};
+use crate::tensor::{memory::Transfer, prelude::*};
 use std::marker::PhantomData;
 
 pub type Model = language::Readout<Body<Backbone>, mamba::Head<Width, Vocabulary>>;

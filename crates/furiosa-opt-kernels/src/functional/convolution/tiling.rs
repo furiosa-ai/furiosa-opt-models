@@ -6,9 +6,8 @@
 use core::marker::PhantomData;
 use core::mem;
 
-use furiosa_opt_std::prelude::*;
-
 use crate::primitives::hardware::engine::{SLICES, TRF};
+use crate::tensor::prelude::*;
 
 /// How a convolution's contraction maps onto a slice's lanes.
 pub(crate) enum Strategy {

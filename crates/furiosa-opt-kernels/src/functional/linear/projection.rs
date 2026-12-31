@@ -5,9 +5,8 @@ use super::kernel::{Contraction, Tiling};
 use crate::functional::linear::{Linear, linear};
 use crate::primitives::order::Turned;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Chip;
 pub(super) use crate::tensor::layout::BroadcastClusters as Cluster;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, dm, prelude::*, view};
 use std::marker::PhantomData;
 
 pub(crate) type Vector<W, Chips = Chip> = HbmTensor<bf16, Chips, m![W]>;
@@ -34,13 +33,15 @@ impl<I: AxisName, O: AxisName> Tiling<I, O> for OneRow<I, O> {
         tensor: &HbmTensor<D, X, m![O, { K }]>,
         at: usize,
     ) -> DmTensor<D, X, Cluster, Slices<I, O>, E> {
-        contramap::<DmTensor<D, X, Cluster, Slices<I, O>, E>, { Transport::Tdma }, (), _>(device, tensor
-            .view()
-            .tile::<
+        contramap::<DmTensor<D, X, Cluster, Slices<I, O>, E>, { Transport::Tdma }, (), _>(
+            device,
+            view::tile::<
                 m![O % ({ Block<O> })],
                 4,
                 m![O / ({ Block<O> }), { Elements<O> } # ({ Block<O> }), { K }],
-            >(at))
+                _,
+            >(tensor.view(), at),
+        )
     }
 }
 
@@ -74,7 +75,7 @@ where
     fn execute(self, device: &mut Device) -> Vector<O, Chip> {
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
         let (input, weight, bias) = self;
-        let input: HbmTensorView<'_, bf16, Chip, m![I]> = input.view().relabel();
+        let input: HbmTensorView<'_, bf16, Chip, m![I]> = view::relabel(input.view());
         linear(device, (input, weight, bias))
     }
 }
@@ -102,14 +103,14 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chips = Chip, In = I, Out = O>
             (),
             _,
         >(device, input);
-        let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> = input.relabel();
+        let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> =
+            view::relabel(input);
         let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> =
             contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
                 input.view(),
             );
-        let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
-            DmTensor::new();
+        let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> = dm();
         for block in 0..(O::SIZE / 256) {
             let index = 4 * block;
             let tile = weight.tile::<OneRow<I, O>>(device, index);
@@ -136,11 +137,10 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chips = Chip, In = I, Out = O>
                 &mut *device,
                 (&tile, &input),
                 |x| x.reduce_slices::<{ ReduceOp::Sum }, _, m![{ Elements<O> }, 1]>(),
-                output
-                    .view_mut()
-                    .tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })]>(
-                        index,
-                    ),
+                view::tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })], _>(
+                    output.view_mut(),
+                    index,
+                ),
             );
         }
         contramap::<Vector<O, Chip>, { Transport::Tdma }, (), _>(device, &output)

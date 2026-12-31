@@ -5,10 +5,10 @@ use crate::Module;
 use crate::modules::attention;
 use crate::modules::linear::Linear;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::{hbm, prelude::*};
 use core::borrow::Borrow;
 use core::fmt;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Three projections replicated on `C`, each retained in the memory selected by `X`.
 pub type Projection<C = Chips, X = Dram> = Fused<
@@ -40,7 +40,7 @@ where
 
     fn forward(&self, device: &mut Device, input: &Normalized<C>) -> Self::Output {
         let project = |device: &mut Device, part: &Linear<T, B>| -> Major<C> {
-            let mut heads = HbmTensor::new();
+            let mut heads = hbm();
             part.forward(device, (input, &mut heads));
             heads
         };

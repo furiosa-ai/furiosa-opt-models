@@ -3,9 +3,8 @@
 use crate::Module;
 use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::functional::linear::{self, linear};
-use crate::tensor::memory::Transfer;
+use crate::tensor::{memory::Transfer, prelude::*};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Projection coefficients in the device form a projection computes with.
 #[derive(Clone, DeviceSend, Transfer)]

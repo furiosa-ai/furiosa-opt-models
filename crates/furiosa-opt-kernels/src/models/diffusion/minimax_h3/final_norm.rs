@@ -4,10 +4,7 @@ use crate::Module;
 use crate::functional::normalization::adaptive::Shift;
 use crate::functional::normalization::rms_norm;
 use crate::functional::shape::packed::Rows;
-use crate::tensor::Parameter;
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Parameter, memory::Transfer, prelude::*, scalar::F32};
 use std::borrow::Borrow;
 
 /// One modality's final norm: RMS normalization rounded to BF16, then `bf16(n * (1 + scale) +

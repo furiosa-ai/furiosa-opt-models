@@ -2,10 +2,10 @@
 
 use super::{LayerNorm, Operand, Tile, TilePart, TileRows};
 use crate::functional::On;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::{Along, SliceReduce};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{dm, hbm, prelude::*, scalar::Readable, view};
 
 /// FP32 bits of the epsilon a [`LayerNorm`] adds when its type names none, `torch.nn.LayerNorm`'s.
 pub(crate) const EPSILON: usize = 1e-5_f32.to_bits() as usize;
@@ -26,7 +26,7 @@ impl<D, W: AxisName, R: AxisName, Chips: M> LayerNorm
         &HbmTensor<f32, Chips, m![1]>,
     )
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
 {
     type Output = HbmTensor<bf16, Chips, m![R, W]>;
 
@@ -55,7 +55,7 @@ where
         let epsilon =
             contramap::<Tile<f32, R, W, VECTORS, Chips, m![1 # 8]>, { Transport::Tdma }, (), _>(
                 device,
-                epsilon.view().pad::<m![1 # 8]>(),
+                view::pad::<m![1 # 8], _>(epsilon.view()),
             );
         type Statistics<R, W, Chips> = Operand<f32, R, W, VECTORS, Chips, m![1 # 8]>;
         let epsilon = contramap::<Statistics<R, W, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -63,36 +63,53 @@ where
             epsilon.view(),
         );
         let stage = |device: &mut Device, at: usize, tile: &mut Tile<D, R, W, VECTORS, Chips>| {
-            contramap::<_, { Transport::Tdma }, (), _>(device, (input
-                .view()
-                .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 # (R / ({ T<W> })), R % ({ T<W> }), W]>(at), tile.view_mut()));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    view::tile::<
+                        m![R / ({ T<W> })],
+                        1,
+                        m![R / ({ T<W> }) = 1 # (R / ({ T<W> })), R % ({ T<W> }), W],
+                        _,
+                    >(input.view(), at),
+                    tile.view_mut(),
+                ),
+            );
         };
-        let mut output = HbmTensor::new();
-        let mut store = |device: &mut Device,
-                         tile: &Tile<bf16, R, W, VECTORS, Chips>,
-                         at: usize| {
-            contramap::<_, { Transport::Tdma }, (), _>(device, (tile.view(), output
-                    .view_mut()
-                    .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 #{!} (R / ({ T<W> })), R % ({ T<W> }), W]>(at)));
-        };
+        let mut output = hbm();
+        let mut store =
+            |device: &mut Device, tile: &Tile<bf16, R, W, VECTORS, Chips>, at: usize| {
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        tile.view(),
+                        view::tile::<
+                            m![R / ({ T<W> })],
+                            1,
+                            m![R / ({ T<W> }) = 1 #{!} (R / ({ T<W> })), R % ({ T<W> }), W],
+                            _,
+                        >(output.view_mut(), at),
+                    ),
+                );
+            };
         let standardize =
             |device: &mut Device,
              rows: &Tile<D, R, W, VECTORS, Chips>,
              normalized: &mut Tile<bf16, R, W, VECTORS, Chips>| {
                 type Whole<W> = m![{ m![1] }, { TilePart<W, VECTORS> }];
-                let rows: DmTensorView<'_, D, Chips, _, _, Whole<W>> = rows.view().relabel();
+                let rows: DmTensorView<'_, D, Chips, _, _, Whole<W>> = view::relabel(rows.view());
                 let normalized: DmTensorViewMut<'_, bf16, Chips, _, _, Whole<W>> =
-                    normalized.view_mut().relabel();
+                    view::relabel(normalized.view_mut());
                 super::layer_norm(device, (rows, (&weight, &bias, &epsilon), normalized));
             };
         let (mut first, mut second): (
             Tile<D, R, W, VECTORS, Chips>,
             Tile<D, R, W, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         let (mut kept, mut held): (
             Tile<bf16, R, W, VECTORS, Chips>,
             Tile<bf16, R, W, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         stage(&mut *device, 0, &mut first);
         if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
             stage(&mut *device, 1, &mut second);
@@ -132,7 +149,7 @@ impl<const T: Tu, D, W, X, C, S, Rows, Part> LayerNorm
     >
 where
     Device: AsMut<TuContext<T>>,
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     W: AxisName,
     X: M,
     C: M,
@@ -156,14 +173,10 @@ where
                     Statistic<X, C, S::Reduced, Rows>,
                     Total<W, Rows, Part>,
                     T,
-                >::on(
-                    |x| x.narrow(),
-                    |sum| sum.div(const { W::SIZE as f32 }).pad(),
-                ),
+                >::on(|x| x.fours(), |sum| sum.div(const { W::SIZE as f32 }).pad()),
                 rows.clone(),
             );
-        // SAFETY: every slice of a row holds the same statistic.
-        let total: Statistic<X, C, S, Rows> = unsafe { total.reshape() };
+        let total: Statistic<X, C, S, Rows> = view::relabel(total);
         let mean = contramap::<
             VrfTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>,
             { Transport::Direct(Tu::Sub) },
@@ -179,13 +192,12 @@ where
                     Total<W, Rows, Part>,
                     T,
                 >::on(
-                    |x| x.narrow().sub(&mean).square(),
+                    |x| x.fours().sub(&mean).square(),
                     |sum| sum.div(const { W::SIZE as f32 }).pad(),
                 ),
                 rows.clone(),
             );
-        // SAFETY: as for the mean.
-        let spread: Statistic<X, C, S, Rows> = unsafe { spread.reshape() };
+        let spread: Statistic<X, C, S, Rows> = view::relabel(spread);
         let inverse = map(
             &mut *device,
             Map::<
@@ -198,12 +210,7 @@ where
         map(
             device,
             Map::<DmTensor<bf16, X, C, S, m![1]>, Eights<W, Rows, Part>, T>::on(|x| {
-                x.narrow()
-                    .sub(&mean)
-                    .mul(&inverse)
-                    .mul1(weight)
-                    .widen()
-                    .plus(bias)
+                x.fp(|x| x.sub(&mean).mul(&inverse).mul1(weight)).plus(bias)
             }),
             (rows, normalized),
         );
@@ -221,7 +228,7 @@ impl<D, W, X, C, S, Rows, Part> LayerNorm
         DmTensorViewMut<'_, bf16, X, C, S, m![{ Rows }, W % ({ Part })]>,
     )
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     W: AxisName,
     X: M,
     C: M,
@@ -242,7 +249,7 @@ mod tests {
     use crate::Module;
     use crate::functional::normalization::tests::{random, residual};
     use crate::modules::normalization::LayerNorm;
-    use crate::tensor::Chip;
+    use crate::tensor::{Chip, scalar::Readable};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -252,7 +259,7 @@ mod tests {
     type Standard<W> = LayerNorm<HbmTensor<bf16, Chip, m![W]>, HbmTensor<f32, Chip, m![1]>>;
 
     #[device(chip = 1)]
-    fn standardized<D: MaterializableScalar + FetchCast<f32>, R: AxisName, W: AxisName>(
+    fn standardized<D: Readable, R: AxisName, W: AxisName>(
         device: &mut Device,
         norm: &Standard<W>,
         input: &HbmTensor<D, Chip, m![R, W]>,
@@ -262,7 +269,7 @@ mod tests {
 
     /// Each row of `D`, its mean far from zero, is standardized, scaled and shifted, as the FP64
     /// definition rounded once to BF16.
-    async fn standardizes<D: MaterializableScalar + FetchCast<f32>, R: AxisName, W: AxisName>(
+    async fn standardizes<D: Readable, R: AxisName, W: AxisName>(
         cast: fn(f32) -> D,
         round: fn(f32) -> f32,
     ) {

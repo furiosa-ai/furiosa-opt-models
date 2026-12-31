@@ -4,12 +4,10 @@ use super::Linear;
 use super::rows::Projection;
 use super::rows::grouped::{GroupedOut, Packed};
 use super::tiling::RowConfig;
-use crate::tensor::Parameter;
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::{Parameter, live::Live, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 const OUTPUT_BLOCK: usize = 32;
 
@@ -120,8 +118,8 @@ mod tests {
     use crate::Module;
     use crate::functional::attention::geometry::{Hidden, ProjectionWidth};
     use crate::modules::linear::Linear;
-    use crate::tensor::Parameter;
-    use crate::tensor::live::Rows;
+    use crate::tensor::{Parameter, live::Rows};
+    use furiosa_opt_std::prelude::Tensor;
 
     type In = Hidden<128>;
     type Out = ProjectionWidth<2048>;
@@ -207,10 +205,8 @@ mod prefix_tests {
     use crate::Module;
     use crate::functional::attention::geometry::{Hidden, ProjectionWidth};
     use crate::modules::linear::Linear;
-    use crate::tensor::Parameter;
     use crate::tensor::live::{Live, Rows};
-    use crate::tensor::memory::Dram;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{Parameter, memory::Dram, scalar::Index};
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 

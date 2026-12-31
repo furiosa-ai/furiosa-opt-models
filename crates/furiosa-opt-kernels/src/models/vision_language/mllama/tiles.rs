@@ -1,7 +1,7 @@
 //! An image cut into tiles: the positions, class rows, padding and mask of its patches' rows. Which
 //! tiles hold an image is the caller's metadata.
 
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 use std::marker::PhantomData;
 
 type Gate = HbmTensor<f32, m![1], m![1]>;

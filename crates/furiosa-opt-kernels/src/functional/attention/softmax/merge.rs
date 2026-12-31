@@ -8,19 +8,18 @@
 //! - A summand of log-sum-exp negative infinity has no keys and no share; its partial may be any
 //!   bits, so a non-finite partial is cleared before it is weighted, as zero times NaN is NaN.
 
-use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::{Along, Down};
+use crate::primitives::tag::{self, Guard};
 use crate::primitives::{Map, Reduce, ZipWith, map, reduce, zip_with};
+use crate::tensor::{prelude::*, view};
 
 /// The tag of a stream whose first comparison failed.
-const FIRST: TagGuard =
-    TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+const FIRST: Guard = Guard::clear(0);
 /// The tag of a stream whose second comparison failed.
-const SECOND: TagGuard =
-    TagGuard::matches([BitReq::Ignore, BitReq::Zero, BitReq::Ignore, BitReq::Ignore]);
+const SECOND: Guard = Guard::clear(1);
 
 /// The summands `S` of each row, folded in a slice's time and then over its group's slices.
 type Summands<S, SliceTime, R> =
@@ -52,28 +51,22 @@ impl<S: AxisName, SliceTime: M, R: M, Head: M, Agreed: M> LogSumExp<S, SliceTime
             ),
             lses.clone(),
         );
-        let top: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = top.relabel();
+        let top: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = view::relabel(top);
         let total: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> = reduce(
             device,
             Reduce::<{ ReduceOp::Sum }, VrfTensor<f32, _, _, _, _>, Summands<S, SliceTime, R>>::on(
-                |x| x.first().sub(Branched::rf(FIRST, &top)).exp(),
+                |x| x.first().sub(tag::reg(FIRST, &top)).exp(),
                 |sum| sum.pad().plus(regularizer),
             )
             .tagged([Cmp::Equal(f32::NEG_INFINITY); 4]),
             lses.clone(),
         );
-        let total: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = total.relabel();
+        let total: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = view::relabel(total);
         let shares: VrfTensor<f32, Chip, Cluster, Slices, m![{ SliceTime }, { R }, 1 # 8]> = map(
             device,
             Map::<VrfTensor<f32, _, _, _, _>, Packets<m![{ SliceTime }, { R }], m![1 # 8]>>::tagged(
                 [Cmp::Equal(f32::NEG_INFINITY); 4],
-                |x| {
-                    x.first()
-                        .sub(Branched::rf(FIRST, &top))
-                        .exp()
-                        .div(&total)
-                        .pad()
-                },
+                |x| x.first().sub(tag::reg(FIRST, &top)).exp().div(&total).pad(),
             ),
             lses,
         );
@@ -87,10 +80,8 @@ impl<S: AxisName, SliceTime: M, R: M, Head: M, Agreed: M> LogSumExp<S, SliceTime
                         Cmp::False,
                         Cmp::False,
                     ])
-                    .and(Branched::imm(FIRST, 0.0f32).imm(SECOND, 0.0f32))
-                    .narrow()
-                    .mul(shares)
-                    .widen()
+                    .and(tag::two_imm((FIRST, 0.0f32), (SECOND, 0.0f32)))
+                    .fp(|x| x.mul(shares))
                 }),
                 (partials, &shares),
             );
@@ -106,7 +97,7 @@ impl<S: AxisName, SliceTime: M, R: M, Head: M, Agreed: M> LogSumExp<S, SliceTime
                     m![{ Head } % 8],
                     true,
                 >,
-            >::on(|x| x.narrow(), |sum| sum.widen()),
+            >::on(|x| x.fours(), |sum| sum.eights()),
             weighted.view(),
         )
     }

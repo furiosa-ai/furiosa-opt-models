@@ -9,10 +9,9 @@ use crate::functional::linear::sharded::Sharded;
 use crate::modules::activation::Silu;
 use crate::modules::elementwise::Multiply;
 use crate::modules::linear::Linear;
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
+use crate::tensor::{live::Live, prelude::*};
 use core::borrow::Borrow;
-use furiosa_opt_std::prelude::*;
 
 /// Computes `down(activation(gate(x)) * up(x))`; the linears are its checkpoint's `gate_proj`,
 /// `up_proj` and `down_proj`.
@@ -110,10 +109,8 @@ mod tests {
     use crate::functional::normalization::Spread;
     use crate::modules::activation::Silu;
     use crate::primitives::{Transport, contramap};
-    use crate::tensor::Chip;
-    use crate::tensor::live::tests::count;
     use crate::tensor::live::{Live, Rows};
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{Chip, live::tests::count, scalar::Index};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

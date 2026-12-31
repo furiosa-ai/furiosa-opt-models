@@ -6,9 +6,7 @@ use crate::functional::linear::experts::{Indices, Rows};
 use crate::functional::linear::linear;
 use crate::functional::routing;
 use crate::functional::routing::Probabilities;
-use crate::tensor::Chip;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, memory::Transfer, prelude::*};
 use std::marker::PhantomData;
 
 /// Softmax of each row's BF16 logits over `Experts` experts in FP32, and its `Selected` largest

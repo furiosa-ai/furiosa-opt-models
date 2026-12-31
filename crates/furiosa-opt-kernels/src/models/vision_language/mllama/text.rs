@@ -15,11 +15,8 @@ use crate::modules::normalization::head;
 use crate::modules::rotary::SplitHalf;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language, multimodal, transformer};
-use crate::tensor::memory::Transfer;
 use crate::tensor::memory::{Ids, Rows};
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::Device;
-use furiosa_opt_std::prelude::DeviceSend;
+use crate::tensor::{memory::Transfer, prelude::Device, prelude::DeviceSend, scalar::Scalar};
 use std::marker::PhantomData;
 
 /// The image encoder and the decoder whose cross-attention layers read its features.

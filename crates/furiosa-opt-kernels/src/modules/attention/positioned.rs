@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// Positions queries and keys after projection; values keep their original representation.
 #[derive(DeviceSend, Transfer)]

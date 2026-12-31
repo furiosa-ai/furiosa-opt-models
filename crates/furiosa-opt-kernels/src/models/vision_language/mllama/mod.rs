@@ -4,7 +4,7 @@
 //!   projector at `multi_modal_projector`.
 //! - The text model's token table has eight rows past its vocabulary, one an image token.
 
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 
 pub use text::Model;
 

@@ -4,10 +4,9 @@ use crate::Module;
 use crate::functional::embedding::scatter;
 use crate::functional::embedding::scatter::At;
 pub use crate::functional::embedding::scatter::{RegisterShape, Run};
-use crate::tensor::memory::Transfer;
+use crate::tensor::{memory::Transfer, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// `N` learned rows written over rows `AT..AT + N` of a stream, after its `AT` tokens: the rows of
 /// its checkpoint tensor, then zero rows, held as `T`, the HBM tensor or a borrow of it.

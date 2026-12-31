@@ -50,8 +50,16 @@ pub mod zip_with;
 
 /// The order in which a pass reads its packets, and how it lays them where it ends.
 pub mod order {
+    pub(crate) use super::hardware::ve::{Argument, Lanes, Looked, Narrowed, Own, ReadAs, Routed};
     pub use super::hardware::ve::{Dense, Interleaved, Packets, Turned};
-    pub(crate) use super::hardware::ve::{Lanes, Looked, Narrowed, Own, ReadAs, Routed};
+}
+
+/// What the signature of a stage function names: the stages a stream has passed, and what it stashes.
+pub(crate) mod stage {
+    pub(crate) use furiosa_opt_std::prelude::stage::{
+        CanTransitionTo, Fp, Stage, Standalone, VeOrder, Widen,
+    };
+    pub(crate) use furiosa_opt_std::prelude::{Stash, StashState, VeTensorShape, VectorInitTensor};
 }
 
 mod command {

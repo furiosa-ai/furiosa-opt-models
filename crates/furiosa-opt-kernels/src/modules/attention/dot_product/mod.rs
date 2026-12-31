@@ -6,9 +6,7 @@ use crate::functional::attention::table::{KeyValue, Read};
 use crate::functional::attention::{Flash, Rows, Scale, Strategy, flash};
 use crate::functional::embedding::gather::RowStorage;
 use crate::functional::shape::packed;
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, memory::Transfer, prelude::*, scalar::F32, view};
 use std::marker::PhantomData;
 
 mod items;
@@ -165,14 +163,14 @@ where
             assert!(TileRows::SIZE.is_multiple_of(ROWS));
             assert!((K::SIZE * flash::Span::SIZE).is_multiple_of(ROWS));
         };
-        let mut tile: Rows<bf16, TileRows, W, Chips> = HbmTensor::new();
+        let mut tile: Rows<bf16, TileRows, W, Chips> = hbm();
         for copy in 0..TileRows::SIZE / ROWS {
             packed::Span::write(device, query, &mut tile, copy * ROWS);
         }
         // A row is its heads in order, two a pair.
-        let tile: flash::Queries<TileRows, HeadPairs<W>, Chips> = tile.relabel();
+        let tile: flash::Queries<TileRows, HeadPairs<W>, Chips> = view::relabel(tile);
         let tokens = |device: &mut Device, rows: &Rows<bf16, Text<LIVE, ROWS>, W, Chips>| {
-            let mut tokens = HbmTensor::new();
+            let mut tokens = hbm();
             for copy in 0..K::SIZE * flash::Span::SIZE / ROWS {
                 Text::<LIVE, ROWS>::spread::<K, _, _>(device, rows, &mut tokens, copy * ROWS);
             }
@@ -184,7 +182,7 @@ where
             (&tile, &keys, &values, (&flash::Scattered(visible), live)),
         );
         // A row is its heads in order, two a pair.
-        let output: Rows<bf16, TileRows, W, Chips> = output.relabel();
+        let output: Rows<bf16, TileRows, W, Chips> = view::relabel(output);
         packed::Span::read(device, &output, 0)
     }
 }

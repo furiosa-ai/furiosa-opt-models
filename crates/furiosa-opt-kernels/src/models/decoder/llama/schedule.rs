@@ -29,18 +29,14 @@ use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::order::{Looked, Packets, Turned};
+use crate::primitives::order::{Lanes as _, Looked, Packets, Turned};
 use crate::primitives::{Contract, Transport, contract, contramap};
-use crate::tensor::Chip;
-use crate::tensor::cache::Layer as Slot;
-use crate::tensor::layout::Flat;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
-use crate::tensor::scalar::F32;
+use crate::tensor::{Chip, alloc, cache::Layer as Slot, dm, layout::Flat, prelude::*, scalar::F32};
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Rows that the lanes of a register hold.
 const LANES: usize = 8;
@@ -495,8 +491,8 @@ impl<C: M, S: M, E: M, B: M> Staged<C, S, E, B> {
     #[inline]
     fn unwritten() -> Self {
         Self {
-            codes: DmTensor::new(),
-            scales: DmTensor::new(),
+            codes: dm(),
+            scales: dm(),
         }
     }
 }
@@ -540,7 +536,7 @@ fn forward(
             // Where the launch holds what restoring this layer's weight of a kind reads.
             let entry = |kind: Kind| kind as usize * DEPTH + l;
             let (w_q, w_k, w_v) = ahead;
-            let mut spread = HiddenHbm::<CONFIG>::new();
+            let mut spread = alloc::<HiddenHbm<CONFIG>>();
 
             // # Query, key and value heads
             let gain = contramap::<NormGain<R>, { Transport::Tdma }, (), _>(
@@ -571,15 +567,17 @@ fn forward(
                 let k = Rotary::<Head, Head>::new().forward(device, (&k, low, high, t));
                 (q, k, v)
             };
-            let q_hbm =
-                contramap::<QRowsHbm, { Transport::Tdma }, (), _>(device, (QRowsHbm::new(), t, &q));
+            let q_hbm = contramap::<QRowsHbm, { Transport::Tdma }, (), _>(
+                device,
+                (alloc::<QRowsHbm>(), t, &q),
+            );
             let k_hbm = contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(
                 device,
-                (KvRowsHbm::new(), t, &k),
+                (alloc::<KvRowsHbm>(), t, &k),
             );
             let v_hbm = contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(
                 device,
-                (KvRowsHbm::new(), t, &v),
+                (alloc::<KvRowsHbm>(), t, &v),
             );
 
             // # Attention over the cache
@@ -593,7 +591,7 @@ fn forward(
                 value: &v_hbm,
             };
             let mut w_o = OutputWeight::unwritten();
-            let mut attended = QRowsHbm::new();
+            let mut attended = alloc::<QRowsHbm>();
             PagedAttn::default().forward(
                 device,
                 (
@@ -634,7 +632,7 @@ fn forward(
             let rows = contramap::<GateRows<R>, { Transport::Tdma }, (), _>(device, (&spread, t));
             let rows =
                 contramap::<GateTrf<R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &rows);
-            let mut inter = InterHbm::<R, m![1]>::new();
+            let mut inter = alloc::<InterHbm<R, m![1]>>();
             let last = GATE_TILES - 1;
             #[unroll]
             for tile in 0..GATE_TILES - 1 {
@@ -676,7 +674,7 @@ fn forward(
             );
             let rows =
                 contramap::<DownTrf<R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &rows);
-            let mut down = DownOut::<R, m![1]>::new();
+            let mut down = alloc::<DownOut<R, m![1]>>();
             ahead = stage_heads(device, &next);
             let weight = lowering;
             let lowered: Lowered<R> =
@@ -709,7 +707,7 @@ fn forward(
             // Where the launch holds what restoring this layer's weight of a kind reads.
             let entry = |kind: Kind| kind as usize * DEPTH + l;
             let (w_q, w_k, w_v) = ahead;
-            let mut spread = HiddenHbm::<CONFIG>::new();
+            let mut spread = alloc::<HiddenHbm<CONFIG>>();
 
             // # Query, key and value heads
             let gain = contramap::<NormGain<R>, { Transport::Tdma }, (), _>(
@@ -754,15 +752,17 @@ fn forward(
                 let k = Rotary::<Head, Head>::new().forward(device, (&k, low, high, t));
                 (q, k, v)
             };
-            let q_hbm =
-                contramap::<QRowsHbm, { Transport::Tdma }, (), _>(device, (QRowsHbm::new(), t, &q));
+            let q_hbm = contramap::<QRowsHbm, { Transport::Tdma }, (), _>(
+                device,
+                (alloc::<QRowsHbm>(), t, &q),
+            );
             let k_hbm = contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(
                 device,
-                (KvRowsHbm::new(), t, &k),
+                (alloc::<KvRowsHbm>(), t, &k),
             );
             let v_hbm = contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(
                 device,
-                (KvRowsHbm::new(), t, &v),
+                (alloc::<KvRowsHbm>(), t, &v),
             );
 
             // # Attention over the cache
@@ -776,7 +776,7 @@ fn forward(
                 value: &v_hbm,
             };
             let mut w_o = OutputWeight::unwritten();
-            let mut attended = QRowsHbm::new();
+            let mut attended = alloc::<QRowsHbm>();
             PagedAttn::default().forward(
                 device,
                 (
@@ -821,7 +821,7 @@ fn forward(
             let rows = contramap::<GateRows<R>, { Transport::Tdma }, (), _>(device, (&spread, t));
             let rows =
                 contramap::<GateTrf<R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &rows);
-            let mut inter = InterHbm::<R, m![1]>::new();
+            let mut inter = alloc::<InterHbm<R, m![1]>>();
             let last = GATE_TILES - 1;
             #[unroll]
             for tile in 0..GATE_TILES - 1 {
@@ -881,7 +881,7 @@ fn forward(
             );
             let rows =
                 contramap::<DownTrf<R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &rows);
-            let mut down = DownOut::<R, m![1]>::new();
+            let mut down = alloc::<DownOut<R, m![1]>>();
             ahead = stage_heads(device, &next);
             let weight = restore(device, &factors, entry(Kind::Down), lowering);
             let lowered = contract(
@@ -913,7 +913,7 @@ fn forward(
             device,
             &first.input_layernorm.weight.tensor,
         );
-        let (mut x_hbm, mut spread) = (ResidualHbm::new(), HiddenHbm::<CONFIG>::new());
+        let (mut x_hbm, mut spread) = (alloc::<ResidualHbm>(), alloc::<HiddenHbm<CONFIG>>());
         for t in 0..tiles {
             let x = contramap::<Act<Wide>, { Transport::Tdma }, (), _>(device, (&input, t));
             let x: Residual<Wide> = Convert::<f32>::new().forward(device, &x);
@@ -937,8 +937,11 @@ fn forward(
                 restore(device, &factors, entry(Kind::Key), w_k),
                 restore(device, &factors, entry(Kind::Value), w_v),
             );
-            let (mut q_hbm, mut k_hbm, mut v_hbm) =
-                (QRowsHbm::new(), KvRowsHbm::new(), KvRowsHbm::new());
+            let (mut q_hbm, mut k_hbm, mut v_hbm) = (
+                alloc::<QRowsHbm>(),
+                alloc::<KvRowsHbm>(),
+                alloc::<KvRowsHbm>(),
+            );
             let mut query =
                 contramap::<QueryRows<Wide>, { Transport::Tdma }, (), _>(device, (&spread, 0));
             for t in 0..last_rows {
@@ -1017,7 +1020,7 @@ fn forward(
             );
             let mut pending = stage_gate_up(device, &this, 0);
             let w_o = restore(device, &factors, entry(Kind::Output), w_o);
-            let mut middle = ResidualHbm::new();
+            let mut middle = alloc::<ResidualHbm>();
             let mut rows =
                 contramap::<OutputRows<Wide>, { Transport::Tdma }, (), _>(device, (&attended, 0));
             for t in 0..last_rows {
@@ -1082,7 +1085,7 @@ fn forward(
             );
 
             // # Gated feed-forward
-            let mut inter = InterHbm::<Wide, PaddedTiles>::new();
+            let mut inter = alloc::<InterHbm<Wide, PaddedTiles>>();
             #[unroll]
             for tile in 0..GATE_TILES - 1 {
                 let following = stage_gate_up(device, &this, tile + 1);
@@ -1207,7 +1210,7 @@ fn forward(
             }
 
             // # Down projection
-            let mut down = DownOut::<Wide, WideTiles>::new();
+            let mut down = alloc::<DownOut<Wide, WideTiles>>();
             ahead = stage_heads(device, &next);
             let gain = contramap::<NormGain<Wide>, { Transport::Tdma }, (), _>(
                 device,
@@ -1259,7 +1262,7 @@ fn forward(
                         device,
                         (&middle, t),
                     );
-                    let mut rows = Act::<Wide>::new();
+                    let mut rows = alloc::<Act<Wide>>();
                     contramap::<_, { Transport::Tdma }, (), _>(
                         device,
                         (
@@ -1294,7 +1297,7 @@ fn forward(
                     device,
                     (&middle, last_rows),
                 );
-                let mut rows = Act::<Wide>::new();
+                let mut rows = alloc::<Act<Wide>>();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
@@ -1345,7 +1348,7 @@ fn layer(stack: &BlockScaled<(Depth<DEPTH>, Dram)>, index: usize) -> BlockScaled
 fn land_factors(device: &mut Device, stack: &BlockScaled<(Depth<DEPTH>, Dram)>) -> Factors {
     const { assert!(Kinds::SIZE * DEPTH == Entry::SIZE) };
     type Held = DmTensor<f32, Chip, m![2], m![256], m![Kinds, { Symbol<Depth<DEPTH>> }, 1 # 8]>;
-    let mut held: Held = DmTensor::new();
+    let mut held: Held = dm();
     let heads = &stack.self_attn.qkv.projection;
     let mut land =
         |kind: Kind, factors: &HbmTensor<f32, Chip, m![{ Symbol<Depth<DEPTH>> }, 1 # 8]>| {
@@ -1424,7 +1427,7 @@ where
             "a block contraction takes one group of eight rows and whole packets of codes"
         );
     }
-    let mut output: DmTensor<bf16, Chip, C, DstS, m![{ Lane }, { Out }]> = DmTensor::new();
+    let mut output: DmTensor<bf16, Chip, C, DstS, m![{ Lane }, { Out }]> = dm();
     let codes = (weight.codes.view()).relabel::<Chip, C, S, m![
         { Passes<Out, Chunk> },
         { Outs<Out, Chunk> },
@@ -1490,7 +1493,7 @@ where
                 >,
             >::then(LaneMode::Interleaved, |x| {
                 x.plain()
-                    .narrow()
+                    .fours()
                     .mul(&scales)
                     .mul1(&factor)
                     .reduce::<
@@ -1499,7 +1502,7 @@ where
                         m![{ m![{ Outs<Out, Chunk> }, { Group }] }, { Lane } / 4],
                         m![{ Lane } % 4],
                     >()
-                    .widen()
+                    .eights()
                     .reduce_slices::<{ ReduceOp::Sum }, _, Outs<Out, Chunk>>()
             }),
             (

@@ -9,9 +9,8 @@
 //!   group takes the modulation of its modality. A padding row is cleared before the projection of
 //!   its heads, so its key scores zero and its value adds nothing.
 
-use furiosa_opt_std::prelude::*;
-
 use crate::tensor::memory::{self, Memory, Transfer};
+use crate::tensor::prelude::*;
 use mapping::*;
 pub use mapping::{
     Chip, EmbeddedTime as EmbeddedTimeHbm, Hidden as HiddenHbm, HiddenLayout, Packed as PackedHbm,

@@ -3,13 +3,12 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::BitReq::{Ignore, One};
-use furiosa_opt_std::prelude::*;
-
 use crate::primitives::hardware::ve::{Dense, Packets, Sink};
+use crate::primitives::order::Lanes as _;
 use crate::primitives::reduce::Along;
+use crate::primitives::tag::{self, Guard};
 use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
-use crate::tensor::scalar::Finite;
+use crate::tensor::{prelude::*, scalar::Finite};
 
 // The 16 values one E4M3 scale covers, apart from the block they belong to.
 axes![Group = 16];
@@ -54,7 +53,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
                     x.bits()
                         .and(i32::MAX)
                         .floats()
-                        .narrow()
+                        .fours()
                         .mul(const { 1.0f32 / f4e2m1::LARGEST })
                         .mul1(global)
                 },
@@ -66,7 +65,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
         let reciprocal: DmTensor<f32, X, C, S, Units> = map(
             &mut *device,
             Map::<DmTensor<f32, _, _, _, _>, Packets<Octets, m![{ Blocks } % 8]>>::on(|x| {
-                x.narrow().mul(restore).rdiv(1.0f32).widen().min(f32::MAX)
+                x.fp(|x| x.mul(restore).rdiv(1.0f32)).min(f32::MAX)
             }),
             scale.view(),
         );
@@ -79,9 +78,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
             device,
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, reciprocal| {
                 x.plain()
-                    .narrow()
-                    .mul(reciprocal)
-                    .widen()
+                    .fp(|x| x.mul(reciprocal))
                     .max(-f4e2m1::LARGEST)
                     .min(f4e2m1::LARGEST)
             }),
@@ -89,8 +86,8 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
         );
         // Adding 1.5 * 2^(22 + k) rounds to the E2M1 spacing 2^(k - 1) of the value's binade,
         // to nearest even; subtracting it again is exact.
-        let below = TagGuard::matches([One, One, Ignore, Ignore]);
-        let within = TagGuard::matches([Ignore, Ignore, One, One]);
+        let below = Guard::both_set(0, 1);
+        let within = Guard::both_set(2, 3);
         let rounded: DmTensor<f32, X, C, S, Grouped> = zip_with(
             device,
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, (below, within)| {
@@ -100,17 +97,15 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
                     Cmp::Less(4.0f32),
                     Cmp::Greater(-4.0f32),
                 ])
-                .narrow()
-                .add(
-                    Branched::imm(below, ROUND[0])
-                        .imm(within, ROUND[1])
-                        .imm(TagGuard::all(), ROUND[2]),
-                )
-                .widen()
+                .fp(|x| {
+                    x.add(
+                        tag::two_imm((below, ROUND[0]), (within, ROUND[1]))
+                            .imm(Guard::all().into(), ROUND[2]),
+                    )
+                })
                 .plus(
-                    Branched::imm(below, -ROUND[0])
-                        .imm(within, -ROUND[1])
-                        .imm(TagGuard::all(), -ROUND[2]),
+                    tag::two_imm((below, -ROUND[0]), (within, -ROUND[1]))
+                        .imm(Guard::all().into(), -ROUND[2]),
                 )
             }),
             (scaled.view(), (below, within)),
@@ -135,8 +130,8 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
     {
         map(
             device,
-            Map::<DmTensor<bf16, X, C, S, Elem>, Packets<Eighths, m![Group % 8]>>::on(|x| {
-                x.narrow().mul(scale).widen()
+            Map::<DmTensor<bf16, X, C, S, Elem>, Packets<Eighths, m![Group % 8]>>::fours(|x| {
+                x.mul(scale)
             }),
             (codes, sink),
         )

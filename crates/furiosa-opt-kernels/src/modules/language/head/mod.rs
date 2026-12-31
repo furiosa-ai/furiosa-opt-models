@@ -1,9 +1,8 @@
 //! Heads that read a body's output: readouts, poolers, argmaxes and classifiers.
 
 use crate::Module;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{memory::Transfer, prelude::*};
 pub use classifier::Classifier;
-use furiosa_opt_std::prelude::*;
 pub use greedy::Greedy;
 pub use pooled::{FeatureHead, Pooler, SelectRow};
 pub use readout::Selected;

@@ -17,8 +17,7 @@ use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::tensor::memory::{Ids, Rows};
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 pub mod decoder;

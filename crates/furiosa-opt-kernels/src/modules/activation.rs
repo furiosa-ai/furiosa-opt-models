@@ -5,9 +5,7 @@ use crate::functional::activation;
 use crate::functional::activation::{swiglu, swiglu::GateUp};
 use crate::functional::normalization::Spread;
 use crate::functional::shape::packed::Timestep;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, live::Live, memory::Transfer, prelude::*, scalar::Float};
 
 /// `silu(gate) * up` of rows packed as their gate features followed by their up features.
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
@@ -30,9 +28,7 @@ pub struct Silu;
 #[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct Tanh;
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for Gelu
-{
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Gelu {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -40,9 +36,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 's
     }
 }
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for NewGelu
-{
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for NewGelu {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -50,9 +44,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 's
     }
 }
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<&HbmTensor<D, Chips, S>> for Silu
-{
+impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Silu {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -60,9 +52,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
     }
 }
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for Tanh
-{
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Tanh {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -100,9 +90,7 @@ impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, I
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Softplus;
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<&HbmTensor<D, Chips, S>> for Softplus
-{
+impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Softplus {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -122,21 +110,13 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
         device: &mut Device,
         input: &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
     ) -> HbmTensor<bf16, Chips, m![R, I]> {
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         Module::forward(&SwiGlu, device, (input, &mut output));
         output
     }
 }
 
-impl<
-    'a,
-    'b,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Elem: M + 'static,
->
+impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
     Module<(
         &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
         &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
@@ -228,7 +208,7 @@ impl<'x, 'r, I: AxisName, R: AxisName, B: AxisName, Chips: M>
         device: &mut Device,
         input: &'r Live<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
     ) -> Self::Output {
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         Module::forward(self, device, (input, &mut output)).with(output)
     }
 }

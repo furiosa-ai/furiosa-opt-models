@@ -14,8 +14,8 @@
 use super::flash::{Duo, Span, SpanStep};
 use super::full::heads::tiles;
 use crate::functional::rotary;
+use crate::tensor::prelude::*;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 axes![Rows = 2048, Head = 64, Channel = 80];
 

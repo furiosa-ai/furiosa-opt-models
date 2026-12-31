@@ -3,10 +3,8 @@
 use super::Linear;
 use crate::Module;
 pub use crate::functional::linear::grouped::{Chunk, Grouped, Layout};
-use crate::tensor::live::Live;
-use crate::tensor::memory::Memory;
+use crate::tensor::{hbm, live::Live, memory::Memory, prelude::*};
 use core::borrow::Borrow;
-use furiosa_opt_std::prelude::*;
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
     Module<&'x HbmTensor<bf16, Chips, m![R, In]>> for Linear<Grouped<In, Out, Chips, X>>
@@ -20,7 +18,7 @@ where
         device: &mut Device,
         input: &'x HbmTensor<bf16, Chips, m![R, In]>,
     ) -> HbmTensor<bf16, Chips, m![R, Out]> {
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         self.forward(device, (input, &mut output));
         output
     }
@@ -41,7 +39,7 @@ where
         device: &mut Device,
         input: &'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
     ) -> Live<HbmTensor<bf16, Chips, m![R, Out]>, R> {
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         self.forward(device, (input, &mut output)).with(output)
     }
 }

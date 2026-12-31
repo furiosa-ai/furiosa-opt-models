@@ -1,7 +1,8 @@
 use super::*;
 use crate::functional::embedding::embedding;
+use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::{Keyed, Transport, ZipWith, contramap, flat_map, zip_with};
-use crate::tensor::cache::Block;
+use crate::tensor::{cache::Block, view};
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     /// Attends each wide row of `items` over its history in `pool` into `attended`, 16 columns a wave
@@ -35,16 +36,16 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         // Wave `wave`'s history, in flight.
         let history = |context: &mut Device, wave: usize| -> Self::WideInDm<Kv, Chips, Time> {
             let tables = &items.tables;
-            let indices = &Table(&tables.entries).row(wave);
+            let indices = Table(&tables.entries).row(wave);
             let read = Read {
                 pool,
-                indices,
+                indices: &*indices,
                 output: PhantomData,
             };
-            let lengths = &Table(&tables.lengths).row(wave);
+            let lengths = Table(&tables.lengths).row(wave);
             let prefix = Prefix {
                 read,
-                lengths,
+                lengths: &*lengths,
                 offset: 0,
                 sparse: PhantomData::<m![Time]>,
             };
@@ -60,10 +61,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     context,
                     (
                         query,
-                        &rows,
-                        queries
-                            .view_mut()
-                            .tile::<m![Waves % 4 / 2], 1, m![1 #{!} 2, Waves % 2, Head]>(pair % 2),
+                        &*rows,
+                        view::tile::<m![Waves % 4 / 2], 1, m![1 #{!} 2, Waves % 2, Head], _>(
+                            queries.view_mut(),
+                            pair % 2,
+                        ),
                     ),
                 );
             };
@@ -78,7 +80,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             Chips,
             m![ORows, KvHeads, Groups, Head],
         >| {
-            // SAFETY: each slice of a group holds its item's rows, so each column's first does.
             let leads: DmTensorView<
                 '_,
                 bf16,
@@ -86,11 +87,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Self::ItemCluster,
                 ColumnSlices<m![1 # 16]>,
                 m![Waves % 2, KvHeads % ({ Local<KvHeads> }), Groups, Head],
-            > = unsafe { rounded.view().reshape() };
+            > = view::relabel(rounded.view());
             let outputs = Table(&items.tables.outputs).pair(pair);
             flat_map::<HbmTensor<_, _, _>, Keyed<m![ORows], m![KvHeads, Groups, Head]>, _>(
                 context,
-                (attended, &outputs, leads),
+                (attended, &*outputs, leads),
             );
         };
         // Wave `wave`'s items' f32 outputs and log-sum-exps kept in their slots, which only a merge
@@ -111,7 +112,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     }),
                     (mass.view(), &top),
                 );
-                // SAFETY: each slice of a group holds its item's, so each column's first does.
+                // Each slice of a group holds its item's, so each column's first does.
                 let (output, lse): (
                     DmTensorView<
                         '_,
@@ -129,18 +130,21 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         ColumnSlices<m![1 # 16]>,
                         m![KvHeads % ({ Local<KvHeads> }), Groups, Lane],
                     >,
-                ) = unsafe { (output.view().reshape(), lse.view().reshape()) };
+                ) = (
+                    view::relabel(output.view()),
+                    view::relabel(view::flatten(lse.view())),
+                );
                 let (to, by) = (
                     Table(&tables.partials).row(wave),
                     Table(&tables.scales).row(wave),
                 );
                 flat_map::<HbmTensor<_, _, _>, Keyed<m![Columns], m![KvHeads, Groups, Head]>, _>(
                     context,
-                    (partials.view_mut(), &to, output),
+                    (partials.view_mut(), &*to, output),
                 );
                 flat_map::<HbmTensor<_, _, _>, Keyed<m![Columns], m![KvHeads, Groups, Lane]>, _>(
                     context,
-                    (scales.view_mut(), &by, lse),
+                    (scales.view_mut(), &*by, lse),
                 );
             }
         };
@@ -182,9 +186,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Switch(Tu::Main) }, (), _>(
                     context,
                     (
-                        limits
-                            .view()
-                            .tile::<m![Waves], 1, m![Waves = 1 # Waves, 1 # 8]>(wave),
+                        view::tile::<m![Waves], 1, m![Waves = 1 # Waves, 1 # 8], _>(
+                            limits.view(),
+                            wave,
+                        ),
                         SwitchConfig::CustomBroadcast { ring_size: 16 },
                     ),
                 );

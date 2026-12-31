@@ -5,13 +5,12 @@ use crate::functional::linear::Groups;
 use crate::functional::linear::stream::{self, Block, Column, Columns, Logits, PassRows};
 use crate::primitives::contramap::ClusterSwap;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::{Along, Down};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
-use crate::tensor::Chip;
 use crate::tensor::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
+use crate::tensor::{Chip, alloc, dm, prelude::*, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Scores of a vocabulary, or what a projection's passes kept of them: [`argmax`](super::argmax()).
 pub trait Argmax {
@@ -123,8 +122,8 @@ impl<'a, Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
     pub(crate) fn new(indices: &'a Columns<Hidden, V, i32, Chips>) -> Self {
         Self {
             indices,
-            maximum: DmTensor::new(),
-            rank: DmTensor::new(),
+            maximum: dm(),
+            rank: dm(),
         }
     }
 
@@ -136,10 +135,8 @@ impl<'a, Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
         at: usize,
     ) {
         let candidates = self;
-        let iota = candidates
-            .indices
-            .view()
-            .tile::<Index<Hidden, V>, 1, Column<Hidden, V>>(at);
+        let iota =
+            view::tile::<Index<Hidden, V>, 1, Column<Hidden, V>, _>(candidates.indices.view(), at);
         // Two lane halves remain in the reduction, of an eight-slot accumulator; the tensor unit
         // commits both summaries to their pass's slots, leaving DMA to the weight stream.
         type Slot<Hidden, V, Rows> =
@@ -157,24 +154,34 @@ impl<'a, Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
             Kept<Chips, f32, Hidden, V, Rows>,
             OverPass<Hidden, V, Rows>,
         >::on(
-            |logit| logit.narrow(),
-            |maximum| maximum.widen(),
+            |logit| logit.fours(),
+            |maximum| maximum.eights(),
         ), (
                 logits.view(),
-                candidates
+                view::tile::<Index<Hidden, V>, 1, Slot<Hidden, V, Rows>, _>(candidates
                     .maximum
-                    .view_mut()
-                    .tile::<Index<Hidden, V>, 1, Slot<Hidden, V, Rows>>(at),
+                    .view_mut(), at),
             ));
-        let maximum = contramap::<VrfTensor<
+        let maximum = contramap::<
+            VrfTensor<
                 f32,
                 Chips,
                 stream::Cluster<V>,
                 stream::Reduced<Hidden, V>,
                 m![{ Groups<Rows> }, { Lanes<Rows> }],
-            >, { Transport::Direct(Tu::Sub) }, OfRows<Rows>, _>(&mut *context, candidates.maximum.view().tile::<Index<Hidden, V>, 1,
+            >,
+            { Transport::Direct(Tu::Sub) },
+            OfRows<Rows>,
+            _,
+        >(
+            &mut *context,
+            view::tile::<
+                Index<Hidden, V>,
+                1,
                 m![1 # ({ Index<Hidden, V> }), { Groups<Rows> }, { Lanes<Rows> }],
-            >(at));
+                _,
+            >(candidates.maximum.view(), at),
+        );
         // The token numbers as floats, the factor of a row's maxima below.
         type OfTokens<Hidden, V> = Packets<m![{ P<Hidden, V> } / 8], m![V % 8]>;
         let numbers = map(
@@ -200,19 +207,18 @@ impl<'a, Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
         >::on(
             |logit| {
                 logit
-                    .narrow()
+                    .fours()
                     .sub(&maximum)
                     .mul(SCALE)
                     .exp()
                     .mul1(&numbers)
             },
-            |rank| rank.widen().to_fixed(31),
+            |rank| rank.eights().to_fixed(31),
         ), (
                 logits.view(),
-                candidates
+                view::tile::<Index<Hidden, V>, 1, Slot<Hidden, V, Rows>, _>(candidates
                     .rank
-                    .view_mut()
-                    .tile::<Index<Hidden, V>, 1, Slot<Hidden, V, Rows>>(at),
+                    .view_mut(), at),
             ));
     }
 }
@@ -282,15 +288,13 @@ impl<V: AxisName, Chip: M> Argmax
         let maximum = reduce(
             &mut *device,
             Reduce::<{ ReduceOp::Max }, Reduced<f32, Chip>, Whole<V>>::on(
-                |logit| logit.narrow(),
+                |logit| logit.fours(),
                 |maximum| maximum.pad(),
             ),
             logits.view(),
         );
         // Every reduced slice holds the same scalar; restore the original slice labels.
-        let maximum: DmTensor<f32, Chip, Cluster, Slices<V>, m![1 # 8]> =
-            // SAFETY: every slice the reduction joined holds the same scalar.
-            unsafe { maximum.reshape() };
+        let maximum: DmTensor<f32, Chip, Cluster, Slices<V>, m![1 # 8]> = view::relabel(maximum);
         let maximum =
             contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
@@ -300,7 +304,7 @@ impl<V: AxisName, Chip: M> Argmax
         let shifted = map(
             &mut *device,
             Map::<Rows<f32, V, Chip>, Order<V>>::on(|logit| {
-                logit.narrow().sub(&maximum).widen().plus(0.0_f32)
+                logit.fp(|logit| logit.sub(&maximum)).plus(0.0_f32)
             }),
             logits.view(),
         );
@@ -323,7 +327,7 @@ impl<V: AxisName, Chip: M> Argmax
         let rank = reduce(
             &mut *device,
             Reduce::<{ ReduceOp::Max }, Reduced<i32, Chip>, Whole<V>>::words(
-                |rank| rank.narrow(),
+                |rank| rank.fours(),
                 |rank| rank.pad(),
             ),
             ranked.view(),
@@ -357,7 +361,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static> Argmax
                 { ReduceOp::Max },
                 Summary<Chips, f32, V, stream::Reduced<Hidden, V>, Rows>,
                 OverSummaries<V, Index<Hidden, V>, Groups<Rows>, Rows>,
-            >::on(|maximum| maximum.narrow(), |maximum| maximum.widen()),
+            >::on(|maximum| maximum.fours(), |maximum| maximum.eights()),
             candidates.maximum.view(),
         );
         let rank = BatchSize::<Rows, Index<Hidden, V>>::rank::<V, stream::Reduced<Hidden, V>, _>(
@@ -365,9 +369,9 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static> Argmax
             (&candidates.rank, &candidates.maximum, &local),
         );
         // The groups' maxima and ranks move to one slice of each cluster.
-        let mut maxima: Gathered<Chips, f32, Hidden, V, Rows> = DmTensor::new();
+        let mut maxima: Gathered<Chips, f32, Hidden, V, Rows> = dm();
         contramap::<_, { Transport::Tdma }, (), _>(context, (local.view(), maxima.view_mut()));
-        let mut ranks: Gathered<Chips, i32, Hidden, V, Rows> = DmTensor::new();
+        let mut ranks: Gathered<Chips, i32, Hidden, V, Rows> = dm();
         contramap::<_, { Transport::Tdma }, (), _>(context, (rank.view(), ranks.view_mut()));
         let maximum = reduce(
             &mut *context,
@@ -375,7 +379,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static> Argmax
                 { ReduceOp::Max },
                 Global<Chips, f32, V, Rows>,
                 OverSummaries<V, Blocks<Hidden, V>, Groups<Rows>, Rows>,
-            >::on(|maximum| maximum.narrow(), |maximum| maximum.widen()),
+            >::on(|maximum| maximum.fours(), |maximum| maximum.eights()),
             maxima.view(),
         );
         let other = contramap::<Global<Chips, f32, V, Rows>, { Transport::Tdma }, ClusterSwap, _>(
@@ -430,20 +434,18 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static> Argmax
             rank.view(),
         );
         if const { Rows::SIZE == 1 } {
-            // SAFETY: both clusters hold the same tokens after the symmetric swap.
             let token: DmTensor<
                 i32,
                 Chips,
                 m![1 # 2],
                 m![1 # 256],
                 m![{ Groups<Rows> }, { Lanes<Rows> }],
-            > = unsafe { token.reshape() };
-            let mut output = Selected::<Rows, Chips>::new();
+            > = view::relabel(token);
+            let mut output = alloc::<Selected<Rows, Chips>>();
             contramap::<_, { Transport::Tdma }, (), _>(context, (token.view(), output.view_mut()));
             output
         } else {
-            // SAFETY: both clusters hold the same tokens after the symmetric swap.
-            unsafe { token.reshape() }
+            view::relabel(token)
         }
     }
 }
@@ -473,14 +475,14 @@ impl<Count: M + 'static, Rows: AxisName> BatchSize<Rows, Count> {
             Map::<
                 Summaries<Chips, f32, V, Count, Slices, Rows>,
                 Packets<m![{ Count }, { Groups<Rows> }], Lanes<Rows>>,
-            >::on(|x| x.narrow().sub(&maximum).widen()),
+            >::fours(|x| x.sub(&maximum)),
             maxima.view(),
         );
         type Tile<Count, Rows> =
             m![{ Count }, 1 # ({ Batches<Rows, Count> }), { Batch<Rows, Count> }, { Lanes<Rows> }];
         type Place<Count, Rows> =
             m![1 #{!} ({ Batches<Rows, Count> }), { Batch<Rows, Count> }, { Lanes<Rows> }];
-        let mut rank: Summary<Chips, i32, V, Slices, Rows> = DmTensor::new();
+        let mut rank: Summary<Chips, i32, V, Slices, Rows> = dm();
         #[unroll]
         for batch in 0..<Batches<Rows, Count> as M>::SIZE {
             let ranks = contramap::<
@@ -496,9 +498,7 @@ impl<Count: M + 'static, Rows: AxisName> BatchSize<Rows, Count> {
                 _,
             >(
                 &mut *context,
-                ranks
-                    .view()
-                    .tile::<Batches<Rows, Count>, 1, Tile<Count, Rows>>(batch),
+                view::tile::<Batches<Rows, Count>, 1, Tile<Count, Rows>, _>(ranks.view(), batch),
             );
             reduce(
                 &mut *context,
@@ -507,15 +507,18 @@ impl<Count: M + 'static, Rows: AxisName> BatchSize<Rows, Count> {
                     DmTensor<i32, Chips, stream::Cluster<V>, Slices, Place<Count, Rows>>,
                     OverSummaries<V, Count, Batch<Rows, Count>, Rows>,
                 >::on(
-                    |difference| difference.bits().add_sat(&ranks).narrow(),
-                    |rank| rank.widen(),
+                    |difference| difference.bits().add_sat(&ranks).fours(),
+                    |rank| rank.eights(),
                 ),
                 (
-                    shifted
-                        .view()
-                        .tile::<Batches<Rows, Count>, 1, Tile<Count, Rows>>(batch),
-                    rank.view_mut()
-                        .tile::<Batches<Rows, Count>, 1, Place<Count, Rows>>(batch),
+                    view::tile::<Batches<Rows, Count>, 1, Tile<Count, Rows>, _>(
+                        shifted.view(),
+                        batch,
+                    ),
+                    view::tile::<Batches<Rows, Count>, 1, Place<Count, Rows>, _>(
+                        rank.view_mut(),
+                        batch,
+                    ),
                 ),
             );
         }
@@ -528,6 +531,7 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::modules::language::Argmax;
+    use furiosa_opt_std::prelude::launch;
 
     axes![Vocabulary = 262144];
 

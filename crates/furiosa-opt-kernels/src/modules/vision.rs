@@ -1,6 +1,6 @@
 //! Patch embeddings and learned-query pooling shared by vision encoders.
 use crate::Module;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 
 /// Projects patches, prepends a prefix, adds position values and normalizes the sequence.
 #[derive(DeviceSend)]

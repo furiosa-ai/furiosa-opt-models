@@ -11,6 +11,7 @@ use furiosa_opt_std::prelude::*;
 use super::Command;
 use super::hardware::engine::{TRF, Transport, VRF};
 use crate::tensor::layout::AxisFactor;
+pub use furiosa_opt_std::prelude::LaneMode;
 pub use packets::Nest;
 
 mod fp8;

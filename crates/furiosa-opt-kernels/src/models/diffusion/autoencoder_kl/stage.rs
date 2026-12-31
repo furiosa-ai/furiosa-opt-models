@@ -2,8 +2,7 @@
 //! change of resolution after them.
 
 use crate::Module;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*};
 
 /// A residual block's branch: first layer, norm, activation, then second layer.
 #[derive(Clone, DeviceSend, Transfer)]

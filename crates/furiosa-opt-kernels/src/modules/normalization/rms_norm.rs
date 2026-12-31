@@ -9,14 +9,10 @@ use crate::functional::normalization::rms_norm::EPSILON;
 use crate::functional::normalization::rms_norm::kernel::{Parts, Wholes};
 use crate::functional::normalization::{Chunk, Epsilon, Spread, rms_norm};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Parameter;
-use crate::tensor::layout::Single;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
+use crate::tensor::scalar::{F32, Readable};
+use crate::tensor::{Parameter, layout::Single, live::Live, memory::Transfer, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Rows divided by sqrt(mean(x²) + epsilon) and multiplied by a gain, with FP32 statistics.
 #[derive(DeviceSend, Transfer)]
@@ -169,7 +165,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
 
 impl<
     'a,
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     Width: AxisName,
     const EPSILON: usize,
     X: M,
@@ -258,7 +254,7 @@ where
 impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, P>
     Module<&HbmTensor<D, Chips, m![R, Width]>> for RmsNorm<Width, F32<EPSILON>, Chips, P>
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     for<'r> (&'r HbmTensor<D, Chips, m![R, Width]>, &'r P, F32<EPSILON>):
         normalization::RmsNorm<Output = HbmTensor<bf16, Chips, m![R, Width]>>,
 {

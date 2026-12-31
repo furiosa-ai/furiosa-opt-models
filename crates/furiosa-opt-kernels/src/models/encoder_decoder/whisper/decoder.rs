@@ -2,7 +2,7 @@
 
 use super::Mask;
 use crate::Module;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 
 /// The decoder over its step's masks: the self attention reads the history mask, the cross
 /// attention the source mask beside this call's memory access.

@@ -13,10 +13,11 @@ pub(super) use super::wide::{Column, ColumnSlices};
 use super::*;
 use crate::functional::attention::table::FIELDS;
 use crate::primitives::Prefix;
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::order::{Looked, Packets, Turned};
+use crate::primitives::tag;
 use crate::primitives::{Contract, Map, Transport, ZipWith, contract, contramap, map, zip_with};
-use crate::tensor::cache::Block;
+use crate::tensor::{Buffer, cache::Block, dm, scalar::Readable};
 use std::{io, iter};
 
 mod attend;
@@ -91,7 +92,7 @@ impl<
     Chips: M + 'static,
 > Slots<KvHeads, Head, Waves, T, J, Chips>
 {
-    pub(super) fn bind(next: &mut impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
+    pub(super) fn bind(next: &mut impl FnMut() -> io::Result<Buffer>) -> io::Result<Self> {
         let mut next = Arrays(next);
         Ok(Self {
             groups: next.tensor()?,
@@ -175,7 +176,7 @@ pub(crate) type Input<'a, KvHeads, Groups, Head, Waves, QRows, ORows, D, H, Chip
 
 /// Cache record scalar selecting whether launches may use the slot domain (8-bit records) or
 /// stay purely packed/wide (BF16 records), and the schedule that fits its fetch rate.
-pub(crate) trait Records: MaterializableScalar + FetchCast<f32> {
+pub(crate) trait Records: Readable {
     type Packing;
     type Slots<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>: DeviceSend;
     type Shape: Copy;
@@ -196,7 +197,7 @@ pub(crate) trait Records: MaterializableScalar + FetchCast<f32> {
     fn reads(packing: &Self::Packing) -> impl Iterator<Item = (&[i32], usize)>;
 
     fn bind<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
-        next: &mut impl FnMut() -> io::Result<HbmBuffer>,
+        next: &mut impl FnMut() -> io::Result<Buffer>,
     ) -> io::Result<Self::Slots<KvHeads, Head, Waves, Chips>>;
 
     fn shape<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
@@ -310,7 +311,7 @@ impl Records for bf16 {
     }
 
     fn bind<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
-        _: &mut impl FnMut() -> io::Result<HbmBuffer>,
+        _: &mut impl FnMut() -> io::Result<Buffer>,
     ) -> io::Result<()> {
         Ok(())
     }
@@ -427,7 +428,7 @@ impl Records for bf16 {
                     Cmp::False,
                     Cmp::False,
                 ])
-                .and(Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32))
+                .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
             }),
             (vals, ()),
         )
@@ -509,7 +510,7 @@ impl Records for f8e4m3 {
     }
 
     fn bind<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
-        next: &mut impl FnMut() -> io::Result<HbmBuffer>,
+        next: &mut impl FnMut() -> io::Result<Buffer>,
     ) -> io::Result<Self::Slots<KvHeads, Head, Waves, Chips>> {
         Slots::bind(next)
     }
@@ -635,7 +636,7 @@ impl Records for f8e4m3 {
             Cluster,
             S,
             m![T / 8, KvHeads % ({ Local<KvHeads> }), Head / 32, T % 8, Head % 32],
-        > = DmTensor::new();
+        > = dm();
         map(
             context,
             Map::<

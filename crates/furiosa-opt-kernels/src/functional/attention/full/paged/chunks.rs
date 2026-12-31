@@ -1,5 +1,3 @@
-use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HbmBuffer;
 use std::marker::{ConstParamTy, PhantomData};
 use std::{fmt, io};
 
@@ -7,9 +5,8 @@ use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, Ti
 use super::{Arrays, Scoring};
 use crate::Error;
 use crate::primitives::contramap::upload;
-use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
-use crate::tensor::scalar::Index;
+use crate::tensor::{Buffer, Chip, prelude::*, scalar::Index, view};
 pub(crate) use append::Causal;
 
 axes![Query = 1024];
@@ -351,8 +348,8 @@ impl<W: AxisName> Plan<W> {
 
 /// The causal masks and the identity slot table every launch's chunks over `W` windows read.
 pub struct Masks<W> {
-    causal: HbmBuffer,
-    slots: HbmBuffer,
+    causal: Buffer,
+    slots: Buffer,
     history: PhantomData<fn() -> W>,
 }
 
@@ -387,7 +384,7 @@ impl<W: AxisName> Masks<W> {
 
 impl<Sequences: AxisName, W: AxisName> Invocation<Sequences, W> {
     /// The chunks whose arrays [`Plan::reads`] lists, as `next` names each in turn, with `masks`.
-    pub fn bind(next: impl FnMut() -> io::Result<HbmBuffer>, masks: &Masks<W>) -> io::Result<Self> {
+    pub fn bind(next: impl FnMut() -> io::Result<Buffer>, masks: &Masks<W>) -> io::Result<Self> {
         let mut next = Arrays(next);
         Ok(Self {
             live: next.tensor()?,
@@ -450,13 +447,9 @@ impl<'a, Sequences: AxisName, W: AxisName> Epoch<'a, Sequences, W> {
         work: &HbmTensor<i32, Chip, m![{ Symbol<Words<Sequences, W>> }]>,
         at: usize,
     ) -> usize {
-        // SAFETY: one word of a table nothing writes.
-        let word: Index = unsafe {
-            work.view()
-                .tile::<m![{ Symbol<Words<Sequences, W>> }], 1,
-                    m![{ Symbol<Words<Sequences, W>> } = 1 # ({ Symbol<Words<Sequences, W>> })]>(at)
-                .alias()
-        };
+        let word = view::alias_tile::<m![{ Symbol<Words<Sequences, W>> }], 1, m![1], m![1], _, _, _>(
+            work, at,
+        );
         word.extent::<Max>()
     }
 }
@@ -518,7 +511,7 @@ impl<W: AxisName> Runs<W> {
     }
 
     /// The whole 128-key panels below the last 512-key block.
-    pub(crate) fn narrow(&self) -> Run {
+    pub(crate) fn single(&self) -> Run {
         self.after(
             const { Field::new(&Chunks::<W>::SHAPE, 8) }.unpack(self.shape),
             const { Field::new(&Chunks::<W>::BEGINS, 3) },
@@ -641,36 +634,21 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         H: FnMut(&mut Device),
     {
         for sequence in 0..live {
-            // SAFETY: each alias reads one immutable metadata element; the host bounds all counts.
-            let (h, start): (Index, Index) = unsafe {
-                (
-                    invocation
-                        .h
-                        .view()
-                        .tile::<m![Sequences], 1, m![Sequences = 1 # Sequences]>(sequence)
-                        .alias(),
-                    invocation
-                        .start
-                        .view()
-                        .tile::<m![Sequences], 1, m![Sequences = 1 # Sequences]>(sequence)
-                        .alias(),
-                )
+            let of = |table| {
+                view::alias_tile::<m![Sequences], 1, m![1], m![1], _, _, _>(table, sequence)
             };
-            // SAFETY: each immutable sequence window contains one complete table allocation.
-            let (table, lanes): (append::Table<W>, HbmTensor<i32, Chip, m![Cache]>) = unsafe {
-                (invocation.tables.view().tile::<m![Sequences], 1,
-                    m![Sequences = 1 # Sequences, { Symbol<Chunks<W>> }, Cache / Block]>(sequence)
-                    .alias(),
-                  invocation.lanes.view().tile::<m![Sequences], 1,
-                    m![Sequences = 1 # Sequences, Cache]>(sequence).alias())
-            };
-            // SAFETY: nothing writes the query.
-            let query = unsafe {
-                query
-                    .view()
-                    .relabel::<Chip, m![All, KvHeads, Groups, Head]>()
-                    .alias()
-            };
+            let (h, start) = (of(&invocation.h), of(&invocation.start));
+            type Entries<W> = m![{ Symbol<Chunks<W>> }, Cache / Block];
+            let table = view::alias_tile::<m![Sequences], 1, Entries<W>, Entries<W>, _, _, _>(
+                &invocation.tables,
+                sequence,
+            );
+            let lanes = view::alias_tile::<m![Sequences], 1, m![Cache], m![Cache], _, _, _>(
+                &invocation.lanes,
+                sequence,
+            );
+
+            let query = view::alias::<m![All, KvHeads, Groups, Head], _, _, _>(query);
             append::Input {
                 attention: self,
                 query: &query,
@@ -774,7 +752,7 @@ mod tests {
                 runs.early(),
                 runs.rest(),
                 runs.half(),
-                runs.narrow(),
+                runs.single(),
                 runs.partial(),
             ];
             chunks.push((records, runs.map(|run| [run.start(), run.count()])));

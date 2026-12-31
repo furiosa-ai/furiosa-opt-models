@@ -1,13 +1,15 @@
 use super::*;
-use crate::primitives::contract::Nest;
-use crate::primitives::order::Packets;
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::contramap::SwitchConfig;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Along;
+use crate::primitives::tag;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
     Contract, Entry, Keyed, Lengths, Map, Reduce, Transport, ZipWith, contract, contramap,
     flat_map, map, reduce, zip_with,
 };
-use crate::tensor::cache::Block;
+use crate::tensor::{cache::Block, view};
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     pub(crate) fn slots<
@@ -58,8 +60,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     (
                         // SAFETY: the host packs each item's entries from blocks of the pool.
                         unsafe { Entry::from_layer(pool) },
-                        &indices,
-                        Lengths::<m![T], _, true>::new(&lengths, 0),
+                        &*indices,
+                        Lengths::<m![T], _, true>::new(&*lengths, 0),
                         dst.view_mut(),
                     ),
                 )
@@ -69,7 +71,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 let grp_queries = Table(&items.queries).row(grp);
                 flat_map::<DmTensor<_, _, _, _, _>, Keyed<m![QRows], m![KvHeads, Groups, Head]>, _>(
                     context,
-                    (query, &grp_queries, dst.view_mut()),
+                    (query, &*grp_queries, dst.view_mut()),
                 );
             };
         let broadcast_q = |context: &mut Device,
@@ -174,7 +176,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     };
                     self.slot_scatter::<J, _, Chips>(
                         context,
-                        (&grp_outputs, &rounded),
+                        (&*grp_outputs, &rounded),
                         attended.view_mut(),
                     );
                 }
@@ -224,7 +226,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     );
                     self.slot_scatter::<J, _, Chips>(
                         context,
-                        (&grp_outputs, &rounded),
+                        (&*grp_outputs, &rounded),
                         attended.view_mut(),
                     );
                 }
@@ -251,7 +253,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     );
                     self.slot_scatter::<J, _, Chips>(
                         context,
-                        (&grp_outputs, &rounded),
+                        (&*grp_outputs, &rounded),
                         attended.view_mut(),
                     );
 
@@ -283,7 +285,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     );
                     self.slot_scatter::<J, _, Chips>(
                         context,
-                        (&grp_outputs, &rounded),
+                        (&*grp_outputs, &rounded),
                         attended.view_mut(),
                     );
                 }
@@ -310,7 +312,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     );
                     self.slot_scatter::<J, _, Chips>(
                         context,
-                        (&grp_outputs, &rounded),
+                        (&*grp_outputs, &rounded),
                         attended.view_mut(),
                     );
                 }
@@ -363,9 +365,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             J,
         >(
             context,
-            in_dm
-                .view()
-                .tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>(0),
+            view::tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head], _>(
+                in_dm.view(),
+                0,
+            ),
             heads.view(),
             self.scale,
         );
@@ -377,9 +380,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         >(
             context,
             (
-                limits
-                    .view()
-                    .tile::<m![Waves], 1, m![Waves = 1 # Waves, J, 1 # 8]>(wave),
+                view::tile::<m![Waves], 1, m![Waves = 1 # Waves, J, 1 # 8], _>(limits.view(), wave),
                 SwitchConfig::CustomBroadcast { ring_size: 16 },
             ),
         );
@@ -412,12 +413,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     Cmp::False,
                     Cmp::False,
                 ])
-                .and(Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32))
+                .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
             }),
             (
-                in_dm
-                    .view()
-                    .tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>(1),
+                view::tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head], _>(
+                    in_dm.view(),
+                    1,
+                ),
                 (),
             ),
         );
@@ -430,9 +432,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             >::untagged(
                 |x| {
                     x.tagged(&present)
-                        .and(Branched::imm(CLEARED, 0.0f32))
-                        .narrow()
-                        .add(Branched::imm(CLEARED, f32::NEG_INFINITY))
+                        .and(tag::imm(CLEARED, 0.0f32))
+                        .fours()
+                        .add(tag::imm(CLEARED, f32::NEG_INFINITY))
                 },
                 |m| m.pad(),
             ),
@@ -457,12 +459,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         let probabilities: Self::SlotsWeights<Chips, T, J> = zip_with(
             context,
             ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, (present, top)| {
-                x.tagged(present)
-                    .and(Branched::imm(CLEARED, 0.0f32))
-                    .narrow()
-                    .sub(Branched::imm(CLEARED, f32::INFINITY).rf(ADMITTED, top))
-                    .exp()
-                    .widen()
+                x.tagged(present).and(tag::imm(CLEARED, 0.0f32)).fp(|x| {
+                    x.sub(tag::imm(CLEARED, f32::INFINITY).rf(ADMITTED.into(), top))
+                        .exp()
+                })
             }),
             (scores.view(), (present, top)),
         );
@@ -483,7 +483,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 { ReduceOp::Sum },
                 Self::SlotsLocal<Chips, J>,
                 Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
-            >::on(|x| x.narrow(), |s| s.pad()),
+            >::on(|x| x.fours(), |s| s.pad()),
             probabilities.view(),
         );
         (weights, local)
@@ -532,7 +532,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         Cmp::False,
                     ])
                     .first()
-                    .sub(Branched::imm(CLEARED, f32::INFINITY).rf(ADMITTED, top))
+                    .sub(tag::imm(CLEARED, f32::INFINITY).rf(ADMITTED.into(), top))
                     .exp()
                     .pad()
                 },
@@ -573,18 +573,15 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             (values.view(), &weights, ()),
         );
         let factor = Self::slot_operand::<J, Chips>(context, scale);
-        // SAFETY: `1 # 8` and `Lane` lay out the same eight cells of each row.
         let (carried, wave_mass, mass): (
             Self::SlotsView<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
             Self::SlotsView<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
             Self::SlotsViewMut<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
-        ) = unsafe {
-            (
-                old.mass.view().reshape(),
-                now.view().reshape(),
-                new.mass.view_mut().reshape(),
-            )
-        };
+        ) = (
+            view::relabel(view::flatten(old.mass.view())),
+            view::relabel(view::flatten(now.view())),
+            view::relabel(new.mass.view_mut()),
+        );
         zip_with(
             context,
             ZipWith::<
@@ -798,7 +795,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         ),
         attended: HbmTensorViewMut<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
     ) {
-        // SAFETY: each token slice of a column holds its slots' rows, so its first does.
         let leads: DmTensorView<
             '_,
             bf16,
@@ -806,7 +802,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             m![Half],
             ColumnSlices<m![1 # 16]>,
             m![J, KvHeads, Groups, Head],
-        > = unsafe { rounded.view().reshape() };
+        > = view::relabel(rounded.view());
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Rows], m![KvHeads, Groups, Head]>, _>(
             context,
             (attended, outputs, leads),

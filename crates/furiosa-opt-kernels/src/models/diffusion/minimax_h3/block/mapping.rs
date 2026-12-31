@@ -4,10 +4,9 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::*;
-
 use crate::models::diffusion::minimax_h3::geometry::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS};
 use crate::primitives::zip_with::Interleave;
+use crate::tensor::prelude::*;
 
 axes![
     ChipAxis = 4,

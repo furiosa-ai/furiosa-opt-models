@@ -6,10 +6,8 @@ use crate::modules::indexing::Gather;
 use crate::modules::language;
 use crate::modules::linear;
 use crate::modules::normalization::Normalize;
-use crate::tensor::layout::Single;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{layout::Single, memory::Transfer, prelude::*};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Shared encoder with the requested retrieval heads.
 pub type Model<B, W, V> =

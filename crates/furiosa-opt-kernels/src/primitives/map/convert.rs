@@ -5,8 +5,7 @@ use furiosa_opt_std::prelude::*;
 use super::Map;
 use crate::primitives::Command;
 use crate::primitives::hardware::ve::{Order, Sink};
-use crate::tensor::layout::Packet as Flit;
-use crate::tensor::scalar::Code;
+use crate::tensor::{layout::Packet as Flit, scalar::Code};
 
 impl<'a, const T: Tu, K, R, In, Out, X, C, S, Source, Elem, O>
     Command<(DmTensorView<'a, In, X, C, S, Source>, K)> for Map<DmTensor<Out, X, C, S, Elem>, O, T>

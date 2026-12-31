@@ -4,8 +4,7 @@ use crate::Module;
 use crate::functional::attention::table;
 use crate::functional::attention::table::{Access, Length, Offsets};
 use crate::functional::embedding::gather::RowStorage;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*};
 use std::borrow::Borrow;
 
 mod blocks;

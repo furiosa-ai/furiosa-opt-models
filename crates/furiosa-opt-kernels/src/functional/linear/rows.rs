@@ -13,7 +13,6 @@
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::*;
 use std::marker::ConstParamTy;
 
 use super::kernel::Tiling;
@@ -21,13 +20,13 @@ use super::panels::Count;
 use super::tiling::RowConfig;
 use super::{Linear, linear};
 use crate::primitives;
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::hardware::ve;
 use crate::primitives::order::{Packets, Turned};
+use crate::primitives::stage;
+use crate::primitives::stage::{StashState, VectorInitTensor};
 use crate::primitives::{Contract, Map, Transport, contramap, map};
-use crate::tensor::Parameter;
-use crate::tensor::layout;
-use crate::tensor::view;
+use crate::tensor::{Parameter, hbm, layout, prelude::*, scalar::Float, view};
 pub(crate) use live::Projection;
 
 pub(crate) mod grouped;
@@ -60,9 +59,10 @@ impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
     ) -> DmTensor<D, X, Cluster<R>, Slices<I, O, R>, E> {
         contramap::<DmTensor<D, X, Cluster<R>, Slices<I, O, R>, E>, { Transport::Tdma }, (), _>(
             device,
-            tensor
-                .view()
-                .tile::<m![O / ({ Np<I, O, R> })], 1, m![O % ({ Np<I, O, R> }) # O, { K }]>(at),
+            view::tile::<m![O / ({ Np<I, O, R> })], 1, m![O % ({ Np<I, O, R> }) # O, { K }], _>(
+                tensor.view(),
+                at,
+            ),
         )
     }
 }
@@ -207,9 +207,10 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Load<I, O, R, Chips>
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.view()
-                    .relabel::<Chips, Blocked<R, I>>()
-                    .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 # ({ Bs<R> }), { B<R> }, I]>(block),
+                view::tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 # ({ Bs<R> }), { B<R> }, I], _>(
+                    view::relabel::<HbmTensorView<_, Chips, Blocked<R, I>>, _>(self.view()),
+                    block,
+                ),
                 in_dm.view_mut(),
             ),
         );
@@ -231,19 +232,22 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Load<I, O, R,
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.view()
-                    .relabel::<Chips, m![
-                        I / ({ Symbol<H> }),
-                        { Bs<R> },
-                        { B<R> },
-                        I % ({ Symbol<H> })
-                    ]>()
-                    .tile::<m![{ Bs<R> }], 1, m![
-                        I / ({ Symbol<H> }),
-                        { Bs<R> } = 1 # ({ Bs<R> }),
-                        { B<R> },
-                        I % ({ Symbol<H> })
-                    ]>(block),
+                view::tile::<
+                    m![{ Bs<R> }],
+                    1,
+                    m![ I / ({ Symbol<H> }), { Bs<R> } = 1 # ({ Bs<R> }), { B<R> }, I % ({ Symbol<H> }) ],
+                    _,
+                >(
+                    view::relabel::<
+                        HbmTensorView<
+                            _,
+                            Chips,
+                            m![ I / ({ Symbol<H> }), { Bs<R> }, { B<R> }, I % ({ Symbol<H> }) ],
+                        >,
+                        _,
+                    >(self.view()),
+                    block,
+                ),
                 in_dm.view_mut(),
             ),
         );
@@ -259,7 +263,7 @@ pub(crate) trait Offset<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     fn pass(&self, device: &mut Device, pass: usize) -> Self::Pass;
 
     /// One block's rows by the pass's weight: every output of the pass for the cluster's rows.
-    fn contract<D: CommitScalar<Lane = f32> + FetchCast<f32>, E: M>(
+    fn contract<D: Float, E: M>(
         device: &mut Device,
         pass: (&Weight<I, O, R, Chips>, &Self::Pass),
         register: &Register<I, O, R, Chips>,
@@ -294,7 +298,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips> for
 
     fn pass(&self, _: &mut Device, _: usize) {}
 
-    fn contract<D: CommitScalar<Lane = f32> + FetchCast<f32>, E: M>(
+    fn contract<D: Float, E: M>(
         device: &mut Device,
         (weight, ()): (&Weight<I, O, R, Chips>, &()),
         register: &Register<I, O, R, Chips>,
@@ -324,21 +328,21 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
             _,
         >(
             device,
-            self.view()
-                .tile::<m![O / ({ Np<I, O, R> })], 1, m![O % ({ Np<I, O, R> }) # O]>(pass),
+            view::tile::<m![O / ({ Np<I, O, R> })], 1, m![O % ({ Np<I, O, R> }) # O], _>(
+                self.view(),
+                pass,
+            ),
         );
         map(
             device,
-            Map::<VrfTensor<f32, _, _, _, _>, Packets<Group<I, O, R>, m![O % 8]>>::on(|x| {
-                x.narrow()
-                    .mul(const { 1.0 / RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 })
-                    .widen()
+            Map::<VrfTensor<f32, _, _, _, _>, Packets<Group<I, O, R>, m![O % 8]>>::fours(|x| {
+                x.mul(const { 1.0 / RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 })
             }),
             in_dm.view(),
         )
     }
 
-    fn contract<D: CommitScalar<Lane = f32> + FetchCast<f32>, E: M>(
+    fn contract<D: Float, E: M>(
         device: &mut Device,
         (weight, offsets): (&Weight<I, O, R, Chips>, &Offsets<I, O, R, Chips>),
         register: &Register<I, O, R, Chips>,
@@ -386,15 +390,19 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
         kept: &Result<D, I, O, R, Chips, Self::Order>,
         (block, pass): (usize, usize),
     ) {
-        let blocked = self.view_mut().relabel::<Chips, Blocked<R, O>>();
-        let tile = blocked
-            .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
-            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                { Bs<R> } = 1 #{!} ({ Bs<R> }),
-                { B<R> },
-                O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
-                O % ({ Np<I, O, R> })
-            ]>(pass);
+        let blocked =
+            view::relabel::<HbmTensorViewMut<_, Chips, Blocked<R, O>>, _>(self.view_mut());
+        let tile = view::tile::<
+            m![O / ({ Np<I, O, R> })],
+            1,
+            m![ { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })), O % ({ Np<I, O, R> }) ],
+            _,
+        >(
+            view::tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O], _>(
+                blocked, block,
+            ),
+            pass,
+        );
         contramap::<_, { Transport::Tdma }, (), _>(device, (kept.view(), tile));
     }
 }
@@ -418,35 +426,34 @@ where
         kept: &Result<D, I, O, R, Chips, Self::Order>,
         (block, pass): (usize, usize),
     ) {
-        let blocked = self.view_mut().relabel::<Chips, m![
-            O / ({ Np<I, O, R> }),
-            O % ({ Np<I, O, R> }) / ({ Symbol<H> }),
-            { Bs<R> },
-            { B<R> },
-            O % ({ Symbol<H> })
-        ]>();
-        let tile = blocked
-            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
-                O % ({ Np<I, O, R> }) / ({ Symbol<H> }),
-                { Bs<R> },
-                { B<R> },
-                O % ({ Symbol<H> })
-            ]>(pass)
-            .tile::<m![{ Bs<R> }], 1, m![
-                O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
-                O % ({ Np<I, O, R> }) / ({ Symbol<H> }),
-                { Bs<R> } = 1 #{!} ({ Bs<R> }),
-                { B<R> },
-                O % ({ Symbol<H> })
-            ]>(block);
+        let blocked = view::relabel::<
+            HbmTensorViewMut<
+                _,
+                Chips,
+                m![ O / ({ Np<I, O, R> }), O % ({ Np<I, O, R> }) / ({ Symbol<H> }), { Bs<R> }, { B<R> }, O % ({ Symbol<H> }) ],
+            >,
+            _,
+        >(self.view_mut());
+        let tile = view::tile::<
+            m![{ Bs<R> }],
+            1,
+            m![ O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })), O % ({ Np<I, O, R> }) / ({ Symbol<H> }), { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Symbol<H> }) ],
+            _,
+        >(
+            view::tile::<
+                m![O / ({ Np<I, O, R> })],
+                1,
+                m![ O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })), O % ({ Np<I, O, R> }) / ({ Symbol<H> }), { Bs<R> }, { B<R> }, O % ({ Symbol<H> }) ],
+                _,
+            >(blocked, pass),
+            block,
+        );
         contramap::<_, { Transport::Tdma }, (), _>(device, (kept.view(), tile));
     }
 }
 
 /// Rows in HBM into rows, block by block; the bias joins each sum before its one rounding.
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, D: CommitScalar<Lane = f32> + FetchCast<f32>>
-    Linear
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, D: Float> Linear
     for (
         &HbmTensor<bf16, Chips, m![R, I]>,
         &HbmTensor<bf16, Chips, m![O, I]>,
@@ -516,7 +523,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Linear
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, weight, bias) = self;
-        let mut output: Self::Output = HbmTensor::new();
+        let mut output: Self::Output = hbm();
         linear(device, (input, weight, bias, &mut output));
         output
     }
@@ -535,7 +542,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, weight, bias) = self;
-        let mut output: Self::Output = HbmTensor::new();
+        let mut output: Self::Output = hbm();
         linear(device, (input, weight, bias, &mut output));
         output
     }
@@ -556,7 +563,7 @@ where
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, weight, bias) = self;
-        let mut output: Self::Output = HbmTensor::new();
+        let mut output: Self::Output = hbm();
         linear(device, (input, weight.tensor(), bias, &mut output));
         output
     }
@@ -619,9 +626,12 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName> Linear
                             Chips,
                             m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })],
                         > = view::relabel(output.view_mut());
-                        let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
-                            { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
-                        ]>(block);
+                        let tile = view::tile::<
+                            m![{ Bs<R> }],
+                            1,
+                            m![ { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> }) ],
+                            _,
+                        >(blocked, block);
                         contramap::<_, { Transport::Tdma }, (), _>(device, (kept.view(), tile));
                     },
                 );
@@ -630,27 +640,27 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName> Linear
             part(device, 1, second);
             part(device, 2, third);
         } else {
-            let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
+            let mut joint: HbmTensor<bf16, Chips, m![R, O]> = hbm();
             linear(&mut *device, (input, weight, bias, &mut joint));
-            let parts = joint.view().relabel::<Chips, m![R, Parts, W]>();
+            let parts = view::relabel::<HbmTensorView<_, Chips, m![R, Parts, W]>, _>(joint.view());
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(0),
+                    view::tile::<m![Parts], 1, m![R, Parts = 1 # 3, W], _>(parts.clone(), 0),
                     first.view_mut(),
                 ),
             );
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(1),
+                    view::tile::<m![Parts], 1, m![R, Parts = 1 # 3, W], _>(parts.clone(), 1),
                     second.view_mut(),
                 ),
             );
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    parts.tile::<m![Parts], 1, m![R, Parts = 1 # 3, W]>(2),
+                    view::tile::<m![Parts], 1, m![R, Parts = 1 # 3, W], _>(parts.clone(), 2),
                     third.view_mut(),
                 ),
             );
@@ -664,7 +674,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
     #[inline(always)]
     fn contract<
         Chips: M,
-        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        D: Float,
         E: M,
         F,
         Reduced: M,

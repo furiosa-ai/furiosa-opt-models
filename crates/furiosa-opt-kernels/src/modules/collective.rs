@@ -7,9 +7,7 @@ use crate::functional::collective::packed::{Hidden, Partial};
 use crate::functional::collective::{ChipMap, Part, Rows};
 use crate::functional::elementwise::add;
 use crate::modules::elementwise::Add;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{live::Live, memory::Transfer, prelude::*};
 use std::marker::PhantomData;
 
 /// Every chip's part on each of `N` chips, the parts in chip order.
@@ -144,20 +142,20 @@ impl<D: Scalar, C: M, S: M, E: M, R> Module<Live<DmTensor<D, m![1], C, S, E>, R>
 impl<D: Scalar, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N>, m![W]>>
     for AllReduce<N>
 where
-    HbmTensor<D, ChipMap<N>, m![W]>:
+    for<'x> &'x HbmTensor<D, ChipMap<N>, m![W]>:
         collective::AllReduce<Output = HbmTensor<D, ChipMap<N>, m![W]>>,
 {
     type Output = HbmTensor<D, ChipMap<N>, m![W]>;
 
     fn forward(&self, device: &mut Device, input: HbmTensor<D, ChipMap<N>, m![W]>) -> Self::Output {
-        collective::all_reduce(device, input)
+        collective::all_reduce(device, &input)
     }
 }
 
 impl<D: Scalar, R: AxisName, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N>, m![R, W]>>
     for AllReduce<N>
 where
-    HbmTensor<D, ChipMap<N>, m![R, W]>:
+    for<'x> &'x HbmTensor<D, ChipMap<N>, m![R, W]>:
         collective::AllReduce<Output = HbmTensor<D, ChipMap<N>, m![R, W]>>,
 {
     type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
@@ -167,7 +165,7 @@ where
         device: &mut Device,
         input: HbmTensor<D, ChipMap<N>, m![R, W]>,
     ) -> Self::Output {
-        collective::all_reduce(device, input)
+        collective::all_reduce(device, &input)
     }
 }
 

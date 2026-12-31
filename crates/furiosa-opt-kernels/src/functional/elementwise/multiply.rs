@@ -4,9 +4,8 @@ use super::{Batch, BatchMut, Extent, Mul, Rows, Slices, Width, Window};
 use crate::functional::normalization::{Chunk, Spread};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::live::Live;
-use crate::tensor::scalar::Repeated;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::scalar::{Float, Repeated};
+use crate::tensor::{hbm, live::Live, prelude::*, view};
 use std::num::NonZeroUsize;
 
 /// The query scale `1 + beta * ln(1 + floor(position / original))` of a token, which grows
@@ -29,7 +28,7 @@ impl Temperature {
 }
 
 /// Elementwise product of two tensors of one shape.
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M> Mul
+impl<D: Float, S: M + 'static, Chips: M> Mul
     for (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -42,7 +41,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M> Mul
 }
 
 /// Every element multiplied by the one factor.
-impl<F: M, Chips: M + 'static, D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static> Mul
+impl<F: M, Chips: M + 'static, D: Float, S: M + 'static> Mul
     for (&HbmTensor<D, Chips, S>, Repeated<&HbmTensor<f32, Chips, F>>)
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -50,14 +49,14 @@ impl<F: M, Chips: M + 'static, D: CommitScalar<Lane = f32> + FetchCast<f32>, S: 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, Repeated(factor)) = self;
-        let mut result = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
+        let mut result = hbm::<D, Chips, m![{ Width<S> }]>();
         for index in 0..S::SIZE / Window::<S>::SIZE {
             let input = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
                 device,
-                input
-                    .view()
-                    .relabel::<Chips, m![{ Width<S> }]>()
-                    .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
+                view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
+                    view::relabel::<HbmTensorView<_, Chips, m![{ Width<S> }]>, _>(input.view()),
+                    index,
+                ),
             );
             let scale = contramap::<
                 DmTensor<f32, Chips, m![1 # 2], Slices<S>, m![1 # 8]>,
@@ -81,13 +80,14 @@ impl<F: M, Chips: M + 'static, D: CommitScalar<Lane = f32> + FetchCast<f32>, S: 
                 device,
                 (
                     output.view(),
-                    result
-                        .view_mut()
-                        .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>>(index),
+                    view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>, _>(
+                        result.view_mut(),
+                        index,
+                    ),
                 ),
             );
         }
-        result.relabel()
+        view::relabel(result)
     }
 }
 

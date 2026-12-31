@@ -3,8 +3,7 @@
 use super::live::{Projection, Slab};
 use super::{B, Load, Nr, Offset, Result, Rows, Store};
 use crate::functional::activation::swiglu::Eights;
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{dm, live::Live, prelude::*};
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Chips, ()> {
     /// Project a SwiGLU pair from a shared input register and store only its rounded product.
@@ -28,8 +27,8 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
             work.with(()),
             output,
             |device, pass| {
-                let gate: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
-                let up: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+                let gate: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = dm();
+                let up: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = dm();
                 (
                     self.weight.slab(device, pass),
                     up_weight.slab(device, pass),

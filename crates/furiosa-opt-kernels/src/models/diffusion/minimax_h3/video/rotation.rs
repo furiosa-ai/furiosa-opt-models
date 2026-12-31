@@ -4,7 +4,7 @@ use super::Chips;
 pub use crate::functional::attention::flash::Span;
 pub use crate::functional::attention::single::{Rotation, Visible};
 use crate::modules::attention;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 use std::fmt;
 
 /// Rotation and visible keys of the 2,048-row tile, separately owned from decoder weights.

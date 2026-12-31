@@ -25,11 +25,9 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::{attention, language, linear, transformer};
-use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::scalar::F32;
+use crate::tensor::{Parameter, prelude::*, scalar::F32};
 use causal::Causal;
-use furiosa_opt_std::prelude::*;
 use sharded::Blocked;
 use std::fmt;
 

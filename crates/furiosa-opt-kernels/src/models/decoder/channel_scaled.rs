@@ -44,15 +44,12 @@ use crate::primitives::{
     Command, Contract, Contramap, Map, Reduce, Transport, ZipWith, contract, contramap, map,
     reduce, zip_with,
 };
-use crate::tensor::Chip;
-use crate::tensor::cache::Layer as Slot;
 use crate::tensor::layout::{FetchWidth, Flat, SizeOf, only_axis};
 use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::tensor::quantization::{Quantization, Scaled, WeightShape};
 use crate::tensor::scalar::{F32, Finite};
-use crate::tensor::view;
+use crate::tensor::{Chip, alloc, cache::Layer as Slot, dm, hbm, prelude::*, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// The least scale of a row, so that a row of zeros divides.
 const LEAST_SCALE: f32 = 1.0 / (f8e4m3::LARGEST * 512.0);
@@ -770,8 +767,8 @@ mod wave {
         #[inline]
         pub(super) fn new() -> Self {
             Self {
-                codes: HbmTensor::new(),
-                scales: HbmTensor::new(),
+                codes: hbm(),
+                scales: hbm(),
             }
         }
     }
@@ -785,8 +782,8 @@ mod wave {
     impl<const C: Config> Staged<C> {
         pub(super) fn unwritten() -> Self {
             Self {
-                rows: RowsDm::<C>::new(),
-                scales: ScalesDm::new(),
+                rows: alloc::<RowsDm<C>>(),
+                scales: alloc::<ScalesDm>(),
             }
         }
     }
@@ -1073,9 +1070,9 @@ pub(in crate::models::decoder) fn forward<
             let w_q = ahead;
 
             // # Query, key and value heads
-            let q_hbm = QRowsHbm::<C>::new();
-            let k_hbm = KvRowsHbm::new();
-            let v_hbm = KvRowsHbm::new();
+            let q_hbm = alloc::<QRowsHbm<C>>();
+            let k_hbm = alloc::<KvRowsHbm>();
+            let v_hbm = alloc::<KvRowsHbm>();
 
             let x = contramap::<HiddenRows<C, R>, { Transport::Tdma }, (), _>(device, (&x_hbm, t));
             let residual =
@@ -1164,7 +1161,7 @@ pub(in crate::models::decoder) fn forward<
                 value: &v_hbm,
             };
             let mut w_o = OWeightDm::<C>::unwritten();
-            let mut attended = QRowsHbm::<C>::new();
+            let mut attended = alloc::<QRowsHbm<C>>();
             PagedAttn::<C>::default().forward(
                 device,
                 (
@@ -1321,9 +1318,9 @@ pub(in crate::models::decoder) fn forward<
             let w_q = ahead;
 
             // # Query, key and value heads
-            let q_hbm = QRowsHbm::<C>::new();
-            let k_hbm = KvRowsHbm::new();
-            let v_hbm = KvRowsHbm::new();
+            let q_hbm = alloc::<QRowsHbm<C>>();
+            let k_hbm = alloc::<KvRowsHbm>();
+            let v_hbm = alloc::<KvRowsHbm>();
 
             let x = contramap::<HiddenRows<C, R>, { Transport::Tdma }, (), _>(device, (&x_hbm, t));
             let residual =
@@ -1411,7 +1408,7 @@ pub(in crate::models::decoder) fn forward<
                 value: &v_hbm,
             };
             let mut w_o = OWeightDm::<C>::unwritten();
-            let mut attended = QRowsHbm::<C>::new();
+            let mut attended = alloc::<QRowsHbm<C>>();
             PagedAttn::<C>::default().forward(
                 device,
                 (
@@ -1568,9 +1565,9 @@ pub(in crate::models::decoder) fn forward<
             let w_q = ahead;
 
             // # Query, key and value heads
-            let q_hbm = QRowsHbm::<C>::new();
-            let k_hbm = KvRowsHbm::new();
-            let v_hbm = KvRowsHbm::new();
+            let q_hbm = alloc::<QRowsHbm<C>>();
+            let k_hbm = alloc::<KvRowsHbm>();
+            let v_hbm = alloc::<KvRowsHbm>();
 
             let x = contramap::<HiddenRows<C, R>, { Transport::Tdma }, (), _>(device, (&x_hbm, t));
             let residual =
@@ -1658,7 +1655,7 @@ pub(in crate::models::decoder) fn forward<
                 value: &v_hbm,
             };
             let mut w_o = OWeightDm::<C>::unwritten();
-            let mut attended = QRowsHbm::<C>::new();
+            let mut attended = alloc::<QRowsHbm<C>>();
             PagedAttn::<C>::default().forward(
                 device,
                 (
@@ -1818,9 +1815,9 @@ pub(in crate::models::decoder) fn forward<
             let (w_q, w_k, w_v) = ahead;
 
             // # Query, key and value heads
-            let q_hbm = QRowsHbm::<C>::new();
-            let k_hbm = KvRowsHbm::new();
-            let v_hbm = KvRowsHbm::new();
+            let q_hbm = alloc::<QRowsHbm<C>>();
+            let k_hbm = alloc::<KvRowsHbm>();
+            let v_hbm = alloc::<KvRowsHbm>();
 
             let x = contramap::<HiddenRows<C>, { Transport::Tdma }, (), _>(device, (&x_hbm, t));
             let residual =
@@ -1992,11 +1989,11 @@ pub(in crate::models::decoder) fn forward<
                 contramap::<StoredScales, { Transport::Switch(Tu::Sub) }, (), _>(device, &scales);
             let codes_hbm = contramap::<InterCodesHbm<C>, { Transport::Tdma }, (), _>(
                 device,
-                (InterCodesHbm::<C>::new(), t, &codes),
+                (alloc::<InterCodesHbm<C>>(), t, &codes),
             );
             let scales_hbm = contramap::<RowScalesHbm, { Transport::Tdma }, (), _>(
                 device,
-                (RowScalesHbm::new(), t, &scales),
+                (alloc::<RowScalesHbm>(), t, &scales),
             );
             let codes =
                 contramap::<DownRows<C>, { Transport::Tdma }, (), _>(device, (&codes_hbm, t));
@@ -2094,12 +2091,12 @@ pub(in crate::models::decoder) fn forward<
         for l in 0..DEPTH {
             // # Query, key and value heads
             let (w_q, w_k, w_v) = ahead;
-            let mut q_hbm = QRowsHbm::<C>::new();
-            let mut k_hbm = KvRowsHbm::new();
-            let mut v_hbm = KvRowsHbm::new();
-            let mut middle = pair::MiddleHbm::<C>::new();
-            let mut codes_hbm = InterCodesHbm::<C>::new();
-            let mut scales_hbm = RowScalesHbm::new();
+            let mut q_hbm = alloc::<QRowsHbm<C>>();
+            let mut k_hbm = alloc::<KvRowsHbm>();
+            let mut v_hbm = alloc::<KvRowsHbm>();
+            let mut middle = alloc::<pair::MiddleHbm<C>>();
+            let mut codes_hbm = alloc::<InterCodesHbm<C>>();
+            let mut scales_hbm = alloc::<RowScalesHbm>();
 
             let gain = contramap::<NormGain<C>, { Transport::Tdma }, (), _>(
                 device,
@@ -2785,7 +2782,7 @@ pub(in crate::models::decoder) fn forward<
 
                 let query = |device: &mut Device, (sums, by): (&QSums<C>, &ByRow), half: usize| {
                     let out = half_of(device, &q_scales, half);
-                    let q = DmTensor::<bf16, _, _, _, m![1, { Row16 }, Head]>::new();
+                    let q = dm::<bf16, _, _, _, m![1, { Row16 }, Head]>();
                     let q: QHalf<C> = descale(device, q, 0, (sums, by, &out)).relabel();
                     normalize_aside::<_, _, EPSILON>(device, q, &q_gain)
                 };
@@ -2794,7 +2791,7 @@ pub(in crate::models::decoder) fn forward<
                               scales: &KvScales| {
                     let out =
                         contramap::<KvByOut, { Transport::Direct(Tu::Sub) }, (), _>(device, scales);
-                    let halves = DmTensor::<bf16, _, _, _, m![1, { Row16 }, Head % 64]>::new();
+                    let halves = dm::<bf16, _, _, _, m![1, { Row16 }, Head % 64]>();
                     let halves: KvHalves = descale(device, halves, 0, (sums, by, &out)).relabel();
                     contramap::<KvWhole, { Transport::Switch(Tu::Sub) }, (), _>(device, &halves)
                 };
@@ -2819,8 +2816,11 @@ pub(in crate::models::decoder) fn forward<
                     let (high_q, high_k) = of(device, high);
                     ((low_q, high_q), (low_k, high_k))
                 };
-                let (mut q_hbm, mut k_hbm, mut v_hbm) =
-                    (QRowsHbm::<C>::new(), KvRowsHbm::new(), KvRowsHbm::new());
+                let (mut q_hbm, mut k_hbm, mut v_hbm) = (
+                    alloc::<QRowsHbm<C>>(),
+                    alloc::<KvRowsHbm>(),
+                    alloc::<KvRowsHbm>(),
+                );
                 let store_query = |device: &mut Device,
                                    mut q_hbm: QRowsHbm<C>,
                                    q: &QHalf<C>,
@@ -2967,7 +2967,7 @@ pub(in crate::models::decoder) fn forward<
                 .forward(device, (&cache, (&q_hbm, &k_hbm, &v_hbm), work, l));
 
             // # Output projection
-            let mut middle = pair::MiddleHbm::<C>::new();
+            let mut middle = alloc::<pair::MiddleHbm<C>>();
             let prepare = |device: &mut Device, t: usize| {
                 let a = contramap::<AttendedRows<C>, { Transport::Tdma }, (), _>(
                     device,
@@ -3131,7 +3131,7 @@ pub(in crate::models::decoder) fn forward<
                                 Dense,
                             >,
                             { Tu::Sub },
-                        >::on(|x| x.abs().narrow(), |largest| largest.pad()),
+                        >::on(|x| x.abs().fours(), |largest| largest.pad()),
                         product.view(),
                     );
                     let max = contramap::<GroupMax<C>, { Transport::Switch(Tu::Sub) }, (), _>(
@@ -3216,7 +3216,7 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let gate = value(
                     device,
-                    InterValues::<C>::new(),
+                    alloc::<InterValues<C>>(),
                     0,
                     (&sums, &by),
                     &gate_scales,
@@ -3234,7 +3234,13 @@ pub(in crate::models::decoder) fn forward<
                     Contract::<InterSums<C>, { Transport::Switch(Tu::Main) }>::new(),
                     (&rows, &up_high),
                 );
-                let up = value(device, InterValues::<C>::new(), 0, (&sums, &by), &up_scales);
+                let up = value(
+                    device,
+                    alloc::<InterValues<C>>(),
+                    0,
+                    (&sums, &by),
+                    &up_scales,
+                );
 
                 let rows = contramap::<RowsTrf<C>, { Transport::Direct(Tu::Main) }, (), _>(
                     device,
@@ -3250,7 +3256,7 @@ pub(in crate::models::decoder) fn forward<
                     (&rows, &gate_low),
                 );
                 let up = value(device, up, 1, (&next, &by), &up_scales);
-                let inter = (PartsHbm::<C>::new(), RowScalesHbm::new());
+                let inter = (alloc::<PartsHbm<C>>(), alloc::<RowScalesHbm>());
                 let inter = store(device, inter, 0, (gate, up));
                 let next = contract(
                     device,
@@ -3259,7 +3265,7 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let gate = value(
                     device,
-                    InterValues::<C>::new(),
+                    alloc::<InterValues<C>>(),
                     0,
                     (&sums, &by_next),
                     &gate_scales,
@@ -3287,7 +3293,7 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let up = value(
                     device,
-                    InterValues::<C>::new(),
+                    alloc::<InterValues<C>>(),
                     0,
                     (&sums, &by_next),
                     &up_scales,
@@ -3369,7 +3375,7 @@ pub(in crate::models::decoder) fn forward<
                 (codes, staged, query)
             } else {
                 // What the last layer leaves is never read.
-                (WaveCodes::new(), staged, QWeightHalf::<C>::new())
+                (WaveCodes::new(), staged, alloc::<QWeightHalf<C>>())
             };
             let down = contract(
                 device,
@@ -3477,7 +3483,7 @@ fn largest<A: AxisName, C: M, S: M, Rows: M, K: M>(
             { ReduceOp::Max },
             DmTensor<f32, Chip, C, S, Rows>,
             Along<A, Packets<m![{ Rows }, { K } / 8], m![{ K } % 8]>, Rows, Dense>,
-        >::on(|x| x.abs().narrow(), |largest| largest.pad()),
+        >::on(|x| x.abs().fours(), |largest| largest.pad()),
         values.view(),
     )
 }
@@ -3579,7 +3585,7 @@ where
                 Turned<m![{ Out } / 4, { RowGroups }, { Lane }], m![{ Out } % 4]>,
             >,
             { Tu::Sub },
-        >::on(|x| x.narrow().mul(outputs).mul1(rows).widen()),
+        >::fours(|x| x.mul(outputs).mul1(rows)),
         (sums, place),
     );
     dst

@@ -8,9 +8,11 @@
 
 use super::*;
 use crate::functional::attention::softmax::merge::LogSumExp;
+use crate::primitives::tag;
 use crate::primitives::{
     Keyed, Lengths, Map, Transport, ZipWith, contramap, flat_map, map, zip_with,
 };
+use crate::tensor::view;
 
 /// A value a flit on slices `Slices`, `T` steps of them.
 type Values<Slices, T, Chips = Chip> = DmTensor<i32, Chips, m![1 # 2], Slices, m![{ T }, 1 # 8]>;
@@ -35,14 +37,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     ) {
         let mut rows =
             |table: &HbmTensor<i32, Chips, m![Decodes, 1 # 8]>| -> Jobs<m![Eight], Chips> {
-                // SAFETY: a tile's eight rows of a table nothing writes once derived.
-                let rows: HbmTensor<i32, Chips, m![Eight, 1 # 8]> = unsafe {
-                    let tile = table
-                        .view()
-                        .tile::<m![Decodes], 8, m![Decodes = 8 # Decodes, 1 # 8]>(8 * tile);
-                    tile.relabel::<Chips, m![Eight # Decodes, 1 # 8]>().alias()
-                };
-                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(context, &rows)
+                let rows = view::alias_tile::<m![Decodes], 8, m![1 # 8], m![Eight, 1 # 8], _, _, _>(
+                    table,
+                    8 * tile,
+                );
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(context, &*rows)
             };
         let jobs = &items.jobs;
         let (firsts, counts, indices) = (rows(&jobs.firsts), rows(&jobs.counts), rows(&jobs.rows));
@@ -144,12 +143,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             context,
             (scales, &parts, Lengths::<m![Input], _>::new(&inputs, 0)),
         );
-        // SAFETY: a stored register's first lane is its value, the rest padding.
         let terms: Self::MergeDm<
             Input,
             m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups, 1 # 8],
             Chips,
-        > = unsafe { terms.reshape() };
+        > = view::relabel(terms);
         let tags: VrfTensor<
             i4,
             Chips,
@@ -175,8 +173,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             context,
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, tags| {
                 x.tagged(tags)
-                    .and(Branched::imm(ADMITTED, 0.0f32))
-                    .plus(Branched::imm(ADMITTED, f32::NEG_INFINITY))
+                    .and(tag::imm(ADMITTED, 0.0f32))
+                    .plus(tag::imm(ADMITTED, f32::NEG_INFINITY))
             }),
             (terms.view(), &tags),
         );

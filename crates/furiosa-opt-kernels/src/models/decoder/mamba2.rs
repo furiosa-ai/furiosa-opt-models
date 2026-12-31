@@ -13,10 +13,8 @@ use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::recurrent::{CausalConvolution, SelectiveScan};
 use crate::modules::{language, recurrent, residual};
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::scalar::{F32, Float, Scalar};
+use crate::tensor::{memory::Transfer, prelude::*};
 use std::marker::PhantomData;
 
 pub type Model<
@@ -195,7 +193,7 @@ pub type State<Intermediate, Kernel, Recurrence, Groups, Heads, Head> = recurren
 
 /// The mixer's axes over rows of 768 features.
 pub mod axis {
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::prelude::*;
 
     axes![
         Intermediate = 1536,
@@ -226,13 +224,8 @@ impl<Lower, Upper> Default for Clamp<Lower, Upper> {
     }
 }
 
-impl<
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    S: M + 'static,
-    Chips: M,
-    const LOWER: usize,
-    const UPPER: usize,
-> Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
+impl<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>
+    Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
 {
     type Output = HbmTensor<D, Chips, S>;
 

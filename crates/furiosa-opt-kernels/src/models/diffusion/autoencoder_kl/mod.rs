@@ -14,13 +14,10 @@ use crate::modules::identity::Identity;
 use crate::modules::linear;
 use crate::modules::{language, residual};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::memory;
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::Scalar;
+use crate::tensor::{
+    hbm, memory, memory::Transfer, prelude::Device, prelude::DeviceSend, prelude::*, scalar::Scalar,
+};
 use crate::{Module, modules};
-use furiosa_opt_std::prelude::Device;
-use furiosa_opt_std::prelude::DeviceSend;
-use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 mod stage;
@@ -533,7 +530,7 @@ impl<C: AxisName, H: AxisName, W: AxisName> Module<&Input<C, H, W>> for Mode {
         let mean = parameters
             .view()
             .tile::<m![{ Symbol<Moments<C>> } / C], 1, m![{ Mean<C> }, H, W]>(0);
-        let mut output = HbmTensor::<f32, m![1], m![{ Symbol<Moments<C>> } % C, H, W]>::new();
+        let mut output = hbm::<f32, m![1], m![{ Symbol<Moments<C>> } % C, H, W]>();
         contramap::<_, { Transport::Tdma }, (), _>(device, (mean, output.view_mut()));
         // Relabel the copied channel half after its original buffer extent is removed.
         // SAFETY: the copied half holds `C` channels in order.
@@ -627,6 +624,7 @@ impl<Channels: AxisName, Groups: AxisName, H: AxisName, W: AxisName> Module<&Ima
 mod tests {
     use super::*;
     use crate::tests::{DEVICE, forward};
+    use furiosa_opt_std::prelude::launch;
 
     axes![Channels = 4, Height = 2, Width = 8];
 

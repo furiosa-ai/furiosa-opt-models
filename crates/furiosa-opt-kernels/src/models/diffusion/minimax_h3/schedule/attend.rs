@@ -11,17 +11,17 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::*;
-
 use super::super::block::mapping::*;
 use super::{SCALE, at, at_mut};
-use crate::primitives::contract::Nest;
-use crate::primitives::contramap::{Columns, Fill};
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::contramap::{Columns, Fill, SwitchConfig};
 use crate::primitives::hardware::ve::{Packets, Routed, Turned};
+use crate::primitives::order::Lanes as _;
 use crate::primitives::reduce::{Along, Slices};
 use crate::primitives::{
     Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
 };
+use crate::tensor::{alloc, prelude::*};
 
 const NEG_LARGE: f32 = -1.0e30;
 
@@ -129,7 +129,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
         >(value.view(), (k % KeySpans::SIZE, self.place(tile).0));
         let span = contramap::<SpanValues<Slots, Copies>, { Transport::Tdma }, (), _>(device, span);
         let span: ValueSquares = span.relabel();
-        let mut staged = Values::new();
+        let mut staged = alloc::<Values>();
         let ones = staged
             .view_mut()
             .tile::<m![Channel], 8, OnesPlace>(Head::SIZE);
@@ -217,7 +217,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
                 device,
                 Contract::<Weights, { Transport::Switch(Tu::Main) }, Scoring>::then(
                     LaneMode::Interleaved,
-                    |score| score.plain().narrow().mul(SCALE).exp().widen(),
+                    |score| score.plain().fp(|x| x.mul(SCALE).exp()),
                 ),
                 ((queries.view(), route), key, ()),
             );
@@ -349,7 +349,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
                     peak: &Peaks|
          -> Scored {
             // Placed before the loads, which would leave no room for it in one piece.
-            let mut weights = Weights::new();
+            let mut weights = alloc::<Weights>();
             // A load waits for all that `Main` was given before it: here the row maximum,
             // not a score.
             let next_key = self.keys(device, next_key);
@@ -376,7 +376,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             let peak = reduce(
                 device,
                 Reduce::<{ ReduceOp::Max }, Peaks, RowPeaks>::on(
-                    |score| score.narrow().mul(SCALE),
+                    |score| score.fours().mul(SCALE),
                     |peak| peak.pad().max(&previous),
                 ),
                 scores.view(),
@@ -417,7 +417,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             let peak = reduce(
                 device,
                 Reduce::<{ ReduceOp::Max }, Peaks, RowPeaks>::on(
-                    |score| score.narrow().mul(SCALE),
+                    |score| score.fours().mul(SCALE),
                     |peak| peak.pad().max(&previous),
                 ),
                 scores.view(),

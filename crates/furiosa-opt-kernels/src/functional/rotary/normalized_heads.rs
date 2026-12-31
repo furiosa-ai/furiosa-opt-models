@@ -1,12 +1,12 @@
 //! RoPE for head panels already present in the norm's SRAM layout.
 
-use super::{CoefficientRows, Half, OutputHalf, Rotate, Rotation, Row};
+use super::{CoefficientRows, Half, OutputHalf, Rotate, Row};
 use crate::functional::normalization;
 use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Unzip;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
+use crate::tensor::{dm, prelude::*, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Normalized heads remain in the norm's feature slices until rotary consumes them.
 pub struct NormalizedHeads<N: AxisName, R: AxisName, H: AxisName, Chips: M>(
@@ -41,12 +41,12 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>
     Rotate<HbmTensor<bf16, Chips, m![R, N, Head]>>
     for (
         &NormalizedHeads<N, R, Head, Chips>,
-        &Rotation<Head, Chips, R>,
+        [&HbmTensor<bf16, Chips, m![R, Head]>; 2],
     )
 {
     #[inline(always)]
     fn execute(self, device: &mut Device) -> HbmTensor<bf16, Chips, m![R, N, Head]> {
-        let (input, rotation) = self;
+        let (input, [low, high]) = self;
         type Groups<R> = m![R / (R / 2)];
         type Lanes<R, N> = m![R % (R / 2), N / ({ Symbol<HeadsPerSlice<N>> }) # 4];
         type Local<N> = m![N % ({ Symbol<HeadsPerSlice<N>> })];
@@ -59,37 +59,39 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>
         type Factors<H> = m![OutputHalf, Half, { HalfWidth<H> }];
         type FactorView<H> = m![OutputHalf, Half = 1 #{!} 2, { HalfWidth<H> }];
         type Rotated<N, H> = m![{ Local<N> }, OutputHalf, { HalfWidth<H> }];
-        let mut values = DmTensor::<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>::new();
+        let mut values = dm::<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>();
         contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            input.0.view().relabel::<
-                    Chips,
-                    normalization::Cluster,
-                    m![{ m![Half, { HalfWidth<Head> } / ({ Symbol<normalization::Chunk<Head>> })] } # 256],
-                    m![N, R, { HalfWidth<Head> } % ({ Symbol<normalization::Chunk<Head>> })],
-                >(),
-            values.view_mut(),
-        ),
-    );
-        let mut factors: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Factors<Head>> =
-            DmTensor::new();
+            device,
+            (
+                view::relabel::<
+                    DmTensorView<
+                        _,
+                        Chips,
+                        normalization::Cluster,
+                        m![{ m![Half, { HalfWidth<Head> } / ({ Symbol<normalization::Chunk<Head>> })] } # 256],
+                        m![N, R, { HalfWidth<Head> } % ({ Symbol<normalization::Chunk<Head>> })],
+                    >,
+                    _,
+                >(input.0.view()),
+                values.view_mut(),
+            ),
+        );
+        let mut factors: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Factors<Head>> = dm();
         let mut land = |device: &mut Device, data: &CoefficientRows<R, Head, Chips>, half| {
-            let data = data
-                .view()
-                .relabel::<Chips, m![R, OutputHalf, { HalfWidth<Head> }]>();
+            let data = view::relabel::<
+                HbmTensorView<_, Chips, m![R, OutputHalf, { HalfWidth<Head> }]>,
+                _,
+            >(data.view());
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     data,
-                    factors
-                        .view_mut()
-                        .tile::<m![Half], 1, FactorView<Head>>(half),
+                    view::tile::<m![Half], 1, FactorView<Head>, _>(factors.view_mut(), half),
                 ),
             );
         };
-        land(device, &rotation.low, 0);
-        land(device, &rotation.high, 1);
+        land(device, low, 0);
+        land(device, high, 1);
         type Order<Outer, H> = Packets<
             m![{ Outer }, Half, { HalfWidth<H> } / 8],
             m![{ HalfWidth<H> } % 8],
@@ -109,7 +111,7 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>
             Map::<
                 DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>,
                 Order<m![{ Local<N> }, OutputHalf], Head>,
-            >::on(|x| x.narrow().mul(&factors).widen()),
+            >::fours(|x| x.mul(&factors)),
             values.view(),
         );
         let output = zip_with(
@@ -117,10 +119,13 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>
             ZipWith::<
                 DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>>,
                 Unzip<Half, m![{ Local<N> }, OutputHalf], m![{ HalfWidth<Head> } / 16], 16>,
-            >::eights(|halves| halves.narrow().zip_add().widen()),
+            >::on(|halves| halves.zip_add()),
             products.view(),
         );
-        let output = output.relabel::<Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>();
+        let output = view::relabel::<
+            DmTensor<_, Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>,
+            _,
+        >(output);
         contramap::<HbmTensor<bf16, Chips, m![R, N, Head]>, { Transport::Tdma }, (), _>(
             device, &output,
         )
@@ -129,13 +134,13 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>
 
 #[cfg(test)]
 mod tests {
+    use super::super::Rotation;
     use super::*;
     use crate::Module;
 
     use crate::functional::normalization::EPSILON;
     use crate::modules::normalization::RmsNorm;
-    use crate::tensor::scalar::F32;
-    use crate::tensor::{Ones, Parameter};
+    use crate::tensor::{Ones, Parameter, scalar::F32};
     use furiosa_opt_std::runtime::launch;
 
     axes![Panel = 128, Heads = 4, Head = 128, Width = 512];
@@ -152,7 +157,7 @@ mod tests {
     ) -> HbmTensor<bf16, Chip, m![Panel, Heads, Head]> {
         let normalized =
             NormalizedHeads::normalize(device, |device, rows| norm.forward(device, rows), input, 0);
-        super::super::rotate(device, (&normalized, rotation))
+        super::super::rotate(device, (&normalized, [&rotation.low, &rotation.high]))
     }
 
     #[tokio::test(flavor = "current_thread")]

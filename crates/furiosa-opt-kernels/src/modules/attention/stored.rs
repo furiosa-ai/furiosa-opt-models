@@ -3,7 +3,7 @@
 
 use super::{Attention, History};
 use crate::Module;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// Projects and stores the source's keys and values once; later calls read them back.
 #[derive(DeviceSend)]

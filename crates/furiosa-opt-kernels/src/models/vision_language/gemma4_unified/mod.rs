@@ -17,12 +17,8 @@ use crate::modules::elementwise::Add;
 use crate::modules::linear::Linear;
 use crate::modules::multimodal::{self, Coordinate};
 use crate::modules::normalization::{LayerNorm, RmsNorm};
-use crate::tensor::Chip;
-use crate::tensor::Weight;
 use crate::tensor::memory::{Dram, Memory, Rows, Transfer};
-use crate::tensor::scalar::F32;
-use crate::tensor::{Ones, Parameter};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, Ones, Parameter, Weight, prelude::*, scalar::F32};
 pub use position::Factorized;
 
 mod position;

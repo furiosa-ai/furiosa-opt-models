@@ -5,9 +5,8 @@ use crate::functional::activation::Swiglu;
 use crate::functional::linear::Linear;
 use crate::functional::linear::panels::{Count, FeatureBlock, FeaturePanels};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::live::Live;
+use crate::tensor::{alloc, live::Live, prelude::*, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Store projected panel rows in contiguous feature blocks of width `Block`.
 pub(crate) type Block<T> = Symbol<RowBlock<T>>;
@@ -25,12 +24,15 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Load
 
     fn stage(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
         const { assert!(RowBlock::<T>::SIZE == T::SIZE) };
-        // SAFETY: a panel is contiguous in memory and holds whole feature chunks.
-        let input: BlockedPanel<I, H, T, C> = unsafe {
-            self.view()
-                .tile::<m![{ N<R, T> }], 1, m![{ N<R, T> } = 1 # ({ N<R, T> }), { FeatureBlock<I, H, T> }]>(panel)
-                .alias()
-        };
+        let input = view::alias_tile::<
+            m![{ N<R, T> }],
+            1,
+            FeatureBlock<I, H, T>,
+            FeatureBlock<I, H, T>,
+            _,
+            _,
+            _,
+        >(self.tensor(), panel);
         <BlockedPanel<I, H, T, C> as Load<I, O, T, C>>::stage(&input, device, 0, landed);
     }
 }
@@ -75,17 +77,18 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Store<bf16, I, O,
     ) {
         type Pass<I, O, T> = Symbol<PassOutputs<I, O, T>>;
         const { assert!(RowBlock::<T>::SIZE == T::SIZE) };
-        let rows = self
-            .0
-            .view_mut()
-            .relabel::<C, m![{ N<R, T> }, { Block<T> }, O]>();
-        let target = rows
-            .tile::<m![{ N<R, T> }], 1, m![{ Write<R, T> }, O]>(panel)
-            .tile::<m![O / ({ Pass<I, O, T> })], 1, m![
-                { Write<R, T> },
-                O / ({ Pass<I, O, T> }) = 1 #{!} (O / ({ Pass<I, O, T> })),
-                O % ({ Pass<I, O, T> })
-            ]>(pass);
+        let rows = view::relabel::<HbmTensorViewMut<_, C, m![{ N<R, T> }, { Block<T> }, O]>, _>(
+            self.0.view_mut(),
+        );
+        let target = view::tile::<
+            m![O / ({ Pass<I, O, T> })],
+            1,
+            m![ { Write<R, T> }, O / ({ Pass<I, O, T> }) = 1 #{!} (O / ({ Pass<I, O, T> })), O % ({ Pass<I, O, T> }) ],
+            _,
+        >(
+            view::tile::<m![{ N<R, T> }], 1, m![{ Write<R, T> }, O], _>(rows, panel),
+            pass,
+        );
         contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), target));
     }
 }
@@ -123,21 +126,28 @@ impl<O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> FeaturePanels<O, 
             assert!(RowBlock::<T>::SIZE == T::SIZE);
             assert!(PassOutputs::<I, O, T>::SIZE.is_multiple_of(H::SIZE));
         }
-        let rows = self.view_mut().relabel::<C, m![
-            { N<R, T> }, O / ({ Pass<I, O, T> }), O % ({ Pass<I, O, T> }) / ({ Symbol<H> }),
-            { Block<T> }, O % ({ Symbol<H> }),
-        ]>();
-        let target = rows
-            .tile::<m![{ N<R, T> }], 1, m![
-                { N<R, T> } = 1 #{!} ({ N<R, T> }),
-                O / ({ Pass<I, O, T> }), O % ({ Pass<I, O, T> }) / ({ Symbol<H> }),
-                { Block<T> }, O % ({ Symbol<H> }),
-            ]>(panel)
-            .tile::<m![O / ({ Pass<I, O, T> })], 1, m![
-                { N<R, T> } = 1 #{!} ({ N<R, T> }),
-                O / ({ Pass<I, O, T> }) = 1 #{!} (O / ({ Pass<I, O, T> })),
-                O % ({ Pass<I, O, T> }) / ({ Symbol<H> }), { Block<T> }, O % ({ Symbol<H> }),
-            ]>(pass);
+        let rows = view::relabel::<
+            HbmTensorViewMut<
+                _,
+                C,
+                m![ { N<R, T> }, O / ({ Pass<I, O, T> }), O % ({ Pass<I, O, T> }) / ({ Symbol<H> }), { Block<T> }, O % ({ Symbol<H> }), ],
+            >,
+            _,
+        >(self.view_mut());
+        let target = view::tile::<
+            m![O / ({ Pass<I, O, T> })],
+            1,
+            m![ { N<R, T> } = 1 #{!} ({ N<R, T> }), O / ({ Pass<I, O, T> }) = 1 #{!} (O / ({ Pass<I, O, T> })), O % ({ Pass<I, O, T> }) / ({ Symbol<H> }), { Block<T> }, O % ({ Symbol<H> }), ],
+            _,
+        >(
+            view::tile::<
+                m![{ N<R, T> }],
+                1,
+                m![ { N<R, T> } = 1 #{!} ({ N<R, T> }), O / ({ Pass<I, O, T> }), O % ({ Pass<I, O, T> }) / ({ Symbol<H> }), { Block<T> }, O % ({ Symbol<H> }), ],
+                _,
+            >(rows, panel),
+            pass,
+        );
         contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), target));
     }
 }
@@ -209,10 +219,8 @@ where
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, weight, bias) = self;
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
-        // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
-        let flat: PromptRows<R, I, C> =
-            unsafe { input.value().view().relabel::<C, m![R, I]>().alias() };
-        let mut output = PromptRows::<R, O, C>::new();
+        let flat = view::alias::<m![R, I], _, _, _>(input.value());
+        let mut output = alloc::<PromptRows<R, O, C>>();
         Projection::<I, O, T, C, ()>::new(weight, bias).prefix::<bf16, _, _, _, _, _>(
             device,
             &Input(&flat, PhantomData::<T>),
@@ -267,7 +275,7 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Line
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, weight, bias) = self;
-        let mut output = PromptRows::<R, O, C>::new();
+        let mut output = alloc::<PromptRows<R, O, C>>();
         Projection::<I, O, T, C, ()>::new(weight, bias).prefix::<bf16, _, _, _, _, _>(
             device,
             input.value(),

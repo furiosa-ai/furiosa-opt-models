@@ -4,8 +4,7 @@ use super::{Blocked, Chunk, Element, Spread};
 use crate::functional::linear::panels::{Count, FeaturePanels};
 use crate::functional::rotary::NormalizedHeads;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{dm, live::Live, prelude::*, view};
 
 /// Projected heads in the feature-block layout read directly by normalization.
 pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
@@ -28,15 +27,18 @@ impl<R: AxisName, T: AxisName, C: M, W: AxisName> FeaturePanels<W, Chunk<W>, R, 
         let mut output = Self::new();
         for panel in 0..work.blocks() {
             let rows = Count::<R, T>::read(input, panel);
-            let rows = contramap::<NormPanel<W, T, C>, { Transport::Tdma }, (), _>(device, &rows);
+            let rows = contramap::<NormPanel<W, T, C>, { Transport::Tdma }, (), _>(device, &*rows);
             let normalized = norm(device, &rows);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     normalized.view(),
-                    output.view_mut().tile::<m![{ N<R, T> }], 1, m![
-                        { N<R, T> } = 1 #{!} ({ N<R, T> }), { Blocked<W, T> },
-                    ]>(panel),
+                    view::tile::<
+                        m![{ N<R, T> }],
+                        1,
+                        m![ { N<R, T> } = 1 #{!} ({ N<R, T> }), { Blocked<W, T> }, ],
+                        _,
+                    >(output.view_mut(), panel),
                 ),
             );
         }
@@ -55,18 +57,21 @@ impl<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>
         norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
         panel: usize,
     ) -> NormalizedHeads<Heads, T, H, C> {
-        let input = self
-        .0
-        .view()
-        .tile::<m![{ N<R, T> }], 1, m![{ N<R, T> } = 1 # ({ N<R, T> }), Heads, { Blocked<H, T> }]>(
-            panel,
-        );
+        let input = view::tile::<
+            m![{ N<R, T> }],
+            1,
+            m![{ N<R, T> } = 1 # ({ N<R, T> }), Heads, { Blocked<H, T> }],
+            _,
+        >(self.0.view(), panel);
         NormalizedHeads::each(device, norm, |device, head| {
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
-                input.clone().tile::<m![Heads], 1, m![
-                    { N<R, T> } = 1 # ({ N<R, T> }), Heads = 1 # Heads, { Blocked<H, T> },
-                ]>(head),
+                view::tile::<
+                    m![Heads],
+                    1,
+                    m![ { N<R, T> } = 1 # ({ N<R, T> }), Heads = 1 # Heads, { Blocked<H, T> }, ],
+                    _,
+                >(input.clone(), head),
             )
         })
     }
@@ -85,9 +90,7 @@ impl<Heads: AxisName, H: AxisName, T: AxisName, C: M> NormalizedHeads<Heads, T, 
         Self::each(device, norm, |device, head| {
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
-                input
-                    .view()
-                    .tile::<m![Heads], 1, m![T, Heads = 1 # Heads, H]>(head),
+                view::tile::<m![Heads], 1, m![T, Heads = 1 # Heads, H], _>(input.view(), head),
             )
         })
     }
@@ -99,7 +102,7 @@ impl<Heads: AxisName, H: AxisName, T: AxisName, C: M> NormalizedHeads<Heads, T, 
         mut norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
         mut read: impl FnMut(&mut Device, usize) -> NormPanel<H, T, C>,
     ) -> Self {
-        let mut output = DmTensor::new();
+        let mut output = dm();
         for at in 0..Heads::SIZE {
             let rows = read(device, at);
             let normalized = norm(device, &rows);
@@ -107,9 +110,10 @@ impl<Heads: AxisName, H: AxisName, T: AxisName, C: M> NormalizedHeads<Heads, T, 
                 device,
                 (
                     normalized.view(),
-                    output
-                        .view_mut()
-                        .tile::<m![Heads], 1, m![Heads = 1 #{!} Heads, { Element<H, T> }]>(at),
+                    view::tile::<m![Heads], 1, m![Heads = 1 #{!} Heads, { Element<H, T> }], _>(
+                        output.view_mut(),
+                        at,
+                    ),
                 ),
             );
         }
@@ -126,8 +130,7 @@ mod tests {
     use crate::functional::normalization::EPSILON;
     use crate::modules::normalization::RmsNorm;
     use crate::modules::shape::Reshape;
-    use crate::tensor::scalar::F32;
-    use crate::tensor::{Ones, Parameter};
+    use crate::tensor::{Ones, Parameter, scalar::F32};
     use furiosa_opt_std::runtime::launch;
 
     axes![

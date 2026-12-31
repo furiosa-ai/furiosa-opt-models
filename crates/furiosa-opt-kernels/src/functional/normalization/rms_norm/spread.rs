@@ -3,13 +3,12 @@
 use super::super::{Lines, Operand, Tile, TilePart, TileParts, TileRows};
 use crate::functional::normalization::RmsNorm;
 use crate::functional::normalization::rms_norm;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
-use crate::tensor::Parameter;
-use crate::tensor::scalar::F32;
+use crate::tensor::scalar::{F32, Readable};
+use crate::tensor::{Parameter, dm, hbm, prelude::*, view};
 use core::borrow::Borrow;
-use furiosa_opt_std::prelude::*;
 
 /// The FP32 vectors of the features the scaling pass keeps in its registers: the weight.
 const VECTORS: usize = 1;
@@ -26,7 +25,7 @@ impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M> RmsNorm
         F32<EPSILON>,
     )
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
 {
     type Output = HbmTensor<bf16, Chips, m![R, Width]>;
 
@@ -44,17 +43,35 @@ where
         let stage = |device: &mut Device,
                      at: usize,
                      tile: &mut Tile<D, R, Width, VECTORS, Chips>| {
-            contramap::<_, { Transport::Tdma }, (), _>(device, (input
-                .view()
-                .tile::<m![R / ({ T<Width> })], 1, m![R / ({ T<Width> }) = 1 # (R / ({ T<Width> })), R % ({ T<Width> }), Width]>(at), tile.view_mut()));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    view::tile::<
+                        m![R / ({ T<Width> })],
+                        1,
+                        m![R / ({ T<Width> }) = 1 # (R / ({ T<Width> })), R % ({ T<Width> }), Width],
+                        _,
+                    >(input.view(), at),
+                    tile.view_mut(),
+                ),
+            );
         };
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         let mut store = |device: &mut Device,
                          tile: &Tile<bf16, R, Width, VECTORS, Chips>,
                          at: usize| {
-            contramap::<_, { Transport::Tdma }, (), _>(device, (tile.view(), output
-                    .view_mut()
-                    .tile::<m![R / ({ T<Width> })], 1, m![R / ({ T<Width> }) = 1 #{!} (R / ({ T<Width> })), R % ({ T<Width> }), Width]>(at)));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    tile.view(),
+                    view::tile::<
+                        m![R / ({ T<Width> })],
+                        1,
+                        m![R / ({ T<Width> }) = 1 #{!} (R / ({ T<Width> })), R % ({ T<Width> }), Width],
+                        _,
+                    >(output.view_mut(), at),
+                ),
+            );
         };
         let weight = contramap::<Tile<bf16, R, Width, VECTORS, Chips>, { Transport::Tdma }, (), _>(
             device,
@@ -87,7 +104,7 @@ where
                         Mean<R, Width, Chips>,
                         Along<Width, Eights<Width>, m![1], m![1 # 8], true>,
                     >::on(
-                        |x| x.narrow().square(),
+                        |x| x.fours().square(),
                         |sum| {
                             sum.div(const { Width::SIZE as f32 }).pad().plus(
                                 const { F32::<EPSILON>::share(TileParts::<Width, VECTORS>::SIZE) },
@@ -96,7 +113,7 @@ where
                     ),
                     rows.view(),
                 );
-                let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> = mean.relabel();
+                let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> = view::relabel(mean);
                 let inverse = map(
                     &mut *device,
                     Map::<
@@ -108,8 +125,8 @@ where
                 );
                 map(
                     device,
-                    Map::<Tile<bf16, R, Width, VECTORS, Chips>, Eights<Width>>::on(|x| {
-                        x.narrow().mul(&inverse).mul1(&weight).widen()
+                    Map::<Tile<bf16, R, Width, VECTORS, Chips>, Eights<Width>>::fours(|x| {
+                        x.mul(&inverse).mul1(&weight)
                     }),
                     (rows.view(), normalized.view_mut()),
                 );
@@ -117,11 +134,11 @@ where
         let (mut first, mut second): (
             Tile<D, R, Width, VECTORS, Chips>,
             Tile<D, R, Width, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         let (mut kept, mut held): (
             Tile<bf16, R, Width, VECTORS, Chips>,
             Tile<bf16, R, Width, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         stage(&mut *device, 0, &mut first);
         if const { R::SIZE / TileRows::<Width, VECTORS>::SIZE > 1 } {
             stage(&mut *device, 1, &mut second);
@@ -151,7 +168,7 @@ impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T> RmsNorm
         F32<EPSILON>,
     )
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
 {
     type Output = HbmTensor<bf16, Chips, m![R, Width]>;

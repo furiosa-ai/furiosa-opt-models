@@ -30,24 +30,22 @@ use crate::functional::rotary::Rotation;
 use crate::models::decoder::Input;
 use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;
-use crate::modules::elementwise::Scale;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Backbone, Normalized, Readout};
 use crate::modules::linear::Linear;
 use crate::modules::normalization::RmsNorm;
 use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Lanes as _;
 use crate::primitives::reduce::Along;
+use crate::primitives::stage::Stash;
 use crate::primitives::zip_with::{Interleave, Unzip};
 use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
-use crate::tensor::Chip;
-use crate::tensor::Weight;
 use crate::tensor::cache::{Blocks, KeyValue};
 use crate::tensor::layout::{Eight, Sixteen};
 use crate::tensor::live::{self, Live};
-use crate::tensor::scalar::F32;
+use crate::tensor::{Chip, Weight, alloc, dm, prelude::*, scalar::F32};
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// A launch's rows of `Width` features in DM, a slice a part of the features.
 type Spread<Width> = normalization::Spread<Width, Batch>;
@@ -131,27 +129,13 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<Gemm
             #[unroll]
             for offset in 0..RUN {
                 let at = period * RUN + offset;
-                hidden = sliding_layer(
-                    device,
-                    live,
-                    &sliding_layers[at],
-                    hidden,
-                    &own,
-                    &mut sliding[at],
-                );
+                hidden = sliding_layers[at].run(device, live, hidden, &own, &mut sliding[at]);
             }
-            hidden = full_layer(
-                device,
-                live,
-                &full_layers[period],
-                hidden,
-                &global,
-                &mut full[period],
-            );
+            hidden = full_layers[period].run(device, live, hidden, &global, &mut full[period]);
         }
         let normed = normed(device, live, norm, &hidden);
         let head = head.stage(&mut *device);
-        let mut tokens = Tokens::new();
+        let mut tokens = alloc::<Tokens>();
         for tile in 0..live.count::<HeadRows>() {
             let rows = contramap::<
                 normalization::Spread<Hidden, HeadRows>,
@@ -190,6 +174,40 @@ struct Context<'i, P: AxisName, Rotated: AxisName, Windows: AxisName> {
     history: History<'i, Batch, P, Windows>,
 }
 
+impl<P: AxisName, Rotated: AxisName, Windows: AxisName> Context<'_, P, Rotated, Windows> {
+    /// Every live row's key and value in its slot of the cache.
+    #[inline]
+    fn store<KvHeads: AxisName, Head: AxisName>(
+        &self,
+        device: &mut Device,
+        live: Live<(), Batch>,
+        cache: &mut Blocks<KvHeads, Head>,
+        (keys, values): (&Stored<KvHeads, Head>, &Stored<KvHeads, Head>),
+    ) {
+        let mut tokens: DmTensor<
+            bf16,
+            Chip,
+            m![1 # 2],
+            m![KvHeads, 1 # (256 / KvHeads)],
+            m![Batch, KeyValue, Head],
+        > = dm();
+        let mut land = |device: &mut Device, rows: &Stored<KvHeads, Head>, part: usize| {
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    rows.view(),
+                    tokens
+                        .view_mut()
+                        .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(part),
+                ),
+            );
+        };
+        land(device, keys, 0);
+        land(device, values, 1);
+        Scatter.forward(device, (cache, (self.slots, live), &tokens));
+    }
+}
+
 type Chunk<W> = Symbol<normalization::Chunk<W>>;
 
 /// The outputs of a slice whose FP32 values for eight rows fit the registers.
@@ -208,11 +226,190 @@ impl AxisName for Held {
     };
 }
 
+impl Held {
+    /// The tanh approximation of GELU, `x / 2 * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))`: the
+    /// polynomial and its tanh in one pass, whose stash holds `x`. Eight rows a pass, whose registers
+    /// hold a part of their outputs.
+    #[inline]
+    fn gelu(device: &mut Device, live: Live<(), Batch>, rows: &Factor) -> Factor {
+        const SLOPE: f32 = 0.797_884_6;
+        type Parts = m![{ Outputs } / Held];
+        type Own = m![Intermediate % Held];
+        type Values = m![Batch % 8, Intermediate % Held];
+        type Place = m![
+            Batch / 8 = 1 #{!} (Batch / 8),
+            Batch % 8,
+            { Parts } = 1 #{!} ({ Parts }),
+            { Own }
+        ];
+        let mut activated = alloc::<Factor>();
+        for at in 0..live.count::<Eight>() {
+            #[unroll]
+            for part in 0..<Parts as M>::SIZE {
+                let x = rows
+                .view()
+                .tile::<m![Batch / 8], 1, m![Batch / 8 = 1 # (Batch / 8), Batch % 8, { Outputs }]>(
+                    at,
+                )
+                .tile::<Parts, 1, m![
+                    Batch / 8 = 1 # (Batch / 8), Batch % 8, { Parts } = 1 # ({ Parts }), { Own }
+                ]>(part);
+                let held = contramap::<
+                    VrfTensor<f32, Chip, FactorCluster, FactorSlices, Values>,
+                    { Transport::Direct(Tu::Sub) },
+                    (),
+                    _,
+                >(device, x.clone());
+                let tanh = map(
+                    &mut *device,
+                    Map::<DmTensor<f32, Chip, FactorCluster, FactorSlices, Values>>::on(|x| {
+                        x.stash()
+                            .mul(Stash)
+                            .mul_add(const { 0.044_715 * SLOPE }, SLOPE)
+                            .mul1(&held)
+                            .tanh()
+                    }),
+                    x,
+                );
+                map(
+                    &mut *device,
+                    Map::<
+                        DmTensor<bf16, Chip, FactorCluster, FactorSlices, Place>,
+                        Packets<m![Batch % 8, { Own } / 8], m![{ Own } % 8]>,
+                    >::fours(|tanh| tanh.add(1.0_f32).mul(&held).mul1(0.5_f32)),
+                    (
+                        tanh.view(),
+                        activated
+                            .view_mut()
+                            .tile::<m![Batch / 8], 1, m![
+                                Batch / 8 = 1 #{!} (Batch / 8), Batch % 8, { Outputs }
+                            ]>(at)
+                            .tile::<Parts, 1, Place>(part),
+                    ),
+                );
+            }
+        }
+        activated
+    }
+}
+
 /// The outputs of the gate and of its factor.
 type Factor = Projected<Hidden, Intermediate, Batch>;
 type FactorCluster = coded::Clusters<Intermediate>;
 type FactorSlices = coded::Reduced<Hidden, Intermediate>;
 type Outputs = m![Intermediate % ({ Symbol<coded::Owned<Hidden, Intermediate>> })];
+
+impl SlidingLayer {
+    /// A sliding layer, whose keys and values have a projection each.
+    #[inline]
+    fn run(
+        &self,
+        device: &mut Device,
+        live: Live<(), Batch>,
+        hidden: Spread<Hidden>,
+        context: &Context<'_, SlidingPass, sliding::Head, sliding::Windows>,
+        cache: &mut Blocks<sliding::Heads, sliding::Head>,
+    ) -> Spread<Hidden> {
+        let Projection {
+            q_proj: query,
+            k_proj: key,
+            v_proj: value,
+        } = &self.layer.self_attn.qkv.projection;
+        let (Together(q), Together(k), Together(v)) = (
+            &query.heads.projection,
+            &key.heads.projection,
+            &value.heads.projection,
+        );
+        let first = dense::Contraction::land(device, &q.weight.tensor);
+        let rows = normed(device, live, &self.layer.input_layernorm, &hidden);
+        let staged = stage(device, live, &rows);
+        let second = dense::Contraction::land(device, &k.weight.tensor);
+        let queries = through(device, live, (q, first), &staged);
+        let staged = staged.share();
+        let third = dense::Contraction::land(device, &v.weight.tensor);
+        let keys = through(device, live, (k, second), &staged);
+        let staged = staged.share();
+        let values = through(device, live, (v, third), &staged);
+        let (mut asked, mut kept) = (
+            alloc::<Stored<_, _>>(),
+            (alloc::<Stored<_, _>>(), alloc::<Stored<_, _>>()),
+        );
+        for wave in 0..live.count::<Sixteen>() {
+            let heads = whole(device, &queries, wave);
+            let heads = normalize(device, &heads, &query.norm);
+            let heads = turn(device, heads, &context.turns, wave);
+            place::<Queries, _>(device, &heads, &mut asked, wave);
+            let heads = whole(device, &keys, wave);
+            let heads = normalize(device, &heads, &key.norm);
+            let heads = turn(device, heads, &context.turns, wave);
+            place::<sliding::Heads, _>(device, &heads, &mut kept.0, wave);
+            let heads = whole(device, &values, wave);
+            let heads = normalize_unit(device, &heads);
+            place::<sliding::Heads, _>(device, &heads, &mut kept.1, wave);
+        }
+        attend_and_feed::<_, _, _, _, _, sliding::Groups, _, _, _, _>(
+            device,
+            live,
+            self,
+            hidden,
+            (asked, kept),
+            context,
+            cache,
+        )
+    }
+}
+
+impl FullLayer {
+    /// A full layer, whose keys and values are the rows of one projection.
+    #[inline]
+    fn run(
+        &self,
+        device: &mut Device,
+        live: Live<(), Batch>,
+        hidden: Spread<Hidden>,
+        context: &Context<'_, FullPass, full::Rotated, full::Windows>,
+        cache: &mut Blocks<full::Heads, full::Head>,
+    ) -> Spread<Hidden> {
+        let Projection {
+            q_proj: query,
+            k_proj: key,
+            v_proj: ByKey(_),
+        } = &self.layer.self_attn.qkv.projection;
+        let (Together(q), Together(k)) = (&query.heads.projection, &key.heads.projection);
+        let first = dense::Contraction::land(device, &q.weight.tensor);
+        let rows = normed(device, live, &self.layer.input_layernorm, &hidden);
+        let staged = stage(device, live, &rows);
+        let second = dense::Contraction::land(device, &k.weight.tensor);
+        let queries = through(device, live, (q, first), &staged);
+        let staged = staged.share();
+        let keys = through(device, live, (k, second), &staged);
+        let (mut asked, mut kept) = (
+            alloc::<Stored<_, _>>(),
+            (alloc::<Stored<_, _>>(), alloc::<Stored<_, _>>()),
+        );
+        for wave in 0..live.count::<Sixteen>() {
+            let heads = whole(device, &queries, wave);
+            let heads = normalize(device, &heads, &query.norm);
+            let heads = turn(device, heads, &context.turns, wave);
+            place::<Queries, _>(device, &heads, &mut asked, wave);
+            let heads = whole(device, &keys, wave);
+            let turned = normalize(device, &heads, &key.norm);
+            let turned = turn(device, turned, &context.turns, wave);
+            place::<full::Heads, _>(device, &turned, &mut kept.0, wave);
+            let heads = normalize_unit(device, &heads);
+            place::<full::Heads, _>(device, &heads, &mut kept.1, wave);
+        }
+        attend_and_feed::<_, _, _, _, _, full::Groups, _, _, _, _>(
+            device,
+            live,
+            self,
+            hidden,
+            (asked, kept),
+            context,
+            cache,
+        )
+    }
+}
 
 fn history<'i, P: AxisName, Windows: AxisName>(
     reads: &'i Reads<Windows, Batch>,
@@ -224,108 +421,6 @@ fn history<'i, P: AxisName, Windows: AxisName>(
         bias: &reads.bias,
         longest,
     }
-}
-
-/// A sliding layer, whose keys and values have a projection each.
-#[inline]
-fn sliding_layer(
-    device: &mut Device,
-    live: Live<(), Batch>,
-    layer: &SlidingLayer,
-    hidden: Spread<Hidden>,
-    context: &Context<'_, SlidingPass, sliding::Head, sliding::Windows>,
-    cache: &mut Blocks<sliding::Heads, sliding::Head>,
-) -> Spread<Hidden> {
-    let Projection {
-        q_proj: query,
-        k_proj: key,
-        v_proj: value,
-    } = &layer.layer.self_attn.qkv.projection;
-    let (Together(q), Together(k), Together(v)) = (
-        &query.heads.projection,
-        &key.heads.projection,
-        &value.heads.projection,
-    );
-    let first = dense::Contraction::land(device, &q.weight.tensor);
-    let rows = normed(device, live, &layer.layer.input_layernorm, &hidden);
-    let staged = stage(device, live, &rows);
-    let second = dense::Contraction::land(device, &k.weight.tensor);
-    let queries = through(device, live, (q, first), &staged);
-    let staged = staged.share();
-    let third = dense::Contraction::land(device, &v.weight.tensor);
-    let keys = through(device, live, (k, second), &staged);
-    let staged = staged.share();
-    let values = through(device, live, (v, third), &staged);
-    let (mut asked, mut kept) = (Stored::new(), (Stored::new(), Stored::new()));
-    for wave in 0..live.count::<Sixteen>() {
-        let heads = whole(device, &queries, wave);
-        let heads = normalize(device, &heads, &query.norm);
-        let heads = turn(device, heads, &context.turns, wave);
-        place::<Queries, _>(device, &heads, &mut asked, wave);
-        let heads = whole(device, &keys, wave);
-        let heads = normalize(device, &heads, &key.norm);
-        let heads = turn(device, heads, &context.turns, wave);
-        place::<sliding::Heads, _>(device, &heads, &mut kept.0, wave);
-        let heads = whole(device, &values, wave);
-        let heads = normalize_unit(device, &heads);
-        place::<sliding::Heads, _>(device, &heads, &mut kept.1, wave);
-    }
-    attend_and_feed::<_, _, _, _, _, sliding::Groups, _, _, _, _>(
-        device,
-        live,
-        layer,
-        hidden,
-        (asked, kept),
-        context,
-        cache,
-    )
-}
-
-/// A full layer, whose keys and values are the rows of one projection.
-#[inline]
-fn full_layer(
-    device: &mut Device,
-    live: Live<(), Batch>,
-    layer: &FullLayer,
-    hidden: Spread<Hidden>,
-    context: &Context<'_, FullPass, full::Rotated, full::Windows>,
-    cache: &mut Blocks<full::Heads, full::Head>,
-) -> Spread<Hidden> {
-    let Projection {
-        q_proj: query,
-        k_proj: key,
-        v_proj: ByKey(_),
-    } = &layer.layer.self_attn.qkv.projection;
-    let (Together(q), Together(k)) = (&query.heads.projection, &key.heads.projection);
-    let first = dense::Contraction::land(device, &q.weight.tensor);
-    let rows = normed(device, live, &layer.layer.input_layernorm, &hidden);
-    let staged = stage(device, live, &rows);
-    let second = dense::Contraction::land(device, &k.weight.tensor);
-    let queries = through(device, live, (q, first), &staged);
-    let staged = staged.share();
-    let keys = through(device, live, (k, second), &staged);
-    let (mut asked, mut kept) = (Stored::new(), (Stored::new(), Stored::new()));
-    for wave in 0..live.count::<Sixteen>() {
-        let heads = whole(device, &queries, wave);
-        let heads = normalize(device, &heads, &query.norm);
-        let heads = turn(device, heads, &context.turns, wave);
-        place::<Queries, _>(device, &heads, &mut asked, wave);
-        let heads = whole(device, &keys, wave);
-        let turned = normalize(device, &heads, &key.norm);
-        let turned = turn(device, turned, &context.turns, wave);
-        place::<full::Heads, _>(device, &turned, &mut kept.0, wave);
-        let heads = normalize_unit(device, &heads);
-        place::<full::Heads, _>(device, &heads, &mut kept.1, wave);
-    }
-    attend_and_feed::<_, _, _, _, _, full::Groups, _, _, _, _>(
-        device,
-        live,
-        layer,
-        hidden,
-        (asked, kept),
-        context,
-        cache,
-    )
 }
 
 /// The rows of a layer from its heads on: every live row's key and value stored before any row
@@ -361,7 +456,7 @@ where
     };
     let Together(output) = &layer.self_attn.o_proj;
     let landed = dense::Contraction::land(device, &output.weight.tensor);
-    write(device, live, cache, context.slots, (&keys, &values));
+    context.store(device, live, cache, (&keys, &values));
     let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> = queries.relabel();
     let attended = scaled_dot_product_attention(
         device,
@@ -376,7 +471,14 @@ where
     let branch = unstage::<Width, Hidden>(device, live, &branch);
     let rows = spread(device, live, &branch);
     let branch = layer.post_attention_layernorm.forward(&mut *device, &rows);
-    let hidden = add(device, &hidden, &branch);
+    // Both are streamed: 64 rows of a slice's features fill its registers.
+    let hidden: Spread<Hidden> = zip_with(
+        device,
+        ZipWith::<Spread<Hidden>, Interleave<m![Batch], m![Hidden % ({ Chunk<Hidden> }) / 8]>>::on(
+            |pair| pair.zip_add(),
+        ),
+        (hidden.view(), branch.view()),
+    );
 
     let Together(gate) = &layer.mlp.gate_proj;
     let Together(up) = &layer.mlp.up_proj;
@@ -388,9 +490,28 @@ where
     let staged = coded::Part::stage(device, live, &rows);
     let gated = gate.project(device, live, first, &staged);
     let second = up.land(device);
-    let gated = gelu(device, live, &gated);
+    let gated = Held::gelu(device, live, &gated);
     let raised = up.project(device, live, second, &staged);
-    let product = multiply(device, live, &gated, &raised);
+    let product = {
+        type Eights = m![Batch / 8 = 1 # (Batch / 8), Batch % 8, { Outputs }];
+        type Place = m![Batch / 8 = 1 #{!} (Batch / 8), Batch % 8, { Outputs }];
+        let mut product = alloc::<Factor>();
+        for at in 0..live.count::<Eight>() {
+            zip_with(
+                &mut *device,
+                ZipWith::<
+                    DmTensor<bf16, Chip, FactorCluster, FactorSlices, Place>,
+                    Interleave<m![Batch % 8, { Outputs } / 16], m![{ Outputs } % 16 / 8]>,
+                >::on(|pair| pair.zip_mul()),
+                (
+                    gated.view().tile::<m![Batch / 8], 1, Eights>(at),
+                    raised.view().tile::<m![Batch / 8], 1, Eights>(at),
+                    product.view_mut().tile::<m![Batch / 8], 1, Place>(at),
+                ),
+            );
+        }
+        product
+    };
     let third = down.land(device);
     let rows = quantize(
         device,
@@ -404,13 +525,47 @@ where
     let branch = layer
         .post_feedforward_layernorm
         .forward(&mut *device, &branch);
-    add_scaled(device, live, &hidden, &branch, scale)
+    // `(hidden + branch) * scale`, rounded once; the residuals of 32 rows fill half a slice's registers.
+    type Cluster = normalization::Cluster;
+    type Slices = normalization::FeatureSlices<Hidden>;
+    type Part = m![Hidden % ({ Chunk<Hidden> })];
+    type Tile = m![Batch / 32 = 1 # (Batch / 32), Batch % 32, { Part }];
+    type Place = m![Batch / 32 = 1 #{!} (Batch / 32), Batch % 32, { Part }];
+    let factor =
+        contramap::<DmTensor<f32, Chip, Cluster, Slices, m![1 # 8]>, { Transport::Tdma }, (), _>(
+            device, &scale.0,
+        );
+    let factor =
+        contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device, &factor,
+        );
+    let mut sum = alloc::<Spread<Hidden>>();
+    for at in 0..live.count::<live::Rows<32>>() {
+        let held = contramap::<
+            VrfTensor<f32, Chip, Cluster, Slices, m![Batch % 32, { Part }]>,
+            { Transport::Direct(Tu::Sub) },
+            (),
+            _,
+        >(device, hidden.view().tile::<m![Batch / 32], 1, Tile>(at));
+        map(
+            &mut *device,
+            Map::<
+                DmTensor<bf16, Chip, Cluster, Slices, Place>,
+                Packets<m![Batch % 32, { Part } / 8], m![{ Part } % 8]>,
+            >::fours(|branch| branch.add(&held).mul(&factor)),
+            (
+                branch.view().tile::<m![Batch / 32], 1, Tile>(at),
+                sum.view_mut().tile::<m![Batch / 32], 1, Place>(at),
+            ),
+        );
+    }
+    sum
 }
 
 /// The live rows in the feature slices, eight a transfer.
 #[inline]
 fn spread<W: AxisName>(device: &mut Device, live: Live<(), Batch>, rows: &Rows<W>) -> Spread<W> {
-    let mut spread = Spread::<W>::new();
+    let mut spread = alloc::<Spread<W>>();
     for at in 0..live.count::<Eight>() {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -478,7 +633,7 @@ fn unstage<I: AxisName, O: AxisName>(
     live: Live<(), Batch>,
     projected: &dense::Result<I, O, Batch>,
 ) -> Rows<O> {
-    let mut rows = Rows::<O>::new();
+    let mut rows = alloc::<Rows<O>>();
     for at in 0..live.count::<Eight>() {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -529,38 +684,6 @@ fn place<Count: AxisName, Head: AxisName>(
     );
 }
 
-/// Every live row's key and value in its slot of the cache.
-#[inline]
-fn write<KvHeads: AxisName, Head: AxisName>(
-    device: &mut Device,
-    live: Live<(), Batch>,
-    cache: &mut Blocks<KvHeads, Head>,
-    slots: &HbmTensor<i32, Chip, m![Batch]>,
-    (keys, values): (&Stored<KvHeads, Head>, &Stored<KvHeads, Head>),
-) {
-    let mut tokens: DmTensor<
-        bf16,
-        Chip,
-        m![1 # 2],
-        m![KvHeads, 1 # (256 / KvHeads)],
-        m![Batch, KeyValue, Head],
-    > = DmTensor::new();
-    let mut land = |device: &mut Device, rows: &Stored<KvHeads, Head>, part: usize| {
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                rows.view(),
-                tokens
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(part),
-            ),
-        );
-    };
-    land(device, keys, 0);
-    land(device, values, 1);
-    Scatter.forward(device, (cache, (slots, live), &tokens));
-}
-
 /// The heads normed by the learned gain of `norm`, as attention reads them.
 #[inline]
 fn normalize<Count: AxisName, Head: AxisName>(
@@ -584,7 +707,7 @@ fn normalize_unit<Count: AxisName, Head: AxisName>(
     let squares = reduce(
         device,
         Reduce::<{ ReduceOp::Sum }, HeadValues<Count>, Along<Head, Eights<Head>, m![1]>>::on(
-            |x| x.narrow().square(),
+            |x| x.fours().square(),
             |sum| {
                 sum.div(const { Head::SIZE as f32 })
                     .pad()
@@ -604,7 +727,7 @@ fn normalize_unit<Count: AxisName, Head: AxisName>(
     );
     map(
         device,
-        Map::<Heads<Count, Head>, Eights<Head>>::on(|x| x.narrow().mul(&inverse).widen()),
+        Map::<Heads<Count, Head>, Eights<Head>>::fours(|x| x.mul(&inverse)),
         heads.view(),
     )
 }
@@ -615,7 +738,7 @@ fn turns<Rotated: AxisName>(
     device: &mut Device,
     rotation: &Rotation<Rotated, Chip, Batch>,
 ) -> Turns<Rotated> {
-    let mut turns = Turns::new();
+    let mut turns = alloc::<Turns<_>>();
     let mut land = |device: &mut Device, rows: &Rows<Rotated>, half: usize| {
         let rows = rows
             .view()
@@ -677,8 +800,8 @@ fn turn<Count: AxisName, Head: AxisName, Rotated: AxisName>(
         .relabel::<Chip, Clusters, Slices<Count>, Halves<Half, Head, Rotated>>();
     let products = map(
         device,
-        Map::<DmTensor<bf16, Chip, Clusters, Slices<Count>, Pairs<Rotated>>, Order<Rotated>>::on(
-            |x| x.narrow().mul(&turns).widen(),
+        Map::<DmTensor<bf16, Chip, Clusters, Slices<Count>, Pairs<Rotated>>, Order<Rotated>>::fours(
+            |x| x.mul(&turns),
         ),
         halves.tile::<Part<Head, Rotated>, 1, m![
             Half, { Part<Head, Rotated> } = 1 # (Head / Rotated), { Angle<Rotated> }
@@ -692,158 +815,11 @@ fn turn<Count: AxisName, Head: AxisName, Rotated: AxisName>(
         ZipWith::<
             DmTensor<bf16, Chip, Clusters, Slices<Count>, First<Head, Rotated>>,
             Unzip<Half, m![Turned], m![{ Angle<Rotated> } / 16], 16>,
-        >::eights(|halves| halves.narrow().zip_add().widen()),
+        >::on(|halves| halves.zip_add()),
         (
             products.view(),
             turned.tile::<Part<Head, Rotated>, 1, First<Head, Rotated>>(0),
         ),
     );
     heads
-}
-
-/// The tanh approximation of GELU, `x / 2 * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))`: the
-/// polynomial and its tanh in one pass, whose stash holds `x`. Eight rows a pass, whose registers
-/// hold a part of their outputs.
-#[inline]
-fn gelu(device: &mut Device, live: Live<(), Batch>, rows: &Factor) -> Factor {
-    const SLOPE: f32 = 0.797_884_6;
-    type Parts = m![{ Outputs } / Held];
-    type Own = m![Intermediate % Held];
-    type Values = m![Batch % 8, Intermediate % Held];
-    type Place = m![
-        Batch / 8 = 1 #{!} (Batch / 8),
-        Batch % 8,
-        { Parts } = 1 #{!} ({ Parts }),
-        { Own }
-    ];
-    let mut activated = Factor::new();
-    for at in 0..live.count::<Eight>() {
-        #[unroll]
-        for part in 0..<Parts as M>::SIZE {
-            let x = rows
-                .view()
-                .tile::<m![Batch / 8], 1, m![Batch / 8 = 1 # (Batch / 8), Batch % 8, { Outputs }]>(
-                    at,
-                )
-                .tile::<Parts, 1, m![
-                    Batch / 8 = 1 # (Batch / 8), Batch % 8, { Parts } = 1 # ({ Parts }), { Own }
-                ]>(part);
-            let held = contramap::<
-                VrfTensor<f32, Chip, FactorCluster, FactorSlices, Values>,
-                { Transport::Direct(Tu::Sub) },
-                (),
-                _,
-            >(device, x.clone());
-            let tanh = map(
-                &mut *device,
-                Map::<DmTensor<f32, Chip, FactorCluster, FactorSlices, Values>>::on(|x| {
-                    x.stash()
-                        .mul(Stash)
-                        .mul_add(const { 0.044_715 * SLOPE }, SLOPE)
-                        .mul1(&held)
-                        .tanh()
-                }),
-                x,
-            );
-            map(
-                &mut *device,
-                Map::<
-                    DmTensor<bf16, Chip, FactorCluster, FactorSlices, Place>,
-                    Packets<m![Batch % 8, { Own } / 8], m![{ Own } % 8]>,
-                >::on(|tanh| {
-                    tanh.narrow().add(1.0_f32).mul(&held).mul1(0.5_f32).widen()
-                }),
-                (
-                    tanh.view(),
-                    activated
-                        .view_mut()
-                        .tile::<m![Batch / 8], 1, m![
-                            Batch / 8 = 1 #{!} (Batch / 8), Batch % 8, { Outputs }
-                        ]>(at)
-                        .tile::<Parts, 1, Place>(part),
-                ),
-            );
-        }
-    }
-    activated
-}
-
-/// The product of the live rows of two factors, rounded once.
-#[inline]
-fn multiply(device: &mut Device, live: Live<(), Batch>, left: &Factor, right: &Factor) -> Factor {
-    type Eights = m![Batch / 8 = 1 # (Batch / 8), Batch % 8, { Outputs }];
-    type Place = m![Batch / 8 = 1 #{!} (Batch / 8), Batch % 8, { Outputs }];
-    let mut product = Factor::new();
-    for at in 0..live.count::<Eight>() {
-        zip_with(
-            &mut *device,
-            ZipWith::<
-                DmTensor<bf16, Chip, FactorCluster, FactorSlices, Place>,
-                Interleave<m![Batch % 8, { Outputs } / 16], m![{ Outputs } % 16 / 8]>,
-            >::on(|pair| pair.zip_mul()),
-            (
-                left.view().tile::<m![Batch / 8], 1, Eights>(at),
-                right.view().tile::<m![Batch / 8], 1, Eights>(at),
-                product.view_mut().tile::<m![Batch / 8], 1, Place>(at),
-            ),
-        );
-    }
-    product
-}
-
-/// A branch added to its residual, both streamed: 64 rows of a slice's features fill its registers.
-#[inline]
-fn add(device: &mut Device, rows: &Spread<Hidden>, branch: &Spread<Hidden>) -> Spread<Hidden> {
-    zip_with(
-        device,
-        ZipWith::<Spread<Hidden>, Interleave<m![Batch], m![Hidden % ({ Chunk<Hidden> }) / 8]>>::on(
-            |pair| pair.zip_add(),
-        ),
-        (rows.view(), branch.view()),
-    )
-}
-
-/// `(rows + branch) * scale`, rounded once; the residuals of 32 rows fill half a slice's registers.
-#[inline]
-fn add_scaled(
-    device: &mut Device,
-    live: Live<(), Batch>,
-    rows: &Spread<Hidden>,
-    branch: &Spread<Hidden>,
-    scale: &Scale<HbmTensor<f32, Chip, m![1 # 8]>>,
-) -> Spread<Hidden> {
-    type Cluster = normalization::Cluster;
-    type Slices = normalization::FeatureSlices<Hidden>;
-    type Part = m![Hidden % ({ Chunk<Hidden> })];
-    type Tile = m![Batch / 32 = 1 # (Batch / 32), Batch % 32, { Part }];
-    type Place = m![Batch / 32 = 1 #{!} (Batch / 32), Batch % 32, { Part }];
-    let factor =
-        contramap::<DmTensor<f32, Chip, Cluster, Slices, m![1 # 8]>, { Transport::Tdma }, (), _>(
-            device, &scale.0,
-        );
-    let factor =
-        contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device, &factor,
-        );
-    let mut sum = Spread::<Hidden>::new();
-    for at in 0..live.count::<live::Rows<32>>() {
-        let held = contramap::<
-            VrfTensor<f32, Chip, Cluster, Slices, m![Batch % 32, { Part }]>,
-            { Transport::Direct(Tu::Sub) },
-            (),
-            _,
-        >(device, rows.view().tile::<m![Batch / 32], 1, Tile>(at));
-        map(
-            &mut *device,
-            Map::<
-                DmTensor<bf16, Chip, Cluster, Slices, Place>,
-                Packets<m![Batch % 32, { Part } / 8], m![{ Part } % 8]>,
-            >::on(|branch| branch.narrow().add(&held).mul(&factor).widen()),
-            (
-                branch.view().tile::<m![Batch / 32], 1, Tile>(at),
-                sum.view_mut().tile::<m![Batch / 32], 1, Place>(at),
-            ),
-        );
-    }
-    sum
 }

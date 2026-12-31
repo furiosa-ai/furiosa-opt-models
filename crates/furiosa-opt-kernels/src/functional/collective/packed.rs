@@ -7,7 +7,7 @@ use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::live::{Live, Rows};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, prelude::*, view};
 
 /// Chip-local rows whose pairwise all-reduce fuses into the following residual add.
 pub struct Partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
@@ -54,19 +54,19 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Add
             assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(128) && W::SIZE / 128 * 4 <= 256);
         }
         let (residual, rows) = (
-            residual
-                .view()
-                .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
-            partial
-                .view()
-                .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
+            view::relabel::<HbmTensorView<_, ChipMap<N>, m![{ Passes<R> }, Tile, W]>, _>(
+                residual.view(),
+            ),
+            view::relabel::<HbmTensorView<_, ChipMap<N>, m![{ Passes<R> }, Tile, W]>, _>(
+                partial.view(),
+            ),
         );
         type RowTile<R, W> = m![{ Passes<R> } = 1 # ({ Passes<R> }), Tile, W];
-        let mut output: HbmTensor<bf16, ChipMap<N>, m![R, W]> = HbmTensor::new();
+        let mut output: HbmTensor<bf16, ChipMap<N>, m![R, W]> = hbm();
         for pass in 0..live.interval().count::<Tile>() {
             let tile = contramap::<Packed<bf16, W, N>, { Transport::Tdma }, (), _>(
                 device,
-                rows.tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass),
+                view::tile::<m![{ Passes<R> }], 1, RowTile<R, W>, _>(rows.clone(), pass),
             );
             let mut sum = contramap::<
                 Packed<f32, W, N>,
@@ -81,7 +81,7 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Add
             let rounded: Packed<bf16, W, N> = cast(device, sum);
             let residual = contramap::<Packed<bf16, W, N>, { Transport::Tdma }, (), _>(
                 device,
-                residual.tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass),
+                view::tile::<m![{ Passes<R> }], 1, RowTile<R, W>, _>(residual.clone(), pass),
             );
             let added: Packed<bf16, W, N> = zip_with(
                 device,
@@ -90,16 +90,20 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Add
                 ),
                 (residual.view(), rounded.view()),
             );
-            let target = output
-                .view_mut()
-                .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>();
+            let target = view::relabel::<
+                HbmTensorViewMut<_, ChipMap<N>, m![{ Passes<R> }, Tile, W]>,
+                _,
+            >(output.view_mut());
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     added.view(),
-                    target.tile::<m![{ Passes<R> }], 1, m![
-                        { Passes<R> } = 1 #{!} ({ Passes<R> }), Tile, W
-                    ]>(pass),
+                    view::tile::<
+                        m![{ Passes<R> }],
+                        1,
+                        m![ { Passes<R> } = 1 #{!} ({ Passes<R> }), Tile, W ],
+                        _,
+                    >(target, pass),
                 ),
             );
         }

@@ -3,11 +3,10 @@
 use crate::functional::normalization::RmsNorm;
 use crate::functional::shape::Tiles;
 use crate::functional::shape::packed::Rows;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, prelude::*, scalar::F32, view};
 
 axes![Strip = 64];
 
@@ -27,13 +26,15 @@ impl<R: AxisName> Strips<R> {
             device,
             (
                 tile.view(),
-                rows.view_mut().relabel::<X, Banded<R, W>>().tile::<m![
-                    { Symbol<Strips<R>> }
-                ], 1, m![
-                    { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),
-                    Strip,
-                    W
-                ]>(at),
+                view::tile::<
+                    m![ { Symbol<Strips<R>> } ],
+                    1,
+                    m![ { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }), Strip, W ],
+                    _,
+                >(
+                    view::relabel::<HbmTensorViewMut<_, X, Banded<R, W>>, _>(rows.view_mut()),
+                    at,
+                ),
             ),
         );
     }
@@ -83,21 +84,24 @@ impl<R: AxisName, Width: AxisName, const EPSILON: usize, X: M> RmsNorm
         type Features<W> = Packets<m![W % 128 / 8], m![W % 8]>;
         let gain = map(
             &mut *device,
-            Map::<Operand<Width, X>, Features<Width>>::on(|x| x.narrow().add(1.0_f32).widen()),
+            Map::<Operand<Width, X>, Features<Width>>::fours(|x| x.add(1.0_f32)),
             scale.view(),
         );
         let shift = widened(device, shift);
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         for tile in 0..Strips::<R>::SIZE {
             let rows: Tile<bf16, Width, X> = {
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                     device,
-                    input
-                        .view()
-                        .relabel::<X, Banded<R, Width>>()
-                        .tile::<m![{ Symbol<Strips<R>> }], 1, m![
-                            { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }), Strip, Width
-                        ]>(tile),
+                    view::tile::<
+                        m![{ Symbol<Strips<R>> }],
+                        1,
+                        m![ { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }), Strip, Width ],
+                        _,
+                    >(
+                        view::relabel::<HbmTensorView<_, X, Banded<R, Width>>, _>(input.view()),
+                        tile,
+                    ),
                 )
             };
             let inverse: RowOperand<Width, X> = {
@@ -108,7 +112,7 @@ impl<R: AxisName, Width: AxisName, const EPSILON: usize, X: M> RmsNorm
                         DmTensor<f32, X, Half, m![Strip % 32 / 8, 64], m![Strip % 8, 1 # 8]>,
                         Along<Width, Eights<Width>, m![Strip % 8], m![1 # 8], true>,
                     >::on(
-                        |x| x.narrow().square(),
+                        |x| x.fours().square(),
                         |sum| {
                             sum.div(const { Width::SIZE as f32 })
                                 .pad()
@@ -117,9 +121,8 @@ impl<R: AxisName, Width: AxisName, const EPSILON: usize, X: M> RmsNorm
                     ),
                     rows.view(),
                 );
-                // SAFETY: every slice holds the same row statistic; each row keeps its address.
                 let variance: DmTensor<f32, X, Half, Slices<Width>, m![Strip % 8, 1 # 8]> =
-                    unsafe { variance.reshape() };
+                    view::relabel(variance);
                 map(
                     &mut *device,
                     Map::<RowOperand<Width, X>, Packets<m![Strip % 8], m![1 # 8]>, { Tu::Sub }>::on(
@@ -130,16 +133,14 @@ impl<R: AxisName, Width: AxisName, const EPSILON: usize, X: M> RmsNorm
             };
             let normalized = map(
                 &mut *device,
-                Map::<Tile<bf16, Width, X>, Eights<Width>>::on(|x| {
-                    x.narrow().mul(&inverse).mul1(&weight).widen()
+                Map::<Tile<bf16, Width, X>, Eights<Width>>::fours(|x| {
+                    x.mul(&inverse).mul1(&weight)
                 }),
                 rows.view(),
             );
             let modulated = map(
                 &mut *device,
-                Map::<Tile<bf16, Width, X>, Eights<Width>>::on(|x| {
-                    x.narrow().mul(&gain).add(&shift).widen()
-                }),
+                Map::<Tile<bf16, Width, X>, Eights<Width>>::fours(|x| x.mul(&gain).add(&shift)),
                 normalized.view(),
             );
             Strips::<R>::store(&mut *device, &modulated, &mut output, tile);

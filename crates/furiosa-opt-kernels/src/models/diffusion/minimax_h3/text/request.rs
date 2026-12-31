@@ -10,12 +10,10 @@ use crate::functional::rotary::Rotation;
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::attention;
 use crate::modules::indexing::Store;
-use crate::tensor::layout::Packet;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Dram;
-use crate::tensor::scalar::Index;
+use crate::tensor::{
+    Buffer, hbm, layout::Packet, live::Live, memory::Dram, prelude::*, scalar::Index,
+};
 use crate::{Error, Module};
-use furiosa_opt_std::prelude::*;
 use std::fmt;
 
 /// Prompt capacity of one launch, independent of the SRAM key panel.
@@ -65,7 +63,7 @@ impl Module<&Tokens> for text::Embedding<&Dram> {
     #[inline]
     fn forward(&self, device: &mut Device, tokens: &Tokens) -> HiddenChunk {
         let work = Work::read_blocks(&tokens.blocks).interval();
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         for panel in 0..work.count::<KeyPanel>() {
             // SAFETY: token packets hold consecutive IDs, and the panel is packet aligned.
             let ids: Ids<KeyPanel, Chips> = unsafe {
@@ -164,7 +162,7 @@ impl Prepared {
     }
 
     /// Bind the launch operands after uploading this prompt's image.
-    pub fn bind(self, storage: &HbmBuffer) -> Result<(usize, Tokens), Error> {
+    pub fn bind(self, storage: &Buffer) -> Result<(usize, Tokens), Error> {
         let tokens = Tokens {
             blocks: HbmTensor::try_from(storage.alias(0..WORD)?)?,
             ids: HbmTensor::try_from(storage.alias(IDS..Self::IMAGE_BYTES)?)?,
@@ -193,6 +191,8 @@ pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, causal::Mask<Query>> 
 mod tests {
     use super::*;
     use crate::tensor::Parameter;
+    use furiosa_opt_std::prelude::HbmBuffer;
+    use furiosa_opt_std::prelude::HostBufferSlice;
     use furiosa_opt_std::runtime::launch;
     use text::Hidden as Width;
 

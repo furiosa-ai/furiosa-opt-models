@@ -2,10 +2,8 @@ use super::Scoring;
 use super::chunks::{Cache, Chunks, Domain, Epoch, Query, Record, Run, Runs, SlotTable};
 use crate::primitives::contramap::Fill;
 use crate::primitives::{Map, Transport, contramap, map};
-use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
-use crate::tensor::scalar::Index;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, alloc, dm, prelude::*, scalar::Index, view};
 use std::marker::PhantomData;
 
 mod causal;
@@ -92,20 +90,38 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         // A tile's prefix is visible panels and its causal tile, so only that tile arrives, a
         // sixteenth of the group mask's bytes, and is placed on the diagonal of a zeroed mask.
         let diagonal = input.diagonal(context);
-        let mut mask = GroupMask::<KvHeads, Groups, Head, Self>::new();
+        let mut mask = alloc::<GroupMask<KvHeads, Groups, Head, Self>>();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             context,
             (Fill::<0>, mask.view_mut()),
         );
         #[unroll]
         for t in 0..Self::SIZE {
-            contramap::<DmTensor<_, _, _, _, m![Row % 8, Cache]>, { Transport::Direct(Tu::Main) }, (), _>(context, (
+            contramap::<
+                DmTensor<_, _, _, _, m![Row % 8, Cache]>,
+                { Transport::Direct(Tu::Main) },
+                (),
+                _,
+            >(
+                context,
+                (
                     diagonal.view(),
-                    mask
-                        .view_mut()
-                        .tile::<m![{ Symbol<Self> }], 1, m![{ TileSlot<Self> }, Row % 8, { Panels<Half> }, Cache]>(t)
-                        .tile::<Panels<Half>, 1, m![{ TileSlot<Self> }, Row % 8, { KeptSlot<Half> }, Cache]>(t),
-                ));
+                    view::tile::<
+                        Panels<Half>,
+                        1,
+                        m![{ TileSlot<Self> }, Row % 8, { KeptSlot<Half> }, Cache],
+                        _,
+                    >(
+                        view::tile::<
+                            m![{ Symbol<Self> }],
+                            1,
+                            m![{ TileSlot<Self> }, Row % 8, { Panels<Half> }, Cache],
+                            _,
+                        >(mask.view_mut(), t),
+                        t,
+                    ),
+                ),
+            );
         }
         mask
     }
@@ -130,7 +146,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         ),
         queries: &history::Group<KvHeads, Groups, Head, Self>,
     ) -> history::PanelScores<KvHeads, Groups, Self::Fresh, Self> {
-        let mut scores = history::PanelScores::<KvHeads, Groups, Half, Self>::new();
+        let mut scores = alloc::<history::PanelScores<KvHeads, Groups, Half, Self>>();
         let second = source.key(context, 1);
         attention.score::<Half, _, _>(context, queries.view(), &first, &mut scores, 0);
         let third = source.key(context, 2);
@@ -160,30 +176,39 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         ),
     ) {
         let (score_rows, mask_rows) = (
-            scores.view().relabel::<
-                Chip,
-                Cluster<KvHeads>,
-                Slice<KvHeads, Groups>,
-                m![{ Symbol<Self> }, Row % 8, { Keys<Half> }],
-            >(),
-            mask.view().relabel::<
-                Chip,
-                Cluster<KvHeads>,
-                Slice<KvHeads, Groups>,
-                m![{ Symbol<Self> }, Row % 8, { Keys<Half> }],
-            >(),
+            view::relabel::<
+                DmTensorView<
+                    _,
+                    Chip,
+                    Cluster<KvHeads>,
+                    Slice<KvHeads, Groups>,
+                    m![{ Symbol<Self> }, Row % 8, { Keys<Half> }],
+                >,
+                _,
+            >(scores.view()),
+            view::relabel::<
+                DmTensorView<
+                    _,
+                    Chip,
+                    Cluster<KvHeads>,
+                    Slice<KvHeads, Groups>,
+                    m![{ Symbol<Self> }, Row % 8, { Keys<Half> }],
+                >,
+                _,
+            >(mask.view()),
         );
-        let mut probabilities = history::Keyed::<KvHeads, Groups, Half, Self>::new();
-        let mut total = state::Running::<KvHeads, Groups, Self>::new();
+        let mut probabilities = alloc::<history::Keyed<KvHeads, Groups, Half, Self>>();
+        let mut total = alloc::<state::Running<KvHeads, Groups, Self>>();
         Queried::causal_softmax::<Cache, { Cache::SIZE }, _, _, _>(
             context,
             (score_rows.clone(), mask_rows.clone()),
             (
                 &mut probabilities,
                 &mut total,
-                running
-                    .view_mut()
-                    .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(0),
+                view::tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>, _>(
+                    running.view_mut(),
+                    0,
+                ),
             ),
             0,
         );
@@ -193,9 +218,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             (
                 &mut probabilities,
                 &mut total,
-                running
-                    .view_mut()
-                    .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(1),
+                view::tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>, _>(
+                    running.view_mut(),
+                    1,
+                ),
             ),
             1,
         );
@@ -205,9 +231,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             (
                 &mut probabilities,
                 &mut total,
-                running
-                    .view_mut()
-                    .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(2),
+                view::tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>, _>(
+                    running.view_mut(),
+                    2,
+                ),
             ),
             2,
         );
@@ -217,20 +244,25 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             (
                 &mut probabilities,
                 &mut total,
-                running
-                    .view_mut()
-                    .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(3),
+                view::tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>, _>(
+                    running.view_mut(),
+                    3,
+                ),
             ),
             3,
         );
         let partials = {
-            let probabilities = probabilities.view().relabel::<
-                Chip,
-                Cluster<KvHeads>,
-                Slice<KvHeads, Groups>,
-                m![{ Symbol<Self> }, Row % 8, { Panels<Half> }, Cache],
-            >();
-            let mut partials = history::Partials::<KvHeads, Groups, Head, Half, Self>::new();
+            let probabilities = view::relabel::<
+                DmTensorView<
+                    _,
+                    Chip,
+                    Cluster<KvHeads>,
+                    Slice<KvHeads, Groups>,
+                    m![{ Symbol<Self> }, Row % 8, { Panels<Half> }, Cache],
+                >,
+                _,
+            >(probabilities.view());
+            let mut partials = alloc::<history::Partials<KvHeads, Groups, Head, Half, Self>>();
             let first = source.value(context, 0);
             let second = source.value(context, 1);
             Scoring::weigh::<Half, _>(context, &probabilities, &first, &mut partials, 0);
@@ -277,10 +309,19 @@ impl TileGroup {
         Chip,
         m![{ Symbol<TileGroup> } # (All / Row), Row, KvHeads, Groups, Head],
     > {
-        query
-            .view()
-            .tile::<m![All], 512, m![All = 512 # All, KvHeads, Groups, Head]>(row)
-            .relabel::<Chip, m![{ Symbol<TileGroup> } # (All / Row), Row, KvHeads, Groups, Head]>()
+        view::relabel::<
+            HbmTensorView<
+                _,
+                Chip,
+                m![{ Symbol<TileGroup> } # (All / Row), Row, KvHeads, Groups, Head],
+            >,
+            _,
+        >(view::tile::<
+            m![All],
+            512,
+            m![All = 512 # All, KvHeads, Groups, Head],
+            _,
+        >(query.view(), row))
     }
 }
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups, Head>
@@ -291,24 +332,26 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         context: &mut Device,
         input: &Input<'_, KvHeads, Groups, Head, All, W>,
     ) -> GroupMask<KvHeads, Groups, Head, Self> {
-        input.diagonal(context).relabel()
+        view::relabel(input.diagonal(context))
     }
     fn stage<All: AxisName>(
         context: &mut Device,
         query: &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
         row: usize,
     ) -> history::Group<KvHeads, Groups, Head, Self> {
-        let query = query
-            .view()
-            .tile::<m![All], 128, m![All = 128 # All, KvHeads, Groups, Head]>(row)
-            .relabel::<Chip, m![Row # All, KvHeads, Groups, Head]>();
+        let query = view::relabel::<HbmTensorView<_, Chip, m![Row # All, KvHeads, Groups, Head]>, _>(
+            view::tile::<m![All], 128, m![All = 128 # All, KvHeads, Groups, Head], _>(
+                query.view(),
+                row,
+            ),
+        );
         let in_dm = contramap::<
             DmTensor<bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Head]>,
             { Transport::Tdma },
             (),
             _,
         >(context, query);
-        in_dm.relabel()
+        view::relabel(in_dm)
     }
     fn scores(
         attention: &Scoring<KvHeads, Groups, Head>,
@@ -320,7 +363,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         queries: &history::Group<KvHeads, Groups, Head, Self>,
     ) -> history::PanelScores<KvHeads, Groups, Self::Fresh, Self> {
         let (source, first) = source;
-        let mut scores = history::PanelScores::<KvHeads, Groups, Narrow, Self>::new();
+        let mut scores = alloc::<history::PanelScores<KvHeads, Groups, Narrow, Self>>();
         attention.score_block::<Narrow, _, _>(
             context,
             (first, |context: &mut Device, s| source.key(context, s), 0),
@@ -342,24 +385,36 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         ),
     ) {
         let (score_rows, mask_rows) = (
-            scores.view().relabel::<Chip,
-                Cluster<KvHeads>,
-                Slice<KvHeads, Groups>,
-                m![{ Symbol<Self> }, Row % 8, { Keys<Narrow> }],>(),
-            mask.view().relabel::<Chip,
-                Cluster<KvHeads>,
-                Slice<KvHeads, Groups>,
-                m![{ Symbol<Self> }, Row % 8, { Keys<Narrow> }],>(),
+            view::relabel::<
+                DmTensorView<
+                    _,
+                    Chip,
+                    Cluster<KvHeads>,
+                    Slice<KvHeads, Groups>,
+                    m![{ Symbol<Self> }, Row % 8, { Keys<Narrow> }],
+                >,
+                _,
+            >(scores.view()),
+            view::relabel::<
+                DmTensorView<
+                    _,
+                    Chip,
+                    Cluster<KvHeads>,
+                    Slice<KvHeads, Groups>,
+                    m![{ Symbol<Self> }, Row % 8, { Keys<Narrow> }],
+                >,
+                _,
+            >(mask.view()),
         );
-        let mut masked = DmTensor::<
+        let mut masked = dm::<
             f32,
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![{ Symbol<Self> }, Row % 8, { Keys<Narrow> }],
-        >::new();
-        let mut probabilities = history::Keyed::<KvHeads, Groups, Narrow, Self>::new();
-        let mut total = state::Running::<KvHeads, Groups, Self>::new();
+        >();
+        let mut probabilities = alloc::<history::Keyed<KvHeads, Groups, Narrow, Self>>();
+        let mut total = alloc::<state::Running<KvHeads, Groups, Self>>();
         #[unroll]
         for t in 0..Self::SIZE {
             Queried::mask(
@@ -368,28 +423,29 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                 &mut masked,
                 t,
             );
-            let top = Queried::maximum::<Cache, _>(context, masked
-                    .view()
-                    .tile::<
-                        m![{ Symbol<Self> }],
-                        1,
-                        m![{ TileOf<Self> }, Row % 8, { Symbol<Cache> }],
-                    >(t));
+            let top = Queried::maximum::<Cache, _>(
+                context,
+                view::tile::<
+                    m![{ Symbol<Self> }],
+                    1,
+                    m![{ TileOf<Self> }, Row % 8, { Symbol<Cache> }],
+                    _,
+                >(masked.view(), t),
+            );
             Queried::exponentiate(
                 context,
                 (masked.view(), &top),
                 (&mut probabilities, &mut total),
                 t,
             );
-            let lse = running
-                .view_mut()
-                .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(t);
+            let lse = view::tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>, _>(
+                running.view_mut(),
+                t,
+            );
             Queried::lse(
                 context,
                 (
-                    total
-                        .view()
-                        .tile::<m![{ Symbol<Self> }], 1, TileStatistic<Self>>(t),
+                    view::tile::<m![{ Symbol<Self> }], 1, TileStatistic<Self>, _>(total.view(), t),
                     &top,
                 ),
                 lse,
@@ -413,9 +469,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             &mut state::Running<KvHeads, Groups, Self>,
         ),
     ) {
-        let query = queries
-            .view()
-            .tile::<m![{ Symbol<Self> }], 1, TileRows<Head, Self>>(0);
+        let query =
+            view::tile::<m![{ Symbol<Self> }], 1, TileRows<Head, Self>, _>(queries.view(), 0);
         let within = record.within();
         for r in 0..within.count() {
             let j = within.start() + r;
@@ -423,7 +478,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                 context,
                 Cache::rows(input.key, input.start + j * 128),
             );
-            let mut scores = Scores::<KvHeads, Groups>::new();
+            let mut scores = alloc::<Scores<KvHeads, Groups>>();
             input
                 .attention
                 .scores(context, query.clone(), &key, scores.view_mut());
@@ -591,10 +646,15 @@ impl Cache {
         tensor: &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
         row: usize,
     ) -> HbmTensorView<'_, bf16, Chip, m![Cache # All, KvHeads, Head]> {
-        tensor
-            .view()
-            .tile::<m![All], 128, m![All = 128 # All, KvHeads, Head]>(row)
-            .relabel::<Chip, m![Cache # All, KvHeads, Head]>()
+        view::relabel::<HbmTensorView<_, Chip, m![Cache # All, KvHeads, Head]>, _>(view::tile::<
+            m![All],
+            128,
+            m![All = 128 # All, KvHeads, Head],
+            _,
+        >(
+            tensor.view(),
+            row,
+        ))
     }
 }
 
@@ -656,19 +716,16 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         Cached::switch_keys(
             context,
             staged.view(),
-            self.kept
-                .0
-                .0
-                .view_mut()
-                .tile::<Panels<Wide>, 1, m![{ KeptSlot<Wide> }, Cache % 8, Head % 32]>(
-                    self.kept.1 + s,
-                ),
+            view::tile::<Panels<Wide>, 1, m![{ KeptSlot<Wide> }, Cache % 8, Head % 32], _>(
+                self.kept.0.0.view_mut(),
+                self.kept.1 + s,
+            ),
         );
         Reuse::<KvHeads, Head, P>(&*self.kept.0, self.kept.1, PhantomData).key(context, s)
     }
     fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head> {
         let values = Cache::rows(self.input.value, self.start + s * 128);
-        let mut staged = fresh::Staged::<KvHeads, Head>::new();
+        let mut staged = alloc::<fresh::Staged<KvHeads, Head>>();
         Cached::stage_values(context, values.clone(), staged.view_mut());
         // Rows past the chunk's last may hold any bits, and a key's zero probability times NaN is
         // NaN; only the chunk's last tile holds such rows.
@@ -682,13 +739,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         Cached::transpose_values(
             context,
             staged.view(),
-            self.kept
-                .0
-                .1
-                .view_mut()
-                .tile::<Panels<Wide>, 1, m![{ KeptSlot<Wide> }, Head % 16, Cache % 16]>(
-                    self.kept.1 + s,
-                ),
+            view::tile::<Panels<Wide>, 1, m![{ KeptSlot<Wide> }, Head % 16, Cache % 16], _>(
+                self.kept.0.1.view_mut(),
+                self.kept.1 + s,
+            ),
         );
         Reuse::<KvHeads, Head, P>(&*self.kept.0, self.kept.1, PhantomData).value(context, s)
     }
@@ -706,21 +760,19 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel>
     fn key(&mut self, context: &mut Device, s: usize) -> fresh::Keys<KvHeads, Groups, Head> {
         Scoring::<_, Groups, _>::register_keys(
             context,
-            self.0
-                .0
-                .view()
-                .tile::<Panels<Wide>, 1, m![{ KeptPanel<Wide> }, Cache % 8, Head % 32]>(self.1 + s),
+            view::tile::<Panels<Wide>, 1, m![{ KeptPanel<Wide> }, Cache % 8, Head % 32], _>(
+                self.0.0.view(),
+                self.1 + s,
+            ),
         )
     }
     fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head> {
         Scoring::<_, Groups, _>::register_values(
             context,
-            self.0
-                .1
-                .view()
-                .tile::<Panels<Wide>, 1, m![{ KeptPanel<Wide> }, Head % 16, Cache % 16]>(
-                    self.1 + s,
-                ),
+            view::tile::<Panels<Wide>, 1, m![{ KeptPanel<Wide> }, Head % 16, Cache % 16], _>(
+                self.0.1.view(),
+                self.1 + s,
+            ),
         )
     }
 }
@@ -738,26 +790,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         s: usize,
     ) {
         self.score_each::<R, _, _>(context, // SAFETY: `R` names the `N` tiles the window holds.
-        unsafe {
-            queries
-                .view()
-                .tile::<
-                    m![{ Symbol<TileGroup> }],
-                    N,
-                    m![{ Symbol<TileGroup> } = { N } # ({ Symbol<TileGroup> }), Row % 8, Head],
-                >(s)
-                .reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ Symbol<R> } # ({ Symbol<TileGroup> }), Row % 8, Head]>()
-        }, key, // SAFETY: `R` names the `N` tiles the window holds.
-        unsafe {
-            scores.view_mut()
-                    .tile::<Panels<Half>, 1,
-                        m![{ Symbol<TileGroup> }, Row % 8, { KeptSlot<Half> }, Cache]>(s)
-                    .tile::<m![{ Symbol<TileGroup> }], N,
-                        m![{ Symbol<TileGroup> } = { N } #{!} ({ Symbol<TileGroup> }),
-                            Row % 8, { KeptSlot<Half> }, Cache]>(s).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                        m![{ Symbol<R> } #{!} ({ Symbol<TileGroup> }), Row % 8,
-                            { KeptSlot<Half> }, Cache]>()
-        });
+        view::relabel::<DmTensorView<_, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ Symbol<R> } # ({ Symbol<TileGroup> }), Row % 8, Head]>, _>(view::tile::<m![{ Symbol<TileGroup> }], N, m![{ Symbol<TileGroup> } = { N } # ({ Symbol<TileGroup> }), Row % 8, Head], _>(queries
+                .view(), s)), key, // SAFETY: `R` names the `N` tiles the window holds.
+        view::relabel::<DmTensorViewMut<_, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ Symbol<R> } #{!} ({ Symbol<TileGroup> }), Row % 8,
+                            { KeptSlot<Half> }, Cache]>, _>(view::tile::<m![{ Symbol<TileGroup> }], N, m![{ Symbol<TileGroup> } = { N } #{!} ({ Symbol<TileGroup> }), Row % 8, { KeptSlot<Half> }, Cache], _>(view::tile::<Panels<Half>, 1, m![{ Symbol<TileGroup> }, Row % 8, { KeptSlot<Half> }, Cache], _>(scores.view_mut(), s), s)));
     }
 
     /// Panel `s`'s probabilities times its values for a four-tile group's `R` tiles from `s` on, the
@@ -779,27 +815,55 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     ) {
         Scoring::weigh_each::<R, _, _>(
             context, // SAFETY: `R` names the `N` tiles the window holds.
-            unsafe {
-                probabilities.clone()
-                    .tile::<Panels<Half>, 1,
-                        m![{ Symbol<TileGroup> }, Row % 8, { KeptPanel<Half> }, Cache]>(s)
-                    .tile::<m![{ Symbol<TileGroup> }], N,
-                        m![{ Symbol<TileGroup> } = { N } # ({ Symbol<TileGroup> }),
-                            Row % 8, { KeptPanel<Half> }, Cache]>(s).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                        m![{ Symbol<R> } # ({ Symbol<TileGroup> }), Row % 8,
-                            { KeptPanel<Half> }, Cache]>()
-            },
+            view::relabel::<
+                DmTensorView<
+                    _,
+                    Chip,
+                    Cluster<KvHeads>,
+                    Slice<KvHeads, Groups>,
+                    m![{ Symbol<R> } # ({ Symbol<TileGroup> }), Row % 8,
+                            { KeptPanel<Half> }, Cache],
+                >,
+                _,
+            >(view::tile::<
+                m![{ Symbol<TileGroup> }],
+                N,
+                m![{ Symbol<TileGroup> } = { N } # ({ Symbol<TileGroup> }), Row % 8, { KeptPanel<Half> }, Cache],
+                _,
+            >(
+                view::tile::<
+                    Panels<Half>,
+                    1,
+                    m![{ Symbol<TileGroup> }, Row % 8, { KeptPanel<Half> }, Cache],
+                    _,
+                >(probabilities.clone(), s),
+                s,
+            )),
             value, // SAFETY: as the probabilities, to write.
-            unsafe {
-                partials.view_mut()
-                    .tile::<Panels<Half>, 1,
-                        m![{ Symbol<TileGroup> }, { KeptSlot<Half> }, Row % 8, Head]>(s)
-                    .tile::<m![{ Symbol<TileGroup> }], N,
-                        m![{ Symbol<TileGroup> } = { N } #{!} ({ Symbol<TileGroup> }),
-                            { KeptSlot<Half> }, Row % 8, Head]>(s).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                        m![{ Symbol<R> } #{!} ({ Symbol<TileGroup> }), { KeptSlot<Half> },
-                            Row % 8, Head]>()
-            },
+            view::relabel::<
+                DmTensorViewMut<
+                    _,
+                    Chip,
+                    Cluster<KvHeads>,
+                    Slice<KvHeads, Groups>,
+                    m![{ Symbol<R> } #{!} ({ Symbol<TileGroup> }), { KeptSlot<Half> },
+                            Row % 8, Head],
+                >,
+                _,
+            >(view::tile::<
+                m![{ Symbol<TileGroup> }],
+                N,
+                m![{ Symbol<TileGroup> } = { N } #{!} ({ Symbol<TileGroup> }), { KeptSlot<Half> }, Row % 8, Head],
+                _,
+            >(
+                view::tile::<
+                    Panels<Half>,
+                    1,
+                    m![{ Symbol<TileGroup> }, { KeptSlot<Half> }, Row % 8, Head],
+                    _,
+                >(partials.view_mut(), s),
+                s,
+            )),
         );
     }
 }
@@ -813,15 +877,15 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         &self,
         context: &mut Device,
     ) -> DmTensor<i8, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Cache]> {
-        // SAFETY: the mask's first axis is its rows, though it names both `Cache`.
         contramap::<
             DmTensor<i8, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Cache]>,
             { Transport::Tdma },
             (),
             _,
-        >(context, unsafe {
-            self.causal.view().reshape::<Chip, m![Row, Cache]>()
-        })
+        >(
+            context,
+            view::relabel::<HbmTensorView<_, Chip, m![Row, Cache]>, _>(self.causal.view()),
+        )
     }
 
     /// Attends a chunk's query records over its fresh keys, not their pool slots, and the pool's
@@ -838,20 +902,20 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         H: FnMut(&mut Device),
     {
         let runs = epoch.runs();
-        let mut last_key = CachePanel::<KvHeads, Head>::new();
-        let mut last_value = CachePanel::<KvHeads, Head>::new();
+        let mut last_key = alloc::<CachePanel<KvHeads, Head>>();
+        let mut last_value = alloc::<CachePanel<KvHeads, Head>>();
         let partial = runs.partial();
         for _ in 0..partial.count() {
             let p = partial.start();
-            // SAFETY: one immutable run of the table's entries, read in place.
-            let entries: HbmTensor<i32, Chip, m![Cache / Block]> = unsafe {
-                self
-                    .table
-                    .view()
-                    .tile::<m![{ Symbol<Chunks<W>> }], 1,
-                        m![{ Symbol<Chunks<W>> } = 1 # ({ Symbol<Chunks<W>> }), Cache / Block]>(p)
-                    .alias()
-            };
+            let entries = view::alias_tile::<
+                m![{ Symbol<Chunks<W>> }],
+                1,
+                m![Cache / Block],
+                m![Cache / Block],
+                _,
+                _,
+                _,
+            >(self.table, p);
             let (key, value) = Cached::last(context, (pool, &entries, self.history), p);
             (last_key, last_value) =
                 Cached::clean(context, (&key, &value), (self.slots, self.lanes, p));
@@ -871,7 +935,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         // A chunk holds two groups, or one and its remainder tiles, so the block before any of them
         // is the first group's own fresh panels: each record keeps its fill layouts beside them.
         const _: () = assert!(Query::SIZE <= 2 * TileGroup::SIZE * Row::SIZE);
-        let mut kept: Kept<KvHeads, Head> = (DmTensor::new(), DmTensor::new());
+        let mut kept: Kept<KvHeads, Head> = (dm(), dm());
         for r in 0..runs.records::<{ Domain::Group }>() {
             self.grouped::<TileGroup, _>(
                 context,
@@ -923,8 +987,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         // The first key panel loads ahead of the queries, so its fill runs under their copy.
         let key = source.key(context, 0);
         let queries = T::stage::<All>(context, self.query, self.start + first * 128);
-        let mut carry = state::Carry::<KvHeads, Groups, Head, T>::new();
-        let mut running = state::Running::<KvHeads, Groups, T>::new();
+        let mut carry = alloc::<state::Carry<KvHeads, Groups, Head, T>>();
+        let mut running = alloc::<state::Running<KvHeads, Groups, T>>();
         let (boundary, keeps) = boundary;
         self.seed::<T, _>(
             context,
@@ -970,9 +1034,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             > = map(
                 context,
                 Map::<DmTensor<bf16, _, _, _, _>>::cast(),
-                carry
-                    .view()
-                    .tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>>(i),
+                view::tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>, _>(carry.view(), i),
             );
             let tile: DmTensorView<
                 '_,
@@ -981,22 +1043,25 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
                 Cluster<KvHeads>,
                 Slice<KvHeads, Groups>,
                 m![{ Symbol<SingleTile> }, Row % 8, Head],
-            > = attended.view().relabel();
+            > = view::relabel(attended.view());
             let row = self.start + (first + i) * 128;
             contramap::<_, { Transport::Tdma }, (), _>(
                 context,
                 (
                     tile,
-                    output
-                        .view_mut()
-                        .tile::<m![All], 128, m![All = 128 #{!} All, KvHeads, Groups, Head]>(row)
-                        .relabel::<Chip, m![
-                            { Symbol<SingleTile> } #{!} (All / Row),
-                            Row,
-                            KvHeads,
-                            Groups,
-                            Head
-                        ]>(),
+                    view::relabel::<
+                        HbmTensorViewMut<
+                            _,
+                            Chip,
+                            m![ { Symbol<SingleTile> } #{!} (All / Row), Row, KvHeads, Groups, Head ],
+                        >,
+                        _,
+                    >(view::tile::<
+                        m![All],
+                        128,
+                        m![All = 128 #{!} All, KvHeads, Groups, Head],
+                        _,
+                    >(output.view_mut(), row)),
                 ),
             );
         }
@@ -1051,12 +1116,24 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         );
         let row = self.start + record.first() * 128;
         contramap::<_, { Transport::Tdma }, (), _>(
-        context,
-        (attended.view(), output
-                    .view_mut()
-                    .tile::<m![All], 1024, m![All = 1024 #{!} All, KvHeads, Groups, Head]>(row).relabel::<Chip,
-                        m![{ Symbol<TilePair> } #{!} (All / Row), Row, KvHeads, Groups, Head]>()),
-    );
+            context,
+            (
+                attended.view(),
+                view::relabel::<
+                    HbmTensorViewMut<
+                        _,
+                        Chip,
+                        m![{ Symbol<TilePair> } #{!} (All / Row), Row, KvHeads, Groups, Head],
+                    >,
+                    _,
+                >(view::tile::<
+                    m![All],
+                    1024,
+                    m![All = 1024 #{!} All, KvHeads, Groups, Head],
+                    _,
+                >(output.view_mut(), row)),
+            ),
+        );
     }
 
     /// Folds the run `wide` of 1024-key blocks, then the chunk's 512-key block and full 128-key panels,
@@ -1089,7 +1166,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
                 (&mut *carry, &mut *running),
             );
         }
-        let narrow = runs.narrow();
+        let narrow = runs.single();
         for r in 0..narrow.count() {
             self.attention.fold_block::<Narrow, _, _>(
                 context,
@@ -1113,10 +1190,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             let value = Scoring::<KvHeads, Groups, Head>::load_values(context, last.1.view());
             #[unroll]
             for i in 0..T::SIZE {
-                let query = queries
-                    .view()
-                    .tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>>(i);
-                let mut scores = Scores::<KvHeads, Groups>::new();
+                let query =
+                    view::tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>, _>(queries.view(), i);
+                let mut scores = alloc::<Scores<KvHeads, Groups>>();
                 self.attention
                     .scores(context, query, &key, scores.view_mut());
                 let scores = Queried::mask_scores(context, &scores, &mask);
@@ -1147,28 +1223,30 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         ),
     ) {
         let key = source.key(context, 0);
-        let mut scores = history::PanelScores::<KvHeads, Groups, P, T>::new();
+        let mut scores = alloc::<history::PanelScores<KvHeads, Groups, P, T>>();
         self.score_block::<P, _, _>(
             context,
             (key, |context: &mut Device, s| source.key(context, s), 0),
             queries,
             &mut scores,
         );
-        let score_rows = scores.view().relabel::<
-        Chip,
-        Cluster<KvHeads>,
-        Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, Row % 8, { Keys<P> }],
-    >();
-        let mut probabilities = history::Keyed::<KvHeads, Groups, P, T>::new();
-        let mut total = state::Running::<KvHeads, Groups, T>::new();
+        let score_rows = view::relabel::<
+            DmTensorView<
+                _,
+                Chip,
+                Cluster<KvHeads>,
+                Slice<KvHeads, Groups>,
+                m![{ Symbol<T> }, Row % 8, { Keys<P> }],
+            >,
+            _,
+        >(scores.view());
+        let mut probabilities = alloc::<history::Keyed<KvHeads, Groups, P, T>>();
+        let mut total = alloc::<state::Running<KvHeads, Groups, T>>();
         #[unroll]
         for t in 0..T::SIZE {
             let top = Queried::operand(
                 context,
-                running
-                    .view()
-                    .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
+                view::tile::<m![{ Symbol<T> }], 1, TileStatistic<T>, _>(running.view(), t),
             );
             Queried::exponentiate(
                 context,
@@ -1221,13 +1299,17 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         mut fill: F,
         probabilities: &history::Keyed<KvHeads, Groups, P, T>,
     ) -> history::Partials<KvHeads, Groups, Head, P, T> {
-        let probabilities = probabilities.view().relabel::<
-        Chip,
-        Cluster<KvHeads>,
-        Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, Row % 8, { Panels<P> }, Cache],
-    >();
-        let mut partials = history::Partials::<KvHeads, Groups, Head, P, T>::new();
+        let probabilities = view::relabel::<
+            DmTensorView<
+                _,
+                Chip,
+                Cluster<KvHeads>,
+                Slice<KvHeads, Groups>,
+                m![{ Symbol<T> }, Row % 8, { Panels<P> }, Cache],
+            >,
+            _,
+        >(probabilities.view());
+        let mut partials = alloc::<history::Partials<KvHeads, Groups, Head, P, T>>();
         let mut value = fill(context, 0);
         #[unroll]
         for s in 1..P::Span::SIZE {
@@ -1251,9 +1333,9 @@ mod tests {
     use super::super::chunks::{self, Words};
     use super::*;
     use crate::tensor::cache::{Blocks, Layer};
-    use crate::tensor::live::Rows;
-    use crate::tensor::live::tests::count;
+    use crate::tensor::{live::Rows, live::tests::count};
     use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::HbmBuffer;
     use furiosa_opt_std::runtime::launch;
     axes![KvHeads = 8, Groups = 4, Pairs = 2, Head = 128, Windows = 80];
     type FixtureRows = Rows<1024>;

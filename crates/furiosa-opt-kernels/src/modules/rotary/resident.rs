@@ -3,7 +3,7 @@
 use super::Rotary;
 use crate::Module;
 use crate::functional::rotary::{CoefficientRows, HeadSlice, Rotation, RowAxis, rotate};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 
 impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
     Module<(

@@ -3,9 +3,7 @@
 
 use crate::functional::shape::Reshape;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::layout::Single;
-use crate::tensor::memory::Rows;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, layout::Single, memory::Rows, prelude::*, view};
 use std::marker::PhantomData;
 
 /// Contiguous channel-first f32 image.
@@ -56,18 +54,25 @@ impl<
     fn execute(self, device: &mut Device) -> Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> {
         let (image, _) = self;
         const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-        let mut rows: Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> = HbmTensor::new();
+        let mut rows: Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 image.view(),
-                rows.view_mut().relabel::<m![1], m![
-                    H / PatchHeight,
-                    W / PatchWidth,
-                    C,
-                    H % PatchHeight,
-                    W % PatchWidth
-                ]>(),
+                view::relabel::<
+                    HbmTensorViewMut<
+                        _,
+                        m![1],
+                        m![
+                            H / PatchHeight,
+                            W / PatchWidth,
+                            C,
+                            H % PatchHeight,
+                            W % PatchWidth
+                        ],
+                    >,
+                    _,
+                >(rows.view_mut()),
             ),
         );
         rows
@@ -92,17 +97,24 @@ impl<
     fn execute(self, device: &mut Device) -> Image<Channels, Height, Width> {
         let (rows, _) = self;
         const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-        let mut image: Image<Channels, Height, Width> = HbmTensor::new();
+        let mut image: Image<Channels, Height, Width> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                rows.view().relabel::<m![1], m![
-                    Height / PatchHeight,
-                    Width / PatchWidth,
-                    Channels,
-                    Height % PatchHeight,
-                    Width % PatchWidth
-                ]>(),
+                view::relabel::<
+                    HbmTensorView<
+                        _,
+                        m![1],
+                        m![
+                            Height / PatchHeight,
+                            Width / PatchWidth,
+                            Channels,
+                            Height % PatchHeight,
+                            Width % PatchWidth
+                        ],
+                    >,
+                    _,
+                >(rows.view()),
                 image.view_mut(),
             ),
         );

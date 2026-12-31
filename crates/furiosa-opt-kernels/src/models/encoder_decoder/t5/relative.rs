@@ -1,6 +1,6 @@
 //! Learned attention bias between explicit query and key positions.
 
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 use std::marker::PhantomData;
 
 #[derive(Clone, Debug)]

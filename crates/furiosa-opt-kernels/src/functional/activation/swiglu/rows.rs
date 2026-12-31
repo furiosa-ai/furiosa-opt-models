@@ -17,10 +17,9 @@ use crate::functional::linear::tiling::BAND;
 use crate::functional::shape::Tiles;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
-use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
+use crate::tensor::{Chip, dm, prelude::*, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// The rows of one tile, both clusters': the rows of `U`.
 #[derive(Clone, Debug)]
@@ -70,13 +69,13 @@ impl<I: AxisName, R: AxisName, Chips: M> Swiglu
         let (mut gate, mut up): (
             Part<I, R, RowBlock<R>, Chips>,
             Part<I, R, RowBlock<R>, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         let (mut next_gate, mut next_up): (
             Part<I, R, RowBlock<R>, Chips>,
             Part<I, R, RowBlock<R>, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
-        let mut kept: Part<I, R, RowBlock<R>, Chips> = DmTensor::new();
-        let mut held: Part<I, R, RowBlock<R>, Chips> = DmTensor::new();
+        ) = (dm(), dm());
+        let mut kept: Part<I, R, RowBlock<R>, Chips> = dm();
+        let mut held: Part<I, R, RowBlock<R>, Chips> = dm();
         GateTile::load(device, &rows, 0, (&mut gate, &mut up));
         if const { <Ts<R, RowBlock<R>> as M>::SIZE > 1 } {
             GateTile::load(device, &rows, 1, (&mut next_gate, &mut next_up));
@@ -126,8 +125,8 @@ impl<I: AxisName, R: AxisName, Chips: M, Capacity: AxisName> Swiglu
         let tiles = live.rows().div_ceil(<T<R, Rows<BAND>> as M>::SIZE);
         let rows = GateTile::<R, Rows<BAND>>::tiled::<I, Chips>(input);
         let (mut gate, mut up): (Part<I, R, Rows<BAND>, Chips>, Part<I, R, Rows<BAND>, Chips>) =
-            (DmTensor::new(), DmTensor::new());
-        let mut kept: Part<I, R, Rows<BAND>, Chips> = DmTensor::new();
+            (dm(), dm());
+        let mut kept: Part<I, R, Rows<BAND>, Chips> = dm();
         // Tile t computes while tile t + 1 is written.
         GateTile::load(device, &rows, 0, (&mut gate, &mut up));
         for at in 0..tiles {
@@ -159,20 +158,20 @@ impl<I: AxisName, R: AxisName, B: AxisName, Chips: M> Swiglu
         if tiles == 0 {
             return input.interval();
         }
-        let rows = input
-            .value()
-            .view()
-            .relabel::<Chips, m![{ Ts<R, RowBlock<R>> }, { T<R, RowBlock<R>> }, Term, I]>();
+        let rows = view::relabel::<
+            HbmTensorView<_, Chips, m![{ Ts<R, RowBlock<R>> }, { T<R, RowBlock<R>> }, Term, I]>,
+            _,
+        >(input.value().view());
         let (mut gate, mut up): (
             Part<I, R, RowBlock<R>, Chips>,
             Part<I, R, RowBlock<R>, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         let (mut next_gate, mut next_up): (
             Part<I, R, RowBlock<R>, Chips>,
             Part<I, R, RowBlock<R>, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
-        let mut kept: Part<I, R, RowBlock<R>, Chips> = DmTensor::new();
-        let mut held: Part<I, R, RowBlock<R>, Chips> = DmTensor::new();
+        ) = (dm(), dm());
+        let mut kept: Part<I, R, RowBlock<R>, Chips> = dm();
+        let mut held: Part<I, R, RowBlock<R>, Chips> = dm();
         GateTile::<R, RowBlock<R>>::load::<I, Chips>(device, &rows, 0, (&mut gate, &mut up));
         if tiles > 1 {
             GateTile::<R, RowBlock<R>>::load::<I, Chips>(
@@ -223,9 +222,9 @@ impl<R: AxisName, U: AxisName> GateTile<R, U> {
     fn tiled<I: AxisName, Chips: M>(
         input: &HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
     ) -> Tiled<'_, I, R, U, Chips> {
-        input
-            .view()
-            .relabel::<Chips, m![{ Ts<R, U> }, { T<R, U> }, Term, I]>()
+        view::relabel::<HbmTensorView<_, Chips, m![{ Ts<R, U> }, { T<R, U> }, Term, I]>, _>(
+            input.view(),
+        )
     }
 
     /// Writes the gate and up halves of tile `at` of `rows` to `gate` and `up`.
@@ -237,16 +236,36 @@ impl<R: AxisName, U: AxisName> GateTile<R, U> {
         (gate, up): (&mut Part<I, R, U, Chips>, &mut Part<I, R, U, Chips>),
     ) {
         const { assert!(I::SIZE.is_multiple_of(64 * 512 / U::SIZE)) };
-        let tile = rows
-        .tile::<m![{ Ts<R, U> }], 1, m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term, I]>(
-            at,
+        let tile = view::tile::<
+            m![{ Ts<R, U> }],
+            1,
+            m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term, I],
+            _,
+        >(rows.clone(), at);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                view::tile::<
+                    m![Term],
+                    1,
+                    m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term = 1 # 2, I],
+                    _,
+                >(tile.clone(), 0),
+                gate.view_mut(),
+            ),
         );
-        contramap::<_, { Transport::Tdma }, (), _>(device, (tile.tile::<m![Term], 1, m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term = 1 # 2, I]>(
-        0,
-    ), gate.view_mut()));
-        contramap::<_, { Transport::Tdma }, (), _>(device, (tile.tile::<m![Term], 1, m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term = 1 # 2, I]>(
-        1,
-    ), up.view_mut()));
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                view::tile::<
+                    m![Term],
+                    1,
+                    m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term = 1 # 2, I],
+                    _,
+                >(tile, 1),
+                up.view_mut(),
+            ),
+        );
     }
 
     /// `bf16(bf16(silu(gate)) * up)` of one tile's halves into `product`.
@@ -275,11 +294,20 @@ impl<R: AxisName, U: AxisName> GateTile<R, U> {
         output: &mut HbmTensor<bf16, Chips, m![R, I]>,
         at: usize,
     ) {
-        let rows = output
-            .view_mut()
-            .relabel::<Chips, m![{ Ts<R, U> }, { T<R, U> }, I]>();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), rows.tile::<m![{ Ts<R, U> }], 1, m![{ Ts<R, U> } = 1 #{!} ({ Ts<R, U> }), { T<R, U> }, I]>(
-            at,
-        )));
+        let rows = view::relabel::<HbmTensorViewMut<_, Chips, m![{ Ts<R, U> }, { T<R, U> }, I]>, _>(
+            output.view_mut(),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                product.view(),
+                view::tile::<
+                    m![{ Ts<R, U> }],
+                    1,
+                    m![{ Ts<R, U> } = 1 #{!} ({ Ts<R, U> }), { T<R, U> }, I],
+                    _,
+                >(rows, at),
+            ),
+        );
     }
 }

@@ -6,11 +6,10 @@ use crate::functional::linear::panels::FeaturePanels;
 use crate::functional::linear::rows::panels::PromptRows;
 use crate::functional::linear::sharded::Sharded;
 use crate::modules::linear::Linear;
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
+use crate::tensor::{live::Live, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 #[derive(DeviceSend, Transfer)]
 #[transfer(flatten)]

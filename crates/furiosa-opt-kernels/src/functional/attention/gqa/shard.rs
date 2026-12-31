@@ -1,13 +1,14 @@
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 use crate::functional::attention::softmax::merge::LogSumExp;
-use crate::primitives::contract::Nest;
-use crate::primitives::order::{Packets, Turned};
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::order::{Lanes as _, Packets, Turned};
 use crate::primitives::reduce::{Along, Down};
+use crate::primitives::tag::{self, Guard};
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
+use crate::tensor::{alloc, prelude::*, scalar::Float, view};
 
 type Chip<G> = <G as Partition>::Chip;
 
@@ -174,17 +175,14 @@ pub(crate) trait Partition: Sized {
                 { ReduceOp::Max },
                 Statistics<Self, Count>,
                 Along<Self::Key, WideKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
-            >::on(|x| x.narrow(), |m| m.pad()),
+            >::on(|x| x.fours(), |m| m.pad()),
             logits.view(),
         );
         let weight: Slots<Self, Count> = zip_with(
             device,
             ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, max| {
                 x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
-                    .narrow()
-                    .sub(Branched::rf(PRESENT, max))
-                    .exp()
-                    .widen()
+                    .fp(|x| x.sub(tag::reg(PRESENT, max)).exp())
             }),
             (logits.view(), &max),
         );
@@ -195,7 +193,7 @@ pub(crate) trait Partition: Sized {
                 { ReduceOp::Sum },
                 Local<Self, Count>,
                 Along<Self::Key, WideKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
-            >::on(|x| x.narrow(), |s| s.pad().plus(1e-6f32)),
+            >::on(|x| x.fours(), |s| s.pad().plus(1e-6f32)),
             weight.view(),
         );
         let total = Sharded::<Self, Count>::operand(device, &sum);
@@ -239,17 +237,14 @@ pub(crate) trait Partition: Sized {
                 { ReduceOp::Max },
                 Statistics<Self, Count>,
                 Along<Self::Key, NarrowKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
-            >::on(|x| x.narrow(), |m| m.pad()),
+            >::on(|x| x.fours(), |m| m.pad()),
             logits.view(),
         );
         let weight: Slots<Self, Count, f32> = zip_with(
             device,
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, max| {
                 x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
-                    .narrow()
-                    .sub(Branched::rf(PRESENT, max))
-                    .exp()
-                    .widen()
+                    .fp(|x| x.sub(tag::reg(PRESENT, max)).exp())
             }),
             (logits.view(), &max),
         );
@@ -260,7 +255,7 @@ pub(crate) trait Partition: Sized {
                 { ReduceOp::Sum },
                 Local<Self, Count>,
                 Along<Self::Key, NarrowKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
-            >::on(|x| x.narrow(), |s| s.pad().plus(1e-6f32)),
+            >::on(|x| x.fours(), |s| s.pad().plus(1e-6f32)),
             weight.view(),
         );
         let total = Sharded::<Self, Count>::operand(device, &sum);
@@ -292,12 +287,12 @@ pub(crate) trait Partition: Sized {
         let low: Slots<Self, Count> = zip_with(
             device,
             ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, rounded| {
-                x.plain().narrow().sub(rounded).widen()
+                x.plain().fp(|x| x.sub(rounded))
             }),
             (weight.view(), &rounded),
         );
-        let mut a = Partial::<Self, Count>::new();
-        let mut b = Partial::<Self, Count>::new();
+        let mut a = alloc::<Partial<Self, Count>>();
+        let mut b = alloc::<Partial<Self, Count>>();
         let value = Sharded::<Self, Count>::values(device, &value);
         Sharded::<Self, Count>::weighted_sum(device, &high, &total, &value, a.view_mut());
         Sharded::<Self, Count>::weighted_sum(device, &low, &total, &value, b.view_mut());
@@ -328,7 +323,7 @@ pub(crate) trait Partition: Sized {
                     ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, top| {
                         x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
                             .first()
-                            .sub(Branched::rf(PRESENT, top))
+                            .sub(tag::reg(PRESENT, top))
                             .exp()
                             .pad()
                     }),
@@ -348,16 +343,22 @@ pub(crate) trait Partition: Sized {
                       share: &Statistics<Self>,
                       terms: &mut Terms<Self>,
                       at: usize| {
-            zip_with(device, ZipWith::<DmTensor<f32, _, _, _, m![{ Self::Rows }, { Self::Groups }, { Self::Head }]>>::eights(
-                |x,
-                share| x.plain().narrow().mul(share).widen(),
-            ), (
+            zip_with(
+                device,
+                ZipWith::<
+                    DmTensor<f32, _, _, _, m![{ Self::Rows }, { Self::Groups }, { Self::Head }]>,
+                >::eights(|x, share| x.plain().fp(|x| x.mul(share))),
+                (
                     term.view(),
                     share,
-                    terms
-                        .view_mut()
-                        .tile::<m![Summand], 1, m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand = 1 #{!} 2, { Self::Head } % 8]>(at),
-                ));
+                    view::tile::<
+                        m![Summand],
+                        1,
+                        m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand = 1 #{!} 2, { Self::Head } % 8],
+                        _,
+                    >(terms.view_mut(), at),
+                ),
+            );
         };
         let held: Statistics<Self> = Sharded::<Self, _>::operand(device, running);
         let top: Statistics<Self> = map(
@@ -378,7 +379,7 @@ pub(crate) trait Partition: Sized {
             (old.view(), &new_operand),
         );
         let divisor: Statistics<Self> = Sharded::<Self, _>::operand(device, &total);
-        let mut terms = Terms::<Self>::new();
+        let mut terms = alloc::<Terms<Self>>();
         let old_share = share(device, &old, &divisor);
         scaled(device, carry, &old_share, &mut terms, 0);
         let new_share = share(device, &new, &divisor);
@@ -402,7 +403,7 @@ pub(crate) trait Partition: Sized {
                     m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
                     m![{ Self::Head } % 8],
                 >,
-            >::on(|x| x.narrow(), |s| s.widen()),
+            >::on(|x| x.fours(), |s| s.eights()),
             terms.view(),
         );
         let statistic: Local<Self> = zip_with(
@@ -416,8 +417,7 @@ pub(crate) trait Partition: Sized {
     }
 }
 
-const PRESENT: TagGuard =
-    TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+const PRESENT: Guard = Guard::clear(0);
 
 /// A shard's keys in registers, eight a lane group.
 type Keys<G, Count> = TrfTensor<
@@ -464,7 +464,7 @@ impl<G: Partition, Count: M> Sharded<G, Count> {
     }
 
     #[inline(always)]
-    fn qk_logits<Out: CommitScalar<Lane = f32> + FetchCast<f32>, Q: M, B: M>(
+    fn qk_logits<Out: Float, Q: M, B: M>(
         device: &mut Device,
         query: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, Q>,
         key: &Keys<G, Count>,
@@ -481,30 +481,16 @@ impl<G: Partition, Count: M> Sharded<G, Count> {
         let mask: Mask<G, Count> = map(
             device,
             Map::<Mask<G, Count>, BiasOrder<G, Count>>::tagged([Cmp::Equal(0.0f32); 4], |x| {
-                x.and(0.0f32).or(Branched::imm(
-                    TagGuard::matches([
-                        BitReq::One,
-                        BitReq::Ignore,
-                        BitReq::Ignore,
-                        BitReq::Ignore,
-                    ]),
-                    f32::from_bits(u32::MAX),
-                ))
+                x.and(0.0f32)
+                    .or(tag::imm(Guard::set(0), f32::from_bits(u32::MAX)))
             }),
             bias.clone(),
         );
         let bias: Mask<G, Count> = map(
             device,
             Map::<Mask<G, Count>, BiasOrder<G, Count>>::tagged([Cmp::Equal(0.0f32); 4], |x| {
-                x.and(0.0f32).or(Branched::imm(
-                    TagGuard::matches([
-                        BitReq::Zero,
-                        BitReq::Ignore,
-                        BitReq::Ignore,
-                        BitReq::Ignore,
-                    ]),
-                    f32::NEG_INFINITY,
-                ))
+                x.and(0.0f32)
+                    .or(tag::imm(Guard::clear(0), f32::NEG_INFINITY))
             }),
             bias,
         );
@@ -523,12 +509,7 @@ impl<G: Partition, Count: M> Sharded<G, Count> {
                     Packets<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>,
                 >,
             >::then(LaneMode::Interleaved, |x| {
-                x.plain()
-                    .and(&mask)
-                    .narrow()
-                    .div(G::DIVISOR)
-                    .widen()
-                    .plus(&bias)
+                x.plain().and(&mask).fp(|x| x.div(G::DIVISOR)).plus(&bias)
             }),
             (query, key, ()),
         )
@@ -595,9 +576,7 @@ impl<G: Partition, Count: M> Sharded<G, Count> {
                     Packets<m![{ Count }, { G::Groups }, { G::Head } / 8], m![1]>,
                     Packets<m![{ Count }, { G::Groups }, { G::Head } / 8], m![{ G::Head } % 8]>,
                 >,
-            >::then(LaneMode::Interleaved, |x| {
-                x.plain().narrow().div(total).widen()
-            }),
+            >::then(LaneMode::Interleaved, |x| x.plain().fp(|x| x.div(total))),
             (weight.view(), value, output),
         );
     }

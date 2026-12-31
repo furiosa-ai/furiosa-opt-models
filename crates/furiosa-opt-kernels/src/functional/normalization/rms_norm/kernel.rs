@@ -3,15 +3,13 @@
 use crate::functional::On;
 use crate::functional::normalization::RmsNorm;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::{Along, SliceReduce};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
-use crate::tensor::Parameter;
-use crate::tensor::layout::Flat;
-use crate::tensor::scalar::F32;
+use crate::tensor::scalar::{F32, Readable};
+use crate::tensor::{Parameter, dm, layout::Flat, prelude::*, view};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// `Rows` rows, a `Part` of each in a slice, and `Rows` rows whole.
 pub(crate) type Parts<D, X, C, S, Rows, Width, Part> =
@@ -76,7 +74,7 @@ where
                 Along<Width, Eights<Rows, m![Width], 16>, Rows>,
                 T,
             >::on(
-                |x| x.narrow().square(),
+                |x| x.fours().square(),
                 |sum| {
                     sum.div(const { Width::SIZE as f32 })
                         .pad()
@@ -135,7 +133,7 @@ impl<const UNIT: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part, GC> Rm
     >
 where
     Device: AsMut<TuContext<UNIT>>,
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     Width: AxisName,
     X: M,
     C: M,
@@ -155,8 +153,8 @@ where
                 "a norm's gain lies in as many clusters as its rows"
             );
         }
-        // SAFETY: as many clusters, each holding the gain its own rows take.
-        let gain = unsafe { gain.view().reshape::<X, C, S, m![Width % ({ Part })]>() };
+        let gain =
+            view::relabel::<DmTensorView<_, X, C, S, m![Width % ({ Part })]>, _>(gain.view());
         Held::<_, _, _, _, Rows, _>(rows).normalize::<UNIT, EPSILON>(device, |device| {
             contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device, gain,
@@ -172,7 +170,7 @@ impl<const EPSILON: usize, D, Width, X, C, S, Rows, Part, GC> RmsNorm
         F32<EPSILON>,
     )
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     Width: AxisName,
     X: M,
     C: M,
@@ -197,7 +195,7 @@ impl<const EPSILON: usize, D, Width, X, C, S, Rows, Part, T> RmsNorm
         F32<EPSILON>,
     )
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     Width: AxisName,
     X: M,
     C: M,
@@ -233,7 +231,7 @@ struct Held<'a, D: Scalar, X: M, C: M, S: M, Rows: M, E: M>(
 
 impl<D, X: M, C: M, S: M, Rows: M + 'static, E: M + 'static> Held<'_, D, X, C, S, Rows, E>
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
 {
     /// `rows / sqrt(squares) * gain`, by as many rows at a time as a register holds the factors of.
     #[inline(always)]
@@ -251,8 +249,8 @@ where
             let gain = gain(device);
             return map(
             device,
-            Map::<DmTensor<bf16, X, C, S, m![{ Rows }, { E }]>, Eights<Rows, E, FETCHED>, T>::on(
-                |x| x.narrow().mul(&inverse).mul1(&gain).widen(),
+            Map::<DmTensor<bf16, X, C, S, m![{ Rows }, { E }]>, Eights<Rows, E, FETCHED>, T>::fours(
+                |x| x.mul(&inverse).mul1(&gain),
             ),
             self.0.view(),
         );
@@ -264,36 +262,30 @@ where
             m![{ Tiles<R, E> } = 1 # ({ Tiles<R, E> }), { Step<R, E> }, { Kept }];
         type Place<R, E> = m![{ Tiles<R, E> } = 1 #{!} ({ Tiles<R, E> }), { Step<R, E> }, { E }];
         let gain = gain(device);
-        let mut output: DmTensor<bf16, X, C, S, Chunks<Rows, E, E>> = DmTensor::new();
-        // SAFETY: a tile's rows are its chunks' in order.
+        let mut output: DmTensor<bf16, X, C, S, Chunks<Rows, E, E>> = dm();
         let (rows, squares) = (
-            unsafe { self.0.view().reshape::<X, C, S, Chunks<Rows, E, E>>() },
-            unsafe {
-                squares
-                    .view()
-                    .reshape::<X, C, S, Chunks<Rows, E, m![1 # 8]>>()
-            },
+            view::relabel::<DmTensorView<_, X, C, S, Chunks<Rows, E, E>>, _>(self.0.view()),
+            view::relabel::<DmTensorView<_, X, C, S, Chunks<Rows, E, m![1 # 8]>>, _>(
+                squares.view(),
+            ),
         );
         #[unroll]
         for chunk in 0..const { Rows::SIZE / VrfRows::<Rows, E>::SIZE } {
-            let squares = squares
-                .clone()
-                .tile::<Tiles<Rows, E>, 1, Chunk<Rows, E, m![1 # 8]>>(chunk)
-                .unpad::<m![{ Step<Rows, E> }, 1 # 8]>();
-            let rows = rows
-                .clone()
-                .tile::<Tiles<Rows, E>, 1, Chunk<Rows, E, E>>(chunk)
+            let squares = view::tile::<Tiles<Rows, E>, 1, Chunk<Rows, E, m![1 # 8]>, _>(
+                squares.clone(),
+                chunk,
+            )
+            .unpad::<m![{ Step<Rows, E> }, 1 # 8]>();
+            let rows = view::tile::<Tiles<Rows, E>, 1, Chunk<Rows, E, E>, _>(rows.clone(), chunk)
                 .unpad::<m![{ Step<Rows, E> }, { E }]>();
             let inverse = Self::inverse::<Step<Rows, E>>(device, squares);
-            let place = output
-                .view_mut()
-                .tile::<Tiles<Rows, E>, 1, Place<Rows, E>>(chunk);
-            map(device, Map::<DmTensor<bf16, X, C, S, Place<Rows, E>>, Eights<Step<Rows, E>, E, FETCHED>, T>::on(
-            |x| x.narrow().mul(&inverse).mul1(&gain).widen(),
+            let place =
+                view::tile::<Tiles<Rows, E>, 1, Place<Rows, E>, _>(output.view_mut(), chunk);
+            map(device, Map::<DmTensor<bf16, X, C, S, Place<Rows, E>>, Eights<Step<Rows, E>, E, FETCHED>, T>::fours(
+            |x| x.mul(&inverse).mul1(&gain),
         ), (rows, place));
         }
-        // SAFETY: the inverse of the split above.
-        unsafe { output.reshape() }
+        view::relabel(output)
     }
 
     /// `1 / sqrt(square)` of each row, in the registers of the slices that hold a part of it.
@@ -309,7 +301,7 @@ where
 }
 
 impl<
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
     Width: AxisName,
     X: M,
     C: M,
@@ -338,7 +330,7 @@ impl<
                 Along<Width, Order<Rows, Width, Part>, Rows, m![1 # 8], true>,
                 T,
             >::on(
-                |x| x.narrow().square(),
+                |x| x.fours().square(),
                 |sum| {
                     sum.div(const { Width::SIZE as f32 })
                         .pad()
@@ -347,8 +339,7 @@ impl<
             ),
             self.0.view(),
         );
-        // SAFETY: every slice of a group holds the same reduced square.
-        let squares: RowSquares<X, C, S, Rows> = unsafe { squares.reshape() };
+        let squares: RowSquares<X, C, S, Rows> = view::relabel(squares);
         self.divide::<8, T>(device, &squares, gain)
     }
 }

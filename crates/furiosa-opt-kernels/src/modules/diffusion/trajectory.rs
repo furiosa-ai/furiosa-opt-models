@@ -2,7 +2,7 @@
 //! cascades of trajectories.
 
 use crate::Module;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 
 /// FP32 values of a sample, a prediction or a schedule coefficient.
 pub type Values<S> = HbmTensor<f32, m![1], S>;

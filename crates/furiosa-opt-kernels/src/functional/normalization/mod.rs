@@ -2,11 +2,9 @@
 //! types, beside one file per norm.
 
 use crate::primitives::hardware::engine::VRF;
-use crate::tensor::Ones;
-use crate::tensor::scalar::F32;
+use crate::tensor::{Ones, prelude::*, scalar::F32};
 pub use adaptive::Shift;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 pub use gain::{Centered, Epsilon};
 pub use rms_norm::EPSILON;
 

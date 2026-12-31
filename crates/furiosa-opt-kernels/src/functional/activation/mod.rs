@@ -5,15 +5,15 @@ use crate::functional::elementwise::{Elements, Registers, Rows, Slices, Window};
 use crate::functional::normalization::Spread;
 use crate::functional::shape::packed::Timestep;
 use crate::primitives::hardware::engine::VRF;
+use crate::primitives::order::{Lanes as _, Own};
+use crate::primitives::stage::Stash;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::layout::Flat;
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{layout::Flat, live::Live, prelude::*, scalar::Float, view};
 
-pub use softplus::softplus;
-
-pub mod softplus;
 pub mod swiglu;
+
+/// Above it torch's `softplus` returns its argument.
+const THRESHOLD: f32 = 20.0;
 
 /// The rows of an activation, by where they lie: [`silu`].
 pub trait Silu {
@@ -30,9 +30,7 @@ pub trait Swiglu {
 }
 
 /// `x * sigmoid(x)`.
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M> Silu
-    for &HbmTensor<D, Chips, S>
-{
+impl<D: Float, S: M + 'static, Chips: M> Silu for &HbmTensor<D, Chips, S> {
     type Output = HbmTensor<D, Chips, S>;
 
     #[inline(always)]
@@ -90,11 +88,7 @@ impl<In: AxisName, Chips: M> Silu for HbmTensorView<'_, f32, Chips, m![Timestep,
 
 /// `x * sigmoid(1.702 * x)`.
 #[inline(always)]
-pub fn quick_gelu<
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    S: M + 'static,
-    Chips: M + 'static,
->(
+pub fn quick_gelu<D: Float, S: M + 'static, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -109,7 +103,7 @@ pub fn quick_gelu<
 
 /// The Gaussian error linear unit.
 #[inline(always)]
-pub fn gelu<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>(
+pub fn gelu<D: Float, S: M + 'static, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -134,11 +128,7 @@ pub fn gelu<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips:
 /// `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))`, the tanh approximation of GELU, in FP32 over
 /// three passes.
 #[inline(always)]
-pub fn gelu_tanh<
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    S: M + 'static,
-    Chips: M + 'static,
->(
+pub fn gelu_tanh<D: Float, S: M + 'static, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -152,12 +142,7 @@ pub fn gelu_tanh<
     type FlatE<S> = m![{ Symbol<Flat<Elements<S>>> }];
     // `1 + 0.044715 x^2`, the tanh of it times `sqrt(2/pi) x`, then the product.
     Window::<S>::map(device, input, |device, input| {
-        // SAFETY: flattening preserves slice ownership and contiguous element order.
-        let input = unsafe {
-            input
-                .view()
-                .reshape::<Chips, m![1 # 2], Slices<S>, FlatE<S>>()
-        };
+        let input = view::flatten(input.view());
         let source = contramap::<
             VrfTensor<f32, Chips, m![1 # 2], Slices<S>, FlatE<S>>,
             { Transport::Direct(Tu::Sub) },
@@ -185,14 +170,13 @@ pub fn gelu_tanh<
             }),
             (tanh.view(), &source),
         );
-        // SAFETY: inverse of the local flattening above.
-        unsafe { output.reshape() }
+        view::unflatten(output)
     })
 }
 
 /// The logistic function.
 #[inline(always)]
-pub fn sigmoid<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
+pub fn sigmoid<D: Float, S: M + 'static, Chips: M>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -207,7 +191,7 @@ pub fn sigmoid<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chi
 
 /// The hyperbolic tangent.
 #[inline(always)]
-pub fn tanh<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>(
+pub fn tanh<D: Float, S: M + 'static, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -232,12 +216,41 @@ pub fn swiglu<A: Swiglu>(device: &mut Device, args: A) -> A::Output {
     args.execute(device)
 }
 
+/// `ln(1 + exp(x))`, and `x` itself above the threshold, as torch computes it.
+#[inline(always)]
+pub fn softplus<D: Float, S: M + 'static, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        let source = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            input.view(),
+        );
+        let held = map(
+            &mut *device,
+            Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| x.min(THRESHOLD)),
+            input.view(),
+        );
+        let grown = map(
+            &mut *device,
+            Map::<Rows<f32, S, Chips>>::on(|x| x.exp().add(1_f32)),
+            held.view(),
+        );
+        map(
+            device,
+            Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| x.fp(|x| x.ln()).max(&source)),
+            grown.view(),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Module;
     use crate::models::decoder::muse_glimmer::Sigmoid;
     use crate::models::encoder::clip::QuickGelu;
-    use crate::modules::activation::{Gelu, NewGelu, Tanh};
+    use crate::modules::activation::{Gelu, NewGelu, Softplus, Tanh};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -380,5 +393,47 @@ mod tests {
         };
         matches::<_, m![Gates]>(NewGelu, definition).await;
         matches::<_, m![Rows, Expanded]>(NewGelu, definition).await;
+    }
+
+    axes![Steps = 4096];
+
+    #[device(chip = 1)]
+    fn softplus(
+        device: &mut Device,
+        input: &HbmTensor<f32, m![1], m![Steps]>,
+    ) -> HbmTensor<f32, m![1], m![Steps]> {
+        Softplus.forward(device, input)
+    }
+
+    /// Every element is torch's `softplus(x)` to FP32 precision, `x` itself above the threshold.
+    #[tokio::test(flavor = "current_thread")]
+    async fn softplus_matches_definition() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(softplus.topology());
+        let values: Vec<f32> = (0..Steps::SIZE)
+            .map(|at| (at as f32 - 2048.0) / 64.0)
+            .collect();
+        let input = HostTensor::<f32, m![Steps]>::from_vec(values.iter().copied())
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let output = launch(softplus, (&mut device, &input))
+            .await
+            .unwrap()
+            .to_host::<m![Steps]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (&x, &y) in values.iter().zip(&output) {
+            let expected = if x > 20.0 {
+                x
+            } else {
+                f64::from(x).exp().ln_1p() as f32
+            };
+            assert!(
+                (y - expected).abs() <= 1e-5 * expected.max(1.0),
+                "softplus({x}) = {y}, expected {expected}"
+            );
+        }
     }
 }

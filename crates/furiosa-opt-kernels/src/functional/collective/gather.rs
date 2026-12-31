@@ -3,8 +3,7 @@
 
 use crate::functional::collective::{AllGather, ChipMap, Part, Rows, Shard};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, live::Live, prelude::*, view};
 use std::marker::PhantomData;
 
 /// The rows of `N` chips' parts of `S` rows each, the parts in chip order.
@@ -34,14 +33,14 @@ impl<const T: usize> AxisName for TileRows<T> {
 }
 
 /// One independently allocated gather tile, with every chip's rows in chip order.
-pub type Tile<D, const N: usize, W, const T: usize> = Rows<D, N, Pieces<TileRows<T>, N>, W>;
+pub(crate) type Tile<D, const N: usize, W, const T: usize> = Rows<D, N, Pieces<TileRows<T>, N>, W>;
 
 /// Allocates each tensor where the device creates its array.
 pub(crate) struct Fresh<X>(pub(crate) X);
 
-impl<D: Scalar, C: M, E: M> Default for Fresh<HbmTensor<D, C, E>> {
+impl<D: MaterializableScalar, C: M, E: M> Default for Fresh<HbmTensor<D, C, E>> {
     fn default() -> Self {
-        Self(HbmTensor::new())
+        Self(hbm())
     }
 }
 
@@ -96,8 +95,9 @@ impl<D: MaterializableScalar, V: AxisName, const N: usize>
             (),
             _,
         >(device, &parts);
-        // SAFETY: every chip holds the parts in chip order, which is the order of `V`.
-        unsafe { output.reshape::<ChipMap<N>, m![V]>() }
+        // The chips take the name that the parts lose.
+        let whole: HbmTensor<_, Broadcast<N>, m![V]> = view::relabel(output);
+        view::relabel(whole)
     }
 }
 
@@ -108,11 +108,11 @@ impl<D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Rows<D, N, Pieces<S, N>, W> {
         let input = self;
-        let mut output: HbmTensor<D, Broadcast<N>, m![{ Symbol<Shard<N>> }, S, W]> =
-            HbmTensor::new();
+        let mut output: HbmTensor<D, Broadcast<N>, m![{ Symbol<Shard<N>> }, S, W]> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(device, (input.view(), output.view_mut()));
-        // SAFETY: every chip holds the parts in chip order, each its rows in order.
-        unsafe { output.reshape() }
+        let whole: HbmTensor<D, Broadcast<N>, m![{ Symbol<Pieces<S, N>> }, W]> =
+            view::relabel(output);
+        view::relabel(whole)
     }
 }
 
@@ -138,21 +138,27 @@ where
         type Slots<const N: usize, W, const T: usize> = m![{ Symbol<Shard<N>> }, { L<T> }, W];
         let mut tiles: [Fresh<Tile<D, N, W, T>>; K] = Default::default();
         if interval.rows() > 0 && interval.start() < HEAD {
-            let source = input
-                .view()
-                .tile::<m![S], HEAD, m![S = ({ L<HEAD> }) # S, W]>(0)
-                .relabel::<ChipMap<N>, m![{ L<HEAD> } # S, W]>();
-            let target = tiles[0]
-                .0
-                .view_mut()
-                .relabel::<Broadcast<N>, Slots<N, W, T>>()
-                .tile::<m![{ L<T> }], HEAD, m![
-                    { Symbol<Shard<N>> },
-                    { L<T> } = ({ L<HEAD> }) #{!} ({ L<T> }),
-                    W
-                ]>(0)
-                .relabel::<Broadcast<N>, m![{ Symbol<Shard<N>> }, { L<HEAD> } #{!} ({ L<T> }), W]>(
-                );
+            let source = view::relabel::<HbmTensorView<_, ChipMap<N>, m![{ L<HEAD> } # S, W]>, _>(
+                view::tile::<m![S], HEAD, m![S = ({ L<HEAD> }) # S, W], _>(input.view(), 0),
+            );
+            let target = view::relabel::<
+                HbmTensorViewMut<
+                    _,
+                    Broadcast<N>,
+                    m![{ Symbol<Shard<N>> }, { L<HEAD> } #{!} ({ L<T> }), W],
+                >,
+                _,
+            >(view::tile::<
+                m![{ L<T> }],
+                HEAD,
+                m![ { Symbol<Shard<N>> }, { L<T> } = ({ L<HEAD> }) #{!} ({ L<T> }), W ],
+                _,
+            >(
+                view::relabel::<HbmTensorViewMut<_, Broadcast<N>, Slots<N, W, T>>, _>(
+                    tiles[0].0.view_mut(),
+                ),
+                0,
+            ));
             contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
         }
         #[unroll]
@@ -162,14 +168,15 @@ where
                 && interval.start() < begin + T
                 && interval.start() + interval.rows() > begin
             {
-                let source = input
-                    .view()
-                    .tile::<m![S], T, m![S = ({ L<T> }) # S, W]>(HEAD + T * t)
-                    .relabel::<ChipMap<N>, m![{ L<T> } # S, W]>();
-                let target = tiles[t + 1]
-                    .0
-                    .view_mut()
-                    .relabel::<Broadcast<N>, Slots<N, W, T>>();
+                let source = view::relabel::<HbmTensorView<_, ChipMap<N>, m![{ L<T> } # S, W]>, _>(
+                    view::tile::<m![S], T, m![S = ({ L<T> }) # S, W], _>(
+                        input.view(),
+                        HEAD + T * t,
+                    ),
+                );
+                let target = view::relabel::<HbmTensorViewMut<_, Broadcast<N>, Slots<N, W, T>>, _>(
+                    tiles[t + 1].0.view_mut(),
+                );
                 contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
             }
         }

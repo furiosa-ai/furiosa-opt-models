@@ -9,9 +9,7 @@ use crate::functional::rotary::group;
 use crate::functional::rotary::group::Tile;
 use crate::modules::language::Selected;
 use crate::modules::rotary::SplitHalf;
-use crate::tensor::Chip;
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, hbm, live::Live, prelude::*};
 use std::marker::PhantomData;
 
 #[derive(DeviceSend)]
@@ -83,7 +81,7 @@ where
         let operands: &'a Operands<_, _, _, _, _, _, _, Waves, W> = operands;
         let work = operands.work.read::<R>();
         let mut rotation = SplitHalf {
-            frequency: HbmTensor::new(),
+            frequency: hbm(),
             head: PhantomData,
         };
         let live = live.count::<Tile>();

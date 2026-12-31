@@ -2,9 +2,8 @@
 
 use crate::Module;
 use crate::functional::rotary::{Phases, Qkv};
-use crate::tensor::layout;
+use crate::tensor::{layout, prelude::*};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 #[derive(DeviceSend)]
 pub struct Adjacent<Head>(pub PhantomData<Head>);

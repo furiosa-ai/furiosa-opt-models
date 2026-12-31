@@ -12,14 +12,13 @@ use crate::functional::linear::argmax::Candidates;
 use crate::functional::linear::{Groups, kernel};
 use crate::functional::normalization;
 use crate::functional::normalization::{FeatureSlices, Spread};
+use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::hardware::engine::TRF;
-use crate::primitives::order::{Packets, Turned};
+use crate::primitives::order::{Lanes as _, Packets, Turned};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Chip;
 use crate::tensor::layout::{RowGroups as Layout, Tile};
-use crate::tensor::view;
+use crate::tensor::{Chip, dm, prelude::*, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 
 /// A slice's data memory is sixteen pages of 32 KiB.
@@ -244,9 +243,7 @@ where
                             { Groups<Rows> }
                         ]>()
                         .plain()
-                        .narrow()
-                        .add(&bias)
-                        .widen()
+                        .fp(|x| x.add(&bias))
                     },
                     (),
                 );
@@ -278,11 +275,12 @@ where
         let bias = bias.borrow();
         Pass::<Hidden, V>::each(device, weight.borrow(), |device, weight, pass| {
             for tile in 0..<m![Rows / ({ RowTile<Rows> })] as M>::SIZE {
-                let input = input.view().tile::<m![Rows / ({ RowTile<Rows> })], 1, m![
-                    Rows / ({ RowTile<Rows> }) = 1 # (Rows / ({ RowTile<Rows> })),
-                    Rows % ({ RowTile<Rows> }),
-                    Hidden % ({ Feature<Hidden> })
-                ]>(tile);
+                let input = view::tile::<
+                    m![Rows / ({ RowTile<Rows> })],
+                    1,
+                    m![ Rows / ({ RowTile<Rows> }) = 1 # (Rows / ({ RowTile<Rows> })), Rows % ({ RowTile<Rows> }), Hidden % ({ Feature<Hidden> }) ],
+                    _,
+                >(input.view(), tile);
                 let lanes =
                     Pass::<Hidden, V>::lanes::<Rows, m![Rows % ({ RowTile<Rows> }) / 8], _, _>(
                         &mut *device,
@@ -326,33 +324,30 @@ where
                             Rows % ({ RowTile<Rows> }) / 8
                         ]>()
                         .plain()
-                        .narrow()
-                        .add(&bias)
-                        .widen()
+                        .fp(|x| x.add(&bias))
                     },
                     (),
                 );
                 contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    logits.view(),
-                    scores
-                        .view_mut()
-                        .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
-                            Rows,
-                            V / ({ Block<Hidden, V> }),
-                            1 #{!} ({ Passes<Hidden, V> }),
-                            V % ({ PassRows<Hidden, V> })
-                        ]>(pass)
-                        .tile::<m![Rows / ({ RowTile<Rows> })], 1, m![
-                            1 #{!} (Rows / ({ RowTile<Rows> })),
-                            Rows % ({ RowTile<Rows> }),
-                            V / ({ Block<Hidden, V> }),
-                            1 #{!} ({ Passes<Hidden, V> }),
-                            V % ({ PassRows<Hidden, V> })
-                        ]>(tile),
-                ),
-            );
+                    device,
+                    (
+                        logits.view(),
+                        view::tile::<
+                            m![Rows / ({ RowTile<Rows> })],
+                            1,
+                            m![ 1 #{!} (Rows / ({ RowTile<Rows> })), Rows % ({ RowTile<Rows> }), V / ({ Block<Hidden, V> }), 1 #{!} ({ Passes<Hidden, V> }), V % ({ PassRows<Hidden, V> }) ],
+                            _,
+                        >(
+                            view::tile::<
+                                m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })],
+                                1,
+                                m![ Rows, V / ({ Block<Hidden, V> }), 1 #{!} ({ Passes<Hidden, V> }), V % ({ PassRows<Hidden, V> }) ],
+                                _,
+                            >(scores.view_mut(), pass),
+                            tile,
+                        ),
+                    ),
+                );
             }
         });
     }
@@ -388,23 +383,29 @@ impl<Hidden: AxisName, V: AxisName> Pass<Hidden, V> {
         let mut run = |device: &mut Device, start: usize| {
             let mut current = contramap::<Weights<Chips, Hidden, V>, { Transport::Tdma }, (), _>(
                 device,
-                weight
-                    .view()
-                    .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
-                        V / ({ Block<Hidden, V> }),
-                        V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
-                    ]>(start),
+                view::tile::<
+                    m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })],
+                    1,
+                    m![ V / ({ Block<Hidden, V> }), V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden ],
+                    _,
+                >(weight.view(), start),
             );
             #[unroll]
             for step in 0..const { Self::TOGETHER } {
-                let mut next: Weights<Chips, Hidden, V> = DmTensor::new();
+                let mut next: Weights<Chips, Hidden, V> = dm();
                 if step + 1 < const { Self::TOGETHER } {
-                    contramap::<_, { Transport::Tdma }, (), _>(device, (weight
-                    .view()
-                    .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
-                        V / ({ Block<Hidden, V> }),
-                        V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
-                    ]>(start + step + 1), next.view_mut()));
+                    contramap::<_, { Transport::Tdma }, (), _>(
+                        device,
+                        (
+                            view::tile::<
+                                m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })],
+                                1,
+                                m![ V / ({ Block<Hidden, V> }), V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden ],
+                                _,
+                            >(weight.view(), start + step + 1),
+                            next.view_mut(),
+                        ),
+                    );
                 }
                 pass(&mut *device, &current, start + step);
                 current = next;
@@ -427,12 +428,15 @@ impl<Hidden: AxisName, V: AxisName> Pass<Hidden, V> {
         at: usize,
     ) -> VrfTensor<f32, Chips, Cluster<V>, Reduced<Hidden, V>, m![V % ({ PassRows<Hidden, V> })]>
     {
-        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(device, bias.view()
-                .tile::<
-                    m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })],
-                    1,
-                    Column<Hidden, V>,
-                >(at))
+        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            view::tile::<
+                m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })],
+                1,
+                Column<Hidden, V>,
+                _,
+            >(bias.view(), at),
+        )
     }
 
     /// `Count` lane groups of the input rows as the tensor-register lanes of every slice, each slice
@@ -483,16 +487,17 @@ impl<Hidden: AxisName, V: AxisName> Pass<Hidden, V> {
         } else if const { Hidden::SIZE > 16 * 256 } {
             // A slice holds several switch packets, delivered with other slices' parts innermost, so
             // the parts are written in DM before their lanes fill in feature order.
-            // SAFETY: both clusters hold every row, so only the cluster axis is renamed.
-            let input =
-                unsafe { input.reshape::<Chips, Cluster<V>, FeatureSlices<Hidden>, Element>() };
+            let input = view::relabel::<
+                DmTensorView<_, Chips, Cluster<V>, FeatureSlices<Hidden>, Element>,
+                _,
+            >(input);
             let mut staged: DmTensor<
                 bf16,
                 Chips,
                 Cluster<V>,
                 Slices<Hidden, V>,
                 m![{ Count }, { Layout<Rows>::Lanes }, Hidden % ({ C<Hidden> })],
-            > = DmTensor::new();
+            > = dm();
             contramap::<
                 DmTensor<_, _, _, Slices<Hidden, V>, m![1]>,
                 { Transport::Switch(Tu::Sub) },
@@ -527,9 +532,10 @@ impl<Hidden: AxisName, V: AxisName> Pass<Hidden, V> {
             )
         } else {
             // Both physical clusters already hold every row; only the logical cluster axis changes.
-            // SAFETY: both clusters hold every row, so only the cluster axis is renamed.
-            let input =
-                unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
+            let input = view::relabel::<
+                DmTensorView<_, Chips, Cluster<V>, m![Hidden / 16 # 256], Element>,
+                _,
+            >(input);
             contramap::<
                 TrfTensor<_, _, _, _, _, _>,
                 { Transport::Switch(Tu::Sub) },

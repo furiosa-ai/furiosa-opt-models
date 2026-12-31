@@ -5,8 +5,6 @@
 //! each pass lands its output-column slab in DM through TDMA. The contraction
 //! is shared with ordinary row projections.
 
-use furiosa_opt_std::prelude::*;
-
 use super::live::Slab;
 use super::{
     B, Blocked, Bs, Chunked, Cluster, Hr, KeptOutputs, Ks, Np, PassOutputs, Result, Rows, Store,
@@ -15,6 +13,7 @@ use super::{
 use super::{InDm, Load, Offset, Passes, Register};
 use crate::functional::linear::grouped::Layout;
 use crate::primitives::{Transport, contramap};
+use crate::tensor::{dm, prelude::*, scalar::Float, view};
 
 type Tile = crate::tensor::live::Rows<256>;
 
@@ -36,13 +35,12 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
         };
         contramap::<Weight<I, O, R, Chips>, { Transport::Tdma }, (), _>(
             device,
-            self.0.view().tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                O / ({ Np<I, O, R> }) = 1 # (O / ({ Np<I, O, R> })),
-                O % ({ Np<I, O, R> }) / 32,
-                I / ({ Ks<I, O, Tile> }),
-                O % 32,
-                I % ({ Ks<I, O, Tile> })
-            ]>(pass),
+            view::tile::<
+                m![O / ({ Np<I, O, R> })],
+                1,
+                m![ O / ({ Np<I, O, R> }) = 1 # (O / ({ Np<I, O, R> })), O % ({ Np<I, O, R> }) / 32, I / ({ Ks<I, O, Tile> }), O % 32, I % ({ Ks<I, O, Tile> }) ],
+                _,
+            >(self.0.view(), pass),
         )
     }
 }
@@ -74,22 +72,26 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
         if const { (<KeptOutputs<I, O, R> as AxisName>::SIZE * D::BITS / 8).is_multiple_of(256) } {
             self.0.store(device, kept, (block, pass));
         } else {
-            let blocked = self.0.view_mut().relabel::<Chips, Blocked<R, O>>();
-            let tile = blocked
-                .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
-                .tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                    { Bs<R> } = 1 #{!} ({ Bs<R> }),
-                    { B<R> },
-                    O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
-                    O % ({ Np<I, O, R> })
-                ]>(pass);
+            let blocked =
+                view::relabel::<HbmTensorViewMut<_, Chips, Blocked<R, O>>, _>(self.0.view_mut());
+            let tile = view::tile::<
+                m![O / ({ Np<I, O, R> })],
+                1,
+                m![ { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })), O % ({ Np<I, O, R> }) ],
+                _,
+            >(
+                view::tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O], _>(
+                    blocked, block,
+                ),
+                pass,
+            );
             let mut rows: DmTensor<
                 D,
                 Chips,
                 Cluster<R>,
                 m![{ B<R> } % 4, { B<R> } % ({ Hr<R> }) / 4 # 64],
                 m![O % ({ Np<I, O, R> })],
-            > = DmTensor::new();
+            > = dm();
             contramap::<_, { Transport::Tdma }, (), _>(device, (kept.view(), rows.view_mut()));
             contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), tile));
         }
@@ -106,7 +108,7 @@ impl<I: AxisName, O: AxisName, Chips: M> Packed<'_, I, O, Chips> {
         output: &mut T,
     ) where
         R: AxisName,
-        Out: CommitScalar<Lane = f32> + FetchCast<f32>,
+        Out: Float,
         SourceOrder: M,
         SinkOrder: M,
         S: Load<I, O, R, Chips, Order = SourceOrder>,
@@ -120,8 +122,8 @@ impl<I: AxisName, O: AxisName, Chips: M> Packed<'_, I, O, Chips> {
         };
         let last = <Bs<R> as M>::SIZE - 1;
         for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-            let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-            let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+            let mut first: InDm<I, O, R, Chips, SourceOrder> = dm();
+            let mut second: InDm<I, O, R, Chips, SourceOrder> = dm();
             rows.stage(device, 0, &mut first);
             let slab = self.slab(device, pass);
             if const { <Bs<R> as M>::SIZE > 1 } {
@@ -134,8 +136,8 @@ impl<I: AxisName, O: AxisName, Chips: M> Packed<'_, I, O, Chips> {
                     <() as Offset<I, O, R, Chips>>::contract(device, (&slab, &()), register, kept)
                 };
             // Two results, so that a block contracts while the block before it is stored.
-            let mut kept: Result<Out, I, O, R, Chips, SinkOrder> = DmTensor::new();
-            let mut held: Result<Out, I, O, R, Chips, SinkOrder> = DmTensor::new();
+            let mut kept: Result<Out, I, O, R, Chips, SinkOrder> = dm();
+            let mut held: Result<Out, I, O, R, Chips, SinkOrder> = dm();
             let register = fill(device, &first);
             contract(device, &register, &mut kept);
             rows.stage(device, 2.min(last), &mut first);

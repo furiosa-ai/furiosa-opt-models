@@ -8,8 +8,7 @@
 
 use super::{Attention, Context, History, Paged};
 use crate::Module;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*};
 
 /// Writes this call's keys and values to the cache and returns the history attention reads.
 #[derive(DeviceSend, Transfer)]

@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::functional::attention::{DECODES, INPUTS, SLOTS};
-use crate::tensor::live::Rows;
+use crate::tensor::{Buffer, live::Rows};
 use std::io;
 
 use packing::Packing;
@@ -118,7 +118,7 @@ impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M, Time: AxisNam
     Wide<KvHeads, Head, Waves, Chips, Time>
 {
     /// The items whose arrays [`packing::Packing::reads`] lists, as `next` names each in turn.
-    pub(super) fn bind(next: &mut impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
+    pub(super) fn bind(next: &mut impl FnMut() -> io::Result<Buffer>) -> io::Result<Self> {
         let mut next = Arrays(next);
         Ok(Self {
             waves: next.tensor()?,

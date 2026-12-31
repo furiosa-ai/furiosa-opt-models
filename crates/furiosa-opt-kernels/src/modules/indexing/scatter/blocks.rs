@@ -7,9 +7,7 @@ use crate::functional::embedding::scatter;
 use crate::functional::embedding::scatter::Slots;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
-use crate::tensor::layout::Single;
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{dm, layout::Single, live::Live, prelude::*, view};
 
 impl<
     R: M,
@@ -66,8 +64,7 @@ impl<Heads: AxisName, Head: AxisName, D: MaterializableScalar, Chips: M>
         ),
     ) {
         type Slices<Heads> = m![Heads, 1 # (256 / Heads)];
-        let mut token: DmTensor<D, Chips, m![1 # 2], Slices<Heads>, m![1, KeyValue, Head]> =
-            DmTensor::new();
+        let mut token: DmTensor<D, Chips, m![1 # 2], Slices<Heads>, m![1, KeyValue, Head]> = dm();
         let key = contramap::<
             DmTensor<D, Chips, m![1 # 2], Slices<Heads>, m![Head]>,
             { Transport::Tdma },
@@ -78,9 +75,10 @@ impl<Heads: AxisName, Head: AxisName, D: MaterializableScalar, Chips: M>
             device,
             (
                 key.view(),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![1, KeyValue = 1 #{!} 2, Head]>(0),
+                view::tile::<m![KeyValue], 1, m![1, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    0,
+                ),
             ),
         );
         let value = contramap::<
@@ -93,9 +91,10 @@ impl<Heads: AxisName, Head: AxisName, D: MaterializableScalar, Chips: M>
             device,
             (
                 value.view(),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![1, KeyValue = 1 #{!} 2, Head]>(1),
+                view::tile::<m![KeyValue], 1, m![1, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    1,
+                ),
             ),
         );
         self.forward(device, (layer, slot, &token))
@@ -164,23 +163,25 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
             m![1 # 2],
             m![Heads, 1 # (256 / Heads)],
             m![R, KeyValue, Head],
-        > = DmTensor::new();
+        > = dm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 key.view(),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![R, KeyValue = 1 #{!} 2, Head]>(0),
+                view::tile::<m![KeyValue], 1, m![R, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    0,
+                ),
             ),
         );
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 value.view(),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![R, KeyValue = 1 #{!} 2, Head]>(1),
+                view::tile::<m![KeyValue], 1, m![R, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    1,
+                ),
             ),
         );
         self.forward(device, (layer, slots, &token))

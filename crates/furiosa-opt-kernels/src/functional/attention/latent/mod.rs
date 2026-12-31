@@ -1,8 +1,6 @@
 //! Compressed attention retains one latent vector and a rotary key per cached token.
 
-use crate::tensor::cache::Block;
-use crate::tensor::layout::Single;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{cache::Block, layout::Single, prelude::*};
 use std::marker::PhantomData;
 
 /// Concatenated latent and rotary dimensions.

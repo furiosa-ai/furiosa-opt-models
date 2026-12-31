@@ -16,15 +16,14 @@ use crate::functional::elementwise::add;
 use crate::functional::normalization::{layer_norm, rms_norm};
 use crate::modules::multimodal::{self, Coordinate};
 use crate::modules::normalization::LayerNorm;
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::hardware::ve::{Packets, Routed, Turned};
 use crate::primitives::reduce::SliceReduce;
 use crate::primitives::{Contract, Keyed, Map, Transport, contract, contramap, flat_map, map};
-use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Rows};
-use crate::tensor::scalar::F32;
+use crate::tensor::{Chip, dm, hbm, prelude::*, scalar::F32};
 use crate::{Module, Scheduled};
-use furiosa_opt_std::prelude::*;
 
 axes![Tile = 128];
 
@@ -124,7 +123,7 @@ impl<S: SliceReduce<W, Part> + 'static, W: AxisName, Part: Count + 'static> Stan
             (),
             _,
         >(device, self.epsilon.view());
-        let mut normed = DmTensor::new();
+        let mut normed = dm();
         layer_norm(
             device,
             On::<{ Tu::Sub }, _>((rows.view(), (&weight, &bias, &epsilon), normed.view_mut())),
@@ -218,10 +217,8 @@ impl<'x, 's, R: AxisName>
         );
         let bias = map(
             device,
-            Map::<DenseBias, Packets<m![{ DenseOut } / 8], m![{ DenseOut } % 8]>>::on(|x| {
-                x.narrow()
-                    .mul(const { 1.0 / (Patch::SIZE / 128) as f32 })
-                    .widen()
+            Map::<DenseBias, Packets<m![{ DenseOut } / 8], m![{ DenseOut } % 8]>>::fours(|x| {
+                x.mul(const { 1.0 / (Patch::SIZE / 128) as f32 })
             }),
             bias.view(),
         );
@@ -422,7 +419,7 @@ fn positions<R: AxisName>(
     offsets: &Offsets<R>,
     at: usize,
 ) -> EmbedRows {
-    let mut index = HbmTensor::<i32, Chip, m![R % Tile]>::new();
+    let mut index = hbm::<i32, Chip, m![R % Tile]>();
     let offsets = offsets
         .view()
         .tile::<m![R / Tile], 1, m![R / Tile = 1 # (R / Tile), R % Tile]>(at);

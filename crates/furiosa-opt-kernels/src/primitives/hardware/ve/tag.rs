@@ -34,15 +34,26 @@ impl Guard {
         Self::both(first, second, BitReq::Zero)
     }
 
+    /// Written out, as the compiler of a kernel assigns to no element of a guard's array.
     const fn both(first: usize, second: usize, value: BitReq) -> Self {
-        let mut bits = [BitReq::Ignore; 4];
-        bits[first] = value;
-        bits[second] = value;
-        Self(TagGuard::matches(bits))
+        const fn at(bit: usize, (first, second): (usize, usize), value: BitReq) -> BitReq {
+            if bit == first || bit == second {
+                value
+            } else {
+                BitReq::Ignore
+            }
+        }
+        let bits = (first, second);
+        Self(TagGuard::matches([
+            at(0, bits, value),
+            at(1, bits, value),
+            at(2, bits, value),
+            at(3, bits, value),
+        ]))
     }
 }
 
-/// For a third operand, `two_imm(..).imm(guard.into(), value)`.
+/// For an operand after another, `imm(..).rf(guard.into(), &held)`.
 impl From<Guard> for TagGuard {
     #[inline(always)]
     fn from(guard: Guard) -> Self {
@@ -75,4 +86,13 @@ where
         >,
 {
     Branched::imm(first.0, a).imm(second.0, b)
+}
+
+/// The values that registers hold, for the tags of `guard`.
+#[inline(always)]
+pub fn reg<D: VeScalar, Mapping: M, Reg: RegPayload<D, Mapping>, Held: PortArg<D, Mapping, Reg>>(
+    guard: Guard,
+    held: Held,
+) -> VeOperandBuilder<D, Mapping, Reg, Held::Mark, AtRf> {
+    Branched::rf(guard.0, held)
 }

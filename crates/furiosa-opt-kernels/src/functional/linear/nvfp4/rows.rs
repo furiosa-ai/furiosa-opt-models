@@ -21,14 +21,11 @@ use crate::functional::normalization::Spread;
 use crate::functional::quantization::Quantize;
 use crate::functional::quantization::nvfp4::{Group, Layout};
 use crate::primitives::hardware::engine::{TRF, VRF};
-use crate::primitives::order::{Packets, Turned};
+use crate::primitives::order::{Lanes as _, Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
-use crate::tensor::layout::Tile;
-use crate::tensor::live::Live;
 use crate::tensor::quantization::{GroupScales, InputScales, ScalePoint, Scaled, TensorScale};
-use crate::tensor::{Chip, quantization};
+use crate::tensor::{Chip, dm, layout::Tile, live::Live, prelude::*, quantization, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// A launch's rows, each one contiguous feature vector.
 pub(crate) type Rows<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
@@ -120,9 +117,12 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
          -> Operand<I, O, R> {
             contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
-                rows.view().tile::<Index<R>, 1, m![
-                    { Index<R> } = 1 # ({ Index<R> }), { Lanes<R> }, { Part<I> }
-                ]>(batch),
+                view::tile::<
+                    Index<R>,
+                    1,
+                    m![ { Index<R> } = 1 # ({ Index<R> }), { Lanes<R> }, { Part<I> } ],
+                    _,
+                >(rows.view(), batch),
             )
         };
         // Each slice's FP32 sums of one weight tile and one batch of lanes over its input part,
@@ -135,13 +135,18 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
             Contraction::<I, O>::contract::<_, _, _, _, _, _, _, _, m![1], _>(
                 device,
                 (tile, lanes),
-                sums.view_mut()
-                    .tile::<Tiles<I, O>, 1, m![{ Elements<I, O> } #{!} ({ Block<I, O> }), R]>(index)
-                    .tile::<Index<R>, 1, m![
-                        { Elements<I, O> } #{!} ({ Block<I, O> }),
-                        { Index<R> } = 1 #{!} ({ Index<R> }),
-                        { Lanes<R> }
-                    ]>(batch),
+                view::tile::<
+                    Index<R>,
+                    1,
+                    m![ { Elements<I, O> } #{!} ({ Block<I, O> }), { Index<R> } = 1 #{!} ({ Index<R> }), { Lanes<R> } ],
+                    _,
+                >(
+                    view::tile::<Tiles<I, O>, 1, m![{ Elements<I, O> } #{!} ({ Block<I, O> }), R], _>(
+                        sums.view_mut(),
+                        index,
+                    ),
+                    batch,
+                ),
             );
         };
         // Weight tile `tile` of each slice's block over its input part.
@@ -151,21 +156,21 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
             (
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                     device,
-                    self.codes.view().tile::<Tiles<I, O>, 1, m![
-                        O / (O / 2), O % (O / 2) / ({ Block<I, O> }), { Elements<
-                            I,
-                            O,
-                        > } # ({ Block<I, O> }), I
-                    ]>(tile),
+                    view::tile::<
+                        Tiles<I, O>,
+                        1,
+                        m![ O / (O / 2), O % (O / 2) / ({ Block<I, O> }), { Elements< I, O, > } # ({ Block<I, O> }), I ],
+                        _,
+                    >(self.codes.view(), tile),
                 ),
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                     device,
-                    self.scales.view().tile::<Tiles<I, O>, 1, m![
-                        O / (O / 2), O % (O / 2) / ({ Block<I, O> }), { Elements<
-                            I,
-                            O,
-                        > } # ({ Block<I, O> }), I / 16
-                    ]>(tile),
+                    view::tile::<
+                        Tiles<I, O>,
+                        1,
+                        m![ O / (O / 2), O % (O / 2) / ({ Block<I, O> }), { Elements< I, O, > } # ({ Block<I, O> }), I / 16 ],
+                        _,
+                    >(self.scales.view(), tile),
                 ),
             )
         };
@@ -194,11 +199,13 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
             )
         };
         let batches = live.count::<Batch<R>>();
-        let staged: Staged<I, O, R> = self.extra.1.forward(&mut *device, (live, staged.relabel()));
-        // SAFETY: the inverse of the relabel above.
+        let staged: Staged<I, O, R> = self
+            .extra
+            .1
+            .forward(&mut *device, (live, view::relabel(staged)));
         let rows: DmTensor<bf16, Chip, Clusters<O>, Owners<I, O>, m![R, { Part<I> }]> =
-            unsafe { staged.reshape() };
-        let mut sums: Sums<I, O, R> = DmTensor::new();
+            view::relabel(staged);
+        let mut sums: Sums<I, O, R> = dm();
         let tiles = <Tiles<I, O> as M>::SIZE;
         // Each tile's load issues before the previous tile restores, so it arrives meanwhile.
         let mut next = load(device, 0);
@@ -232,9 +239,8 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
                 contract(device, &restored, &lanes, &mut sums, (tiles - 1, batch));
             }
         }
-        // SAFETY: every slice holds the same broadcast value, so any partition names it.
         let scale: VrfTensor<f32, Chip, Clusters<O>, Reduced<I, O>, m![1 # 8]> =
-            unsafe { Everywhere(&self.extra.0).load(device).reshape() };
+            view::relabel(Everywhere(&self.extra.0).load(device));
         reduce(
             &mut *device,
             Reduce::<
@@ -247,7 +253,7 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
                         Turned<m![R / 8, O % ({ Block<I, O> }) / 4, R % 8], m![O % 4]>,
                     >,
                 >,
-            >::after(|x| x.narrow().mul(&scale).widen()),
+            >::after(|x| x.fp(|x| x.mul(&scale))),
             sums.view(),
         )
     }
@@ -262,7 +268,7 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
     where
         A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
     {
-        let mut output = DmTensor::new();
+        let mut output = dm();
         let projected = self.project(device, live, staged);
         contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), output.view_mut()));
         live.with(output)
@@ -284,21 +290,20 @@ impl<I: AxisName, O: AxisName, R: AxisName> Quantize<Staged<I, O, R>>
             },
         ) = self;
         let (global, restore): (Scalar<I, O>, Scalar<I, O>) = (
-            Everywhere(global).load(device).relabel(),
-            Everywhere(restore).load(device).relabel(),
+            view::relabel(Everywhere(global).load(device)),
+            view::relabel(Everywhere(restore).load(device)),
         );
         let mut quantize = |device: &mut Device, batch: usize| {
             let (codes, scale) = Batched::<I, R>::codes(
                 device,
-                || rows.view().tile::<Index<R>, 1, Selected<R, I>>(batch),
+                || view::tile::<Index<R>, 1, Selected<R, I>, _>(rows.view(), batch),
                 (&global, &restore),
             );
             Batched::<I, R>::restored::<_, _, _, _, m![1], _>(
                 device,
                 codes.view(),
                 &scale,
-                rows.view_mut()
-                    .tile::<Index<R>, 1, SelectedMut<R, I>>(batch),
+                view::tile::<Index<R>, 1, SelectedMut<R, I>, _>(rows.view_mut(), batch),
             );
         };
         if const { <Index<R> as M>::SIZE == 1 } {
@@ -394,7 +399,7 @@ where
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, weight, ()) = self;
         let live = input.with(());
-        let mut staged = DmTensor::new();
+        let mut staged = dm();
         contramap::<_, { Transport::Tdma }, (), _>(device, (input.into_value(), staged.view_mut()));
         weight.spread(device, live, staged)
     }
@@ -405,10 +410,8 @@ mod tests {
     use super::super::tests::{linear, noise, projection, quantized};
     use super::*;
     use crate::tensor::layout::{Eight, Sixteen};
-    use crate::tensor::live::Live;
-    use crate::tensor::live::tests::count;
     use crate::tensor::quantization::{Activations, Quantization};
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{live::Live, live::tests::count, scalar::Index};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

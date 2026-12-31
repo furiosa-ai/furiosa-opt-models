@@ -6,9 +6,8 @@ use crate::functional::linear::panels::Count;
 use crate::functional::normalization::Spread;
 use crate::functional::normalization::panels::ProjectedHeads;
 use crate::functional::rotary::normalized_heads::{NormalizedHeads, Table};
-use crate::functional::rotary::{Rotation, rotate};
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::functional::rotary::rotate;
+use crate::tensor::{hbm, live::Live, prelude::*};
 
 /// Query and key operands must share the same prefix block count; `query` supplies it.
 impl<'a, Head, QueryHeads, KvHeads, R, T, Chips, QNorm, KNorm>
@@ -58,8 +57,8 @@ where
         ),
     ) -> Self::Output {
         let work = query.with(());
-        let mut rotated_q = HbmTensor::<bf16, Chips, m![R, QueryHeads, Head]>::new();
-        let mut rotated_k = HbmTensor::<bf16, Chips, m![R, KvHeads, Head]>::new();
+        let mut rotated_q = hbm::<bf16, Chips, m![R, QueryHeads, Head]>();
+        let mut rotated_k = hbm::<bf16, Chips, m![R, KvHeads, Head]>();
         for panel in 0..work.blocks() {
             let q = query.value().normalize(
                 device,
@@ -72,12 +71,10 @@ where
                 key.value(),
                 panel,
             );
-            let rotation = Rotation {
-                low: Count::<R, T>::read(&table.0, panel),
-                high: Count::<R, T>::read(&table.1, panel),
-            };
-            let q = rotate(device, (&q, &rotation));
-            let k = rotate(device, (&k, &rotation));
+            let low = Count::<R, T>::read(&table.0, panel);
+            let high = Count::<R, T>::read(&table.1, panel);
+            let q = rotate(device, (&q, [&*low, &*high]));
+            let k = rotate(device, (&k, [&*low, &*high]));
             Count::<R, T>::land(device, &mut rotated_q, panel, &q);
             Count::<R, T>::land(device, &mut rotated_k, panel, &k);
         }

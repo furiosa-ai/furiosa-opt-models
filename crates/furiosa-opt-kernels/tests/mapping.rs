@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use furiosa_opt_kernels::tensor::view::{Regroup, Rename};
+use furiosa_opt_kernels::tensor::view::Rename;
 use furiosa_opt_std::prelude::*;
 
 axes![Row = 64, Outer = 4, Inner = 8];
@@ -92,32 +92,26 @@ fn axes_of_one_name_collide() {
     assert!(!narrow.contains_map(wide));
 }
 
-/// A view takes the names that leave each element in its place: new ones for digits and for the
-/// copies of slices, but none in another order, none for copies in a write, and none for cells that
-/// no digit names unless their level stays as it is.
+/// A view takes the names that leave each element in its place: new ones for digits and copies, but
+/// none in another order, and none for the copies that a write would leave behind.
 #[test]
 fn a_view_renames_elements_in_their_places() {
-    axes![Lane = 64, Slot = 64];
+    axes![Lane = 64, Slot = 64, Twice = 128];
     type Chips = m![1];
     type Rows<S, E> = DmTensorView<'static, bf16, Chips, m![1], S, E>;
     type RowsMut<S, E> = DmTensorViewMut<'static, bf16, Chips, m![1], S, E>;
-    type Padded = m![Outer # 6, Inner];
 
     let read = [
         <Rows<m![64], m![Row]> as Rename<Rows<m![Lane], m![Slot / 8, Slot % 8]>>>::RELABELS,
-        <Rows<m![Lane], Padded> as Regroup<Rows<m![Slot], Padded>>>::REGROUPS,
-        <Rows<m![64], Padded> as Regroup<Rows<m![Lane], Padded>>>::RECASTS,
+        <Rows<m![Lane], m![Row]> as Rename<Rows<m![Lane], m![Slot]>>>::RELABELS,
+        <Rows<m![64], m![Outer, Inner]> as Rename<Rows<m![Lane], m![Inner, Outer]>>>::RELABELS,
+        <Rows<m![Row], m![Lane]> as Rename<Rows<m![Lane], m![Row]>>>::RELABELS,
+        <Rows<m![Row # 128], m![Lane]> as Rename<Rows<m![Twice], m![Lane]>>>::RELABELS,
     ];
-    assert_eq!(read, [true; 3]);
-    let moved = [
-        <Rows<m![64], m![Outer, Inner]> as Rename<Rows<m![64], m![Inner, Outer]>>>::RELABELS,
-        <Rows<m![Lane], Padded> as Regroup<Rows<m![Inner, Slot % 8], Padded>>>::REGROUPS,
-        <Rows<m![64], Padded> as Regroup<Rows<m![Inner, Slot % 8], Padded>>>::RECASTS,
-    ];
-    assert_eq!(moved, [false; 3]);
+    assert_eq!(read, [true, true, false, false, false]);
     let written = [
+        <RowsMut<m![Slot], m![Row]> as Rename<RowsMut<m![Lane], m![Row]>>>::RELABELS,
         <RowsMut<m![64], m![Row]> as Rename<RowsMut<m![Lane], m![Row]>>>::RELABELS,
-        <RowsMut<m![64], Padded> as Regroup<RowsMut<m![Lane], Padded>>>::RECASTS,
     ];
-    assert_eq!(written, [false; 2]);
+    assert_eq!(written, [true, false]);
 }

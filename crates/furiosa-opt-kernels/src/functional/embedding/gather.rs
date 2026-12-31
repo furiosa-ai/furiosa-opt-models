@@ -4,13 +4,10 @@ use crate::functional::embedding::{Embedding, embedding};
 use crate::functional::normalization::{Blocked, Offset, Spread};
 use crate::primitives::contramap::upload;
 use crate::primitives::{Entry, Keyed, Lengths, Transport, contramap, flat_map};
-use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
-use crate::tensor::layout::RowGroups as Layout;
-use crate::tensor::live;
-use crate::tensor::live::Live;
-use crate::tensor::scalar::Index;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{
+    Chip, dm, hbm, layout::RowGroups as Layout, live, live::Live, prelude::*, scalar::Index, view,
+};
 use std::io;
 use std::marker::PhantomData;
 
@@ -68,13 +65,13 @@ impl<D: MaterializableScalar, W: AxisName, R: AxisName, Chips: M + 'static>
         device: &mut Device,
     ) -> (HbmTensor<D, Chips, m![R, W]>, Live<(), R>) {
         let live = self.live();
-        let mut output: HbmTensor<D, Chips, m![R, W]> = HbmTensor::new();
+        let mut output: HbmTensor<D, Chips, m![R, W]> = hbm();
         for row in 0..live.rows() {
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     self.source[row].view(),
-                    output.view_mut().tile::<m![R], 1, m![R = 1 #{!} R, W]>(row),
+                    view::tile::<m![R], 1, m![R = 1 #{!} R, W], _>(output.view_mut(), row),
                 ),
             );
         }
@@ -122,26 +119,27 @@ impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
             let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, offsets));
             contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
         } else {
-            let mut output = HbmTensor::new();
+            let mut output = hbm();
             for group in 0..<Groups<R> as M>::SIZE {
-                let mut index: Indices<Chips, R> = HbmTensor::new();
+                let mut index: Indices<Chips, R> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    offsets
-                        .view()
-                        .tile::<Groups<R>, 1, m![{ Layout<R>::Selected }, { Layout<R>::Lanes }]>(
-                            group,
-                        ),
-                    index.view_mut(),
-                ),
-            );
+                    device,
+                    (
+                        view::tile::<
+                            Groups<R>,
+                            1,
+                            m![{ Layout<R>::Selected }, { Layout<R>::Lanes }],
+                            _,
+                        >(offsets.view(), group),
+                        index.view_mut(),
+                    ),
+                );
                 let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, &index));
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
                         selected.view(),
-                        output.view_mut().tile::<Groups<R>, 1, Write<W, R>>(group),
+                        view::tile::<Groups<R>, 1, Write<W, R>, _>(output.view_mut(), group),
                     ),
                 );
             }
@@ -166,20 +164,21 @@ impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static
                 flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, offsets));
             contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
         } else {
-            let mut output = HbmTensor::new();
+            let mut output = hbm();
             for group in 0..<Groups<C> as M>::SIZE {
-                let mut index: Indices<Chips, C> = HbmTensor::new();
+                let mut index: Indices<Chips, C> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    offsets
-                        .view()
-                        .tile::<Groups<C>, 1, m![{ Layout<C>::Selected }, { Layout<C>::Lanes }]>(
-                            group,
-                        ),
-                    index.view_mut(),
-                ),
-            );
+                    device,
+                    (
+                        view::tile::<
+                            Groups<C>,
+                            1,
+                            m![{ Layout<C>::Selected }, { Layout<C>::Lanes }],
+                            _,
+                        >(offsets.view(), group),
+                        index.view_mut(),
+                    ),
+                );
                 let selected = flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(
                     device,
                     (input, &index),
@@ -188,7 +187,7 @@ impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static
                     device,
                     (
                         selected.view(),
-                        output.view_mut().tile::<Groups<C>, 1, Write<W, C>>(group),
+                        view::tile::<Groups<C>, 1, Write<W, C>, _>(output.view_mut(), group),
                     ),
                 );
             }
@@ -312,17 +311,19 @@ impl<Hidden: AxisName, Capacity: AxisName, R: AxisName> Embedding<Spread<Hidden,
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Spread<Hidden, R> {
         let (hidden, rows, tile, index) = self;
-        let mut offsets = HbmTensor::<i32, Chip, m![R]>::new();
+        let mut offsets = hbm::<i32, Chip, m![R]>();
         contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            rows.view()
-                .tile::<m![Capacity / R], 1, m![Capacity / R = 1 # (Capacity / R), Capacity % R]>(
-                    tile.start() / R::SIZE + index,
-                ),
-            offsets.view_mut(),
-        ),
-    );
+            device,
+            (
+                view::tile::<
+                    m![Capacity / R],
+                    1,
+                    m![Capacity / R = 1 # (Capacity / R), Capacity % R],
+                    _,
+                >(rows.view(), tile.start() / R::SIZE + index),
+                offsets.view_mut(),
+            ),
+        );
         flat_map::<Spread<Hidden, R>, Keyed<m![Capacity], m![Hidden]>, _>(
             device,
             (hidden, &offsets),
@@ -343,7 +344,7 @@ impl<Hidden: AxisName, Capacity: AxisName> Embedding<Spread<Hidden, Span>>
         let (hidden, rows, tile) = self;
         type Wave = live::Rows<128>;
         const { assert!(Capacity::SIZE.is_multiple_of(Span::SIZE)) };
-        let mut span: Spread<Hidden, Span> = DmTensor::new();
+        let mut span: Spread<Hidden, Span> = dm();
         let (_, waves) = tile.groups::<Wave>();
         for wave in 0..waves {
             let gathered: Spread<Hidden, Wave> =
@@ -352,9 +353,12 @@ impl<Hidden: AxisName, Capacity: AxisName> Embedding<Spread<Hidden, Span>>
                 device,
                 (
                     gathered.view(),
-                    span.view_mut().tile::<m![Span / Wave], 1, m![
-                        Span / Wave = 1 #{!} (Span / Wave), Span % Wave, { Offset<Hidden> }
-                    ]>(wave),
+                    view::tile::<
+                        m![Span / Wave],
+                        1,
+                        m![ Span / Wave = 1 #{!} (Span / Wave), Span % Wave, { Offset<Hidden> } ],
+                        _,
+                    >(span.view_mut(), wave),
                 ),
             );
         }
@@ -369,6 +373,8 @@ mod tests {
     use crate::functional::attention::geometry::Hidden;
     use crate::modules::indexing::Gather;
     use crate::tensor::layout::{Eight, Single, Sixteen};
+    use furiosa_opt_std::prelude::HbmBuffer;
+    use furiosa_opt_std::prelude::HostBufferSlice;
     use furiosa_opt_std::runtime::launch;
 
     #[device(chip = 1)]

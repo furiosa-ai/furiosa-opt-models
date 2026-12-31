@@ -16,10 +16,7 @@
 
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::linear::Linear;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
-use crate::tensor::{Chip, view};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, hbm, live::Live, memory::Transfer, prelude::*, view};
 
 /// The rank a term holds for each module it adapts: an adapter of a lower rank is zero-padded, and
 /// a contraction part holds at least 32 inputs (`functional::linear::tiling`).
@@ -112,7 +109,7 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
         #[unroll]
         for slot in 0..N {
             let term = self.terms[slot];
-            let mut shrunk = HbmTensor::new();
+            let mut shrunk = hbm();
             crate::Module::forward(&term.lora_a, &mut *device, (live.with(input), &mut shrunk));
             let selection = view::alias_tile::<
                 m![All / ({ Symbol<Window> })],
@@ -124,7 +121,7 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
                 _,
             >(&self.selections[slot], start / Window::SIZE);
             let selected = crate::Module::forward(&Multiply, &mut *device, (&shrunk, &*selection));
-            let mut update = HbmTensor::new();
+            let mut update = hbm();
             crate::Module::forward(
                 &term.lora_b,
                 &mut *device,

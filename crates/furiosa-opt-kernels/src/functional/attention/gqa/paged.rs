@@ -4,13 +4,10 @@ use crate::functional::attention::table::{BlockCounts, BlockIndex};
 use crate::functional::elementwise::cast;
 use crate::functional::elementwise::cast::CastTo;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
-use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue};
-use crate::tensor::layout::BroadcastClusters as Cluster;
-use crate::tensor::scalar::F32;
-use crate::tensor::scalar::Index;
+use crate::tensor::scalar::{F32, Index, Readable};
+use crate::tensor::{Chip, alloc, dm, hbm, layout::BroadcastClusters as Cluster, prelude::*, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 type Slices<Heads> = m![Heads, 1 # (16 / Heads), Cache / 32];
 type Merged<Heads> = m![Heads, 1 # (16 / Heads), 1 # 16];
@@ -75,7 +72,7 @@ impl<
     Windows: AxisName,
     Queries: AxisName,
     const SCALE: usize,
-    D: MaterializableScalar + FetchCast<f32> + CastTo<bf16>,
+    D: Readable + CastTo<bf16>,
     Chip: M,
 > ScaledDotProductAttention
     for (
@@ -103,32 +100,34 @@ impl<
             _,
         >(
             device,
-            query.view().relabel::<Chip, m![Heads, Groups, Head]>(),
+            view::relabel::<HbmTensorView<_, Chip, m![Heads, Groups, Head]>, _>(query.view()),
         );
         // The broadcast copies become the shards that consume the same query.
         let query: DmTensor<bf16, Chip, Cluster, Slices<Heads>, m![1, Groups, Head]> =
-            query.relabel();
+            view::relabel(query);
         let attended = <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::windows(
             device,
             read.rest.extent::<m![Windows]>(),
             |device, at| {
-                let mut blocks: HbmTensor<i32, Chip, m![BlockIndex]> = HbmTensor::new();
+                let mut blocks: HbmTensor<i32, Chip, m![BlockIndex]> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        read.blocks
-                            .view()
-                            .tile::<m![Windows], 1, m![Windows = 1 # Windows, BlockIndex]>(at),
+                        view::tile::<m![Windows], 1, m![Windows = 1 # Windows, BlockIndex], _>(
+                            read.blocks.view(),
+                            at,
+                        ),
                         blocks.view_mut(),
                     ),
                 );
-                let mut lengths: HbmTensor<i32, Chip, m![1]> = HbmTensor::new();
+                let mut lengths: HbmTensor<i32, Chip, m![1]> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        read.lengths
-                            .view()
-                            .tile::<m![Windows], 1, m![Windows = 1 # Windows, 1]>(at),
+                        view::tile::<m![Windows], 1, m![Windows = 1 # Windows, 1], _>(
+                            read.lengths.view(),
+                            at,
+                        ),
                         lengths.view_mut(),
                     ),
                 );
@@ -148,26 +147,27 @@ impl<
                     Cluster,
                     Slices<Heads>,
                     m![1, KeyValue, Cache % 32, Head],
-                > = in_dm.relabel();
+                > = view::relabel(in_dm);
                 let mut bias: DmTensor<
                     f32,
                     Chip,
                     Cluster,
                     Slices<Heads>,
                     m![1, Groups, Cache % 32],
-                > = DmTensor::new();
+                > = dm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        read.bias
-                            .view()
-                            .tile::<m![Windows], 1, m![Windows = 1 # Windows, Cache]>(at),
+                        view::tile::<m![Windows], 1, m![Windows = 1 # Windows, Cache], _>(
+                            read.bias.view(),
+                            at,
+                        ),
                         bias.view_mut(),
                     ),
                 );
                 let mut partial =
-                    shard::Partial::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
-                let mut lse = shard::Local::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
+                    alloc::<shard::Partial<Partition<Heads, Groups, Head, SCALE, Chip>>>();
+                let mut lse = alloc::<shard::Local<Partition<Heads, Groups, Head, SCALE, Chip>>>();
                 <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::attend_precise::<
                     m![1],
                     _,
@@ -178,12 +178,14 @@ impl<
                 >(
                     device,
                     query.view(),
-                    in_dm
-                        .view()
-                        .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(0),
-                    in_dm
-                        .view()
-                        .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(1),
+                    view::tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head], _>(
+                        in_dm.view(),
+                        0,
+                    ),
+                    view::tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head], _>(
+                        in_dm.view(),
+                        1,
+                    ),
                     bias.view(),
                     partial.view_mut(),
                     lse.view_mut(),
@@ -197,7 +199,7 @@ impl<
             (),
             _,
         >(device, &attended);
-        output.relabel()
+        view::relabel(output)
     }
 }
 
@@ -208,6 +210,7 @@ mod tests {
     use crate::functional::attention::Strategy;
     use crate::modules::attention::dot_product::DotProduct;
     use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::HostBufferSlice;
     use furiosa_opt_std::runtime::launch;
 
     axes![

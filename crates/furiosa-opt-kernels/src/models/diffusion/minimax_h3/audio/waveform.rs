@@ -6,14 +6,12 @@
 use crate::Module;
 use crate::functional::convolution::frames::{Blocks, Extent, Frames, Groups, LEAD, Row, Stereo};
 pub use crate::functional::convolution::{Band, Lag, Lane, Term};
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::hardware::ve::{Interleaved, Packets};
 use crate::primitives::{Contract, Transport, contract, contramap};
-use crate::tensor::Chip;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{Chip, memory::Transfer, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Seven taps into one channel, without bias, followed by a clamp to `[-1, 1]`.
 #[derive(DeviceSend, Transfer)]

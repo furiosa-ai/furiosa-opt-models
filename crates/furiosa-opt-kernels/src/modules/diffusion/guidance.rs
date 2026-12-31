@@ -4,7 +4,7 @@
 use super::Values;
 use crate::Module;
 use crate::functional::elementwise::{lerp, lerp::Weight};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 

@@ -16,11 +16,8 @@ use crate::modules::identity::{First, Identity};
 use crate::modules::linear::Linear;
 use crate::modules::normalization::{RmsNorm, head};
 use crate::modules::{attention, feedforward};
-use crate::tensor::Parameter;
-use crate::tensor::Weight;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Parameter, Weight, prelude::*, scalar::F32};
 use std::marker::PhantomData;
 
 /// Refiner layer stack followed by its final normalization.

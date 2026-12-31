@@ -21,10 +21,7 @@ use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::tensor::layout::Single;
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{layout::Single, memory::Transfer, prelude::*, scalar::F32};
 use std::marker::PhantomData;
 
 pub type MixtralForCausalLM = language::Decoder<

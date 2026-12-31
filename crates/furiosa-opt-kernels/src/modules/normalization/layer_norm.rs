@@ -3,8 +3,7 @@
 use crate::Module;
 use crate::functional::normalization::layer_norm;
 use crate::functional::normalization::layer_norm::EPSILON;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*, scalar::Readable};
 
 /// Per-row mean/variance normalization, then the checkpoint's `weight` scale and `bias`; `EPSILON`
 /// holds epsilon's FP32 bits, which a load places in the `Epsilon` leaf.
@@ -45,7 +44,7 @@ impl<D, W: AxisName, R: AxisName, Chips: M, const EPSILON: usize>
     Module<&HbmTensor<D, Chips, m![R, W]>>
     for LayerNorm<HbmTensor<bf16, Chips, m![W]>, HbmTensor<f32, Chips, m![1]>, EPSILON>
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
 {
     type Output = HbmTensor<bf16, Chips, m![R, W]>;
 
@@ -60,7 +59,7 @@ impl<'w, D, W: AxisName, R: AxisName, Chips: M, const EPSILON: usize>
     Module<&HbmTensor<D, Chips, m![R, W]>>
     for LayerNorm<&'w HbmTensor<bf16, Chips, m![W]>, &'w HbmTensor<f32, Chips, m![1]>, EPSILON>
 where
-    D: MaterializableScalar + FetchCast<f32>,
+    D: Readable,
 {
     type Output = HbmTensor<bf16, Chips, m![R, W]>;
 

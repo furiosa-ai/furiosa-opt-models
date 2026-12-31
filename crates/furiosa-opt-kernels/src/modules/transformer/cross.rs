@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::modules::residual::Residual;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// Applies pre-norm residual steps for self-attention, encoder cross-attention and feed-forward.
 #[derive(DeviceSend)]

@@ -16,15 +16,13 @@ use crate::functional::normalization::adaptive::{
 use crate::functional::normalization::{Chunk, FeatureSlices};
 use crate::functional::shape::packed::Rows;
 use crate::modules::linear::Linear;
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::Lanes as _;
 use crate::primitives::{Contract, Map, Transport, ZipWith, contract, contramap, map, zip_with};
-use crate::tensor::Parameter;
-use crate::tensor::Weight;
-use crate::tensor::memory::Transfer;
+use crate::tensor::{Parameter, Weight, alloc, dm, hbm, memory::Transfer, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Two features per output feature: its BF16 high part, then its BF16 low part.
 pub struct Stacked<Out>(PhantomData<Out>);
@@ -93,7 +91,7 @@ where
         type C<Matrix> = Symbol<Chunk<Matrix>>;
         type Sums<D, Matrix, X> =
             DmTensor<D, X, Half, FeatureSlices<Matrix>, m![Strip % 32, Matrix % ({ C<Matrix> })]>;
-        let mut sums: HbmTensor<f32, X, m![R, Out]> = HbmTensor::new();
+        let mut sums: HbmTensor<f32, X, m![R, Out]> = hbm();
         self.weight.forward(&mut *device, (input, &mut sums));
         let bias: &HbmTensor<f32, X, m![Out]> = self.bias.borrow();
         let bias = contramap::<
@@ -108,7 +106,7 @@ where
                 bias.view(),
             );
         let sums = sums.view().relabel::<X, Banded<R, Out>>();
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         for tile in 0..Strips::<R>::SIZE {
             let in_dm = contramap::<Sums<f32, Out, X>, { Transport::Tdma }, (), _>(
                 device,
@@ -190,7 +188,7 @@ where
         // A row a slice: an output this narrow spreads over too few slices to share them.
         type Each = m![Strip % 32 # 256];
         type Sums<Out, X> = DmTensor<f32, X, Half, Each, m![Out]>;
-        let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = HbmTensor::new();
+        let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = hbm();
         self.weight.forward(&mut *device, (input, &mut sums));
         let bias: &HbmTensor<f32, X, m![Out]> = self.bias.borrow();
         let bias = contramap::<DmTensor<f32, X, Half, Each, m![Out]>, { Transport::Tdma }, (), _>(
@@ -205,7 +203,7 @@ where
         let sums = sums
             .view()
             .relabel::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>();
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         for tile in 0..Strips::<R>::SIZE {
             let part = |device: &mut Device, part: usize| -> Sums<Out, X> {
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
@@ -233,7 +231,7 @@ where
             let sum: Sums<Out, X> = zip_with(
                 device,
                 ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, (low, bias)| {
-                    x.plain().narrow().add(low).widen().plus(bias)
+                    x.plain().fp(|x| x.add(low)).plus(bias)
                 }),
                 (high.view(), (&low, &bias)),
             );
@@ -378,7 +376,7 @@ where
         type Each = m![Strip % 32 # 256];
         type Wide<Matrix, X> = DmTensor<f32, X, Half, Slices<Matrix>, m![Strip % 8, Matrix % 128]>;
         // Each row's high and low parts, side by side.
-        let mut parts: Rows<R, Sides<In>, X> = HbmTensor::new();
+        let mut parts: Rows<R, Sides<In>, X> = hbm();
         for tile in 0..Strips::<R>::SIZE {
             let rows = contramap::<DmTensor<f32, X, Half, Each, m![In]>, { Transport::Tdma }, (), _>(
                 device,
@@ -409,7 +407,7 @@ where
             Sides::<In>::new().forward(&mut *device, (&high, &mut parts, (tile, 0)));
             Sides::<In>::new().forward(&mut *device, (&low, &mut parts, (tile, 1)));
         }
-        let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = HbmTensor::new();
+        let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = hbm();
         self.weight.forward(&mut *device, (&parts, &mut sums));
         let bias: &HbmTensor<f32, X, m![Out]> = self.bias.borrow();
         let bias =
@@ -422,7 +420,7 @@ where
         let sums = sums
             .view()
             .relabel::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>();
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         for tile in 0..Strips::<R>::SIZE {
             let part = |device: &mut Device, part: usize| -> Wide<Out, X> {
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
@@ -450,7 +448,7 @@ where
             let sum: Tile<bf16, Out, X> = zip_with(
                 device,
                 ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, (second, bias)| {
-                    x.plain().narrow().add(second).widen().plus(bias)
+                    x.plain().fp(|x| x.add(second)).plus(bias)
                 }),
                 (first.view(), (&second, &bias)),
             );
@@ -535,7 +533,7 @@ where
                 (coefficients.view(), lanes, ()),
             )
         };
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         for tile in 0..Strips::<R>::SIZE {
             let rows =
                 contramap::<Chunked<f32, Out, X, m![Strip % 8, In]>, { Transport::Tdma }, (), _>(
@@ -549,7 +547,7 @@ where
                             In
                         ]>(tile),
                 );
-            let mut parts: Chunked<bf16, Out, X, m![Strip % 8, Part, In]> = DmTensor::new();
+            let mut parts: Chunked<bf16, Out, X, m![Strip % 8, Part, In]> = dm();
             map(
                 device,
                 Map::<DmTensor<bf16, _, _, _, m![Strip % 8, In]>>::cast(),
@@ -599,7 +597,7 @@ where
             let sum: Tile<bf16, Out, X> = zip_with(
                 device,
                 ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, (second, bias)| {
-                    x.plain().narrow().add(second).widen().plus(bias)
+                    x.plain().fp(|x| x.add(second)).plus(bias)
                 }),
                 (first.view(), (&second, &bias)),
             );
@@ -650,7 +648,7 @@ where
         let sums = sums
             .view()
             .relabel::<X, m![{ Symbol<Strips<R>> }, Strip, Part, Out]>();
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         for tile in 0..Strips::<R>::SIZE {
             let part = |device: &mut Device, part: usize| -> Wide<Out, X> {
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
@@ -683,7 +681,7 @@ where
             let sum: Wide<Out, X> = zip_with(
                 device,
                 ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, (second, bias)| {
-                    x.plain().narrow().add(second).widen().plus(bias)
+                    x.plain().fp(|x| x.add(second)).plus(bias)
                 }),
                 (first.view(), (&second, &bias)),
             );
@@ -713,7 +711,7 @@ impl<In: AxisName, R: AxisName, X: M> Module<&HbmTensor<f32, X, m![R, In]>> for 
         type C<W> = Symbol<Chunk<W>>;
         type Values<D, W, X> =
             DmTensor<D, X, Half, FeatureSlices<W>, m![Strip % 32, W % ({ C<W> })]>;
-        let mut parts: Rows<R, Sides<In>, X> = HbmTensor::new();
+        let mut parts: Rows<R, Sides<In>, X> = hbm();
         for tile in 0..Strips::<R>::SIZE {
             let rows = contramap::<Values<f32, In, X>, { Transport::Tdma }, (), _>(
                 device,
@@ -829,7 +827,7 @@ where
                 device,
                 frequencies.view(),
             );
-        let mut sinusoids: HbmTensor<f32, X, m![R, Sinusoid]> = HbmTensor::new();
+        let mut sinusoids: HbmTensor<f32, X, m![R, Sinusoid]> = hbm();
         for tile in 0..Strips::<R>::SIZE {
             let time =
                 contramap::<DmTensor<f32, X, Half, Each, m![1 # 8]>, { Transport::Tdma }, (), _>(
@@ -847,17 +845,17 @@ where
                     device,
                     time.view(),
                 );
-            let mut waves = Tiles::<X>::new();
-            map(&mut *device, Map::<DmTensor<_, _, _, _, m![1]>, Packets<m![Frequency / 8], m![Frequency % 8]>>::on(
-                |x| x.narrow().mul(&time).cos().widen(),
+            let mut waves = alloc::<Tiles<X>>();
+            map(&mut *device, Map::<DmTensor<_, _, _, _, m![1]>, Packets<m![Frequency / 8], m![Frequency % 8]>>::fours(
+                |x| x.mul(&time).cos(),
             ), (
                     frequencies.view(),
                     waves
                         .view_mut()
                         .tile::<m![Part], 1, m![Part = 1 #{!} 2, Frequency]>(0),
                 ));
-            map(&mut *device, Map::<DmTensor<_, _, _, _, m![1]>, Packets<m![Frequency / 8], m![Frequency % 8]>>::on(
-                |x| x.narrow().mul(&time).sin().widen(),
+            map(&mut *device, Map::<DmTensor<_, _, _, _, m![1]>, Packets<m![Frequency / 8], m![Frequency % 8]>>::fours(
+                |x| x.mul(&time).sin(),
             ), (
                     frequencies.view(),
                     waves
@@ -881,12 +879,12 @@ where
             );
         }
         let first = Sides::<Sinusoid>::new().forward(&mut *device, &sinusoids);
-        let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Hidden>> }]> = HbmTensor::new();
+        let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Hidden>> }]> = hbm();
         crate::Module::forward(&self.first, &mut *device, (&first, &mut sums));
         let hidden = crate::Module::forward(&self.first, &mut *device, (&sums,));
         let hidden = Silu.forward(&mut *device, &hidden);
         let second = Sides::<Hidden>::new().forward(&mut *device, &hidden);
-        let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = HbmTensor::new();
+        let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = hbm();
         crate::Module::forward(&self.second, &mut *device, (&second, &mut sums));
         crate::Module::forward(&self.second, device, (&sums,))
     }

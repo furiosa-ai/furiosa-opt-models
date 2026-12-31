@@ -8,8 +8,7 @@ use furiosa_opt_std::prelude::*;
 use super::scales::Scales;
 use super::{FP8_BYTES, FPo, K, OutSlice, Pk, PktTime, Po, Rows, TrfRows};
 use crate::primitives::Command;
-use crate::primitives::contract::layout::Split;
-use crate::primitives::contract::{Contract, Operand, VRF_SCALE_LIMIT};
+use crate::primitives::contract::{Contract, Operand, VRF_SCALE_LIMIT, layout::Split};
 
 /// The elements of `K` that a fetch keeps together: those the rows in registers are split by.
 #[derive(Clone, Debug)]

@@ -2,9 +2,8 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::*;
-
 use crate::primitives::{Transport, contramap};
+use crate::tensor::{hbm, prelude::*, view};
 
 /// The number of complete panels in the launch's row envelope.
 #[derive(Clone, Debug)]
@@ -29,7 +28,7 @@ pub struct FeaturePanels<W: AxisName, H: AxisName, R: AxisName, T: AxisName, C: 
 
 impl<W: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> FeaturePanels<W, H, R, T, C> {
     pub(crate) fn new() -> Self {
-        Self(HbmTensor::new())
+        Self(hbm())
     }
 
     #[cfg(test)]
@@ -39,10 +38,8 @@ impl<W: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> FeaturePanels<W, 
         Self(tensor)
     }
 
-    pub(crate) fn view(
-        &self,
-    ) -> HbmTensorView<'_, bf16, C, m![{ N<R, T> }, { FeatureBlock<W, H, T> }]> {
-        self.0.view()
+    pub(crate) fn tensor(&self) -> &HbmTensor<bf16, C, m![{ N<R, T> }, { FeatureBlock<W, H, T> }]> {
+        &self.0
     }
 
     pub(crate) fn view_mut(
@@ -64,17 +61,8 @@ impl<R: AxisName, T: AxisName> Count<R, T> {
     pub(crate) fn read<C: M, D: MaterializableScalar, W: AxisName>(
         input: &HbmTensor<D, C, m![R, W]>,
         panel: usize,
-    ) -> HbmTensor<D, C, m![T, W]> {
-        // SAFETY: the panel contains a contiguous, aligned group of rows in the input.
-        unsafe {
-            input
-                .view()
-                .relabel::<C, m![{ N<R, T> }, T, W]>()
-                .tile::<m![{ N<R, T> }], 1, m![{ m![{ N<R, T> } = 1 # ({ N<R, T> }), T] }, W]>(
-                    panel,
-                )
-                .alias()
-        }
+    ) -> view::Alias<'_, HbmTensor<D, C, m![T, W]>> {
+        view::alias_tile::<m![{ N<R, T> }], 1, m![T, W], m![T, W], _, _, _>(input, panel)
     }
 
     /// `rows` as panel `panel` of `output`.
@@ -85,17 +73,20 @@ impl<R: AxisName, T: AxisName> Count<R, T> {
         panel: usize,
         rows: &HbmTensor<bf16, C, m![T, W]>,
     ) {
-        let target = output.view_mut().relabel::<C, m![{ N<R, T> }, T, W]>();
+        let target =
+            view::relabel::<HbmTensorViewMut<_, C, m![{ N<R, T> }, T, W]>, _>(output.view_mut());
         contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            rows.view(),
-            target
-                .tile::<m![{ N<R, T> }], 1, m![{ m![{ N<R, T> } = 1 #{!} ({ N<R, T> }), T] }, W]>(
-                    panel,
-                ),
-        ),
-    );
+            device,
+            (
+                rows.view(),
+                view::tile::<
+                    m![{ N<R, T> }],
+                    1,
+                    m![{ m![{ N<R, T> } = 1 #{!} ({ N<R, T> }), T] }, W],
+                    _,
+                >(target, panel),
+            ),
+        );
     }
 
     /// Panel `panel` of rows of heads.
@@ -103,17 +94,10 @@ impl<R: AxisName, T: AxisName> Count<R, T> {
     pub(crate) fn heads<C: M, Heads: AxisName, Head: AxisName>(
         input: &HbmTensor<bf16, C, m![R, Heads, Head]>,
         panel: usize,
-    ) -> HbmTensor<bf16, C, m![T, Heads, Head]> {
-        // SAFETY: the panel contains a contiguous, aligned group of rows in head order.
-        unsafe {
-            input
-                .view()
-                .relabel::<C, m![{ N<R, T> }, T, Heads, Head]>()
-                .tile::<m![{ N<R, T> }], 1, m![
-                    { N<R, T> } = 1 # ({ N<R, T> }), T, Heads, Head
-                ]>(panel)
-                .alias()
-        }
+    ) -> view::Alias<'_, HbmTensor<bf16, C, m![T, Heads, Head]>> {
+        view::alias_tile::<m![{ N<R, T> }], 1, m![T, Heads, Head], m![T, Heads, Head], _, _, _>(
+            input, panel,
+        )
     }
 
     /// `rows` of heads as panel `panel` of `output`.
@@ -124,16 +108,19 @@ impl<R: AxisName, T: AxisName> Count<R, T> {
         panel: usize,
         rows: &HbmTensor<bf16, C, m![T, Heads, Head]>,
     ) {
-        let target = output
-            .view_mut()
-            .relabel::<C, m![{ N<R, T> }, T, Heads, Head]>();
+        let target = view::relabel::<HbmTensorViewMut<_, C, m![{ N<R, T> }, T, Heads, Head]>, _>(
+            output.view_mut(),
+        );
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 rows.view(),
-                target.tile::<m![{ N<R, T> }], 1, m![
-                    { N<R, T> } = 1 #{!} ({ N<R, T> }), T, Heads, Head
-                ]>(panel),
+                view::tile::<
+                    m![{ N<R, T> }],
+                    1,
+                    m![ { N<R, T> } = 1 #{!} ({ N<R, T> }), T, Heads, Head ],
+                    _,
+                >(target, panel),
             ),
         );
     }

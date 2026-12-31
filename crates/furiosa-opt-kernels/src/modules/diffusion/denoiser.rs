@@ -2,8 +2,7 @@
 //! bodies sharing one condition, control branches and condition-bearing heads.
 
 use crate::Module;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*};
 use std::marker::PhantomData;
 
 /// Embeds the input and the condition, runs the body and applies the head.

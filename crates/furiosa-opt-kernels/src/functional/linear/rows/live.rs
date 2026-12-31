@@ -3,9 +3,8 @@
 use super::{Bs, Chunked, InDm, Load, Offset, Passes, Register, Result, RowBlock, Store, Weight};
 use crate::functional::linear::Matrix;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::live::Live;
+use crate::tensor::{dm, live::Live, prelude::*, scalar::Float};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Row-tile projection with layout-specific coefficient storage for Live and grouped paths.
 pub(crate) struct Projection<
@@ -56,7 +55,7 @@ where
     /// Every row of `rows`, block by block, into `output`.
     pub(crate) fn whole<D, LE, RE, X, Y>(&self, device: &mut Device, rows: &X, output: &mut Y)
     where
-        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        D: Float,
         LE: M,
         RE: M,
         X: Load<I, O, R, Chips, Order = LE>,
@@ -82,7 +81,7 @@ where
         pass: usize,
         mut store: impl FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
     ) where
-        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        D: Float,
         LE: M,
         RE: M,
         X: Load<I, O, R, Chips, Order = LE>,
@@ -94,11 +93,11 @@ where
             )
         };
         let blocks = <Bs<R> as M>::SIZE;
-        let mut first: InDm<I, O, R, Chips, LE> = DmTensor::new();
-        let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
+        let mut first: InDm<I, O, R, Chips, LE> = dm();
+        let mut second: InDm<I, O, R, Chips, LE> = dm();
         // Two results, so that a block contracts while the block before it is stored.
-        let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-        let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+        let mut kept: Result<D, I, O, R, Chips, RE> = dm();
+        let mut held: Result<D, I, O, R, Chips, RE> = dm();
         // The first rows are written ahead of the weight, which the first contraction waits for
         // anyway.
         rows.stage(device, 0, &mut first);
@@ -136,7 +135,7 @@ where
         work: Live<(), X::Envelope, U>,
         output: &mut Y,
     ) where
-        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        D: Float,
         LE: M,
         RE: M,
         X: Load<I, O, R, Chips, Order = LE>,
@@ -170,7 +169,7 @@ where
             &mut Result<D, I, O, R, Chips, RE>,
         ),
     ) where
-        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        D: Float,
         LE: M,
         RE: M,
         X: Load<I, O, R, Chips, Order = LE>,
@@ -186,16 +185,16 @@ where
         }
         #[unroll]
         for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
-            let mut first: InDm<I, O, R, Chips, LE> = DmTensor::new();
-            let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
+            let mut first: InDm<I, O, R, Chips, LE> = dm();
+            let mut second: InDm<I, O, R, Chips, LE> = dm();
             rows.stage(device, 0, &mut first);
             let mut state = prepare(device, pass);
             if blocks > 1 {
                 rows.stage(device, 1, &mut second);
             }
             let offsets = self.bias.pass(device, pass);
-            let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-            let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+            let mut kept: Result<D, I, O, R, Chips, RE> = dm();
+            let mut held: Result<D, I, O, R, Chips, RE> = dm();
             let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
                 contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device,

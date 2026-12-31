@@ -3,8 +3,7 @@
 use crate::Module;
 use crate::modules::elementwise::Add;
 use crate::modules::indexing::Gather;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*, scalar::Float};
 
 /// A factorized position embedding: a table row for each position along each of two coordinates,
 /// stored as one tensor under the embedding's own name.
@@ -16,14 +15,7 @@ pub struct Factorized<Table> {
 
 /// Each item's position row: the sum of its coordinates' table rows, read at the rows' byte
 /// offsets, in FP32 and rounded once.
-impl<
-    'x,
-    P: M,
-    W: AxisName,
-    R: AxisName,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M + 'static,
->
+impl<'x, P: M, W: AxisName, R: AxisName, D: Float, Chips: M + 'static>
     Module<(
         &'x HbmTensor<i32, Chips, m![R]>,
         &'x HbmTensor<i32, Chips, m![R]>,
@@ -46,14 +38,7 @@ impl<
 }
 
 /// The owned table runs as its borrowed view.
-impl<
-    'x,
-    P: M,
-    W: AxisName,
-    R: AxisName,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M + 'static,
->
+impl<'x, P: M, W: AxisName, R: AxisName, D: Float, Chips: M + 'static>
     Module<(
         &'x HbmTensor<i32, Chips, m![R]>,
         &'x HbmTensor<i32, Chips, m![R]>,

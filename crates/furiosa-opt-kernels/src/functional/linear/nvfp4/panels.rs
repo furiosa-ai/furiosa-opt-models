@@ -14,24 +14,21 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::*;
-
 use super::Everywhere;
 use crate::functional::linear::Linear;
 use crate::functional::linear::kernel::Contraction;
 use crate::functional::linear::owners::{self, Copies, Halves};
 use crate::functional::quantization::nvfp4::{Group, Layout};
 use crate::functional::quantization::{Quantize, quantize};
-use crate::primitives::contract::Nest;
+use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::hardware::engine::{SLICES, TRF, VRF};
-use crate::primitives::order::{Looked, Packets, Turned};
+use crate::primitives::order::{Lanes as _, Looked, Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
-use crate::tensor::Chip;
-use crate::tensor::layout::Eight;
 use crate::tensor::live::{self, Live};
 use crate::tensor::quantization::{
     self, CodePanels, InputScales, PANEL, ScalePanels, ScalePoint, Scaled, TensorScale,
 };
+use crate::tensor::{Chip, alloc, dm, layout::Eight, prelude::*, view};
 
 /// Inputs of a row one slice holds.
 #[derive(Clone, Debug)]
@@ -164,15 +161,17 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Weight<I,
         (
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
-                self.codes
-                    .view()
-                    .tile::<Tiles<I, O>, 1, m![I / 128, { Selected<I, O> }, I % 128]>(tile),
+                view::tile::<Tiles<I, O>, 1, m![I / 128, { Selected<I, O> }, I % 128], _>(
+                    self.codes.view(),
+                    tile,
+                ),
             ),
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
-                self.scales
-                    .view()
-                    .tile::<Tiles<I, O>, 1, m![I / 128, { Selected<I, O> }, I % 128 / 16]>(tile),
+                view::tile::<Tiles<I, O>, 1, m![I / 128, { Selected<I, O> }, I % 128 / 16], _>(
+                    self.scales.view(),
+                    tile,
+                ),
             ),
         )
     }
@@ -201,22 +200,21 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Weight<I,
                 }
             ))
         };
-        // SAFETY: every owner holds a copy of the rows.
-        let rows = unsafe {
-            staged
-                .view()
-                .reshape::<Chip, Clusters<O>, Slices<I, O>, m![R, { Inputs<I> }]>()
-        };
-        // SAFETY: every slice holds the same broadcast value, so any partition names it.
-        let factor: Factor<I, O> = unsafe { Everywhere(&self.extra.0).load(device).reshape() };
-        let mut output = Projected::<I, O, R>::new();
+        let rows = view::relabel::<
+            DmTensorView<_, Chip, Clusters<O>, Slices<I, O>, m![R, { Inputs<I> }]>,
+            _,
+        >(staged.view());
+        let factor: Factor<I, O> = view::relabel(Everywhere(&self.extra.0).load(device));
+        let mut output = alloc::<Projected<I, O, R>>();
         let mut next = landed;
         // A launch of eight rows has no wave of 32 to compile.
         if const { R::SIZE <= 8 } || live.rows() <= 8 {
             let lanes: Lanes<I, O, R, m![1]> =
                 contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device,
-                    rows.tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { Inputs<I> }]>(0),
+                    view::tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { Inputs<I> }], _>(
+                        rows, 0,
+                    ),
                 );
             #[unroll]
             for tile in 1..<Tiles<I, O> as M>::SIZE {
@@ -237,10 +235,12 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Weight<I,
                         _,
                     >(
                         device,
-                        rows.clone()
-                            .tile::<m![R / 32], 1, m![R / 32 = 1 # (R / 32), R % 32, { Inputs<I> }]>(
-                                wave,
-                            ),
+                        view::tile::<
+                            m![R / 32],
+                            1,
+                            m![R / 32 = 1 # (R / 32), R % 32, { Inputs<I> }],
+                            _,
+                        >(rows.clone(), wave),
                     );
                     Height::<I, O>::multiply(
                         device,
@@ -271,16 +271,19 @@ impl<I: AxisName> Part<I> {
         live: Live<(), R>,
         rows: &Rows<R, I>,
     ) -> Staged<I, R> {
-        let mut staged = Staged::<I, R>::new();
+        let mut staged = alloc::<Staged<I, R>>();
         for at in 0..live.count::<Eight>() {
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    rows.view()
-                        .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, I]>(at),
-                    staged
-                        .view_mut()
-                        .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, { Inputs<I> }]>(at),
+                    view::tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, I], _>(
+                        rows.view(),
+                        at,
+                    ),
+                    view::tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, { Inputs<I> }], _>(
+                        staged.view_mut(),
+                        at,
+                    ),
                 ),
             );
         }
@@ -302,39 +305,35 @@ impl<T: AxisName, C: M, S: M, R: AxisName, E: M> Quantize<DmTensor<bf16, Chip, C
     #[inline(always)]
     fn execute(self, device: &mut Device) -> DmTensor<bf16, Chip, C, S, m![R, { E }]> {
         let (live, rows, scales, _) = self;
-        // SAFETY: every slice holds the same broadcast value, so any partition names it.
         let (global, restore): (
             VrfTensor<f32, Chip, C, S, m![1 # 8]>,
             VrfTensor<f32, Chip, C, S, m![1 # 8]>,
         ) = (
-            unsafe { Everywhere(&scales.global).load(device).reshape() },
-            unsafe { Everywhere(&scales.restore).load(device).reshape() },
+            view::relabel(Everywhere(&scales.global).load(device)),
+            view::relabel(Everywhere(&scales.restore).load(device)),
         );
-        // SAFETY: a slice's inputs are its 16-input blocks in order.
-        let rows = unsafe {
-            rows.view()
-                .reshape::<Chip, C, S, m![R, { E } / 16, Group]>()
-        };
-        let mut quantized: DmTensor<bf16, Chip, C, S, m![R, { E } / 16, Group]> = DmTensor::new();
+        let rows =
+            view::relabel::<DmTensorView<_, Chip, C, S, m![R, { E } / 16, Group]>, _>(rows.view());
+        let mut quantized: DmTensor<bf16, Chip, C, S, m![R, { E } / 16, Group]> = dm();
         let mut quantize = |device: &mut Device, tile: usize| {
-            let (codes, scale) =
-                Tiled::<R, T, E>::codes(
-                    device,
-                    || {
-                        rows.clone()
-                    .tile::<m![R / T], 1, m![R / T = 1 # (R / T), R % T, { E } / 16, Group]>(tile)
-                    },
-                    (&global, &restore),
-                );
+            let (codes, scale) = Tiled::<R, T, E>::codes(
+                device,
+                || {
+                    view::tile::<m![R / T], 1, m![R / T = 1 # (R / T), R % T, { E } / 16, Group], _>(
+                        rows.clone(),
+                        tile,
+                    )
+                },
+                (&global, &restore),
+            );
             Tiled::<R, T, E>::restored::<_, _, _, _, m![1], _>(
                 device,
                 codes.view(),
                 &scale,
-                quantized
-                    .view_mut()
-                    .tile::<m![R / T], 1, m![R / T = 1 #{!} (R / T), R % T, { E } / 16, Group]>(
-                        tile,
-                    ),
+                view::tile::<m![R / T], 1, m![R / T = 1 #{!} (R / T), R % T, { E } / 16, Group], _>(
+                    quantized.view_mut(),
+                    tile,
+                ),
             );
         };
         if const { <m![R / T] as M>::SIZE == 1 } {
@@ -344,8 +343,7 @@ impl<T: AxisName, C: M, S: M, R: AxisName, E: M> Quantize<DmTensor<bf16, Chip, C
                 quantize(device, tile);
             }
         }
-        // SAFETY: the inverse of the naming above.
-        unsafe { quantized.reshape() }
+        view::relabel(quantized)
     }
 }
 
@@ -357,18 +355,19 @@ impl<I: AxisName, O: AxisName> Height<I, O> {
         live: Live<(), R>,
         projected: &Projected<I, O, R>,
     ) -> Rows<R, O> {
-        let mut rows = Rows::new();
+        let mut rows = alloc::<Rows<_, _>>();
         for at in 0..live.count::<Eight>() {
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    projected
-                        .view()
-                        .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { Outputs<I, O> }]>(
-                            at,
-                        ),
-                    rows.view_mut()
-                        .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, O]>(at),
+                    view::tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { Outputs<I, O> }], _>(
+                        projected.view(),
+                        at,
+                    ),
+                    view::tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, O], _>(
+                        rows.view_mut(),
+                        at,
+                    ),
                 ),
             );
         }
@@ -424,11 +423,11 @@ impl<I: AxisName, O: AxisName> Height<I, O> {
                 >,
             >::then(LaneMode::Interleaved, |x| {
                 x.plain()
-                    .narrow()
+                    .fours()
                     .mul(&scales)
                     .mul1(factor)
                     .reduce::<{ ReduceOp::Sum }, I, m![{ Tile<I, O> }, R % 8 / 4], m![R % 8 % 4]>()
-                    .widen()
+                    .eights()
                     .reduce_slices::<{ ReduceOp::Sum }, _, Tile<I, O>>()
             }),
             (
@@ -451,7 +450,7 @@ impl<I: AxisName, O: AxisName> Height<I, O> {
             Map::<
                 Sliced<bf16, I, O, m![{ Tile<I, O> }, { Inputs<I> }]>,
                 Looked<f8e4m3, Flits<I, O, 8>>,
-            >::looked(|x| x.narrow().mul(&scales).widen()),
+            >::looked(|x| x.fp(|x| x.mul(&scales))),
             codes.view(),
         )
     }
@@ -489,9 +488,7 @@ impl<I: AxisName, O: AxisName> Height<I, O> {
             (weight, lanes),
             |x| {
                 x.plain()
-                    .narrow()
-                    .mul(factor)
-                    .widen()
+                    .fp(|x| x.mul(factor))
                     .reduce_slices::<{ ReduceOp::Sum }, _, m![{ Tile<I, O> }, { Eights<R> }]>()
             },
             Height::<I, O>::place::<R, m![R / 32], m![R % 32]>(output, (tile, wave)),
@@ -511,10 +508,13 @@ impl<I: AxisName, O: AxisName> Height<I, O> {
         Reduced<I, O>,
         m![{ Runs } = 1 #{!} ({ Runs }), { Own }, { Tiles<I, O> } = 1 #{!} ({ Tiles<I, O> }), { Tile<I, O> }],
     > {
-        output
-            .view_mut()
-            .tile::<Runs, 1, m![{ Runs } = 1 #{!} ({ Runs }), { Own }, { Outputs<I, O> }]>(run)
-            .tile::<Tiles<I, O>, 1, _>(tile)
+        view::tile::<Tiles<I, O>, 1, _, _>(
+            view::tile::<Runs, 1, m![{ Runs } = 1 #{!} ({ Runs }), { Own }, { Outputs<I, O> }], _>(
+                output.view_mut(),
+                run,
+            ),
+            tile,
+        )
     }
 }
 

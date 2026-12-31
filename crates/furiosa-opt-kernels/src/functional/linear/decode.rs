@@ -5,16 +5,15 @@ use super::kernel::Tiling;
 use super::sharded::Sharded;
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::hardware::ve;
-use crate::primitives::order::{Looked, Packets};
+use crate::primitives::order::{Lanes as _, Looked, Packets};
+use crate::primitives::stage;
 use crate::primitives::{Map, Transport, contramap, map};
-use crate::tensor::Chip;
-use crate::tensor::memory::Memory;
 use crate::tensor::quantization::{
     Activations, GroupScales, Quantization, ScalePoint, Scaled, TensorScale,
 };
+use crate::tensor::{Chip, dm, memory::Memory, prelude::*, view};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// A weight form a contraction reads as BF16 tiles: BF16 as stored, E4M3 restored by its row's FP32
 /// scale, or E2M1 restored by its E4M3 block scales under an early tensor scale.
@@ -102,7 +101,7 @@ impl<In: AxisName, Out: AxisName> Matrix
             T::stage(device, &self.codes, at);
         let scales: DmTensor<f32, m![1], T::Cluster, T::Slices, m![{ T::Rows }, 1 # 8]> =
             T::stage(device, &self.scales, at);
-        let mut restored = DmTensor::new();
+        let mut restored = dm();
         for part in 0..<T::Restorations as M>::SIZE {
             let decoded: DmTensor<
                 bf16,
@@ -117,16 +116,22 @@ impl<In: AxisName, Out: AxisName> Matrix
                         _,
                         Looked<bf16, Packets<m![{ T::Restored }, { T::Inputs } / 16], m![In % 16]>>,
                     >::codes(),
-                    coded.view().tile::<T::Restorations, 1, m![
-                        { Selected<T::Restorations> }, { T::Restored }, { T::Inputs }
-                    ]>(part),
+                    view::tile::<
+                        T::Restorations,
+                        1,
+                        m![ { Selected<T::Restorations> }, { T::Restored }, { T::Inputs } ],
+                        _,
+                    >(coded.view(), part),
                 );
             let scale: VrfTensor<f32, m![1], T::Cluster, T::Slices, m![{ T::Restored }, 1 # 8]> =
                 contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device,
-                    scales.view().tile::<T::Restorations, 1, m![
-                        { Selected<T::Restorations> }, { T::Restored }, 1 # 8
-                    ]>(part),
+                    view::tile::<
+                        T::Restorations,
+                        1,
+                        m![ { Selected<T::Restorations> }, { T::Restored }, 1 # 8 ],
+                        _,
+                    >(scales.view(), part),
                 );
             map(
                 &mut *device,
@@ -139,12 +144,15 @@ impl<In: AxisName, Out: AxisName> Matrix
                         m![{ T::Restored }, { T::Inputs } / 16],
                         m![In % 16],
                     >,
-                >::on(|x| x.narrow().mul(&scale).widen()),
+                >::fours(|x| x.mul(&scale)),
                 (
                     decoded.view(),
-                    restored.view_mut().tile::<T::Restorations, 1, m![
-                        { SelectedMut<T::Restorations> }, { T::Restored }, { T::Inputs }
-                    ]>(part),
+                    view::tile::<
+                        T::Restorations,
+                        1,
+                        m![ { SelectedMut<T::Restorations> }, { T::Restored }, { T::Inputs } ],
+                        _,
+                    >(restored.view_mut(), part),
                 ),
             );
         }
@@ -258,7 +266,7 @@ impl<In: AxisName, Out: AxisName, const Q: Quantization, Extra>
                 Placed<'l, In, C, S, Part, Inputs, stage::Fp>,
             ) -> Placed<'l, In, C, S, Part, Inputs, Stage>,
     {
-        let mut restored = DmTensor::new();
+        let mut restored = dm();
         #[unroll]
         for part in 0..<Parts as M>::SIZE {
             let scale: VrfTensor<f32, Chip, C, S, m![{ Part }, { Inputs } / 16]> = contramap::<
@@ -274,9 +282,12 @@ impl<In: AxisName, Out: AxisName, const Q: Quantization, Extra>
                 _,
             >(
                 &mut *device,
-                scale.view().tile::<Parts, 1, m![
-                    { Parts } = 1 # ({ Parts }), { Part }, { Inputs } / 16
-                ]>(part),
+                view::tile::<
+                    Parts,
+                    1,
+                    m![ { Parts } = 1 # ({ Parts }), { Part }, { Inputs } / 16 ],
+                    _,
+                >(scale.view(), part),
             );
             map(
                 &mut *device,
@@ -292,14 +303,20 @@ impl<In: AxisName, Out: AxisName, const Q: Quantization, Extra>
                             m![In % 32],
                         >,
                     >,
-                >::looked(|x| placement(x.narrow().mul(&scale)).widen()),
+                >::looked(|x| placement(x.fours().mul(&scale)).eights()),
                 (
-                    codes.view().tile::<Parts, 1, m![
-                        { Parts } = 1 # ({ Parts }), { Part }, { Inputs }
-                    ]>(part),
-                    restored.view_mut().tile::<Parts, 1, m![
-                        { Parts } = 1 #{!} ({ Parts }), { Part }, { Inputs }
-                    ]>(part),
+                    view::tile::<
+                        Parts,
+                        1,
+                        m![ { Parts } = 1 # ({ Parts }), { Part }, { Inputs } ],
+                        _,
+                    >(codes.view(), part),
+                    view::tile::<
+                        Parts,
+                        1,
+                        m![ { Parts } = 1 #{!} ({ Parts }), { Part }, { Inputs } ],
+                        _,
+                    >(restored.view_mut(), part),
                 ),
             );
         }
@@ -315,10 +332,7 @@ mod tests {
     use crate::functional::attention::geometry;
     use crate::functional::normalization::tests::random;
     use crate::functional::normalization::{RowMajor, Spread};
-    use crate::tensor::layout::Sixteen;
-    use crate::tensor::live::Live;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{layout::Sixteen, live::Live, live::tests::count, scalar::Index};
     use furiosa_opt_std::runtime::launch;
     use std::iter;
 

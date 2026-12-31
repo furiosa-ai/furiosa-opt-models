@@ -1,10 +1,11 @@
 use super::*;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Down;
+use crate::primitives::tag::{self, Guard};
 use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
+use crate::tensor::view;
 
-pub(crate) const PRESENT: TagGuard =
-    TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+pub(crate) const PRESENT: Guard = Guard::clear(0);
 
 /// The attended values and the log-sum-exp of `T` query tiles, one tile per step of `T`.
 pub(crate) type Carry<KvHeads, Groups, Head, T> =
@@ -49,7 +50,7 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, top| {
                 x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
                     .first()
-                    .sub(Branched::rf(PRESENT, top))
+                    .sub(tag::reg(PRESENT, top))
                     .exp()
                     .pad()
             }),
@@ -92,9 +93,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         let (partial, lse) = new;
         let held = Queried::operand(
             context,
-            running
-                .view()
-                .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(at),
+            view::tile::<m![{ Symbol<T> }], 1, TileStatistic<T>, _>(running.view(), at),
         );
         let top: Scalar<KvHeads, Groups> = map(
             context,
@@ -105,9 +104,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         );
         let old_mass = Queried::shift(
             context,
-            running
-                .view()
-                .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(at),
+            view::tile::<m![{ Symbol<T> }], 1, TileStatistic<T>, _>(running.view(), at),
             &top,
         );
         let new_mass = Queried::shift(context, lse, &top);
@@ -127,9 +124,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             (
                 sum.view(),
                 &top,
-                running
-                    .view_mut()
-                    .tile::<m![{ Symbol<T> }], 1, TileStatisticSlot<T>>(at),
+                view::tile::<m![{ Symbol<T> }], 1, TileStatisticSlot<T>, _>(running.view_mut(), at),
             ),
         );
         let divisor = Queried::operand(context, sum.view());
@@ -146,9 +141,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         let old_share = share(context, &old_mass);
         let old_value = Scoring::<_, _, Head>::rescale(
             context,
-            carry
-                .view()
-                .tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>>(at),
+            view::tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>, _>(carry.view(), at),
             &old_share,
         );
         let new_share = share(context, &new_mass);
@@ -171,9 +164,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             (
                 old_value.view(),
                 &value,
-                carry
-                    .view_mut()
-                    .tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>>(at),
+                view::tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>, _>(carry.view_mut(), at),
             ),
         );
     }
@@ -198,23 +189,20 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         for t in 0..T::SIZE {
             let total = Queried::operand(
                 context,
-                total
-                    .view()
-                    .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
+                view::tile::<m![{ Symbol<T> }], 1, TileStatistic<T>, _>(total.view(), t),
             );
             reduce(
                 context,
                 PanelSum::<KvHeads, Groups, Head, S>::on(
-                    |x| x.narrow(),
-                    |sum| sum.div(&total).widen(),
+                    |x| x.fours(),
+                    |sum| sum.div(&total).eights(),
                 ),
                 (
-                    partials
-                        .view()
-                        .tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>>(t),
-                    carry
-                        .view_mut()
-                        .tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>>(t),
+                    view::tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>, _>(partials.view(), t),
+                    view::tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>, _>(
+                        carry.view_mut(),
+                        t,
+                    ),
                 ),
             );
         }
@@ -238,26 +226,35 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     ) {
         let total = Queried::operand(
             context,
-            total
-                .view()
-                .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
+            view::tile::<m![{ Symbol<T> }], 1, TileStatistic<T>, _>(total.view(), t),
         );
-        // SAFETY: the first S panels keep their positions in the tile's W-panel footprint.
-        let panels = unsafe {
-            partials.view()
-            .tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, { Symbol<W> }, Row % 8, Head]>(t)
-            .tile::<m![{ Symbol<W> }], PANELS,
-                m![{ TileOf<T> }, { Symbol<W> } = { PANELS } # ({ Symbol<W> }), Row % 8, Head]>(0).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                m![{ TileOf<T> }, { Symbol<S> } # ({ Symbol<W> }), Row % 8, Head]>()
-        };
+        let panels = view::relabel::<
+            DmTensorView<
+                _,
+                Chip,
+                Cluster<KvHeads>,
+                Slice<KvHeads, Groups>,
+                m![{ TileOf<T> }, { Symbol<S> } # ({ Symbol<W> }), Row % 8, Head],
+            >,
+            _,
+        >(view::tile::<
+            m![{ Symbol<W> }],
+            PANELS,
+            m![{ TileOf<T> }, { Symbol<W> } = { PANELS } # ({ Symbol<W> }), Row % 8, Head],
+            _,
+        >(
+            view::tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, { Symbol<W> }, Row % 8, Head], _>(
+                partials.view(),
+                t,
+            ),
+            0,
+        ));
         reduce(
             context,
-            PanelSum::<KvHeads, Groups, Head, S>::on(|x| x.narrow(), |sum| sum.div(&total).widen()),
+            PanelSum::<KvHeads, Groups, Head, S>::on(|x| x.fours(), |sum| sum.div(&total).eights()),
             (
                 panels,
-                carry
-                    .view_mut()
-                    .tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>>(t),
+                view::tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>, _>(carry.view_mut(), t),
             ),
         );
     }
@@ -314,8 +311,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         for t in 0..T::SIZE {
             let kept = Queried::operand(
                 context,
-                kept.view()
-                    .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
+                view::tile::<m![{ Symbol<T> }], 1, TileStatistic<T>, _>(kept.view(), t),
             );
             let old: VrfTensor<
                 f32,
@@ -325,31 +321,28 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 m![Row % 8, Head],
             > = map(
                 context,
-                Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Row % 8, Head / 8], m![Head % 8]>>::on(
-                    |x| x.narrow().mul(&kept).widen(),
+                Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Row % 8, Head / 8], m![Head % 8]>>::fours(
+                    |x| x.mul(&kept),
                 ),
-                carry
-                    .view()
-                    .tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>>(t),
+                view::tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>, _>(carry
+                    .view(), t),
             );
             let divisor = Queried::operand(
                 context,
-                mass.view()
-                    .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
+                view::tile::<m![{ Symbol<T> }], 1, TileStatistic<T>, _>(mass.view(), t),
             );
             reduce(
                 context,
                 PanelSum::<KvHeads, Groups, Head, S>::on(
-                    |x| x.narrow(),
-                    |sum| sum.div(&divisor).widen().plus(&old),
+                    |x| x.fours(),
+                    |sum| sum.div(&divisor).eights().plus(&old),
                 ),
                 (
-                    partials
-                        .view()
-                        .tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>>(t),
-                    carry
-                        .view_mut()
-                        .tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>>(t),
+                    view::tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>, _>(partials.view(), t),
+                    view::tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>, _>(
+                        carry.view_mut(),
+                        t,
+                    ),
                 ),
             );
         }

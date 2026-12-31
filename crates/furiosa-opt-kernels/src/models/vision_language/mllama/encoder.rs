@@ -1,7 +1,7 @@
 //! Populate each cross-attention cache from one independent image chunk.
 use super::{text, vision};
 use crate::modules::multimodal::EncoderDecoder;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 
 /// Image encoder paired with the text body whose cross-attention projections it uses.
 pub type Model = EncoderDecoder<vision::Model, text::Body>;

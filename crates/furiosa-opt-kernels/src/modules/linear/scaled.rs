@@ -6,9 +6,8 @@ use crate::functional::linear::nvfp4::Half;
 use crate::functional::linear::nvfp4::rows::Staged;
 use crate::functional::linear::{self, linear};
 use crate::functional::quantization::quantize;
-use crate::tensor::live::Live;
 use crate::tensor::quantization::{InputScales, Quantization, Scaled};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{live::Live, prelude::*};
 
 impl<X, Y, Codes, Scales, const Q: Quantization, Extra> Module<X>
     for Scaled<Codes, Scales, Q, Extra>

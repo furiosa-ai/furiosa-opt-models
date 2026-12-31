@@ -3,7 +3,7 @@
 //! - Its checkpoints hold a head of their own, and its decoder's rows are never scaled before it.
 
 use super::t5;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 
 axes![Vocabulary = 250112];
 

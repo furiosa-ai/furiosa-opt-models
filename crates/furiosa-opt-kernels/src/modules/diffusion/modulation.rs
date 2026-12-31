@@ -1,6 +1,6 @@
 //! The norm that the condition of a modulated block shifts and scales.
 
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 
 /// Apply affine-free layer norm, then multiply by `1 + scale` and add shift.
 #[derive(DeviceSend)]

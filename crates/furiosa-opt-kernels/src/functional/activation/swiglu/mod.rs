@@ -9,12 +9,11 @@
 use super::Swiglu;
 use crate::functional::On;
 use crate::primitives::order::Packets;
+use crate::primitives::stage::Stash;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::layout::Flat;
-use crate::tensor::view;
+use crate::tensor::{dm, layout::Flat, prelude::*, scalar::Float, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 pub(crate) mod rows;
 
@@ -78,8 +77,8 @@ impl<O: AxisName, Time: M> Eights<O, Time> {
     ) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
         map(
             device,
-            Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::on(|x| {
-                x.narrow().stash().sigmoid().mul(Stash).widen()
+            Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::fours(|x| {
+                x.stash().sigmoid().mul(Stash)
             }),
             gate.view(),
         )
@@ -104,8 +103,8 @@ impl<O: AxisName, Time: M> Eights<O, Time> {
         >(&mut *device, up.view());
         map(
             device,
-            Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::on(|x| {
-                x.narrow().mul(&up).widen()
+            Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::fours(|x| {
+                x.mul(&up)
             }),
             (active.view(), output.view_mut()),
         );
@@ -113,14 +112,7 @@ impl<O: AxisName, Time: M> Eights<O, Time> {
 }
 
 /// `silu(gate) * up` on `UNIT`, in FP32 and rounded once.
-impl<
-    const UNIT: Tu,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Elem: M + 'static,
-> Swiglu
+impl<const UNIT: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static> Swiglu
     for On<
         UNIT,
         (
@@ -158,16 +150,22 @@ where
             let gate: Chunked<_, _, _, _, Elem> = view::relabel(gate.view());
             let up: Chunked<_, _, _, _, Elem> = view::relabel(up.view());
             let mut out: DmTensor<D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]> =
-                DmTensor::new();
+                dm();
             #[unroll]
             for c in 0..const { Elem::SIZE / SwiGluVrf::<Elem>::SIZE } {
-                let up_c = up
-                .clone()
-                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }]>(c)
+                let up_c = view::tile::<
+                    Chunks<Elem>,
+                    1,
+                    m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }],
+                    _,
+                >(up.clone(), c)
                 .unpad::<m![{ Chunk<Elem> }]>();
-                let gate_c = gate
-                .clone()
-                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }]>(c)
+                let gate_c = view::tile::<
+                    Chunks<Elem>,
+                    1,
+                    m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }],
+                    _,
+                >(gate.clone(), c)
                 .unpad::<m![{ Chunk<Elem> }]>();
                 type Eights<E> = Packets<m![{ Chunk<E> } / 8], m![{ Chunk<E> } % 8]>;
                 let up = contramap::<
@@ -179,24 +177,23 @@ where
                 type Place<E> = m![{ Chunks<E> } = 1 #{!} ({ Chunks<E> }), { Chunk<E> }];
                 map(
                     &mut *device,
-                    Map::<DmTensor<D, Chips, Cluster, Slice, Place<Elem>>, Eights<Elem>, UNIT>::on(
-                        |x| x.narrow().stash().sigmoid().mul(Stash).mul1(&up).widen(),
+                    Map::<DmTensor<D, Chips, Cluster, Slice, Place<Elem>>, Eights<Elem>, UNIT>::fours(
+                        |x| x.stash().sigmoid().mul(Stash).mul1(&up),
                     ),
                     (
                         gate_c,
-                        out.view_mut().tile::<Chunks<Elem>, 1, Place<Elem>>(c),
+                        view::tile::<Chunks<Elem>, 1, Place<Elem>, _>(out.view_mut(), c),
                     ),
                 );
             }
-            // SAFETY: inverse of the local flattening above.
-            return unsafe { out.reshape() };
+            return view::relabel(out);
         }
         type Elements<E> = m![{ Symbol<Flat<E>> }];
         type Runs<E> = m![{ Elements<E> } / ({ Symbol<Run<E>> })];
-        let gate = gate
-            .view()
-            .relabel::<Chips, Cluster, Slice, Elements<Elem>>();
-        let up = up.view().relabel::<Chips, Cluster, Slice, Elements<Elem>>();
+        let gate =
+            view::relabel::<DmTensorView<_, Chips, Cluster, Slice, Elements<Elem>>, _>(gate.view());
+        let up =
+            view::relabel::<DmTensorView<_, Chips, Cluster, Slice, Elements<Elem>>, _>(up.view());
         type Values<D, Chips, Cluster, Slice, E> = DmTensor<D, Chips, Cluster, Slice, Elements<E>>;
         let activated = map(
             &mut *device,
@@ -204,7 +201,7 @@ where
                 Values<D, Chips, Cluster, Slice, Elem>,
                 Packets<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>,
                 UNIT,
-            >::on(|x| x.narrow().stash().sigmoid().mul(Stash).widen()),
+            >::fours(|x| x.stash().sigmoid().mul(Stash)),
             gate,
         );
         let product = zip_with(
@@ -216,18 +213,11 @@ where
             >::on(|pair| pair.zip_mul()),
             (activated.view(), up),
         );
-        // SAFETY: inverse of the local flattening above.
-        unsafe { product.reshape() }
+        view::relabel(product)
     }
 }
 
-impl<
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Elem: M + 'static,
-> Swiglu
+impl<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static> Swiglu
     for (
         &DmTensor<D, Chips, Cluster, Slice, Elem>,
         &DmTensor<D, Chips, Cluster, Slice, Elem>,
@@ -250,9 +240,7 @@ pub(crate) mod tests {
     use crate::modules::activation::SwiGlu;
     use crate::modules::feedforward::Mlp;
     use crate::modules::linear::Linear;
-    use crate::tensor::Weight;
-    use crate::tensor::live::Rows;
-    use crate::tensor::{Chip, Parameter};
+    use crate::tensor::{Chip, Parameter, Weight, live::Rows};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

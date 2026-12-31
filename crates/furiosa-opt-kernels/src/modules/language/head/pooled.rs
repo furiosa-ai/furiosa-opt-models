@@ -1,8 +1,7 @@
 //! Heads that read one pooled or selected row of a body's output.
 
 use crate::Module;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*};
 
 /// Returns both body features and the head output computed from those features.
 #[derive(Clone, DeviceSend, Transfer)]

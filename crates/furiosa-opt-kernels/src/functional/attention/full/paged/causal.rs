@@ -1,11 +1,7 @@
 //! What a causal prompt chunk reads besides the cache: its counts, block offsets and positions.
 
 use crate::primitives::contramap::upload;
-use crate::tensor::Chip;
-use crate::tensor::cache::Block;
-use crate::tensor::scalar::Index;
-use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HbmBuffer;
+use crate::tensor::{Buffer, Chip, cache::Block, prelude::*, scalar::Index};
 use std::io;
 use std::marker::PhantomData;
 
@@ -35,7 +31,7 @@ pub struct CausalChunkPages<W: AxisName, Chips: M + 'static = Chip> {
 
 /// The position table every launch's [`CausalChunkPages`] shares.
 pub struct CausalChunkMasks<W: AxisName, Chips: M = Chip> {
-    positions: HbmBuffer,
+    positions: Buffer,
     table: PhantomData<fn() -> PositionTable<W, Chips>>,
 }
 

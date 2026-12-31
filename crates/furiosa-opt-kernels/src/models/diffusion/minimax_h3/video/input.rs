@@ -8,12 +8,11 @@
 
 use crate::Module;
 use crate::functional::linear::linear;
-use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::{Chip, hbm, prelude::*};
 use core::borrow::Borrow;
 use core::fmt;
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// The folded input projection with both leaves in memory `X`, replicated on chips `C`.
 pub type Input<C = Chip, X = Dram> =
@@ -55,7 +54,7 @@ where
     ) -> Self::Output {
         let weight: &HbmTensor<bf16, C, Layout> = self.weight.borrow();
         let bias: &HbmTensor<f32, C, BiasLayout> = self.bias.borrow();
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         linear(device, (input, weight, bias, &mut output));
         output
     }

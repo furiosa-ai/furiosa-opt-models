@@ -3,9 +3,8 @@
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::*;
-
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::prelude::*;
 
 /// A chip-local numerical projection partitioned from a whole `[WholeOut, WholeIn]` matrix, held
 /// in memory `X`.

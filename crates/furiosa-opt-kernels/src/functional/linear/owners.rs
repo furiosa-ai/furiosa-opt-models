@@ -3,9 +3,8 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::*;
-
 use crate::primitives::hardware::engine::SLICES;
+use crate::tensor::prelude::*;
 
 // The clusters, each with the same rows.
 axes![Halves = 2];

@@ -25,10 +25,7 @@ use crate::modules::linear::Linear;
 #[doc(inline)]
 pub use crate::modules::lora::{RANK, Rank};
 use crate::modules::shape::Reshape;
-use crate::tensor::Chip;
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, memory::Transfer, prelude::*, scalar::F32};
 #[doc(hidden)]
 pub use launch::{
     Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Rotations, Selection,

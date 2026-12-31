@@ -6,9 +6,7 @@ use crate::functional::attention::flash::{KeyCount, Queries, Tokens};
 use crate::functional::attention::scaled_dot_product_attention;
 use crate::functional::attention::{Flash, Strategy};
 use crate::modules::attention::dot_product::DotProduct;
-use crate::tensor::live::Live;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{live::Live, prelude::*, scalar::F32};
 
 impl<
     R: AxisName,

@@ -5,14 +5,12 @@ use crate::functional::embedding::Scatter;
 use crate::functional::linear::argmax::Selected;
 use crate::functional::normalization::{Chunk, RowMajor, Spread};
 pub use crate::functional::shape::Run;
+use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::order::Packets;
 use crate::primitives::{Entry, Keyed, Map, Transport, contramap, flat_map, map};
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
 use crate::tensor::layout::{Lanes, RowGroups as Layout, Single, Tile};
-use crate::tensor::live::Live;
-use crate::tensor::view;
-use crate::tensor::{Chip, live};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, alloc, dm, hbm, live, live::Live, prelude::*, view};
 use std::marker::{ConstParamTy, PhantomData};
 use std::ops::Range;
 
@@ -107,33 +105,35 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
         row: usize,
     ) {
         const { assert!(T::SIZE == N && P == N.div_ceil(64)) };
-        let mut token = Token::<Chips, T, P, Heads, Head>::new();
+        let mut token = alloc::<Token<Chips, T, P, Heads, Head>>();
         let (key, value) = self.pair;
-        let window = |tensor: &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>| {
-            // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
-            unsafe {
-                tensor
-                    .view()
-                    .tile::<m![Reach], N, m![Reach = { N } # Reach, Heads, Head]>(row)
-                    .reshape::<Chips, m![T # Reach, Heads, Head]>()
-            }
-        };
+        let window =
+            |tensor: &'a HbmTensor<bf16, Chips, m![Reach, Heads, Head]>| {
+                view::relabel::<HbmTensorView<_, Chips, m![T # Reach, Heads, Head]>, _>(
+                    view::tile::<m![Reach], N, m![Reach = { N } # Reach, Heads, Head], _>(
+                        tensor.view(),
+                        row,
+                    ),
+                )
+            };
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 window(key),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head]>(0),
+                view::tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    0,
+                ),
             ),
         );
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 window(value),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head]>(1),
+                view::tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    1,
+                ),
             ),
         );
         let destination = view::alias_tile::<m![Reach], N, m![1], m![T], _, _, _>(self.slot, row);
@@ -195,7 +195,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter for &Spread<Wi
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let input = self;
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         let rows = Span::<Width>::gather(device, input);
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), output.view_mut()));
         output
@@ -226,32 +226,40 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter
                     );
                 },
                 |(device, output), packet| {
-                    contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view()
-                        .tile::<
-                            Layout<Rows>::Groups,
-                            1,
-                            Layout<Rows>::Elements<m![Width % ({ Spanned<Width> })]>,
-                        >(
-                            packet,
-                        ), output
-                                .view_mut()
-                                .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::GroupMut<m![Width]>>(
-                                    packet,
-                                )));
+                    contramap::<_, { Transport::Tdma }, (), _>(
+                        device,
+                        (
+                            view::tile::<
+                                Layout<Rows>::Groups,
+                                1,
+                                Layout<Rows>::Elements<m![Width % ({ Spanned<Width> })]>,
+                                _,
+                            >(rows.view(), packet),
+                            view::tile::<
+                                Layout<Rows>::Groups,
+                                1,
+                                Layout<Rows>::GroupMut<m![Width]>,
+                                _,
+                            >(output.view_mut(), packet),
+                        ),
+                    );
                 },
                 |(device, output), row| {
                     contramap::<_, { Transport::Tdma }, (), _>(
-                    device,
-                    (
-                        rows.view()
-                            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Width % ({ Spanned<Width> })]>(
+                        device,
+                        (
+                            view::tile::<
+                                m![Rows],
+                                1,
+                                m![Rows = 1 # Rows, Width % ({ Spanned<Width> })],
+                                _,
+                            >(rows.view(), row),
+                            view::tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, Width], _>(
+                                output.view_mut(),
                                 row,
                             ),
-                        output
-                            .view_mut()
-                            .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, Width]>(row),
-                    ),
-                );
+                        ),
+                    );
                 },
             ),
         );
@@ -287,13 +295,14 @@ impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName> Scatt
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    input
-                        .value()
-                        .view()
-                        .tile::<m![R / B], 1, m![R / B = 1 # (R / B), R % B, W]>(index),
-                    output
-                        .view_mut()
-                        .tile::<m![R / B], 1, m![R / B = 1 #{!} (R / B), R % B, W]>(index),
+                    view::tile::<m![R / B], 1, m![R / B = 1 # (R / B), R % B, W], _>(
+                        input.value().view(),
+                        index,
+                    ),
+                    view::tile::<m![R / B], 1, m![R / B = 1 #{!} (R / B), R % B, W], _>(
+                        output.view_mut(),
+                        index,
+                    ),
                 ),
             );
         }
@@ -313,16 +322,18 @@ impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, Chips: M
     fn execute(self, device: &mut Device) {
         let (tile, (rows, at)) = self;
         type T<R, const N: usize> = Symbol<Tile<R, N>>;
-        let tile = tile.view().relabel::<Chips, m![R % ({ T<R, N> }), S]>();
+        let tile =
+            view::relabel::<HbmTensorView<_, Chips, m![R % ({ T<R, N> }), S]>, _>(tile.view());
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 tile,
-                rows.view_mut().tile::<m![R / ({ T<R, N> })], 1, m![
-                    R / ({ T<R, N> }) = 1 #{!} (R / ({ T<R, N> })),
-                    R % ({ T<R, N> }),
-                    S
-                ]>(at),
+                view::tile::<
+                    m![R / ({ T<R, N> })],
+                    1,
+                    m![ R / ({ T<R, N> }) = 1 #{!} (R / ({ T<R, N> })), R % ({ T<R, N> }), S ],
+                    _,
+                >(rows.view_mut(), at),
             ),
         );
     }
@@ -355,9 +366,12 @@ impl<R: AxisName, Capacity: AxisName, Chips: M + 'static> Scatter
             device,
             (
                 tokens.view(),
-                launch.view_mut().tile::<m![Capacity / R], 1, m![
-                    Capacity / R = 1 #{!} (Capacity / R), Capacity % R
-                ]>(at),
+                view::tile::<
+                    m![Capacity / R],
+                    1,
+                    m![ Capacity / R = 1 #{!} (Capacity / R), Capacity % R ],
+                    _,
+                >(launch.view_mut(), at),
             ),
         );
     }
@@ -427,34 +441,24 @@ impl<
                 |(device, layer), packet| {
                     // A scatter takes its offsets as a whole tensor.
                     let mut index: HbmTensor<i32, Chips, m![{ Layout<R>::Lanes }]> =
-                        HbmTensor::new();
-                    contramap::<_, { Transport::Tdma }, (), _>(device, (slot.view()
-                        .tile::<
-                            Layout<R>::Groups,
-                            1,
-                            m![{ Layout<R>::Selected }, { Layout<R>::Lanes }],
-                        >(
-                            packet,
-                        ), index.view_mut()));
+                        hbm();
+                    contramap::<_, { Transport::Tdma }, (), _>(device, (view::tile::<Layout<R>::Groups, 1, m![{ Layout<R>::Selected }, { Layout<R>::Lanes }], _>(slot.view(), packet), index.view_mut()));
                     flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], Payload<Heads, Spread, Head>>, _>(
                     device,
                     (
                         &mut layer.tokens,
                         &index,
-                        token
-                            .view()
-                            .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![KeyValue, Head]>>(
-                                packet,
-                            ),
+                        view::tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![KeyValue, Head]>, _>(token
+                            .view(), packet),
                     ),
                 );
                 },
                 |(device, layer), row| {
-                    let mut index: HbmTensor<i32, Chips, m![1]> = HbmTensor::new();
+                    let mut index: HbmTensor<i32, Chips, m![1]> = hbm();
                     contramap::<_, { Transport::Tdma }, (), _>(
                         device,
                         (
-                            slot.view().tile::<m![R], 1, m![R = 1 # R]>(row),
+                            view::tile::<m![R], 1, m![R = 1 # R], _>(slot.view(), row),
                             index.view_mut(),
                         ),
                     );
@@ -463,9 +467,8 @@ impl<
                         (
                             &mut layer.tokens,
                             &index,
-                            token
-                                .view()
-                                .tile::<m![R], 1, m![R = 1 # R, KeyValue, Head]>(row),
+                            view::tile::<m![R], 1, m![R = 1 # R, KeyValue, Head], _>(token
+                                .view(), row),
                         ),
                     );
                 },
@@ -543,11 +546,8 @@ impl<W: AxisName, R: AxisName, const AT: usize, const N: usize, Chips: M> Scatte
     fn execute(self, device: &mut Device) -> Self::Output {
         let (mut stream, rows, _) = self;
         type L<const N: usize> = Symbol<Run<N>>;
-        let target = stream
-            .view_mut()
-            .tile::<m![R], N, m![R = ({ L<N> }) #{!} R, W]>(AT);
-        // SAFETY: the tile's rows are the run's in order; only the row axis is renamed.
-        let target = unsafe { target.reshape::<Chips, m![{ L<N> } #{!} R, W]>() };
+        let target = view::tile::<m![R], N, m![R = ({ L<N> }) #{!} R, W], _>(stream.view_mut(), AT);
+        let target = view::relabel::<HbmTensorViewMut<_, Chips, m![{ L<N> } #{!} R, W]>, _>(target);
         let rows: &HbmTensor<f32, Chips, m![{ L<N> }, W]> = rows;
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
         stream
@@ -714,20 +714,47 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
     ) {
         type RowsPerSlice<T, Heads> = Symbol<KvPerSlice<T, Heads>>;
         const { assert!(T::SIZE == N) };
-        let mut token: KvToken<Chips, T, Heads, Head> = DmTensor::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (self.keys.view()
-            .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row).relabel::<Chips, m![T # R, Heads, Head]>(), token.view_mut().tile::<
-            m![KeyValue],
-            1,
-            m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
-        >(0)));
-        contramap::<_, { Transport::Tdma }, (), _>(device, (self.values
-            .view()
-            .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row).relabel::<Chips, m![T # R, Heads, Head]>(), token.view_mut().tile::<
-            m![KeyValue],
-            1,
-            m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
-        >(1)));
+        let mut token: KvToken<Chips, T, Heads, Head> = dm();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                view::relabel::<HbmTensorView<_, Chips, m![T # R, Heads, Head]>, _>(view::tile::<
+                    m![R],
+                    N,
+                    m![R = { N } # R, Heads, Head],
+                    _,
+                >(
+                    self.keys.view(),
+                    row,
+                )),
+                view::tile::<
+                    m![KeyValue],
+                    1,
+                    m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
+                    _,
+                >(token.view_mut(), 0),
+            ),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                view::relabel::<HbmTensorView<_, Chips, m![T # R, Heads, Head]>, _>(view::tile::<
+                    m![R],
+                    N,
+                    m![R = { N } # R, Heads, Head],
+                    _,
+                >(
+                    self.values.view(),
+                    row,
+                )),
+                view::tile::<
+                    m![KeyValue],
+                    1,
+                    m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
+                    _,
+                >(token.view_mut(), 1),
+            ),
+        );
         let destination = view::alias_tile::<m![R], N, m![1], m![T], _, _, _>(slots, row);
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
             device,
@@ -752,29 +779,41 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
         };
         // A slice holds one row, whose heads are one run of the cache.
         let mut token: DmTensor<bf16, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]> =
-            DmTensor::new();
+            dm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.keys
-                    .view()
-                    .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
-                    .relabel::<Chips, m![T # R, Heads, Head]>(),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(0),
+                view::relabel::<HbmTensorView<_, Chips, m![T # R, Heads, Head]>, _>(view::tile::<
+                    m![R],
+                    N,
+                    m![R = { N } # R, Heads, Head],
+                    _,
+                >(
+                    self.keys.view(),
+                    row,
+                )),
+                view::tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head], _>(
+                    token.view_mut(),
+                    0,
+                ),
             ),
         );
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                self.values
-                    .view()
-                    .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
-                    .relabel::<Chips, m![T # R, Heads, Head]>(),
-                token
-                    .view_mut()
-                    .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(1),
+                view::relabel::<HbmTensorView<_, Chips, m![T # R, Heads, Head]>, _>(view::tile::<
+                    m![R],
+                    N,
+                    m![R = { N } # R, Heads, Head],
+                    _,
+                >(
+                    self.values.view(),
+                    row,
+                )),
+                view::tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head], _>(
+                    token.view_mut(),
+                    1,
+                ),
             ),
         );
         let cast = map(
@@ -921,9 +960,7 @@ mod tests {
     use crate::functional::normalization::tests::random;
     use crate::modules::indexing::{Scatter, Store};
     use crate::tensor::layout::{Eight, Single, Sixteen};
-    use crate::tensor::live;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{live, live::tests::count, scalar::Index};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

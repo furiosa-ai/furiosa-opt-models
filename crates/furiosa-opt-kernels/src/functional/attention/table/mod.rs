@@ -6,14 +6,11 @@ use crate::functional::embedding::gather::RowStorage;
 use crate::functional::linear::Groups;
 use crate::primitives;
 use crate::primitives::{Map, Transport, contramap, map};
-use crate::tensor::Chip;
-use crate::tensor::cache::Block;
 use crate::tensor::layout::{
     BroadcastClusters as Cluster, BroadcastSlices, Packets, RowGroups as Layout, Single,
 };
-use crate::tensor::scalar::Packet;
+use crate::tensor::{Chip, cache::Block, prelude::*, scalar::Packet};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 const _: () = assert!(Cache::SIZE.is_power_of_two());
 

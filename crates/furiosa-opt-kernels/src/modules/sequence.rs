@@ -2,8 +2,7 @@
 
 use crate::Module;
 use crate::functional::shape::Sum;
-use crate::tensor::memory::Rows;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Rows, prelude::*};
 
 /// Token rows of two sequences in one, the first before the second.
 #[derive(Clone, Copy, DeviceSend)]

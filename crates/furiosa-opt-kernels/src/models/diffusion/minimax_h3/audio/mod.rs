@@ -22,8 +22,8 @@ use crate::models::diffusion::minimax_h3::audio::snake::AntiAliased;
 use crate::models::diffusion::minimax_h3::audio::waveform::{Lag, Lane, Term, Waveform};
 use crate::modules::convolution::Convolution;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::prelude::*;
 pub use bigvgan::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
-use furiosa_opt_std::prelude::*;
 pub use input::{C1024, K7};
 use residual::{Mean, Sum};
 // The folded input's output axis must also name the first stage's input axis.
@@ -203,11 +203,10 @@ pub mod input {
     use crate::models::diffusion::minimax_h3::audio::latent::Lifted;
     use crate::modules::convolution::Convolution;
     use crate::tensor::memory::{Dram, Memory, Transfer};
-    use crate::tensor::{Chip, Parameter};
+    use crate::tensor::{Chip, Parameter, prelude::*, scalar::Bf16In};
     use core::borrow::Borrow;
     use core::fmt;
     use core::marker::PhantomData;
-    use furiosa_opt_std::prelude::*;
 
     /// The folded input convolution with both leaves in memory `X`, replicated on chips `C`.
     pub type Input<C = Chip, X = Dram> = Folded<
@@ -239,7 +238,7 @@ pub mod input {
     /// Reuse the public dense convolution, including its FP32 accumulation and zero output pads.
     impl<'x, D, S: Extent, C: M, T, B> Module<&'x Frames<D, Lifted, S, C>> for Folded<C, T, B>
     where
-        D: MaterializableScalar + FetchCast<bf16>,
+        D: Bf16In,
         T: Borrow<HbmTensor<bf16, C, Layout>>,
         B: Borrow<Bias<C1024, C>>,
     {

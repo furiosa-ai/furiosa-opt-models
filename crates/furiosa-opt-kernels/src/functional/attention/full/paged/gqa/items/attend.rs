@@ -1,11 +1,14 @@
 use super::*;
 use crate::primitives::Prefix;
-use crate::primitives::contract::Nest;
-use crate::primitives::order::Packets;
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::contramap::SwitchConfig;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Along;
+use crate::primitives::tag;
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
+use crate::tensor::view;
 
 #[allow(
     dead_code,
@@ -57,9 +60,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         >(
             &mut *context,
             (
-                queries
-                    .view()
-                    .tile::<m![Waves % 4], 1, m![1 # 4, { Q }]>(wave % 4),
+                view::tile::<m![Waves % 4], 1, m![1 # 4, { Q }], _>(queries.view(), wave % 4),
                 switch,
             ),
         )
@@ -125,11 +126,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         let mut raw = <Self::ItemDm<S, f32, m![T / 8, { R }, T % 8], Chips>>::new();
         Kv::score_keys::<KvHeads, Head, Chips, Self::ItemCluster, S, T, L, R>(
             context,
-            in_dm.view().tile::<
+            view::tile::<
                 m![KeyValue],
                 1,
                 m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
-            >(0),
+                _,
+            >(in_dm.view(), 0),
             heads.view(),
             self.scale,
             units,
@@ -140,13 +142,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         let values: Self::ItemValues<S, T, Chips, Kv> =
             Kv::prepare_values::<KvHeads, Head, Chips, Self::ItemCluster, S, T>(
                 context,
-                in_dm
-                    .view()
-                    .tile::<
-                        m![KeyValue],
-                        1,
-                        m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
-                    >(1),
+                view::tile::<
+                    m![KeyValue],
+                    1,
+                    m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
+                    _,
+                >(in_dm.view(), 1),
                 units,
             );
         // Each row's largest score over its group, the scores masked as read.
@@ -159,9 +160,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             >::untagged(
                 |x| {
                     x.tagged(&present)
-                        .and(Branched::imm(CLEARED, 0.0f32))
-                        .narrow()
-                        .add(Branched::imm(CLEARED, f32::NEG_INFINITY))
+                        .and(tag::imm(CLEARED, 0.0f32))
+                        .fours()
+                        .add(tag::imm(CLEARED, f32::NEG_INFINITY))
                 },
                 |m| m.pad(),
             ),
@@ -183,12 +184,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         let probabilities: Self::ItemDm<S, bf16, m![{ R }, T], Chips> = zip_with(
             context,
             ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, (present, top)| {
-                x.tagged(present)
-                    .and(Branched::imm(CLEARED, 0.0f32))
-                    .narrow()
-                    .sub(Branched::imm(CLEARED, f32::INFINITY).rf(ADMITTED, top))
-                    .exp()
-                    .widen()
+                x.tagged(present).and(tag::imm(CLEARED, 0.0f32)).fp(|x| {
+                    x.sub(tag::imm(CLEARED, f32::INFINITY).rf(ADMITTED.into(), top))
+                        .exp()
+                })
             }),
             (raw.view(), (&present, &top)),
         );
@@ -200,7 +199,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 { ReduceOp::Sum },
                 Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
                 Along<T, Packets<m![{ R }, T / 8], m![T % 8]>, R>,
-            >::on(|x| x.narrow(), |s| s.pad().plus(1e-6f32 / 2.0)),
+            >::on(|x| x.fours(), |s| s.pad().plus(1e-6f32 / 2.0)),
             probabilities.view(),
         );
         let mass: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = reduce(
@@ -250,9 +249,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             >::then(LaneMode::Sequential, |x| {
                 x.reduce_span::<{ ReduceOp::Sum }>(depth)
                     .plain()
-                    .narrow()
-                    .div(&total)
-                    .widen()
+                    .fp(|x| x.div(&total))
             })
             .first(Prefix::<m![T / 8]>::new(units)),
             (values.view(), &weights, ()),
@@ -263,9 +260,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             (
                 output.view(),
                 (),
-                rounded
-                    .view_mut()
-                    .tile::<m![Waves % 2], 1, m![1 #{!} 2, { R }, Head]>(wave % 2),
+                view::tile::<m![Waves % 2], 1, m![1 #{!} 2, { R }, Head], _>(
+                    rounded.view_mut(),
+                    wave % 2,
+                ),
             ),
         );
         (output, mass, top)

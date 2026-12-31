@@ -5,8 +5,7 @@ use crate::Module;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::elementwise::cast::CastTo;
 use crate::functional::rotary::{Rotation, rotate};
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, live::Live, prelude::*, scalar::Float};
 
 impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
     Module<(
@@ -113,7 +112,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
             &Rotation<Head, Chips, R>,
         ),
     ) -> Self::Output {
-        let (mut query, mut key) = (HbmTensor::new(), HbmTensor::new());
+        let (mut query, mut key) = (hbm(), hbm());
         self.write(device, (input, rotation), (&mut query, &mut key))
             .with((query, key))
     }
@@ -177,14 +176,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
     }
 }
 
-impl<
-    Head: AxisName,
-    Rotated: AxisName,
-    Q: M,
-    K: M,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chip: M,
->
+impl<Head: AxisName, Rotated: AxisName, Q: M, K: M, D: Float, Chip: M>
     Module<(
         (
             HbmTensor<bf16, Chip, m![{ Q }, Head]>,

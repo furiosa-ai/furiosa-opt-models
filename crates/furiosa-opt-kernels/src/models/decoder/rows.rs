@@ -18,15 +18,12 @@ use crate::modules::language::{Argmax, Embedding, Greedy};
 use crate::modules::linear::Linear;
 use crate::modules::rotary::Rotary;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Chip;
-use crate::tensor::Weight;
-use crate::tensor::cache::Blocks;
 use crate::tensor::layout::{Eight, Single};
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{Quantization, Scaled};
+use crate::tensor::{
+    Chip, Weight, alloc, cache::Blocks, hbm, live::Live, memory::Transfer, prelude::*,
+};
 use core::borrow::Borrow;
-use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 /// The rows of a launch.
@@ -210,11 +207,11 @@ impl<Q: AxisName, K: AxisName, Head: AxisName, Rotated: AxisName>
             &(&Rotation<Rotated, Chip, Capacity>, Live<(), Capacity>),
         ),
     ) -> Self::Output {
-        let (mut turned, mut stored) = (HbmTensor::new(), HbmTensor::new());
+        let (mut turned, mut stored) = (hbm(), hbm());
         for at in 0..live.rows() {
             let half =
                 |device: &mut Device, rows: &HbmTensor<bf16, Chip, m![Capacity, Rotated]>| {
-                    let mut row: HbmTensor<bf16, Chip, m![Single, Rotated]> = HbmTensor::new();
+                    let mut row: HbmTensor<bf16, Chip, m![Single, Rotated]> = hbm();
                     contramap::<_, { Transport::Tdma }, (), _>(
                         device,
                         (
@@ -262,7 +259,7 @@ impl<K: AxisName, Head: AxisName>
         ),
     ) {
         for at in 0..live.rows() {
-            let mut slot: HbmTensor<i32, Chip, m![1]> = HbmTensor::new();
+            let mut slot: HbmTensor<i32, Chip, m![1]> = hbm();
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -300,13 +297,13 @@ where
             &(&Reads<Windows>, Live<(), Capacity>),
         ),
     ) -> Self::Output {
-        let mut attended = HbmTensor::new();
+        let mut attended = hbm();
         for at in 0..live.rows() {
             let mut read = Read::<Windows> {
-                blocks: HbmTensor::new(),
-                lengths: HbmTensor::new(),
-                bias: HbmTensor::new(),
-                rest: HbmTensor::new(),
+                blocks: hbm(),
+                lengths: hbm(),
+                bias: hbm(),
+                rest: hbm(),
             };
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
@@ -419,7 +416,7 @@ fn row<Heads: AxisName, Head: AxisName>(
     rows: &HeadRows<Heads, Head>,
     at: usize,
 ) -> Row<Heads, Head> {
-    let mut row = Row::new();
+    let mut row = alloc::<Row<_, _>>();
     // SAFETY: a launch's heads are its rows' heads in order.
     contramap::<_, { Transport::Tdma }, (), _>(
         device,

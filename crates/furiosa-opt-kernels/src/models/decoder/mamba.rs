@@ -12,8 +12,7 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::recurrent::Ssm;
 use crate::modules::recurrent::{CausalConvolution, SelectiveScan};
 use crate::modules::{language, recurrent, residual};
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 pub type Model<
@@ -222,7 +221,7 @@ pub type State<Width, Kernel, Recurrence> = recurrent::Ssm<
 
 /// The mixer's axes, and those its rows' width fixes.
 pub mod axis {
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::prelude::*;
     use std::marker::PhantomData;
 
     axes![State = 16, Kernel = 4, Vocabulary = 50280];

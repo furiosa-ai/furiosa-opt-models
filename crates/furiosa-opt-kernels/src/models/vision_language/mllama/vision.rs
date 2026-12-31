@@ -11,11 +11,9 @@ use crate::modules::linear;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, transformer};
-use crate::tensor::layout::Single;
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::Device;
-use furiosa_opt_std::prelude::DeviceSend;
+use crate::tensor::{
+    layout::Single, memory::Transfer, prelude::Device, prelude::DeviceSend, scalar::Scalar,
+};
 use std::marker::PhantomData;
 
 /// Local and global image features merged with captures and projected into text width.

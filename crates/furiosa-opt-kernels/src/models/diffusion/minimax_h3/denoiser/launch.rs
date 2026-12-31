@@ -13,8 +13,7 @@ use crate::models::diffusion::minimax_h3::{
 use crate::modules::attention;
 use crate::modules::indexing::Gather;
 use crate::tensor::live::{Live, Rows};
-use crate::tensor::memory::Dram;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, memory::Dram, prelude::*};
 
 /// Joined text/audio/video hidden rows on the pipeline's four chips.
 pub type Hidden<R> = HbmTensor<bf16, Chips, m![R, Width]>;
@@ -125,7 +124,7 @@ impl<'i, 'e, R: AxisName, T: AxisName, A: AxisName, V: AxisName>
         ),
     ) -> Self::Output {
         let layout = rows.read();
-        let (mut video, mut audio) = (HbmTensor::new(), HbmTensor::new());
+        let (mut video, mut audio) = (hbm(), hbm());
         layout.extract_into::<2, V, _, _>(device, hidden, &mut video);
         layout.extract_into::<1, A, _, _>(device, hidden, &mut audio);
         let heads = &self.0;

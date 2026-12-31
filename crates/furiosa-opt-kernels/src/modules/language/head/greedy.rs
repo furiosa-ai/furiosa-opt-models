@@ -6,8 +6,7 @@ use crate::functional::linear::stream::{Columns, Pass};
 use crate::functional::normalization::Spread;
 use crate::modules::language::Argmax;
 use crate::modules::linear::Linear;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*};
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 
@@ -92,8 +91,7 @@ mod tests {
     use super::*;
     use crate::functional::attention::geometry::Hidden as Width;
     use crate::primitives::{Transport, contramap};
-    use crate::tensor::Chip;
-    use crate::tensor::live::Rows;
+    use crate::tensor::{Chip, live::Rows};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

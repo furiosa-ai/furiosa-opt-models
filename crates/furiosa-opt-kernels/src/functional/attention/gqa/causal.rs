@@ -5,9 +5,8 @@ use crate::functional::attention::gqa::shard::{Local, Partial, Partition};
 use crate::functional::linear::panels::Count;
 use crate::primitives::contramap::Fill;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::cache::KeyValue;
 use crate::tensor::live::{Live, Rows};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{alloc, cache::KeyValue, prelude::*, view};
 use std::marker::PhantomData;
 
 /// Additive mask for the diagonal key panel.
@@ -113,11 +112,10 @@ impl<
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                diagonal
-                    .view()
-                    .tile::<m![MaskTiles], 1, m![MaskTiles = 1 # MaskTiles, Query % Tile, Panel]>(
-                        tile,
-                    ),
+                view::tile::<m![MaskTiles], 1, m![MaskTiles = 1 # MaskTiles, Query % Tile, Panel], _>(
+                    diagonal.view(),
+                    tile,
+                ),
                 bias.view_mut(),
             ),
         );
@@ -129,13 +127,13 @@ impl<
         kv: &DmKv<Placement, Query, LocalKv, Head>,
         bias: &DmBias<Placement, Query, LocalKv, Groups>,
     ) -> Window<Self> {
-        let mut partial = Partial::<Self>::new();
-        let mut lse = Local::<Self>::new();
+        let mut partial = alloc::<Partial<Self>>();
+        let mut lse = alloc::<Local<Self>>();
         Self::attend_precise::<m![1], _, _, _, _, _>(
             device,
             query.view(),
-            kv.view().tile::<m![KeyValue], 1, Half<Head>>(0),
-            kv.view().tile::<m![KeyValue], 1, Half<Head>>(1),
+            view::tile::<m![KeyValue], 1, Half<Head>, _>(kv.view(), 0),
+            view::tile::<m![KeyValue], 1, Half<Head>, _>(kv.view(), 1),
             bias.view(),
             partial.view_mut(),
             lse.view_mut(),
@@ -157,14 +155,17 @@ impl<
         #[unroll]
         for half in 0..2 {
             let source = [key, value][half];
-            let source = source
-                .view()
-                .relabel::<Placement, m![{ Panels<Query> }, Panel, LocalKv, Head]>();
+            let source = view::relabel::<
+                HbmTensorView<_, Placement, m![{ Panels<Query> }, Panel, LocalKv, Head]>,
+                _,
+            >(source.view());
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
-                    source.tile::<m![{ Panels<Query> }], 1, PanelRows<Query, LocalKv, Head>>(panel),
-                    kv.view_mut().tile::<m![KeyValue], 1, HalfMut<Head>>(half),
+                    view::tile::<m![{ Panels<Query> }], 1, PanelRows<Query, LocalKv, Head>, _>(
+                        source, panel,
+                    ),
+                    view::tile::<m![KeyValue], 1, HalfMut<Head>, _>(kv.view_mut(), half),
                 ),
             );
         }
@@ -179,8 +180,8 @@ impl<
         mask: &DiagonalMask<Placement, Query>,
         work: &Live<(), Query, Panel>,
     ) -> QueryRows<Placement, Query, LocalKv, Groups, Head> {
-        let mut output = QueryRows::<Placement, Query, LocalKv, Groups, Head>::new();
-        let mut zero_bias = DmBias::<Placement, Query, LocalKv, Groups>::new();
+        let mut output = alloc::<QueryRows<Placement, Query, LocalKv, Groups, Head>>();
+        let mut zero_bias = alloc::<DmBias<Placement, Query, LocalKv, Groups>>();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             (Fill::<0>, zero_bias.view_mut()),
@@ -194,13 +195,16 @@ impl<
                 _,
             >(
                 device,
-                query.tile::<QueryTiles<Query>, 1, QueryTile<Query, LocalKv, Groups, Head>>(tile),
+                view::tile::<QueryTiles<Query>, 1, QueryTile<Query, LocalKv, Groups, Head>, _>(
+                    query.clone(),
+                    tile,
+                ),
             );
             let window = |device: &mut Device, panel| {
-                let mut kv = DmKv::new();
+                let mut kv = alloc::<DmKv<_, _, _, _>>();
                 Self::load(device, (key, value), panel, &mut kv);
                 if panel == diagonal {
-                    let mut bias = DmBias::new();
+                    let mut bias = alloc::<DmBias<_, _, _, _>>();
                     Self::load_bias(device, mask, tile % MaskTiles::SIZE, &mut bias);
                     Self::attend_pair(device, &queries, &kv, &bias)
                 } else {
@@ -212,11 +216,10 @@ impl<
                 device,
                 (
                     mask.view(),
-                    output
-                        .view_mut()
-                        .tile::<QueryTiles<Query>, 1, QueryTileMut<Query, LocalKv, Groups, Head>>(
-                            tile,
-                        ),
+                    view::tile::<QueryTiles<Query>, 1, QueryTileMut<Query, LocalKv, Groups, Head>, _>(
+                        output.view_mut(),
+                        tile,
+                    ),
                 ),
             );
         }

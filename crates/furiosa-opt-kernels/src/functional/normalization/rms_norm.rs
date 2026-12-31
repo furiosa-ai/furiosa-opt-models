@@ -25,9 +25,8 @@ mod tests {
     use crate::functional::normalization::tests::{random, residual};
     use crate::modules::normalization::RmsNorm;
     use crate::primitives::{Transport, contramap};
-    use crate::tensor::Parameter;
     use crate::tensor::layout::{Eight, Single, Sixteen};
-    use crate::tensor::scalar::F32;
+    use crate::tensor::{Parameter, scalar::F32};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -233,7 +232,7 @@ mod tests {
     }
 
     #[device(chip = 1)]
-    fn normalized_rows<D: MaterializableScalar + FetchCast<f32>, R: AxisName, W: AxisName>(
+    fn normalized_rows<D: crate::tensor::scalar::Readable, R: AxisName, W: AxisName>(
         device: &mut Device,
         norm: &RmsNorm<W, F32<RESIDUAL_EPSILON>>,
         input: &HbmTensor<D, Chip, m![R, W]>,
@@ -243,7 +242,7 @@ mod tests {
 
     /// Each row of `D` is normalized by its own RMS and the learned weight, as the FP64 definition
     /// rounded once to BF16; `cast` stores a value, `round` is the value it stores.
-    async fn normalizes<D: MaterializableScalar + FetchCast<f32>, R: AxisName, W: AxisName>(
+    async fn normalizes<D: crate::tensor::scalar::Readable, R: AxisName, W: AxisName>(
         cast: fn(f32) -> D,
         round: fn(f32) -> f32,
     ) {

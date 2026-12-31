@@ -4,7 +4,7 @@
 //! with another input representation should get its own typed capability when it is added; these
 //! contracts do not define a universal media container.
 
-use furiosa_opt_std::prelude::{AxisName, DeviceSend};
+use crate::tensor::prelude::{AxisName, DeviceSend};
 
 /// One x/y coordinate of a positioned vision patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

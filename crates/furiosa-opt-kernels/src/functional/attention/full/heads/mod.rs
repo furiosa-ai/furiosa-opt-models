@@ -1,11 +1,10 @@
 //! Head rows of a row sequence in HBM.
 
 use crate::functional::normalization::RmsNorm;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
-use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{dm, hbm, live::Live, prelude::*, view};
 use std::marker::PhantomData;
 
 /// The heads of a row of `Width` features, `Head` features each.
@@ -134,15 +133,15 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M> RmsNorm
             Block::<Count, Width, Head>::operands::<Chips>(device, weight, epsilon);
         let tiles = <Bs<Count, Width, Head> as M>::SIZE;
         let last = tiles - 1;
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         let (mut current, mut next): (
             Part<Count, Width, Head, Chips>,
             Part<Count, Width, Head, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         let (mut kept, mut held): (
             Part<Count, Width, Head, Chips>,
             Part<Count, Width, Head, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         Block::fill(device, input, 0, &mut current);
         Block::fill(device, input, 1.min(last), &mut next);
         // An odd count's last pair normalizes the last tile twice.
@@ -191,11 +190,11 @@ impl<Head: AxisName, Count: AxisName, Width: AxisName, Chips: M> RmsNorm
         let (mut current, mut next): (
             Part<Count, Width, Head, Chips>,
             Part<Count, Width, Head, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         let (mut kept, mut held): (
             Part<Count, Width, Head, Chips>,
             Part<Count, Width, Head, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
+        ) = (dm(), dm());
         // Keep only row DMA conditional: staged VRF parameters remain outside runtime
         // control flow, including for empty work, as in the ordinary full-capacity path.
         for _ in 0..tiles.min(1) {
@@ -257,7 +256,7 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
             { Transport::Tdma },
             (),
             _,
-        >(device, epsilon.view().pad::<m![1 # 8]>());
+        >(device, view::pad::<m![1 # 8], _>(epsilon.view()));
         let epsilon = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             epsilon.view(),
@@ -276,14 +275,15 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                rows.view()
-                    .relabel::<X, Blocked<C, W, Head>>()
-                    .tile::<m![{ Bs<C, W, Head> }], 1, m![
-                        { Bs<C, W, Head> } = 1 # ({ Bs<C, W, Head> }),
-                        { B<C, W, Head> },
-                        { H<W, Head> },
-                        Head
-                    ]>(at),
+                view::tile::<
+                    m![{ Bs<C, W, Head> }],
+                    1,
+                    m![ { Bs<C, W, Head> } = 1 # ({ Bs<C, W, Head> }), { B<C, W, Head> }, { H<W, Head> }, Head ],
+                    _,
+                >(
+                    view::relabel::<HbmTensorView<_, X, Blocked<C, W, Head>>, _>(rows.view()),
+                    at,
+                ),
                 part.view_mut(),
             ),
         );
@@ -301,14 +301,17 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
             device,
             (
                 part.view(),
-                rows.view_mut()
-                    .relabel::<X, Blocked<C, W, Head>>()
-                    .tile::<m![{ Bs<C, W, Head> }], 1, m![
-                        { Bs<C, W, Head> } = 1 #{!} ({ Bs<C, W, Head> }),
-                        { B<C, W, Head> },
-                        { H<W, Head> },
-                        Head
-                    ]>(at),
+                view::tile::<
+                    m![{ Bs<C, W, Head> }],
+                    1,
+                    m![ { Bs<C, W, Head> } = 1 #{!} ({ Bs<C, W, Head> }), { B<C, W, Head> }, { H<W, Head> }, Head ],
+                    _,
+                >(
+                    view::relabel::<HbmTensorViewMut<_, X, Blocked<C, W, Head>>, _>(
+                        rows.view_mut(),
+                    ),
+                    at,
+                ),
             ),
         );
     }
@@ -327,7 +330,7 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
                 Statistic<C, W, Head, X>,
                 Along<Head, Norm<Rows<C, W, Head>, Head>, Rows<C, W, Head>>,
             >::on(
-                |x| x.narrow().square(),
+                |x| x.fours().square(),
                 |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
             ),
             part.view(),
@@ -351,8 +354,8 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
     ) {
         map(
             device,
-            Map::<Part<C, W, Head, X>, Norm<Rows<C, W, Head>, Head>>::on(|x| {
-                x.narrow().mul(inverse).mul1(weight).widen()
+            Map::<Part<C, W, Head, X>, Norm<Rows<C, W, Head>, Head>>::fours(|x| {
+                x.mul(inverse).mul1(weight)
             }),
             (part.view(), output.view_mut()),
         );

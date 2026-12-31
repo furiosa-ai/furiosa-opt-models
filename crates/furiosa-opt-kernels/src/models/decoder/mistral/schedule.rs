@@ -24,8 +24,8 @@ use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::collective;
 use crate::modules::indexing::{Scatter, Store};
 use crate::modules::language::Embedding;
-use crate::primitives::contract::Nest;
-use crate::primitives::contramap::{AllGather, Columns, Fill, Permute};
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::contramap::{AllGather, Columns, Fill, Permute, SwitchConfig};
 use crate::primitives::order::{Lanes as _, Packets, Routed};
 use crate::primitives::reduce::Along;
 use crate::primitives::tag::{self, Guard};
@@ -36,13 +36,10 @@ use crate::primitives::{
 };
 use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::layout::{Flat, Tile};
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram};
-use crate::tensor::scalar::F32;
-use crate::tensor::view;
+use crate::tensor::{alloc, dm, hbm, live::Live, prelude::*, scalar::F32, view};
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 axes![
     Fills = 8,
@@ -125,7 +122,7 @@ impl<'i, 'c> Module<(&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks)>
     ) -> Tokens {
         let Self(model) = self;
         let live = Live::<(), MaxRows>::read(&input.live);
-        let mut rows = HalfHiddenRows::new();
+        let mut rows = alloc::<HalfHiddenRows>();
         for at in 0..live.count::<Window>() {
             let embedded = lookup(device, &model.embed_tokens, &input.tokens, at);
             let tile = Store.forward(device, &embedded);
@@ -137,9 +134,8 @@ impl<'i, 'c> Module<(&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks)>
             stride,
         };
         let causal = input.attention.pages.rows.extent::<m![MaxRows]>();
-        let hidden = run::<DEPTH>(
+        let hidden = WORK.run::<DEPTH>(
             device,
-            WORK,
             live.rows(),
             causal,
             &model.layers,
@@ -155,7 +151,7 @@ impl<'i, 'c> Module<(&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks)>
         // SAFETY: the inverse of the relabel above.
         let hidden: HalfHiddenRows = unsafe { hidden.reshape() };
         let (count, selected) = &input.attention.selected;
-        let mut tokens = Tokens::new();
+        let mut tokens = alloc::<Tokens>();
         for at in 0..Live::<(), MaxRows>::read(count).count::<Window>() {
             let half = lookup(device, &hidden, selected, at);
             let half = Store.forward(device, &half);
@@ -167,8 +163,7 @@ impl<'i, 'c> Module<(&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks)>
                     .reshape::<Chips, m![Hidden / 2560, { Symbol<Window> }, Hidden % 2560]>()
             };
             // A row's features lie together before they spread, as their slices are padded.
-            let mut whole: HbmTensor<bf16, Chips, m![{ Symbol<Window> }, Hidden]> =
-                HbmTensor::new();
+            let mut whole: HbmTensor<bf16, Chips, m![{ Symbol<Window> }, Hidden]> = hbm();
             contramap::<_, { Transport::Tdma }, (), _>(device, (halves, whole.view_mut()));
             let rows = contramap::<Spread<Hidden, Window, Chips>, { Transport::Tdma }, (), _>(
                 device, &whole,
@@ -406,6 +401,387 @@ struct StepWork {
     cache_write: bool,
 }
 
+impl StepWork {
+    /// Runs `L` layers over `rows` live rows; `causal_rows > 0` attends one causal prompt chunk.
+    ///
+    /// The row tile follows the smallest tile whose slices hold the live rows, because a wider tile
+    /// spreads the same weights over a longer register.
+    #[allow(clippy::too_many_arguments)]
+    fn run<const L: usize>(
+        self,
+        device: &mut Device,
+        rows: usize,
+        causal_rows: usize,
+        stack: &Layers<(Depth<L>, Dram)>,
+        input: HalfRows,
+        rot_low: &RotRows,
+        rot_high: &RotRows,
+        cache: CachePool<'_>,
+        slots: &SlotTable,
+        items: &DecodeItems,
+        pages: &AttnPages,
+    ) -> HalfRows {
+        let shape = items.shape();
+        let (out, _) = if rows <= Narrow16::SIZE {
+            run_tile::<Narrow16, L>(
+                device,
+                rows,
+                causal_rows,
+                stack,
+                input,
+                rot_low,
+                rot_high,
+                cache,
+                slots,
+                items,
+                &shape,
+                pages,
+            )
+        } else if rows <= Narrow64::SIZE {
+            if rows <= Narrow32::SIZE {
+                run_tile::<Narrow32, L>(
+                    device,
+                    rows,
+                    causal_rows,
+                    stack,
+                    input,
+                    rot_low,
+                    rot_high,
+                    cache,
+                    slots,
+                    items,
+                    &shape,
+                    pages,
+                )
+            } else {
+                run_tile::<Narrow64, L>(
+                    device,
+                    rows,
+                    causal_rows,
+                    stack,
+                    input,
+                    rot_low,
+                    rot_high,
+                    cache,
+                    slots,
+                    items,
+                    &shape,
+                    pages,
+                )
+            }
+        } else if rows <= Wide::SIZE {
+            if rows <= Narrow128::SIZE {
+                run_tile::<Narrow128, L>(
+                    device,
+                    rows,
+                    causal_rows,
+                    stack,
+                    input,
+                    rot_low,
+                    rot_high,
+                    cache,
+                    slots,
+                    items,
+                    &shape,
+                    pages,
+                )
+            } else {
+                run_tile::<Wide, L>(
+                    device,
+                    rows,
+                    causal_rows,
+                    stack,
+                    input,
+                    rot_low,
+                    rot_high,
+                    cache,
+                    slots,
+                    items,
+                    &shape,
+                    pages,
+                )
+            }
+        } else {
+            self.prefill::<L>(
+                device, rows, stack, input, rot_low, rot_high, cache, slots, pages,
+            )
+        };
+        out
+    }
+
+    /// Runs a prompt chunk of more than one fill of 256 rows.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill<'c, const L: usize>(
+        self,
+        device: &mut Device,
+        rows: usize,
+        stack: &Layers<(Depth<L>, Dram)>,
+        input: HalfRows,
+        rot_low: &RotRows,
+        rot_high: &RotRows,
+        mut cache: CachePool<'c>,
+        slots: &SlotTable,
+        pages: &AttnPages,
+    ) -> (HalfRows, CachePool<'c>) {
+        let pairs = rows.div_ceil(2 * Wide::SIZE);
+        let fills = 2 * pairs;
+        let last = fills - 1;
+        let whole = rows.div_ceil(Wide::SIZE) - 1;
+        let history = pages
+            .history
+            .extent::<m![{ Symbol<causal::Reach<AttnWindows>> }]>();
+
+        let mut qkv_w = dma::<QkvWeightDm, _>(device, &Depth::layer(&stack.qkv_codes, 0));
+        let mut residual = alloc::<RowsAllDm<bf16, Wide>>();
+        for f in 0..fills {
+            let x = dma::<NormDmT<bf16, Wide>, _>(device, (&input, f));
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                device,
+                (x.view(), fill_mut(&mut residual, f)),
+            );
+        }
+        let mut coded;
+        (residual, coded) = encode_all::<MaxRows>(
+            device,
+            residual,
+            &Depth::layer(&stack.input_norm, 0),
+            &Depth::layer(&stack.qkv_inv, 0),
+        );
+
+        for l in 0..L {
+            let after = (l + 1).min(L - 1);
+
+            // Queries, keys and values.
+            let scale = dma::<QkvScaleDm<Wide>, _>(device, &Depth::layer(&stack.qkv_scale, l));
+            let scale = register::<QkvScaleVrf<Wide>, _>(device, &scale);
+            let mut heads = HeadRows::<MaxRows>::new();
+            let first = send_coded(device, &coded, 0);
+            let second = send_coded(device, &coded, 1);
+            let turns = |device: &mut Device, rows: &RotRows| {
+                dma::<Turns<Chips, QkvCluster, QkvRed<Wide>, Symbol<Fills>, Wide, Head>, _>(
+                    device,
+                    rows.view().relabel::<Chips, m![Fills, Wide, Head]>(),
+                )
+            };
+            let low = turns(device, rot_low);
+            let high = turns(device, rot_high);
+            let turns = (&low, &high);
+            let next: QkvRepDm<Wide> = land_hidden(device, &first);
+            let trf = register::<QkvTrf<Wide>, _>(device, &next);
+            let mut y = contract(
+                device,
+                Contract::<QkvProjDm<Wide>>::new(),
+                (&trf, &qkv_w, &scale),
+            );
+            let mut next: QkvRepDm<Wide> = land_hidden(device, &second);
+            (next, y, heads, cache) = walk(
+                device,
+                pairs,
+                (next, y, heads, cache),
+                |device,
+                 f,
+                 (next, y, _, _): &(
+                    QkvRepDm<Wide>,
+                    QkvProjDm<Wide>,
+                    HeadRows<MaxRows>,
+                    CachePool<'c>,
+                )| {
+                    let trf = register::<QkvTrf<Wide>, _>(device, next);
+                    let turned = rotate(device, (y, turns, f - 1));
+                    (
+                        turned,
+                        contract(
+                            device,
+                            Contract::<QkvProjDm<Wide>>::new(),
+                            (&trf, &qkv_w, &scale),
+                        ),
+                    )
+                },
+                |device, f| send_coded(device, &coded, f),
+                |device, f, (mut next, mut y, mut heads, mut cache), (turned, latest), coming| {
+                    if let Some(coming) = coming {
+                        next = land_hidden(device, coming);
+                    }
+                    heads = heads.store::<Wide>(device, self, f - 1, (&turned, &y));
+                    y = latest;
+                    if self.cache_write && f >= 2 && f < whole + 2 {
+                        let rows = (&heads.key, &heads.value);
+                        cache = Scatter.forward(device, (cache, slots, rows, (l, f - 2)));
+                    }
+                    (next, y, heads, cache)
+                },
+            );
+            let turned = rotate(device, (&y, turns, last));
+            heads = heads.store::<Wide>(device, self, last, (&turned, &y));
+            if self.cache_write {
+                if whole == last {
+                    let rows = (&heads.key, &heads.value);
+                    cache = Scatter.forward(device, (cache, slots, rows, (l, last - 1)));
+                }
+                let live = whole * Wide::SIZE..rows;
+                cache = Scatter.forward(
+                    device,
+                    (cache, slots, (&heads.key, &heads.value), (l, live)),
+                );
+            }
+
+            // Attention.
+            let chunk = Chunk {
+                query: &by_head(&heads.query),
+                cache: Layer {
+                    blocks: &*cache.blocks,
+                    entry: l * cache.stride,
+                },
+                pages,
+                rows,
+                history,
+            };
+            let (inv, scale) = (
+                Depth::layer(&stack.o_inv, l),
+                Depth::layer(&stack.o_scale, l),
+            );
+            let (gate_w, up_w);
+            if history == 0 {
+                let weight = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
+                let attended;
+                (attended, (gate_w, up_w)) =
+                    streamed::attend::<{ MaxRows::SIZE }, _>(device, chunk, &inv, |device| {
+                        (
+                            dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.gate_codes, l)),
+                            dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.up_codes, l)),
+                        )
+                    });
+                residual = project_heads(device, &attended, (&weight, &scale), pairs, residual);
+            } else {
+                let attended = resident::attend::<{ MaxRows::SIZE }>(device, chunk, &inv);
+                let weight = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
+                gate_w = dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.gate_codes, l));
+                up_w = dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.up_codes, l));
+                residual = project_heads(device, &attended, (&weight, &scale), pairs, residual);
+            }
+            (residual, coded) = encode_all::<MaxRows>(
+                device,
+                residual,
+                &Depth::layer(&stack.post_norm, l),
+                &Depth::layer(&stack.mlp_inv, l),
+            );
+
+            // Gate and up, and their product as the down projection's activation codes.
+            let gate_scale =
+                dma::<MlpScaleDm<Wide>, _>(device, &Depth::layer(&stack.gate_scale, l));
+            let gate_scale = register::<MlpScaleVrf<Wide>, _>(device, &gate_scale);
+            let up_scale = dma::<MlpScaleDm<Wide>, _>(device, &Depth::layer(&stack.up_scale, l));
+            let up_scale = register::<MlpScaleVrf<Wide>, _>(device, &up_scale);
+            let inv = dma::<MlpScaleDm<Wide>, _>(device, &Depth::layer(&stack.down_inv, l));
+            let inv = register::<MlpScaleVrf<Wide>, _>(device, &inv);
+            let mut products = alloc::<MlpDownSpillFull>();
+            let first = send_coded(device, &coded, 0);
+            let second = send_coded(device, &coded, 1);
+            let next: MlpRepDm<Wide> = land_hidden(device, &first);
+            let trf = register::<MlpTrf<Wide>, _>(device, &next);
+            let down_w = dma::<DownWeightDm, _>(device, &Depth::layer(&stack.down_codes, l));
+            let mut gate = contract(
+                device,
+                Contract::<MlpOutDm<Wide>>::new(),
+                (&trf, &gate_w, &gate_scale),
+            );
+            let mut next: MlpRepDm<Wide> = land_hidden(device, &second);
+            let mut up = contract(
+                device,
+                Contract::<MlpOutDm<Wide>>::new(),
+                (&trf, &up_w, &up_scale),
+            );
+            (next, gate, up, products) = walk(
+                device,
+                pairs,
+                (next, gate, up, products),
+                |device,
+                 _,
+                 (next, _, _, _): &(
+                    MlpRepDm<Wide>,
+                    MlpOutDm<Wide>,
+                    MlpOutDm<Wide>,
+                    MlpDownSpillFull,
+                )| {
+                    let trf = register::<MlpTrf<Wide>, _>(device, next);
+                    let gated = contract(
+                        device,
+                        Contract::<MlpOutDm<Wide>>::new(),
+                        (&trf, &gate_w, &gate_scale),
+                    );
+                    (trf, gated)
+                },
+                |device, f| send_coded(device, &coded, f),
+                |device, f, (mut next, gate, up, mut products), (trf, gated), coming| {
+                    if let Some(coming) = coming {
+                        next = land_hidden(device, coming);
+                    }
+                    products = activate::<Wide>(device, self, products, f - 1, (&gate, &up), &inv);
+                    let upped = contract(
+                        device,
+                        Contract::<MlpOutDm<Wide>>::new(),
+                        (&trf, &up_w, &up_scale),
+                    );
+                    (next, gated, upped, products)
+                },
+            );
+            products = activate::<Wide>(device, self, products, last, (&gate, &up), &inv);
+
+            // Down, the exchange of its halves, and the next layer's normalized input.
+            let scale = dma::<DownScaleDm<Wide>, _>(device, &Depth::layer(&stack.down_scale, l));
+            let mut next = dma::<DownRepDm<Wide>, _>(device, (&products, 0usize));
+            qkv_w = dma(device, &Depth::layer(&stack.qkv_codes, after));
+            let scale = register::<DownScaleVrf<Wide>, _>(device, &scale);
+            let mut landed = (
+                alloc::<RowsAllDm<bf16, Wide>>(),
+                alloc::<RowsAllDm<bf16, Wide>>(),
+            );
+            let mut sums = Sums {
+                own: hbm(),
+                peer: hbm(),
+            };
+            for p in 0..pairs {
+                #[unroll]
+                for h in 0..2 {
+                    let f = 2 * p + h;
+                    let trf = register::<DownTrf<Wide>, _>(device, &next);
+                    let y = contract(
+                        device,
+                        Contract::<DownOutDm<Wide>>::new(),
+                        (&trf, &down_w, &scale),
+                    );
+                    next = dma(device, (&products, (f + 1).min(last)));
+                    if h == 1 || p > 0 {
+                        land(device, &sums.own, &mut landed.0, 2 * p + h - 1);
+                        land(device, &sums.peer, &mut landed.1, 2 * p + h - 1);
+                    }
+                    sums = Sums::exchange(device, &y);
+                    if p > 0 {
+                        add_fills(device, &mut residual, 2 * p + h - 2, (&landed.0, &landed.1));
+                    }
+                }
+            }
+            land(device, &sums.own, &mut landed.0, last);
+            land(device, &sums.peer, &mut landed.1, last);
+            add_fills(device, &mut residual, last - 1, (&landed.0, &landed.1));
+            add_fills(device, &mut residual, last, (&landed.0, &landed.1));
+            (residual, coded) = encode_all::<MaxRows>(
+                device,
+                residual,
+                &Depth::layer(&stack.input_norm, after),
+                &Depth::layer(&stack.qkv_inv, after),
+            );
+        }
+
+        let mut out = alloc::<HalfRows>();
+        for f in 0..fills {
+            let x = dma::<NormDmT<bf16, Wide>, _>(device, fill_of(&residual, f));
+            out = dma(device, (out, f, &x));
+        }
+        (out, cache)
+    }
+}
+
 /// The work [`run`] is built with.
 const WORK: StepWork = StepWork {
     sub_activation: false,
@@ -437,6 +813,30 @@ type Coded = Halves<f8e4m3, m![{ HalfParts }, Wide, Hidden % 80]>;
 /// The sums of one chip's half of the features: its own, and the other chip's.
 type Sums = Halves<bf16, m![{ DownBlocks }, Wide / 8, Wide % 8, Hidden % 640]>;
 
+impl Sums {
+    /// The sums that each chip keeps, and those that its peer sends it.
+    #[inline]
+    fn exchange(device: &mut Device, y: &DownOutDm<Wide>) -> Self {
+        let (mut own, mut away) = (hbm(), hbm());
+        #[unroll]
+        for chip in 0..2 {
+            #[unroll]
+            for kept in 0..2 {
+                let to = if kept == 0 { &mut away } else { &mut own };
+                let from = y
+                    .view()
+                    .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
+                    .cluster_tile::<DownOwner, 1, FromTwo<DownOwner>>((chip + kept + 1) % 2);
+                let into = to.view_mut().chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
+                contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, (from, into));
+            }
+        }
+        let peer =
+            contramap::<HbmTensor<_, _, _>, { Transport::Pdma }, Permute<PEER>, _>(device, &away);
+        Sums { own, peer }
+    }
+}
+
 /// The query, key and value rows of a launch.
 struct HeadRows<R: AxisName> {
     query: QHbm<R>,
@@ -444,12 +844,26 @@ struct HeadRows<R: AxisName> {
     value: KvHbm<R>,
 }
 
+impl HeadRows<MaxRows> {
+    /// The first 256 rows' queries.
+    fn first(&self) -> QHbm<Wide> {
+        // SAFETY: a fill is 256 consecutive rows, which the caller only reads.
+        unsafe {
+            self.query
+                .view()
+                .relabel::<Chips, m![Fills, Wide, LocalQHeads, Head]>()
+                .tile::<m![Fills], 1, m![Fills = 1 # Fills, Wide, LocalQHeads, Head]>(0)
+                .alias()
+        }
+    }
+}
+
 impl<R: AxisName> HeadRows<R> {
     fn new() -> Self {
         Self {
-            query: HbmTensor::new(),
-            key: HbmTensor::new(),
-            value: HbmTensor::new(),
+            query: hbm(),
+            key: hbm(),
+            value: hbm(),
         }
     }
 }
@@ -586,9 +1000,9 @@ struct Attended {
 impl Attended {
     fn new() -> Self {
         Self {
-            own: HbmTensor::new(),
-            all: HbmTensor::new(),
-            tail: HbmTensor::new(),
+            own: hbm(),
+            all: hbm(),
+            tail: hbm(),
         }
     }
 }
@@ -726,7 +1140,7 @@ mod streamed {
                     let seen = x
                         .tagged(hidden)
                         .select(HIDDEN.into(), const { f32::from_bits(LOWEST) });
-                    seen.narrow().mul_add(-scale, top).neg_exp().widen()
+                    seen.fp(|seen| seen.mul_add(-scale, top).neg_exp())
                 }),
                 (raw.view(), (hidden, top)),
             );
@@ -875,7 +1289,7 @@ mod streamed {
                     |x| {
                         x.tagged(&hidden)
                             .select(HIDDEN.into(), const { f32::from_bits(LOWEST) })
-                            .narrow()
+                            .fours()
                             .mul(scale)
                     },
                     |peak| peak.pad(),
@@ -987,7 +1401,7 @@ mod streamed {
             >::words(|x| x.sub_sat(LAST)),
             shifted.view(),
         );
-        let mut zeros = Spread::new();
+        let mut zeros = alloc::<Spread>();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             (Fill::<0>, zeros.view_mut()),
@@ -1022,11 +1436,11 @@ mod streamed {
         let mut out = Attended::new();
 
         let mut state = State {
-            queries: DmTensor::new(),
-            keys: DmTensor::new(),
-            excess: DmTensor::new(),
-            peaks: DmTensor::new(),
-            products: DmTensor::new(),
+            queries: dm(),
+            keys: dm(),
+            excess: dm(),
+            peaks: dm(),
+            products: dm(),
             values: contramap::<Values, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
                 Fill::<{ ONE.to_bits() as u32 }>,
@@ -1041,7 +1455,7 @@ mod streamed {
         let mut landed = load_span(device, &chunk, 0);
         state.load_queries(device, &chunk, 0);
         let beside = beside(device);
-        let mut spread = DmTensor::<i32, Chips, Cluster, Slices, m![Keys]>::new();
+        let mut spread = dm::<i32, Chips, Cluster, Slices, m![Keys]>();
         contramap::<
             DmTensor<_, _, _, Slices, m![1]>,
             { Transport::Switch(Tu::Main) },
@@ -1143,7 +1557,7 @@ mod streamed {
             let at = WIDTH - partial;
             let odd = at % 2;
             let shifted = dma::<Spaced, _>(device, window::<Keys, WIDTH>(positions, at - odd));
-            let mut grid = Spread::new();
+            let mut grid = alloc::<Spread>();
             if odd == 0 {
                 spread_dead::<LAST>(device, &shifted, &mut grid);
             } else {
@@ -1447,7 +1861,7 @@ mod resident {
         /// Tags the keys after each row.
         #[inline]
         fn tag(&self, device: &mut Device, zeros: &Excess) -> Tags {
-            let (mut keys, mut rows) = (DmTensor::new(), DmTensor::new());
+            let (mut keys, mut rows) = (dm(), dm());
             shift(device, &self.keys, self.odd.0, &mut keys);
             let keys = register::<VrfTensor<i32, Chips, Cluster, Slices, m![Keys % 64]>, _>(
                 device,
@@ -1567,8 +1981,8 @@ mod resident {
             type Stream = m![Queries % 16 / 2, Queries % 128 / 16, Groups, Head / 16];
             type Sums = m![Queries % 16 / 2, Queries % 128 / 16, Groups, Keys % 16 / 8];
             let scale = f32::from_bits(SCALE as u32);
-            let mut weights = Weights::new();
-            let mut product = Product::new();
+            let mut weights = alloc::<Weights>();
+            let mut product = alloc::<Product>();
             #[unroll]
             for head in 0..2 {
                 // The first sixteen keys that a slice holds.
@@ -1616,7 +2030,7 @@ mod resident {
                             Packets<m![{ Sums }, Queries % 2], m![Keys % 8]>,
                         >,
                     >::then(LaneMode::Interleaved, |x| {
-                        x.plain().narrow().mul(scale).widen()
+                        x.plain().fp(|x| x.mul(scale))
                     }),
                     ((self.queries[head].view(), SPREAD), &sample, ()),
                 );
@@ -1633,7 +2047,7 @@ mod resident {
                             m![Groups, Queries % 128],
                             m![1 # 2],
                         >,
-                    >::on(|x| x.narrow(), |x| x.pad()),
+                    >::on(|x| x.fours(), |x| x.pad()),
                     raw.view(),
                 );
                 let peak = span_peak(device, &peak);
@@ -1658,8 +2072,8 @@ mod resident {
                 ..
             } = self;
             let scale = f32::from_bits(SCALE as u32);
-            let mut weights = Weights::new();
-            let mut product = Product::new();
+            let mut weights = alloc::<Weights>();
+            let mut product = alloc::<Product>();
             let key = span.register_keys(device, 0);
             let base = running.base(device, (*block, 0));
             let values = span.register_values(device, 0);
@@ -1685,8 +2099,8 @@ mod resident {
         ) -> Product {
             let Self { span, queries, .. } = self;
             let scale = f32::from_bits(SCALE as u32);
-            let mut weights = Weights::new();
-            let mut product = Product::new();
+            let mut weights = alloc::<Weights>();
+            let mut product = alloc::<Product>();
             let key = span.register_keys(device, 0);
             let values = span.register_values(device, 0);
             let zeros = register::<Excess, _>(device, Fill::<0>);
@@ -1721,8 +2135,8 @@ mod resident {
                 ..
             } = self;
             let scale = f32::from_bits(SCALE as u32);
-            let mut weights = Weights::new();
-            let mut product = Product::new();
+            let mut weights = alloc::<Weights>();
+            let mut product = alloc::<Product>();
             let key = span.register_keys(device, 0);
             let base = running.base(device, (*block, 0));
             let values = span.register_values(device, 0);
@@ -1787,9 +2201,7 @@ mod resident {
     fn score(device: &mut Device, scale: f32, query: &Query, key: &KeyRegister) -> Scores {
         contract(
             device,
-            Scoring::<Scores>::then(LaneMode::Interleaved, |x| {
-                x.plain().narrow().mul(scale).widen()
-            }),
+            Scoring::<Scores>::then(LaneMode::Interleaved, |x| x.plain().fp(|x| x.mul(scale))),
             ((query.view(), SPREAD), key, ()),
         )
     }
@@ -1805,7 +2217,7 @@ mod resident {
         contract(
             device,
             Scoring::<Weights>::then(LaneMode::Interleaved, |x| {
-                let weights = x.plain().narrow().mul_add(-scale, base).neg_exp().widen();
+                let weights = x.plain().fp(|x| x.mul_add(-scale, base).neg_exp());
                 weights.min(CEILING)
             }),
             ((query.view(), SPREAD), key, head_mut(weights, head)),
@@ -1822,7 +2234,7 @@ mod resident {
         contract(
             device,
             Scoring::<Scores>::then(LaneMode::Interleaved, |x| {
-                let weights = x.plain().narrow().mul_add(-scale, base).neg_exp().widen();
+                let weights = x.plain().fp(|x| x.mul_add(-scale, base).neg_exp());
                 weights.min(CEILING)
             }),
             ((query.view(), SPREAD), key, ()),
@@ -1845,7 +2257,7 @@ mod resident {
 
     /// Largest score of each query over the keys it sees in a slice.
     fn visible_peak(device: &mut Device, scores: &Scores, tags: &Tags) -> Peak {
-        let mut local = Peak::new();
+        let mut local = alloc::<Peak>();
         #[unroll]
         for at in 0..4 {
             let into = local
@@ -1866,7 +2278,7 @@ mod resident {
                     |x| {
                         x.tagged(tags)
                             .select(HIDDEN.into(), f32::from_bits(LOWEST))
-                            .narrow()
+                            .fours()
                     },
                     |m| m.pad(),
                 ),
@@ -1906,11 +2318,9 @@ mod resident {
                 ZipWith::<DmTensor<bf16, Chips, Cluster, Slices, m![Queries % 128, Keys % 64]>>::eights(
                     |x, (tags, top)| {
                         x.tagged(tags)
-                            .select(HIDDEN.into(), f32::from_bits(LOWEST))
-                            .narrow()
+                            .select(HIDDEN.into(), f32::from_bits(LOWEST)).fp(|x| x
                             .sub(top)
-                            .exp()
-                            .widen()
+                            .exp())
                             .min(CEILING)
                     },
                 ),
@@ -2089,15 +2499,15 @@ mod resident {
         let mut out = Attended::new();
 
         let inv = dma::<DmTensor<f32, Chips, Cluster, RowSlices, ScaleScalar>, _>(device, inv);
-        let mut landed = Landed::new();
+        let mut landed = alloc::<Landed>();
         Span::load(device, &chunk, 0, &mut landed);
         let mut loaded = Span {
-            keys: Key::new(),
+            keys: alloc::<Key>(),
             values: register(device, Fill::<{ ONE.to_bits() as u32 }>),
         };
         let mut running = Running {
-            peaks: DmTensor::new(),
-            products: DmTensor::new(),
+            peaks: dm(),
+            products: dm(),
         };
 
         let finish = |device: &mut Device, product: &Product, own: &mut HeadSpill, block: usize| {
@@ -2178,6 +2588,258 @@ mod resident {
         }
         share_heads(device, &out.own, &mut out.tail, pairs - 1);
         out
+    }
+}
+
+impl<const L: usize> Layers<(Depth<L>, Dram)> {
+    /// Layer `l` of a launch of one tile.
+    #[allow(clippy::too_many_arguments)]
+    fn run<'c, T: AxisName>(
+        &self,
+        device: &mut Device,
+        rows: usize,
+        causal_rows: usize,
+        history: usize,
+        l: usize,
+        res: NormDmT<bf16, T>,
+        coded: NormDmT<f8e4m3, T>,
+        rot_low: &RotRows,
+        rot_high: &RotRows,
+        cache: CachePool<'c>,
+        slots: &SlotTable,
+        items: &DecodeItems,
+        shape: &DecodeShape,
+        pages: &AttnPages,
+    ) -> (NormDmT<bf16, T>, NormDmT<f8e4m3, T>, CachePool<'c>) {
+        let qkv_w_hbm = Depth::layer(&self.qkv_codes, l);
+        let qkv_sc_hbm = Depth::layer(&self.qkv_scale, l);
+        let qkv_spill = gather::<HiddenSpillTile<T>, _>(device, &coded);
+        let qkv_sc_dm = dma::<QkvScaleDm<T>, _>(device, &qkv_sc_hbm);
+        let qkv_w = dma::<QkvWeightDm, _>(device, &qkv_w_hbm);
+        let qkv_rep = dma::<QkvRepDm<T>, _>(device, &qkv_spill);
+        let qkv_sc = register::<QkvScaleVrf<T>, _>(device, &qkv_sc_dm);
+        let qkv_trf = register::<QkvTrf<T>, _>(device, &qkv_rep);
+        let qkv_dm = contract(
+            device,
+            Contract::<QkvProjDm<T>, { Transport::Direct(Tu::Main) }>::new(),
+            (&qkv_trf, &qkv_w, &qkv_sc),
+        );
+        let turns = |device: &mut Device, rows: &RotRows| {
+            type All<T> = Symbol<Tiles<MaxRows, T>>;
+            dma::<Turns<Chips, QkvCluster, QkvRed<T>, Symbol<OneFill>, T, Head>, _>(
+                device,
+                rows.view()
+                    .relabel::<Chips, m![{ All<T> }, T, Head]>()
+                    .tile::<All<T>, 1, m![{ All<T> } = 1 # ({ All<T> }), T, Head]>(0)
+                    .relabel::<Chips, m![OneFill # ({ All<T> }), T, Head]>(),
+            )
+        };
+        let low = turns(device, rot_low);
+        let high = turns(device, rot_high);
+        let o_sc_dm = dma::<OScaleDm<T>, _>(device, &Depth::layer(&self.o_scale, l));
+        let o_w = dma::<OWeightDm, _>(device, &Depth::layer(&self.o_codes, l));
+        let turned = rotate(device, (&qkv_dm, (&low, &high), 0));
+        let heads = HeadRows::<MaxRows>::new().store::<T>(device, WORK, 0, (&turned, &qkv_dm));
+        let cache = Scatter.forward(
+            device,
+            (cache, slots, (&heads.key, &heads.value), (l, 0..rows)),
+        );
+
+        let o_rep = if causal_rows == 0 {
+            let out =
+                DotProduct::<PhantomData<(LocalKvHeads, Groups, Head)>, F32<SCALE>>::default()
+                    .forward(device, (&heads.first(), &cache, (items, shape), l));
+            let attn_dm = dma::<AttnOutDmT<bf16, T>, _>(device, (&out, 0usize));
+            let o_inv_dm = dma::<AttnInvDmT<T>, _>(device, &Depth::layer(&self.o_inv, l));
+            let o_inv_vrf = register::<AttnInvVrfT<T>, _>(device, &o_inv_dm);
+            let attn_fp8 = map(
+                device,
+                Map::<
+                    AttnOutDmT<f8e4m3, T>,
+                    Packets<
+                        m![{ RowElem<T> }, Head % 64 / 8],
+                        m![Head % 8],
+                        m![Head % 8],
+                        m![{ RowElem<T> }, Head % 64 / 16],
+                        m![Head % 16],
+                    >,
+                >::on(|x| x.fp(|x| x.mul(&o_inv_vrf))),
+                attn_dm.view(),
+            );
+            let o_spill = gather::<OSpillTile<T>, _>(device, &attn_fp8);
+            dma::<ORepDm<T>, _>(device, &o_spill)
+        } else {
+            let chunk = Chunk {
+                query: &by_head(&heads.query),
+                cache: Layer {
+                    blocks: &*cache.blocks,
+                    entry: l * cache.stride,
+                },
+                pages,
+                rows: causal_rows,
+                history,
+            };
+            let inv = Depth::layer(&self.o_inv, l);
+            let attended = if history == 0 {
+                streamed::attend::<{ Wide::SIZE }, _>(device, chunk, &inv, |_| ()).0
+            } else {
+                resident::attend::<{ Wide::SIZE }>(device, chunk, &inv)
+            };
+            load_heads::<T>(device, &attended.tail, 0)
+        };
+        let o_sc = register::<OScaleVrf<T>, _>(device, &o_sc_dm);
+        let o_trf = register::<OTrf<T>, _>(device, &o_rep);
+        let o_dm = contract(
+            device,
+            Contract::<OProjDm<T>, { Transport::Direct(Tu::Main) }>::new(),
+            (&o_trf, &o_w, &o_sc),
+        );
+        let o_hbm = dma::<OHbm<T>, _>(device, &o_dm);
+        let o_res_dm = dma::<NormDmT<bf16, T>, _>(device, &o_hbm);
+        let res1 = add(device, (res.view(), o_res_dm.view()));
+        let post_w = Depth::layer(&self.post_norm, l);
+        let mlp_inv = Depth::layer(&self.mlp_inv, l);
+        let mlp_coded = rms_norm_encode::<T>(device, &res1, &post_w, &mlp_inv);
+
+        let gate_sc_hbm = Depth::layer(&self.gate_scale, l);
+        let up_sc_hbm = Depth::layer(&self.up_scale, l);
+        let down_inv_hbm = Depth::layer(&self.down_inv, l);
+        let down_sc_hbm = Depth::layer(&self.down_scale, l);
+        let gate_hbm = Depth::layer(&self.gate_codes, l);
+        let up_hbm = Depth::layer(&self.up_codes, l);
+        let down_hbm = Depth::layer(&self.down_codes, l);
+
+        let mlp_spill = gather::<HiddenSpillTile<T>, _>(device, &mlp_coded);
+        let gate_sc_dm = dma::<MlpScaleDm<T>, _>(device, &gate_sc_hbm);
+        let up_sc_dm = dma::<MlpScaleDm<T>, _>(device, &up_sc_hbm);
+        let down_inv_dm = dma::<MlpScaleDm<T>, _>(device, &down_inv_hbm);
+        let gate_w = dma::<MlpWeightDm, _>(device, &gate_hbm);
+        let mlp_rep = dma::<MlpRepDm<T>, _>(device, &mlp_spill);
+        let gate_sc = register::<MlpScaleVrf<T>, _>(device, &gate_sc_dm);
+        let mlp_trf = register::<MlpTrf<T>, _>(device, &mlp_rep);
+
+        let g = contract(
+            device,
+            Contract::<MlpOutDm<T>, { Transport::Direct(Tu::Main) }>::new(),
+            (&mlp_trf, &gate_w, &gate_sc),
+        );
+        let up_w = dma::<MlpWeightDm, _>(device, &up_hbm);
+        let up_sc = register::<MlpScaleVrf<T>, _>(device, &up_sc_dm);
+        let down_sc_dm = dma::<DownScaleDm<T>, _>(device, &down_sc_hbm);
+        let u = contract(
+            device,
+            Contract::<MlpOutDm<T>, { Transport::Direct(Tu::Main) }>::new(),
+            (&mlp_trf, &up_w, &up_sc),
+        );
+        let down_w = dma::<DownWeightDm, _>(device, &down_hbm);
+        let sw = swiglu(device, (&g, &u));
+        let down_inv_vrf = register::<MlpScaleVrf<T>, _>(device, &down_inv_dm);
+        let q: MlpProdDm<T> = encode_product::<{ Tu::Main }, T>(device, &sw, &down_inv_vrf);
+        let down_spill = dma::<MlpDownSpillTile<T>, _>(device, &q);
+
+        let down_rep = dma::<DownRepDm<T>, _>(device, &down_spill);
+        let down_sc = register::<DownScaleVrf<T>, _>(device, &down_sc_dm);
+        let down_trf = register::<DownTrf<T>, _>(device, &down_rep);
+        let d = contract(
+            device,
+            Contract::<DownOutDm<T>, { Transport::Direct(Tu::Main) }>::new(),
+            (&down_trf, &down_w, &down_sc),
+        );
+        // The half of the sums each chip keeps: chip `c` keeps cluster `c`.
+        let down_own: DownOwnTile<T> = {
+            let mut own = hbm();
+            // A call for each chip: the device compiler refuses these chip tiles in an unrolled loop.
+            let mut copy = |chip: usize| {
+                let from = d
+                    .view()
+                    .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
+                    .cluster_tile::<DownOwner, 1, FromTwo<DownOwner>>(chip);
+                let into = own.view_mut().chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
+                contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, (from, into));
+            };
+            copy(0);
+            copy(1);
+            own
+        };
+        // The half each chip gives away, on both chips, in the slot of its sender.
+        let down_peer = {
+            let mut sent: DmTensor<bf16, Chips, m![1 # 2], DownRed<T>, m![T % 8, Hidden % 640]> =
+                dm();
+            let mut copy = |chip: usize| {
+                let from = d
+                    .view()
+                    .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
+                    .cluster_tile::<DownOwner, 1, FromTwo<DownOwner>>(1 - chip);
+                let into = sent.view_mut().chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                    device,
+                    (from, into),
+                );
+            };
+            copy(0);
+            copy(1);
+            let mut slots = alloc::<DownPeerTile<T>>();
+            // SAFETY: each sender writes only its own slot, on both chips.
+            let every = unsafe {
+                slots
+            .view_mut()
+            .reshape::<Broadcast<2>, m![{ Chips }, { DownBlocks }, T / 8, T % 8, Hidden % 640]>()
+            };
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(
+                device,
+                (sent.view(), every),
+            );
+            slots
+        };
+
+        let s0 = dma::<NormDmT<bf16, T>, _>(device, &down_own);
+        // The half each chip's peer sent.
+        let s1 = {
+            let mut landed = alloc::<NormDmT<bf16, T>>();
+            let mut copy = |chip: usize| {
+                let from = down_peer
+                    .view()
+                    .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
+                    .tile::<DownOwner, 1, m![
+                        { DownOwner } = 1 # 2,
+                        { DownBlocks },
+                        T / 8,
+                        T % 8,
+                        Hidden % 640
+                    ]>(1 - chip);
+                let into = landed
+                    .view_mut()
+                    .chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                    device,
+                    (from, into),
+                );
+            };
+            copy(0);
+            copy(1);
+            landed
+        };
+        let prev_vrf = register::<NormVrfT<T>, _>(device, &res1);
+        let res2 = zip_with(
+            device,
+            ZipWith::<NormDmT<bf16, T>, Interleave<m![{ RowElem<T> }, Hidden % 80 / 8]>>::eights(
+                |pair| pair.fp(|pair| pair.zip_add()).plus(&prev_vrf),
+            ),
+            (s0.view(), s1.view()),
+        );
+
+        let (res2, next_coded) = if l + 1 < L {
+            let r = res2;
+
+            let nw = Depth::layer(&self.input_norm, l + 1);
+            let ninv = Depth::layer(&self.qkv_inv, l + 1);
+            let nc = rms_norm_encode::<T>(device, &r, &nw, &ninv);
+            (r, nc)
+        } else {
+            let r = res2;
+            (r, alloc::<NormDmT<f8e4m3, T>>())
+        };
+        (res2, next_coded, cache)
     }
 }
 
@@ -2423,7 +3085,7 @@ fn add_fills(
         ZipWith::<
             DmTensor<bf16, _, _, _, m![Fills = 1 #{!} Fills, { RowElem<Wide> }, Hidden % 80]>,
             Interleave<m![{ RowElem<Wide> }, Hidden % 80 / 8]>,
-        >::eights(|pair| pair.narrow().zip_add().widen().plus(&before)),
+        >::eights(|pair| pair.fp(|pair| pair.zip_add()).plus(&before)),
         (fill_of(x, f), fill_of(y, f), fill_mut(residual, f)),
     );
 }
@@ -2456,7 +3118,7 @@ fn rms_norm_encode<T: AxisName>(
                 m![1 # 8],
                 true,
             >,
-        >::on(|x| x.narrow().square(), |sum| sum.pad()),
+        >::on(|x| x.fours().square(), |sum| sum.pad()),
         res.view(),
     );
     let peer_sq = contramap::<RedDmT<T>, { Transport::Tdma }, Permute<PEER>, _>(device, &local_sq);
@@ -2476,12 +3138,12 @@ fn rms_norm_encode<T: AxisName>(
             DmTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 32], Sums<T>>,
             reduce::Slices<Packets<m![{ Sums<T> } / 8], m![{ Sums<T> } % 8]>>,
         >::before(|x| {
-            x.narrow()
-                .mul(const { 1.0 / Hidden::SIZE as f32 })
-                .add(f32::from_bits(EPSILON as u32))
-                .sqrt()
-                .rdiv(&inv_vrf)
-                .widen()
+            x.fp(|x| {
+                x.mul(const { 1.0 / Hidden::SIZE as f32 })
+                    .add(f32::from_bits(EPSILON as u32))
+                    .sqrt()
+                    .rdiv(&inv_vrf)
+            })
         }),
         sums,
     );
@@ -2491,9 +3153,7 @@ fn rms_norm_encode<T: AxisName>(
     let inv_rms_vrf = register::<InvRmsVrfT<T>, _>(device, &inv_bcast);
     zip_with(
         device,
-        ZipWith::<NormDmT<f8e4m3, T>>::eights(|x, (inv_rms, gain)| {
-            x.plain().narrow().mul(inv_rms).mul1(gain).widen()
-        }),
+        ZipWith::<NormDmT<f8e4m3, T>>::on(|x, (inv_rms, gain)| x.mul(inv_rms).mul1(gain)),
         (res.view(), (&inv_rms_vrf, &gain_vrf)),
     )
 }
@@ -2528,188 +3188,6 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_tile_layer<'c, T: AxisName, const L: usize>(
-    device: &mut Device,
-    rows: usize,
-    causal_rows: usize,
-    history: usize,
-    l: usize,
-    stack: &Layers<(Depth<L>, Dram)>,
-    res: NormDmT<bf16, T>,
-    coded: NormDmT<f8e4m3, T>,
-    rot_low: &RotRows,
-    rot_high: &RotRows,
-    cache: CachePool<'c>,
-    slots: &SlotTable,
-    items: &DecodeItems,
-    shape: &DecodeShape,
-    pages: &AttnPages,
-) -> (NormDmT<bf16, T>, NormDmT<f8e4m3, T>, CachePool<'c>) {
-    let qkv_w_hbm = Depth::layer(&stack.qkv_codes, l);
-    let qkv_sc_hbm = Depth::layer(&stack.qkv_scale, l);
-    let qkv_spill = gather::<HiddenSpillTile<T>, _>(device, &coded);
-    let qkv_sc_dm = dma::<QkvScaleDm<T>, _>(device, &qkv_sc_hbm);
-    let qkv_w = dma::<QkvWeightDm, _>(device, &qkv_w_hbm);
-    let qkv_rep = dma::<QkvRepDm<T>, _>(device, &qkv_spill);
-    let qkv_sc = register::<QkvScaleVrf<T>, _>(device, &qkv_sc_dm);
-    let qkv_trf = register::<QkvTrf<T>, _>(device, &qkv_rep);
-    let qkv_dm = contract(
-        device,
-        Contract::<QkvProjDm<T>, { Transport::Direct(Tu::Main) }>::new(),
-        (&qkv_trf, &qkv_w, &qkv_sc),
-    );
-    let turns = |device: &mut Device, rows: &RotRows| {
-        type All<T> = Symbol<Tiles<MaxRows, T>>;
-        dma::<Turns<Chips, QkvCluster, QkvRed<T>, Symbol<OneFill>, T, Head>, _>(
-            device,
-            rows.view()
-                .relabel::<Chips, m![{ All<T> }, T, Head]>()
-                .tile::<All<T>, 1, m![{ All<T> } = 1 # ({ All<T> }), T, Head]>(0)
-                .relabel::<Chips, m![OneFill # ({ All<T> }), T, Head]>(),
-        )
-    };
-    let low = turns(device, rot_low);
-    let high = turns(device, rot_high);
-    let o_sc_dm = dma::<OScaleDm<T>, _>(device, &Depth::layer(&stack.o_scale, l));
-    let o_w = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
-    let turned = rotate(device, (&qkv_dm, (&low, &high), 0));
-    let heads = HeadRows::<MaxRows>::new().store::<T>(device, WORK, 0, (&turned, &qkv_dm));
-    let cache = Scatter.forward(
-        device,
-        (cache, slots, (&heads.key, &heads.value), (l, 0..rows)),
-    );
-
-    let o_rep = if causal_rows == 0 {
-        let out = DotProduct::<PhantomData<(LocalKvHeads, Groups, Head)>, F32<SCALE>>::default()
-            .forward(
-                device,
-                (&first_fill(&heads.query), &cache, (items, shape), l),
-            );
-        let attn_dm = dma::<AttnOutDmT<bf16, T>, _>(device, (&out, 0usize));
-        let o_inv_dm = dma::<AttnInvDmT<T>, _>(device, &Depth::layer(&stack.o_inv, l));
-        let o_inv_vrf = register::<AttnInvVrfT<T>, _>(device, &o_inv_dm);
-        let attn_fp8 = map(
-            device,
-            Map::<
-                AttnOutDmT<f8e4m3, T>,
-                Packets<
-                    m![{ RowElem<T> }, Head % 64 / 8],
-                    m![Head % 8],
-                    m![Head % 8],
-                    m![{ RowElem<T> }, Head % 64 / 16],
-                    m![Head % 16],
-                >,
-            >::on(|x| x.fp(|x| x.mul(&o_inv_vrf))),
-            attn_dm.view(),
-        );
-        let o_spill = gather::<OSpillTile<T>, _>(device, &attn_fp8);
-        dma::<ORepDm<T>, _>(device, &o_spill)
-    } else {
-        let chunk = Chunk {
-            query: &by_head(&heads.query),
-            cache: Layer {
-                blocks: &*cache.blocks,
-                entry: l * cache.stride,
-            },
-            pages,
-            rows: causal_rows,
-            history,
-        };
-        let inv = Depth::layer(&stack.o_inv, l);
-        let attended = if history == 0 {
-            streamed::attend::<{ Wide::SIZE }, _>(device, chunk, &inv, |_| ()).0
-        } else {
-            resident::attend::<{ Wide::SIZE }>(device, chunk, &inv)
-        };
-        load_heads::<T>(device, &attended.tail, 0)
-    };
-    let o_sc = register::<OScaleVrf<T>, _>(device, &o_sc_dm);
-    let o_trf = register::<OTrf<T>, _>(device, &o_rep);
-    let o_dm = contract(
-        device,
-        Contract::<OProjDm<T>, { Transport::Direct(Tu::Main) }>::new(),
-        (&o_trf, &o_w, &o_sc),
-    );
-    let o_hbm = dma::<OHbm<T>, _>(device, &o_dm);
-    let o_res_dm = dma::<NormDmT<bf16, T>, _>(device, &o_hbm);
-    let res1 = add(device, (res.view(), o_res_dm.view()));
-    let post_w = Depth::layer(&stack.post_norm, l);
-    let mlp_inv = Depth::layer(&stack.mlp_inv, l);
-    let mlp_coded = rms_norm_encode::<T>(device, &res1, &post_w, &mlp_inv);
-
-    let gate_sc_hbm = Depth::layer(&stack.gate_scale, l);
-    let up_sc_hbm = Depth::layer(&stack.up_scale, l);
-    let down_inv_hbm = Depth::layer(&stack.down_inv, l);
-    let down_sc_hbm = Depth::layer(&stack.down_scale, l);
-    let gate_hbm = Depth::layer(&stack.gate_codes, l);
-    let up_hbm = Depth::layer(&stack.up_codes, l);
-    let down_hbm = Depth::layer(&stack.down_codes, l);
-
-    let mlp_spill = gather::<HiddenSpillTile<T>, _>(device, &mlp_coded);
-    let gate_sc_dm = dma::<MlpScaleDm<T>, _>(device, &gate_sc_hbm);
-    let up_sc_dm = dma::<MlpScaleDm<T>, _>(device, &up_sc_hbm);
-    let down_inv_dm = dma::<MlpScaleDm<T>, _>(device, &down_inv_hbm);
-    let gate_w = dma::<MlpWeightDm, _>(device, &gate_hbm);
-    let mlp_rep = dma::<MlpRepDm<T>, _>(device, &mlp_spill);
-    let gate_sc = register::<MlpScaleVrf<T>, _>(device, &gate_sc_dm);
-    let mlp_trf = register::<MlpTrf<T>, _>(device, &mlp_rep);
-
-    let g = contract(
-        device,
-        Contract::<MlpOutDm<T>, { Transport::Direct(Tu::Main) }>::new(),
-        (&mlp_trf, &gate_w, &gate_sc),
-    );
-    let up_w = dma::<MlpWeightDm, _>(device, &up_hbm);
-    let up_sc = register::<MlpScaleVrf<T>, _>(device, &up_sc_dm);
-    let down_sc_dm = dma::<DownScaleDm<T>, _>(device, &down_sc_hbm);
-    let u = contract(
-        device,
-        Contract::<MlpOutDm<T>, { Transport::Direct(Tu::Main) }>::new(),
-        (&mlp_trf, &up_w, &up_sc),
-    );
-    let down_w = dma::<DownWeightDm, _>(device, &down_hbm);
-    let sw = swiglu(device, (&g, &u));
-    let down_inv_vrf = register::<MlpScaleVrf<T>, _>(device, &down_inv_dm);
-    let q: MlpProdDm<T> = encode_product::<{ Tu::Main }, T>(device, &sw, &down_inv_vrf);
-    let down_spill = dma::<MlpDownSpillTile<T>, _>(device, &q);
-
-    let down_rep = dma::<DownRepDm<T>, _>(device, &down_spill);
-    let down_sc = register::<DownScaleVrf<T>, _>(device, &down_sc_dm);
-    let down_trf = register::<DownTrf<T>, _>(device, &down_rep);
-    let d = contract(
-        device,
-        Contract::<DownOutDm<T>, { Transport::Direct(Tu::Main) }>::new(),
-        (&down_trf, &down_w, &down_sc),
-    );
-    let down_own = keep_half::<T>(device, &d);
-    let down_peer = send_half::<T>(device, &d);
-
-    let s0 = dma::<NormDmT<bf16, T>, _>(device, &down_own);
-    let s1 = land_half::<T>(device, &down_peer);
-    let prev_vrf = register::<NormVrfT<T>, _>(device, &res1);
-    let res2 = zip_with(
-        device,
-        ZipWith::<NormDmT<bf16, T>, Interleave<m![{ RowElem<T> }, Hidden % 80 / 8]>>::eights(
-            |pair| pair.narrow().zip_add().widen().plus(&prev_vrf),
-        ),
-        (s0.view(), s1.view()),
-    );
-
-    let (res2, next_coded) = if l + 1 < L {
-        let r = res2;
-
-        let nw = Depth::layer(&stack.input_norm, l + 1);
-        let ninv = Depth::layer(&stack.qkv_inv, l + 1);
-        let nc = rms_norm_encode::<T>(device, &r, &nw, &ninv);
-        (r, nc)
-    } else {
-        let r = res2;
-        (r, NormDmT::<f8e4m3, T>::new())
-    };
-    (res2, next_coded, cache)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_tile<'c, T: AxisName, const L: usize>(
     device: &mut Device,
     rows: usize,
@@ -2737,13 +3215,12 @@ fn run_tile<'c, T: AxisName, const L: usize>(
         let mut coded = coded0;
         let mut c = cache;
         for l in 0..L {
-            (res, coded, c) = run_tile_layer::<T, L>(
+            (res, coded, c) = stack.run::<T>(
                 device,
                 rows,
                 causal_rows,
                 history,
                 l,
-                stack,
                 res,
                 coded,
                 rot_low,
@@ -2758,7 +3235,7 @@ fn run_tile<'c, T: AxisName, const L: usize>(
         (res, coded, c)
     };
 
-    let out_init = HalfRows::new();
+    let out_init = alloc::<HalfRows>();
     let out = dma::<HalfRows, _>(device, (out_init, 0usize, &res_final));
     let _ = input;
     (out, cache)
@@ -2788,83 +3265,6 @@ fn by_head(
     }
 }
 
-/// The first 256 rows of a launch's queries.
-fn first_fill(rows: &QHbm<MaxRows>) -> QHbm<Wide> {
-    // SAFETY: a fill is 256 consecutive rows, which the caller only reads.
-    unsafe {
-        rows.view()
-            .relabel::<Chips, m![Fills, Wide, LocalQHeads, Head]>()
-            .tile::<m![Fills], 1, m![Fills = 1 # Fills, Wide, LocalQHeads, Head]>(0)
-            .alias()
-    }
-}
-
-/// Stores the half of the sums each chip keeps: chip `c` keeps cluster `c`.
-fn keep_half<T: AxisName>(device: &mut Device, sums: &DownOutDm<T>) -> DownOwnTile<T> {
-    let mut own = HbmTensor::new();
-    // A call for each chip: the device compiler refuses these chip tiles in an unrolled loop.
-    let mut copy = |chip: usize| {
-        let from = sums
-            .view()
-            .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
-            .cluster_tile::<DownOwner, 1, FromTwo<DownOwner>>(chip);
-        let into = own.view_mut().chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, (from, into));
-    };
-    copy(0);
-    copy(1);
-    own
-}
-
-/// Stores the half each chip gives away on both chips, in the slot of its sender.
-fn send_half<T: AxisName>(device: &mut Device, sums: &DownOutDm<T>) -> DownPeerTile<T> {
-    let mut sent: DmTensor<bf16, Chips, m![1 # 2], DownRed<T>, m![T % 8, Hidden % 640]> =
-        DmTensor::new();
-    let mut copy = |chip: usize| {
-        let from = sums
-            .view()
-            .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
-            .cluster_tile::<DownOwner, 1, FromTwo<DownOwner>>(1 - chip);
-        let into = sent.view_mut().chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, (from, into));
-    };
-    copy(0);
-    copy(1);
-    let mut slots = DownPeerTile::<T>::new();
-    // SAFETY: each sender writes only its own slot, on both chips.
-    let every = unsafe {
-        slots
-            .view_mut()
-            .reshape::<Broadcast<2>, m![{ Chips }, { DownBlocks }, T / 8, T % 8, Hidden % 640]>()
-    };
-    contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, (sent.view(), every));
-    slots
-}
-
-/// Loads the half each chip's peer sent.
-fn land_half<T: AxisName>(device: &mut Device, slots: &DownPeerTile<T>) -> NormDmT<bf16, T> {
-    let mut landed = NormDmT::<bf16, T>::new();
-    let mut copy = |chip: usize| {
-        let from = slots
-            .view()
-            .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
-            .tile::<DownOwner, 1, m![
-                { DownOwner } = 1 # 2,
-                { DownBlocks },
-                T / 8,
-                T % 8,
-                Hidden % 640
-            ]>(1 - chip);
-        let into = landed
-            .view_mut()
-            .chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, (from, into));
-    };
-    copy(0);
-    copy(1);
-    landed
-}
-
 /// Loads a chip's part of the sums as fill `f` of `rows`.
 fn land(device: &mut Device, sums: &DownOwnTile<Wide>, rows: &mut RowsAllDm<bf16, Wide>, f: usize) {
     contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
@@ -2875,7 +3275,7 @@ fn land(device: &mut Device, sums: &DownOwnTile<Wide>, rows: &mut RowsAllDm<bf16
 
 #[inline]
 fn send_coded(device: &mut Device, coded: &RowsAllDm<f8e4m3, Wide>, fill: usize) -> Coded {
-    let mut own = HbmTensor::new();
+    let mut own = hbm();
     contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(
         device,
         (fill_of(coded, fill), own.view_mut()),
@@ -2894,7 +3294,7 @@ fn land_hidden<C: M, B: M>(
         C,
         m![{ B }, Hidden / 2560, { HalfParts }],
         m![Wide, Hidden % 80],
-    > = DmTensor::new();
+    > = dm();
     #[unroll]
     for chip in 0..2 {
         #[unroll]
@@ -2915,27 +3315,6 @@ fn land_hidden<C: M, B: M>(
     out.relabel()
 }
 
-#[inline]
-fn send_sums(device: &mut Device, y: &DownOutDm<Wide>) -> Sums {
-    let (mut own, mut away) = (HbmTensor::new(), HbmTensor::new());
-    #[unroll]
-    for chip in 0..2 {
-        #[unroll]
-        for kept in 0..2 {
-            let to = if kept == 0 { &mut away } else { &mut own };
-            let from = y
-                .view()
-                .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
-                .cluster_tile::<DownOwner, 1, FromTwo<DownOwner>>((chip + kept + 1) % 2);
-            let into = to.view_mut().chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
-            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, (from, into));
-        }
-    }
-    let peer =
-        contramap::<HbmTensor<_, _, _>, { Transport::Pdma }, Permute<PEER>, _>(device, &away);
-    Sums { own, peer }
-}
-
 /// Projects a chunk's attended rows and adds them to the residual.
 #[inline]
 fn project_heads(
@@ -2948,8 +3327,8 @@ fn project_heads(
     let last = 2 * pairs - 1;
     let scale = dma::<OScaleDm<Wide>, _>(device, scale);
     let scale = register::<OScaleVrf<Wide>, _>(device, &scale);
-    let mut stored = AttendedAllHbm::<Wide>::new();
-    let mut landed = RowsAllDm::<bf16, Wide>::new();
+    let mut stored = alloc::<AttendedAllHbm<Wide>>();
+    let mut landed = alloc::<RowsAllDm<bf16, Wide>>();
     // Projects fill `f` while `.0` brings in the next, then adds the fill two before it.
     let mut step = |device: &mut Device,
                     f: usize,
@@ -3044,277 +3423,6 @@ fn walk<Carry, Begun, Fill>(
     finish(device, 2 * pairs - 1, carry, begun, None)
 }
 
-/// Runs a prompt chunk of more than one fill of 256 rows.
-#[allow(clippy::too_many_arguments)]
-fn run_prefill<'c, const L: usize>(
-    device: &mut Device,
-    work: StepWork,
-    rows: usize,
-    stack: &Layers<(Depth<L>, Dram)>,
-    input: HalfRows,
-    rot_low: &RotRows,
-    rot_high: &RotRows,
-    mut cache: CachePool<'c>,
-    slots: &SlotTable,
-    pages: &AttnPages,
-) -> (HalfRows, CachePool<'c>) {
-    let pairs = rows.div_ceil(2 * Wide::SIZE);
-    let fills = 2 * pairs;
-    let last = fills - 1;
-    let whole = rows.div_ceil(Wide::SIZE) - 1;
-    let history = pages
-        .history
-        .extent::<m![{ Symbol<causal::Reach<AttnWindows>> }]>();
-
-    let mut qkv_w = dma::<QkvWeightDm, _>(device, &Depth::layer(&stack.qkv_codes, 0));
-    let mut residual = RowsAllDm::<bf16, Wide>::new();
-    for f in 0..fills {
-        let x = dma::<NormDmT<bf16, Wide>, _>(device, (&input, f));
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            (x.view(), fill_mut(&mut residual, f)),
-        );
-    }
-    let mut coded;
-    (residual, coded) = encode_all::<MaxRows>(
-        device,
-        residual,
-        &Depth::layer(&stack.input_norm, 0),
-        &Depth::layer(&stack.qkv_inv, 0),
-    );
-
-    for l in 0..L {
-        let after = (l + 1).min(L - 1);
-
-        // Queries, keys and values.
-        let scale = dma::<QkvScaleDm<Wide>, _>(device, &Depth::layer(&stack.qkv_scale, l));
-        let scale = register::<QkvScaleVrf<Wide>, _>(device, &scale);
-        let mut heads = HeadRows::<MaxRows>::new();
-        let first = send_coded(device, &coded, 0);
-        let second = send_coded(device, &coded, 1);
-        let turns = |device: &mut Device, rows: &RotRows| {
-            dma::<Turns<Chips, QkvCluster, QkvRed<Wide>, Symbol<Fills>, Wide, Head>, _>(
-                device,
-                rows.view().relabel::<Chips, m![Fills, Wide, Head]>(),
-            )
-        };
-        let low = turns(device, rot_low);
-        let high = turns(device, rot_high);
-        let turns = (&low, &high);
-        let next: QkvRepDm<Wide> = land_hidden(device, &first);
-        let trf = register::<QkvTrf<Wide>, _>(device, &next);
-        let mut y = contract(
-            device,
-            Contract::<QkvProjDm<Wide>>::new(),
-            (&trf, &qkv_w, &scale),
-        );
-        let mut next: QkvRepDm<Wide> = land_hidden(device, &second);
-        (next, y, heads, cache) = walk(
-            device,
-            pairs,
-            (next, y, heads, cache),
-            |device,
-             f,
-             (next, y, _, _): &(
-                QkvRepDm<Wide>,
-                QkvProjDm<Wide>,
-                HeadRows<MaxRows>,
-                CachePool<'c>,
-            )| {
-                let trf = register::<QkvTrf<Wide>, _>(device, next);
-                let turned = rotate(device, (y, turns, f - 1));
-                (
-                    turned,
-                    contract(
-                        device,
-                        Contract::<QkvProjDm<Wide>>::new(),
-                        (&trf, &qkv_w, &scale),
-                    ),
-                )
-            },
-            |device, f| send_coded(device, &coded, f),
-            |device, f, (mut next, mut y, mut heads, mut cache), (turned, latest), coming| {
-                if let Some(coming) = coming {
-                    next = land_hidden(device, coming);
-                }
-                heads = heads.store::<Wide>(device, work, f - 1, (&turned, &y));
-                y = latest;
-                if work.cache_write && f >= 2 && f < whole + 2 {
-                    let rows = (&heads.key, &heads.value);
-                    cache = Scatter.forward(device, (cache, slots, rows, (l, f - 2)));
-                }
-                (next, y, heads, cache)
-            },
-        );
-        let turned = rotate(device, (&y, turns, last));
-        heads = heads.store::<Wide>(device, work, last, (&turned, &y));
-        if work.cache_write {
-            if whole == last {
-                let rows = (&heads.key, &heads.value);
-                cache = Scatter.forward(device, (cache, slots, rows, (l, last - 1)));
-            }
-            let live = whole * Wide::SIZE..rows;
-            cache = Scatter.forward(
-                device,
-                (cache, slots, (&heads.key, &heads.value), (l, live)),
-            );
-        }
-
-        // Attention.
-        let chunk = Chunk {
-            query: &by_head(&heads.query),
-            cache: Layer {
-                blocks: &*cache.blocks,
-                entry: l * cache.stride,
-            },
-            pages,
-            rows,
-            history,
-        };
-        let (inv, scale) = (
-            Depth::layer(&stack.o_inv, l),
-            Depth::layer(&stack.o_scale, l),
-        );
-        let (gate_w, up_w);
-        if history == 0 {
-            let weight = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
-            let attended;
-            (attended, (gate_w, up_w)) =
-                streamed::attend::<{ MaxRows::SIZE }, _>(device, chunk, &inv, |device| {
-                    (
-                        dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.gate_codes, l)),
-                        dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.up_codes, l)),
-                    )
-                });
-            residual = project_heads(device, &attended, (&weight, &scale), pairs, residual);
-        } else {
-            let attended = resident::attend::<{ MaxRows::SIZE }>(device, chunk, &inv);
-            let weight = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
-            gate_w = dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.gate_codes, l));
-            up_w = dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.up_codes, l));
-            residual = project_heads(device, &attended, (&weight, &scale), pairs, residual);
-        }
-        (residual, coded) = encode_all::<MaxRows>(
-            device,
-            residual,
-            &Depth::layer(&stack.post_norm, l),
-            &Depth::layer(&stack.mlp_inv, l),
-        );
-
-        // Gate and up, and their product as the down projection's activation codes.
-        let gate_scale = dma::<MlpScaleDm<Wide>, _>(device, &Depth::layer(&stack.gate_scale, l));
-        let gate_scale = register::<MlpScaleVrf<Wide>, _>(device, &gate_scale);
-        let up_scale = dma::<MlpScaleDm<Wide>, _>(device, &Depth::layer(&stack.up_scale, l));
-        let up_scale = register::<MlpScaleVrf<Wide>, _>(device, &up_scale);
-        let inv = dma::<MlpScaleDm<Wide>, _>(device, &Depth::layer(&stack.down_inv, l));
-        let inv = register::<MlpScaleVrf<Wide>, _>(device, &inv);
-        let mut products = MlpDownSpillFull::new();
-        let first = send_coded(device, &coded, 0);
-        let second = send_coded(device, &coded, 1);
-        let next: MlpRepDm<Wide> = land_hidden(device, &first);
-        let trf = register::<MlpTrf<Wide>, _>(device, &next);
-        let down_w = dma::<DownWeightDm, _>(device, &Depth::layer(&stack.down_codes, l));
-        let mut gate = contract(
-            device,
-            Contract::<MlpOutDm<Wide>>::new(),
-            (&trf, &gate_w, &gate_scale),
-        );
-        let mut next: MlpRepDm<Wide> = land_hidden(device, &second);
-        let mut up = contract(
-            device,
-            Contract::<MlpOutDm<Wide>>::new(),
-            (&trf, &up_w, &up_scale),
-        );
-        (next, gate, up, products) = walk(
-            device,
-            pairs,
-            (next, gate, up, products),
-            |device,
-             _,
-             (next, _, _, _): &(
-                MlpRepDm<Wide>,
-                MlpOutDm<Wide>,
-                MlpOutDm<Wide>,
-                MlpDownSpillFull,
-            )| {
-                let trf = register::<MlpTrf<Wide>, _>(device, next);
-                let gated = contract(
-                    device,
-                    Contract::<MlpOutDm<Wide>>::new(),
-                    (&trf, &gate_w, &gate_scale),
-                );
-                (trf, gated)
-            },
-            |device, f| send_coded(device, &coded, f),
-            |device, f, (mut next, gate, up, mut products), (trf, gated), coming| {
-                if let Some(coming) = coming {
-                    next = land_hidden(device, coming);
-                }
-                products = activate::<Wide>(device, work, products, f - 1, (&gate, &up), &inv);
-                let upped = contract(
-                    device,
-                    Contract::<MlpOutDm<Wide>>::new(),
-                    (&trf, &up_w, &up_scale),
-                );
-                (next, gated, upped, products)
-            },
-        );
-        products = activate::<Wide>(device, work, products, last, (&gate, &up), &inv);
-
-        // Down, the exchange of its halves, and the next layer's normalized input.
-        let scale = dma::<DownScaleDm<Wide>, _>(device, &Depth::layer(&stack.down_scale, l));
-        let mut next = dma::<DownRepDm<Wide>, _>(device, (&products, 0usize));
-        qkv_w = dma(device, &Depth::layer(&stack.qkv_codes, after));
-        let scale = register::<DownScaleVrf<Wide>, _>(device, &scale);
-        let mut landed = (
-            RowsAllDm::<bf16, Wide>::new(),
-            RowsAllDm::<bf16, Wide>::new(),
-        );
-        let mut sums = Sums {
-            own: HbmTensor::new(),
-            peer: HbmTensor::new(),
-        };
-        for p in 0..pairs {
-            #[unroll]
-            for h in 0..2 {
-                let f = 2 * p + h;
-                let trf = register::<DownTrf<Wide>, _>(device, &next);
-                let y = contract(
-                    device,
-                    Contract::<DownOutDm<Wide>>::new(),
-                    (&trf, &down_w, &scale),
-                );
-                next = dma(device, (&products, (f + 1).min(last)));
-                if h == 1 || p > 0 {
-                    land(device, &sums.own, &mut landed.0, 2 * p + h - 1);
-                    land(device, &sums.peer, &mut landed.1, 2 * p + h - 1);
-                }
-                sums = send_sums(device, &y);
-                if p > 0 {
-                    add_fills(device, &mut residual, 2 * p + h - 2, (&landed.0, &landed.1));
-                }
-            }
-        }
-        land(device, &sums.own, &mut landed.0, last);
-        land(device, &sums.peer, &mut landed.1, last);
-        add_fills(device, &mut residual, last - 1, (&landed.0, &landed.1));
-        add_fills(device, &mut residual, last, (&landed.0, &landed.1));
-        (residual, coded) = encode_all::<MaxRows>(
-            device,
-            residual,
-            &Depth::layer(&stack.input_norm, after),
-            &Depth::layer(&stack.qkv_inv, after),
-        );
-    }
-
-    let mut out = HalfRows::new();
-    for f in 0..fills {
-        let x = dma::<NormDmT<bf16, Wide>, _>(device, fill_of(&residual, f));
-        out = dma(device, (out, f, &x));
-    }
-    (out, cache)
-}
-
 /// Writes a fill of `silu(gate) * up` as the down projection's activation codes.
 fn activate<T: AxisName>(
     device: &mut Device,
@@ -3334,113 +3442,6 @@ fn activate<T: AxisName>(
     dma::<MlpDownSpillFull, _>(device, (products, fill, &coded))
 }
 
-/// Runs `L` layers over `rows` live rows; `causal_rows > 0` attends one causal prompt chunk.
-///
-/// The row tile follows the smallest tile whose slices hold the live rows, because a wider tile
-/// spreads the same weights over a longer register.
-#[allow(clippy::too_many_arguments)]
-fn run<const L: usize>(
-    device: &mut Device,
-    work: StepWork,
-    rows: usize,
-    causal_rows: usize,
-    stack: &Layers<(Depth<L>, Dram)>,
-    input: HalfRows,
-    rot_low: &RotRows,
-    rot_high: &RotRows,
-    cache: CachePool<'_>,
-    slots: &SlotTable,
-    items: &DecodeItems,
-    pages: &AttnPages,
-) -> HalfRows {
-    let shape = items.shape();
-    let (out, _) = if rows <= Narrow16::SIZE {
-        run_tile::<Narrow16, L>(
-            device,
-            rows,
-            causal_rows,
-            stack,
-            input,
-            rot_low,
-            rot_high,
-            cache,
-            slots,
-            items,
-            &shape,
-            pages,
-        )
-    } else if rows <= Narrow64::SIZE {
-        if rows <= Narrow32::SIZE {
-            run_tile::<Narrow32, L>(
-                device,
-                rows,
-                causal_rows,
-                stack,
-                input,
-                rot_low,
-                rot_high,
-                cache,
-                slots,
-                items,
-                &shape,
-                pages,
-            )
-        } else {
-            run_tile::<Narrow64, L>(
-                device,
-                rows,
-                causal_rows,
-                stack,
-                input,
-                rot_low,
-                rot_high,
-                cache,
-                slots,
-                items,
-                &shape,
-                pages,
-            )
-        }
-    } else if rows <= Wide::SIZE {
-        if rows <= Narrow128::SIZE {
-            run_tile::<Narrow128, L>(
-                device,
-                rows,
-                causal_rows,
-                stack,
-                input,
-                rot_low,
-                rot_high,
-                cache,
-                slots,
-                items,
-                &shape,
-                pages,
-            )
-        } else {
-            run_tile::<Wide, L>(
-                device,
-                rows,
-                causal_rows,
-                stack,
-                input,
-                rot_low,
-                rot_high,
-                cache,
-                slots,
-                items,
-                &shape,
-                pages,
-            )
-        }
-    } else {
-        run_prefill::<L>(
-            device, work, rows, stack, input, rot_low, rot_high, cache, slots, pages,
-        )
-    };
-    out
-}
-
 /// The rows of `table` that window `at` of `ids` names, a chip's half of their features.
 fn lookup<Table: AxisName>(
     device: &mut Device,
@@ -3449,7 +3450,7 @@ fn lookup<Table: AxisName>(
     at: usize,
 ) -> Spread<LocalHidden, Window, Chips> {
     type T = Symbol<Window>;
-    let mut window: HbmTensor<i32, Chips, m![MaxRows % ({ T })]> = HbmTensor::new();
+    let mut window: HbmTensor<i32, Chips, m![MaxRows % ({ T })]> = hbm();
     let named = ids
         .view()
         .relabel::<Chips, m![MaxRows]>()

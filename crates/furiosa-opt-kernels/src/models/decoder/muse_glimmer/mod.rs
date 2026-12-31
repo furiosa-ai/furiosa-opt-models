@@ -26,14 +26,12 @@ use crate::modules::shape::Reshape;
 use crate::modules::transformer::SandwichNorm;
 use crate::modules::{attention, language};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::cache::Blocks;
-use crate::tensor::layout::Sixteen;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{BlockScales, Quantization, Scaled};
-use crate::tensor::scalar::F32;
-use crate::tensor::{Chip, Parameter};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::scalar::{F32, Float};
+use crate::tensor::{
+    Chip, Parameter, alloc, cache::Blocks, layout::Sixteen, live::Live, memory::Transfer,
+    prelude::*,
+};
 use std::marker::PhantomData;
 
 mod schedule;
@@ -259,7 +257,7 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for ForCausalLM {
     ) -> Tokens {
         let live = Live::<(), Batch>::read(&input.live);
         let rows = &input.attention.rows;
-        let mut chosen = Tokens::new();
+        let mut chosen = alloc::<Tokens>();
         for tile in 0..live.count::<Capacity>() {
             let within = live.within::<Capacity>(tile);
             let rotation = rows::turns(&rows.rotation, tile);
@@ -306,9 +304,7 @@ pub type Tokens = HbmTensor<i32, Chip, m![Batch]>;
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Sigmoid;
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<&HbmTensor<D, Chips, S>> for Sigmoid
-{
+impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sigmoid {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {

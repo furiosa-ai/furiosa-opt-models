@@ -9,12 +9,10 @@ use crate::modules::indexing::Gather;
 use crate::modules::linear;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::tensor::memory::Transfer;
 use crate::tensor::memory::{Ids, Rows};
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::Device;
-use furiosa_opt_std::prelude::DeviceSend;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{
+    memory::Transfer, prelude::Device, prelude::DeviceSend, prelude::*, scalar::Scalar,
+};
 use std::marker::PhantomData;
 
 /// A pooler consumes rows selected by the caller; it does not select CLS implicitly.

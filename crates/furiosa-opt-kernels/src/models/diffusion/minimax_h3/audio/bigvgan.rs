@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
+use crate::tensor::prelude::{Device, DeviceSend, Topology};
 
 /// Input normalization and convolution, the `Stages` of upsampling, then the waveform head.
 #[derive(Clone, DeviceSend, Transfer)]

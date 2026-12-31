@@ -3,9 +3,7 @@
 use crate::Module;
 use crate::functional::attention::full::paged::chunks::Cache as Panel;
 use crate::functional::attention::gqa::causal::{CausalShards, DiagonalMask, KvRows, QueryRows};
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{live::Live, memory::Transfer, prelude::*};
 use std::marker::PhantomData;
 
 /// Scaled dot-product attention for post-normalization, post-rotary Q/K and projected V.

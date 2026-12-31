@@ -15,12 +15,9 @@ use crate::functional::attention::ScaledDotProductAttention;
 use crate::functional::attention::gqa::Attended;
 use crate::functional::attention::table::FIELDS;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, Layer};
-use crate::tensor::live::Live;
+use crate::tensor::{Buffer, Chip, alloc, live::Live, prelude::*, view};
 pub use causal::{CausalChunkMasks, CausalChunkPages};
-use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HbmBuffer;
 pub(crate) use gqa::items::Records;
 use gqa::items::{GroupTile, SINKS, Shape, Tiled};
 pub use gqa::items::{
@@ -49,7 +46,7 @@ pub(crate) struct Scoring<Heads, Groups, Head> {
 /// The staged arrays of a launch, which the closure names one at a time.
 struct Arrays<F>(F);
 
-impl<F: FnMut() -> io::Result<HbmBuffer>> Arrays<F> {
+impl<F: FnMut() -> io::Result<Buffer>> Arrays<F> {
     /// The next array, as the tensor that fills it.
     fn tensor<D: Scalar, C: M, E: M>(&mut self) -> io::Result<HbmTensor<D, C, E>> {
         HbmTensor::try_from((self.0)()?).map_err(io::Error::other)
@@ -103,7 +100,7 @@ impl<
     /// The work whose arrays [`Packing::reads`], then [`chunks::Plan::reads`], list, as `next` names
     /// each in turn, with the chunks' `masks`.
     pub fn bind(
-        mut next: impl FnMut() -> io::Result<HbmBuffer>,
+        mut next: impl FnMut() -> io::Result<Buffer>,
         masks: &chunks::Masks<W>,
     ) -> io::Result<Self> {
         Ok(Self {
@@ -296,15 +293,15 @@ impl<
             heads: PhantomData,
             scale,
         };
-        let mut rows = TileMajor::<R, Heads, Groups, Head>::new();
+        let mut rows = alloc::<TileMajor<R, Heads, Groups, Head>>();
         contramap::<_, { Transport::Tdma }, (), _>(
             context,
             (query.value().view(), rows.view_mut()),
         );
-        // SAFETY: a row's group tiles are item rows in turn, and the rows past `R` are never read.
         let rows: Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head> =
-            unsafe { rows.reshape() };
-        let mut attended = Rows::<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>::new();
+            view::relabel(rows);
+        let mut attended =
+            alloc::<Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>>();
         attention.items(
             &mut *context,
             (
@@ -314,8 +311,7 @@ impl<
                 &mut |_: &mut Device| {},
             ),
         );
-        // SAFETY: the same rows, the sinks after them as padding.
-        let attended: TileMajor<R, Heads, Groups, Head> = unsafe { attended.reshape() };
+        let attended: TileMajor<R, Heads, Groups, Head> = view::relabel(attended);
         query.with(contramap::<
             DmTensor<_, _, _, _, _>,
             { Transport::Tdma },
@@ -334,10 +330,8 @@ mod tests {
     use crate::functional::attention::{HISTORY_WAVES, Heads, Strategy, WAVES};
     use crate::modules::attention::dot_product::DotProduct;
     use crate::tensor::cache::{Block, Blocks};
-    use crate::tensor::live::Rows;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::F32;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::scalar::{F32, Index};
+    use crate::tensor::{live::Rows, live::tests::count};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use gqa::items::tests as items;

@@ -14,9 +14,7 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
-use crate::tensor::layout::Single;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{layout::Single, prelude::*, scalar::F32};
 
 /// Token lookup, causal decoder stack, final normalization, and vocabulary head.
 pub type Model =

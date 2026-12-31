@@ -7,12 +7,11 @@
 
 use crate::functional::linear::experts::Indices;
 use crate::primitives;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Along;
+use crate::primitives::tag::{self, Guard};
 use crate::primitives::{Map, Transport, contramap, map};
-use crate::tensor::Chip;
-use crate::tensor::layout::BroadcastClusters as Cluster;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, dm, layout::BroadcastClusters as Cluster, prelude::*, view};
 
 /// Each row's FP32 probabilities, paired with its selected experts, each in the first word of an
 /// eight-byte pair.
@@ -37,8 +36,7 @@ pub(crate) type OfSelection<K, Kept = m![1 # 2]> =
 const MASKED: i32 = -(1 << 30);
 
 /// The logit's tag of a negative value.
-const NEGATIVE: TagGuard =
-    TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+const NEGATIVE: Guard = Guard::set(0);
 
 /// Each row's `Selected` most likely experts and their probabilities.
 #[inline(always)]
@@ -47,7 +45,6 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
     logits: &HbmTensor<bf16, C, m![R, Experts]>,
     ranks: &HbmTensor<i32, C, m![Experts]>,
 ) -> (Indices<R, Selected, C>, Probabilities<R, Selected, C>) {
-    use BitReq::{Ignore, One, Zero};
     const {
         assert!(R::SIZE <= 256 && Experts::SIZE <= 512 && Experts::SIZE.is_multiple_of(8));
         assert!(0 < Selected::SIZE && Selected::SIZE <= Experts::SIZE);
@@ -64,10 +61,9 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
         OfExperts<Experts>,
         _,
     >(&mut *device, ranks.view());
-    // SAFETY: every slice holds all ranks, so each row's slice holds its own.
-    let ranks: VrfTensor<i32, C, Cluster, m![R # 256], m![Experts]> = unsafe { ranks.reshape() };
+    let ranks: VrfTensor<i32, C, Cluster, m![R # 256], m![Experts]> = view::relabel(ranks);
     // Flipping a negative logit's magnitude bits makes the signed key follow the float.
-    let zero = TagGuard::matches([Ignore, One, Ignore, Ignore]);
+    let zero = Guard::set(1);
     let keys = map(
         &mut *device,
         Map::<PerExpert<i32, R, Experts, C>, OfExperts<Experts>>::tagged(
@@ -75,8 +71,8 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
             |logit| {
                 logit
                     .bits()
-                    .xor(Branched::imm(NEGATIVE, 0x7fff_0000))
-                    .and(Branched::imm(zero, 0))
+                    .xor(tag::imm(NEGATIVE, 0x7fff_0000))
+                    .and(tag::imm(zero, 0))
                     .sar(7)
                     .plus(&ranks)
             },
@@ -86,23 +82,21 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
     type Choice<Selected> = m![Selected = 1 #{!} (Selected), 1 # 2];
     type Largest<R, Selected, C> = DmTensor<i32, C, Cluster, m![R # 256], Choice<Selected>>;
     type OverExperts<E, Kept = m![1 # 8]> = Along<E, OfExperts<E>, m![1], Kept>;
-    let mut chosen: PerSelection<i32, R, Selected, C> = DmTensor::new();
+    let mut chosen: PerSelection<i32, R, Selected, C> = dm();
     primitives::reduce(
         &mut *device,
         primitives::Reduce::<
             { ReduceOp::Max },
             Largest<R, Selected, C>,
             OverExperts<Experts, m![1 # 2]>,
-        >::words(|key| key.narrow(), |largest| largest.pad()),
+        >::words(|key| key.fours(), |largest| largest.pad()),
         (
             keys.view(),
-            chosen
-                .view_mut()
-                .tile::<m![Selected], 1, Choice<Selected>>(0),
+            view::tile::<m![Selected], 1, Choice<Selected>, _>(chosen.view_mut(), 0),
         ),
     );
     // Each selection is the largest key below the one before: keys at or above it are masked.
-    let selected = TagGuard::matches([Zero, Ignore, Ignore, Ignore]);
+    let selected = Guard::clear(0);
     #[unroll]
     for at in 0..Selected::SIZE - 1 {
         let previous = contramap::<
@@ -112,9 +106,10 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
             _,
         >(
             &mut *device,
-            chosen
-                .view()
-                .tile::<m![Selected], 1, m![Selected = 1 # (Selected), 1 # 2]>(at),
+            view::tile::<m![Selected], 1, m![Selected = 1 # (Selected), 1 # 2], _>(
+                chosen.view(),
+                at,
+            ),
         );
         let distance = map(
             &mut *device,
@@ -132,25 +127,23 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
             >::words(
                 |distance| {
                     distance
-                        .or(Branched::imm(selected, MASKED))
+                        .or(tag::imm(selected, MASKED))
                         .add(&previous)
-                        .narrow()
+                        .fours()
                 },
                 |largest| largest.pad(),
             )
             .tagged([Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False]),
             (
                 distance.view(),
-                chosen
-                    .view_mut()
-                    .tile::<m![Selected], 1, Choice<Selected>>(at + 1),
+                view::tile::<m![Selected], 1, Choice<Selected>, _>(chosen.view_mut(), at + 1),
             ),
         );
     }
     let maximum = primitives::reduce(
         &mut *device,
         primitives::Reduce::<{ ReduceOp::Max }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
-            |logit| logit.narrow(),
+            |logit| logit.fours(),
             |maximum| maximum.pad(),
         ),
         logits.view(),
@@ -163,7 +156,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
     let total = primitives::reduce(
         &mut *device,
         primitives::Reduce::<{ ReduceOp::Sum }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
-            |logit| logit.narrow().sub(&maximum).exp(),
+            |logit| logit.fours().sub(&maximum).exp(),
             |total| total.pad(),
         ),
         logits.view(),
@@ -187,7 +180,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
             [Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False],
             |key| {
                 key.and(-512)
-                    .xor(Branched::imm(NEGATIVE, 0x00ff_fe00))
+                    .xor(tag::imm(NEGATIVE, 0x00ff_fe00))
                     .shl1(7)
                     .floats()
                     .first()

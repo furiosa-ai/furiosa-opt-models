@@ -5,11 +5,8 @@ use crate::functional::convolution::image::Vector;
 use crate::functional::elementwise::cast::CastTo;
 use crate::functional::elementwise::{Rows, add, addcmul, cast, mul};
 use crate::functional::normalization::Spread;
-use crate::tensor::layout::Single;
-use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::{F32, Repeated};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::scalar::{F32, Float, Repeated};
+use crate::tensor::{layout::Single, live::Live, memory::Transfer, prelude::*};
 use std::marker::PhantomData;
 
 /// Elementwise sum of two tensors in the same layout.
@@ -36,9 +33,7 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, E: M + 'static>
     }
 }
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<&(Rows<D, S, Chips>, Rows<D, S, Chips>)> for Add
-{
+impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, Chips>)> for Add {
     type Output = Rows<D, S, Chips>;
 
     fn forward(
@@ -50,8 +45,8 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
     }
 }
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)> for Add
+impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+    for Add
 {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -210,15 +205,8 @@ impl<In: CastTo<Out>, Out: Scalar, Chips: M, K: M, S: M, E: M + 'static>
     }
 }
 
-impl<
-    'a,
-    In: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
-    X: M,
-    C: M,
-    S: M,
-    E: M + 'static,
-> Module<&'a DmTensor<In, X, C, S, E>> for Convert<Out>
+impl<'a, In: Float, Out: Float, X: M, C: M, S: M, E: M + 'static>
+    Module<&'a DmTensor<In, X, C, S, E>> for Convert<Out>
 {
     type Output = DmTensor<Out, X, C, S, E>;
 
@@ -256,9 +244,7 @@ pub struct RowScale;
 #[derive(DeviceSend, Transfer)]
 pub struct Scale<Factor = HbmTensor<f32, m![1], m![1]>>(pub Factor);
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for Scale
-{
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Scale {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -266,8 +252,8 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 's
     }
 }
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)> for Multiply
+impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+    for Multiply
 {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -300,8 +286,8 @@ impl<D: Scalar, Rows: AxisName, Width: AxisName, Chips: M + 'static>
     }
 }
 
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for Scale<HbmTensor<f32, Chips, m![1 # 8]>>
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
+    for Scale<HbmTensor<f32, Chips, m![1 # 8]>>
 {
     type Output = HbmTensor<D, Chips, S>;
 

@@ -5,8 +5,7 @@ use crate::functional::attention::table;
 use crate::functional::attention::table::{Access, Offsets};
 use crate::functional::embedding::embedding;
 use crate::functional::embedding::gather::{Prefix, Read, RowStorage};
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Transfer, prelude::*};
 
 /// Rows selected by index: rows of a row list, a dense tensor or key and value storage at aligned
 /// byte offsets, one lane group of at most eight rows a transfer, and the rows of a paged history.

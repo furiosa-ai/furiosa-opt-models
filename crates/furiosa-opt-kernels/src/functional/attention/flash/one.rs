@@ -1,10 +1,9 @@
 use super::super::single::{Channel, Head, Quad, Rows, Tokens, TokensView, Visible};
 use super::{Cluster, Duo, Keyed, OnlineSoftmax, Seen, Span, SpanStep};
-use crate::functional::attention::ScaledDotProductAttention;
-use crate::tensor::scalar::F32;
 
+use crate::functional::attention::ScaledDotProductAttention;
 use crate::primitives::{Transport, contramap};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{alloc, prelude::*, scalar::F32, view};
 
 /// Four heads by two query groups of 1,024 rows.
 type Groups = m![Quad, Rows / { GROUP }];
@@ -96,7 +95,7 @@ impl<Trips: AxisName, Chips: M, const SCALE: usize> ScaledDotProductAttention
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let ((query, key, value), visible, _) = self;
-        let mut output = Tokens::<Trips, Chips>::new();
+        let mut output = alloc::<Tokens<Trips, Chips>>();
         let seen = contramap::<
             DmTensor<bf16, Chips, m![2], m![4, 2, Span / 64], m![Span % 64]>,
             { Transport::Tdma },
@@ -104,7 +103,7 @@ impl<Trips: AxisName, Chips: M, const SCALE: usize> ScaledDotProductAttention
             _,
         >(device, visible);
         let sweep = Sweep {
-            seen: seen.relabel(),
+            seen: view::relabel(seen),
             scale: const { f32::from_bits(SCALE as u32) },
         };
         let queries = |device: &mut Device,
@@ -113,9 +112,10 @@ impl<Trips: AxisName, Chips: M, const SCALE: usize> ScaledDotProductAttention
          -> Query<Chips> {
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
-                tokens
-                    .clone()
-                    .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip),
+                view::tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head], _>(
+                    tokens.clone(),
+                    trip,
+                ),
             )
         };
         let tokens =
@@ -127,11 +127,17 @@ impl<Trips: AxisName, Chips: M, const SCALE: usize> ScaledDotProductAttention
                     _,
                 >(
                     device,
-                    rows.clone()
-                        .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip)
-                        .relabel::<Chips, m![Trips = 1 # Trips, Duo, Quad, Span, Head]>(),
+                    view::relabel::<
+                        HbmTensorView<_, Chips, m![Trips = 1 # Trips, Duo, Quad, Span, Head]>,
+                        _,
+                    >(view::tile::<
+                        m![Trips],
+                        1,
+                        m![Trips = 1 # Trips, Duo, Quad, Rows, Head],
+                        _,
+                    >(rows.clone(), trip)),
                 );
-                in_dm.relabel()
+                view::relabel(in_dm)
             };
         let stage = |device: &mut Device, trip: usize| -> InDm<Chips> {
             super::InDm {
@@ -161,9 +167,12 @@ impl<Trips: AxisName, Chips: M, const SCALE: usize> ScaledDotProductAttention
                     },
                 ),
                 |device: &mut Device, attended: &Attended<Chips>| {
-                    let heads = output.view_mut().tile::<m![Trips], 1, m![
-                        Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
-                    ]>(trip);
+                    let heads = view::tile::<
+                        m![Trips],
+                        1,
+                        m![ Trips = 1 #{!} Trips, Duo, Quad, Rows, Head ],
+                        _,
+                    >(output.view_mut(), trip);
                     contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
                 },
             );
@@ -177,9 +186,12 @@ impl<Trips: AxisName, Chips: M, const SCALE: usize> ScaledDotProductAttention
                 |_: &mut Device, (): (), _: &mut ChannelMajor<Chips>| {},
             ),
             |device: &mut Device, attended: &Attended<Chips>| {
-                let heads = output.view_mut().tile::<m![Trips], 1, m![
-                    Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
-                ]>(last);
+                let heads = view::tile::<
+                    m![Trips],
+                    1,
+                    m![ Trips = 1 #{!} Trips, Duo, Quad, Rows, Head ],
+                    _,
+                >(output.view_mut(), last);
                 contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
             },
         );

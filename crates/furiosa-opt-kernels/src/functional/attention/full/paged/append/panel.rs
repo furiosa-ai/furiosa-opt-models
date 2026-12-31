@@ -1,15 +1,14 @@
-use furiosa_opt_std::prelude;
-
 use super::*;
-use crate::primitives::contract::Nest;
-use crate::primitives::order::{Packets, Turned};
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::order::{Lanes as _, Packets, Turned};
 use crate::primitives::reduce::Along;
+use crate::primitives::tag::{self, Guard};
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, map, reduce, zip_with,
 };
+use crate::tensor::{alloc, dm, prelude, view};
 
-const ADMITTED: TagGuard =
-    TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+const ADMITTED: Guard = Guard::set(0);
 
 impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
     /// Softmax over one row of `K` F32 scores: the probabilities and the row's log-sum-exp.
@@ -28,8 +27,8 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
         DmTensor<bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, { Symbol<K> }]>,
         Local<KvHeads, Groups>,
     ) {
-        let mut probabilities = DmTensor::new();
-        let mut lse = Local::<KvHeads, Groups>::new();
+        let mut probabilities = dm();
+        let mut lse = alloc::<Local<KvHeads, Groups>>();
         let maximum = Queried::maximum::<K, _>(context, scores.clone());
         let exponent: DmTensor<
             f32,
@@ -41,10 +40,7 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
             context,
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, maximum| {
                 x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
-                    .narrow()
-                    .sub(Branched::rf(state::PRESENT, maximum))
-                    .exp()
-                    .widen()
+                    .fp(|x| x.sub(tag::reg(state::PRESENT, maximum)).exp())
             }),
             (scores.clone(), &maximum),
         );
@@ -58,7 +54,7 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
                     Packets<m![Row % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>,
                     m![Row % 8],
                 >,
-            >::on(|x| x.narrow(), |s| s.pad().max(1e-30f32)),
+            >::on(|x| x.fours(), |s| s.pad().max(1e-30f32)),
             exponent.view(),
         );
         Queried::lse(context, (total.view(), &maximum), lse.view_mut());
@@ -119,21 +115,26 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
                 Cmp::False,
                 Cmp::False,
             ]),
-            mask.tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Row % 8, { Symbol<K> }]>(t),
+            view::tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Row % 8, { Symbol<K> }], _>(
+                mask, t,
+            ),
         );
         zip_with(
             context,
             ZipWith::<DmTensor<f32, _, _, _, m![Row % 8, { Symbol<K> }]>>::eights(|x, visible| {
                 x.tagged(visible)
-                    .and(Branched::imm(state::PRESENT, 0.0f32))
-                    .plus(Branched::imm(state::PRESENT, f32::NEG_INFINITY))
+                    .and(tag::imm(state::PRESENT, 0.0f32))
+                    .plus(tag::imm(state::PRESENT, f32::NEG_INFINITY))
             }),
             (
-                scores.tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Row % 8, { Symbol<K> }]>(t),
+                view::tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Row % 8, { Symbol<K> }], _>(
+                    scores, t,
+                ),
                 &visible,
-                output
-                    .view_mut()
-                    .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Row % 8, { Symbol<K> }]>(t),
+                view::tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Row % 8, { Symbol<K> }], _>(
+                    output.view_mut(),
+                    t,
+                ),
             ),
         );
     }
@@ -154,7 +155,7 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
                     Packets<m![Row % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>,
                     m![Row % 8],
                 >,
-            >::on(|x| x.narrow(), |m| m.pad()),
+            >::on(|x| x.fours(), |m| m.pad()),
             scores,
         )
     }
@@ -183,12 +184,10 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
                     >,
                     m![Row % 8],
                 >,
-            >::on(|x| x.narrow(), |s| s.pad().max(1e-30f32)),
+            >::on(|x| x.fours(), |s| s.pad().max(1e-30f32)),
             (
                 exponent,
-                total
-                    .view_mut()
-                    .tile::<m![{ Symbol<T> }], 1, TileStatisticSlot<T>>(t),
+                view::tile::<m![{ Symbol<T> }], 1, TileStatisticSlot<T>, _>(total.view_mut(), t),
             ),
         );
     }
@@ -260,9 +259,9 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
             >::untagged(
                 |x| {
                     x.tagged(&visible)
-                        .and(Branched::imm(state::PRESENT, 0.0f32))
-                        .narrow()
-                        .add(Branched::imm(state::PRESENT, f32::NEG_INFINITY))
+                        .and(tag::imm(state::PRESENT, 0.0f32))
+                        .fours()
+                        .add(tag::imm(state::PRESENT, f32::NEG_INFINITY))
                 },
                 |m| m.pad(),
             ),
@@ -273,23 +272,39 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
             ZipWith::<DmTensor<bf16, _, _, _, m![Row % 8, { Symbol<K> }]>>::eights(
                 |x, (visible, top)| {
                     x.tagged(visible)
-                        .and(Branched::imm(state::PRESENT, 0.0f32))
-                        .narrow()
-                        .sub(Branched::imm(state::PRESENT, f32::INFINITY).rf(ADMITTED, top))
-                        .exp()
-                        .widen()
+                        .and(tag::imm(state::PRESENT, 0.0f32))
+                        .fp(|x| {
+                            x.sub(tag::imm(state::PRESENT, f32::INFINITY).rf(ADMITTED.into(), top))
+                                .exp()
+                        })
                 },
             ),
             (
                 Queried::prefix::<K, KEYS, _, _, _>(scores, t),
                 (&visible, &top),
-                // SAFETY: the first `K` keys of the row, within its `W`-key footprint.
-                unsafe {
-                    exponent
-                        .view_mut()
-                        .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Row % 8, { Symbol<W> }]>(t)
-                        .tile::<m![{ Symbol<W> }], KEYS, m![{ TileSlot<T> }, Row % 8, { Symbol<W> } = { KEYS } #{!} ({ Symbol<W> })]>(0).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ TileSlot<T> }, Row % 8, { Symbol<K> } #{!} ({ Symbol<W> })]>()
-                },
+                view::relabel::<
+                    DmTensorViewMut<
+                        _,
+                        Chip,
+                        Cluster<KvHeads>,
+                        Slice<KvHeads, Groups>,
+                        m![{ TileSlot<T> }, Row % 8, { Symbol<K> } #{!} ({ Symbol<W> })],
+                    >,
+                    _,
+                >(view::tile::<
+                    m![{ Symbol<W> }],
+                    KEYS,
+                    m![{ TileSlot<T> }, Row % 8, { Symbol<W> } = { KEYS } #{!} ({ Symbol<W> })],
+                    _,
+                >(
+                    view::tile::<
+                        m![{ Symbol<T> }],
+                        1,
+                        m![{ TileSlot<T> }, Row % 8, { Symbol<W> }],
+                        _,
+                    >(exponent.view_mut(), t),
+                    0,
+                )),
             ),
         );
         Queried::add_total::<K, _, _>(
@@ -301,9 +316,7 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
         Queried::lse(
             context,
             (
-                total
-                    .view()
-                    .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
+                view::tile::<m![{ Symbol<T> }], 1, TileStatistic<T>, _>(total.view(), t),
                 &top,
             ),
             lse,
@@ -331,13 +344,24 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
         m![{ TileOf<T> }, Row % 8, { Symbol<K> } # ({ Symbol<W> })],
     > {
         type Cells<T, W> = m![{ TileOf<T> }, Row % 8, { Symbol<W> }];
-        // SAFETY: the first K keys of the row keep their positions in its W-key footprint.
-        unsafe {
-            row.tile::<m![{ Symbol<T> }], 1, Cells<T, W>>(t)
-            .tile::<m![{ Symbol<W> }], KEYS,
-                m![{ TileOf<T> }, Row % 8, { Symbol<W> } = { KEYS } # ({ Symbol<W> })]>(0).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                m![{ TileOf<T> }, Row % 8, { Symbol<K> } # ({ Symbol<W> })]>()
-        }
+        view::relabel::<
+            DmTensorView<
+                _,
+                Chip,
+                Cluster<KvHeads>,
+                Slice<KvHeads, Groups>,
+                m![{ TileOf<T> }, Row % 8, { Symbol<K> } # ({ Symbol<W> })],
+            >,
+            _,
+        >(view::tile::<
+            m![{ Symbol<W> }],
+            KEYS,
+            m![{ TileOf<T> }, Row % 8, { Symbol<W> } = { KEYS } # ({ Symbol<W> })],
+            _,
+        >(
+            view::tile::<m![{ Symbol<T> }], 1, Cells<T, W>, _>(row, t),
+            0,
+        ))
     }
 
     /// Unnormalized softmax of tile `t`'s F32 scores against `top`, the row maximum or the running lse:
@@ -370,15 +394,17 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
         t: usize,
     ) {
         let (exponent, total) = output;
-        let slot = exponent
-            .view_mut()
-            .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Row % 8, { Symbol<K> }]>(t);
+        let slot = view::tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Row % 8, { Symbol<K> }], _>(
+            exponent.view_mut(),
+            t,
+        );
         Queried::exponents(context, input, slot, t);
         Queried::add_total::<K, _, _>(
             context,
-            exponent
-                .view()
-                .tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Row % 8, { Symbol<K> }]>(t),
+            view::tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Row % 8, { Symbol<K> }], _>(
+                exponent.view(),
+                t,
+            ),
             total,
             t,
         );
@@ -408,13 +434,10 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
             context,
             ZipWith::<DmTensor<bf16, _, _, _, m![Row % 8, { Symbol<K> }]>>::eights(|x, top| {
                 x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
-                    .narrow()
-                    .sub(Branched::rf(state::PRESENT, top))
-                    .exp()
-                    .widen()
+                    .fp(|x| x.sub(tag::reg(state::PRESENT, top)).exp())
             }),
             (
-                scores.tile::<m![{ Symbol<T> }], 1, Cells<T, K>>(t),
+                view::tile::<m![{ Symbol<T> }], 1, Cells<T, K>, _>(scores, t),
                 top,
                 exponent,
             ),
@@ -449,7 +472,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         probabilities: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, P>,
         value: &fresh::Values<KvHeads, Groups, Head>,
     ) -> Partial<KvHeads, Groups, Head> {
-        let mut output = Partial::<KvHeads, Groups, Head>::new();
+        let mut output = alloc::<Partial<KvHeads, Groups, Head>>();
         contract(
             context,
             Contract::<

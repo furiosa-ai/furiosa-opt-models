@@ -15,10 +15,10 @@
 
 use super::*;
 use crate::functional::attention::ScaledDotProductAttention;
-use crate::tensor::scalar::F32;
-use crate::tensor::scalar::Index;
+use crate::primitives::tag::Guard;
+use crate::tensor::scalar::{F32, Index};
+use crate::tensor::{Buffer, hbm, view, view::Alias};
 use core::marker::PhantomData;
-use furiosa_opt_std::runtime::HbmBuffer;
 pub use packing::{Packing, Tiling};
 pub(crate) use slots::Records;
 use std::io;
@@ -39,12 +39,9 @@ impl<const N: usize> AxisName for Waves<N> {
     const SIZE: usize = N;
 }
 
-const CLEARED: TagGuard =
-    TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
-const ADMITTED: TagGuard =
-    TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
-const SECOND_CLEARED: TagGuard =
-    TagGuard::matches([BitReq::Ignore, BitReq::Zero, BitReq::Ignore, BitReq::Ignore]);
+const CLEARED: Guard = Guard::clear(0);
+const ADMITTED: Guard = Guard::set(0);
+const SECOND_CLEARED: Guard = Guard::clear(1);
 /// Rows past the attended rows' last ones take no writes: both domains' sinks lie in them.
 pub(crate) const SINKS: usize = if packed::SINKS > wide::SINKS {
     packed::SINKS
@@ -118,7 +115,7 @@ impl<
 > Items<KvHeads, G, Head, Waves, Chips, Time, D>
 {
     /// The items whose arrays [`Packing::reads`] lists, as `next` names each in turn.
-    pub fn bind(mut next: impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
+    pub fn bind(mut next: impl FnMut() -> io::Result<Buffer>) -> io::Result<Self> {
         Ok(Self {
             rows: Arrays(&mut next).tensor()?,
             packed: packed::Packed::bind(&mut next)?,
@@ -282,15 +279,8 @@ impl<
             assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE * Head::SIZE);
             assert!(Groups::SIZE <= 4);
         }
-        // SAFETY: nothing writes the query.
-        let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
-            query
-                .view()
-                .relabel::<Chips, m![Rows, KvHeads, Groups, Head]>()
-                .alias()
-        };
-        let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> =
-            HbmTensor::new();
+        let q_heads = view::alias::<m![Rows, KvHeads, Groups, Head], _, _, _>(query);
+        let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> = hbm();
         let att: Scoring<KvHeads, Groups, Head> = Scoring {
             heads: PhantomData,
             scale: f32::from_bits(SCALE as u32),
@@ -304,13 +294,8 @@ impl<
                 &mut |_: &mut Device| {},
             ),
         );
-        // SAFETY: nothing writes the attended rows, of which those past `Rows` are the sinks.
-        unsafe {
-            out_reach
-                .view()
-                .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), { Queries }]>()
-                .alias()
-        }
+        // The rows past `Rows` are the sinks.
+        view::head::<m![Rows], m![{ Queries }], _, _, _>(out_reach)
     }
 }
 
@@ -319,31 +304,25 @@ struct Table<'a, Index: AxisName, Cells: M, Chips: M>(
     &'a HbmTensor<i32, Chips, m![Index, { Cells }]>,
 );
 
-impl<Index: AxisName, Cells: M, Chips: M> Table<'_, Index, Cells, Chips> {
+impl<'a, Index: AxisName, Cells: M + 'static, Chips: M> Table<'a, Index, Cells, Chips> {
     /// Row `at`.
     #[inline(always)]
-    fn row(&self, at: usize) -> HbmTensor<i32, Chips, Cells> {
-        // SAFETY: nothing writes the self once derived.
-        unsafe {
-            self.0
-                .view()
-                .tile::<m![Index], 1, m![Index = 1 # Index, { Cells }]>(at)
-                .alias()
-        }
+    fn row(&self, at: usize) -> Alias<'a, HbmTensor<i32, Chips, Cells>> {
+        view::alias_tile::<m![Index], 1, Cells, Cells, _, _, _>(self.0, at)
     }
 
     /// Rows `2 pair` and `2 pair + 1`.
     #[inline(always)]
-    fn pair(&self, pair: usize) -> HbmTensor<i32, Chips, m![Index % 2, { Cells }]> {
-        // SAFETY: nothing writes the self once derived.
-        unsafe {
-            self.0
-                .view()
-                .tile::<m![Index / 2], 1, m![Index / 2 = 1 # (Index / 2), Index % 2, { Cells }]>(
-                    pair,
-                )
-                .alias()
-        }
+    fn pair(&self, pair: usize) -> Alias<'a, HbmTensor<i32, Chips, m![Index % 2, { Cells }]>> {
+        view::alias_tile::<
+            m![Index / 2],
+            1,
+            m![Index % 2, { Cells }],
+            m![Index % 2, { Cells }],
+            _,
+            _,
+            _,
+        >(self.0, pair)
     }
 }
 
@@ -357,10 +336,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::functional::attention::{DECODES, HISTORY_WAVES, WAVES};
     use crate::tensor::cache::{Block, Blocks};
-    use crate::tensor::live::Rows;
-    use crate::tensor::live::tests::count;
-    use crate::tensor::scalar::Index;
+    use crate::tensor::{live::Rows, live::tests::count, scalar::Index};
     use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::HbmBuffer;
     use furiosa_opt_std::runtime::{HostBufferSlice, launch};
     use std::f32::consts::FRAC_1_SQRT_2;
     use std::vec::IntoIter;

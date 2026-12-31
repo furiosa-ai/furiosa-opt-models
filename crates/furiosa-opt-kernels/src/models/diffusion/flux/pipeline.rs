@@ -16,9 +16,7 @@ use crate::modules::activation::NewGelu;
 use crate::modules::diffusion::{self, Values, guidance};
 use crate::modules::elementwise::{Denormalize, Scale};
 use crate::modules::image::Unpatch;
-use crate::tensor::memory::Rows;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Rows, prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 /// CLIP pooled features, T5 token features and rotary phases condition a guided flow-matching

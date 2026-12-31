@@ -14,8 +14,7 @@ use crate::modules::shape::Split;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language};
 pub use crate::tensor::layout::Single;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 pub mod pipeline;
 

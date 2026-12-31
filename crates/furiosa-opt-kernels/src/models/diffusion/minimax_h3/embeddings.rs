@@ -15,9 +15,8 @@ use crate::models::diffusion::minimax_h3::split;
 use crate::models::diffusion::minimax_h3::split::{Sides, Stacked};
 use crate::modules::diffusion;
 use crate::modules::linear::Linear;
-use crate::tensor::Weight;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Weight, prelude::*};
 
 /// The transformer's input weights, with generic children so each tree can retain prepared host
 /// storage and lend the same HBM weights for execution. Children remain individually callable.

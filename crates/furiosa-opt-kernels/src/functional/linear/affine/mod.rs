@@ -4,10 +4,10 @@ use crate::functional::embedding::gather;
 use crate::functional::linear::{Linear, linear};
 use crate::functional::normalization;
 use crate::functional::normalization::{Cluster, FeatureSlices};
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::Readable, view};
 use std::marker::PhantomData;
 
 /// Relabel a feature axis as the projection's input coordinate.
@@ -62,7 +62,7 @@ pub struct Context<'a, D: Scalar, In: AxisName, Rows: AxisName> {
 }
 
 /// The live input rows of a context, into its output rows.
-impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Linear
+impl<X: Readable, In: AxisName, Rows: AxisName> Linear
     for (&mut Context<'_, X, In, Rows>, &Weights<In>, &Bias)
 {
     type Output = ();
@@ -77,7 +77,7 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Lin
 
 /// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
 /// is not empty, in FP32; columns past the weight rows are left as they were.
-impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Linear
+impl<X: Readable, In: AxisName, Rows: AxisName> Linear
     for (
         &HbmTensor<X, m![1], m![Rows, In]>,
         &Weights<In>,
@@ -100,9 +100,8 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Lin
         let store = |device: &mut Device,
                      sums: Sums<Rows>,
                      column: HbmTensorViewMut<'_, f32, m![1], Column<Rows>>| {
-            // SAFETY: every slice of both clusters holds the same sums; the transfer reads one.
             let sums: DmTensor<f32, m![1], m![1 # 2], m![1 # 256], m![Rows, 1 # 8]> =
-                unsafe { sums.reshape() };
+                view::relabel(sums);
             let padded =
                 contramap::<HbmTensor<f32, m![1], m![Rows, 1 # 4]>, { Transport::Tdma }, (), _>(
                     device, &sums,
@@ -134,15 +133,14 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Lin
                         { ReduceOp::Sum },
                         Sums<Rows>,
                         Along<In, Order<In, Rows>, m![Rows], m![1 # 8], true>,
-                    >::on(|x| x.narrow().mul(&weight), |sum| sum.pad()),
+                    >::on(|x| x.fours().mul(&weight), |sum| sum.pad()),
                     input.view(),
                 );
-                let column = output
-                    .view_mut()
-                    .tile::<m![Columns], 1, Column<Rows>>(index);
+                let column =
+                    view::tile::<m![Columns], 1, Column<Rows>, _>(output.view_mut(), index);
                 if index < bias.len() {
-                    // SAFETY: a bias row holds its value at element zero and zeros after it.
-                    let bias = unsafe { bias[index].view().reshape::<m![1], m![1 # 4]>() };
+                    let bias =
+                        view::relabel::<HbmTensorView<_, m![1], m![1 # 4]>, _>(bias[index].view());
                     let bias = contramap::<
                         DmTensor<f32, m![1], Cluster, m![256], m![1 # 4]>,
                         { Transport::Tdma },
@@ -189,7 +187,7 @@ mod tests {
     type Envelope = live::Rows<64>;
 
     /// A scalar of the head's features, which holds each fixture value exactly.
-    trait Exact: MaterializableScalar + FetchCast<f32> {
+    trait Exact: Readable {
         fn exact(value: f32) -> Self;
     }
 

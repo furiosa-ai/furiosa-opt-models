@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::convolution::Half;
 use crate::tensor::memory::{Ids, Rows};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::prelude::*;
 
 /// Spectrogram embedding, unmasked transformer layers, and final normalization.
 #[derive(DeviceSend)]

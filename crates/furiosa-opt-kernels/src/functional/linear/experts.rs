@@ -12,12 +12,12 @@ use crate::functional::linear::{Linear, linear};
 use crate::functional::normalization::{Chunk, FeatureSlices};
 use crate::functional::routing::{OfSelection, Probabilities};
 use crate::primitives;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::Down;
+use crate::primitives::tag::{self, Guard};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
-use crate::tensor::{Chip, live};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, alloc, dm, hbm, live, prelude::*, view};
 use std::marker::PhantomData;
 
 /// Each row's selected experts, best first, each in the first word of an eight-byte pair.
@@ -50,7 +50,6 @@ impl<R: AxisName, K: AxisName> Selections<R, K> {
         indices: &Indices<R, K, C>,
         first: &HbmTensor<i32, C, m![1 # 8]>,
     ) -> (Slots<i32, R, K, C>, Slots<i32, R, K, C>) {
-        use BitReq::{Ignore, Zero};
         type Each<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 2]>;
         /// One value a packet, so no count of rows or selections has to fill one.
         type Packets<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 8]>;
@@ -85,12 +84,7 @@ impl<R: AxisName, K: AxisName> Selections<R, K> {
                     Cmp::False,
                     Cmp::False,
                 ],
-                |x| {
-                    x.and(0).or(Branched::imm(
-                        TagGuard::matches([Zero, Zero, Ignore, Ignore]),
-                        -1,
-                    ))
-                },
+                |x| x.and(0).or(tag::imm(Guard::both_clear(0, 1), -1)),
             ),
             local.view(),
         );
@@ -128,48 +122,48 @@ impl<
         type Cs<W> = Symbol<Chunk<W>>;
         const { assert!(N > 0 && K::SIZE > 0) };
         let (index, mask) = Selections::locate::<N, _>(device, indices, first);
-        let mut output = Rows::<R, K, Out, C>::new();
-        let mut band: HbmTensor<bf16, C, m![Band, I]> = HbmTensor::new();
+        let mut output = alloc::<Rows<R, K, Out, C>>();
+        let mut band: HbmTensor<bf16, C, m![Band, I]> = hbm();
         for r in 0..R::SIZE {
             for k in 0..K::SIZE {
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
                         row(r, k),
-                        band.view_mut()
-                            .tile::<m![Band], 1, m![Band = 1 #{!} Band, I]>(0),
+                        view::tile::<m![Band], 1, m![Band = 1 #{!} Band, I], _>(band.view_mut(), 0),
                     ),
                 );
-                let mut at: HbmTensor<i32, C, m![1]> = HbmTensor::new();
+                let mut at: HbmTensor<i32, C, m![1]> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        index
-                            .view()
-                            .tile::<m![R], 1, m![R = 1 # R, K, 1 # 2]>(r)
-                            .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, 1 # 2]>(k),
+                        view::tile::<m![K], 1, m![R = 1 # R, K = 1 # K, 1 # 2], _>(
+                            view::tile::<m![R], 1, m![R = 1 # R, K, 1 # 2], _>(index.view(), r),
+                            k,
+                        ),
                         at.view_mut(),
                     ),
                 );
                 let expert =
                     contramap::<i32, { Transport::Tdma }, (), _>(device, at.view()) as usize;
-                let mut sums: HbmTensor<f32, C, m![Band, Out]> = HbmTensor::new();
+                let mut sums: HbmTensor<f32, C, m![Band, Out]> = hbm();
                 linear(&mut *device, (&band, &weights[expert], bias, &mut sums));
-                let mut first: HbmTensor<f32, C, m![Out]> = HbmTensor::new();
+                let mut first: HbmTensor<f32, C, m![Out]> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        sums.view().tile::<m![Band], 1, m![Band = 1 # Band, Out]>(0),
+                        view::tile::<m![Band], 1, m![Band = 1 # Band, Out], _>(sums.view(), 0),
                         first.view_mut(),
                     ),
                 );
-                let mut keep: HbmTensor<i32, C, m![1 # 2]> = HbmTensor::new();
+                let mut keep: HbmTensor<i32, C, m![1 # 2]> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        mask.view()
-                            .tile::<m![R], 1, m![R = 1 # R, K, 1 # 2]>(r)
-                            .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, 1 # 2]>(k),
+                        view::tile::<m![K], 1, m![R = 1 # R, K = 1 # K, 1 # 2], _>(
+                            view::tile::<m![R], 1, m![R = 1 # R, K, 1 # 2], _>(mask.view(), r),
+                            k,
+                        ),
                         keep.view_mut(),
                     ),
                 );
@@ -178,10 +172,9 @@ impl<
                     { Transport::Tdma },
                     (),
                     _,
-                >(device, keep.view().pad::<m![1 # 8]>());
-                // SAFETY: every slice holds the mask; only the slice label changes.
+                >(device, view::pad::<m![1 # 8], _>(keep.view()));
                 let keep: DmTensor<i32, C, Cluster, FeatureSlices<Out>, m![1 # 8]> =
-                    unsafe { keep.reshape() };
+                    view::relabel(keep);
                 let keep = contramap::<
                     VrfTensor<i32, _, _, _, m![1 # 8]>,
                     { Transport::Direct(Tu::Sub) },
@@ -210,9 +203,7 @@ impl<
                             .xor(i32::MIN)
                             .and(keep)
                             .floats()
-                            .narrow()
-                            .mul(-1_f32)
-                            .widen()
+                            .fp(|x| x.mul(-1_f32))
                     }),
                     (first.view(), &keep),
                 );
@@ -220,10 +211,13 @@ impl<
                     device,
                     (
                         rounded.view(),
-                        output
-                            .view_mut()
-                            .tile::<m![R], 1, m![R = 1 #{!} R, K, Out]>(r)
-                            .tile::<m![K], 1, m![R = 1 #{!} R, K = 1 #{!} K, Out]>(k),
+                        view::tile::<m![K], 1, m![R = 1 #{!} R, K = 1 #{!} K, Out], _>(
+                            view::tile::<m![R], 1, m![R = 1 #{!} R, K, Out], _>(
+                                output.view_mut(),
+                                r,
+                            ),
+                            k,
+                        ),
                     ),
                 );
             }
@@ -256,11 +250,9 @@ impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear
             (),
             _,
         >(device, probabilities);
-        // SAFETY: every slice holds every probability; only the slice label changes.
         let probabilities: DmTensor<f32, C, Cluster, FeatureSlices<W>, m![R, K, 1 # 2]> =
-            unsafe { probabilities.reshape() };
-        let mut sums: DmTensor<f32, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]> =
-            DmTensor::new();
+            view::relabel(probabilities);
+        let mut sums: DmTensor<f32, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]> = dm();
         // A group's probabilities take a 32-byte VRF packet each, so each group loads its own.
         for group in 0..<Layout<R>::Groups as M>::SIZE {
             let weight = contramap::<
@@ -270,9 +262,10 @@ impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear
                 _,
             >(
                 &mut *device,
-                probabilities
-                    .view()
-                    .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, 1 # 2]>>(group),
+                view::tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, 1 # 2]>, _>(
+                    probabilities.view(),
+                    group,
+                ),
             );
             type Order<R, K, W> = Packets<m![{ Lanes<R> }, K, W % ({ Cs<W> }) / 8], m![W % 8]>;
             type Place<R, W> = Layout<R>::GroupMut<m![W % ({ Cs<W> })]>;
@@ -282,14 +275,15 @@ impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear
                     { ReduceOp::Sum },
                     DmTensor<f32, C, Cluster, FeatureSlices<W>, Place<R, W>>,
                     Down<K, Order<R, K, W>, m![{ Lanes<R> }, W % ({ Cs<W> }) / 8], m![W % 8]>,
-                >::on(|x| x.narrow().mul(&weight), |sum| sum.widen()),
+                >::on(|x| x.fours().mul(&weight), |sum| sum.eights()),
                 (
-                    rows.view()
-                        .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, W % ({ Cs<W> })]>>(
-                            group,
-                        ),
-                    sums.view_mut()
-                        .tile::<Layout<R>::Groups, 1, Place<R, W>>(group),
+                    view::tile::<
+                        Layout<R>::Groups,
+                        1,
+                        Layout<R>::Elements<m![K, W % ({ Cs<W> })]>,
+                        _,
+                    >(rows.view(), group),
+                    view::tile::<Layout<R>::Groups, 1, Place<R, W>, _>(sums.view_mut(), group),
                 ),
             );
         }
@@ -314,12 +308,9 @@ impl<R: AxisName, K: AxisName, W: AxisName, const N: usize> AllReduce
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         type Flat<R, K> = Symbol<Selections<R, K>>;
-        // SAFETY: the rows' selections in order; every cell keeps its address.
-        let flat: HbmTensor<bf16, ChipMap<N>, m![{ Flat<R, K> }, W]> =
-            unsafe { self.view().alias() };
-        let flat = all_reduce(device, flat);
-        // SAFETY: as above, back to the rows' selections.
-        unsafe { flat.reshape() }
+        let flat = view::alias::<m![{ Flat<R, K> }, W], _, _, _>(self);
+        let flat = all_reduce(device, &*flat);
+        view::relabel(flat)
     }
 }
 

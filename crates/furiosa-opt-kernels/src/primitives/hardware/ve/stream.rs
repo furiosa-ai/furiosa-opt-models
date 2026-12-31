@@ -56,64 +56,28 @@ pub(crate) type Four<
     const ORDER: VeOrder = { IntraFirst },
 > = Stream<'l, T, Stage, X, C, S, Time, Lane, D, Stashed, Standalone, ORDER, { Way4 }>;
 
-/// Eight lanes in the middle of a stage function whose FP32 arithmetic takes them four at a time.
+/// Packets of eight lanes, of one stream or two, or their halves one after the other: FP32 arithmetic
+/// and a reduction take four lanes at a time.
 ///
 /// `|x| x.abs().fp(|x| x.div(LARGEST)).max(FLOOR)`
-pub(crate) trait Lanes<
-    'l,
-    const T: Tu,
-    D: VeScalar,
-    X: M,
-    C: M,
-    S: M,
-    Time: M,
-    Packet: M,
-    Stashed: StashState,
-    Context: VeTensorContext,
-    const ORDER: VeOrder,
->: Sized
-{
-    /// `f` of each packet's halves, one after the other, joined again.
-    fn fp<F, Stage, After>(
-        self,
-        f: F,
-    ) -> Stream<'l, T, Widen, X, C, S, Time, Packet, D, After, Context, ORDER, { Way8 }>
-    where
-        F: FnOnce(
-            Stream<
-                'l,
-                T,
-                Narrow,
-                X,
-                C,
-                S,
-                m![{ Time }, { Packet } / 4],
-                m![{ Packet } % 4],
-                D,
-                Stashed,
-                Context,
-                ORDER,
-            >,
-        ) -> Stream<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Time }, { Packet } / 4],
-            m![{ Packet } % 4],
-            D,
-            After,
-            Context,
-            ORDER,
-        >,
-        Stage: stage::Stage + CanTransitionTo<Widen>,
-        After: StashState;
+pub(crate) trait Lanes: Sized {
+    type Fours;
+    type Eights;
+
+    /// Each packet's halves, one after the other, as a reduction combines them.
+    fn fours(self) -> Self::Fours;
+
+    /// Each packet's halves joined: undoes [`Lanes::fours`].
+    fn eights(self) -> Self::Eights;
+
+    /// `f` of each packet's halves, joined again.
+    #[inline(always)]
+    fn fp<F: FnOnce(Self::Fours) -> R, R: Lanes>(self, f: F) -> R::Eights {
+        f(self.fours()).eights()
+    }
 }
 
-impl<'l, const T: Tu, From, D, X, C, S, Time, Packet, Stashed, Context, const ORDER: VeOrder>
-    Lanes<'l, T, D, X, C, S, Time, Packet, Stashed, Context, ORDER>
+impl<'l, const T: Tu, From, D, X, C, S, Time, Packet, Stashed, Context, const ORDER: VeOrder> Lanes
     for Stream<'l, T, From, X, C, S, Time, Packet, D, Stashed, Context, ORDER, { Way8 }>
 where
     From: stage::Stage + CanTransitionTo<Narrow>,
@@ -126,46 +90,118 @@ where
     Stashed: StashState,
     Context: VeTensorContext,
 {
+    type Fours = Stream<
+        'l,
+        T,
+        Narrow,
+        X,
+        C,
+        S,
+        m![{ Time }, { Packet } / 4],
+        m![{ Packet } % 4],
+        D,
+        Stashed,
+        Context,
+        ORDER,
+    >;
+    type Eights = Self;
+
     #[inline(always)]
-    fn fp<F, Stage, After>(
-        self,
-        f: F,
-    ) -> Stream<'l, T, Widen, X, C, S, Time, Packet, D, After, Context, ORDER, { Way8 }>
-    where
-        F: FnOnce(
-            Stream<
-                'l,
-                T,
-                Narrow,
-                X,
-                C,
-                S,
-                m![{ Time }, { Packet } / 4],
-                m![{ Packet } % 4],
-                D,
-                Stashed,
-                Context,
-                ORDER,
-            >,
-        ) -> Stream<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Time }, { Packet } / 4],
-            m![{ Packet } % 4],
-            D,
-            After,
-            Context,
-            ORDER,
-        >,
-        Stage: stage::Stage + CanTransitionTo<Widen>,
-        After: StashState,
-    {
-        f(self.vector_narrow_split()).vector_widen_concat()
+    fn fours(self) -> Self::Fours {
+        self.vector_narrow_split()
     }
+
+    #[inline(always)]
+    fn eights(self) -> Self {
+        self
+    }
+}
+
+impl<'l, const T: Tu, D, From, X, C, S, Time, Packet> Lanes
+    for VectorTensorPair<'l, T, D, From, X, C, S, Time, Packet, { Way8 }>
+where
+    From: stage::Stage + CanTransitionTo<Narrow>,
+    D: VeScalar,
+    X: M,
+    C: M,
+    S: M,
+    Time: M,
+    Packet: M,
+{
+    type Fours = VectorTensorPair<
+        'l,
+        T,
+        D,
+        Narrow,
+        X,
+        C,
+        S,
+        m![{ Time }, { Packet } / 4],
+        m![{ Packet } % 4],
+        { Way4 },
+    >;
+    type Eights = Self;
+
+    #[inline(always)]
+    fn fours(self) -> Self::Fours {
+        self.vector_narrow_split()
+    }
+
+    #[inline(always)]
+    fn eights(self) -> Self {
+        self
+    }
+}
+
+impl<'l, const T: Tu, From, D, X, C, S, Time, Packet, Stashed, Context, const ORDER: VeOrder> Lanes
+    for Stream<
+        'l,
+        T,
+        From,
+        X,
+        C,
+        S,
+        m![{ Time }, { Packet } / 4],
+        m![{ Packet } % 4],
+        D,
+        Stashed,
+        Context,
+        ORDER,
+    >
+where
+    From: stage::Stage + CanTransitionTo<Widen>,
+    D: VeScalar,
+    X: M,
+    C: M,
+    S: M,
+    Time: M,
+    Packet: M,
+    Stashed: StashState,
+    Context: VeTensorContext,
+{
+    type Fours = Self;
+    type Eights = Stream<'l, T, Widen, X, C, S, Time, Packet, D, Stashed, Context, ORDER, { Way8 }>;
+
+    #[inline(always)]
+    fn fours(self) -> Self {
+        self
+    }
+
+    #[inline(always)]
+    fn eights(self) -> Self::Eights {
+        self.vector_widen_concat()
+    }
+}
+
+/// What FP32 arithmetic on a stream of `Shape` takes beside it: a constant, or registers.
+pub(crate) trait Argument<Shape: M>:
+    IntoBranchedOperand<f32, Shape> + StashTransition<Fresh, f32, { Way4 }, Next = Fresh> + Copy
+{
+}
+
+impl<Shape: M, T> Argument<Shape> for T where
+    T: IntoBranchedOperand<f32, Shape> + StashTransition<Fresh, f32, { Way4 }, Next = Fresh> + Copy
+{
 }
 
 /// The cosine of the first stream of `pair`, with the second as it is.

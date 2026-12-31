@@ -1,7 +1,7 @@
 //! Tensors under other axes: reshaped, split into columns, or renamed where they hold copies.
 
 use crate::primitives::{Transport, contramap};
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{hbm, prelude::*, view};
 use std::marker::PhantomData;
 
 pub mod packed;
@@ -62,7 +62,7 @@ where
     #[inline(always)]
     fn execute(self, _: &mut Device) -> DmTensor<D, DX, DC, DS, DE> {
         let input = self;
-        input.relabel()
+        view::relabel(input)
     }
 }
 
@@ -73,7 +73,7 @@ impl<D: Scalar, Chips: M, Input: M, Output: M> Reshape<HbmTensor<D, Chips, Outpu
     #[inline(always)]
     fn execute(self, _: &mut Device) -> HbmTensor<D, Chips, Output> {
         let input = self;
-        input.relabel()
+        view::relabel(input)
     }
 }
 
@@ -84,10 +84,13 @@ impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Reshape<HbmTensor<D,
     #[inline(always)]
     fn execute(self, device: &mut Device) -> HbmTensor<D, Chip, Output> {
         let input = self;
-        let mut output = HbmTensor::new();
+        let mut output = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
-            (input.view().relabel::<Chip, Output>(), output.view_mut()),
+            (
+                view::relabel::<HbmTensorView<_, Chip, Output>, _>(input.view()),
+                output.view_mut(),
+            ),
         );
         output
     }

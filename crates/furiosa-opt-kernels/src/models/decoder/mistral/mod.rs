@@ -14,8 +14,7 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::F32};
 
 mod schedule;
 
@@ -156,11 +155,10 @@ pub mod nemo {
     use crate::modules::language::{Argmax, Greedy};
     use crate::modules::linear::Linear;
     use crate::modules::normalization::RmsNorm;
-    use crate::tensor::Parameter;
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
     use crate::tensor::scalar::{F32, Index};
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::{Parameter, prelude::*};
 
     axes![MaxRows = 2048, Wide = 256, QkvHeads = 24, AttnWindows = 16];
 

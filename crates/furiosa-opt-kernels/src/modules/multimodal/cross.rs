@@ -1,7 +1,7 @@
 //! Encoder-decoder memory: cross layers write the encoded source once and read it on later calls.
 
 use crate::Module;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// Encodes a source and runs the decoder while populating caller-owned encoder memory.
 #[derive(Clone, DeviceSend)]

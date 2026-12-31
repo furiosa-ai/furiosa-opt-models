@@ -1,12 +1,10 @@
 //! Rotary embedding of projected heads in the slices that projected them, eight rows a slice.
 
-use furiosa_opt_std::prelude::*;
-
 use super::{Rotate, Rotation};
-use crate::primitives::order::Interleaved;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Interleaved, Packets};
 use crate::primitives::zip_with::{Interleave, Unzip};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
+use crate::tensor::{dm, prelude::*, view};
 
 axes![Half = 2, Turned = 2];
 
@@ -37,17 +35,25 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
                 "a turned head is two halves of 64 channels"
             )
         };
-        let mut out: DmTensor<bf16, Chips, C, S, m![T % 8, { H }, Turned, Head % 64]> =
-            DmTensor::new();
+        let mut out: DmTensor<bf16, Chips, C, S, m![T % 8, { H }, Turned, Head % 64]> = dm();
         let operand = |device: &mut Device,
                        turns: &Turns<Chips, C, S, Symbol<F>, T, Head>,
                        part: usize|
          -> VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]> {
-            let turns = turns
-        .view()
-        .relabel::<Chips, C, S, m![F, T % 8, Turned, Head % 64]>()
-        .tile::<m![F], 1, m![F = 1 # F, T % 8, Turned, Head % 64]>(tile)
-        .tile::<m![T % 8 / 4], 1, m![F = 1 # F, T % 8 / 4 = 1 # 2, T % 4, Turned, Head % 64]>(part);
+            let turns = view::tile::<
+                m![T % 8 / 4],
+                1,
+                m![F = 1 # F, T % 8 / 4 = 1 # 2, T % 4, Turned, Head % 64],
+                _,
+            >(
+                view::tile::<m![F], 1, m![F = 1 # F, T % 8, Turned, Head % 64], _>(
+                    view::relabel::<DmTensorView<_, Chips, C, S, m![F, T % 8, Turned, Head % 64]>, _>(
+                        turns.view(),
+                    ),
+                    tile,
+                ),
+                part,
+            );
             type Order<T, Head> = Packets<
                 m![T % 4, Turned, Head % 64 / 8],
                 m![Head % 8],
@@ -66,12 +72,17 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
         for part in 0..2 {
             let low = operand(device, low, part);
             let high = operand(device, high, part);
-            let rows = x
-                .view()
-                .relabel::<Chips, C, S, m![T % 8, { H }, Half, Head % 64]>()
-                .tile::<m![T % 8 / 4], 1, m![T % 8 / 4 = 1 # 2, T % 4, { H }, Half, Head % 64]>(
-                    part,
-                );
+            let rows = view::tile::<
+                m![T % 8 / 4],
+                1,
+                m![T % 8 / 4 = 1 # 2, T % 4, { H }, Half, Head % 64],
+                _,
+            >(
+                view::relabel::<DmTensorView<_, Chips, C, S, m![T % 8, { H }, Half, Head % 64]>, _>(
+                    x.view(),
+                ),
+                part,
+            );
             type Place<T, H, Head> = m![T % 8 / 4 = 1 #{!} 2, T % 4, { H }, Turned, Head % 64];
             zip_with(
                 &mut *device,
@@ -84,24 +95,15 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
                         Half,
                         Interleaved<Turned>,
                     >,
-                >::eights(|halves| {
-                    halves
-                        .narrow()
-                        .mul(&low, ())
-                        .mul1((), &high)
-                        .zip_add()
-                        .widen()
-                }),
+                >::on(|halves| halves.mul(&low, ()).mul1((), &high).zip_add()),
                 (
                     rows.clone(),
                     rows,
-                    out.view_mut()
-                        .tile::<m![T % 8 / 4], 1, Place<T, H, Head>>(part),
+                    view::tile::<m![T % 8 / 4], 1, Place<T, H, Head>, _>(out.view_mut(), part),
                 ),
             );
         }
-        // SAFETY: inverse of the naming above.
-        unsafe { out.reshape() }
+        view::relabel(out)
     }
 }
 
@@ -119,24 +121,24 @@ impl<Chips: M, C: M, S: M, R: AxisName, H: M, Head: AxisName> Rotate<Heads<Chips
                 "a turned head is two halves of 64 channels"
             )
         };
-        let mut factors: DmTensor<bf16, Chips, C, S, m![R % 8, Turned, Half, Head % 64]> =
-            DmTensor::new();
+        let mut factors: DmTensor<bf16, Chips, C, S, m![R % 8, Turned, Half, Head % 64]> = dm();
         let mut land = |device: &mut Device, rows: &HbmTensor<bf16, Chips, m![R, Head]>, half| {
-            let rows = rows.view().relabel::<Chips, m![R, Turned, Head % 64]>();
+            let rows =
+                view::relabel::<HbmTensorView<_, Chips, m![R, Turned, Head % 64]>, _>(rows.view());
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     rows,
-                    factors
-                        .view_mut()
-                        .tile::<m![Half], 1, m![R % 8, Turned, Half = 1 #{!} 2, Head % 64]>(half),
+                    view::tile::<m![Half], 1, m![R % 8, Turned, Half = 1 #{!} 2, Head % 64], _>(
+                        factors.view_mut(),
+                        half,
+                    ),
                 ),
             );
         };
         land(device, &rotation.low, 0);
         land(device, &rotation.high, 1);
-        let mut out: DmTensor<bf16, Chips, C, S, m![R % 8, { H }, Turned, Head % 64]> =
-            DmTensor::new();
+        let mut out: DmTensor<bf16, Chips, C, S, m![R % 8, { H }, Turned, Head % 64]> = dm();
         #[unroll]
         for part in 0..2 {
             type Order<Rows, Head> = Packets<
@@ -153,22 +155,30 @@ impl<Chips: M, C: M, S: M, R: AxisName, H: M, Head: AxisName> Rotate<Heads<Chips
                 _,
             >(
                 &mut *device,
-                factors.view().tile::<m![R % 8 / 4], 1, m![
-                    R % 8 / 4 = 1 # 2, R % 4, Turned, Half, Head % 64
-                ]>(part),
+                view::tile::<
+                    m![R % 8 / 4],
+                    1,
+                    m![ R % 8 / 4 = 1 # 2, R % 4, Turned, Half, Head % 64 ],
+                    _,
+                >(factors.view(), part),
             );
-            let rows = x
-                .view()
-                .relabel::<Chips, C, S, m![R % 8, { H }, Half, Head % 64]>()
-                .tile::<m![R % 8 / 4], 1, m![R % 8 / 4 = 1 # 2, R % 4, { H }, Half, Head % 64]>(
-                    part,
-                );
+            let rows = view::tile::<
+                m![R % 8 / 4],
+                1,
+                m![R % 8 / 4 = 1 # 2, R % 4, { H }, Half, Head % 64],
+                _,
+            >(
+                view::relabel::<DmTensorView<_, Chips, C, S, m![R % 8, { H }, Half, Head % 64]>, _>(
+                    x.view(),
+                ),
+                part,
+            );
             let products = map(
                 &mut *device,
                 Map::<
                     DmTensor<bf16, Chips, C, S, m![R % 4, { H }, Turned, Half, Head % 64]>,
                     Order<m![R % 4, { H }], Head>,
-                >::on(|x| x.narrow().mul(&factors).widen()),
+                >::fours(|x| x.mul(&factors)),
                 rows,
             );
             type Place<R, H, Head> = m![R % 8 / 4 = 1 #{!} 2, R % 4, { H }, Turned, Head % 64];
@@ -177,15 +187,13 @@ impl<Chips: M, C: M, S: M, R: AxisName, H: M, Head: AxisName> Rotate<Heads<Chips
                 ZipWith::<
                     DmTensor<bf16, Chips, C, S, Place<R, H, Head>>,
                     Unzip<Half, m![R % 4, { H }, Turned], m![Head % 64 / 16], 16>,
-                >::eights(|halves| halves.narrow().zip_add().widen()),
+                >::on(|halves| halves.zip_add()),
                 (
                     products.view(),
-                    out.view_mut()
-                        .tile::<m![R % 8 / 4], 1, Place<R, H, Head>>(part),
+                    view::tile::<m![R % 8 / 4], 1, Place<R, H, Head>, _>(out.view_mut(), part),
                 ),
             );
         }
-        // SAFETY: inverse of the naming above.
-        unsafe { out.reshape() }
+        view::relabel(out)
     }
 }

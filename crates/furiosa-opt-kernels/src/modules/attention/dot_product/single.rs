@@ -8,9 +8,8 @@ use crate::functional::attention::single::{
 };
 use crate::functional::rotary::rotate;
 use crate::modules::attention::dot_product::DotProduct;
-use crate::tensor::scalar::F32;
+use crate::tensor::{prelude::*, scalar::F32, view};
 use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 impl<Trips: AxisName, Heads: AxisName, Chips: M, const SCALE: usize>
     Module<(
@@ -74,19 +73,23 @@ impl<W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
             device,
             (
                 (
-                    query
-                        .view()
-                        .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
-                    key.view()
-                        .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
-                    value
-                        .view()
-                        .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
+                    view::relabel::<
+                        HbmTensorView<_, Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>,
+                        _,
+                    >(query.view()),
+                    view::relabel::<
+                        HbmTensorView<_, Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>,
+                        _,
+                    >(key.view()),
+                    view::relabel::<
+                        HbmTensorView<_, Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>,
+                        _,
+                    >(value.view()),
                 ),
                 visible,
             ),
         );
-        output.relabel()
+        view::relabel(output)
     }
 }
 

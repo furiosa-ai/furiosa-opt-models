@@ -10,9 +10,7 @@ use crate::functional::convolution::frames;
 use crate::functional::convolution::frames::{Extent, Frames, Pads, Stereo};
 use crate::primitives::contramap::{Columns, Fill};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::Chip;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, alloc, memory::Transfer, prelude::*};
 
 axes![Latent = 32, Halves = 2];
 
@@ -48,14 +46,14 @@ impl<'x, S: Extent, X: M> Module<&'x Channels<S, X>> for Lift {
                 &mut *device,
                 latent,
             );
-        let mut rows = Block::<S, X, m![{ frames::Row<S> }, Latent]>::new();
+        let mut rows = alloc::<Block<S, X, m![{ frames::Row<S> }, Latent]>>();
         contramap::<
             Block<S, X, m![{ frames::Row<S> }, Latent]>,
             { Transport::Te(Tu::Main) },
             Columns<f32, m![1], frames::Row<S>, m![Latent]>,
             _,
         >(&mut *device, (channels.view(), rows.view_mut()));
-        let mut lifted = Frames::<f32, Lifted, S, X>::new();
+        let mut lifted = alloc::<Frames<f32, Lifted, S, X>>();
         let mut ones = contramap::<
             DmTensor<f32, X, m![1 # 2], m![1 # 256], m![Stereo, Latent]>,
             { Transport::Direct(Tu::Sub) },
