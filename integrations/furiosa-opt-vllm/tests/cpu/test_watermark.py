@@ -4,17 +4,15 @@ and sampling masks."""
 import math
 from collections.abc import Sequence
 from dataclasses import replace
-from pathlib import Path
+from types import SimpleNamespace
 from typing import Final, Literal, Required, TypedDict
 
 import numpy as np
 import pytest
 import torch
-from test_sampling import admitted, scheduled
+from test_sampling import admitted, sampling_config, scheduled
 from vllm import SamplingParams
-from vllm.config import VllmConfig
 from vllm.config.model import LogprobsMode
-from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.watermarking import DualKeyGumbelWatermarker, create_watermarker
@@ -39,17 +37,9 @@ class Watermark(TypedDict, total=False):
 GUMBEL: Final = Watermark(key=7, context_width=WIDTH)
 
 
-def configured(
-    checkpoint: Path, watermark: Watermark, mode: LogprobsMode = "raw_logprobs"
-) -> VllmConfig:
-    """vLLM's configuration of the checkpoint in `checkpoint`, served with `watermark`."""
-    return EngineArgs(
-        model=str(checkpoint),
-        dtype="bfloat16",
-        skip_tokenizer_init=True,
-        logprobs_mode=mode,
-        watermark_config={**watermark},
-    ).create_engine_config()
+def configured(watermark: Watermark, mode: LogprobsMode = "raw_logprobs") -> SimpleNamespace:
+    """The vLLM sampler settings read by `Sampling.parse`, without a model-runner config."""
+    return sampling_config(logprobs_mode=mode, watermark=watermark)
 
 
 def scores(rows: int) -> torch.Tensor:
@@ -83,9 +73,9 @@ def unwatermarked(
     ],
     ids=["gumbel", "key-a", "key-b"],
 )
-def test_matches_watermark(watermark: Watermark, served: Path) -> None:
+def test_matches_watermark(watermark: Watermark) -> None:
     """Watermarked tokens match vLLM for temperature-scaled logits and padded output contexts."""
-    config = configured(served, watermark)
+    config = configured(watermark)
     temperatures = [0.3, 2.0, 0.8, 1.5] * 2
     generated = [[5, 9, 11], [], [4], [6, 2, 8], [1], [3, 3], [], [7, 0, 2, 5]]
     requests = [
@@ -110,7 +100,7 @@ def test_matches_watermark(watermark: Watermark, served: Path) -> None:
 
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize("mode", ["raw_logprobs", "processed_logprobs", "processed_logits"])
-def test_honors_optout(mode: LogprobsMode, served: Path) -> None:
+def test_honors_optout(mode: LogprobsMode) -> None:
     """Opted-out requests match unwatermarked vLLM tokens and scores in the chosen mode."""
 
     def requests() -> list[CachedRequestState]:
@@ -130,7 +120,7 @@ def test_honors_optout(mode: LogprobsMode, served: Path) -> None:
         ]
 
     logits = scores(2)
-    tokens, logprobs = drawn(Sampling.parse(configured(served, GUMBEL, mode)), requests(), logits)
+    tokens, logprobs = drawn(Sampling.parse(configured(GUMBEL, mode)), requests(), logits)
     expected, reference = unwatermarked(requests(), logits, mode)
     assert tokens == expected
     assert logprobs is not None and reference is not None
@@ -139,9 +129,9 @@ def test_honors_optout(mode: LogprobsMode, served: Path) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-def test_watermarks_eligible(served: Path) -> None:
+def test_watermarks_eligible() -> None:
     """Mixed batches watermark eligible rows while preserving greedy, opt-out and trace tokens."""
-    config = configured(served, GUMBEL)
+    config = configured(GUMBEL)
 
     def requests() -> list[CachedRequestState]:
         traced = SamplingParams(temperature=0.8, seed=5, logprobs=0, trace_decode_token_ids=[3, 30])
@@ -175,9 +165,9 @@ def test_watermarks_eligible(served: Path) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-def test_keeps_support(served: Path) -> None:
+def test_keeps_support() -> None:
     """Watermarking changes token selection without changing the processed sampling support."""
-    config = configured(served, GUMBEL, "processed_logprobs")
+    config = configured(GUMBEL, "processed_logprobs")
     requests = [
         admitted(
             f"r{index}",
@@ -211,10 +201,10 @@ def test_keeps_support(served: Path) -> None:
     ids=["none", "single_turn", "all"],
 )
 def test_skips_context(
-    scope: Literal["none", "single_turn", "all"], watermarked: list[bool], served: Path
+    scope: Literal["none", "single_turn", "all"], watermarked: list[bool]
 ) -> None:
     """Repeated or incomplete contexts fall back to vLLM sampling under the chosen dedup scope."""
-    config = configured(served, Watermark(key=7, context_width=WIDTH, deduplicate_contexts=scope))
+    config = configured(Watermark(key=7, context_width=WIDTH, deduplicate_contexts=scope))
 
     def requests() -> list[CachedRequestState]:
         return [
@@ -244,10 +234,10 @@ def test_skips_context(
 
 
 @pytest.mark.usefixtures("platform_env")
-def test_draws_keys(served: Path) -> None:
+def test_draws_keys() -> None:
     """Dual-key draws select both upstream watermark keys and repeat under the same seed."""
     watermark = Watermark(key=7, context_width=WIDTH, algorithm="dual_key_gumbel", alpha=0.5)
-    config = configured(served, watermark)
+    config = configured(watermark)
 
     def requests() -> list[CachedRequestState]:
         return [
