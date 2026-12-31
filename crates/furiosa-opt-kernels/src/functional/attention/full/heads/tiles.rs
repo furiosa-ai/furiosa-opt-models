@@ -414,10 +414,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M> RmsNorm
         Layout::<Count, Width, Head, Chips>::sweep(
             device,
             |device, rows, _, normalized| {
-                type Q<Width, Head> = m![
-                    { T<Width, Head> } % ({ D<Width, Head> }),
-                    Width / Head % ({ H<Width, Head> })
-                ];
+                type Q<Width, Head> = Columns<Width, Head>;
                 let mean: Statistic<Width, Head, Chips, Q<Width, Head>> = reduce(
                     device,
                     Reduce::<
@@ -469,10 +466,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
         Layout::<Count, Width, Head, Chips>::sweep(
             device,
             |device, rows, _, normalized| {
-                type Q<Width, Head> = m![
-                    { T<Width, Head> } % ({ D<Width, Head> }),
-                    Width / Head % ({ H<Width, Head> })
-                ];
+                type Q<Width, Head> = Columns<Width, Head>;
                 let mean: Statistic<Width, Head, Chips, Q<Width, Head>> = reduce(
                     device,
                     Reduce::<
