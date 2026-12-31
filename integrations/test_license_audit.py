@@ -225,9 +225,8 @@ def test_allowlisted_supervisor_license_ref_is_parsed_but_unknown_refs_fail(
 ) -> None:
     """Only a policy-allowed, source-reviewed custom LicenseRef parses as a known term."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from license_expression import ExpressionError
-
     import audit_python_license_metadata as metadata
+    from license_expression import ExpressionError
 
     license_ref = "LicenseRef-Supervisor-4.3.0"
     licensing = metadata.spdx_licensing({license_ref})

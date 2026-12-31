@@ -34,6 +34,7 @@ from audit_python_license_metadata import (
     verify_license_evidence,
     verify_release_wheel_claim,
 )
+
 NOTICE_FREE_LICENSES = frozenset({"0BSD", "CC0-1.0"})
 SOURCE_FILE_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".h", ".js", ".cjs", ".mjs", ".py", ".ts"})
 EMBEDDED_TOOL_SCOPE = {
