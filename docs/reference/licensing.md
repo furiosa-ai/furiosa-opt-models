@@ -27,11 +27,13 @@ component, and prepare all required notices and source materials. The CI report 
 the profiles it tested; it is not a customer notice bundle, release lockfile, or blanket clearance
 for a different build.
 
-For this repository's Apache-2.0 code, provide recipients a copy of [LICENSE](../../LICENSE),
-preserve relevant copyright, attribution, patent, and trademark notices, and include a readable
-copy of [NOTICE](../../NOTICE). Mark files you modified with prominent change notices. Keep each
-third-party license and notice with the component that requires it. Do not ship until the exact
-artifact has all required notices, source, and relinking materials.
+For this repository's Apache-2.0 code, provide recipients a copy of the
+[LICENSE](https://github.com/furiosa-ai/furiosa-opt-models/blob/main/LICENSE), preserve relevant
+copyright, attribution, patent, and trademark notices, and include a readable copy of the
+[NOTICE](https://github.com/furiosa-ai/furiosa-opt-models/blob/main/NOTICE). Mark files you modified
+with prominent change notices. Keep each third-party license and notice with the component that
+requires it. Do not ship until the exact artifact has all required notices, source, and relinking
+materials.
 
 ### Component obligations
 
