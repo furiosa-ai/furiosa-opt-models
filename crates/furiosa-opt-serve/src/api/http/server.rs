@@ -447,7 +447,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
-        let serving = engine.clone();
+        let serving = HttpServer::new(engine.clone(), HttpServerConfig::default());
         let signal = shutdown.clone().cancelled_owned();
         let server = tokio::spawn(async move { serving.serve_http(Some(listener), signal).await });
         let client = reqwest::Client::builder()

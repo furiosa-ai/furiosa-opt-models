@@ -241,5 +241,4 @@ mod tests {
         );
         assert!(parse_config("unknown_http_setting = 1").is_err());
     }
-
 }
