@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import tarfile
 import tomllib
@@ -108,6 +109,7 @@ def pypi_info(name: str, declarations: set[str]) -> tuple[str, dict | None, str 
         with urllib.request.urlopen(request, timeout=20) as response:
             project = json.load(response)
             info = project["info"]
+            info["_release_files"] = project.get("urls", [])
     except (
         urllib.error.HTTPError,
         urllib.error.URLError,
@@ -150,7 +152,9 @@ def pypi_info(name: str, declarations: set[str]) -> tuple[str, dict | None, str 
         )
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
-                info = json.load(response)["info"]
+                project = json.load(response)
+                info = project["info"]
+                info["_release_files"] = project.get("urls", [])
             version = selected
         except (
             urllib.error.HTTPError,
@@ -161,6 +165,31 @@ def pypi_info(name: str, declarations: set[str]) -> tuple[str, dict | None, str 
         ) as error:
             return selected, None, str(error)
     return version, info, None
+
+
+def license_metadata_context(info: dict | None) -> str:
+    """Expose PyPI license classifiers and exact compatible wheels as evidence, not approval."""
+    if not info:
+        return ""
+    details = []
+    classifiers = [value for value in info.get("classifiers", []) if value.startswith("License ::")]
+    if classifiers:
+        details.append(f"PyPI classifier declares {', '.join(classifiers)}")
+    if not info.get("project_urls"):
+        details.append("PyPI has no project URL")
+    machine = platform.machine().lower()
+    wheels = [
+        item
+        for item in info.get("_release_files", [])
+        if item.get("filename", "").endswith(".whl")
+        and (machine in item["filename"].lower() or "none-any" in item["filename"])
+    ]
+    if len(wheels) == 1 and wheels[0].get("digests", {}).get("sha256"):
+        wheel = wheels[0]
+        details.append(
+            f"compatible wheel `{wheel['filename']}` SHA-256 `{wheel['digests']['sha256']}`"
+        )
+    return "; ".join(details)
 
 
 def expression_is_allowed(expression, allowed: set[str]) -> bool:
@@ -174,6 +203,34 @@ def expression_is_allowed(expression, allowed: set[str]) -> bool:
         return str(expression) in allowed
     key = getattr(expression, "key", None)
     return key in allowed
+
+
+def distribution_obligation_status(expression: str | None) -> str:
+    """Describe distribution duties separately from license identification and clearance."""
+    if not expression:
+        return "License evidence unresolved"
+    parsed = get_spdx_licensing().parse(expression, validate=True)
+
+    def obligation(term) -> str:
+        operator = str(getattr(term, "operator", "")).strip()
+        if operator == "AND":
+            return "; ".join(dict.fromkeys(obligation(choice) for choice in term.args))
+        if operator == "OR":
+            choices = " OR ".join(f"({obligation(choice)})" for choice in term.args)
+            return f"meet obligations for the selected alternative: {choices}"
+
+        identifier = str(getattr(term, "key", None) or term).split(" WITH ", maxsplit=1)[0]
+        if identifier == "LicenseRef-Supervisor-4.3.0":
+            return "preserve BSD-derived notices and mark modified files"
+        if identifier == "MPL-2.0":
+            return "provide MPL-covered source"
+        if identifier.startswith("LGPL-"):
+            return "provide LGPL source and relinking materials"
+        if "GCC-exception-3.1" in expression and identifier == "GPL-3.0-or-later":
+            return "provide GCC runtime source and notices"
+        return "preserve applicable license notices"
+
+    return obligation(parsed)
 
 
 def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
@@ -199,6 +256,29 @@ def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
             raise ValueError(f"source artifact must use HTTPS for {key[0]}=={key[1]}")
         if "evidence-file" in item and "artifact-url" not in item:
             raise ValueError(f"archive file path requires artifact URL for {key[0]}=={key[1]}")
+        release_fields = {
+            "release-wheel-filename",
+            "release-wheel-sha256",
+            "release-license-classifier",
+        }
+        if release_fields.intersection(item) and not release_fields.issubset(item):
+            raise ValueError(f"release wheel evidence is incomplete for {key[0]}=={key[1]}")
+        if "release-wheel-sha256" in item and not re.fullmatch(
+            r"[0-9a-f]{64}", item["release-wheel-sha256"]
+        ):
+            raise ValueError(f"invalid release wheel SHA-256 for {key[0]}=={key[1]}")
+        for extra in item.get("additional_license_evidence", []):
+            required = {"name", "expression", "applies-to", "evidence-url", "evidence-sha256"}
+            if not required.issubset(extra):
+                raise ValueError(
+                    f"additional license evidence is incomplete for {key[0]}=={key[1]}"
+                )
+            if not extra["evidence-url"].startswith("https://"):
+                raise ValueError(
+                    f"additional license evidence must use HTTPS for {key[0]}=={key[1]}"
+                )
+            if not re.fullmatch(r"[0-9a-f]{64}", extra["evidence-sha256"]):
+                raise ValueError(f"invalid additional license SHA-256 for {key[0]}=={key[1]}")
         clarifications[key] = item
     return clarifications
 
@@ -271,6 +351,43 @@ def verify_license_evidence(clarification: dict[str, str]) -> None:
     verified_license_evidence(clarification)
 
 
+def verify_release_wheel_claim(clarification: dict[str, object], info: dict | None) -> None:
+    """Verify an exact PyPI wheel hash and its declared license classifier."""
+    filename = clarification.get("release-wheel-filename")
+    if not filename:
+        return
+    if not info:
+        raise ValueError("PyPI release metadata is unavailable")
+    matches = [
+        file
+        for file in info.get("_release_files", [])
+        if file.get("filename") == filename
+        and file.get("digests", {}).get("sha256") == clarification.get("release-wheel-sha256")
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"exact wheel record is absent or changed: {filename}")
+    classifier = clarification.get("release-license-classifier")
+    if classifier not in info.get("classifiers", []):
+        raise ValueError(f"expected PyPI license classifier is absent: {classifier}")
+
+
+def verified_additional_license_evidence(
+    clarification: dict[str, object], allowed: set[str]
+) -> list[tuple[dict, str, bytes]]:
+    """Verify exact extra component licenses and return their notice text."""
+    evidence = []
+    for item in clarification.get("additional_license_evidence", []):
+        try:
+            parsed = get_spdx_licensing().parse(item["expression"], validate=True)
+        except Exception as error:
+            raise ValueError(f"invalid additional SPDX expression: {error}") from error
+        if not expression_is_allowed(parsed, allowed):
+            raise ValueError(f"additional license is outside policy: {item['expression']}")
+        filename, content = verified_license_evidence(item)
+        evidence.append((item, filename, content))
+    return evidence
+
+
 def main() -> int:
     deny = tomllib.loads((ROOT / "deny.toml").read_text())
     allowed_python = set(deny["licenses"]["allow"])
@@ -296,27 +413,31 @@ def main() -> int:
             if clarification:
                 expression = clarification["expression"]
                 used_clarifications.add((name, version))
-                if (name, version) not in verified_clarifications:
-                    try:
+                try:
+                    if (name, version) not in verified_clarifications:
                         verify_license_evidence(clarification)
                         verified_clarifications.add((name, version))
-                    except (
-                        OSError,
-                        tarfile.TarError,
-                        urllib.error.URLError,
-                        TimeoutError,
-                        ValueError,
-                    ) as error:
-                        unresolved = True
-                        rows.append(
-                            (
-                                name,
-                                version,
-                                "Unresolved",
-                                f"source license evidence could not be verified: {error}",
-                            )
+                    verify_release_wheel_claim(clarification, info)
+                    additional_evidence = verified_additional_license_evidence(
+                        clarification, allowed_python
+                    )
+                except (
+                    OSError,
+                    tarfile.TarError,
+                    urllib.error.URLError,
+                    TimeoutError,
+                    ValueError,
+                ) as error:
+                    unresolved = True
+                    rows.append(
+                        (
+                            name,
+                            version,
+                            "Unresolved",
+                            f"source license evidence could not be verified: {error}",
                         )
-                        continue
+                    )
+                    continue
                 status_prefix = "Source-reviewed"
                 detail = (
                     f"{expression}; [license source]({clarification['evidence-url']}) "
@@ -326,12 +447,26 @@ def main() -> int:
                     detail += f"; source file `{clarification['evidence-file']}`"
                 if "artifact-sha256" in clarification:
                     detail += f"; source archive SHA-256 `{clarification['artifact-sha256']}`"
+                for evidence, _, _ in additional_evidence:
+                    detail += (
+                        f"; additional {evidence['expression']} evidence for "
+                        f"{evidence['applies-to']} from {evidence['evidence-url']} "
+                        f"(SHA-256 `{evidence['evidence-sha256']}`)"
+                    )
+                if clarification.get("source-provenance-note"):
+                    detail += f"; {clarification['source-provenance-note']}"
+                metadata_context = license_metadata_context(info)
+                if metadata_context:
+                    detail += f"; {metadata_context}"
             else:
                 unresolved = True
                 legacy = (info or {}).get("license")
                 detail = "PyPI has no SPDX License-Expression metadata"
                 if legacy:
                     detail += f" (legacy License field: {legacy.splitlines()[0].strip()[:80]})"
+                metadata_context = license_metadata_context(info)
+                if metadata_context:
+                    detail += f"; {metadata_context}"
                 rows.append((name, version, "Unresolved", detail))
                 continue
         else:

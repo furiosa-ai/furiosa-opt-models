@@ -70,6 +70,26 @@ def verify_artifacts(directory: Path, profile: str, expected_scope: str) -> None
         )
         if report_notices != manifest_notices:
             raise SystemExit("dependency report and notices archive file inventories differ")
+        report_evidence = Counter(
+            (
+                package["name"],
+                package["version"],
+                json.dumps(package.get("additional_license_evidence", []), sort_keys=True),
+                json.dumps(package.get("source_provenance"), sort_keys=True),
+            )
+            for package in report["packages"]
+        )
+        manifest_evidence = Counter(
+            (
+                package["name"],
+                package["version"],
+                json.dumps(package.get("additional_license_evidence", []), sort_keys=True),
+                json.dumps(package.get("source_provenance"), sort_keys=True),
+            )
+            for package in manifest["packages"]
+        )
+        if report_evidence != manifest_evidence:
+            raise SystemExit("dependency report and notices archive evidence differ")
 
         expected_members = {"manifest.json"}
         for package in manifest["packages"]:

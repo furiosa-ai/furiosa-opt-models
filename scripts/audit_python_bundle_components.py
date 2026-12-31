@@ -116,7 +116,7 @@ def _component(
         "source_material_status": (
             "Unknown"
             if not expression
-            else "Required; not included in audit artifacts"
+            else "Required for on-prem distribution; not evaluated by this CI report"
             if any(term in expression for term in ("LGPL-", "GCC-exception-3.1", "MPL-2.0"))
             else "Not required by detected license"
         ),

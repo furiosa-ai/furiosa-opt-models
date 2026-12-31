@@ -21,13 +21,17 @@ from audit_embedded_npm import audit_npm_payload
 from audit_python_bundle_components import audit_bundled_components
 from audit_python_license_metadata import (
     ROOT,
+    distribution_obligation_status,
     expression_is_allowed,
+    license_metadata_context,
     load_clarifications,
     normalized,
     project_manifests,
     pypi_info,
+    verified_additional_license_evidence,
     verified_license_evidence,
     verify_license_evidence,
+    verify_release_wheel_claim,
 )
 from license_expression import get_spdx_licensing
 
@@ -72,19 +76,23 @@ def audit_distribution(
     version = distribution.version
     key = normalized(name), version
     expression = distribution.metadata.get("License-Expression")
+    info = None
+    error = None
     clarification = clarifications.get(key)
     source_reviewed = False
     legacy_expression = False
     legacy_source = None
 
-    if not expression:
+    if not expression or (clarification and clarification.get("release-wheel-filename")):
         _, info, error = pypi_info(key[0], {f"{name} [installed environment]: =={version}"})
-        if info:
+        if not expression and info:
             expression = info.get("license_expression")
 
     if clarification:
         try:
             verify_license_evidence(clarification)
+            verify_release_wheel_claim(clarification, info)
+            additional_evidence = verified_additional_license_evidence(clarification, allowed)
         except (OSError, tarfile.TarError, ValueError) as failure:
             return name, version, "Unresolved", f"license evidence failed: {failure}"
         if expression and expression != clarification["expression"]:
@@ -117,6 +125,11 @@ def audit_distribution(
                 if error
                 else "installed package and exact PyPI release have no SPDX License-Expression"
             )
+            metadata_context = license_metadata_context(info)
+            if metadata_context:
+                detail += f"; {metadata_context}"
+            if not any(is_license_material_name(path.name) for path in distribution.files or ()):
+                detail += "; installed wheel has no discoverable LICENSE/NOTICE file"
             return name, version, "Unresolved", detail
 
     try:
@@ -133,6 +146,16 @@ def audit_distribution(
         detail += (
             f"; source {clarification['evidence-url']} (SHA-256 {clarification['evidence-sha256']})"
         )
+        for evidence, _, _ in additional_evidence:
+            detail += (
+                f"; additional {evidence['expression']} evidence for {evidence['applies-to']} "
+                f"from {evidence['evidence-url']} (SHA-256 {evidence['evidence-sha256']})"
+            )
+        if clarification.get("source-provenance-note"):
+            detail += f"; {clarification['source-provenance-note']}"
+        metadata_context = license_metadata_context(info)
+        if metadata_context:
+            detail += f"; {metadata_context}"
     return name, version, status, detail
 
 
@@ -302,10 +325,14 @@ def write_license_artifacts(
                     "name": package["name"],
                     "version": package["version"],
                     "license_expression": package["license_expression"],
+                    "distribution_obligation_status": package["distribution_obligation_status"],
                     "license_files": files,
                     "source_reviewed_license_evidence": package.get(
                         "source_reviewed_license_evidence"
                     ),
+                    "additional_license_evidence": package.get("additional_license_evidence", []),
+                    "source_provenance": package.get("source_provenance"),
+                    "source_provenance_note": package.get("source_provenance_note"),
                 }
             )
         for component in embedded_components:
@@ -434,6 +461,10 @@ def main() -> int:
         installed_distributions, allowed, licensing, archive_path
     )
     embedded_components.extend(bundled_components)
+    for component in embedded_components:
+        component["distribution_obligation_status"] = distribution_obligation_status(
+            component.get("license_expression")
+        )
     rows.extend(npm_errors)
     rows.extend(bundled_errors)
     for package in installed_distributions:
@@ -462,6 +493,7 @@ def main() -> int:
     license_result_by_key = dict(result_by_key)
     source_material_clarifications = set()
     source_material_evidence = {}
+    additional_source_material_evidence = {}
     for distribution in installed_distributions:
         declared = distribution.metadata.get_all("License-File") or []
         name = distribution.metadata.get("Name") or "unknown"
@@ -485,6 +517,7 @@ def main() -> int:
         ):
             try:
                 filename, license_text = verified_license_evidence(clarification)
+                additional_evidence = verified_additional_license_evidence(clarification, allowed)
             except (OSError, tarfile.TarError, ValueError) as failure:
                 rows.append(
                     (
@@ -497,12 +530,27 @@ def main() -> int:
             else:
                 source_path = f"source-reviewed/{filename}"
                 material = [(source_path, license_text)]
+                additional_rows = []
+                for evidence, extra_filename, extra_text in additional_evidence:
+                    extra_path = f"source-reviewed/{normalized(evidence['name'])}/{extra_filename}"
+                    material.append((extra_path, extra_text))
+                    additional_rows.append(
+                        {
+                            "name": evidence["name"],
+                            "expression": evidence["expression"],
+                            "applies_to": evidence["applies-to"],
+                            "evidence_url": evidence["evidence-url"],
+                            "evidence_sha256": evidence["evidence-sha256"],
+                            "bundle_path": archive_path(name, version, extra_path),
+                        }
+                    )
                 material_by_distribution[id(distribution)] = material
                 source_material_clarifications.add(key)
                 source_material_evidence[key] = {
                     "url": clarification["evidence-url"],
                     "sha256": clarification["evidence-sha256"],
                 }
+                additional_source_material_evidence[key] = additional_rows
         else:
             material_by_distribution[id(distribution)] = material
         if metadata_declared:
@@ -594,17 +642,26 @@ def main() -> int:
         declared = distribution.metadata.get_all("License-File") or []
         material = material_by_distribution.get(id(distribution), [])
         source_evidence = source_material_evidence.get((key, version))
+        additional_evidence = additional_source_material_evidence.get((key, version), [])
         if source_evidence and source_evidence["url"] not in detail:
             detail += (
                 f"; retained license text from {source_evidence['url']} "
                 f"(SHA-256 {source_evidence['sha256']})"
             )
+        obligation_status = distribution_obligation_status(expression)
+        if additional_evidence:
+            obligation_status += "; " + "; ".join(
+                f"preserve {item['expression']} notices for {item['applies_to']}"
+                for item in additional_evidence
+            )
+        clarification = clarifications.get((key, version))
         package_rows.append(
             {
                 "name": name,
                 "version": version,
                 "license_expression": expression,
                 "license_status": status,
+                "distribution_obligation_status": obligation_status,
                 "audit_detail": detail,
                 "first_party": key in internal_projects,
                 "license_file_metadata": declared,
@@ -616,6 +673,18 @@ def main() -> int:
                     else "discovered"
                 ),
                 "source_reviewed_license_evidence": source_evidence,
+                "additional_license_evidence": additional_evidence,
+                "source_provenance": (
+                    {
+                        "status": "Incomplete",
+                        "note": clarification["source-provenance-note"],
+                    }
+                    if clarification and clarification.get("source-provenance-note")
+                    else None
+                ),
+                "source_provenance_note": (
+                    clarification.get("source-provenance-note") if clarification else None
+                ),
                 "_license_material": material,
             }
         )
@@ -643,10 +712,12 @@ def main() -> int:
         f"# Python dependency closure: {arguments.label}",
         "",
         f"Audit scope: `{arguments.scope}`. {scope_note}",
+        "On-prem release clearance: `Not evaluated`; this is not the customer release bundle.",
         "",
         "This report scans every installed distribution in the exact isolated environment.",
         "License expressions come from installed/PyPI metadata or exact source-reviewed"
-        " clarifications.",
+        " clarifications. Accepted expressions identify terms; they do not clear an on-prem "
+        "release.",
         (
             "Unknown, invalid, stale, or disallowed expressions fail CI."
             if arguments.scope == "product"
@@ -661,12 +732,20 @@ def main() -> int:
         f"Verified {checked_notice_files}/{notice_files} upstream-declared license files; "
         f"{len(without_license_metadata)} distributions declare no License-File metadata.",
         "",
-        "| Package | Installed version | Result | SPDX expression or reason |",
-        "|---|---:|---|---|",
+        "| Package | Installed version | Result | SPDX expression or reason | "
+        "Distribution obligations |",
+        "|---|---:|---|---|---|",
     ]
+    distribution_obligations = {
+        (normalized(package["name"]), package["version"]): package["distribution_obligation_status"]
+        for package in package_rows
+    }
     for name, version, status, detail in rows:
         detail = re.sub(r"\s+", " ", detail).replace("|", "\\|")
-        lines.append(f"| `{name}` | `{version}` | **{status}** | {detail} |")
+        obligations = distribution_obligations.get(
+            (normalized(name), version), "Evidence or policy review required"
+        )
+        lines.append(f"| `{name}` | `{version}` | **{status}** | {detail} | {obligations} |")
     npm_components = [item for item in embedded_components if item.get("kind") == "npm"]
     if npm_components:
         lines.extend(
@@ -707,8 +786,9 @@ def main() -> int:
                 "Bundled libraries are listed separately from their parent package license.",
                 "Missing component license texts and non-allowlisted terms fail the profile.",
                 "",
-                "| Parent package | Component | SPDX | Status | License material |",
-                "|---|---|---|---|---|",
+                "| Parent package | Component | SPDX | Status | Distribution obligations | "
+                "License material |",
+                "|---|---|---|---|---|---|",
             ]
         )
         for component in bundled_components:
@@ -717,7 +797,8 @@ def main() -> int:
             expression = component["license_expression"] or "Unresolved"
             lines.append(
                 f"| `{component['parent_distribution']}=={component['parent_version']}` | "
-                f"`{component['name']}` | {expression} | {component['license_status']} | {files} |"
+                f"`{component['name']}` | {expression} | {component['license_status']} | "
+                f"{component['distribution_obligation_status']} | {files} |"
             )
     if without_license_metadata:
         lines.extend(

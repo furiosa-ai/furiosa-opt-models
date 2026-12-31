@@ -22,6 +22,16 @@ allow = [
     "CDLA-Permissive-2.0",
     "CNRI-Python",
     "ISC",
+    # Conditional distribution duties are described in docs/reference/licensing.md.
+    "LGPL-2.0-only",
+    "LGPL-2.0-or-later",
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "GPL-3.0-or-later WITH GCC-exception-3.1",
+    # Exact non-SPDX terms are accepted only through a version-bound source review.
+    "LicenseRef-Supervisor-4.3.0",
     "MIT",
     "MIT-0",
     "MIT-CMU",

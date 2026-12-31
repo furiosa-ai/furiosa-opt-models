@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-import argparse
 import json
+import os
 import re
 import tomllib
 from pathlib import Path
@@ -55,17 +55,27 @@ def profile_python_versions(framework: str, profile: str, versions: list[str]) -
     return versions
 
 
+def selected_frameworks() -> tuple[str, ...]:
+    """Read the selected CI frameworks, defaulting to both for local inspection."""
+    flags = {"vllm": os.getenv("RUN_VLLM"), "sglang": os.getenv("RUN_SGLANG")}
+    if not any(value is not None for value in flags.values()):
+        return tuple(flags)
+    invalid = [
+        name
+        for name, value in flags.items()
+        if value is not None and value not in {"true", "false"}
+    ]
+    if invalid:
+        raise ValueError(f"invalid framework selection flags: {', '.join(invalid)}")
+    selected = tuple(name for name, value in flags.items() if value == "true")
+    if not selected:
+        raise ValueError("select at least one Python framework")
+    return selected
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--framework",
-        action="append",
-        choices=("vllm", "sglang"),
-        help="framework to include; defaults to both plugins",
-    )
-    arguments = parser.parse_args()
     rows = []
-    for framework in arguments.framework or ("vllm", "sglang"):
+    for framework in selected_frameworks():
         path = ROOT / f"integrations/furiosa-opt-{framework}/pyproject.toml"
         project = tomllib.loads(path.read_text())["project"]
         versions = python_versions(project["requires-python"])

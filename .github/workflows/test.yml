@@ -220,11 +220,7 @@ jobs:
         env:
           RUN_VLLM: ${{ inputs.run-vllm }}
           RUN_SGLANG: ${{ inputs.run-sglang }}
-        run: |
-          frameworks=()
-          if [[ $RUN_VLLM == true ]]; then frameworks+=(--framework vllm); fi
-          if [[ $RUN_SGLANG == true ]]; then frameworks+=(--framework sglang); fi
-          echo "matrix=$(python3 scripts/python_license_matrix.py "${frameworks[@]}")" >> "$GITHUB_OUTPUT"
+        run: echo "matrix=$(python3 scripts/python_license_matrix.py)" >> "$GITHUB_OUTPUT"
 
   python-license:
     if: inputs.run-vllm || inputs.run-sglang

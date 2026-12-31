@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check plugin wheel metadata and the separately installed CPU framework profile."""
+"""Check Python wheel notices, plugin metadata, and framework install profiles."""
 
 from __future__ import annotations
 
@@ -16,6 +16,14 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[1]
+WHEEL_LICENSE_FILES = {
+    "furiosa_opt_models": (
+        ROOT / "crates/furiosa-opt-python",
+        {"LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.md"},
+    ),
+    "furiosa_opt_vllm": (ROOT / "integrations/furiosa-opt-vllm", {"LICENSE", "NOTICE"}),
+    "furiosa_opt_sglang": (ROOT / "integrations/furiosa-opt-sglang", {"LICENSE", "NOTICE"}),
+}
 TORCH_LICENSE_EXPRESSION = (
     "Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND "
     "BSD-3-Clause AND BSL-1.0 AND MIT"
@@ -40,6 +48,51 @@ def requirements(metadata: email.message.Message) -> list[Requirement]:
 def is_vendor_runtime(name: str) -> bool:
     name = canonicalize_name(name)
     return name == "intel-openmp" or name.startswith(("nvidia-", "cuda-"))
+
+
+def check_wheel_licenses(products: Path) -> None:
+    """Require source and built wheels to preserve the repository license notices."""
+    root_notice = (ROOT / "NOTICE").read_bytes()
+    for package, (source_dir, required) in WHEEL_LICENSE_FILES.items():
+        package_notice = (source_dir / "NOTICE").read_bytes()
+        if package_notice != root_notice:
+            raise SystemExit(f"{source_dir / 'NOTICE'} differs from repository-root NOTICE")
+
+        wheels = sorted(products.glob(f"{package}-*.whl"))
+        if len(wheels) != 1:
+            raise SystemExit(f"expected one {package} wheel in {products}, found {len(wheels)}")
+
+        with zipfile.ZipFile(wheels[0]) as wheel:
+            names = wheel.namelist()
+            notice_files = {
+                Path(name).name: name for name in names if ".dist-info/licenses/" in name
+            }
+            missing = required - notice_files.keys()
+            if missing:
+                raise SystemExit(
+                    f"{wheels[0]} is missing dist-info/licenses files: {sorted(missing)}"
+                )
+
+            for name in required:
+                packaged = wheel.read(notice_files[name])
+                expected = root_notice if name == "NOTICE" else (source_dir / name).read_bytes()
+                if packaged != expected:
+                    raise SystemExit(f"{wheels[0]} contains a stale or modified {name}")
+
+            if package == "furiosa_opt_models":
+                third_party = wheel.read(notice_files["THIRD-PARTY-LICENSES.md"]).decode("utf-8")
+                for expected in (
+                    "generational-arena 0.2.9",
+                    "https://crates.io/crates/generational-arena/0.2.9",
+                    "MPL-2.0",
+                    "Mozilla Public License 2.0",
+                ):
+                    if expected not in third_party:
+                        raise SystemExit(
+                            f"{wheels[0]} third-party inventory is missing {expected!r}"
+                        )
+
+        print(f"{wheels[0]} contains {', '.join(sorted(required))}")
 
 
 def check_wheels(products: Path) -> None:
@@ -179,6 +232,7 @@ def main() -> int:
     environments.add_argument("--product-environment", choices=("vllm", "sglang"))
     args = parser.parse_args()
     if args.products is not None:
+        check_wheel_licenses(args.products)
         check_wheels(args.products)
     if args.environment is not None:
         check_environment(args.environment, product_profile=False)

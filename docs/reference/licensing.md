@@ -14,10 +14,10 @@ drivers; check their terms for your intended use.
 ## Hosted service
 
 Providing a hosted service without giving customers copies of the software does not by itself
-require publishing source under Apache-2.0 or MPL-2.0. This does not clear separately licensed
-models, SDKs, runtimes, or other service inputs. If you provide customers a container, package,
-agent, or other copy of software, treat those contents as a distribution and follow the on-premises
-release steps below.
+require publishing source under Apache-2.0, MPL-2.0, LGPL, or GPL with the GCC Runtime Library
+Exception. This does not clear separately licensed models, SDKs, runtimes, or other service inputs.
+If you provide customers a container, package, agent, or other copy of software, treat those
+contents as a distribution and follow the on-premises release steps below.
 
 ## On-premises or binary distribution
 
@@ -42,11 +42,15 @@ materials.
   when you did not modify the component. Make source for modified MPL-covered files available under
   MPL-2.0 as well. The rest of a Larger Work can remain closed source if you meet the license's
   requirements for the covered software.
-- **LGPL and GPL with the GCC Runtime Library Exception:** These licenses can permit proprietary
-  products when their conditions are met, but the current CI policy blocks both. Do not treat them
-  as approved for a release. CI can accept them only after the required component source and, for
-  LGPL, relinking materials are supported and verified, and the product profile explicitly gates
-  that support.
+- **LGPL:** Proprietary product code may remain closed. Preserve notices and provide the exact
+  LGPL-covered component source, including changes. For dynamically linked components, keep the
+  library replaceable and provide the source and installation/relinking instructions required by
+  the exact LGPL version. If LGPL code is statically incorporated, also provide the relinkable
+  application object files or equivalent materials required by that version.
+- **GPL with the GCC Runtime Library Exception:** The exception permits proprietary applications
+  to use covered GCC runtime libraries without licensing the application under GPL. Preserve the
+  GPL and exception notices and provide the corresponding runtime library source when distributing
+  the runtime. The exception does not cover unrelated GPL components.
 - **Other third-party terms:** Retain the notices, attribution, source, and other materials required
   by each component's exact license. Unknown or unverified terms block shipment until resolved.
 
@@ -66,3 +70,12 @@ lockfile. Re-run the inventory and license review for the exact artifacts you sh
 establish copyright ownership, contributor authority, or rights to third-party model checkpoints,
 proprietary SDKs, runtimes, firmware, drivers, or trademarks. Check those rights and terms
 separately for each release.
+
+## Reading the audit result
+
+`SPDX match` and `Source-reviewed` mean the license expression is identified and accepted by the
+repository policy. They do not mean an on-premises release is cleared. `Unresolved` means the
+expression or required license evidence is incomplete; resolve it before relying on that profile.
+For a known MPL, LGPL, or GCC-exception component, follow the component obligations above. Every
+CI report marks on-premises release clearance `Not evaluated` because it is not the exact customer
+bundle and does not verify that bundle's source, notices, or relinking materials.

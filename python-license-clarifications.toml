@@ -18,6 +18,41 @@ artifact-url = "https://files.pythonhosted.org/packages/63/c1/573fa2f00097cd9cc1
 artifact-sha256 = "7f22e3e1b1071c6061c0d6951be17c0fb50b08d06d6e543144c8f52faba60a36"
 
 [[clarification]]
+name = "supervisor"
+version = "4.3.0"
+expression = "LicenseRef-Supervisor-4.3.0"
+evidence-url = "https://pypi.org/project/supervisor/4.3.0/#files"
+evidence-file = "supervisor-4.3.0.dist-info/LICENSES.txt"
+evidence-sha256 = "4c35fda9f70bb7883fd94e5a4d5addd88ad1a6d5d15e21c9d17c4d96fdc5e369"
+artifact-url = "https://files.pythonhosted.org/packages/0e/65/5e726c372da8a5e35022a94388b12252710aad0c2351699c3d76ae8dba78/supervisor-4.3.0-py2.py3-none-any.whl"
+artifact-sha256 = "0bcb763fddafba410f35cbde226aa7f8514b9fb82eb05a0c85f6588d1c13f8db"
+
+[[clarification]]
+name = "fa3_fwd"
+version = "0.0.3"
+expression = "Apache-2.0"
+evidence-url = "https://www.apache.org/licenses/LICENSE-2.0.txt"
+evidence-sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+release-wheel-filename = "fa3_fwd-0.0.3-cp39-abi3-manylinux_2_24_x86_64.whl"
+release-wheel-sha256 = "44d26c6cfc69dde5a0f9c6bebbccbb96ed20e97bc8b9ddda638b0bf62e91b93d"
+release-license-classifier = "License :: OSI Approved :: Apache Software License"
+source-provenance-note = "The exact wheel has no source URL or source distribution. Its interface carries Tri Dao's copyright and is derived from FlashAttention-3; the compiled native-source inventory is not pinned by the wheel."
+
+[[clarification.additional_license_evidence]]
+name = "FlashAttention-3 interface"
+expression = "BSD-3-Clause"
+applies-to = "fa3_fwd_interface.py, whose operator names/imports were changed from Dao-AILab/flash-attention/hopper/flash_attn_interface.py"
+evidence-url = "https://raw.githubusercontent.com/Dao-AILab/flash-attention/c840ef83157aa79e3edf521076883cecea2c8e7b/LICENSE"
+evidence-sha256 = "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73"
+
+[[clarification.additional_license_evidence]]
+name = "FlashAttention-3 copyright attribution"
+expression = "BSD-3-Clause"
+applies-to = "copyright holders listed by the pinned FlashAttention-3 upstream AUTHORS file"
+evidence-url = "https://raw.githubusercontent.com/Dao-AILab/flash-attention/c840ef83157aa79e3edf521076883cecea2c8e7b/AUTHORS"
+evidence-sha256 = "f3bf4144826a62841b7f9aebc5057f75da2d32a652a573edc67250ec94a377a7"
+
+[[clarification]]
 name = "basedpyright"
 version = "1.40.3"
 expression = "MIT"
