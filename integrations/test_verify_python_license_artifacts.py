@@ -4,10 +4,9 @@ import hashlib
 import json
 import zipfile
 from pathlib import Path
+from scripts.verify_python_license_artifacts import verify_artifacts
 
 import pytest
-
-from scripts.verify_python_license_artifacts import verify_artifacts
 
 pytestmark = pytest.mark.cpu
 
