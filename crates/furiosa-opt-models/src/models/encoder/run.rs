@@ -1,7 +1,7 @@
 //! The encoders the registry lists: the launches of each that embed the media of a call.
 
 use super::metadata::{Batch, ItemRows, Metadata};
-use super::{Clip, Image, Options};
+use super::{Clip, Image};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer, View, tree};
 use crate::models::packed::ArrayPack;
@@ -63,12 +63,12 @@ type AudioInput<'x, 's, E, R> = (
     &'s mut <E as multimodal::Audio>::AudioState,
 );
 
-impl Entry<Options, VisionProgram> {
+impl Entry<VisionProgram> {
     /// The vision path of `E`.
     pub(crate) const fn vision<E>(
         architecture: &'static str,
         size: &'static str,
-        check: fn(View<'_>, &Options) -> Result<(), Error>,
+        check: fn(View<'_>) -> Result<(), Error>,
     ) -> Self
     where
         E: multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
@@ -100,12 +100,12 @@ impl Entry<Options, VisionProgram> {
     }
 }
 
-impl Entry<Options, AudioProgram> {
+impl Entry<AudioProgram> {
     /// The audio path of `E`.
     pub(crate) const fn audio<E>(
         architecture: &'static str,
         size: &'static str,
-        check: fn(View<'_>, &Options) -> Result<(), Error>,
+        check: fn(View<'_>) -> Result<(), Error>,
     ) -> Self
     where
         E: multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,

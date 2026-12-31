@@ -65,10 +65,10 @@ pub enum Keep {
 }
 
 /// A decoder the registry lists.
-pub(crate) type Entry = registry::Entry<Options, Program>;
+pub(crate) type Entry = registry::Entry<Program>;
 
-/// Refuses a checkpoint that a decoder does not serve as the options ask.
-type Check = fn(View<'_>, &Options) -> Result<(), Error>;
+/// Refuses a checkpoint that a decoder does not serve.
+type Check = fn(View<'_>) -> Result<(), Error>;
 
 /// What the calls of one decoder return and may hold, and the functions of its type that run them.
 #[derive(Debug)]

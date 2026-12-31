@@ -1,8 +1,8 @@
 //! The registry: the implementations of each kind of model, by the architecture a checkpoint names.
 //!
 //! - An [`Entry`] is one implementation of an architecture at one size: `check` refuses a
-//!   checkpoint it does not serve as the options ask, from its config and tensor names alone, and
-//!   `program` moves its parameters and runs it. Each kind of root has a table of its own.
+//!   checkpoint it does not serve, from its config and tensor names alone, and `program` moves its
+//!   parameters and runs it. Each kind of root has a table of its own.
 //! - [`select`] picks the one entry of a table that serves a checkpoint. An architecture the table
 //!   does not list is `Unsupported`.
 
@@ -18,22 +18,22 @@ use crate::Error;
 use crate::checkpoint::View;
 use crate::models::Options;
 
-/// One implementation of an architecture, chosen by `Options`, that runs as `Program` says.
+/// One implementation of an architecture at one size, which runs as `Program` says.
 #[derive(Debug)]
-pub(crate) struct Entry<Options, Program> {
+pub(crate) struct Entry<Program> {
     pub(crate) architecture: &'static str,
     /// The size, as the hub spells it.
     pub(crate) size: &'static str,
     pub(crate) chips: usize,
     /// The prefix a checkpoint it serves stores its tensors under.
     pub(crate) scope: &'static str,
-    /// Refuses a checkpoint that it does not serve as the options ask.
-    pub(crate) check: fn(View<'_>, &Options) -> Result<(), Error>,
+    /// Refuses a checkpoint that it does not serve.
+    pub(crate) check: fn(View<'_>) -> Result<(), Error>,
     /// How its parameters move and its calls run.
     pub(crate) program: Program,
 }
 
-impl<Options, Program> Entry<Options, Program> {
+impl<Program> Entry<Program> {
     /// This entry, for checkpoints that store its tensors under `scope` and not at their root.
     pub(crate) const fn scoped(mut self, scope: &'static str) -> Self {
         self.scope = scope;
@@ -43,12 +43,12 @@ impl<Options, Program> Entry<Options, Program> {
 
 /// The one of `entries` that serves `source` as `asked`. Its architecture is the one the options
 /// name, else the first of those the checkpoint names that the table lists.
-pub(crate) fn select<Asked: AsRef<Options>, Program>(
-    entries: &'static [Entry<Asked, Program>],
+pub(crate) fn select<Program>(
+    entries: &'static [Entry<Program>],
     source: View<'_>,
-    asked: &Asked,
-) -> Result<&'static Entry<Asked, Program>, Error> {
-    let options: &Options = asked.as_ref();
+    asked: &impl AsRef<Options>,
+) -> Result<&'static Entry<Program>, Error> {
+    let options = asked.as_ref();
     if options.chips == Some(0) {
         return Err(Error::InvalidInput(
             "chips: a model loads onto at least one chip".into(),
@@ -68,7 +68,7 @@ pub(crate) fn select<Asked: AsRef<Options>, Program>(
     };
     let (mut served, mut refused) = (Vec::new(), Vec::new());
     for entry in (entries.iter()).filter(|entry| entry.architecture == name) {
-        match (entry.check)(source, asked) {
+        match (entry.check)(source) {
             Ok(()) => served.push(entry),
             Err(refusal) => refused.push(refusal),
         }
@@ -124,13 +124,13 @@ mod tests {
         }
     }
 
-    static SIZES: [Entry<Options, ()>; 3] = [
+    static SIZES: [Entry<()>; 3] = [
         Entry {
             architecture: "Causal",
             size: "small",
             chips: 2,
             scope: "",
-            check: |source, _| sized(source, "small"),
+            check: |source| sized(source, "small"),
             program: (),
         },
         Entry {
@@ -138,7 +138,7 @@ mod tests {
             size: "large",
             chips: 2,
             scope: "",
-            check: |source, _| sized(source, "large"),
+            check: |source| sized(source, "large"),
             program: (),
         },
         Entry {
@@ -146,7 +146,7 @@ mod tests {
             size: "small",
             chips: 1,
             scope: "",
-            check: |source, _| sized(source, "small"),
+            check: |source| sized(source, "small"),
             program: (),
         },
     ];

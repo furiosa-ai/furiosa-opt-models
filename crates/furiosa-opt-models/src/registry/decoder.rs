@@ -26,7 +26,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         { llama::CONFIG },
         { llama::DEPTH },
-    >("LlamaForCausalLM", "8B", |source, _| {
+    >("LlamaForCausalLM", "8B", |source| {
         config::llama::check(source, Projections::Stored(LLAMA_NVFP4))
     }),
     Entry::dense::<
@@ -36,7 +36,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         { llama::CONFIG },
         { llama::DEPTH },
-    >("LlamaForCausalLM", "8B", |source, _| {
+    >("LlamaForCausalLM", "8B", |source| {
         config::llama::check(source, Projections::Stored(Quantization::Fp8Channel))
     }),
     Entry::adapted::<
@@ -50,7 +50,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         { llama::CONFIG },
         { llama::DEPTH },
-    >("LlamaForCausalLM", "8B", |source, _| {
+    >("LlamaForCausalLM", "8B", |source| {
         config::llama::check(source, Projections::Dense)
     }),
     Entry::adapted::<
@@ -64,49 +64,49 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         { mistral::paged::CONFIG },
         32,
-    >("MistralForCausalLM", "Mistral-7B", |source, _| {
-        config::mistral::check(source)
-    }),
+    >("MistralForCausalLM", "Mistral-7B", config::mistral::check),
     Entry::chunked::<Scheduled<mistral::nemo::ForCausalLM>>(
         "MistralForCausalLM",
         "Mistral-Nemo-12B",
-        |source, _| config::mistral_nemo::check(source),
+        config::mistral_nemo::check,
     ),
     Entry::adapted::<
         Scheduled<mistral3::Mistral3ForCausalLM>,
         decoder::Tokens,
         { mistral3::CONFIG },
         { mistral3::DEPTH },
-    >("Mistral3ForConditionalGeneration", "14B", |source, _| {
-        config::mistral3::check(source)
-    })
+    >(
+        "Mistral3ForConditionalGeneration",
+        "14B",
+        config::mistral3::check,
+    )
     .scoped("language_model"),
     Entry::windowed_gemma::<Scheduled<gemma4::Gemma4ForCausalLM>>(
         "Gemma4ForConditionalGeneration",
         "31B",
-        |source, _| config::gemma4::check(source),
+        config::gemma4::check,
     ),
     Entry::windowed_gemma::<Scheduled<gemma4::Gemma4ForCausalLM>>(
         "Gemma4ForCausalLM",
         "31B",
-        |source, _| config::gemma4::check(source),
+        config::gemma4::check,
     ),
     Entry::windowed_muse::<Scheduled<muse_glimmer::ForCausalLM>>(
         "MuseGlimmerForConditionalGeneration",
         "30B",
-        |source, _| config::muse_glimmer::check(source),
+        config::muse_glimmer::check,
     ),
     Entry::windowed_muse::<Scheduled<muse_glimmer::ForCausalLM>>(
         "MuseGlimmerForCausalLM",
         "30B",
-        |source, _| config::muse_glimmer::check(source),
+        config::muse_glimmer::check,
     ),
     Entry::adapted::<
         Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28, true>>,
         decoder::Tokens,
         QWEN3_0_6B,
         28,
-    >("Qwen3ForCausalLM", "0.6B", |source, _| {
+    >("Qwen3ForCausalLM", "0.6B", |source| {
         config::qwen3::check::<QWEN3_0_6B>(source, Projections::Dense)
     }),
     Entry::adapted::<
@@ -114,7 +114,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         QWEN3_1_7B,
         28,
-    >("Qwen3ForCausalLM", "1.7B", |source, _| {
+    >("Qwen3ForCausalLM", "1.7B", |source| {
         config::qwen3::check::<QWEN3_1_7B>(source, Projections::Dense)
     }),
     Entry::adapted::<
@@ -122,7 +122,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         QWEN3_4B,
         36,
-    >("Qwen3ForCausalLM", "4B", |source, _| {
+    >("Qwen3ForCausalLM", "4B", |source| {
         config::qwen3::check::<QWEN3_4B>(source, Projections::Dense)
     }),
     Entry::adapted::<
@@ -130,7 +130,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         QWEN3_8B,
         36,
-    >("Qwen3ForCausalLM", "8B", |source, _| {
+    >("Qwen3ForCausalLM", "8B", |source| {
         config::qwen3::check::<QWEN3_8B>(source, Projections::Dense)
     }),
     Entry::dense::<
@@ -138,7 +138,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         QWEN3_8B,
         36,
-    >("Qwen3ForCausalLM", "8B", |source, _| {
+    >("Qwen3ForCausalLM", "8B", |source| {
         config::qwen3::check::<QWEN3_8B>(source, Projections::Stored(Quantization::FP8_BLOCK))
     }),
     Entry::dense::<
@@ -146,7 +146,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         QWEN3_0_6B,
         28,
-    >("Qwen3ForCausalLM", "0.6B", |source, _| {
+    >("Qwen3ForCausalLM", "0.6B", |source| {
         config::qwen3::check::<QWEN3_0_6B>(source, Projections::AtLoad)
     }),
     Entry::dense::<
@@ -154,7 +154,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         QWEN3_1_7B,
         28,
-    >("Qwen3ForCausalLM", "1.7B", |source, _| {
+    >("Qwen3ForCausalLM", "1.7B", |source| {
         config::qwen3::check::<QWEN3_1_7B>(source, Projections::AtLoad)
     }),
     Entry::dense::<
@@ -162,7 +162,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Tokens,
         QWEN3_4B,
         36,
-    >("Qwen3ForCausalLM", "4B", |source, _| {
+    >("Qwen3ForCausalLM", "4B", |source| {
         config::qwen3::check::<QWEN3_4B>(source, Projections::AtLoad)
     }),
     Entry::adapted::<
@@ -170,7 +170,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Values<QWEN3_0_6B>,
         QWEN3_0_6B,
         28,
-    >("Qwen3Model", "0.6B", |source, _| {
+    >("Qwen3Model", "0.6B", |source| {
         config::qwen3::base::<QWEN3_0_6B>(source, "")
     }),
     Entry::adapted::<
@@ -178,7 +178,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Values<QWEN3_0_6B>,
         QWEN3_0_6B,
         28,
-    >("Qwen3Model", "0.6B", |source, _| {
+    >("Qwen3Model", "0.6B", |source| {
         config::qwen3::base::<QWEN3_0_6B>(source, PREFIX)
     })
     .scoped(PREFIX),
@@ -187,7 +187,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Values<QWEN3_1_7B>,
         QWEN3_1_7B,
         28,
-    >("Qwen3Model", "1.7B", |source, _| {
+    >("Qwen3Model", "1.7B", |source| {
         config::qwen3::base::<QWEN3_1_7B>(source, "")
     }),
     Entry::adapted::<
@@ -195,7 +195,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Values<QWEN3_1_7B>,
         QWEN3_1_7B,
         28,
-    >("Qwen3Model", "1.7B", |source, _| {
+    >("Qwen3Model", "1.7B", |source| {
         config::qwen3::base::<QWEN3_1_7B>(source, PREFIX)
     })
     .scoped(PREFIX),
@@ -204,7 +204,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Values<QWEN3_4B>,
         QWEN3_4B,
         36,
-    >("Qwen3Model", "4B", |source, _| {
+    >("Qwen3Model", "4B", |source| {
         config::qwen3::base::<QWEN3_4B>(source, "")
     }),
     Entry::adapted::<
@@ -212,7 +212,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Values<QWEN3_4B>,
         QWEN3_4B,
         36,
-    >("Qwen3Model", "4B", |source, _| {
+    >("Qwen3Model", "4B", |source| {
         config::qwen3::base::<QWEN3_4B>(source, PREFIX)
     })
     .scoped(PREFIX),
@@ -221,7 +221,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Values<QWEN3_8B>,
         QWEN3_8B,
         36,
-    >("Qwen3Model", "8B", |source, _| {
+    >("Qwen3Model", "8B", |source| {
         config::qwen3::base::<QWEN3_8B>(source, "")
     }),
     Entry::adapted::<
@@ -229,7 +229,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Values<QWEN3_8B>,
         QWEN3_8B,
         36,
-    >("Qwen3Model", "8B", |source, _| {
+    >("Qwen3Model", "8B", |source| {
         config::qwen3::base::<QWEN3_8B>(source, PREFIX)
     })
     .scoped(PREFIX),
@@ -238,7 +238,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Scores,
         QWEN3_0_6B,
         28,
-    >("Qwen3ForSequenceClassification", "0.6B", |source, _| {
+    >("Qwen3ForSequenceClassification", "0.6B", |source| {
         config::qwen3::check::<QWEN3_0_6B>(source, Projections::Dense)
     }),
     Entry::dense::<
@@ -246,7 +246,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Scores,
         QWEN3_1_7B,
         28,
-    >("Qwen3ForSequenceClassification", "1.7B", |source, _| {
+    >("Qwen3ForSequenceClassification", "1.7B", |source| {
         config::qwen3::check::<QWEN3_1_7B>(source, Projections::Dense)
     }),
     Entry::dense::<
@@ -254,7 +254,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Scores,
         QWEN3_4B,
         36,
-    >("Qwen3ForSequenceClassification", "4B", |source, _| {
+    >("Qwen3ForSequenceClassification", "4B", |source| {
         config::qwen3::check::<QWEN3_4B>(source, Projections::Dense)
     }),
     Entry::dense::<
@@ -262,7 +262,7 @@ pub(crate) static DECODERS: &[Entry] = &[
         decoder::Scores,
         QWEN3_8B,
         36,
-    >("Qwen3ForSequenceClassification", "8B", |source, _| {
+    >("Qwen3ForSequenceClassification", "8B", |source| {
         config::qwen3::check::<QWEN3_8B>(source, Projections::Dense)
     }),
 ];

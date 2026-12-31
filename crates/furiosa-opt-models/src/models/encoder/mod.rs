@@ -164,7 +164,7 @@ pub struct Spec {
 
 impl Spec {
     /// That of the encoder `listed`, whose rows hold `input` values and `output`.
-    fn new<Program>(listed: &Entry<Options, Program>, input: usize, output: usize) -> Self {
+    fn new<Program>(listed: &Entry<Program>, input: usize, output: usize) -> Self {
         Self {
             architecture: listed.architecture,
             size: listed.size,
@@ -180,14 +180,14 @@ impl Spec {
 #[derive(Clone, Debug)]
 pub struct Visual {
     spec: Spec,
-    listed: &'static Entry<Options, VisionProgram>,
+    listed: &'static Entry<VisionProgram>,
 }
 
 /// What an audio encoder root holds beside its parameters.
 #[derive(Clone, Debug)]
 pub struct Auditory {
     spec: Spec,
-    listed: &'static Entry<Options, AudioProgram>,
+    listed: &'static Entry<AudioProgram>,
 }
 
 /// The rows of `tensor`, refused unless it is two-dimensional BF16.
