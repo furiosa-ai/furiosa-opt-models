@@ -21,6 +21,7 @@ use crate::functional::linear::Linear;
 use crate::functional::linear::kernel::Contraction;
 use crate::functional::linear::owners::{self, Copies, Halves};
 use crate::functional::quantization::nvfp4::{Group, Quantization};
+use crate::functional::quantization::{Quantize, quantize};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, TRF, VRF};
 use crate::primitives::order::{Looked, Packets, Turned};
@@ -289,53 +290,62 @@ pub(crate) fn stage<I: AxisName, R: AxisName>(
 /// The live rows, `T` a pass, with each element replaced by its E2M1 code times its block's E4M3
 /// scale, every row under its own block scales, as the single-row quantizer does: the `E` inputs of
 /// a slice are whole blocks of a row's, so the rows quantize before or after they spread.
-pub(crate) fn quantize<T: AxisName, C: M, S: M, R: AxisName, E: M>(
-    device: &mut Device,
-    live: Live<(), R>,
-    scales: &InputScales,
-    rows: &DmTensor<bf16, Chip, C, S, m![R, { E }]>,
-) -> DmTensor<bf16, Chip, C, S, m![R, { E }]> {
-    // SAFETY: every slice holds the same broadcast value, so any partition names it.
-    let (global, restore): (
-        VrfTensor<f32, Chip, C, S, m![1 # 8]>,
-        VrfTensor<f32, Chip, C, S, m![1 # 8]>,
-    ) = (
-        unsafe { broadcast(device, &scales.global).reshape() },
-        unsafe { broadcast(device, &scales.restore).reshape() },
-    );
-    // SAFETY: a slice's inputs are its 16-input blocks in order.
-    let rows = unsafe {
-        rows.view()
-            .reshape::<Chip, C, S, m![R, { E } / 16, Group]>()
-    };
-    let mut quantized: DmTensor<bf16, Chip, C, S, m![R, { E } / 16, Group]> = DmTensor::new();
-    let mut quantize = |device: &mut Device, tile: usize| {
-        let (codes, scale) = Tiled::<R, T, E>::codes(
-            device,
-            || {
-                rows.clone()
+impl<T: AxisName, C: M, S: M, R: AxisName, E: M> Quantize<DmTensor<bf16, Chip, C, S, m![R, { E }]>>
+    for (
+        Live<(), R>,
+        &DmTensor<bf16, Chip, C, S, m![R, { E }]>,
+        &InputScales,
+        PhantomData<T>,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> DmTensor<bf16, Chip, C, S, m![R, { E }]> {
+        let (live, rows, scales, _) = self;
+        // SAFETY: every slice holds the same broadcast value, so any partition names it.
+        let (global, restore): (
+            VrfTensor<f32, Chip, C, S, m![1 # 8]>,
+            VrfTensor<f32, Chip, C, S, m![1 # 8]>,
+        ) = (
+            unsafe { broadcast(device, &scales.global).reshape() },
+            unsafe { broadcast(device, &scales.restore).reshape() },
+        );
+        // SAFETY: a slice's inputs are its 16-input blocks in order.
+        let rows = unsafe {
+            rows.view()
+                .reshape::<Chip, C, S, m![R, { E } / 16, Group]>()
+        };
+        let mut quantized: DmTensor<bf16, Chip, C, S, m![R, { E } / 16, Group]> = DmTensor::new();
+        let mut quantize = |device: &mut Device, tile: usize| {
+            let (codes, scale) =
+                Tiled::<R, T, E>::codes(
+                    device,
+                    || {
+                        rows.clone()
                     .tile::<m![R / T], 1, m![R / T = 1 # (R / T), R % T, { E } / 16, Group]>(tile)
-            },
-            (&global, &restore),
-        );
-        Tiled::<R, T, E>::restored::<_, _, _, _, m![1], _>(
-            device,
-            codes.view(),
-            &scale,
-            quantized
-                .view_mut()
-                .tile::<m![R / T], 1, m![R / T = 1 #{!} (R / T), R % T, { E } / 16, Group]>(tile),
-        );
-    };
-    if const { <m![R / T] as M>::SIZE == 1 } {
-        quantize(device, 0);
-    } else {
-        for tile in 0..live.count::<T>() {
-            quantize(device, tile);
+                    },
+                    (&global, &restore),
+                );
+            Tiled::<R, T, E>::restored::<_, _, _, _, m![1], _>(
+                device,
+                codes.view(),
+                &scale,
+                quantized
+                    .view_mut()
+                    .tile::<m![R / T], 1, m![R / T = 1 #{!} (R / T), R % T, { E } / 16, Group]>(
+                        tile,
+                    ),
+            );
+        };
+        if const { <m![R / T] as M>::SIZE == 1 } {
+            quantize(device, 0);
+        } else {
+            for tile in 0..live.count::<T>() {
+                quantize(device, tile);
+            }
         }
+        // SAFETY: the inverse of the naming above.
+        unsafe { quantized.reshape() }
     }
-    // SAFETY: the inverse of the naming above.
-    unsafe { quantized.reshape() }
 }
 
 /// The live rows of a projection as a launch holds them, eight a transfer.
@@ -510,7 +520,10 @@ impl<I: AxisName, O: AxisName, R: AxisName, const Q: quantization::Quantization>
     fn execute(self, device: &mut Device) -> Rows<R, O> {
         let ((live, rows), weight) = self;
         let staged = stage(&mut *device, live, rows);
-        let staged = quantize::<Eight, _, _, _, _>(&mut *device, live, &weight.extra.1, &staged);
+        let staged = quantize(
+            &mut *device,
+            (live, &staged, &weight.extra.1, PhantomData::<Eight>),
+        );
         let landed = weight.land(&mut *device);
         let projected = weight.project(&mut *device, live, landed, &staged);
         store(device, live, &projected)

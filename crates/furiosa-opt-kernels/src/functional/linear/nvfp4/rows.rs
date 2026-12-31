@@ -18,13 +18,14 @@ use crate::functional::linear::kernel::Contraction;
 use crate::functional::linear::owners::{Owned, Ring};
 use crate::functional::linear::tiling;
 use crate::functional::normalization::Spread;
+use crate::functional::quantization::Quantize;
 use crate::functional::quantization::nvfp4::{Group, Quantization};
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
 use crate::tensor::layout::Tile;
 use crate::tensor::live::Live;
-use crate::tensor::quantization::{GroupScales, ScalePoint, Scaled, TensorScale};
+use crate::tensor::quantization::{GroupScales, InputScales, ScalePoint, Scaled, TensorScale};
 use crate::tensor::{Chip, quantization};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -264,39 +265,45 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
 
 /// The live rows with each element replaced by its E2M1 code times its block's E4M3 scale, every
 /// row under its own block scales, as the single-row quantizer does.
-pub(crate) fn quantize_rows<I: AxisName, O: AxisName, R: AxisName>(
-    device: &mut Device,
-    live: Live<(), R>,
-    mut rows: Staged<I, O, R>,
-    global: &HbmTensor<f32, m![1], m![1 # 8]>,
-    restore: &HbmTensor<f32, m![1], m![1 # 8]>,
-) -> Staged<I, O, R> {
-    let (global, restore): (Scalar<I, O>, Scalar<I, O>) = (
-        broadcast(device, global).relabel(),
-        broadcast(device, restore).relabel(),
-    );
-    let mut quantize = |device: &mut Device, batch: usize| {
-        let (codes, scale) = Batched::<I, R>::codes(
-            device,
-            || rows.view().tile::<Index<R>, 1, Selected<R, I>>(batch),
-            (&global, &restore),
+impl<I: AxisName, O: AxisName, R: AxisName> Quantize<Staged<I, O, R>>
+    for (Live<(), R>, Staged<I, O, R>, &InputScales)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Staged<I, O, R> {
+        let (
+            live,
+            mut rows,
+            InputScales {
+                global, restore, ..
+            },
+        ) = self;
+        let (global, restore): (Scalar<I, O>, Scalar<I, O>) = (
+            broadcast(device, global).relabel(),
+            broadcast(device, restore).relabel(),
         );
-        Batched::<I, R>::restored::<_, _, _, _, m![1], _>(
-            device,
-            codes.view(),
-            &scale,
-            rows.view_mut()
-                .tile::<Index<R>, 1, SelectedMut<R, I>>(batch),
-        );
-    };
-    if const { <Index<R> as M>::SIZE == 1 } {
-        quantize(device, 0);
-    } else {
-        for batch in 0..live.count::<Batch<R>>() {
-            quantize(device, batch);
+        let mut quantize = |device: &mut Device, batch: usize| {
+            let (codes, scale) = Batched::<I, R>::codes(
+                device,
+                || rows.view().tile::<Index<R>, 1, Selected<R, I>>(batch),
+                (&global, &restore),
+            );
+            Batched::<I, R>::restored::<_, _, _, _, m![1], _>(
+                device,
+                codes.view(),
+                &scale,
+                rows.view_mut()
+                    .tile::<Index<R>, 1, SelectedMut<R, I>>(batch),
+            );
+        };
+        if const { <Index<R> as M>::SIZE == 1 } {
+            quantize(device, 0);
+        } else {
+            for batch in 0..live.count::<Batch<R>>() {
+                quantize(device, batch);
+            }
         }
+        rows
     }
-    rows
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
@@ -359,7 +366,6 @@ mod tests {
     use crate::tensor::layout::{Eight, Sixteen};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
-    use crate::tensor::quantization::InputScales;
     use crate::tensor::quantization::{Activations, Quantization};
     use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;

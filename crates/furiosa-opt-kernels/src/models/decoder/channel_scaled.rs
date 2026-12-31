@@ -1103,7 +1103,7 @@ pub(in crate::models::decoder) fn forward<
             );
 
             let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
-            let x: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
+            let x: HiddenCodes<C, R> = quantize(device, &x);
             // One row group spreads quicker by DMA, which moves a flit of it at a time.
             let codes =
                 contramap::<HiddenRoute<C, R>, { Transport::Tdma }, (), _>(device, &x.codes);
@@ -1187,7 +1187,7 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 (&stack.mlp.gate_proj, l),
             );
-            let a: AttendedCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &a);
+            let a: AttendedCodes<C, R> = quantize(device, &a);
             let rows = contramap::<AttendedTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &a.codes,
             );
@@ -1220,7 +1220,7 @@ pub(in crate::models::decoder) fn forward<
                 (&stack.mlp.down_proj, l),
             );
             let m = rms_norm(device, (&m, &mlp_gain, F32::<EPSILON>));
-            let m: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
+            let m: HiddenCodes<C, R> = quantize(device, &m);
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &m.codes,
             );
@@ -1351,7 +1351,7 @@ pub(in crate::models::decoder) fn forward<
             );
 
             let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
-            let x: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
+            let x: HiddenCodes<C, R> = quantize(device, &x);
             // More row groups than one spread quicker around the switch than by DMA.
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &x.codes,
@@ -1434,7 +1434,7 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 (&stack.mlp.gate_proj, l),
             );
-            let a: AttendedCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &a);
+            let a: AttendedCodes<C, R> = quantize(device, &a);
             let rows = contramap::<AttendedTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &a.codes,
             );
@@ -1467,7 +1467,7 @@ pub(in crate::models::decoder) fn forward<
                 (&stack.mlp.down_proj, l),
             );
             let m = rms_norm(device, (&m, &mlp_gain, F32::<EPSILON>));
-            let m: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
+            let m: HiddenCodes<C, R> = quantize(device, &m);
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &m.codes,
             );
@@ -1598,7 +1598,7 @@ pub(in crate::models::decoder) fn forward<
             );
 
             let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
-            let x: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
+            let x: HiddenCodes<C, R> = quantize(device, &x);
             // More row groups than one spread quicker around the switch than by DMA.
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &x.codes,
@@ -1681,7 +1681,7 @@ pub(in crate::models::decoder) fn forward<
                 device,
                 (&stack.mlp.gate_proj, l),
             );
-            let a: AttendedCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &a);
+            let a: AttendedCodes<C, R> = quantize(device, &a);
             let rows = contramap::<AttendedTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &a.codes,
             );
@@ -1714,7 +1714,7 @@ pub(in crate::models::decoder) fn forward<
                 (&stack.mlp.down_proj, l),
             );
             let m = rms_norm(device, (&m, &mlp_gain, F32::<EPSILON>));
-            let m: HiddenCodes<C, R> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
+            let m: HiddenCodes<C, R> = quantize(device, &m);
             let rows = contramap::<HiddenTrf<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(
                 device, &m.codes,
             );
@@ -1834,7 +1834,7 @@ pub(in crate::models::decoder) fn forward<
             let (q_gain, k_gain): (QNorm<C>, KNorm<C>) = head_gains(device, norms, l);
 
             let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
-            let x: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
+            let x: HiddenCodes<C> = quantize(device, &x);
             let codes = contramap::<HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &x.codes);
             let w_o = contramap::<OWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
@@ -1898,7 +1898,7 @@ pub(in crate::models::decoder) fn forward<
             // # Output projection
             let a =
                 contramap::<AttendedRows<C>, { Transport::Tdma }, (), _>(device, (&attended, t));
-            let a: AttendedCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &a);
+            let a: AttendedCodes<C> = quantize(device, &a);
             let codes = contramap::<AttendedRoute<C>, { Transport::Tdma }, (), _>(device, &a.codes);
             let w_gate = contramap::<InterWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
@@ -1926,7 +1926,7 @@ pub(in crate::models::decoder) fn forward<
             // # Gated feed-forward
             let m = contramap::<HiddenRows<C>, { Transport::Tdma }, (), _>(device, &residual);
             let m = rms_norm(device, (&m, &gain, F32::<EPSILON>));
-            let m: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
+            let m: HiddenCodes<C> = quantize(device, &m);
             let codes = contramap::<HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &m.codes);
             let w_up = contramap::<InterWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
@@ -2111,7 +2111,7 @@ pub(in crate::models::decoder) fn forward<
             let prepare = |device: &mut Device, t: usize| {
                 let x = contramap::<HiddenRows<C>, { Transport::Tdma }, (), _>(device, (&x_hbm, t));
                 let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
-                let x: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
+                let x: HiddenCodes<C> = quantize(device, &x);
                 let codes =
                     contramap::<pair::HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &x.codes);
                 (codes, x.scales)
@@ -2173,7 +2173,7 @@ pub(in crate::models::decoder) fn forward<
                     &scales_next,
                 );
                 let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
-                let x: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &x);
+                let x: HiddenCodes<C> = quantize(device, &x);
                 codes_next =
                     contramap::<pair::HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &x.codes);
                 let q = normalize::<_, _, EPSILON>(device, q, &q_gain);
@@ -2291,7 +2291,7 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     (&attended, t),
                 );
-                let a: AttendedCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &a);
+                let a: AttendedCodes<C> = quantize(device, &a);
                 let codes = contramap::<pair::AttendedRoute<C>, { Transport::Tdma }, (), _>(
                     device, &a.codes,
                 );
@@ -2338,7 +2338,7 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     &scales_next,
                 );
-                let a: AttendedCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &a);
+                let a: AttendedCodes<C> = quantize(device, &a);
                 codes_next = contramap::<pair::AttendedRoute<C>, { Transport::Tdma }, (), _>(
                     device, &a.codes,
                 );
@@ -2360,7 +2360,7 @@ pub(in crate::models::decoder) fn forward<
                 contramap::<pair::OutHidden<C>, { Transport::Tdma }, (), _>(device, (&x_hbm, last));
             let prepare = |device: &mut Device, m: &HiddenRows<C>| {
                 let m = rms_norm(device, (m, &gain, F32::<EPSILON>));
-                let m: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
+                let m: HiddenCodes<C> = quantize(device, &m);
                 let codes =
                     contramap::<HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &m.codes);
                 (codes, m.scales)
@@ -2460,7 +2460,7 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     &inter_scales_next,
                 );
-                let m: HiddenCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &m);
+                let m: HiddenCodes<C> = quantize(device, &m);
                 inter_codes_next =
                     contramap::<HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &m.codes);
                 let (codes, by_tile) = gated(device, &gate, &up);
@@ -2698,7 +2698,7 @@ pub(in crate::models::decoder) fn forward<
                      wave: usize,
                      x: &NormRows<C>|
          -> WaveCodes<C> {
-            let x: NormCodes<C> = quantize::<{ Tu::Sub }, _, _, _, _, _, _>(device, x);
+            let x: NormCodes<C> = quantize(device, On::<{ Tu::Sub }, _>(x));
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -2975,7 +2975,7 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     (&attended, t),
                 );
-                let a: AttendedCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &a);
+                let a: AttendedCodes<C> = quantize(device, &a);
                 let codes = contramap::<pair::AttendedRoute<C>, { Transport::Tdma }, (), _>(
                     device, &a.codes,
                 );
@@ -3022,7 +3022,7 @@ pub(in crate::models::decoder) fn forward<
                     device,
                     &scales_next,
                 );
-                let a: AttendedCodes<C> = quantize::<{ Tu::Main }, _, _, _, _, _, _>(device, &a);
+                let a: AttendedCodes<C> = quantize(device, &a);
                 codes_next = contramap::<pair::AttendedRoute<C>, { Transport::Tdma }, (), _>(
                     device, &a.codes,
                 );

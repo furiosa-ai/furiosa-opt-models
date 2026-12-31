@@ -5,10 +5,11 @@ use super::kernel::{Contraction, Tiling};
 use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
 use crate::Module;
 use crate::functional::linear::Linear;
+use crate::functional::quantization::Quantize;
 use crate::functional::quantization::nvfp4::{Group, Quantization};
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
-use crate::tensor::quantization::{GroupScales, ScalePoint, Scaled, TensorScale};
+use crate::tensor::quantization::{GroupScales, InputScales, ScalePoint, Scaled, TensorScale};
 use crate::tensor::{Chip, quantization};
 use furiosa_opt_std::prelude::*;
 
@@ -43,29 +44,33 @@ type Elements<O> = m![O % ({ Block<O> }) = 4];
 type Tile<I, O> = DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, I % (I / 2)]>;
 
 /// `input` with each element replaced by its E2M1 code times its block's E4M3 scale.
-pub(crate) fn quantize_half<I: AxisName>(
-    device: &mut Device,
-    input: Half<I>,
-    global: &HbmTensor<f32, m![1], m![1 # 8]>,
-    restore: &HbmTensor<f32, m![1], m![1 # 8]>,
-) -> Half<I> {
-    let input: Grouped<I, bf16> = input.relabel();
-    let global = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, global);
-    let global =
-        contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            global.view(),
-        );
-    let restore = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, restore);
-    let restore =
-        contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            restore.view(),
-        );
-    let (codes, scale) = Single::<I>::codes(device, || input.view(), (&global, &restore));
-    let quantized: Grouped<I, bf16> = Single::<I>::restored(device, codes.view(), &scale, ());
-    // SAFETY: the inverse of the relabel above.
-    unsafe { quantized.reshape() }
+impl<I: AxisName> Quantize<Half<I>> for (Half<I>, &InputScales) {
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Half<I> {
+        let (
+            input,
+            InputScales {
+                global, restore, ..
+            },
+        ) = self;
+        let input: Grouped<I, bf16> = input.relabel();
+        let global = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, global);
+        let global =
+            contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                global.view(),
+            );
+        let restore = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, restore);
+        let restore =
+            contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                restore.view(),
+            );
+        let (codes, scale) = Single::<I>::codes(device, || input.view(), (&global, &restore));
+        let quantized: Grouped<I, bf16> = Single::<I>::restored(device, codes.view(), &scale, ());
+        // SAFETY: the inverse of the relabel above.
+        unsafe { quantized.reshape() }
+    }
 }
 
 /// One contiguous row, both widths positive multiples of 256; two rows' block scales of each
@@ -174,7 +179,6 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::tensor::quantization::InputScales;
     use crate::tensor::quantization::{Activations, Quantization};
     use crate::tensor::scalar::Finite;
     use furiosa_opt_std::runtime::launch;

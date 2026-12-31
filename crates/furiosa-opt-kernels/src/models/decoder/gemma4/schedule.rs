@@ -24,6 +24,7 @@ use crate::functional::linear::kernel::{self as dense, Staged};
 use crate::functional::linear::linear;
 use crate::functional::linear::nvfp4::panels::{self as coded, Projected};
 use crate::functional::normalization::{self, EPSILON};
+use crate::functional::quantization::quantize;
 use crate::functional::rotary::Rotation;
 use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;
@@ -41,6 +42,7 @@ use crate::tensor::cache::{Blocks, KeyValue};
 use crate::tensor::layout::{Eight, Sixteen};
 use crate::tensor::live::{self, Live};
 use crate::{Module, Scheduled};
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// A launch's rows of `Width` features in DM, a slice a part of the features.
@@ -380,7 +382,7 @@ where
     let Together(down) = &layer.mlp.down_proj;
     let first = gate.land(device);
     let normed = (layer.pre_feedforward_layernorm.0).forward(&mut *device, &hidden);
-    let rows = coded::quantize::<Batch, _, _, _, _>(device, live, &gate.extra.1, &normed);
+    let rows = quantize(device, (live, &normed, &gate.extra.1, PhantomData::<Batch>));
     let rows: Rows<Hidden> = Store.forward(&mut *device, (&rows, live));
     let staged = coded::stage(device, live, &rows);
     let gated = gate.project(device, live, first, &staged);
@@ -389,7 +391,10 @@ where
     let raised = up.project(device, live, second, &staged);
     let product = multiply(device, live, &gated, &raised);
     let third = down.land(device);
-    let rows = coded::quantize::<Eight, _, _, _, _>(device, live, &down.extra.1, &product);
+    let rows = quantize(
+        device,
+        (live, &product, &down.extra.1, PhantomData::<Eight>),
+    );
     let rows = coded::store::<Hidden, Intermediate, _>(device, live, &rows);
     let staged = coded::stage(device, live, &rows);
     let branch = down.project(device, live, third, &staged);
