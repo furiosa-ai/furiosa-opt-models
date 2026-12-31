@@ -2,7 +2,7 @@
 
 mod cache;
 mod draft;
-pub(crate) use draft::draft_plan;
+pub(crate) use draft::{DraftProposalError, draft_plan};
 mod instance;
 mod load;
 mod offload;

@@ -133,6 +133,9 @@ fn inspect_checkpoint_snapshot(
             Err(decoder_error) => inspect_encoder().map_err(|encoder_error| ServeError::Unsupported(format!("model {:?} is neither a loadable decoder ({decoder_error}) nor a media encoder ({encoder_error})",model.alias)))?,
         },
     };
+    if let Some(task) = info.task {
+        model.validate_task(task)?;
+    }
     if let Some(expected) = model.decoder_output.execution_output() {
         if output.map(Into::into) != Some(expected) {
             return Err(ServeError::Unsupported(format!(

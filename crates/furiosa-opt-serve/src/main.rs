@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use furiosa_opt_serve::{
-    BenchmarkPlan, BenchmarkWorkload, HttpServer, HttpServerConfig, ServeConfig, ServeError,
-    ServingEngine,
+    BenchmarkPlan, BenchmarkWorkload, HttpServer, HttpServerConfig, ServeError, ServingEngine,
+    ServingEngineConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -65,8 +65,8 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
         None => {
             let (config, http) = load_config(&config)?;
             http.validate()?;
-            let engine = ServingEngine::builder(config).build().await?;
-            HttpServer::new(engine, http).serve().await
+            let engine = ServingEngine::start(config).await?;
+            HttpServer::start(engine, http).await
         }
         Some(Command::Bench {
             model,
@@ -101,7 +101,7 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
             }
             .with_ignore_eos(ignore_eos);
             let (config, _) = load_config(&config)?;
-            let engine = ServingEngine::builder(config).build().await?;
+            let engine = ServingEngine::start(config).await?;
             let report = engine.benchmark(plan).await;
             let shutdown = engine.shutdown().await;
             let report = report?;
@@ -118,12 +118,12 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
     }
 }
 
-fn load_config(path: &Path) -> Result<(ServeConfig, HttpServerConfig), ServeError> {
+fn load_config(path: &Path) -> Result<(ServingEngineConfig, HttpServerConfig), ServeError> {
     parse_config(&std::fs::read_to_string(path)?)
 }
 
 // Keep the CLI's existing flat TOML layout while the library separates engine and HTTP settings.
-fn parse_config(text: &str) -> Result<(ServeConfig, HttpServerConfig), ServeError> {
+fn parse_config(text: &str) -> Result<(ServingEngineConfig, HttpServerConfig), ServeError> {
     let mut value: toml::Value = toml::from_str(text)?;
     let table = value
         .as_table_mut()
@@ -140,7 +140,7 @@ fn parse_config(text: &str) -> Result<(ServeConfig, HttpServerConfig), ServeErro
     {
         http.max_request_bytes = max_request_bytes.try_into()?;
     }
-    let config: ServeConfig = value.try_into()?;
+    let config: ServingEngineConfig = value.try_into()?;
     config.validate()?;
     Ok((config, http))
 }
@@ -207,7 +207,7 @@ mod tests {
     [limits]
     max_request_bytes = 1024
     max_batch_items = 8
-    media_workers = 1
+    cpu_workers = 1
     [limits.input]
     max_text_bytes = 4096
     "#,
@@ -230,12 +230,12 @@ mod tests {
         );
         assert_eq!(
             engine.limits.input.max_text_bytes,
-            ServeConfig::default().limits.input.max_text_bytes
+            ServingEngineConfig::default().limits.input.max_text_bytes
         );
-        assert!(toml::from_str::<ServeConfig>("bind = '127.0.0.1:9000'").is_err());
+        assert!(toml::from_str::<ServingEngineConfig>("bind = '127.0.0.1:9000'").is_err());
         assert!(
-            toml::from_str::<ServeConfig>(
-                "[limits]\nmax_request_bytes = 1024\nmax_batch_items = 8\nmedia_workers = 1"
+            toml::from_str::<ServingEngineConfig>(
+                "[limits]\nmax_request_bytes = 1024\nmax_batch_items = 8\ncpu_workers = 1"
             )
             .is_err()
         );

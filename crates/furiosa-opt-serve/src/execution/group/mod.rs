@@ -5,12 +5,12 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc,
     },
     time::Instant,
 };
 
 use crate::topology::ModelTopology;
+use futures_util::FutureExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -19,13 +19,13 @@ use crate::execution::GenerationStopMatcher;
 use crate::{
     checkpoint::CheckpointSnapshot,
     config::ModelConfig,
+    cpu::CpuWorkLimiter,
     error::ServeError,
     execution::model::DecoderGroupLoadPlan,
     execution::{
         cache::{CacheNamespace, SequenceCacheLease},
         model::{CacheBudget, DecoderGroupInstance, DecoderOutput, DecoderStepError},
     },
-    lifecycle::worker_runtime,
     placement::ModelGroupPlacement,
     preprocessing::Processor,
     request::{GenerationEvent, RequestContext},
@@ -79,6 +79,7 @@ struct WorkerState {
     group: DecoderGroupInstance,
     scheduler: Scheduler,
     processor: Arc<Processor>,
+    cpu_workers: CpuWorkLimiter,
     cache_namespace_prefix: String,
     model_config: ModelConfig,
     snapshot: CheckpointSnapshot,
@@ -138,6 +139,8 @@ impl DecoderGroupHandle {
                 self.id.get()
             )));
         }
+        let deadline = context.deadline();
+        let submission_cancel = cancel.clone();
         let (events, receiver) = mpsc::channel(16);
         let (accepted, acceptance) = tokio::sync::oneshot::channel();
         let command = Command {
@@ -149,17 +152,21 @@ impl DecoderGroupHandle {
             accepted,
             events,
         };
-        self.commands
-            .try_send(WorkerMessage::Submit(command))
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    ServeError::Capacity("model-group command queue is full".into())
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    ServeError::ModelUnavailable("model-group command queue is closed".into())
-                }
-            })?;
-        match acceptance.await {
+        crate::lifecycle::wait_with_lifecycle(
+            self.commands.send(WorkerMessage::Submit(command)),
+            &submission_cancel,
+            deadline,
+        )
+        .await?
+        .map_err(|_| {
+            ServeError::ModelUnavailable(format!(
+                "model DP group {} stopped during submission",
+                self.id.get()
+            ))
+        })?;
+        match crate::lifecycle::wait_with_lifecycle(acceptance, &submission_cancel, deadline)
+            .await?
+        {
             Ok(Ok(())) => Ok(ReceiverStream::new(receiver)),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(ServeError::ModelUnavailable(format!(
@@ -185,9 +192,10 @@ impl DecoderGroupHandle {
                 self.id.get()
             )));
         }
+        let submission_cancel = cancel.clone();
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.commands
-            .try_send(WorkerMessage::Score {
+        crate::lifecycle::wait_with_lifecycle(
+            self.commands.send(WorkerMessage::Score {
                 inputs,
                 all,
                 adapter,
@@ -195,23 +203,29 @@ impl DecoderGroupHandle {
                 cancel,
                 deadline,
                 reply,
-            })
-            .map_err(|_| {
-                ServeError::Capacity(format!(
-                    "model DP group {} command queue is full or closed",
-                    self.id.get()
-                ))
-            })?;
-        receiver.await.map_err(|_| {
+            }),
+            &submission_cancel,
+            deadline,
+        )
+        .await?
+        .map_err(|_| {
             ServeError::ModelUnavailable(format!(
-                "model DP group {} stopped during scoring",
+                "model DP group {} stopped during scoring submission",
                 self.id.get()
             ))
-        })?
+        })?;
+        crate::lifecycle::wait_with_lifecycle(receiver, &submission_cancel, deadline)
+            .await?
+            .map_err(|_| {
+                ServeError::ModelUnavailable(format!(
+                    "model DP group {} stopped during scoring",
+                    self.id.get()
+                ))
+            })?
     }
 }
 
-pub(super) fn run_group_thread(
+pub(super) async fn run_group_actor(
     model: ModelConfig,
     snapshot: CheckpointSnapshot,
     topology: ModelTopology,
@@ -219,22 +233,18 @@ pub(super) fn run_group_thread(
     scheduler_config: SchedulerConfig,
     processor: Arc<Processor>,
     commands: mpsc::Receiver<WorkerMessage>,
-    ready: std_mpsc::SyncSender<Result<WorkerInfo, String>>,
+    ready: tokio::sync::oneshot::Sender<Result<WorkerInfo, String>>,
     healthy: Arc<AtomicBool>,
     stopped: tokio::sync::watch::Sender<bool>,
     worker_failure: tokio::sync::watch::Sender<Option<String>>,
     devices: crate::devices::Devices,
+    cpu_workers: CpuWorkLimiter,
 ) {
     let chips_for_log = placement.chips().to_vec();
-    let runtime = match worker_runtime() {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            let _ = ready.send(Err(format!("create worker runtime: {error}")));
-            return;
-        }
-    };
-    let worker = runtime.block_on(async {
-        initialize_worker(
+    let mut ready = Some(ready);
+    let mut started = false;
+    let result = std::panic::AssertUnwindSafe(async {
+        let (mut state, info) = match initialize_worker(
             &model,
             &snapshot,
             topology,
@@ -242,37 +252,61 @@ pub(super) fn run_group_thread(
             &scheduler_config,
             processor,
             devices,
+            cpu_workers,
         )
         .await
-    });
-    let (mut state, info) = match worker {
-        Ok(worker) => worker,
-        Err(error) => {
-            let _ = ready.send(Err(error.to_string()));
-            return;
-        }
-    };
-    for adapter in &model.adapters {
-        let operation = crate::request::ModelControl::LoadAdapter {
-            name: adapter.name.clone(),
-            checkpoint: adapter.checkpoint.clone(),
-            revision: adapter.revision.clone(),
-            pinned: adapter.pinned,
-            replace: false,
+        {
+            Ok(worker) => worker,
+            Err(error) => {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Err(error.to_string()));
+                }
+                return Ok(());
+            }
         };
-        if let Err(error) = runtime.block_on(control::operate(&mut state, operation)) {
-            let _ = ready.send(Err(error.to_string()));
-            return;
+        for adapter in &model.adapters {
+            let operation = crate::request::ModelControl::LoadAdapter {
+                name: adapter.name.clone(),
+                checkpoint: adapter.checkpoint.clone(),
+                revision: adapter.revision.clone(),
+                pinned: adapter.pinned,
+                replace: false,
+            };
+            let (next_state, result) = control::operate(state, operation).await;
+            state = next_state;
+            if let Err(error) = result {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Err(error.to_string()));
+                }
+                return Ok(());
+            }
         }
-    }
-    if ready.send(Ok(info)).is_err() {
-        return;
-    }
-    healthy.store(true, Ordering::Release);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(run_worker(&mut state, commands, &healthy))
-    }));
-    if let Err(payload) = result {
+        if ready
+            .take()
+            .expect("startup sender is present until worker becomes ready")
+            .send(Ok(info))
+            .is_err()
+        {
+            return Ok(());
+        }
+        started = true;
+        healthy.store(true, Ordering::Release);
+        if let Err(payload) = std::panic::AssertUnwindSafe(run_worker(state, commands, &healthy))
+            .catch_unwind()
+            .await
+        {
+            Err(payload)
+        } else {
+            Ok(())
+        }
+    })
+    .catch_unwind()
+    .await;
+    let panic = match result {
+        Ok(Ok(())) => None,
+        Ok(Err(payload)) | Err(payload) => Some(payload),
+    };
+    if let Some(payload) = panic {
         healthy.store(false, Ordering::Release);
         let reason = payload
             .downcast_ref::<&str>()
@@ -284,9 +318,12 @@ pub(super) fn run_group_thread(
             model.alias, chips_for_log
         );
         tracing::error!(model = %model.alias, chips = ?chips_for_log, panic = reason, "opt-models worker panicked");
-        worker_failure.send_replace(Some(failure));
+        if started {
+            worker_failure.send_replace(Some(failure));
+        } else if let Some(ready) = ready.take() {
+            let _ = ready.send(Err(failure));
+        }
     }
-    drop(state);
     healthy.store(false, Ordering::Release);
     stopped.send_replace(true);
 }
@@ -299,6 +336,7 @@ async fn initialize_worker(
     scheduler_config: &SchedulerConfig,
     processor: Arc<Processor>,
     devices: crate::devices::Devices,
+    cpu_workers: CpuWorkLimiter,
 ) -> Result<(WorkerState, WorkerInfo), ServeError> {
     let draft_plan =
         crate::execution::model::draft_plan(model, snapshot, topology.tensor_parallel()).await?;
@@ -331,16 +369,22 @@ async fn initialize_worker(
     }
     let mut blocks = model.kv_cache_blocks;
     if let Some(draft) = &draft_plan {
-        let target = crate::execution::model::decoder::DecoderLoadPlan::resolve(
-            snapshot,
-            model.decoder_options(topology.tensor_parallel()),
-            model.decoder_output.execution_output(),
-        )?;
-        let target_bytes = crate::execution::model::decoder::DecoderInstance::required_cache_bytes(
-            target.spec(),
-            topology.tensor_parallel(),
-            1,
-        )?;
+        let target_snapshot = snapshot.clone();
+        let target_model = model.clone();
+        let target_bytes = tokio::task::spawn_blocking(move || {
+            let target = crate::execution::model::decoder::DecoderLoadPlan::resolve(
+                &target_snapshot,
+                target_model.decoder_options(topology.tensor_parallel()),
+                target_model.decoder_output.execution_output(),
+            )?;
+            crate::execution::model::decoder::DecoderInstance::required_cache_bytes(
+                target.spec(),
+                topology.tensor_parallel(),
+                1,
+            )
+        })
+        .await
+        .map_err(|error| ServeError::Internal(format!("target decoder plan task: {error}")))??;
         let draft_bytes = crate::execution::model::decoder::DecoderInstance::required_cache_bytes(
             draft.plan.spec(),
             topology.tensor_parallel(),
@@ -370,13 +414,32 @@ async fn initialize_worker(
         );
     }
     let cache_budget = CacheBudget::new(blocks, model.max_kv_cache_bytes_per_group)?;
-    let load_plan =
-        DecoderGroupLoadPlan::resolve(snapshot, topology, placement, cache_budget, model)?;
+    let plan_snapshot = snapshot.clone();
+    let plan_model = model.clone();
+    let load_plan = tokio::task::spawn_blocking(move || {
+        DecoderGroupLoadPlan::resolve(
+            &plan_snapshot,
+            topology,
+            placement,
+            cache_budget,
+            &plan_model,
+        )
+    })
+    .await
+    .map_err(|error| ServeError::Internal(format!("decoder group plan task: {error}")))??;
     task_for_output(load_plan.output(), model.task_profile.as_ref())?;
-    let mut group = load_plan.load(&devices)?;
-    if let Some(draft) = draft_plan {
-        group.attach_draft(draft, cache_budget, &devices, model.enable_sleep_mode)?;
-    }
+    let enable_sleep_mode = model.enable_sleep_mode;
+    let group = tokio::task::spawn_blocking(move || {
+        let mut group = load_plan.load(&devices)?;
+        if let Some(draft) = draft_plan {
+            group.attach_draft(draft, cache_budget, &devices, enable_sleep_mode)?;
+        }
+        Ok::<_, ServeError>(group)
+    })
+    .await
+    .map_err(|error| {
+        ServeError::Internal(format!("decoder group initialization task: {error}"))
+    })??;
     let profile = group.profile().decoder();
     let output = profile.output();
     if profile.row_limit() == 0 || profile.context_window() == 0 {
@@ -399,6 +462,7 @@ async fn initialize_worker(
             group,
             scheduler,
             processor,
+            cpu_workers,
             sequences: BTreeMap::new(),
             cache_namespace_prefix,
             model_config: model.clone(),
@@ -418,7 +482,7 @@ async fn initialize_worker(
 }
 
 async fn run_worker(
-    state: &mut WorkerState,
+    mut state: WorkerState,
     mut commands: mpsc::Receiver<WorkerMessage>,
     healthy: &AtomicBool,
 ) {
@@ -431,14 +495,16 @@ async fn run_worker(
                 commands_closed = true;
             }
             Ok(message) => {
-                if handle_message(state, message, healthy).await {
+                let (next_state, should_stop) = handle_message(state, message, healthy).await;
+                state = next_state;
+                if should_stop {
                     return;
                 }
             }
             Err(mpsc::error::TryRecvError::Empty) => {}
             Err(mpsc::error::TryRecvError::Disconnected) => commands_closed = true,
         }
-        cancel_finished(state);
+        cancel_finished(&mut state);
         if commands_closed
             && commands.is_empty()
             && state.scheduler.active_len() == 0
@@ -447,11 +513,18 @@ async fn run_worker(
             return;
         }
         let readiness = state
-            .sequences
-            .iter()
-            .map(|(id, sequence)| {
-                if state.pressure_sequence.is_some_and(|chosen| chosen != *id) {
-                    return Ok(SequenceReadiness::Idle { sequence_id: *id });
+            .scheduler
+            .readiness_ids()
+            .into_iter()
+            .map(|id| {
+                let sequence = state.sequences.get(&id).ok_or_else(|| {
+                    ServeError::Internal(format!(
+                        "scheduler sequence {} has no execution state",
+                        id.get()
+                    ))
+                })?;
+                if state.pressure_sequence.is_some_and(|chosen| chosen != id) {
+                    return Ok(SequenceReadiness::Idle { sequence_id: id });
                 }
                 let prompt_start = sequence
                     .lease
@@ -476,19 +549,19 @@ async fn run_worker(
                         id.get()
                     ))),
                     (Some(prompt_rows_remaining), false) => Ok(SequenceReadiness::Prefill {
-                        sequence_id: *id,
+                        sequence_id: id,
                         prompt_start,
                         prompt_rows_remaining,
                     }),
-                    (None, true) => Ok(SequenceReadiness::Decode { sequence_id: *id }),
-                    (None, false) => Ok(SequenceReadiness::Idle { sequence_id: *id }),
+                    (None, true) => Ok(SequenceReadiness::Decode { sequence_id: id }),
+                    (None, false) => Ok(SequenceReadiness::Idle { sequence_id: id }),
                 }
             })
             .collect::<Result<Vec<_>, _>>();
         let readiness = match readiness {
             Ok(readiness) => readiness,
             Err(error) => {
-                fail_worker(state, healthy, error.to_string());
+                fail_worker(&mut state, healthy, error.to_string());
                 return;
             }
         };
@@ -526,7 +599,10 @@ async fn run_worker(
                         commands_closed = true;
                     }
                     Some(message) => {
-                        if handle_message(state, message, healthy).await {
+                        let (next_state, should_stop) =
+                            handle_message(state, message, healthy).await;
+                        state = next_state;
+                        if should_stop {
                             return;
                         }
                     }
@@ -535,28 +611,29 @@ async fn run_worker(
                 continue;
             }
             Err(error) => {
-                fail_worker(state, healthy, error.to_string());
+                fail_worker(&mut state, healthy, error.to_string());
                 return;
             }
         };
-        if let Err(error) = execute_step(state, plan).await {
-            fail_worker(state, healthy, error.to_string());
+        if let Err(error) = execute_step(&mut state, plan).await {
+            fail_worker(&mut state, healthy, error.to_string());
             return;
         }
     }
 }
 
 async fn handle_message(
-    state: &mut WorkerState,
+    mut state: WorkerState,
     message: WorkerMessage,
     healthy: &AtomicBool,
-) -> bool {
+) -> (WorkerState, bool) {
     match message {
         WorkerMessage::Control { command, reply } => {
-            let result = control::handle(state, command).await;
+            let (next_state, result) = control::handle(state, command).await;
+            state = next_state;
             healthy.store(state.group.is_ready(), Ordering::Release);
             let _ = reply.send(result);
-            false
+            (state, false)
         }
         WorkerMessage::Shutdown => unreachable!("shutdown is handled by the worker loop"),
         WorkerMessage::Submit(command) => {
@@ -564,10 +641,10 @@ async fn handle_message(
                 let _ = command.accepted.send(Err(ServeError::ModelUnavailable(
                     "model admission is paused".into(),
                 )));
-                return false;
+                return (state, false);
             }
-            admit(state, command).await;
-            false
+            admit(&mut state, command).await;
+            (state, false)
         }
         WorkerMessage::ProbePrefix {
             namespace,
@@ -578,7 +655,7 @@ async fn handle_message(
             let _ = reply.send(PrefixProbe {
                 cached_prefix_tokens,
             });
-            false
+            (state, false)
         }
         WorkerMessage::Score {
             inputs,
@@ -593,20 +670,21 @@ async fn handle_message(
                 let _ = reply.send(Err(ServeError::ModelUnavailable(
                     "model admission is paused".into(),
                 )));
-                return false;
+                return (state, false);
             }
             let result =
-                execute_scores(state, inputs, all, adapter, tenant, cancel, deadline).await;
-            let failure = match &result {
-                Err(ServeError::Device(message)) => Some(message.clone()),
-                _ => None,
-            };
-            let _ = reply.send(result);
+                execute_scores(&mut state, inputs, all, adapter, tenant, cancel, deadline).await;
+            let failure = result
+                .as_ref()
+                .err()
+                .filter(|error| error.retires_group)
+                .map(|error| error.error.to_string());
+            let _ = reply.send(result.map_err(|error| error.error));
             if let Some(message) = failure {
-                fail_worker(state, healthy, message);
-                true
+                fail_worker(&mut state, healthy, message);
+                (state, true)
             } else {
-                false
+                (state, false)
             }
         }
     }
@@ -627,5 +705,91 @@ fn decoder_step_error(error: DecoderStepError) -> ServeError {
         DecoderStepError::Rejected { cause, .. }
         | DecoderStepError::CacheInvalidated(cause)
         | DecoderStepError::FailedAfterAccept(cause) => cause.into(),
+    }
+}
+
+#[cfg(test)]
+mod mailbox_tests {
+    use super::*;
+    use crate::request::{Prompt, RequestMetadata, SamplingConfig};
+
+    fn decoder_group_handle(commands: mpsc::Sender<WorkerMessage>) -> DecoderGroupHandle {
+        let (_, stopped) = tokio::sync::watch::channel(false);
+        let (_, failure) = tokio::sync::watch::channel(None);
+        DecoderGroupHandle {
+            id: crate::scheduling::GroupId::new(0),
+            commands,
+            healthy: Arc::new(AtomicBool::new(true)),
+            accepting: Arc::new(AtomicBool::new(true)),
+            stopped,
+            failure,
+            task: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn submission() -> (PreparedGeneration, RequestContext) {
+        let generation = PreparedGeneration {
+            prompt_tokens: vec![1],
+            max_cached_prefix_tokens: 0,
+            max_output_tokens: 1,
+            sampling: crate::request::SamplingConfig::default(),
+        };
+        let input = crate::request::GenerateInput::new(
+            Prompt::Text("test".into()),
+            1,
+            SamplingConfig::default(),
+        )
+        .unwrap();
+        let context = crate::request::ServiceRequest::new("test", input)
+            .unwrap()
+            .with_metadata(RequestMetadata::default())
+            .into_parts()
+            .1
+            .into_context();
+        (generation, context)
+    }
+
+    #[tokio::test]
+    async fn a_full_mailbox_backpressures_generation_submission_until_capacity_opens() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        assert!(commands.try_send(WorkerMessage::Shutdown).is_ok());
+        let handle = decoder_group_handle(commands);
+        let cancel = CancellationToken::new();
+        let (generation, context) = submission();
+        let submit = tokio::spawn(async move {
+            handle
+                .submit_generation(generation, context, 0, cancel)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!submit.is_finished());
+
+        assert!(matches!(
+            receiver.recv().await,
+            Some(WorkerMessage::Shutdown)
+        ));
+        let Some(WorkerMessage::Submit(command)) = receiver.recv().await else {
+            panic!("submission should enter after one mailbox slot opens");
+        };
+        command.accepted.send(Ok(())).unwrap();
+        assert!(submit.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_submission_does_not_wait_for_a_full_mailbox() {
+        let (commands, _receiver) = mpsc::channel(1);
+        assert!(commands.try_send(WorkerMessage::Shutdown).is_ok());
+        let handle = decoder_group_handle(commands);
+        let cancel = CancellationToken::new();
+        let submit_cancel = cancel.clone();
+        let (generation, context) = submission();
+        let submit = tokio::spawn(async move {
+            handle
+                .submit_generation(generation, context, 0, submit_cancel)
+                .await
+        });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        assert!(matches!(submit.await.unwrap(), Err(ServeError::Cancelled)));
     }
 }

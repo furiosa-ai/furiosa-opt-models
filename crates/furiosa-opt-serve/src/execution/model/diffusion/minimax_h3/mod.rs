@@ -7,21 +7,19 @@ mod teacache;
 pub(crate) use layout::H3LatentLayout;
 pub(crate) use teacache::TeaCacheState;
 
-use crate::{ServeError, checkpoint::CheckpointSnapshot, execution::model::read_f32_values};
+use crate::{
+    ServeError, checkpoint::CheckpointSnapshot, cpu::CpuWorkLimiter,
+    execution::model::read_f32_values, request::RequestContext,
+};
 use furiosa_opt_models::{Diffusion, Dtype, Tensor, diffusion, host};
 use furiosa_opt_std::prelude::{Device, Placement};
-use std::{collections::HashSet, io, sync::Arc};
-use tokio::sync::Mutex;
+use std::{collections::HashSet, io};
+use tokio_util::sync::CancellationToken;
 
-struct LoadedPipeline {
+/// One loaded pipeline and its group-owned device.
+pub struct H3PipelineInstance {
     model: Diffusion,
     device: Device,
-}
-
-/// One loaded pipeline and its group-owned device, shared by the video worker.
-#[derive(Clone)]
-pub struct H3PipelineInstance {
-    loaded: Arc<Mutex<LoadedPipeline>>,
     shifts: [f32; 2],
 }
 
@@ -29,9 +27,9 @@ impl H3PipelineInstance {
     pub fn shifts(&self) -> [f32; 2] {
         self.shifts
     }
-    pub async fn encode_text(&self, tokens: &[i32]) -> io::Result<diffusion::Metadata> {
-        let mut loaded = self.loaded.lock().await;
-        let LoadedPipeline { model, device } = &mut *loaded;
+    pub async fn encode_text(&mut self, tokens: &[i32]) -> io::Result<diffusion::Metadata> {
+        let model = &mut self.model;
+        let device = &mut self.device;
         let bytes = tokens
             .iter()
             .flat_map(|token| token.to_le_bytes())
@@ -42,14 +40,16 @@ impl H3PipelineInstance {
             .forward(device, &tokens)
             .await
             .map_err(io::Error::other)?;
-        let positions = H3LatentLayout::positions_for_tokens(tokens.shape()[0])?;
+        let token_count = tokens.shape()[0];
+        let positions = H3LatentLayout::positions_for_tokens(token_count)?;
+        let position_count = positions.len();
         let bytes = positions
             .iter()
             .flatten()
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>();
         let position =
-            Tensor::<host::Dram>::from_bytes(&bytes, vec![positions.len(), 3], Dtype::F64)
+            Tensor::<host::Dram>::from_bytes(&bytes, vec![position_count, 3], Dtype::F64)
                 .map_err(io::Error::other)?;
         model
             .metadata(&diffusion::Input {
@@ -63,26 +63,29 @@ impl H3PipelineInstance {
     }
 
     pub(crate) async fn denoise_step(
-        &self,
+        &mut self,
         metadata: &diffusion::Metadata,
-        video: Arc<[f32]>,
-        audio: Arc<[f32]>,
+        video_bytes: Vec<u8>,
+        audio_bytes: Vec<u8>,
         timesteps: [f32; 2],
         cache: Option<&crate::profiles::TeaCacheConfig>,
         state: &mut TeaCacheState,
+        cpu_workers: &CpuWorkLimiter,
+        context: &RequestContext,
+        cancel: &CancellationToken,
     ) -> io::Result<(Vec<f32>, Vec<f32>)> {
-        let mut loaded = self.loaded.lock().await;
-        let LoadedPipeline { model, device } = &mut *loaded;
+        let model = &mut self.model;
+        let device = &mut self.device;
         let video = upload(
             device,
-            floats(&video),
+            video_bytes,
             H3LatentLayout::T2VA_VIDEO_ROWS.to_vec(),
             Dtype::F32,
         )
         .await?;
         let audio = upload(
             device,
-            floats(&audio),
+            audio_bytes,
             H3LatentLayout::T2VA_AUDIO_ROWS.to_vec(),
             Dtype::F32,
         )
@@ -110,8 +113,10 @@ impl H3PipelineInstance {
                 .forward(device, &hidden, &time, metadata)
                 .await
                 .map_err(io::Error::other)?;
-            let probe = read_f32_values(&hidden, device).await?;
-            let full = state.full(&probe, config);
+            let probe = read_f32_values(&hidden, device, cpu_workers.clone()).await?;
+            let (full, probe) = state
+                .evaluate(probe, config, cpu_workers, context, cancel)
+                .await?;
             if full {
                 state.previous = None;
                 state.residual = None;
@@ -121,47 +126,69 @@ impl H3PipelineInstance {
                         .await
                         .map_err(io::Error::other)?;
                 }
-                let final_rows = read_f32_values(&hidden, device).await?;
-                state.residual = Some(
-                    final_rows
-                        .iter()
-                        .zip(&probe)
-                        .map(|(&final_row, &probe)| {
-                            let residual = final_row - probe;
-                            if hidden.dtype() == Dtype::Bf16 {
-                                furiosa_opt_std::prelude::bf16::from_f32(residual).to_f32()
-                            } else {
-                                residual
+                let final_rows = read_f32_values(&hidden, device, cpu_workers.clone()).await?;
+                let dtype = hidden.dtype();
+                let residual_cancel = cancel.clone();
+                let deadline = context.deadline();
+                let (residual, probe) = cpu_workers
+                    .spawn_blocking(cancel, deadline, "H3 TeaCache residual task", move || {
+                        let mut residual = Vec::with_capacity(final_rows.len());
+                        for (index, (&final_row, &probe)) in
+                            final_rows.iter().zip(&probe).enumerate()
+                        {
+                            if index % 16_384 == 0 {
+                                crate::lifecycle::check_lifecycle(&residual_cancel, deadline)?;
                             }
-                        })
-                        .collect(),
-                );
+                            let value = final_row - probe;
+                            residual.push(if dtype == Dtype::Bf16 {
+                                furiosa_opt_std::prelude::bf16::from_f32(value).to_f32()
+                            } else {
+                                value
+                            });
+                        }
+                        Ok((residual, probe))
+                    })
+                    .await
+                    .map_err(io::Error::other)?;
+                state.residual = Some(residual);
             } else {
                 let residual = state
                     .residual
-                    .as_ref()
+                    .take()
                     .expect("cache decision requires residual");
-                let reused = probe
-                    .iter()
-                    .zip(residual)
-                    .map(|(&probe, &residual)| probe + residual)
-                    .collect::<Vec<_>>();
-                let bytes = match hidden.dtype() {
-                    Dtype::Bf16 => reused
-                        .iter()
-                        .flat_map(|&value| {
-                            furiosa_opt_std::prelude::bf16::from_f32(value)
-                                .to_bits()
-                                .to_le_bytes()
-                        })
-                        .collect(),
-                    Dtype::F32 => floats(&reused),
-                    dtype => {
-                        return Err(io::Error::other(format!(
-                            "TeaCache does not support hidden dtype {dtype:?}"
-                        )));
-                    }
-                };
+                let dtype = hidden.dtype();
+                let reuse_cancel = cancel.clone();
+                let deadline = context.deadline();
+                let (probe, residual, bytes) = cpu_workers
+                    .spawn_blocking(cancel, deadline, "H3 TeaCache reuse task", move || {
+                        if !matches!(dtype, Dtype::Bf16 | Dtype::F32) {
+                            return Err(ServeError::Unsupported(format!(
+                                "TeaCache does not support hidden dtype {dtype:?}"
+                            )));
+                        }
+                        let bytes_per_value = if dtype == Dtype::Bf16 { 2 } else { 4 };
+                        let mut bytes = Vec::with_capacity(probe.len() * bytes_per_value);
+                        for (index, (&probe, &residual)) in probe.iter().zip(&residual).enumerate()
+                        {
+                            if index % 16_384 == 0 {
+                                crate::lifecycle::check_lifecycle(&reuse_cancel, deadline)?;
+                            }
+                            let value = probe + residual;
+                            match dtype {
+                                Dtype::Bf16 => bytes.extend_from_slice(
+                                    &furiosa_opt_std::prelude::bf16::from_f32(value)
+                                        .to_bits()
+                                        .to_le_bytes(),
+                                ),
+                                Dtype::F32 => bytes.extend_from_slice(&value.to_le_bytes()),
+                                _ => unreachable!(),
+                            }
+                        }
+                        Ok((probe, residual, bytes))
+                    })
+                    .await
+                    .map_err(io::Error::other)?;
+                state.residual = Some(residual);
                 let host = Tensor::<host::Storage>::from_bytes(
                     bytes,
                     hidden.shape().to_vec(),
@@ -190,23 +217,39 @@ impl H3PipelineInstance {
             return Err(io::Error::other("H3 did not return audio/video velocities"));
         };
         Ok((
-            read_f32_values(&video, device).await?,
-            read_f32_values(&audio, device).await?,
+            read_f32_values(&video, device, cpu_workers.clone()).await?,
+            read_f32_values(&audio, device, cpu_workers.clone()).await?,
         ))
     }
 
     pub async fn decode_latents(
-        &self,
-        video: &[f32],
-        audio: &[f32],
+        &mut self,
+        video: Vec<f32>,
+        audio: Vec<f32>,
+        cpu_workers: &CpuWorkLimiter,
+        context: &RequestContext,
+        cancel: &CancellationToken,
     ) -> io::Result<(Tensor<host::Dram>, Tensor<host::Dram>)> {
-        let video = H3LatentLayout::unpack_t2va_video_rows(video)?;
-        let audio = H3LatentLayout::unpack_t2va_audio_rows(audio)?;
-        let mut loaded = self.loaded.lock().await;
-        let LoadedPipeline { model, device } = &mut *loaded;
+        let (video_bytes, audio_bytes) = cpu_workers
+            .spawn_blocking(
+                cancel,
+                context.deadline(),
+                "H3 latent layout conversion task",
+                move || {
+                    let video = H3LatentLayout::unpack_t2va_video_rows(&video)
+                        .map_err(|error| ServeError::Device(error.to_string()))?;
+                    let audio = H3LatentLayout::unpack_t2va_audio_rows(&audio)
+                        .map_err(|error| ServeError::Device(error.to_string()))?;
+                    Ok((floats(&video), floats(&audio)))
+                },
+            )
+            .await
+            .map_err(io::Error::other)?;
+        let model = &mut self.model;
+        let device = &mut self.device;
         let video = upload(
             device,
-            floats(&video),
+            video_bytes,
             H3LatentLayout::T2VA_VIDEO_LATENT_SHAPE.to_vec(),
             Dtype::F32,
         )
@@ -221,7 +264,7 @@ impl H3PipelineInstance {
             .map_err(io::Error::other)?;
         let audio = upload(
             device,
-            floats(&audio),
+            audio_bytes,
             H3LatentLayout::T2VA_AUDIO_LATENT_SHAPE.to_vec(),
             Dtype::F32,
         )
@@ -301,7 +344,8 @@ impl H3PipelineLoadPlan {
         .await
         .map_err(|error| ServeError::Internal(format!("H3 model load task: {error}")))??;
         Ok(H3PipelineInstance {
-            loaded: Arc::new(Mutex::new(LoadedPipeline { model, device })),
+            model,
+            device,
             shifts,
         })
     }

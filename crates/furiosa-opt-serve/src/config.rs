@@ -24,7 +24,7 @@ pub enum DpRoutingProfile {
 /// Models, admission limits, and scheduling policy owned by the serving engine.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ServeConfig {
+pub struct ServingEngineConfig {
     #[serde(default)]
     pub models: Vec<ModelConfig>,
     #[serde(default)]
@@ -35,7 +35,7 @@ pub struct ServeConfig {
     pub limits: RequestLimits,
 }
 
-impl Default for ServeConfig {
+impl Default for ServingEngineConfig {
     fn default() -> Self {
         Self {
             models: Vec::new(),
@@ -46,7 +46,7 @@ impl Default for ServeConfig {
     }
 }
 
-impl ServeConfig {
+impl ServingEngineConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ServeError> {
         let text = std::fs::read_to_string(path)?;
         let config: Self = toml::from_str(&text)?;
@@ -159,6 +159,60 @@ pub enum DecoderOutputMode {
 }
 
 impl ModelConfig {
+    pub(crate) fn validate_task(&self, task: crate::tasks::TaskKind) -> Result<(), ServeError> {
+        use crate::tasks::TaskKind;
+
+        if self.speculation.is_some() && task != TaskKind::Generate {
+            return Err(ServeError::Config(format!(
+                "model {:?} configures speculation for non-generation task {task:?}",
+                self.alias
+            )));
+        }
+        if self.tea_cache.is_some() && task != TaskKind::GenerateVideo {
+            return Err(ServeError::Config(format!(
+                "model {:?} configures TeaCache for non-video task {task:?}",
+                self.alias
+            )));
+        }
+        if (self.tool_parser.is_some() || self.reasoning_parser.is_some())
+            && task != TaskKind::Generate
+        {
+            return Err(ServeError::Config(format!(
+                "model {:?} configures chat parsing for non-generation task {task:?}",
+                self.alias
+            )));
+        }
+        if self
+            .task_profile
+            .as_ref()
+            .is_some_and(|profile| profile.task() != task)
+        {
+            return Err(ServeError::Config(format!(
+                "model {:?} scoring profile does not match task {task:?}",
+                self.alias
+            )));
+        }
+        let decoder_task = matches!(
+            task,
+            TaskKind::Generate | TaskKind::Embed | TaskKind::Rerank | TaskKind::Classify
+        );
+        if !decoder_task
+            && (self.decoder_output != DecoderOutputMode::Auto
+                || self.quantization.is_some()
+                || self.batch_invariant
+                || self.enable_sleep_mode
+                || self.host_kv_cache_bytes > 0
+                || self.enable_lora
+                || !self.adapters.is_empty())
+        {
+            return Err(ServeError::Config(format!(
+                "model {:?} configures decoder options for non-decoder task {task:?}",
+                self.alias
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn decoder_options(&self, chips: usize) -> furiosa_opt_models::decoder::Options {
         let mut options = furiosa_opt_models::decoder::Options::default().chips(chips);
         if let Some(architecture) = &self.architecture {
@@ -422,12 +476,14 @@ pub struct RequestLimits {
     #[serde(default)]
     pub input: InputLimits,
     /// Maximum item count in one task batch, not the server's waiting request queue.
-    #[serde(alias = "max_queued_requests")]
     pub max_batch_items: usize,
     /// Maximum independent completions requested by one generation request.
     #[serde(default = "default_max_choices")]
     pub max_choices: usize,
-    pub media_workers: usize,
+    /// Maximum concurrent CPU tasks shared by all models in this engine.
+    /// Defaults to the number of CPUs visible to the process; this is not a memory bound.
+    #[serde(default = "default_cpu_workers")]
+    pub cpu_workers: usize,
 }
 
 impl Default for RequestLimits {
@@ -436,7 +492,7 @@ impl Default for RequestLimits {
             input: InputLimits::default(),
             max_batch_items: 1_024,
             max_choices: default_max_choices(),
-            media_workers: 4,
+            cpu_workers: default_cpu_workers(),
         }
     }
 }
@@ -444,15 +500,15 @@ impl Default for RequestLimits {
 impl RequestLimits {
     fn validate(&self) -> Result<(), ServeError> {
         self.input.validate()?;
-        let values = [self.max_batch_items, self.max_choices, self.media_workers];
+        let values = [self.max_batch_items, self.max_choices, self.cpu_workers];
         if values.contains(&0) {
             return Err(ServeError::Config(
                 "request and media limits must be positive".into(),
             ));
         }
-        if self.media_workers > tokio::sync::Semaphore::MAX_PERMITS {
+        if self.cpu_workers > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(ServeError::Config(format!(
-                "media_workers exceeds Tokio's maximum of {}",
+                "cpu_workers exceeds Tokio's maximum of {}",
                 tokio::sync::Semaphore::MAX_PERMITS
             )));
         }
@@ -462,6 +518,12 @@ impl RequestLimits {
 
 const fn default_max_choices() -> usize {
     16
+}
+
+fn default_cpu_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get())
+        .unwrap_or(1)
 }
 
 const fn one() -> usize {
@@ -476,8 +538,6 @@ const fn default_kv_cache_bytes() -> usize {
     8 * 1024 * 1024 * 1024
 }
 
-const DEFAULT_MAX_QUEUED_PROMPT_TOKENS: usize = 1_048_576;
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecodeProfile {
@@ -491,18 +551,18 @@ pub enum DecodeProfile {
 #[serde(deny_unknown_fields)]
 pub struct SchedulerConfig {
     pub profile: DecodeProfile,
+    /// Maximum running generation sequences in each data-parallel model group.
     pub max_live_sequences: usize,
-    /// Waiting generation sequence count allowed in each model group.
-    pub max_queued_requests: usize,
-    /// Prompt-token IDs retained by waiting sequences in each model group.
-    #[serde(default = "default_max_queued_prompt_tokens")]
-    pub max_queued_prompt_tokens: usize,
+    /// Optional waiting generation sequence count limit enforced independently in each model
+    /// group's scheduler. `None` disables this count limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queued_requests: Option<usize>,
+    /// Optional queued prompt-token budget enforced independently in each model group's scheduler.
+    /// `None` disables this token limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queued_prompt_tokens: Option<usize>,
     pub step_token_budget: usize,
     pub prefill_chunk_tokens: usize,
-}
-
-const fn default_max_queued_prompt_tokens() -> usize {
-    DEFAULT_MAX_QUEUED_PROMPT_TOKENS
 }
 
 impl Default for SchedulerConfig {
@@ -510,8 +570,8 @@ impl Default for SchedulerConfig {
         Self {
             profile: DecodeProfile::Balanced,
             max_live_sequences: 128,
-            max_queued_requests: 1024,
-            max_queued_prompt_tokens: DEFAULT_MAX_QUEUED_PROMPT_TOKENS,
+            max_queued_requests: None,
+            max_queued_prompt_tokens: None,
             step_token_budget: 2048,
             prefill_chunk_tokens: 512,
         }
@@ -521,8 +581,8 @@ impl Default for SchedulerConfig {
 impl SchedulerConfig {
     pub fn validate(&self) -> Result<(), ServeError> {
         if self.max_live_sequences == 0
-            || self.max_queued_requests == 0
-            || self.max_queued_prompt_tokens == 0
+            || self.max_queued_requests == Some(0)
+            || self.max_queued_prompt_tokens == Some(0)
             || self.step_token_budget == 0
             || self.prefill_chunk_tokens == 0
         {
@@ -541,14 +601,14 @@ impl SchedulerConfig {
 
 #[cfg(test)]
 mod request_limits_tests {
-    use super::{InputLimits, RequestLimits, ServeError};
+    use super::{InputLimits, RequestLimits, ServeError, default_cpu_workers};
 
     fn deserialize_limits(text_limit: Option<usize>) -> RequestLimits {
         let text_limit = text_limit
             .map(|limit| format!("max_text_bytes = {limit}\n"))
             .unwrap_or_default();
         toml::from_str(&format!(
-            "max_batch_items = 8\nmedia_workers = 1\n[input]\n{text_limit}max_prompt_tokens = 128\nmax_output_tokens = 64\nmax_media_bytes = 4096\nmax_media_pixels = 100\nmax_video_frames = 2\nmax_audio_seconds = 30\n"
+            "max_batch_items = 8\ncpu_workers = 1\n[input]\n{text_limit}max_prompt_tokens = 128\nmax_output_tokens = 64\nmax_media_bytes = 4096\nmax_media_pixels = 100\nmax_video_frames = 2\nmax_audio_seconds = 30\n"
         ))
         .unwrap()
     }
@@ -575,6 +635,60 @@ mod request_limits_tests {
         let limits = deserialize_limits(Some(0));
 
         assert!(matches!(limits.validate(), Err(ServeError::Config(_))));
+    }
+
+    #[test]
+    fn omitted_cpu_workers_uses_available_parallelism() {
+        let limits: RequestLimits = toml::from_str("max_batch_items = 8").unwrap();
+
+        assert_eq!(limits.cpu_workers, default_cpu_workers());
+    }
+}
+
+#[cfg(test)]
+mod task_option_tests {
+    use super::*;
+
+    fn model() -> ModelConfig {
+        serde_json::from_value(serde_json::json!({"alias":"m", "checkpoint":"model"})).unwrap()
+    }
+
+    #[test]
+    fn speculation_is_rejected_for_non_generation_tasks() {
+        let mut model = model();
+        model.speculation = Some(crate::profiles::SpeculationConfig::Ngram {
+            max_tokens: 2,
+            min_ngram: 1,
+            max_ngram: 8,
+        });
+        assert!(
+            model
+                .validate_task(crate::tasks::TaskKind::Generate)
+                .is_ok()
+        );
+        assert!(matches!(
+            model.validate_task(crate::tasks::TaskKind::Classify),
+            Err(ServeError::Config(_))
+        ));
+        assert!(matches!(
+            model.validate_task(crate::tasks::TaskKind::Encode),
+            Err(ServeError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn tea_cache_is_rejected_outside_video_generation() {
+        let mut model = model();
+        model.tea_cache = Some(crate::profiles::TeaCacheConfig::default());
+        assert!(
+            model
+                .validate_task(crate::tasks::TaskKind::GenerateVideo)
+                .is_ok()
+        );
+        assert!(matches!(
+            model.validate_task(crate::tasks::TaskKind::Generate),
+            Err(ServeError::Config(_))
+        ));
     }
 }
 

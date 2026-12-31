@@ -48,11 +48,8 @@ impl CheckpointSnapshot {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
             Err(error) => return Err(error.into()),
         };
-        if name == "config.json" && !self.overrides.is_empty() {
-            let object = value.as_object_mut().ok_or_else(|| {
-                ServeError::Config("HF overrides require an object config.json".into())
-            })?;
-            object.extend(self.overrides.clone());
+        if name == "config.json" {
+            apply_config_overrides(&mut value, &self.overrides)?;
         }
         Ok(value)
     }
@@ -100,18 +97,10 @@ impl CheckpointSnapshot {
     pub fn open(&self) -> Result<Checkpoint, ServeError> {
         let mut checkpoint = Checkpoint::open(&self.path)?;
         if !self.overrides.is_empty() {
-            let config = checkpoint
-                .configs
-                .get_mut("config.json")
-                .and_then(serde_json::Value::as_object_mut)
-                .ok_or_else(|| {
-                    ServeError::Config("HF overrides require an object config.json".into())
-                })?;
-            config.extend(
-                self.overrides
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
+            let config = checkpoint.configs.get_mut("config.json").ok_or_else(|| {
+                ServeError::Config("HF overrides require an object config.json".into())
+            })?;
+            apply_config_overrides(config, &self.overrides)?;
         }
         Ok(checkpoint)
     }
@@ -172,6 +161,24 @@ impl CheckpointSnapshot {
             overrides: Default::default(),
         })
     }
+}
+
+fn apply_config_overrides(
+    config: &mut serde_json::Value,
+    overrides: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<(), ServeError> {
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    let object = config
+        .as_object_mut()
+        .ok_or_else(|| ServeError::Config("HF overrides require an object config.json".into()))?;
+    object.extend(
+        overrides
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -343,7 +343,10 @@ pub(crate) fn preflight_embedding(
         }
         Ok(())
     } else {
-        preflight_texts(request.inputs().iter().map(String::as_str), &limits.input)
+        let texts = request
+            .text_inputs()
+            .ok_or_else(|| ServeError::Internal("embedding input kind was not preserved".into()))?;
+        preflight_texts(texts.iter().map(String::as_str), &limits.input)
     }
 }
 

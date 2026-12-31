@@ -117,6 +117,9 @@ impl From<furiosa_opt_models::Error> for ServeError {
             }
             furiosa_opt_models::Error::OutOfMemory(reason) => Self::Capacity(reason),
             furiosa_opt_models::Error::Device(source) => Self::Device(source.to_string()),
+            furiosa_opt_models::Error::AfterAccept(source) => Self::Device(format!(
+                "decoder launch was accepted before output handling failed: {source}"
+            )),
             furiosa_opt_models::Error::Internal(reason) => Self::Internal(reason),
             furiosa_opt_models::Error::Io(source) => Self::Io(source),
             error => Self::Unsupported(format!("model load: {error}")),

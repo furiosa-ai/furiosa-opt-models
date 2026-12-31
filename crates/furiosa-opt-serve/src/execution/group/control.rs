@@ -8,58 +8,86 @@ use crate::{
 };
 
 pub(super) async fn handle(
-    state: &mut WorkerState,
+    mut state: WorkerState,
     command: ControlCommand,
-) -> Result<ModelGroupStatus, ServeError> {
+) -> (WorkerState, Result<ModelGroupStatus, ServeError>) {
     match command {
         ControlCommand::CheckIdle => {
             state.paused = true;
             if !state.sequences.is_empty() {
-                return Err(ServeError::Capacity(
-                    "model management requires no active requests".into(),
-                ));
+                return (
+                    state,
+                    Err(ServeError::Capacity(
+                        "model management requires no active requests".into(),
+                    )),
+                );
             }
         }
         ControlCommand::Resume => {
             state.paused = !state.group.is_ready();
         }
-        ControlCommand::Operate(operation) => {
-            return operate(state, operation).await;
-        }
+        ControlCommand::Operate(operation) => return operate(state, operation).await,
     }
-    Ok(state.group.status(0))
+    let status = state.group.status(0);
+    (state, Ok(status))
 }
+
 pub(super) async fn operate(
-    state: &mut WorkerState,
+    mut state: WorkerState,
     operation: ModelControl,
-) -> Result<ModelGroupStatus, ServeError> {
+) -> (WorkerState, Result<ModelGroupStatus, ServeError>) {
     if operation.mutates() && !state.sequences.is_empty() {
-        return Err(ServeError::Capacity(
-            "model management requires no active requests".into(),
-        ));
+        return (
+            state,
+            Err(ServeError::Capacity(
+                "model management requires no active requests".into(),
+            )),
+        );
     }
     match operation {
-        ModelControl::Status | ModelControl::ListAdapters => {}
+        ModelControl::Status | ModelControl::ListAdapters => {
+            let status = state.group.status(0);
+            (state, Ok(status))
+        }
         ModelControl::Sleep { level, tags } => {
             if !state.model_config.enable_sleep_mode {
-                return Err(ServeError::Unsupported(
-                    "sleep mode is not enabled for this decoder".into(),
-                ));
+                return (
+                    state,
+                    Err(ServeError::Unsupported(
+                        "sleep mode is not enabled for this decoder".into(),
+                    )),
+                );
             }
-            state.group.sleep(&tags, level)?;
+            let (state, result) =
+                blocking_state(state, move |state| state.group.sleep(&tags, level)).await;
+            let result = result.map(|()| state.group.status(0));
+            (state, result)
         }
         ModelControl::Wake { tags } => {
             if !state.model_config.enable_sleep_mode {
-                return Err(ServeError::Unsupported(
-                    "sleep mode is not enabled for this decoder".into(),
-                ));
+                return (
+                    state,
+                    Err(ServeError::Unsupported(
+                        "sleep mode is not enabled for this decoder".into(),
+                    )),
+                );
             }
-            state
-                .group
-                .wake(&state.model_config, &state.snapshot, &tags)?;
+            let (state, result) = blocking_state(state, move |state| {
+                state
+                    .group
+                    .wake(&state.model_config, &state.snapshot, &tags)
+            })
+            .await;
+            let result = result.map(|()| state.group.status(0));
+            (state, result)
         }
         ModelControl::Reload => {
-            state.group.reload(&state.model_config, &state.snapshot)?;
+            let (state, result) = blocking_state(state, |state| {
+                state.group.reload(&state.model_config, &state.snapshot)
+            })
+            .await;
+            let result = result.map(|()| state.group.status(0));
+            (state, result)
         }
         ModelControl::LoadAdapter {
             name,
@@ -69,31 +97,71 @@ pub(super) async fn operate(
             replace,
         } => {
             if !state.model_config.enable_lora {
-                return Err(ServeError::Unsupported(
-                    "LoRA is not enabled for this decoder".into(),
-                ));
+                return (
+                    state,
+                    Err(ServeError::Unsupported(
+                        "LoRA is not enabled for this decoder".into(),
+                    )),
+                );
             }
-            let revision = revision
+            let revision = match revision
                 .map(crate::checkpoint::CheckpointRevision::parse)
-                .transpose()?;
-            let snapshot = CheckpointSnapshot::resolve(checkpoint, revision).await?;
-            let source = tokio::task::spawn_blocking(move || snapshot.open())
-                .await
-                .map_err(|error| ServeError::Internal(format!("adapter load task: {error}")))??;
-            state.group.load_adapter(
-                name,
-                &source,
-                state.model_config.adapter_capacity,
-                pinned,
-                replace,
-            )?;
+                .transpose()
+            {
+                Ok(revision) => revision,
+                Err(error) => return (state, Err(error)),
+            };
+            let snapshot = match CheckpointSnapshot::resolve(checkpoint, revision).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => return (state, Err(error)),
+            };
+            let source = match tokio::task::spawn_blocking(move || snapshot.open()).await {
+                Ok(Ok(source)) => source,
+                Ok(Err(error)) => return (state, Err(error.into())),
+                Err(error) => {
+                    return (
+                        state,
+                        Err(ServeError::Internal(format!("adapter load task: {error}"))),
+                    );
+                }
+            };
+            let (state, result) = blocking_state(state, move |state| {
+                state.group.load_adapter(
+                    name,
+                    &source,
+                    state.model_config.adapter_capacity,
+                    pinned,
+                    replace,
+                )
+            })
+            .await;
+            let result = result.map(|()| state.group.status(0));
+            (state, result)
         }
         ModelControl::UnloadAdapter { name } => {
-            state.group.unload_adapter(&name)?;
+            let (state, result) =
+                blocking_state(state, move |state| state.group.unload_adapter(&name)).await;
+            let result = result.map(|()| state.group.status(0));
+            (state, result)
         }
         ModelControl::PinAdapter { name, pinned } => {
-            state.group.pin_adapter(&name, pinned)?;
+            let result = state.group.pin_adapter(&name, pinned);
+            let result = result.map(|()| state.group.status(0));
+            (state, result)
         }
     }
-    Ok(state.group.status(0))
+}
+
+async fn blocking_state<T, F>(state: WorkerState, operation: F) -> (WorkerState, T)
+where
+    T: Send + 'static,
+    F: FnOnce(&mut WorkerState) -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut state = state;
+        let result = operation(&mut state);
+        (state, result)
+    })
+    .await
+    .unwrap_or_else(|error| panic!("blocking model-management task failed: {error}"))
 }

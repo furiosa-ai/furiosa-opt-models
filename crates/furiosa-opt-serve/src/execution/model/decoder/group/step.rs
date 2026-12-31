@@ -1,5 +1,5 @@
 use super::super::batch::{DecoderBatch, DecoderBatchResult, DecoderStepError};
-use crate::ServeError;
+use crate::{ServeError, cpu::CpuWorkLimiter};
 use std::time::Instant;
 
 use super::super::decoder_output_name;
@@ -11,6 +11,7 @@ impl DecoderGroupInstance {
         &mut self,
         batch: DecoderBatch,
         hints: Vec<super::super::PrefillLookahead>,
+        cpu_workers: CpuWorkLimiter,
     ) -> Result<DecoderBatchResult, DecoderStepError> {
         if self.poisoned {
             return Err(DecoderStepError::CacheInvalidated(
@@ -20,7 +21,7 @@ impl DecoderGroupInstance {
             ));
         }
         let started = Instant::now();
-        let result = self.run_group_step(batch, hints).await;
+        let result = self.run_group_step(batch, hints, cpu_workers).await;
         if result.as_ref().is_err_and(DecoderStepError::retires_group) {
             self.poisoned = true;
         }
@@ -49,6 +50,7 @@ impl DecoderGroupInstance {
         &mut self,
         batch: DecoderBatch,
         hints: Vec<super::super::PrefillLookahead>,
+        cpu_workers: CpuWorkLimiter,
     ) -> Result<DecoderBatchResult, DecoderStepError> {
         if let Err(cause) = self.decoder.preflight(&batch) {
             return Err(DecoderStepError::Rejected { batch, cause });
@@ -56,6 +58,8 @@ impl DecoderGroupInstance {
         if let Err(cause) = self.offload_for_batch(&batch).await {
             return Err(DecoderStepError::Rejected { batch, cause });
         }
-        self.decoder.run_step(&mut self.device, batch, hints).await
+        self.decoder
+            .run_step(&mut self.device, batch, hints, cpu_workers)
+            .await
     }
 }

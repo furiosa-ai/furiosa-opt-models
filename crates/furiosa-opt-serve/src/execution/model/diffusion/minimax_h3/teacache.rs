@@ -1,5 +1,9 @@
 //! Request-local TeaCache decisions over the first block probe, matching the vLLM hook.
 
+use crate::{cpu::CpuWorkLimiter, request::RequestContext};
+use std::io;
+use tokio_util::sync::CancellationToken;
+
 #[derive(Default)]
 pub(crate) struct TeaCacheState {
     pub(super) previous: Option<Vec<f32>>,
@@ -8,6 +12,32 @@ pub(crate) struct TeaCacheState {
 }
 
 impl TeaCacheState {
+    pub(super) async fn evaluate(
+        &mut self,
+        probe: Vec<f32>,
+        config: &crate::profiles::TeaCacheConfig,
+        cpu_workers: &CpuWorkLimiter,
+        context: &RequestContext,
+        cancel: &CancellationToken,
+    ) -> io::Result<(bool, Vec<f32>)> {
+        let mut state = std::mem::take(self);
+        let config = config.clone();
+        let (full, probe, updated) = cpu_workers
+            .spawn_blocking(
+                cancel,
+                context.deadline(),
+                "H3 TeaCache decision task",
+                move || {
+                    let full = state.full(&probe, &config);
+                    Ok((full, probe, state))
+                },
+            )
+            .await
+            .map_err(io::Error::other)?;
+        *self = updated;
+        Ok((full, probe))
+    }
+
     pub(super) fn full(&mut self, probe: &[f32], config: &crate::profiles::TeaCacheConfig) -> bool {
         let Some(previous) = &self.previous else {
             self.accumulated = 0.0;

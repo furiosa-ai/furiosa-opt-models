@@ -16,8 +16,9 @@ impl super::DecoderGroupHandle {
     ) -> Result<ModelGroupStatus, ServeError> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.commands
-            .try_send(WorkerMessage::Control { command, reply })
-            .map_err(|_| ServeError::Capacity("model command queue is full or closed".into()))?;
+            .send(WorkerMessage::Control { command, reply })
+            .await
+            .map_err(|_| ServeError::ModelUnavailable("model command queue is closed".into()))?;
         let mut status = receiver.await.map_err(|_| {
             ServeError::ModelUnavailable("model worker stopped during control".into())
         })??;
@@ -29,7 +30,7 @@ impl super::DecoderGroupHandle {
 impl ModelController for DecoderExecutor {
     async fn control(&self, operation: ModelControl) -> Result<ModelControlResponse, ServeError> {
         let complete = self.shutdown_lock.lock().await;
-        if *complete {
+        if complete.is_stopped() {
             return Err(ServeError::ModelUnavailable("model has shut down".into()));
         }
         if !operation.mutates() {

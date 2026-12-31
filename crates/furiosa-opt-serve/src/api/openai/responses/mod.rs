@@ -1,6 +1,6 @@
 //! Stateless text Responses protocol over the existing generation service and event collector.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Json,
@@ -244,7 +244,7 @@ impl ResponsesRequest {
 }
 
 pub(crate) async fn responses(
-    State(engine): State<ServingEngine>,
+    State(engine): State<Arc<ServingEngine>>,
     request: Result<Json<ResponsesRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = crate::api::http::parse_json(request)?;

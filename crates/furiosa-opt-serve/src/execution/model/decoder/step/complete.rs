@@ -3,7 +3,7 @@
 use super::super::batch::{DecoderOutput, DecoderProfile, DecoderRows};
 use super::super::{DecoderInstance, record_decoder_phase};
 use super::prepare::StepPlan;
-use crate::ServeError;
+use crate::{ServeError, cpu::CpuWorkLimiter};
 use furiosa_opt_models::decoder;
 use furiosa_opt_std::prelude::Device;
 use std::time::Instant;
@@ -36,6 +36,7 @@ pub(super) async fn read_output(
     output: &furiosa_opt_models::Tensor,
     profile: DecoderProfile,
     plan: &StepPlan,
+    cpu_workers: CpuWorkLimiter,
 ) -> Result<DecoderRows, ServeError> {
     let mut shape = output.shape().to_vec();
     // The native model represents one-element rows as [rows]. Floating task outputs keep a
@@ -82,7 +83,8 @@ pub(super) async fn read_output(
                 )));
             }
             let transfer_started = Instant::now();
-            let transfer_result = crate::execution::model::read_f32_values(output, device).await;
+            let transfer_result =
+                crate::execution::model::read_f32_values(output, device, cpu_workers).await;
             record_output_transfer(profile, &transfer_result, transfer_started);
             let mut values = transfer_result
                 .map_err(|error| ServeError::Device(format!("read decoder output: {error}")))?;

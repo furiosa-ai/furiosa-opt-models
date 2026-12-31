@@ -1,9 +1,10 @@
 //! OpenAI routes translate wire requests into typed service calls.
 
 use super::*;
+use std::sync::Arc;
 
 pub(crate) async fn chat_completions(
-    axum::extract::State(engine): axum::extract::State<ServingEngine>,
+    axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
     request: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = crate::api::http::parse_json(request)?;
@@ -194,7 +195,7 @@ pub(crate) async fn chat_completions(
 }
 
 pub(crate) async fn completions(
-    axum::extract::State(engine): axum::extract::State<ServingEngine>,
+    axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
     request: Result<Json<CompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = crate::api::http::parse_json(request)?;

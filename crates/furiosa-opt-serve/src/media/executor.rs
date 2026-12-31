@@ -2,9 +2,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc as std_mpsc,
     },
-    thread,
     time::Instant,
 };
 
@@ -12,53 +10,40 @@ use crate::execution::model::LoadedEncoder as Encoder;
 use crate::topology::ModelTopology;
 use async_trait::async_trait;
 use furiosa_opt_std::prelude::{Device, Placement};
-use tokio::sync::{Semaphore, mpsc};
+use futures_util::FutureExt;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     checkpoint::CheckpointSnapshot,
     config::{ModelConfig, RequestLimits},
+    cpu::CpuWorkLimiter,
     error::ServeError,
     execution::model::{MediaEncoderLoadPlan, encode_processed_media_with_check},
-    lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
+    lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle},
     ports::{EncodeExecutor, Executor},
     preprocessing::{Gemma4MediaProcessor, ProcessedMedia},
     request::{EncodeInput, EncodeResponse, RequestContext},
     scheduling::{round_robin_healthy, workers_ready},
 };
 
-const ENCODE_QUEUE_CAP: usize = 16;
 const PE_COUNT: u8 = 8;
 
-/// Standalone media encoder executor. Each DP replica owns its Device and encoder on one thread.
+/// Standalone media encoder executor. Each DP replica owns its Device and encoder.
 pub(crate) struct MediaEncoderExecutor {
     alias: String,
     workers: Vec<MediaGroupHandle>,
     next_group: AtomicUsize,
     processor: Arc<Gemma4MediaProcessor>,
     limits: RequestLimits,
-    preprocessing: Arc<Semaphore>,
+    cpu_workers: CpuWorkLimiter,
     accepting: Arc<AtomicBool>,
-    shutdown_lock: tokio::sync::Mutex<bool>,
+    shutdown_lock: tokio::sync::Mutex<crate::lifecycle::ShutdownState>,
 }
 
 struct MediaGroupHandle {
-    commands: mpsc::Sender<MediaCommand>,
-    healthy: Arc<AtomicBool>,
-    stopped: tokio::sync::watch::Receiver<bool>,
-}
-
-enum MediaCommand {
-    Encode(EncodeCommand),
-    Shutdown,
-}
-
-struct EncodeCommand {
-    alias: String,
-    items: Vec<ProcessedMedia>,
-    cancel: CancellationToken,
-    deadline: Option<Instant>,
-    reply: tokio::sync::oneshot::Sender<Result<EncodeResponse, ServeError>>,
+    state: Mutex<MediaWorkerState>,
+    healthy: AtomicBool,
 }
 
 struct MediaWorkerState {
@@ -67,48 +52,49 @@ struct MediaWorkerState {
 }
 
 impl MediaGroupHandle {
-    /// Submit one typed media batch and await its completion-safe result.
     async fn encode(
         &self,
-        alias: String,
+        accepting: &AtomicBool,
         items: Vec<ProcessedMedia>,
         cancel: CancellationToken,
         deadline: Option<Instant>,
+        cpu_workers: CpuWorkLimiter,
     ) -> Result<EncodeResponse, ServeError> {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        let command = EncodeCommand {
-            alias,
+        let mut state = wait_with_lifecycle(self.state.lock(), &cancel, deadline).await?;
+        if !accepting.load(Ordering::Acquire) || !self.healthy.load(Ordering::Acquire) {
+            return Err(ServeError::ModelUnavailable(
+                "media encoder stopped before accepting work".into(),
+            ));
+        }
+        match std::panic::AssertUnwindSafe(execute_encode(
+            &mut state,
             items,
-            cancel: cancel.clone(),
-            deadline,
-            reply,
-        };
-        if let Err(error) = wait_with_lifecycle(
-            self.commands.send(MediaCommand::Encode(command)),
             &cancel,
             deadline,
-        )
-        .await?
+            cpu_workers,
+        ))
+        .catch_unwind()
+        .await
         {
-            self.healthy.store(false, Ordering::Release);
-            let alias = match error.0 {
-                MediaCommand::Encode(command) => command.alias,
-                MediaCommand::Shutdown => unreachable!("encode sender only sends encode work"),
-            };
-            return Err(ServeError::ModelUnavailable(format!(
-                "media encoder for model {:?} stopped before accepting work",
-                alias
-            )));
+            Ok(result) => {
+                if matches!(result, Err(ServeError::Device(_))) {
+                    self.healthy.store(false, Ordering::Release);
+                }
+                result
+            }
+            Err(payload) => {
+                self.healthy.store(false, Ordering::Release);
+                let reason = panic_reason(payload.as_ref());
+                Err(ServeError::Internal(format!(
+                    "media encoder panicked: {reason}"
+                )))
+            }
         }
-        wait_with_lifecycle(receiver, &cancel, deadline)
-            .await?
-            .map_err(|_| ServeError::ModelUnavailable("media encoder dropped its reply".into()))?
     }
 
     async fn shutdown(&self) -> Result<(), ServeError> {
-        let _ = self.commands.send(MediaCommand::Shutdown).await;
-        let mut stopped = self.stopped.clone();
-        while !*stopped.borrow() && stopped.changed().await.is_ok() {}
+        drop(self.state.lock().await);
+        self.healthy.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -118,65 +104,42 @@ impl MediaEncoderExecutor {
         model: ModelConfig,
         snapshot: CheckpointSnapshot,
         limits: RequestLimits,
+        cpu_workers: CpuWorkLimiter,
         devices: crate::devices::Devices,
     ) -> Result<Arc<Self>, ServeError> {
         let placement = model.resolve_placement()?;
         let topology = placement.decoder_topology()?;
-        let load_plan = MediaEncoderLoadPlan::resolve(&snapshot, topology)?;
-        drop(load_plan);
-        let processor = Arc::new(Gemma4MediaProcessor::load(&snapshot)?);
+        let load_model = model.clone();
+        let load_snapshot = snapshot.clone();
+        let load_devices = devices.clone();
+        let (processor, states) = tokio::task::spawn_blocking(move || {
+            let processor = Gemma4MediaProcessor::load(&load_snapshot)?;
+            let mut states = Vec::with_capacity(load_model.data_parallel);
+            for group in 0..load_model.data_parallel {
+                let group_chips = placement.group_chips(group)?.to_vec();
+                let state =
+                    initialize_media_group(topology, &load_snapshot, &group_chips, &load_devices)
+                        .map_err(|error| {
+                        ServeError::ModelUnavailable(format!(
+                            "model {:?} encoder DP group {group}: {error}",
+                            load_model.alias
+                        ))
+                    })?;
+                states.push(state);
+            }
+            Ok::<_, ServeError>((processor, states))
+        })
+        .await
+        .map_err(|error| ServeError::Internal(format!("media encoder load task: {error}")))??;
+        let processor = Arc::new(processor);
         let accepting = Arc::new(AtomicBool::new(true));
-        let mut workers = Vec::with_capacity(model.data_parallel);
-        for group in 0..model.data_parallel {
-            let group_chips = placement.group_chips(group)?.to_vec();
-            let (commands, receiver) = mpsc::channel(ENCODE_QUEUE_CAP);
-            let (ready_sender, ready_receiver) = std_mpsc::sync_channel(1);
-            let (stopped_sender, stopped_receiver) = tokio::sync::watch::channel(false);
-            let healthy = Arc::new(AtomicBool::new(false));
-            let thread_healthy = healthy.clone();
-            let thread_model = model.clone();
-            let thread_topology = topology;
-            let thread_snapshot = snapshot.clone();
-            let thread_devices = devices.clone();
-            let name = format!("opt-serve-{}-media-dp{group}", model.alias);
-            thread::Builder::new()
-                .name(name)
-                .spawn(move || {
-                    run_media_group(
-                        thread_model,
-                        thread_topology,
-                        thread_snapshot,
-                        group_chips,
-                        receiver,
-                        ready_sender,
-                        thread_healthy,
-                        stopped_sender,
-                        thread_devices,
-                    );
-                })
-                .map_err(ServeError::Io)?;
-            let startup = tokio::task::spawn_blocking(move || ready_receiver.recv())
-                .await
-                .map_err(|error| ServeError::Internal(format!("encoder startup join: {error}")))?
-                .map_err(|error| {
-                    ServeError::ModelUnavailable(format!(
-                        "model {:?} encoder DP group {group} exited during startup: {error}",
-                        model.alias
-                    ))
-                })?;
-            startup.map_err(|error| {
-                ServeError::ModelUnavailable(format!(
-                    "model {:?} encoder DP group {group}: {error}",
-                    model.alias
-                ))
-            })?;
-            healthy.store(true, Ordering::Release);
-            workers.push(MediaGroupHandle {
-                commands,
-                healthy,
-                stopped: stopped_receiver,
-            });
-        }
+        let workers = states
+            .into_iter()
+            .map(|state| MediaGroupHandle {
+                state: Mutex::new(state),
+                healthy: AtomicBool::new(true),
+            })
+            .collect::<Vec<_>>();
         if workers.is_empty() {
             return Err(ServeError::Config(format!(
                 "model {:?} must load at least one media encoder group",
@@ -189,9 +152,9 @@ impl MediaEncoderExecutor {
             next_group: AtomicUsize::new(0),
             processor,
             limits: limits.clone(),
-            preprocessing: Arc::new(Semaphore::new(limits.media_workers)),
+            cpu_workers,
             accepting,
-            shutdown_lock: tokio::sync::Mutex::new(false),
+            shutdown_lock: tokio::sync::Mutex::new(crate::lifecycle::ShutdownState::Running),
         }))
     }
 
@@ -223,7 +186,7 @@ impl Executor for MediaEncoderExecutor {
     fn is_ready(&self) -> bool {
         workers_ready(
             &self.accepting,
-            self.workers.iter().map(|worker| worker.healthy.as_ref()),
+            self.workers.iter().map(|worker| &worker.healthy),
         )
     }
     async fn shutdown(&self) -> Result<(), ServeError> {
@@ -252,75 +215,40 @@ impl EncodeExecutor for MediaEncoderExecutor {
             )));
         }
         let deadline = context.deadline();
-        let alias = self.alias.clone();
         let processor = self.processor.clone();
         let limits = self.limits.input.clone();
-        let permit = wait_with_lifecycle(
-            self.preprocessing.clone().acquire_owned(),
-            &cancel,
-            deadline,
-        )
-        .await?
-        .map_err(|_| ServeError::Internal("media preprocessing pool is closed".into()))?;
-        let preprocess = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            processor.process(request, &limits)
-        });
-        let items = wait_with_lifecycle(preprocess, &cancel, deadline)
-            .await?
-            .map_err(|error| {
-                ServeError::Internal(format!("media preprocessing task: {error}"))
-            })??;
+        let preprocessing_cancel = cancel.clone();
+        let items = self
+            .cpu_workers
+            .spawn_blocking(&cancel, deadline, "media preprocessing task", move || {
+                processor.process_with_check(request, &limits, || {
+                    check_lifecycle(&preprocessing_cancel, deadline)
+                })
+            })
+            .await?;
         check_lifecycle(&cancel, deadline)?;
         let (_, worker) = self.select_worker()?;
-        worker.encode(alias, items, cancel, deadline).await
+        worker
+            .encode(
+                &self.accepting,
+                items,
+                cancel,
+                deadline,
+                self.cpu_workers.clone(),
+            )
+            .await
     }
 }
 
-fn run_media_group(
-    model: ModelConfig,
-    topology: ModelTopology,
-    snapshot: CheckpointSnapshot,
-    chips: Vec<u8>,
-    commands: mpsc::Receiver<MediaCommand>,
-    ready: std_mpsc::SyncSender<Result<(), String>>,
-    healthy: Arc<AtomicBool>,
-    stopped: tokio::sync::watch::Sender<bool>,
-    devices: crate::devices::Devices,
-) {
-    let runtime = match worker_runtime() {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            let _ = ready.send(Err(format!("create encoder runtime: {error}")));
-            return;
-        }
-    };
-    let state = runtime
-        .block_on(async { initialize_media_group(topology, &snapshot, &chips, &devices).await });
-    let mut state = match state {
-        Ok(state) => state,
-        Err(error) => {
-            let _ = ready.send(Err(error.to_string()));
-            return;
-        }
-    };
-    if ready.send(Ok(())).is_err() {
-        return;
-    }
-    healthy.store(true, Ordering::Release);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(run_media_worker(&mut state, commands, &healthy))
-    }));
-    if result.is_err() {
-        healthy.store(false, Ordering::Release);
-        tracing::error!(model = %model.alias, chips = ?chips, "opt-models media encoder worker panicked");
-    }
-    drop(state);
-    healthy.store(false, Ordering::Release);
-    stopped.send_replace(true);
+fn panic_reason(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
 }
 
-async fn initialize_media_group(
+fn initialize_media_group(
     topology: ModelTopology,
     snapshot: &CheckpointSnapshot,
     chips: &[u8],
@@ -337,47 +265,29 @@ async fn initialize_media_group(
     Ok(MediaWorkerState { device, encoder })
 }
 
-async fn run_media_worker(
-    state: &mut MediaWorkerState,
-    mut commands: mpsc::Receiver<MediaCommand>,
-    healthy: &AtomicBool,
-) {
-    while let Some(message) = commands.recv().await {
-        match message {
-            MediaCommand::Shutdown => {
-                healthy.store(false, Ordering::Release);
-                commands.close();
-            }
-            MediaCommand::Encode(command) => {
-                let result = execute_encode(state, &command).await;
-                let fatal = matches!(result, Err(ServeError::Device(_)));
-                let _ = command.reply.send(result);
-                if fatal {
-                    healthy.store(false, Ordering::Release);
-                    return;
-                }
-            }
-        }
-    }
-}
-
 async fn execute_encode(
     state: &mut MediaWorkerState,
-    command: &EncodeCommand,
+    items: Vec<ProcessedMedia>,
+    cancel: &CancellationToken,
+    deadline: Option<Instant>,
+    cpu_workers: CpuWorkLimiter,
 ) -> Result<EncodeResponse, ServeError> {
-    let mut output = Vec::with_capacity(command.items.len());
-    for item in &command.items {
-        check_lifecycle(&command.cancel, command.deadline)?;
+    let mut output = Vec::with_capacity(items.len());
+    for item in items {
+        check_lifecycle(cancel, deadline)?;
         output.push(
             encode_processed_media_with_check(
                 &mut state.device,
                 state.encoder.as_ref(),
                 item,
-                || check_lifecycle(&command.cancel, command.deadline),
+                cpu_workers.clone(),
+                cancel,
+                deadline,
+                || check_lifecycle(cancel, deadline),
             )
             .await?,
         );
-        check_lifecycle(&command.cancel, command.deadline)?;
+        check_lifecycle(cancel, deadline)?;
     }
     Ok(EncodeResponse { items: output })
 }

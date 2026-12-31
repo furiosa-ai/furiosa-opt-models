@@ -178,10 +178,23 @@ impl RouteLease {
         prompt_tokens: usize,
         prefix_matches: &BTreeMap<GroupId, usize>,
     ) -> Result<Self, ServeError> {
-        let group = router
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .choose(prompt_tokens, prefix_matches)?;
+        Self::reserve_with_health(router, prompt_tokens, prefix_matches, [])
+    }
+
+    /// Refresh worker health and choose while holding the same router lock.
+    pub(crate) fn reserve_with_health(
+        router: Arc<Mutex<DpRouter>>,
+        prompt_tokens: usize,
+        prefix_matches: &BTreeMap<GroupId, usize>,
+        health: impl IntoIterator<Item = (GroupId, bool)>,
+    ) -> Result<Self, ServeError> {
+        let group = {
+            let mut router = router.lock().unwrap_or_else(|error| error.into_inner());
+            for (group, healthy) in health {
+                router.set_health(group, healthy)?;
+            }
+            router.choose(prompt_tokens, prefix_matches)?
+        };
         Ok(Self {
             router,
             group,
@@ -285,5 +298,26 @@ mod tests {
 
         drop(route);
         assert_eq!(router.lock().unwrap().reservations[&first_group], 0);
+    }
+
+    #[test]
+    fn route_reservation_does_not_select_a_group_with_stale_healthy_state() {
+        let stale_group = GroupId::new(0);
+        let healthy_group = GroupId::new(1);
+        let router = Arc::new(Mutex::new(router(DpRoutingProfile::Balanced)));
+        let prefix_matches = BTreeMap::from([(stale_group, 20)]);
+        let route = RouteLease::reserve_with_health(
+            Arc::clone(&router),
+            20,
+            &prefix_matches,
+            [(stale_group, false), (healthy_group, true)],
+        )
+        .unwrap();
+
+        assert_eq!(route.group(), healthy_group);
+        let router = router.lock().unwrap();
+        assert!(!router.groups[&stale_group].healthy);
+        assert_eq!(router.reservations.get(&stale_group), None);
+        assert_eq!(router.reservations[&healthy_group], 20);
     }
 }

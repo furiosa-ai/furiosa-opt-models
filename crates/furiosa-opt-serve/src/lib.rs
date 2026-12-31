@@ -3,10 +3,13 @@
 //! [`ServingEngine`] owns typed serving tasks, admission, scheduling, routing, and lifecycle.
 //! [`HttpServer`] owns the bundled HTTP routes and listener; applications can also call the
 //! engine's typed methods directly or write HTTP/gRPC handlers that call them.
+// hf-hub 1.0.0's snapshot future exceeds rustc's default Send solver depth.
+#![recursion_limit = "256"]
 
 mod api;
 mod checkpoint;
 mod config;
+mod cpu;
 mod devices;
 mod error;
 mod execution;
@@ -26,7 +29,7 @@ mod topology;
 pub use api::http::{HttpServer, HttpServerConfig};
 pub use config::{
     ChatToolParser, DecoderOutputMode, DpRoutingProfile, InputLimits, ModelConfig, ModelExecution,
-    RequestLimits, ServeConfig,
+    RequestLimits, ServingEngineConfig,
 };
 pub use error::{Result, ServeError};
 pub use execution::ModelInfo;
@@ -52,7 +55,7 @@ pub use service::{
     BenchmarkModel, BenchmarkPlan, BenchmarkPromptReport, BenchmarkReport, BenchmarkSampling,
     BenchmarkTimingReport, BenchmarkTokenTotals, BenchmarkWorkload, BenchmarkWorkloadReport,
     GenerationStream, InspectionModel, InspectionReport, LatencySummary, ServingEngine,
-    ServingEngineBuilder, TopologyInfo,
+    TopologyInfo,
 };
 pub use tasks::TaskKind;
 pub use topology::ModelTopology;

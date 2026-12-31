@@ -388,7 +388,7 @@ pub struct EmbeddingInput {
 }
 
 #[derive(Debug)]
-enum EmbeddingInputs {
+pub(crate) enum EmbeddingInputs {
     Text(Vec<String>),
     TokenIds(Vec<Vec<u32>>),
 }
@@ -426,10 +426,10 @@ impl EmbeddingInput {
             EmbeddingInputs::TokenIds(tokens) => tokens.len(),
         }
     }
-    pub fn inputs(&self) -> &[String] {
+    pub fn text_inputs(&self) -> Option<&[String]> {
         match &self.inputs {
-            EmbeddingInputs::Text(texts) => texts,
-            EmbeddingInputs::TokenIds(_) => &[],
+            EmbeddingInputs::Text(texts) => Some(texts),
+            EmbeddingInputs::TokenIds(_) => None,
         }
     }
 
@@ -457,6 +457,24 @@ impl EmbeddingInput {
     }
     pub fn return_token_embeddings(&self) -> bool {
         self.return_tokens || self.pooling == crate::profiles::EmbeddingPooling::All
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        EmbeddingInputs,
+        Option<usize>,
+        crate::profiles::EmbeddingPooling,
+        bool,
+        bool,
+    ) {
+        (
+            self.inputs,
+            self.dimensions,
+            self.pooling,
+            self.normalize,
+            self.return_tokens,
+        )
     }
 
     fn validate(&self) -> Result<(), ServeError> {
@@ -519,6 +537,10 @@ impl RerankInput {
 
     pub const fn top_n(&self) -> Option<NonZeroUsize> {
         self.top_n
+    }
+
+    pub(crate) fn into_parts(self) -> (String, Arc<[String]>, Option<NonZeroUsize>) {
+        (self.query, self.documents, self.top_n)
     }
 
     fn validate(&self) -> Result<(), ServeError> {
@@ -613,6 +635,10 @@ impl ClassificationInput {
 
     pub const fn use_activation(&self) -> bool {
         self.use_activation
+    }
+
+    pub(crate) fn into_parts(self) -> (Vec<String>, bool) {
+        (self.inputs, self.use_activation)
     }
 
     fn validate(&self) -> Result<(), ServeError> {
@@ -925,12 +951,12 @@ mod embedding_input_tests {
     fn text_and_token_batches_keep_one_input_kind_and_shared_output_defaults() {
         let text = EmbeddingInput::new(vec!["hello".into()], Some(3)).unwrap();
         assert_eq!(text.count(), 1);
-        assert_eq!(text.inputs(), ["hello"]);
+        assert_eq!(text.text_inputs().unwrap(), ["hello"]);
         assert!(text.token_ids().is_none());
         let tokens = EmbeddingInput::from_token_ids(vec![vec![1, 2], vec![3]], Some(3)).unwrap();
         assert_eq!(tokens.count(), 2);
         assert_eq!(tokens.token_ids().unwrap(), [vec![1, 2], vec![3]]);
-        assert!(tokens.inputs().is_empty());
+        assert!(tokens.text_inputs().is_none());
         assert_eq!(text.dimensions(), tokens.dimensions());
         assert_eq!(text.pooling(), tokens.pooling());
         assert_eq!(text.normalize(), tokens.normalize());

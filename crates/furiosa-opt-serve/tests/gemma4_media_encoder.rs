@@ -6,11 +6,11 @@ mod common;
 
 use common::gemma4::{GEMMA4_REPOSITORY, GEMMA4_REVISION, short_wav};
 use furiosa_opt_serve::{
-    EncodeInput, EncodeItem, MediaInput, Modality, ServeConfig, ServiceRequest, VideoFrame,
+    EncodeInput, EncodeItem, MediaInput, Modality, ServiceRequest, ServingEngineConfig, VideoFrame,
 };
 use tokio_util::sync::CancellationToken;
 
-fn config() -> ServeConfig {
+fn config() -> ServingEngineConfig {
     serde_json::from_value(serde_json::json!({
         "models": [{
             "alias": "gemma4-encoder",

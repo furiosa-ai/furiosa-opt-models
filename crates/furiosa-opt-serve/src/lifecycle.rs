@@ -8,9 +8,23 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ServeError;
 
+#[derive(Debug, Default)]
+pub(crate) enum ShutdownState {
+    #[default]
+    Running,
+    Complete,
+    Failed(String),
+}
+
+impl ShutdownState {
+    pub(crate) fn is_stopped(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
 pub(crate) async fn shutdown_workers<I, F>(
     accepting: &AtomicBool,
-    shutdown_complete: &tokio::sync::Mutex<bool>,
+    shutdown_state: &tokio::sync::Mutex<ShutdownState>,
     shutdowns: I,
 ) -> Result<(), ServeError>
 where
@@ -18,29 +32,44 @@ where
     I::IntoIter: Send,
     F: Future<Output = Result<(), ServeError>> + Send,
 {
-    let mut complete = shutdown_complete.lock().await;
-    if *complete {
-        return Ok(());
+    let mut state = shutdown_state.lock().await;
+    match &*state {
+        ShutdownState::Running => {}
+        ShutdownState::Complete => return Ok(()),
+        ShutdownState::Failed(message) => {
+            return Err(ServeError::Internal(format!(
+                "previous shutdown failed: {message}"
+            )));
+        }
     }
     accepting.store(false, Ordering::Release);
     let result: Result<(), ServeError> = futures_util::future::join_all(shutdowns)
         .await
         .into_iter()
         .collect();
-    *complete = true;
-    result
+    match result {
+        Ok(()) => {
+            *state = ShutdownState::Complete;
+            Ok(())
+        }
+        Err(error) => {
+            *state = ShutdownState::Failed(error.to_string());
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
     use std::sync::{Arc, atomic::AtomicUsize};
+
     #[tokio::test]
     async fn shutdown_closes_admission_drains_workers_concurrently_and_repeats_without_polling() {
         let accepting = Arc::new(AtomicBool::new(true));
         let completed = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let drained = tokio::sync::Mutex::new(false);
+        let drained = tokio::sync::Mutex::new(ShutdownState::Running);
         let workers = (0..2).map(|_| {
             let accepting = accepting.clone();
             let completed = completed.clone();
@@ -73,12 +102,26 @@ mod shutdown_tests {
         .unwrap();
         assert!(!replayed.load(Ordering::Acquire));
     }
-}
 
-pub(crate) fn worker_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    #[tokio::test]
+    async fn failed_shutdown_remains_failed_on_repeated_calls() {
+        let accepting = AtomicBool::new(true);
+        let state = tokio::sync::Mutex::new(ShutdownState::Running);
+        let first = shutdown_workers(
+            &accepting,
+            &state,
+            [async { Err(ServeError::Device("worker drain failed".into())) }],
+        )
+        .await;
+        assert!(matches!(first, Err(ServeError::Device(_))));
+
+        let repeated = shutdown_workers(&accepting, &state, [async { Ok(()) }]).await;
+        assert!(matches!(
+            repeated,
+            Err(ServeError::Internal(message)) if message.contains("worker drain failed")
+        ));
+        assert!(!accepting.load(Ordering::Acquire));
+    }
 }
 
 pub(crate) fn check_lifecycle(

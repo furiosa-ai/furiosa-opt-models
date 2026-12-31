@@ -3,6 +3,8 @@
 mod load;
 mod upload;
 
+use std::sync::Arc;
+
 pub(crate) use load::{LoadedEncoder, MediaEncoderLoadPlan};
 
 use furiosa_opt_models::Tensor;
@@ -10,6 +12,7 @@ use furiosa_opt_std::prelude::Device;
 
 use crate::{
     ServeError,
+    cpu::CpuWorkLimiter,
     preprocessing::ProcessedMedia,
     request::{EncodedMedia, Modality},
 };
@@ -20,7 +23,10 @@ const AUDIO_FRAME_SAMPLES: usize = 640;
 pub(crate) async fn encode_processed_media_with_check<F>(
     device: &mut Device,
     encoder: &LoadedEncoder,
-    media: &ProcessedMedia,
+    media: ProcessedMedia,
+    cpu_workers: CpuWorkLimiter,
+    cancel: &tokio_util::sync::CancellationToken,
+    deadline: Option<std::time::Instant>,
     mut check: F,
 ) -> Result<EncodedMedia, ServeError>
 where
@@ -44,9 +50,16 @@ where
                 ));
             }
             check()?;
-            let image = upload::upload_image_patches(device, values, positions.clone())
-                .await
-                .map_err(|error| ServeError::Device(format!("upload image patches: {error}")))?;
+            let image = upload::upload_image_patches(
+                device,
+                values,
+                positions,
+                cpu_workers.clone(),
+                cancel,
+                deadline,
+            )
+            .await
+            .map_err(|error| ServeError::Device(format!("upload image patches: {error}")))?;
             check()?;
             let outputs = encoder
                 .vision(device, std::slice::from_ref(&image))
@@ -59,7 +72,7 @@ where
                 } else {
                     Modality::Image
                 },
-                *timestamp,
+                timestamp,
                 shape[0],
                 outputs,
             )
@@ -74,11 +87,12 @@ where
                 ));
             }
             check()?;
-            let audio = upload::upload_audio_frames(device, values)
-                .await
-                .map_err(|error| {
-                    ServeError::Device(format!("upload audio sample frames: {error}"))
-                })?;
+            let audio =
+                upload::upload_audio_frames(device, values, cpu_workers.clone(), cancel, deadline)
+                    .await
+                    .map_err(|error| {
+                        ServeError::Device(format!("upload audio sample frames: {error}"))
+                    })?;
             check()?;
             let outputs = encoder
                 .audio(device, std::slice::from_ref(&audio))
@@ -99,7 +113,7 @@ where
     rows.checked_mul(width)
         .ok_or_else(|| ServeError::Device("encoded media size overflows".into()))?;
     check()?;
-    let values = super::read_f32_values(&tensor, device)
+    let values = super::read_f32_values(&tensor, device, cpu_workers)
         .await
         .map_err(|error| ServeError::Device(format!("read media features: {error}")))?;
     Ok(EncodedMedia {

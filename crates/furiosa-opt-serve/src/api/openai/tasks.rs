@@ -4,8 +4,8 @@ use crate::api::http::parse_json;
 use crate::{
     RequestId, ServeError,
     request::{
-        ClassificationInput, ClassificationResponse, EmbeddingInput, RequestMetadata, RerankInput,
-        RerankResponse, ServiceRequest, VideoGenerationInput,
+        ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
+        RequestMetadata, RerankInput, RerankResponse, ServiceRequest, VideoGenerationInput,
     },
     service::ServingEngine,
 };
@@ -17,7 +17,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{
+    io::{self, Write},
+    num::NonZeroUsize,
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize)]
@@ -77,7 +81,7 @@ pub(crate) struct OpenAiRerankRequest {
     query: String,
     documents: OpenAiRerankDocuments,
     #[serde(default)]
-    top_n: usize,
+    top_n: Option<NonZeroUsize>,
     #[serde(default)]
     user: Option<String>,
 }
@@ -130,6 +134,75 @@ struct OpenAiUsage {
 }
 
 #[derive(Serialize)]
+struct OpenAiEmbeddingResponse {
+    object: &'static str,
+    model: String,
+    data: Vec<OpenAiEmbeddingDatum>,
+    usage: OpenAiUsage,
+    token_embeddings: Option<Vec<Vec<Vec<f32>>>>,
+}
+
+#[derive(Serialize)]
+struct OpenAiEmbeddingDatum {
+    object: &'static str,
+    index: usize,
+    embedding: OpenAiEmbeddingValues,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum OpenAiEmbeddingValues {
+    Float(Vec<f32>),
+    Base64(String),
+}
+
+struct CancelableJsonWriter {
+    bytes: Vec<u8>,
+    cancel: CancellationToken,
+    deadline: Option<std::time::Instant>,
+    bytes_since_check: usize,
+}
+
+impl CancelableJsonWriter {
+    fn new(cancel: CancellationToken, deadline: Option<std::time::Instant>) -> Self {
+        Self {
+            bytes: Vec::new(),
+            cancel,
+            deadline,
+            bytes_since_check: 0,
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    fn check(&self) -> Result<(), ServeError> {
+        crate::lifecycle::check_lifecycle(&self.cancel, self.deadline)
+    }
+}
+
+impl Write for CancelableJsonWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        const CHECK_INTERVAL: usize = 64 * 1024;
+        if self.bytes_since_check == CHECK_INTERVAL {
+            crate::lifecycle::check_lifecycle(&self.cancel, self.deadline)
+                .map_err(io::Error::other)?;
+            self.bytes_since_check = 0;
+        }
+        let count = bytes.len().min(CHECK_INTERVAL - self.bytes_since_check);
+        self.bytes.try_reserve(count).map_err(io::Error::other)?;
+        self.bytes.extend_from_slice(&bytes[..count]);
+        self.bytes_since_check += count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
 pub(crate) struct OpenAiRerankResponse {
     id: RequestId,
     model: String,
@@ -167,7 +240,7 @@ struct OpenAiClassificationResult {
     num_classes: usize,
 }
 
-pub(crate) async fn models(State(engine): State<ServingEngine>) -> Json<ModelListResponse> {
+pub(crate) async fn models(State(engine): State<Arc<ServingEngine>>) -> Json<ModelListResponse> {
     Json(ModelListResponse {
         object: "list",
         data: engine
@@ -182,7 +255,7 @@ pub(crate) async fn models(State(engine): State<ServingEngine>) -> Json<ModelLis
 }
 
 pub(crate) async fn embeddings(
-    State(engine): State<ServingEngine>,
+    State(engine): State<Arc<ServingEngine>>,
     request: Result<Json<OpenAiEmbeddingRequest>, JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = parse_json(request)?;
@@ -212,33 +285,87 @@ pub(crate) async fn embeddings(
     );
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    let response = engine.embed(request, cancel).await?;
-    let output = response.output();
+    let response = engine.embed(request, cancel.clone()).await?;
+    let (model, output) = response.into_parts();
+    let encoding_format = encoding_format.to_owned();
+    let deadline = None;
+    let serialization_cancel = cancel.clone();
+    let bytes = engine
+        .cpu_workers()
+        .spawn_blocking(
+            &cancel,
+            deadline,
+            "embedding JSON serialization task",
+            move || {
+                serialize_embedding_response(
+                    model.as_str().to_owned(),
+                    output,
+                    encoding_format == "base64",
+                    serialization_cancel,
+                    deadline,
+                )
+            },
+        )
+        .await?;
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
+}
+
+fn serialize_embedding_response(
+    model: String,
+    output: EmbeddingResponse,
+    base64_format: bool,
+    cancel: CancellationToken,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<u8>, ServeError> {
     let data = output
         .embeddings
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(index, embedding)| {
-            let values = if encoding_format == "base64" {
+            crate::lifecycle::check_lifecycle(&cancel, deadline)?;
+            let embedding = if base64_format {
                 let bytes = embedding
                     .iter()
                     .flat_map(|value| value.to_le_bytes())
                     .collect::<Vec<_>>();
-                serde_json::json!(base64::Engine::encode(
+                OpenAiEmbeddingValues::Base64(base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    bytes
+                    bytes,
                 ))
             } else {
-                serde_json::json!(embedding)
+                OpenAiEmbeddingValues::Float(embedding)
             };
-            serde_json::json!({"object":"embedding","index":index,"embedding":values})
+            Ok(OpenAiEmbeddingDatum {
+                object: "embedding",
+                index,
+                embedding,
+            })
         })
-        .collect::<Vec<_>>();
-    Ok(Json(serde_json::json!({"object":"list","model":response.model().as_str(),"data":data,"usage":{"prompt_tokens":output.prompt_tokens,"total_tokens":output.prompt_tokens},"token_embeddings":output.token_embeddings})).into_response())
+        .collect::<Result<Vec<_>, ServeError>>()?;
+    let response = OpenAiEmbeddingResponse {
+        object: "list",
+        model,
+        data,
+        usage: OpenAiUsage {
+            prompt_tokens: output.prompt_tokens,
+            total_tokens: output.prompt_tokens,
+        },
+        token_embeddings: output.token_embeddings,
+    };
+    let mut writer = CancelableJsonWriter::new(cancel, deadline);
+    serde_json::to_writer(&mut writer, &response)
+        .map_err(|error| ServeError::Internal(format!("serialize embedding response: {error}")))?;
+    writer.check()?;
+    Ok(writer.into_bytes())
 }
 
 pub(crate) async fn rerank(
-    State(engine): State<ServingEngine>,
+    State(engine): State<Arc<ServingEngine>>,
     request: Result<Json<OpenAiRerankRequest>, JsonRejection>,
 ) -> Result<Json<OpenAiRerankResponse>, ServeError> {
     let wire = parse_json(request)?;
@@ -248,11 +375,7 @@ pub(crate) async fn rerank(
     };
     let documents: Arc<[String]> = documents.into();
     let id = RequestId::new();
-    let input = RerankInput::new(
-        wire.query,
-        Arc::clone(&documents),
-        NonZeroUsize::new(wire.top_n),
-    )?;
+    let input = RerankInput::new(wire.query, Arc::clone(&documents), wire.top_n)?;
     let request = ServiceRequest::new(wire.model, input)?.with_metadata(
         RequestMetadata::default()
             .with_id(id.clone())
@@ -303,7 +426,7 @@ fn openai_rerank_response(
 }
 
 pub(crate) async fn classify(
-    State(engine): State<ServingEngine>,
+    State(engine): State<Arc<ServingEngine>>,
     request: Result<Json<OpenAiClassificationRequest>, JsonRejection>,
 ) -> Result<Json<OpenAiClassificationResponse>, ServeError> {
     let wire = parse_json(request)?;
@@ -372,7 +495,7 @@ fn openai_classification_response(
 }
 
 pub(crate) async fn videos_sync(
-    State(engine): State<ServingEngine>,
+    State(engine): State<Arc<ServingEngine>>,
     request: Result<Json<OpenAiVideoGenerationRequest>, JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = parse_json(request)?;
@@ -433,6 +556,62 @@ mod wire_conformance_fixtures {
     use axum::http::StatusCode;
     use serde_json::Value;
 
+    struct PanicGenerationExecutor;
+
+    #[async_trait::async_trait]
+    impl crate::ports::Executor for PanicGenerationExecutor {
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        async fn shutdown(&self) -> Result<(), ServeError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::GenerationExecutor for PanicGenerationExecutor {
+        fn context_window(&self) -> usize {
+            1
+        }
+
+        async fn generate(
+            &self,
+            _input: crate::request::GenerateInput,
+            _context: crate::request::RequestContext,
+            _cancel: CancellationToken,
+        ) -> Result<crate::service::GenerationStream, ServeError> {
+            panic!("invalid video profiles must be rejected before executor dispatch")
+        }
+    }
+
+    struct ProbeVideoExecutor;
+
+    #[async_trait::async_trait]
+    impl crate::ports::Executor for ProbeVideoExecutor {
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        async fn shutdown(&self) -> Result<(), ServeError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::VideoGenerationExecutor for ProbeVideoExecutor {
+        async fn generate_video(
+            &self,
+            _input: VideoGenerationInput,
+            _context: crate::request::RequestContext,
+            _cancel: CancellationToken,
+        ) -> Result<crate::request::VideoGenerationResponse, ServeError> {
+            Ok(crate::request::VideoGenerationResponse {
+                mp4: b"fixture-mp4".to_vec(),
+            })
+        }
+    }
+
     const EMBEDDING_REQUEST: &str = include_str!("../../../fixtures/http/embeddings.request.json");
     const RERANK_REQUEST: &str = include_str!("../../../fixtures/http/rerank.request.json");
     const RERANK_RESPONSE: &str = include_str!("../../../fixtures/http/rerank.response.json");
@@ -449,6 +628,58 @@ mod wire_conformance_fixtures {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["type"], "unsupported_operation");
         assert!(body["error"].get("kind").is_none());
+    }
+
+    #[tokio::test]
+    async fn videos_sync_rejects_non_profile_dimensions_before_executor_dispatch() {
+        let engine = Arc::new(crate::service::test_support::engine(
+            crate::ServingEngineConfig::default(),
+            Arc::new(PanicGenerationExecutor),
+        ));
+        let request: OpenAiVideoGenerationRequest = serde_json::from_value(serde_json::json!({
+            "model": "transport-fixture",
+            "prompt": "make a short clip",
+            "size": "1920x1080"
+        }))
+        .unwrap();
+        let result = videos_sync(State(engine.clone()), Ok(Json(request))).await;
+        assert!(
+            matches!(result, Err(ServeError::Unsupported(message)) if message.contains("size=1344x768"))
+        );
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn videos_sync_returns_the_executor_mp4_for_the_supported_profile() {
+        let engine = Arc::new(crate::service::test_support::video_engine(
+            crate::ServingEngineConfig::default(),
+            Arc::new(ProbeVideoExecutor),
+        ));
+        let request: OpenAiVideoGenerationRequest = serde_json::from_value(serde_json::json!({
+            "model": "transport-fixture",
+            "prompt": "make a short clip",
+            "size": "1344x768",
+            "seconds": "5",
+            "fps": 24,
+            "num_frames": 124
+        }))
+        .unwrap();
+
+        let response = videos_sync(State(engine.clone()), Ok(Json(request)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(response.headers()["x-model"], "transport-fixture");
+        assert!(response.headers().contains_key("x-request-id"));
+        assert!(response.headers().contains_key("x-inference-time-s"));
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+            &b"fixture-mp4"[..]
+        );
+        engine.shutdown().await.unwrap();
     }
 
     #[test]
@@ -471,7 +702,7 @@ mod wire_conformance_fixtures {
         let input = input.unwrap();
 
         assert_eq!(request.model, fixture["expected"]["model"]);
-        assert_eq!(input.inputs(), ["first", "second"]);
+        assert_eq!(input.text_inputs().unwrap(), ["first", "second"]);
         assert_eq!(input.dimensions(), Some(2));
         assert_eq!(request.encoding_format.as_deref(), Some("base64"));
         assert_eq!(request.user.as_deref(), Some("tenant-a"));
@@ -496,6 +727,34 @@ mod wire_conformance_fixtures {
     }
 
     #[test]
+    fn embedding_base64_response_encodes_little_endian_f32_values() {
+        let bytes = serialize_embedding_response(
+            "fixture".into(),
+            EmbeddingResponse {
+                embeddings: vec![vec![1.0, -2.5]],
+                prompt_tokens: 7,
+                token_embeddings: None,
+            },
+            true,
+            CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["object"], "list");
+        assert_eq!(response["model"], "fixture");
+        assert_eq!(response["data"][0]["object"], "embedding");
+        assert_eq!(response["data"][0]["index"], 0);
+        assert_eq!(response["usage"]["prompt_tokens"], 7);
+        assert_eq!(response["usage"]["total_tokens"], 7);
+        let encoded = response["data"][0]["embedding"].as_str().unwrap();
+        assert_eq!(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).unwrap(),
+            [1.0_f32.to_le_bytes(), (-2.5_f32).to_le_bytes()].concat()
+        );
+    }
+
+    #[test]
     fn pinned_rerank_request_maps_documents_top_n_and_tenant() {
         let fixture: Value = serde_json::from_str(RERANK_REQUEST).unwrap();
         let request: OpenAiRerankRequest =
@@ -507,7 +766,7 @@ mod wire_conformance_fixtures {
         let input = RerankInput::new(
             request.query,
             Arc::<[String]>::from(documents),
-            NonZeroUsize::new(request.top_n),
+            request.top_n,
         )
         .unwrap();
 
@@ -516,6 +775,25 @@ mod wire_conformance_fixtures {
         assert_eq!(input.documents(), ["first answer", "best answer"]);
         assert_eq!(input.top_n().unwrap().get(), 1);
         assert_eq!(request.user.as_deref(), Some("tenant-a"));
+    }
+
+    #[test]
+    fn rerank_top_n_omission_is_unbounded_and_zero_is_rejected() {
+        let request: OpenAiRerankRequest = serde_json::from_value(serde_json::json!({
+            "model": "fixture",
+            "query": "query",
+            "documents": ["document"]
+        }))
+        .unwrap();
+        assert_eq!(request.top_n, None);
+
+        let zero = serde_json::from_value::<OpenAiRerankRequest>(serde_json::json!({
+            "model": "fixture",
+            "query": "query",
+            "documents": ["document"],
+            "top_n": 0
+        }));
+        assert!(zero.is_err());
     }
 
     #[test]

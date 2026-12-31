@@ -248,10 +248,24 @@ pub(super) async fn execute_step(
                         .saturating_sub(input_start + 1),
                 );
             let proposed = if state.speculation.is_model() {
-                state
+                match state
                     .group
                     .propose_draft(&history, count, &sequence.cancel, sequence.deadline)
-                    .await?
+                    .await
+                {
+                    Ok(proposed) => proposed,
+                    Err(crate::execution::model::DraftProposalError::Rejected(
+                        error @ (ServeError::Cancelled | ServeError::Timeout),
+                    )) => {
+                        finish_sequence(state, sequence_id, Some(Err(error)));
+                        continue;
+                    }
+                    Err(crate::execution::model::DraftProposalError::Rejected(_)) => Vec::new(),
+                    Err(crate::execution::model::DraftProposalError::Failed(error)) => {
+                        state.scheduler.abort_step(plan)?;
+                        return Err(error);
+                    }
+                }
             } else {
                 state.speculation.propose(&history, count)
             };
@@ -329,12 +343,28 @@ pub(super) async fn execute_step(
         }
     };
     let step_started = Instant::now();
-    let result = match state.group.run_step(batch, lookahead).await {
+    let result = match state
+        .group
+        .run_step(batch, lookahead, state.cpu_workers.clone())
+        .await
+    {
         Ok(result) => result,
         Err(DecoderStepError::Rejected { batch, cause }) => {
             restore_decoder_calls(state, batch.into_calls())?;
             state.scheduler.abort_step(plan)?;
             let cause: ServeError = cause.into();
+            if matches!(&cause, ServeError::Cancelled | ServeError::Timeout) {
+                for item in &executed_work {
+                    let id = item.sequence();
+                    let lifecycle_error = state.sequences.get(&id).and_then(|sequence| {
+                        check_lifecycle(&sequence.cancel, sequence.deadline).err()
+                    });
+                    if let Some(error) = lifecycle_error {
+                        finish_sequence(state, id, Some(Err(error.into())));
+                    }
+                }
+                return Ok(());
+            }
             if matches!(cause, ServeError::Capacity(_))
                 && state.pressure_sequence.is_none()
                 && state.sequences.len() > 1

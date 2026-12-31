@@ -11,7 +11,7 @@ use super::batch::{
     reject_after_growth,
 };
 use super::{DecoderInstance, decoder_output_name, record_decoder_phase};
-use crate::{ServeError, execution::cache::PagedCache};
+use crate::{ServeError, cpu::CpuWorkLimiter, execution::cache::PagedCache};
 use complete::{read_output, submit};
 use furiosa_opt_models::decoder;
 use furiosa_opt_std::prelude::Device;
@@ -35,6 +35,7 @@ impl PendingDecoderStep {
         self,
         device: &mut Device,
         profile: DecoderProfile,
+        cpu_workers: CpuWorkLimiter,
     ) -> Result<DecoderBatchResult, DecoderStepError> {
         let Self {
             mut batch,
@@ -65,7 +66,7 @@ impl PendingDecoderStep {
                 format!("decoder completion failed: {error}"),
             )));
         }
-        let mut rows = match read_output(device, &output, profile, &plan).await {
+        let mut rows = match read_output(device, &output, profile, &plan, cpu_workers).await {
             Ok(rows) => rows,
             Err(cause) => {
                 request_cache.retire();
@@ -135,6 +136,7 @@ impl DecoderInstance {
         device: &mut Device,
         batch: DecoderBatch,
         hints: Vec<PrefillLookahead>,
+        cpu_workers: CpuWorkLimiter,
     ) -> Result<DecoderBatchResult, DecoderStepError> {
         let mut pending = self
             .run_step_uncommitted(device, batch, !hints.is_empty())
@@ -142,7 +144,7 @@ impl DecoderInstance {
         // Capacity or a changed plan only forfeits lookahead. Prior accepted work still drains,
         // validates, and commits through the same completion path.
         let prepared = pending.prepare_prefill(self, device, hints).await;
-        let result = pending.complete(device, self.profile).await?;
+        let result = pending.complete(device, self.profile, cpu_workers).await?;
         self.prepared_prefill = match prepared {
             Ok(prepared) => prepared,
             Err(
@@ -223,7 +225,7 @@ impl DecoderInstance {
         let output = match submit(self, device, &input, &metadata) {
             Ok(output) => output,
             Err(cause) => {
-                return Err(reject_after_growth(
+                return Err(forward_failure(
                     batch,
                     plan.calls.iter().map(|call| call.page_counts.as_slice()),
                     &request_cache,
@@ -240,5 +242,87 @@ impl DecoderInstance {
             request_cache: request_cache.clone(),
             submitted_at,
         })
+    }
+}
+
+fn forward_failure<'a>(
+    batch: DecoderBatch,
+    page_counts: impl IntoIterator<Item = &'a [usize]>,
+    request_cache: &PagedCache,
+    cause: furiosa_opt_models::Error,
+) -> DecoderStepError {
+    match cause {
+        furiosa_opt_models::Error::AfterAccept(cause) => {
+            request_cache.retire();
+            DecoderStepError::FailedAfterAccept(ServeError::Device(cause.to_string()))
+        }
+        cause => reject_after_growth(batch, page_counts, request_cache, cause.into()),
+    }
+}
+
+#[cfg(test)]
+mod forward_failure_tests {
+    use super::*;
+    use crate::execution::{
+        cache::PagedPoolConfig,
+        model::decoder::batch::{DecoderCall, DecoderOutput},
+    };
+    use furiosa_opt_models::decoder;
+
+    fn cache_batch_plan() -> (PagedCache, DecoderBatch, prepare::StepPlan) {
+        let cache = PagedCache::new(vec![PagedPoolConfig::new(4, 8).unwrap()]).unwrap();
+        let call = DecoderCall::new(
+            None,
+            cache.allocate_sequence().unwrap(),
+            0,
+            vec![1],
+            decoder::Keep::Last,
+        );
+        let mut batch = DecoderBatch::try_new(vec![call]).unwrap();
+        let plan = validate_batch(
+            &batch,
+            &cache,
+            DecoderProfile::new(64, 16, Some(4), 8, DecoderOutput::Tokens, Some(1)),
+        )
+        .unwrap();
+        reserve_cache(&mut batch, &cache, &plan).unwrap();
+        (cache, batch, plan)
+    }
+
+    #[test]
+    fn pre_accept_forward_failure_rolls_back_reservations() {
+        let (cache, batch, plan) = cache_batch_plan();
+        assert_eq!(cache.available(0).unwrap(), 7);
+
+        let error = forward_failure(
+            batch,
+            plan.calls.iter().map(|call| call.page_counts.as_slice()),
+            &cache,
+            furiosa_opt_models::Error::InvalidInput("refused before launch".into()),
+        );
+
+        assert!(matches!(error, DecoderStepError::Rejected { .. }));
+        assert_eq!(cache.available(0).unwrap(), 8);
+    }
+
+    #[test]
+    fn post_accept_forward_failure_retires_cache_instead_of_rolling_back() {
+        let (cache, batch, plan) = cache_batch_plan();
+
+        let error = forward_failure(
+            batch,
+            plan.calls.iter().map(|call| call.page_counts.as_slice()),
+            &cache,
+            furiosa_opt_models::Error::AfterAccept(Box::new(furiosa_opt_models::Error::Internal(
+                "output mapping failed".into(),
+            ))),
+        );
+
+        assert!(matches!(error, DecoderStepError::FailedAfterAccept(_)));
+        let mut next = cache.allocate_sequence().unwrap();
+        assert!(matches!(
+            next.reserve_append(0, &[1]),
+            Err(ServeError::Capacity(_))
+        ));
     }
 }

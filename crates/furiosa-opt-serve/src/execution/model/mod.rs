@@ -11,7 +11,8 @@ mod readback;
 
 pub(crate) use decoder::{
     CacheBudget, CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts,
-    DecoderGroupInstance, DecoderGroupLoadPlan, DecoderOutput, DecoderStepError, draft_plan,
+    DecoderGroupInstance, DecoderGroupLoadPlan, DecoderOutput, DecoderStepError,
+    DraftProposalError, draft_plan,
 };
 pub(crate) use diffusion::{H3LatentLayout, H3PipelineInstance, H3PipelineLoadPlan, TeaCacheState};
 pub use inspection::ModelInfo;

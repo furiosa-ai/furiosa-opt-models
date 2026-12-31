@@ -400,3 +400,40 @@ fn aspect_ratio_size(
     }
     Ok((target_height, target_width))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landscape_image_keeps_aspect_ratio_geometry_and_patch_budget() {
+        let image = image::RgbImage::from_pixel(200, 100, image::Rgb([32, 64, 128]));
+        let profile = Gemma4MediaProfile {
+            patch_size: 16,
+            pooling_kernel: 4,
+            image_tokens: 280,
+            video_tokens: 280,
+            audio_samples_per_token: 1,
+            audio_sampling_rate: 16_000,
+        };
+
+        let ProcessedMedia::Image {
+            values,
+            shape,
+            positions,
+            timestamp,
+        } = process_image_rgb(image, profile, profile.image_tokens, 1_000_000, None).unwrap()
+        else {
+            panic!("image input did not produce image features");
+        };
+
+        assert_eq!(shape, [253, 64 * 64 * 3]);
+        assert_eq!(positions.first(), Some(&[0, 0]));
+        assert_eq!(positions.get(1), Some(&[1, 0]));
+        assert_eq!(positions.last(), Some(&[22, 10]));
+        assert!(positions.len() <= profile.image_tokens);
+        assert_eq!(values.len(), shape[0] * shape[1]);
+        assert!(values.iter().all(|value| (0.0..=1.0).contains(value)));
+        assert_eq!(timestamp, None);
+    }
+}

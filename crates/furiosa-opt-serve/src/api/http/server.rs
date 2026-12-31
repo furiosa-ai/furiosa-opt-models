@@ -2,6 +2,7 @@
 
 use std::{
     future::Future,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -14,13 +15,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use cfg_if::cfg_if;
 use futures_util::StreamExt;
 use metrics_exporter_prometheus::PrometheusHandle;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
 use crate::{error::ServeError, metrics::prometheus_handle, service::ServingEngine};
@@ -28,14 +27,8 @@ use crate::{error::ServeError, metrics::prometheus_handle, service::ServingEngin
 use super::{HttpServerConfig, encode, health, native_generate, ready};
 use crate::api::openai::{classify, embeddings, models, rerank, videos_sync};
 
-/// Bundled HTTP routes, listener, and transport lifecycle over a serving engine.
-///
-/// The engine remains usable directly through its typed task methods. Serving consumes this
-/// server and shuts its engine down after the listener stops, including startup failures.
-pub struct HttpServer {
-    engine: ServingEngine,
-    config: HttpServerConfig,
-}
+/// Start the bundled HTTP server and drain its engine when it stops.
+pub struct HttpServer;
 
 #[derive(Clone, Copy)]
 pub(super) struct AuthState {
@@ -55,34 +48,32 @@ impl Drop for HttpResponseTiming {
 }
 
 impl HttpServer {
-    pub fn new(engine: ServingEngine, config: HttpServerConfig) -> Self {
-        Self { engine, config }
-    }
-
-    /// Serve the bundled routes until SIGINT or SIGTERM, then drain accepted engine work.
-    pub async fn serve(self) -> Result<(), ServeError> {
-        let server_result = self.serve_http(None, shutdown_signal()).await;
-        let shutdown_result = self.engine.shutdown().await;
-        server_result?;
-        shutdown_result
-    }
-
-    async fn serve_http(
-        &self,
-        listener: Option<TcpListener>,
-        shutdown: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<(), ServeError> {
-        let mut config = self.config.clone();
-        if let Some(listener) = &listener {
-            config.bind = listener.local_addr()?;
+    /// Run until the listener exits or the process receives a shutdown signal.
+    pub async fn start(engine: ServingEngine, config: HttpServerConfig) -> Result<(), ServeError> {
+        let result = async {
+            let (listener, app, metrics) = Self::bind(&engine, config).await?;
+            run_http(listener, app, metrics, shutdown_signal()).await
         }
+        .await;
+        let shutdown = engine.shutdown().await;
+        match (result, shutdown) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Err(server_error), Err(shutdown_error)) => Err(ServeError::Internal(format!(
+                "HTTP server failed: {server_error}; engine shutdown failed: {shutdown_error}"
+            ))),
+        }
+    }
+
+    async fn bind(
+        engine: &ServingEngine,
+        config: HttpServerConfig,
+    ) -> Result<(TcpListener, Router, PrometheusHandle), ServeError> {
+        config.validate()?;
         let auth = auth_state(&config)?;
-        let listener = match listener {
-            Some(listener) => listener,
-            None => TcpListener::bind(config.bind).await?,
-        };
+        let listener = TcpListener::bind(config.bind).await?;
         let metrics = prometheus_handle()?;
-        let upkeep_metrics = metrics.clone();
         let app = Router::new()
             .route("/health", get(health))
             .route("/ready", get(ready))
@@ -106,42 +97,26 @@ impl HttpServer {
             .layer(middleware::from_fn_with_state(auth, authenticate))
             .layer(middleware::from_fn(record_http_metrics))
             .layer(Extension(metrics))
-            .with_state(self.engine.clone());
-        let (upkeep_stop, upkeep_task) = spawn_prometheus_upkeep(upkeep_metrics);
-        let result = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await;
-        upkeep_stop.cancel();
-        let upkeep_result = upkeep_task.await.map_err(|error| {
-            ServeError::Internal(format!("Prometheus upkeep task failed: {error}"))
-        });
-        match (result, upkeep_result) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(server_error), Ok(())) => Err(ServeError::Transport(server_error.to_string())),
-            (Ok(()), Err(upkeep_error)) => Err(upkeep_error),
-            (Err(server_error), Err(upkeep_error)) => Err(ServeError::Internal(format!(
-                "HTTP server failed: {server_error}; {upkeep_error}"
-            ))),
-        }
+            .with_state(Arc::new(engine.shared()));
+        Ok((listener, app, metrics))
     }
 }
 
-cfg_if! {
-    if #[cfg(unix)] {
-        async fn terminate_signal() {
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(mut signal) => {
-                    let _ = signal.recv().await;
-                }
-                Err(error) => {
-                    tracing::error!(%error, "failed to install SIGTERM handler");
-                    std::future::pending::<()>().await;
-                }
+async fn run_http(
+    listener: TcpListener,
+    app: Router,
+    metrics: PrometheusHandle,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ServeError> {
+    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+    tokio::pin!(server);
+    let mut upkeep = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        tokio::select! {
+            result = &mut server => {
+                return result.map_err(|error| ServeError::Transport(error.to_string()));
             }
-        }
-    } else {
-        async fn terminate_signal() {
-            std::future::pending::<()>().await;
+            _ = upkeep.tick() => metrics.run_upkeep(),
         }
     }
 }
@@ -150,10 +125,23 @@ async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            let _ = signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
     tokio::select! {
         _ = ctrl_c => {},
-        _ = terminate_signal() => {},
+        _ = terminate => {},
     }
+    #[cfg(not(unix))]
+    ctrl_c.await;
 }
 
 pub(super) fn auth_state(config: &HttpServerConfig) -> Result<AuthState, ServeError> {
@@ -211,23 +199,6 @@ pub(super) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 pub(super) fn token_matches(token: &str, expected_hash: &[u8; 32]) -> bool {
     let actual_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     bool::from(expected_hash.ct_eq(&actual_hash))
-}
-
-fn spawn_prometheus_upkeep(
-    handle: PrometheusHandle,
-) -> (CancellationToken, tokio::task::JoinHandle<()>) {
-    let stop = CancellationToken::new();
-    let task_stop = stop.clone();
-    let task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            tokio::select! {
-                _ = task_stop.cancelled() => break,
-                _ = interval.tick() => handle.run_upkeep(),
-            }
-        }
-    });
-    (stop, task)
 }
 
 async fn metrics_endpoint(Extension(handle): Extension<PrometheusHandle>) -> Response {
@@ -308,7 +279,7 @@ fn status_class(status: StatusCode) -> &'static str {
 mod tests {
     use super::*;
     use crate::{
-        config::ServeConfig,
+        config::ServingEngineConfig,
         ports::{Executor, GenerationExecutor, GenerationStream},
         request::{GenerateInput, RequestContext},
     };
@@ -347,7 +318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_serve_drains_executors_after_bind_failure_and_shutdown_is_idempotent() {
+    async fn start_failure_drains_engine_and_shutdown_is_idempotent() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = HttpServerConfig {
             bind: occupied.local_addr().unwrap(),
@@ -355,11 +326,11 @@ mod tests {
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let engine = crate::service::test_support::engine(
-            ServeConfig::default(),
+            ServingEngineConfig::default(),
             Arc::new(ShutdownProbe(calls.clone())),
         );
         assert!(engine.is_ready());
-        let result = HttpServer::new(engine.clone(), http).serve().await;
+        let result = HttpServer::start(engine.shared(), http).await;
         assert!(
             matches!(result, Err(ServeError::Io(error)) if error.kind() == std::io::ErrorKind::AddrInUse)
         );
@@ -370,26 +341,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn injected_listener_authentication_uses_its_actual_network_address() {
-        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    async fn start_rejects_unauthenticated_network_binds() {
         let engine = crate::service::test_support::engine(
-            ServeConfig::default(),
+            ServingEngineConfig::default(),
             Arc::new(ShutdownProbe(Arc::new(AtomicUsize::new(0)))),
         );
         assert!(matches!(
-            HttpServer::new(engine.clone(), HttpServerConfig::default())
-                .serve_http(Some(listener), std::future::ready(()))
-                .await,
+            HttpServer::start(
+                engine,
+                HttpServerConfig {
+                    bind: "0.0.0.0:0".parse().unwrap(),
+                    ..HttpServerConfig::default()
+                }
+            )
+            .await,
             Err(ServeError::Config(_))
         ));
-        engine.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn public_serve_drains_executors_after_http_configuration_failure() {
+    async fn start_drains_engine_after_http_configuration_failure() {
         let calls = Arc::new(AtomicUsize::new(0));
         let engine = crate::service::test_support::engine(
-            ServeConfig::default(),
+            ServingEngineConfig::default(),
             Arc::new(ShutdownProbe(calls.clone())),
         );
         let http = HttpServerConfig {
@@ -397,7 +371,7 @@ mod tests {
             ..HttpServerConfig::default()
         };
         assert!(matches!(
-            HttpServer::new(engine.clone(), http).serve().await,
+            HttpServer::start(engine.shared(), http).await,
             Err(ServeError::Config(_))
         ));
         assert_eq!(calls.load(Ordering::Acquire), 1);
@@ -458,13 +432,11 @@ mod tests {
 
     #[cfg(backend = "npu")]
     mod npu_tests {
-        use crate::{HttpServer, HttpServerConfig, ServeConfig, ServingEngine};
+        use crate::{HttpServer, HttpServerConfig, ServingEngine, ServingEngineConfig};
         use furiosa_opt_std::prelude::Topology;
         use reqwest::{Client, StatusCode};
         use serde_json::{Value, json};
         use std::time::Duration;
-        use tokio::net::TcpListener;
-        use tokio_util::sync::CancellationToken;
 
         #[tokio::test(flavor = "multi_thread")]
         async fn qwen3_serves_chat_completion_over_http() {
@@ -480,46 +452,48 @@ mod tests {
                 .copied()
                 .map(usize::from)
                 .collect();
-            let engine = ServingEngine::builder(config(chips))
-                .with_devices(vec![device])
-                .build()
+            let engine = ServingEngine::start_with_devices(config(chips), vec![device])
                 .await
                 .expect("the pinned Qwen3 HTTP model loads");
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http = HttpServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                ..HttpServerConfig::default()
+            };
+            let (listener, app, metrics) = HttpServer::bind(&engine, http)
+                .await
+                .expect("the HTTP listener starts");
             let address = listener.local_addr().unwrap();
-            let shutdown = CancellationToken::new();
-            let _shutdown_on_drop = shutdown.clone().drop_guard();
-            let serving = HttpServer::new(engine.clone(), HttpServerConfig::default());
-            let signal = shutdown.clone().cancelled_owned();
-            let server =
-                tokio::spawn(async move { serving.serve_http(Some(listener), signal).await });
+            let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel();
             let client = Client::builder()
                 .timeout(Duration::from_secs(120))
                 .build()
                 .unwrap();
-            let response = client
-                .post(format!("http://{address}/v1/chat/completions"))
-                .header("content-type", "application/json")
-                .body(
-                    json!({
-                        "model": "qwen3",
-                        "messages": [{"role": "user", "content": "Say hello."}],
-                        "temperature": 0,
-                        "max_tokens": 8,
-                    })
-                    .to_string(),
-                )
-                .send()
-                .await
-                .expect("the real HTTP server answers the chat request");
-            let status = response.status();
-            let body = response.bytes().await.unwrap();
-            shutdown.cancel();
-            tokio::time::timeout(Duration::from_secs(30), server)
-                .await
-                .expect("HTTP shutdown drains promptly")
-                .expect("the HTTP server task completes")
-                .expect("the HTTP server shuts down cleanly");
+            let server = super::run_http(listener, app, metrics, async {
+                let _ = stop_receiver.await;
+            });
+            let request = async {
+                let response = client
+                    .post(format!("http://{address}/v1/chat/completions"))
+                    .header("content-type", "application/json")
+                    .body(
+                        json!({
+                            "model": "qwen3",
+                            "messages": [{"role": "user", "content": "Say hello."}],
+                            "temperature": 0,
+                            "max_tokens": 8,
+                        })
+                        .to_string(),
+                    )
+                    .send()
+                    .await
+                    .expect("the real HTTP server answers the chat request");
+                let status = response.status();
+                let body = response.bytes().await.unwrap();
+                stop_sender.send(()).unwrap();
+                (status, body)
+            };
+            let (server_result, (status, body)) = tokio::join!(server, request);
+            server_result.expect("HTTP shutdown completes");
             engine
                 .shutdown()
                 .await
@@ -536,7 +510,7 @@ mod tests {
             );
         }
 
-        fn config(chips: Vec<usize>) -> ServeConfig {
+        fn config(chips: Vec<usize>) -> ServingEngineConfig {
             let fixtures: Value = serde_json::from_str(include_str!(
                 "../../../tests/serving_processor_fixtures.json"
             ))

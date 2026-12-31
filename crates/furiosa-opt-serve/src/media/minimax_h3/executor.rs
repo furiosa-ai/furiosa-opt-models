@@ -1,18 +1,14 @@
-//! One-request H3 pipeline behind a bounded execution group.
+//! H3 pipeline execution for one serialized request per DP group.
 
-use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc as std_mpsc,
-    },
-    thread,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
 use furiosa_opt_std::prelude::Placement;
-use tokio::sync::{Semaphore, mpsc};
+use futures_util::FutureExt;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::artifact;
@@ -21,19 +17,19 @@ use crate::{
     ServeError,
     checkpoint::CheckpointSnapshot,
     config::{ModelConfig, RequestLimits},
+    cpu::CpuWorkLimiter,
     execution::model::H3PipelineInstance,
     execution::model::H3PipelineLoadPlan,
-    lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
+    lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle},
     ports::{Executor, VideoGenerationExecutor},
     preprocessing::Processor,
     request::{RequestContext, VideoGenerationInput, VideoGenerationResponse},
     scheduling::{round_robin_healthy, workers_ready},
 };
 
-const PIPELINE_QUEUE_CAP: usize = 1;
 const H3_MAX_PROMPT_TOKENS: usize = 2048;
 
-/// H3's fixed four-chip pipeline, with one active request per pipeline group.
+/// H3's fixed four-chip pipelines, with one active request per pipeline group.
 pub(crate) struct H3VideoExecutor {
     alias: String,
     tea_cache: Option<crate::profiles::TeaCacheConfig>,
@@ -41,85 +37,68 @@ pub(crate) struct H3VideoExecutor {
     next_group: AtomicUsize,
     processor: Arc<Processor>,
     input_limits: crate::config::InputLimits,
-    preprocessing: Arc<Semaphore>,
+    cpu_workers: CpuWorkLimiter,
     accepting: Arc<AtomicBool>,
-    shutdown_lock: tokio::sync::Mutex<bool>,
+    shutdown_lock: tokio::sync::Mutex<crate::lifecycle::ShutdownState>,
 }
 
 struct VideoGroupHandle {
     alias: String,
-    commands: mpsc::Sender<VideoCommand>,
-    healthy: Arc<AtomicBool>,
-    stopped: tokio::sync::watch::Receiver<bool>,
-    failure: tokio::sync::watch::Receiver<Option<String>>,
-}
-
-enum VideoCommand {
-    Generate(GenerateCommand),
-    Shutdown,
-}
-
-struct GenerateCommand {
-    tokens: Vec<i32>,
-    input: VideoGenerationInput,
-    tea_cache: Option<crate::profiles::TeaCacheConfig>,
-    context: RequestContext,
-    cancel: CancellationToken,
-    reply: tokio::sync::oneshot::Sender<Result<VideoGenerationResponse, ServeError>>,
+    pipeline: Mutex<H3PipelineInstance>,
+    healthy: AtomicBool,
 }
 
 impl VideoGroupHandle {
     async fn generate(
         &self,
+        accepting: &AtomicBool,
         tokens: Vec<i32>,
         input: VideoGenerationInput,
         tea_cache: Option<crate::profiles::TeaCacheConfig>,
+        cpu_workers: CpuWorkLimiter,
         context: RequestContext,
         cancel: CancellationToken,
     ) -> Result<VideoGenerationResponse, ServeError> {
         let deadline = context.deadline();
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        let command = VideoCommand::Generate(GenerateCommand {
-            tokens,
-            input,
-            tea_cache,
-            context,
-            cancel: cancel.clone(),
-            reply,
-        });
-        if let Err(error) =
-            wait_with_lifecycle(self.commands.send(command), &cancel, deadline).await?
-        {
-            self.healthy.store(false, Ordering::Release);
-            let alias = match error.0 {
-                VideoCommand::Generate(_) => self.alias.as_str(),
-                VideoCommand::Shutdown => unreachable!("video sender only accepts work"),
-            };
+        let mut pipeline = wait_with_lifecycle(self.pipeline.lock(), &cancel, deadline).await?;
+        if !accepting.load(Ordering::Acquire) || !self.healthy.load(Ordering::Acquire) {
             return Err(ServeError::ModelUnavailable(format!(
-                "video pipeline for model {alias:?} stopped before accepting work"
+                "video pipeline for model {:?} stopped before accepting work",
+                self.alias
             )));
         }
-        match wait_with_lifecycle(receiver, &cancel, deadline).await? {
-            Ok(result) => result,
-            Err(_) => {
-                let mut stopped = self.stopped.clone();
-                while !*stopped.borrow() && stopped.changed().await.is_ok() {}
-                Err(ServeError::ModelUnavailable(
-                    self.failure.borrow().clone().unwrap_or_else(|| {
-                        format!(
-                            "video pipeline for model {:?} dropped its reply",
-                            self.alias
-                        )
-                    }),
-                ))
+        match std::panic::AssertUnwindSafe(run_video_request(
+            &mut pipeline,
+            &tokens,
+            &input,
+            tea_cache.as_ref(),
+            &cpu_workers,
+            &context,
+            &cancel,
+        ))
+        .catch_unwind()
+        .await
+        {
+            Ok(result) => {
+                if matches!(result, Err(ServeError::Device(_))) {
+                    self.healthy.store(false, Ordering::Release);
+                }
+                result
+            }
+            Err(payload) => {
+                self.healthy.store(false, Ordering::Release);
+                let reason = panic_reason(payload.as_ref());
+                Err(ServeError::Internal(format!(
+                    "model {:?} H3 pipeline panicked: {reason}",
+                    self.alias
+                )))
             }
         }
     }
 
     async fn shutdown(&self) -> Result<(), ServeError> {
-        let _ = self.commands.send(VideoCommand::Shutdown).await;
-        let mut stopped = self.stopped.clone();
-        while !*stopped.borrow() && stopped.changed().await.is_ok() {}
+        drop(self.pipeline.lock().await);
+        self.healthy.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -129,6 +108,7 @@ impl H3VideoExecutor {
         model: ModelConfig,
         snapshot: CheckpointSnapshot,
         limits: RequestLimits,
+        cpu_workers: CpuWorkLimiter,
         devices: crate::devices::Devices,
     ) -> Result<Arc<Self>, ServeError> {
         let placement = model.resolve_placement()?;
@@ -143,79 +123,30 @@ impl H3VideoExecutor {
         let mut workers = Vec::with_capacity(model.data_parallel);
         for group in 0..model.data_parallel {
             let group_chips = placement.group_chips(group)?.to_vec();
-            let (commands, receiver) = mpsc::channel(PIPELINE_QUEUE_CAP);
-            let (ready_sender, ready_receiver) = std_mpsc::sync_channel(1);
-            let (stopped_sender, stopped_receiver) = tokio::sync::watch::channel(false);
-            let (failure_sender, failure_receiver) = tokio::sync::watch::channel(None);
-            let healthy = Arc::new(AtomicBool::new(false));
-            let thread_healthy = Arc::clone(&healthy);
-            let thread_model = model.clone();
-            let thread_snapshot = snapshot.clone();
-            let thread_alias = model.alias.clone();
-            let thread_model_alias = thread_alias.clone();
-            let thread_chips_for_log = group_chips.clone();
-            let thread_devices = devices.clone();
-            let name = format!("opt-serve-{}-video-dp{group}", model.alias);
-            let thread = thread::Builder::new().name(name).spawn(move || {
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    run_video_group(
-                        thread_model,
-                        thread_snapshot,
-                        group_chips,
-                        receiver,
-                        ready_sender,
-                        Arc::clone(&thread_healthy),
-                        thread_devices,
-                    );
-                }));
-                if let Err(payload) = result {
-                    let reason = panic_reason(payload.as_ref());
-                    let failure = format!(
-                        "model {thread_model_alias:?} video worker on chips {thread_chips_for_log:?} panicked: {reason}"
-                    );
-                    tracing::error!(
-                        model = %thread_model_alias,
-                        chips = ?thread_chips_for_log,
-                        panic = reason,
-                        "opt-serve video worker panicked"
-                    );
-                    failure_sender.send_replace(Some(failure));
-                }
-                thread_healthy.store(false, Ordering::Release);
-                stopped_sender.send_replace(true);
-            });
-            if let Err(error) = thread {
-                stop_video_groups(&workers).await;
-                return Err(ServeError::Io(error));
-            }
-
-            let startup = match tokio::task::spawn_blocking(move || ready_receiver.recv()).await {
-                Ok(Ok(startup)) => startup,
-                Ok(Err(error)) => {
+            let plan_snapshot = snapshot.clone();
+            let plan_placement = Placement {
+                chips: group_chips.clone(),
+                pes: 0..8,
+            };
+            let plan = tokio::task::spawn_blocking(move || {
+                H3PipelineLoadPlan::resolve(&plan_snapshot, plan_placement)
+            })
+            .await
+            .map_err(|error| ServeError::Internal(format!("H3 plan task: {error}")))??;
+            let pipeline = match plan.load(devices.clone()).await {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
                     stop_video_groups(&workers).await;
                     return Err(ServeError::ModelUnavailable(format!(
-                        "model {:?} H3 DP group {group} exited during startup: {error}",
+                        "model {:?} H3 DP group {group}: {error}",
                         model.alias
                     )));
                 }
-                Err(error) => {
-                    stop_video_groups(&workers).await;
-                    return Err(ServeError::Internal(format!("H3 startup join: {error}")));
-                }
             };
-            if let Err(error) = startup {
-                stop_video_groups(&workers).await;
-                return Err(ServeError::ModelUnavailable(format!(
-                    "model {:?} H3 DP group {group}: {error}",
-                    model.alias
-                )));
-            }
             workers.push(VideoGroupHandle {
-                alias: thread_alias,
-                commands,
-                healthy,
-                stopped: stopped_receiver,
-                failure: failure_receiver,
+                alias: model.alias.clone(),
+                pipeline: Mutex::new(pipeline),
+                healthy: AtomicBool::new(true),
             });
         }
 
@@ -226,9 +157,9 @@ impl H3VideoExecutor {
             next_group: AtomicUsize::new(0),
             processor: Arc::new(processor),
             input_limits,
-            preprocessing: Arc::new(Semaphore::new(limits.media_workers)),
+            cpu_workers,
             accepting,
-            shutdown_lock: tokio::sync::Mutex::new(false),
+            shutdown_lock: tokio::sync::Mutex::new(crate::lifecycle::ShutdownState::Running),
         }))
     }
 
@@ -261,7 +192,7 @@ impl Executor for H3VideoExecutor {
     fn is_ready(&self) -> bool {
         workers_ready(
             &self.accepting,
-            self.workers.iter().map(|worker| worker.healthy.as_ref()),
+            self.workers.iter().map(|worker| &worker.healthy),
         )
     }
     async fn shutdown(&self) -> Result<(), ServeError> {
@@ -290,26 +221,15 @@ impl VideoGenerationExecutor for H3VideoExecutor {
         }
         check_lifecycle(&cancel, context.deadline())?;
         let deadline = context.deadline();
-        let permit = wait_with_lifecycle(
-            Arc::clone(&self.preprocessing).acquire_owned(),
-            &cancel,
-            deadline,
-        )
-        .await?
-        .map_err(|error| ServeError::Internal(format!("H3 preprocessing semaphore: {error}")))?;
         let processor = Arc::clone(&self.processor);
         let prompt = input.prompt().to_owned();
         let limits = self.input_limits.clone();
-        let token_ids = wait_with_lifecycle(
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+        let token_ids = self
+            .cpu_workers
+            .spawn_blocking(&cancel, deadline, "H3 tokenization task", move || {
                 processor.prepare_text_without_special_tokens(&prompt, &limits)
-            }),
-            &cancel,
-            deadline,
-        )
-        .await?
-        .map_err(|error| ServeError::Internal(format!("H3 tokenization task: {error}")))??;
+            })
+            .await?;
         check_lifecycle(&cancel, context.deadline())?;
         let tokens = token_ids
             .into_iter()
@@ -324,58 +244,17 @@ impl VideoGenerationExecutor for H3VideoExecutor {
             .collect::<Result<Vec<_>, _>>()?;
         let worker = self.select_worker()?;
         worker
-            .generate(tokens, input, self.tea_cache.clone(), context, cancel)
+            .generate(
+                &self.accepting,
+                tokens,
+                input,
+                self.tea_cache.clone(),
+                self.cpu_workers.clone(),
+                context,
+                cancel,
+            )
             .await
     }
-}
-
-fn run_video_group(
-    model: ModelConfig,
-    snapshot: CheckpointSnapshot,
-    chips: Vec<u8>,
-    mut commands: mpsc::Receiver<VideoCommand>,
-    ready: std_mpsc::SyncSender<Result<(), String>>,
-    healthy: Arc<AtomicBool>,
-    devices: crate::devices::Devices,
-) {
-    let runtime = match worker_runtime() {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            let _ = ready.send(Err(format!("create H3 runtime: {error}")));
-            return;
-        }
-    };
-    runtime.block_on(async move {
-        let plan = H3PipelineLoadPlan::resolve(&snapshot, Placement { chips, pes: 0..8 }).map_err(
-            |error| ServeError::Unsupported(format!("model {:?} pipeline: {error}", model.alias)),
-        );
-        let pipeline = match plan {
-            Ok(plan) => match plan.load(devices).await {
-                Ok(pipeline) => pipeline,
-                Err(error) => {
-                    let _ = ready.send(Err(format!("load H3 pipeline: {error}")));
-                    return;
-                }
-            },
-            Err(error) => {
-                let _ = ready.send(Err(error.to_string()));
-                return;
-            }
-        };
-        healthy.store(true, Ordering::Release);
-        if ready.send(Ok(())).is_err() {
-            return;
-        }
-        while let Some(command) = commands.recv().await {
-            match command {
-                VideoCommand::Generate(command) => {
-                    let result = run_video_request(&pipeline, &command).await;
-                    let _ = command.reply.send(result);
-                }
-                VideoCommand::Shutdown => commands.close(),
-            }
-        }
-    });
 }
 
 fn panic_reason(payload: &(dyn std::any::Any + Send)) -> &str {
@@ -387,29 +266,42 @@ fn panic_reason(payload: &(dyn std::any::Any + Send)) -> &str {
 }
 
 async fn run_video_request(
-    pipeline: &H3PipelineInstance,
-    command: &GenerateCommand,
+    pipeline: &mut H3PipelineInstance,
+    tokens: &[i32],
+    input: &VideoGenerationInput,
+    tea_cache: Option<&crate::profiles::TeaCacheConfig>,
+    cpu_workers: &CpuWorkLimiter,
+    context: &RequestContext,
+    cancel: &CancellationToken,
 ) -> Result<VideoGenerationResponse, ServeError> {
-    check_lifecycle(&command.cancel, command.context.deadline())?;
+    check_lifecycle(cancel, context.deadline())?;
     let mut schedule = H3DenoiseSchedule::new(
         pipeline,
-        command.input.seed(),
-        command.input.steps(),
-        command.input.shifts(),
-        command.tea_cache.clone(),
+        input.seed(),
+        input.steps(),
+        input.shifts(),
+        tea_cache.cloned(),
+        cpu_workers,
+        context,
+        cancel,
     )
     .await?;
-    check_lifecycle(&command.cancel, command.context.deadline())?;
+    check_lifecycle(cancel, context.deadline())?;
     let decoded = schedule
-        .generate_latents(pipeline, &command.tokens, &command.context, &command.cancel)
+        .generate_latents(pipeline, tokens, cpu_workers, context, cancel)
         .await?;
-    check_lifecycle(&command.cancel, command.context.deadline())?;
+    check_lifecycle(cancel, context.deadline())?;
     let (video, audio) = decoded;
-    let mp4 = tokio::task::spawn_blocking(move || artifact::encode(video, audio))
-        .await
-        .map_err(|error| ServeError::Internal(format!("H3 MP4 packaging task: {error}")))??;
-    check_lifecycle(&command.cancel, command.context.deadline())?;
-    crate::metrics::record_task_input_tokens("video_generation", command.tokens.len());
+    let mp4 = cpu_workers
+        .spawn_blocking(
+            cancel,
+            context.deadline(),
+            "H3 MP4 packaging task",
+            move || artifact::encode(video, audio),
+        )
+        .await?;
+    check_lifecycle(cancel, context.deadline())?;
+    crate::metrics::record_task_input_tokens("video_generation", tokens.len());
     Ok(VideoGenerationResponse { mp4 })
 }
 

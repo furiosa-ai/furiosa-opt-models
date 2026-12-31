@@ -8,16 +8,16 @@ The serving engine accepts typed requests, executes configured models, and retai
 
 | Interface | Canonical source |
 | --- | --- |
-| `ServeConfig`, scheduler limits, and model configuration | [config.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/config.rs) |
+| `ServingEngineConfig`, scheduler limits, and model configuration | [config.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/config.rs) |
 | Task profiles | [profiles.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/profiles.rs) |
-| `ServingEngine::builder`, `with_devices`, and `build` | [service/builder.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/service/builder.rs) |
+| `ServingEngine::start` and `start_with_devices` | [service/start.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/service/start.rs) |
 | Task methods and `shutdown` | [service/dispatch.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/service/dispatch.rs) |
 | `control` for adapter and model management | [service/control.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/service/control.rs) |
 | `inspect_config` and `inspect` | [service/inspection.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/service/inspection.rs) |
 | `benchmark` and benchmark plans/results | [service/benchmark.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/service/benchmark.rs) |
 | Requests, results, and routing metadata | [request/mod.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/request/mod.rs) |
 
-Callers can transfer preopened devices with `ServingEngineBuilder::with_devices`; loaders consume them by exact chip and PE placement. The default builder opens devices through opt-models's runtime.
+Callers can transfer preopened devices with `ServingEngine::start_with_devices`; loaders consume them by exact chip and PE placement. `ServingEngine::start` opens devices through opt-models's runtime. HTTP handlers call the typed engine API; decoder groups use actors for batched scheduling and KV-cache ownership.
 
 The [crate README](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md) owns deployment, HTTP/CLI interfaces, and architecture guidance. [Serving](../serving/index.md) owns serving-engine feature availability; these reference pages describe interfaces and options.
 
@@ -27,11 +27,11 @@ The [crate README](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.
 
 ## HTTP server interface
 
-`HttpServer` owns a `ServingEngine` and separate `HttpServerConfig`. It binds the listener, authenticates requests, enforces HTTP body limits, exposes native and OpenAI routes, records transport metrics, and handles graceful shutdown. `HttpServer::serve` consumes the server and shuts the engine down after the listener stops, including startup failures. Direct Rust callers own engine shutdown themselves. The CLI preserves its flat TOML layout; library callers keep HTTP settings out of `ServeConfig`.
+`HttpServer::start` binds the listener, authenticates requests, enforces HTTP body limits, exposes native and OpenAI routes, records transport metrics, and drains the supplied engine when a process shutdown signal arrives or the server exits. It runs until shutdown or error and returns `Result<(), ServeError>`. The CLI preserves its flat TOML layout; library callers keep HTTP settings out of `ServingEngineConfig`.
 
 | Interface | Canonical source |
 | --- | --- |
 | `HttpServerConfig`, including `bind`, `api_key_env`, and `max_request_bytes` | [api/http/config.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/api/http/config.rs) |
-| `HttpServer::new` and `HttpServer::serve` | [api/http/server.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/api/http/server.rs) |
+| `HttpServer::start` | [api/http/server.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/api/http/server.rs) |
 
 A serving request can span several opt-models calls, and one call can batch several requests. opt-models defines the model-call input, cache-table, and metadata contracts; the serving engine owns request progress across calls. Pending calls retain input/metadata and cache leases until accepted device work completes before reuse. Cancellation stops further scheduling; shutdown closes admission and drains accepted work. See [the model API](models.md) for native model, device, metadata and tensor lifetimes.

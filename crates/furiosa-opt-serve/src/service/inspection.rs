@@ -2,7 +2,7 @@
 
 use super::{ServingEngine, TaskExecutors};
 use crate::{
-    config::{ModelConfig, ServeConfig},
+    config::{ModelConfig, ServingEngineConfig},
     error::ServeError,
     execution::{ModelInfo, inspect_checkpoint_async},
     tasks::TaskKind,
@@ -33,7 +33,7 @@ pub struct InspectionReport {
 
 impl ServingEngine {
     pub async fn inspect_config(
-        config: &ServeConfig,
+        config: &ServingEngineConfig,
         alias: Option<&str>,
     ) -> Result<InspectionReport, ServeError> {
         config.validate()?;

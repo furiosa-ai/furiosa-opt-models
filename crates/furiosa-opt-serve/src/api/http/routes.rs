@@ -1,6 +1,6 @@
 //! Native generation/encoding routes and shared HTTP transport behavior.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json,
@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::ServeError,
+    lifecycle::check_lifecycle,
     request::{
         EncodeInput, EncodeItem, EncodeResponse, GenerateInput, GenerationEvent, MediaInput,
         Prompt, SamplingConfig, ServiceRequest, ServiceResponse, VideoFrame,
@@ -108,7 +109,7 @@ pub(super) async fn health() -> &'static str {
     "ok"
 }
 
-pub(super) async fn ready(State(engine): State<ServingEngine>) -> impl IntoResponse {
+pub(super) async fn ready(State(engine): State<Arc<ServingEngine>>) -> impl IntoResponse {
     if engine.is_ready() {
         (StatusCode::OK, "ready")
     } else {
@@ -117,7 +118,7 @@ pub(super) async fn ready(State(engine): State<ServingEngine>) -> impl IntoRespo
 }
 
 pub(super) async fn native_generate(
-    State(engine): State<ServingEngine>,
+    State(engine): State<Arc<ServingEngine>>,
     request: Result<Json<NativeGenerateRequest>, JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = parse_json(request)?;
@@ -131,58 +132,66 @@ pub(super) async fn native_generate(
 }
 
 pub(super) async fn encode(
-    State(engine): State<ServingEngine>,
+    State(engine): State<Arc<ServingEngine>>,
     request: Result<Json<NativeEncodeRequest>, JsonRejection>,
 ) -> Result<Json<ServiceResponse<EncodeResponse>>, ServeError> {
     let wire = parse_json(request)?;
-    let items = wire
-        .items
-        .into_iter()
-        .map(|item| match item {
-            NativeEncodeItem::Image { data, mime_type } => Ok(EncodeItem::Image {
-                input: MediaInput {
-                    bytes: BASE64_STANDARD.decode(data).map_err(|error| {
-                        ServeError::InvalidRequest(format!(
-                            "image data is not valid base64: {error}"
-                        ))
-                    })?,
-                    mime_type,
-                },
-            }),
-            NativeEncodeItem::Audio { data, mime_type } => Ok(EncodeItem::Audio {
-                input: MediaInput {
-                    bytes: BASE64_STANDARD.decode(data).map_err(|error| {
-                        ServeError::InvalidRequest(format!(
-                            "audio data is not valid base64: {error}"
-                        ))
-                    })?,
-                    mime_type,
-                },
-            }),
-            NativeEncodeItem::Video { frames } => Ok(EncodeItem::Video {
-                frames: frames
-                    .into_iter()
-                    .map(|frame| {
-                        Ok(VideoFrame {
-                            timestamp: Duration::from_millis(frame.timestamp_ms),
-                            image: MediaInput {
-                                bytes: BASE64_STANDARD.decode(frame.data).map_err(|error| {
-                                    ServeError::InvalidRequest(format!(
-                                        "video frame data is not valid base64: {error}"
-                                    ))
-                                })?,
-                                mime_type: frame.mime_type,
-                            },
-                        })
-                    })
-                    .collect::<Result<Vec<_>, ServeError>>()?,
-            }),
-        })
-        .collect::<Result<Vec<_>, ServeError>>()?;
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
+    let decode_cancel = cancel.clone();
+    let (model, items) = engine
+        .cpu_workers()
+        .spawn_blocking(&cancel, None, "media base64 decoding task", move || {
+            let mut items = Vec::with_capacity(wire.items.len());
+            for item in wire.items {
+                check_lifecycle(&decode_cancel, None)?;
+                items.push(match item {
+                    NativeEncodeItem::Image { data, mime_type } => EncodeItem::Image {
+                        input: MediaInput {
+                            bytes: BASE64_STANDARD.decode(data).map_err(|error| {
+                                ServeError::InvalidRequest(format!(
+                                    "image data is not valid base64: {error}"
+                                ))
+                            })?,
+                            mime_type,
+                        },
+                    },
+                    NativeEncodeItem::Audio { data, mime_type } => EncodeItem::Audio {
+                        input: MediaInput {
+                            bytes: BASE64_STANDARD.decode(data).map_err(|error| {
+                                ServeError::InvalidRequest(format!(
+                                    "audio data is not valid base64: {error}"
+                                ))
+                            })?,
+                            mime_type,
+                        },
+                    },
+                    NativeEncodeItem::Video { frames } => {
+                        let mut decoded = Vec::with_capacity(frames.len());
+                        for frame in frames {
+                            check_lifecycle(&decode_cancel, None)?;
+                            decoded.push(VideoFrame {
+                                timestamp: Duration::from_millis(frame.timestamp_ms),
+                                image: MediaInput {
+                                    bytes: BASE64_STANDARD.decode(frame.data).map_err(|error| {
+                                        ServeError::InvalidRequest(format!(
+                                            "video frame data is not valid base64: {error}"
+                                        ))
+                                    })?,
+                                    mime_type: frame.mime_type,
+                                },
+                            });
+                        }
+                        EncodeItem::Video { frames: decoded }
+                    }
+                });
+            }
+            check_lifecycle(&decode_cancel, None)?;
+            Ok::<_, ServeError>((wire.model, items))
+        })
+        .await?;
     let input = EncodeInput::new(items)?;
-    let request = ServiceRequest::new(wire.model, input)?;
+    let request = ServiceRequest::new(model, input)?;
     let result = engine.encode(request, cancel).await?;
     Ok(Json(result))
 }
@@ -274,7 +283,7 @@ pub(crate) fn default_max_tokens() -> usize {
 }
 
 pub(super) async fn model_control(
-    axum::extract::State(engine): axum::extract::State<ServingEngine>,
+    axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
     axum::extract::Path(model): axum::extract::Path<String>,
     request: Result<axum::Json<crate::ModelControl>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<crate::ServiceResponse<crate::ModelControlResponse>>, ServeError> {
@@ -324,8 +333,10 @@ mod tests {
     #[tokio::test]
     async fn dropping_native_admission_cancels_the_accepted_request() {
         let probe = std::sync::Arc::new(PendingAdmission::default());
-        let engine =
-            crate::service::test_support::engine(crate::ServeConfig::default(), probe.clone());
+        let engine = crate::service::test_support::engine(
+            crate::ServingEngineConfig::default(),
+            probe.clone(),
+        );
         let task = tokio::spawn(native_generate(
             State(engine),
             Ok(Json(NativeGenerateRequest {

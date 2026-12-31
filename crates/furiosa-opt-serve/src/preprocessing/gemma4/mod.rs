@@ -65,8 +65,21 @@ impl Gemma4MediaProcessor {
         request: EncodeInput,
         limits: &InputLimits,
     ) -> Result<Vec<ProcessedMedia>, ServeError> {
+        self.process_with_check(request, limits, || Ok(()))
+    }
+
+    pub fn process_with_check<F>(
+        &self,
+        request: EncodeInput,
+        limits: &InputLimits,
+        mut check: F,
+    ) -> Result<Vec<ProcessedMedia>, ServeError>
+    where
+        F: FnMut() -> Result<(), ServeError>,
+    {
         preflight_encode_input(&request, limits)?;
-        preprocess_encode_request(self.profile, request, limits)
+        check()?;
+        preprocess_encode_request(self.profile, request, limits, &mut check)
     }
 }
 
@@ -127,9 +140,11 @@ fn preprocess_encode_request(
     profile: Gemma4MediaProfile,
     request: EncodeInput,
     limits: &InputLimits,
+    check: &mut impl FnMut() -> Result<(), ServeError>,
 ) -> Result<Vec<ProcessedMedia>, ServeError> {
     let mut output = Vec::new();
     for item in request.into_items() {
+        check()?;
         match item {
             EncodeItem::Image { input } => {
                 output.push(process_image(
@@ -142,6 +157,7 @@ fn preprocess_encode_request(
             }
             EncodeItem::Audio { input } => {
                 let values = process_audio(&input, profile, limits)?;
+                check()?;
                 let frame = profile.audio_samples_per_token;
                 output.push(ProcessedMedia::Audio {
                     shape: [values.len() / frame, frame],
@@ -150,6 +166,7 @@ fn preprocess_encode_request(
             }
             EncodeItem::Video { frames } => {
                 for frame in frames {
+                    check()?;
                     output.push(process_image(
                         &frame.image,
                         profile,

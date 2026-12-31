@@ -2,10 +2,9 @@
 
 use crate::execution::model::H3LatentLayout as H3Input;
 use crate::execution::model::H3PipelineInstance;
-use crate::{ServeError, lifecycle::check_lifecycle, request::RequestContext};
+use crate::{ServeError, cpu::CpuWorkLimiter, lifecycle::check_lifecycle, request::RequestContext};
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
-use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// One video/audio sigma pair for the next H3 model call.
@@ -36,8 +35,12 @@ impl H3DenoiseStep {
 pub(super) struct H3DenoiseSchedule {
     video_sigmas: Vec<f32>,
     audio_sigmas: Vec<f32>,
-    video: Arc<[f32]>,
-    audio: Arc<[f32]>,
+    video: Vec<f32>,
+    audio: Vec<f32>,
+    video_scratch: Vec<f32>,
+    audio_scratch: Vec<f32>,
+    video_bytes: Vec<u8>,
+    audio_bytes: Vec<u8>,
     index: usize,
     tea_cache: Option<crate::profiles::TeaCacheConfig>,
     cache_state: crate::execution::model::TeaCacheState,
@@ -51,6 +54,9 @@ impl H3DenoiseSchedule {
         steps: usize,
         shifts: Option<[f32; 2]>,
         tea_cache: Option<crate::profiles::TeaCacheConfig>,
+        cpu_workers: &CpuWorkLimiter,
+        context: &RequestContext,
+        cancel: &CancellationToken,
     ) -> Result<Self, ServeError> {
         let seed = request_seed.unwrap_or_else(|| rand::rng().next_u64());
         let shifts = shifts.unwrap_or_else(|| pipeline.shifts());
@@ -58,22 +64,69 @@ impl H3DenoiseSchedule {
         let audio_shift = checked_shift(f64::from(shifts[1]), "audio")?;
         let audio_values = H3Input::T2VA_AUDIO_ROWS[0] * H3Input::T2VA_AUDIO_ROWS[1];
         let video_latent_values = H3Input::T2VA_VIDEO_LATENT_SHAPE.into_iter().product();
-        let (video_noise, audio_noise) = tokio::task::spawn_blocking(move || {
-            let raw_video_noise = standard_normal(seed, video_latent_values, "video")?;
-            let video_noise =
-                H3Input::pack_t2va_video_latent(&raw_video_noise).map_err(|error| {
-                    ServeError::Capacity(format!("H3 video noise layout failed: {error}"))
-                })?;
-            let audio_noise = standard_normal(seed, audio_values, "audio")?;
-            Ok::<_, ServeError>((video_noise, audio_noise))
-        })
-        .await
-        .map_err(|error| ServeError::Internal(format!("H3 noise task failed: {error}")))??;
+        let noise_cancel = cancel.clone();
+        let deadline = context.deadline();
+        let (video_noise, audio_noise, video_scratch, audio_scratch, video_bytes, audio_bytes) =
+            cpu_workers
+                .spawn_blocking(
+                    cancel,
+                    context.deadline(),
+                    "H3 noise initialization task",
+                    move || {
+                        let raw_video_noise =
+                            standard_normal_checked(seed, video_latent_values, "video", || {
+                                crate::lifecycle::check_lifecycle(&noise_cancel, deadline)
+                            })?;
+                        crate::lifecycle::check_lifecycle(&noise_cancel, deadline)?;
+                        let video_noise = H3Input::pack_t2va_video_latent(&raw_video_noise)
+                            .map_err(|error| {
+                                ServeError::Capacity(format!(
+                                    "H3 video noise layout failed: {error}"
+                                ))
+                            })?;
+                        crate::lifecycle::check_lifecycle(&noise_cancel, deadline)?;
+                        let audio_noise =
+                            standard_normal_checked(seed, audio_values, "audio", || {
+                                crate::lifecycle::check_lifecycle(&noise_cancel, deadline)
+                            })?;
+                        let mut video_scratch = Vec::new();
+                        video_scratch
+                            .try_reserve_exact(video_noise.len())
+                            .map_err(|error| {
+                                ServeError::Capacity(format!(
+                                    "H3 video scratch allocation failed: {error}"
+                                ))
+                            })?;
+                        let mut audio_scratch = Vec::new();
+                        audio_scratch
+                            .try_reserve_exact(audio_noise.len())
+                            .map_err(|error| {
+                                ServeError::Capacity(format!(
+                                    "H3 audio scratch allocation failed: {error}"
+                                ))
+                            })?;
+                        let video_bytes = f32_bytes(&video_noise);
+                        let audio_bytes = f32_bytes(&audio_noise);
+                        Ok::<_, ServeError>((
+                            video_noise,
+                            audio_noise,
+                            video_scratch,
+                            audio_scratch,
+                            video_bytes,
+                            audio_bytes,
+                        ))
+                    },
+                )
+                .await?;
         Ok(Self {
             video_sigmas: sigma_steps(video_shift, steps)?,
             audio_sigmas: sigma_steps(audio_shift, steps)?,
-            video: Arc::from(video_noise),
-            audio: Arc::from(audio_noise),
+            video: video_noise,
+            audio: audio_noise,
+            video_scratch,
+            audio_scratch,
+            video_bytes,
+            audio_bytes,
             index: 0,
             tea_cache,
             cache_state: Default::default(),
@@ -91,30 +144,78 @@ impl H3DenoiseSchedule {
     }
 
     /// Apply one paired model velocity and commit both modality states together.
-    fn advance(
+    async fn advance(
         &mut self,
-        video_velocity: &[f32],
-        audio_velocity: &[f32],
+        video_velocity: Vec<f32>,
+        audio_velocity: Vec<f32>,
+        cpu_workers: &CpuWorkLimiter,
+        context: &RequestContext,
+        cancel: &CancellationToken,
     ) -> Result<(), ServeError> {
         let step = self.current().ok_or_else(|| {
             ServeError::Internal("H3 denoise schedule advanced after its final step".into())
         })?;
-        let next_video = euler_eta0(
-            &self.video,
-            video_velocity,
-            step.video_sigma,
-            step.video_sigma_next,
-            "video",
-        )?;
-        let next_audio = euler_eta0(
-            &self.audio,
-            audio_velocity,
-            step.audio_sigma,
-            step.audio_sigma_next,
-            "audio",
-        )?;
-        self.video = next_video.into();
-        self.audio = next_audio.into();
+        let video = std::mem::take(&mut self.video);
+        let audio = std::mem::take(&mut self.audio);
+        let video_scratch = std::mem::take(&mut self.video_scratch);
+        let audio_scratch = std::mem::take(&mut self.audio_scratch);
+        let advance_cancel = cancel.clone();
+        let deadline = context.deadline();
+        let (video, audio, video_scratch, audio_scratch, result) = cpu_workers
+            .spawn_blocking(
+                cancel,
+                context.deadline(),
+                "H3 denoise step task",
+                move || {
+                    let video_result = euler_eta0_checked_into(
+                        &video,
+                        &video_velocity,
+                        &mut video_scratch,
+                        step.video_sigma,
+                        step.video_sigma_next,
+                        "video",
+                        || crate::lifecycle::check_lifecycle(&advance_cancel, deadline),
+                    );
+                    let result = match video_result {
+                        Err(error) => Err(error),
+                        Ok(video_bytes) => {
+                            let audio_result = euler_eta0_checked_into(
+                                &audio,
+                                &audio_velocity,
+                                &mut audio_scratch,
+                                step.audio_sigma,
+                                step.audio_sigma_next,
+                                "audio",
+                                || crate::lifecycle::check_lifecycle(&advance_cancel, deadline),
+                            );
+                            match audio_result {
+                                Err(error) => Err(error),
+                                Ok(audio_bytes) => check_lifecycle(&advance_cancel, deadline)
+                                    .map(|()| (video_bytes, audio_bytes)),
+                            }
+                        }
+                    };
+                    Ok::<_, ServeError>((video, audio, video_scratch, audio_scratch, result))
+                },
+            )
+            .await?;
+        match result {
+            Ok((video_bytes, audio_bytes)) => {
+                self.video = video_scratch;
+                self.audio = audio_scratch;
+                self.video_scratch = video;
+                self.audio_scratch = audio;
+                self.video_bytes = video_bytes;
+                self.audio_bytes = audio_bytes;
+            }
+            Err(error) => {
+                self.video = video;
+                self.audio = audio;
+                self.video_scratch = video_scratch;
+                self.audio_scratch = audio_scratch;
+                return Err(error);
+            }
+        }
         self.index += 1;
         Ok(())
     }
@@ -123,8 +224,9 @@ impl H3DenoiseSchedule {
     /// Cancellation and deadline are checked between accepted component calls.
     pub(super) async fn generate_latents(
         &mut self,
-        pipeline: &H3PipelineInstance,
+        pipeline: &mut H3PipelineInstance,
         prompt_tokens: &[i32],
+        cpu_workers: &CpuWorkLimiter,
         context: &RequestContext,
         cancel: &CancellationToken,
     ) -> Result<
@@ -145,37 +247,57 @@ impl H3DenoiseSchedule {
 
         while let Some(step) = self.current() {
             check_lifecycle(cancel, context.deadline())?;
-            let video = Arc::clone(&self.video);
-            let audio = Arc::clone(&self.audio);
+            let video_bytes = std::mem::take(&mut self.video_bytes);
+            let audio_bytes = std::mem::take(&mut self.audio_bytes);
             let times = [step.video_timestep(), step.audio_timestep()];
             let output = pipeline
                 .denoise_step(
                     &prompt_rows,
-                    video,
-                    audio,
+                    video_bytes,
+                    audio_bytes,
                     times,
                     self.tea_cache.as_ref(),
                     &mut self.cache_state,
+                    cpu_workers,
+                    context,
+                    cancel,
                 )
                 .await?;
-            self.advance(&output.0, &output.1)?;
+            self.advance(output.0, output.1, cpu_workers, context, cancel)
+                .await?;
         }
 
         check_lifecycle(cancel, context.deadline())?;
         drop(prompt_rows);
-        let decoded = pipeline.decode_latents(&self.video, &self.audio).await?;
+        let decoded = pipeline
+            .decode_latents(
+                std::mem::take(&mut self.video),
+                std::mem::take(&mut self.audio),
+                cpu_workers,
+                context,
+                cancel,
+            )
+            .await?;
         check_lifecycle(cancel, context.deadline())?;
         Ok(decoded)
     }
 }
 
-fn standard_normal(seed: u64, count: usize, modality: &str) -> Result<Vec<f32>, ServeError> {
+fn standard_normal_checked(
+    seed: u64,
+    count: usize,
+    modality: &str,
+    mut check: impl FnMut() -> Result<(), ServeError>,
+) -> Result<Vec<f32>, ServeError> {
     let mut values = Vec::new();
     values.try_reserve_exact(count).map_err(|error| {
         ServeError::Capacity(format!("H3 {modality} noise allocation failed: {error}"))
     })?;
     let mut random = ChaCha20Rng::seed_from_u64(seed);
     while values.len() < count {
+        if values.len() % 16_384 == 0 {
+            check()?;
+        }
         let u1 = unit_interval(&mut random);
         let u2 = unit_interval(&mut random);
         let radius = (-2.0 * u1.ln()).sqrt();
@@ -238,13 +360,48 @@ fn sigma_steps(shift: f32, steps: usize) -> Result<Vec<f32>, ServeError> {
     Ok(sigmas)
 }
 
+#[cfg(test)]
 fn euler_eta0(
     state: &[f32],
     velocity: &[f32],
     sigma: f32,
     sigma_next: f32,
     modality: &str,
-) -> Result<Vec<f32>, ServeError> {
+) -> Result<(Vec<f32>, Vec<u8>), ServeError> {
+    euler_eta0_checked(state, velocity, sigma, sigma_next, modality, || Ok(()))
+}
+
+#[cfg(test)]
+fn euler_eta0_checked(
+    state: &[f32],
+    velocity: &[f32],
+    sigma: f32,
+    sigma_next: f32,
+    modality: &str,
+    check: impl FnMut() -> Result<(), ServeError>,
+) -> Result<(Vec<f32>, Vec<u8>), ServeError> {
+    let mut output = Vec::new();
+    let bytes = euler_eta0_checked_into(
+        state,
+        velocity,
+        &mut output,
+        sigma,
+        sigma_next,
+        modality,
+        check,
+    )?;
+    Ok((output, bytes))
+}
+
+fn euler_eta0_checked_into(
+    state: &[f32],
+    velocity: &[f32],
+    output: &mut Vec<f32>,
+    sigma: f32,
+    sigma_next: f32,
+    modality: &str,
+    mut check: impl FnMut() -> Result<(), ServeError>,
+) -> Result<Vec<u8>, ServeError> {
     if state.len() != velocity.len() {
         return Err(ServeError::Device(format!(
             "H3 {modality} velocity has {} values; expected {}",
@@ -252,17 +409,26 @@ fn euler_eta0(
             state.len()
         )));
     }
-    if velocity.iter().any(|value| !value.is_finite()) {
-        return Err(ServeError::Device(format!(
-            "H3 {modality} velocity contains a non-finite value"
-        )));
-    }
     let ratio = sigma_next / sigma;
-    let mut output = Vec::new();
+    output.clear();
     output.try_reserve_exact(state.len()).map_err(|error| {
         ServeError::Capacity(format!("H3 {modality} state allocation failed: {error}"))
     })?;
-    for (&value, &velocity) in state.iter().zip(velocity) {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(state.len().saturating_mul(4))
+        .map_err(|error| {
+            ServeError::Capacity(format!("H3 {modality} upload allocation failed: {error}"))
+        })?;
+    for (index, (&value, &velocity)) in state.iter().zip(velocity).enumerate() {
+        if index % 16_384 == 0 {
+            check()?;
+        }
+        if !velocity.is_finite() {
+            return Err(ServeError::Device(format!(
+                "H3 {modality} velocity contains a non-finite value"
+            )));
+        }
         let timestep = 1.0 - sigma;
         let effective_sigma = 1.0 - timestep;
         let denoised = value + effective_sigma * velocity;
@@ -273,8 +439,16 @@ fn euler_eta0(
             )));
         }
         output.push(next);
+        bytes.extend_from_slice(&next.to_le_bytes());
     }
-    Ok(output)
+    Ok(bytes)
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 #[cfg(test)]
@@ -298,9 +472,24 @@ mod tests {
         assert!(sigmas.windows(2).all(|pair| pair[0] > pair[1]));
         assert_eq!(sigmas, vec![1.0, 0.9, 0.75, 0.5, 0.0]);
         assert_eq!(
-            euler_eta0(&[1.0], &[2.0], 1.0, 0.5, "video").unwrap(),
+            euler_eta0(&[1.0], &[2.0], 1.0, 0.5, "video").unwrap().0,
             [2.0]
         );
+        let mut scratch = Vec::with_capacity(2);
+        let capacity = scratch.capacity();
+        let bytes = euler_eta0_checked_into(
+            &[1.0, 2.0],
+            &[2.0, 4.0],
+            &mut scratch,
+            1.0,
+            0.5,
+            "video",
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(scratch, [2.0, 4.0]);
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(bytes, f32_bytes(&scratch));
         assert!(euler_eta0(&[1.0], &[f32::NAN], 1.0, 0.5, "video").is_err());
     }
 

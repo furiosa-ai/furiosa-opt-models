@@ -180,13 +180,21 @@ impl Scheduler {
                 "queued prompt token count must be positive".into(),
             ));
         }
-        if self.waiting.len() >= self.config.max_queued_requests {
+        if self
+            .config
+            .max_queued_requests
+            .is_some_and(|limit| self.waiting.len() >= limit)
+        {
             return Err(ServeError::Capacity("scheduler queue is full".into()));
         }
         let queued_prompt_tokens = self
             .queued_prompt_tokens
             .checked_add(prompt_tokens)
-            .filter(|tokens| *tokens <= self.config.max_queued_prompt_tokens)
+            .filter(|tokens| {
+                self.config
+                    .max_queued_prompt_tokens
+                    .is_none_or(|limit| *tokens <= limit)
+            })
             .ok_or_else(|| {
                 ServeError::Capacity("scheduler queued prompt-token budget is full".into())
             })?;
@@ -226,11 +234,16 @@ impl Scheduler {
                 .checked_add(item.prompt_rows_remaining())
                 .ok_or_else(|| ServeError::InvalidRequest("prompt extent overflows".into()))?;
         }
-        for id in self
-            .active
-            .iter()
-            .chain(self.waiting.iter().map(|queued| &queued.id))
-        {
+        let waiting_slots = self
+            .config
+            .max_live_sequences
+            .saturating_sub(self.active.len());
+        for id in self.active.iter().chain(
+            self.waiting
+                .iter()
+                .take(waiting_slots)
+                .map(|queued| &queued.id),
+        ) {
             if !by_id.contains_key(id) {
                 return Err(ServeError::Internal(format!(
                     "scheduler sequence {} has no readiness snapshot",
@@ -506,6 +519,24 @@ impl Scheduler {
         self.active.len()
     }
 
+    /// Return only active sequences and FIFO candidates that can enter free live slots.
+    pub(crate) fn readiness_ids(&self) -> Vec<SequenceId> {
+        let waiting_slots = self
+            .config
+            .max_live_sequences
+            .saturating_sub(self.active.len());
+        self.active
+            .iter()
+            .copied()
+            .chain(
+                self.waiting
+                    .iter()
+                    .take(waiting_slots)
+                    .map(|queued| queued.id),
+            )
+            .collect()
+    }
+
     pub fn queued_len(&self) -> usize {
         self.waiting.len()
     }
@@ -545,6 +576,95 @@ fn prefill_count(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_request_limit_is_optional_and_enforced_when_configured() {
+        let mut unlimited = Scheduler::new(SchedulerConfig::default()).unwrap();
+        assert_eq!(unlimited.config.max_queued_requests, None);
+        assert_eq!(unlimited.config.max_queued_prompt_tokens, None);
+        for _ in 0..1_025 {
+            unlimited.enqueue(1).unwrap();
+        }
+
+        let deserialized: SchedulerConfig = toml::from_str(
+            r#"
+profile = "balanced"
+max_live_sequences = 128
+step_token_budget = 2048
+prefill_chunk_tokens = 512
+"#,
+        )
+        .unwrap();
+        assert_eq!(deserialized.max_queued_requests, None);
+        assert_eq!(deserialized.max_queued_prompt_tokens, None);
+
+        let mut bounded = Scheduler::new(SchedulerConfig {
+            max_queued_requests: Some(2),
+            ..SchedulerConfig::default()
+        })
+        .unwrap();
+        bounded.enqueue(1).unwrap();
+        bounded.enqueue(1).unwrap();
+        assert!(matches!(bounded.enqueue(1), Err(ServeError::Capacity(_))));
+
+        let mut token_bounded = Scheduler::new(SchedulerConfig {
+            max_queued_prompt_tokens: Some(3),
+            ..SchedulerConfig::default()
+        })
+        .unwrap();
+        token_bounded.enqueue(2).unwrap();
+        assert!(matches!(
+            token_bounded.enqueue(2),
+            Err(ServeError::Capacity(_))
+        ));
+
+        assert!(
+            SchedulerConfig {
+                max_queued_requests: Some(0),
+                ..SchedulerConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SchedulerConfig {
+                max_queued_prompt_tokens: Some(0),
+                ..SchedulerConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn readiness_work_tracks_live_slots_not_total_queue_depth() {
+        let mut scheduler = Scheduler::new(SchedulerConfig {
+            max_live_sequences: 2,
+            ..SchedulerConfig::default()
+        })
+        .unwrap();
+        let ids = (0..1_025)
+            .map(|_| scheduler.enqueue(1).unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(scheduler.readiness_ids(), ids[..2]);
+        let readiness = ids[..2]
+            .iter()
+            .map(|&sequence_id| SequenceReadiness::Prefill {
+                sequence_id,
+                prompt_start: 0,
+                prompt_rows_remaining: std::num::NonZeroUsize::new(1).unwrap(),
+            })
+            .collect::<Vec<_>>();
+        let plan = scheduler.plan_step(&readiness).unwrap().unwrap();
+        assert_eq!(
+            plan.work()
+                .iter()
+                .map(|work| work.sequence())
+                .collect::<Vec<_>>(),
+            ids[..2]
+        );
+    }
 
     #[test]
     fn compiled_prompt_slots_bound_prefill_without_limiting_one_row_work() {

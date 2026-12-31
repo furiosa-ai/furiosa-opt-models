@@ -9,10 +9,7 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use tokio::{
-    sync::{Semaphore, mpsc},
-    task::JoinSet,
-};
+use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -99,7 +96,7 @@ impl ServingEngine {
         let requests = build_choice_requests(alias.as_str(), input, metadata, choices)?;
 
         let (sender, receiver) = mpsc::channel(16);
-        let engine = self.clone();
+        let engine = self.shared();
         let child_cancel = cancel.clone();
         tokio::spawn(async move {
             let merged = merge_choice_streams(
@@ -218,7 +215,7 @@ impl ServingEngine {
         }
 
         let (sender, receiver) = mpsc::channel(16);
-        let engine = self.clone();
+        let engine = self.shared();
         let child_cancel = cancel.clone();
         tokio::spawn(async move {
             let merged = merge_choice_streams(
@@ -457,18 +454,12 @@ impl ServingEngine {
     }
     /// Stop new requests, then drain every registered executor before returning.
     pub async fn shutdown(&self) -> Result<(), ServeError> {
-        let mut complete = self.inner.shutdown_complete.lock().await;
-        if *complete {
-            return Ok(());
-        }
-        self.inner.accepting.store(false, Ordering::Release);
-        let results = futures_util::future::join_all(
+        crate::lifecycle::shutdown_workers(
+            &self.inner.accepting,
+            &self.inner.shutdown_complete,
             self.inner.executors.values().map(TaskExecutors::shutdown),
         )
-        .await;
-        results.into_iter().collect::<Result<(), _>>()?;
-        *complete = true;
-        Ok(())
+        .await
     }
 
     fn ensure_accepting(&self) -> Result<(), ServeError> {
@@ -517,29 +508,19 @@ async fn merge_choice_streams(
     }
     let mut tasks = JoinSet::new();
     let started = Arc::new(tokio::sync::OnceCell::new());
-    let submit_slots = Arc::new(Semaphore::new(crate::execution::GROUP_QUEUE_CAP));
     let request_count = requests.len();
     for (request_index, request) in requests.into_iter().enumerate() {
-        let engine = engine.clone();
+        let engine = engine.shared();
         // A completed stream drops its cancellation guard. Isolate that from siblings,
         // while cancellation of the parent request still reaches every choice.
         let cancel = cancel.child_token();
         let events = events.clone();
         let started = started.clone();
-        let submit_slots = submit_slots.clone();
         let response_id = response_id.clone();
         let expected_choice = expected_choice_by_request[request_index];
         let output_choice = output_choice_by_request[request_index];
         tasks.spawn(async move {
-            let submit_permit = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(ServeError::Cancelled),
-                permit = submit_slots.acquire_owned() => {
-                    permit.map_err(|_| ServeError::Cancelled)?
-                }
-            };
             let mut stream = engine.generate(request, cancel.clone()).await?;
-            drop(submit_permit);
             let mut child_started = false;
             let mut child_finished = false;
             let mut usage = None;
@@ -793,8 +774,10 @@ mod cancellation_tests {
     }
     #[tokio::test]
     async fn dropping_unpolled_choice_and_prompt_batch_streams_cancels_the_parent() {
-        let engine =
-            crate::service::test_support::engine(crate::ServeConfig::default(), Arc::new(Pending));
+        let engine = crate::service::test_support::engine(
+            crate::ServingEngineConfig::default(),
+            Arc::new(Pending),
+        );
         for batch in [false, true] {
             let cancel = CancellationToken::new();
             let input = GenerateInput::new(

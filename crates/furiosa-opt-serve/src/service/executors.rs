@@ -161,7 +161,7 @@ mod tests {
     use super::super::{ServeInner, ServingEngine};
     use super::*;
     use crate::{
-        config::ServeConfig,
+        config::ServingEngineConfig,
         ports::Executor,
         ports::GenerationStream,
         request::{
@@ -257,11 +257,13 @@ mod tests {
             .unwrap();
         let engine = ServingEngine {
             inner: Arc::new(ServeInner {
-                config: ServeConfig::default(),
+                config: ServingEngineConfig::default(),
                 model_info: BTreeMap::new(),
                 executors: BTreeMap::from([("m".into(), tasks)]),
                 accepting: AtomicBool::new(true),
-                shutdown_complete: tokio::sync::Mutex::new(false),
+                shutdown_complete: tokio::sync::Mutex::new(
+                    crate::lifecycle::ShutdownState::Running,
+                ),
             }),
         };
         let input = EmbeddingInput::new(vec!["text".into()], None).unwrap();

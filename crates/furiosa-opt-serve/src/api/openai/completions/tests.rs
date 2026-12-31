@@ -98,6 +98,35 @@ fn chat_request_fixture_rejects_unknown_fields() {
 }
 
 #[test]
+fn supported_sampling_controls_map_to_the_shared_greedy_config() {
+    let sampling = OpenAiSamplingOptions {
+        temperature: Some(0.0),
+        top_p: Some(1.0),
+        top_k: None,
+        min_p: None,
+        seed: Some(17),
+        stop: Some(StopParam::One("STOP".into())),
+        include_stop_str_in_output: Some(true),
+        stop_token_ids: None,
+        min_tokens: None,
+        repetition_penalty: None,
+        presence_penalty: None,
+        frequency_penalty: None,
+        logit_bias: None,
+        allowed_token_ids: None,
+        prompt_logprobs: None,
+    }
+    .into_engine_config()
+    .unwrap();
+
+    assert_eq!(sampling.sampler.seed, Some(17));
+    assert_eq!(sampling.sampler.temperature, 0.0);
+    assert_eq!(sampling.sampler.top_p, 1.0);
+    assert_eq!(sampling.stop, ["STOP"]);
+    assert!(sampling.include_stop_str_in_output);
+}
+
+#[test]
 fn pinned_completion_request_fixture_maps_fields_to_shared_generation_input() {
     let fixture: Value = serde_json::from_str(COMPLETION_REQUEST).unwrap();
     let request: CompletionRequest = serde_json::from_value(fixture["request"].clone()).unwrap();

@@ -27,6 +27,18 @@ pub(crate) struct ResolvedDraft {
     pub(crate) mask: Option<u32>,
 }
 
+#[derive(Debug)]
+pub(crate) enum DraftProposalError {
+    Rejected(ServeError),
+    Failed(ServeError),
+}
+
+impl From<ServeError> for DraftProposalError {
+    fn from(error: ServeError) -> Self {
+        Self::Rejected(error)
+    }
+}
+
 pub(crate) async fn draft_plan(
     model: &crate::ModelConfig,
     target: &CheckpointSnapshot,
@@ -35,9 +47,6 @@ pub(crate) async fn draft_plan(
     let Some(crate::profiles::SpeculationConfig::DraftModel {
         checkpoint,
         revision,
-        chips: requested,
-        mask_token_id,
-        parallel_drafting,
         ..
     }) = &model.speculation
     else {
@@ -47,7 +56,29 @@ pub(crate) async fn draft_plan(
         .as_ref()
         .map(crate::checkpoint::CheckpointRevision::parse)
         .transpose()?;
-    let snapshot = CheckpointSnapshot::resolve(checkpoint, revision).await?;
+    let snapshot = CheckpointSnapshot::resolve(checkpoint.clone(), revision).await?;
+    let model = model.clone();
+    let target = target.clone();
+    tokio::task::spawn_blocking(move || resolve_draft_plan(&model, &target, snapshot, chips))
+        .await
+        .map_err(|error| ServeError::Internal(format!("draft model plan task: {error}")))?
+}
+
+fn resolve_draft_plan(
+    model: &crate::ModelConfig,
+    target: &CheckpointSnapshot,
+    snapshot: CheckpointSnapshot,
+    chips: usize,
+) -> Result<Option<ResolvedDraft>, ServeError> {
+    let Some(crate::profiles::SpeculationConfig::DraftModel {
+        chips: requested,
+        mask_token_id,
+        parallel_drafting,
+        ..
+    }) = &model.speculation
+    else {
+        return Ok(None);
+    };
     let target_processor = crate::preprocessing::Processor::load(target)?;
     let draft_processor = crate::preprocessing::Processor::load(&snapshot)?;
     if !target_processor.same_vocabulary(&draft_processor) {
@@ -225,7 +256,7 @@ impl DecoderGroupInstance {
         count: usize,
         cancel: &tokio_util::sync::CancellationToken,
         deadline: Option<std::time::Instant>,
-    ) -> Result<Vec<u32>, ServeError> {
+    ) -> Result<Vec<u32>, DraftProposalError> {
         let Some(draft) = &mut self.draft else {
             return Ok(Vec::new());
         };
@@ -269,11 +300,18 @@ impl DecoderGroupInstance {
                     .with_lifecycle(cancel.clone(), deadline),
             ])
             .map_err(|e| ServeError::Internal(e.cause().to_string()))?;
-            let result = draft
-                .decoder
-                .run_step(device, batch, Vec::new())
-                .await
-                .map_err(|e| ServeError::Device(format!("draft step failed: {e:?}")))?;
+            let result = match draft.decoder.run_step(device, batch, Vec::new()).await {
+                Ok(result) => result,
+                Err(crate::execution::model::DecoderStepError::Rejected { cause, .. }) => {
+                    return Err(DraftProposalError::Rejected(cause));
+                }
+                Err(error @ crate::execution::model::DecoderStepError::CacheInvalidated(_))
+                | Err(error @ crate::execution::model::DecoderStepError::FailedAfterAccept(_)) => {
+                    return Err(DraftProposalError::Failed(ServeError::Device(format!(
+                        "draft step failed after device state became uncertain: {error}"
+                    ))));
+                }
+            };
             let (rows, sequences) = result.into_parts();
             lease = sequences
                 .into_iter()

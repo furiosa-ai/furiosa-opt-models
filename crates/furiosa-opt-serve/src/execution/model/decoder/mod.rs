@@ -11,7 +11,9 @@ pub(crate) use step::PrefillLookahead;
 pub(crate) use batch::{
     CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts, DecoderOutput, DecoderStepError,
 };
-pub(crate) use group::{CacheBudget, DecoderGroupInstance, DecoderGroupLoadPlan, draft_plan};
+pub(crate) use group::{
+    CacheBudget, DecoderGroupInstance, DecoderGroupLoadPlan, DraftProposalError, draft_plan,
+};
 pub(super) use load::DecoderRoot;
 pub use load::{DecoderInstance, DecoderLoadPlan};
 

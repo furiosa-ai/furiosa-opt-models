@@ -9,6 +9,21 @@ use furiosa_opt_models::decoder::Keep;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug)]
+pub(super) struct ScoreFailure {
+    pub(super) error: ServeError,
+    pub(super) retires_group: bool,
+}
+
+impl From<ServeError> for ScoreFailure {
+    fn from(error: ServeError) -> Self {
+        Self {
+            error,
+            retires_group: false,
+        }
+    }
+}
+
 pub(super) async fn execute_scores(
     state: &mut WorkerState,
     inputs: Vec<Vec<u32>>,
@@ -17,7 +32,7 @@ pub(super) async fn execute_scores(
     tenant: String,
     cancel: CancellationToken,
     deadline: Option<Instant>,
-) -> Result<ScoreOutput, ServeError> {
+) -> Result<ScoreOutput, ScoreFailure> {
     let profile = state.group.profile().decoder();
     if !matches!(
         profile.output(),
@@ -110,7 +125,11 @@ pub(super) async fn execute_scores(
         }
         let batch = DecoderBatch::try_new(calls)
             .map_err(|error| ServeError::InvalidRequest(error.cause().to_string()))?;
-        let result = match state.group.run_step(batch, Vec::new()).await {
+        let result = match state
+            .group
+            .run_step(batch, Vec::new(), state.cpu_workers.clone())
+            .await
+        {
             Ok(result) => result,
             Err(DecoderStepError::Rejected { batch, cause })
                 if matches!(cause, ServeError::Capacity(_)) && batch_limit > 1 =>
@@ -121,7 +140,13 @@ pub(super) async fn execute_scores(
                 batch_limit = (batch_limit / 2).max(1);
                 continue;
             }
-            Err(error) => return Err(decoder_step_error(error)),
+            Err(error) => {
+                let retires_group = error.retires_group();
+                return Err(ScoreFailure {
+                    error: decoder_step_error(error),
+                    retires_group,
+                });
+            }
         };
         let (output, completed) = result.into_parts();
         let counts = output.rows_per_call();

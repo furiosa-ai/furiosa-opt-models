@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use super::*;
 use crate::{
     RequestId,
-    config::ServeConfig,
+    config::ServingEngineConfig,
     ports::{Executor, GenerationExecutor, GenerationStream},
     request::{ContentPart, FinishReason, GenerationEvent, Prompt, RequestContext},
 };
@@ -56,7 +56,7 @@ impl GenerationExecutor for Probe {
 }
 
 fn engine(probe: Arc<Probe>) -> ServingEngine {
-    crate::service::test_support::engine(ServeConfig::default(), probe)
+    crate::service::test_support::engine(ServingEngineConfig::default(), probe)
 }
 
 fn request() -> Value {
@@ -540,7 +540,7 @@ async fn dropping_an_unpolled_stream_body_cancels_generation() {
 }
 
 fn tool_engine(probe: Arc<Probe>) -> ServingEngine {
-    let mut config = ServeConfig::default();
+    let mut config = ServingEngineConfig::default();
     config.models.push(serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","tool_parser":"openai_json"})).unwrap());
     crate::service::test_support::engine(config, probe)
 }
@@ -671,7 +671,7 @@ async fn forced_strict_and_unknown_tools_are_explicitly_rejected() {
 #[tokio::test]
 async fn configured_reasoning_is_rejected_when_accurate_usage_is_unavailable() {
     let probe = Arc::new(Probe::default());
-    let mut config = ServeConfig::default();
+    let mut config = ServingEngineConfig::default();
     config.models.push(serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","reasoning_parser":"qwen3"})).unwrap());
     let error = call(
         crate::service::test_support::engine(config, probe.clone()),
@@ -721,7 +721,7 @@ async fn shared_greedy_sampling_and_template_controls_are_preserved() {
 
 #[tokio::test]
 async fn explicit_thinking_opt_out_uses_text_response_on_reasoning_profile() {
-    let mut config = ServeConfig::default();
+    let mut config = ServingEngineConfig::default();
     config.models.push(serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","reasoning_parser":"qwen3"})).unwrap());
     let mut wire = request();
     wire["chat_template_kwargs"] = json!({"enable_thinking":false});

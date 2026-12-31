@@ -242,7 +242,7 @@ impl ServingEngine {
         let started = Instant::now();
         let requests = futures_util::stream::iter(0..plan.workload.requests.get())
             .map(|index| {
-                let engine = self.clone();
+                let engine = self.shared();
                 let plan = plan.clone();
                 let index = plan
                     .workload
@@ -772,7 +772,7 @@ mod lifecycle_tests {
     async fn empty_and_truncated_generations_never_become_successful_benchmarks() {
         for started in [false, true] {
             let engine = crate::service::test_support::engine(
-                crate::ServeConfig::default(),
+                crate::ServingEngineConfig::default(),
                 std::sync::Arc::new(Truncated { started }),
             );
             let input = GenerateInput::new(

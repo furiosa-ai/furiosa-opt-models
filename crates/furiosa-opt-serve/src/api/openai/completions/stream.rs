@@ -33,6 +33,7 @@ pub(super) struct ChatCompletionStream {
     choice_count: usize,
     echo_prefix: Option<String>,
     tool_context: Option<ToolResponseContext>,
+    reasoning_streams: Vec<Option<crate::profiles::ReasoningStream>>,
     buffered_text: Vec<String>,
 }
 
@@ -44,6 +45,10 @@ impl ChatCompletionStream {
         echo_prefix: Option<String>,
         tool_context: Option<ToolResponseContext>,
     ) -> Self {
+        let reasoning = tool_context
+            .as_ref()
+            .filter(|context| context.tools.is_empty())
+            .and_then(|context| context.reasoning);
         Self {
             id: chat_id(&RequestId::new()),
             model,
@@ -51,6 +56,9 @@ impl ChatCompletionStream {
             choice_count,
             echo_prefix,
             tool_context,
+            reasoning_streams: (0..choice_count)
+                .map(|_| reasoning.map(crate::profiles::ReasoningParser::stream))
+                .collect(),
             buffered_text: vec![String::new(); choice_count],
         }
     }
@@ -82,6 +90,31 @@ impl StreamFormat for ChatCompletionStream {
     }
 
     fn delta(&mut self, choice: usize, text: String) -> Result<Option<Value>, ServeError> {
+        if let Some(reasoning) = self
+            .reasoning_streams
+            .get_mut(choice)
+            .ok_or_else(|| ServeError::Internal(format!("unknown tool choice {choice}")))?
+            .as_mut()
+        {
+            let (reasoning, content) = reasoning.push(&text);
+            if reasoning.is_empty() && content.is_empty() {
+                return Ok(None);
+            }
+            let mut delta = serde_json::Map::new();
+            if !reasoning.is_empty() {
+                delta.insert("reasoning_content".into(), json!(reasoning));
+            }
+            if !content.is_empty() {
+                delta.insert("content".into(), json!(content));
+            }
+            return Ok(Some(json!({
+                "id": self.id,
+                "object": "chat.completion.chunk",
+                "created": self.created,
+                "model": self.model,
+                "choices": [{"index": choice, "delta": Value::Object(delta), "logprobs": null, "finish_reason": null}]
+            })));
+        }
         if self.tool_context.is_some() {
             self.buffered_text
                 .get_mut(choice)
@@ -108,14 +141,24 @@ impl StreamFormat for ChatCompletionStream {
                 "choices": [{"index": choice, "delta": {}, "finish_reason": finish_reason_name(reason)}]
             })]);
         };
-        let text = self
-            .buffered_text
-            .get(choice)
-            .ok_or_else(|| ServeError::Internal(format!("unknown tool choice {choice}")))?;
-        let (reasoning, content) = context
-            .reasoning
-            .map(|parser| parser.split(text, true))
-            .unwrap_or_else(|| (String::new(), text.clone()));
+        let incremental = self
+            .reasoning_streams
+            .get_mut(choice)
+            .ok_or_else(|| ServeError::Internal(format!("unknown tool choice {choice}")))?
+            .as_mut()
+            .map(crate::profiles::ReasoningStream::finish);
+        let (reasoning, content) = if let Some(split) = incremental {
+            split
+        } else {
+            let text = self
+                .buffered_text
+                .get(choice)
+                .ok_or_else(|| ServeError::Internal(format!("unknown tool choice {choice}")))?;
+            context
+                .reasoning
+                .map(|parser| parser.split(text, true))
+                .unwrap_or_else(|| (String::new(), text.clone()))
+        };
         let text = &content;
         if let Some(tool_calls) = parse_tool_output(text, Some(context))? {
             let calls = tool_calls
@@ -399,6 +442,34 @@ fn error_sse(error: &ServeError) -> std::io::Result<Event> {
 mod lifecycle_tests {
     use super::*;
     use axum::body::to_bytes;
+
+    #[test]
+    fn reasoning_only_chat_stream_emits_reasoning_before_completion() {
+        let mut stream = ChatCompletionStream::new(
+            "fixture".into(),
+            0,
+            1,
+            None,
+            Some(ToolResponseContext {
+                parser: crate::config::ChatToolParser::OpenAiJson,
+                tools: Vec::new(),
+                choice: super::super::RequestedToolChoice::None,
+                parallel: false,
+                reasoning: Some(crate::profiles::ReasoningParser::Qwen3),
+            }),
+        );
+        assert!(stream.delta(0, "<think>".into()).unwrap().is_none());
+        let reasoning = stream.delta(0, "reason".into()).unwrap().unwrap();
+        assert_eq!(
+            reasoning["choices"][0]["delta"]["reasoning_content"],
+            "reason"
+        );
+        assert!(reasoning["choices"][0]["delta"]["content"].is_null());
+
+        let content = stream.delta(0, "</think>\nanswer".into()).unwrap().unwrap();
+        assert_eq!(content["choices"][0]["delta"]["content"], "answer");
+        assert!(content["choices"][0]["delta"]["reasoning_content"].is_null());
+    }
 
     #[tokio::test]
     async fn chat_collect_and_stream_reject_missing_or_out_of_order_lifecycle_events() {

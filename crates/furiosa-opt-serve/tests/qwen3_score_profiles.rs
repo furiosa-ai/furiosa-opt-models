@@ -1,6 +1,6 @@
 //! The two required Qwen3 score profiles through the actual Reference task API.
 
-use furiosa_opt_serve::{ClassificationInput, RerankInput, ServeConfig, ServiceRequest};
+use furiosa_opt_serve::{ClassificationInput, RerankInput, ServiceRequest, ServingEngineConfig};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -22,7 +22,7 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
             "task_profile": profile,
         })
     };
-    let config: ServeConfig = serde_json::from_value(serde_json::json!({
+    let config: ServingEngineConfig = serde_json::from_value(serde_json::json!({
         "models": [
             model("reranker", serde_json::json!({"task": "rerank", "pair_template": "qwen3"})),
             model("classifier", serde_json::json!({
@@ -65,6 +65,20 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
             .windows(2)
             .all(|rows| rows[0].score >= rows[1].score)
     );
+    let relevant_score = results
+        .iter()
+        .find(|row| row.index == 0)
+        .expect("the relevant document is returned")
+        .score;
+    let unrelated_score = results
+        .iter()
+        .find(|row| row.index == 1)
+        .expect("the unrelated document is returned")
+        .score;
+    assert!(
+        relevant_score > unrelated_score,
+        "the Beijing answer should rank above the unrelated basketball passage"
+    );
     assert_eq!(
         results
             .iter()
@@ -99,5 +113,10 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
         assert_eq!(row.labels[0].label, "relevant");
         assert!(row.labels[0].score.is_finite() && (0.0..=1.0).contains(&row.labels[0].score));
     }
+    assert!(
+        classified.output().results[0].labels[0].score
+            > classified.output().results[1].labels[0].score,
+        "the relevant document should score above the unrelated basketball passage"
+    );
     engine.shutdown().await.unwrap();
 }

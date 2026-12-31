@@ -227,6 +227,12 @@ pub enum ReasoningParser {
     Qwen3,
 }
 impl ReasoningParser {
+    pub(crate) fn stream(self) -> ReasoningStream {
+        match self {
+            Self::Qwen3 => ReasoningStream::default(),
+        }
+    }
+
     pub(crate) fn split(self, text: &str, finished: bool) -> (String, String) {
         let text = text.strip_prefix("<think>").unwrap_or(text);
         if let Some((reasoning, content)) = text.split_once("</think>") {
@@ -252,6 +258,99 @@ impl ReasoningParser {
     }
 }
 
+/// Incrementally split Qwen3 reasoning while retaining only an ambiguous delimiter suffix.
+#[derive(Default)]
+pub(crate) struct ReasoningStream {
+    prefix: String,
+    pending: String,
+    started: bool,
+    closed: bool,
+    trim_reasoning_newlines: bool,
+    trim_content_newlines: bool,
+}
+
+impl ReasoningStream {
+    const OPEN: &'static str = "<think>";
+    const CLOSE: &'static str = "</think>";
+
+    pub(crate) fn push(&mut self, text: &str) -> (String, String) {
+        if !self.started {
+            self.prefix.push_str(text);
+            if let Some(body) = self.prefix.strip_prefix(Self::OPEN) {
+                let body = body.to_owned();
+                self.prefix.clear();
+                self.started = true;
+                return self.push_body(&body);
+            }
+            if Self::OPEN.starts_with(&self.prefix) {
+                return (String::new(), String::new());
+            }
+            self.started = true;
+            let prefix = std::mem::take(&mut self.prefix);
+            return self.push_body(&prefix);
+        }
+        self.push_body(text)
+    }
+
+    pub(crate) fn finish(&mut self) -> (String, String) {
+        if !self.started {
+            self.started = true;
+            return (
+                self.reasoning(std::mem::take(&mut self.prefix)),
+                String::new(),
+            );
+        }
+        if self.closed {
+            return (String::new(), String::new());
+        }
+        (
+            self.reasoning(std::mem::take(&mut self.pending)),
+            String::new(),
+        )
+    }
+
+    fn push_body(&mut self, text: &str) -> (String, String) {
+        if self.closed {
+            return (String::new(), self.content(text.to_owned()));
+        }
+        self.pending.push_str(text);
+        if let Some(index) = self.pending.find(Self::CLOSE) {
+            let content = self.pending[index + Self::CLOSE.len()..].to_owned();
+            let reasoning = self.pending[..index].to_owned();
+            self.pending.clear();
+            self.closed = true;
+            return (self.reasoning(reasoning), self.content(content));
+        }
+        let retained = (1..Self::CLOSE.len())
+            .rev()
+            .find(|length| self.pending.ends_with(&Self::CLOSE[..*length]))
+            .unwrap_or(0);
+        let split = self.pending.len() - retained;
+        let safe = self.pending[..split].to_owned();
+        self.pending.drain(..split);
+        (self.reasoning(safe), String::new())
+    }
+
+    fn reasoning(&mut self, text: String) -> String {
+        trim_leading_newlines(&mut self.trim_reasoning_newlines, text)
+    }
+
+    fn content(&mut self, text: String) -> String {
+        trim_leading_newlines(&mut self.trim_content_newlines, text)
+    }
+}
+
+fn trim_leading_newlines(trim: &mut bool, text: String) -> String {
+    if !*trim {
+        return text;
+    }
+    let text = text.trim_start_matches('\n').to_owned();
+    if !text.is_empty() {
+        *trim = false;
+    }
+    text
+}
+
 #[cfg(test)]
 mod union_tests {
     use super::*;
@@ -271,6 +370,57 @@ mod union_tests {
                 .1,
             "<tool_call>{}</tool_call>"
         );
+    }
+
+    #[test]
+    fn incremental_reasoning_matches_complete_split_at_every_character_boundary() {
+        for text in [
+            "<think>\nreason\n</think>\nanswer",
+            "reason</think>answer",
+            "<think>reason without a closing marker",
+            "plain output",
+            "<think>",
+            "<thi",
+            "<think>reason</thi",
+        ] {
+            let expected = ReasoningParser::Qwen3.split(text, true);
+            let mut boundaries = text
+                .char_indices()
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            boundaries.push(text.len());
+            for boundary in boundaries {
+                let mut parser = ReasoningParser::Qwen3.stream();
+                let (first_reasoning, first_content) = parser.push(&text[..boundary]);
+                let (second_reasoning, second_content) = parser.push(&text[boundary..]);
+                let (last_reasoning, last_content) = parser.finish();
+                assert_eq!(
+                    (
+                        first_reasoning + &second_reasoning + &last_reasoning,
+                        first_content + &second_content + &last_content,
+                    ),
+                    expected,
+                    "text={text:?}, boundary={boundary}"
+                );
+            }
+
+            let mut parser = ReasoningParser::Qwen3.stream();
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            for character in text.chars() {
+                let (next_reasoning, next_content) = parser.push(&character.to_string());
+                reasoning.push_str(&next_reasoning);
+                content.push_str(&next_content);
+            }
+            let (last_reasoning, last_content) = parser.finish();
+            reasoning.push_str(&last_reasoning);
+            content.push_str(&last_content);
+            assert_eq!(
+                (reasoning, content),
+                expected,
+                "text={text:?}, one-char chunks"
+            );
+        }
     }
     #[test]
     fn invalid_speculation_and_teacache_options_are_refused() {

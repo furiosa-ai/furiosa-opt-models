@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use furiosa_opt_serve::{ServeConfig, ServiceRequest, VideoGenerationInput};
+use furiosa_opt_serve::{ServiceRequest, ServingEngineConfig, VideoGenerationInput};
 use tokio_util::sync::CancellationToken;
 
 mod common;
@@ -32,7 +32,7 @@ fn checkpoint_path() -> PathBuf {
     path
 }
 
-fn config() -> ServeConfig {
+fn config() -> ServingEngineConfig {
     let checkpoint = checkpoint_path().to_string_lossy().into_owned();
     serde_json::from_value(serde_json::json!({
         "models": [{

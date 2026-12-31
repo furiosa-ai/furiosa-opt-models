@@ -8,26 +8,25 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc,
     },
-    thread,
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, future::join_all};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::scheduling::GroupId;
 use crate::{
     config::{DpRoutingProfile, ModelConfig, RequestLimits},
+    cpu::CpuWorkLimiter,
     error::ServeError,
     execution::{
         cache::CacheNamespace,
         model::{CacheBudget, DecoderGroupLoadPlan, DecoderOutput},
     },
-    lifecycle::{check_lifecycle, wait_with_lifecycle},
+    lifecycle::check_lifecycle,
     ports::{
         ClassificationExecutor, Executor, GenerationExecutor, GenerationStream, RerankExecutor,
     },
@@ -54,8 +53,12 @@ pub use model::ModelInfo;
 pub(crate) use model::inspect_checkpoint_async;
 pub(crate) use stop::{GenerationStopMatcher, StopConditions, StopReason};
 
-use group::{WorkerInfo, run_group_thread};
+use group::{WorkerInfo, run_group_actor};
 
+// This is a private per-group transport buffer, not a scheduler admission
+// limit. Callers await capacity instead of rejecting on a full mailbox, and
+// their request payloads remain alive while they wait. Upstream vLLM/SGLang
+// scheduler limits do not specify a comparable transport capacity.
 pub(crate) const GROUP_QUEUE_CAP: usize = 128;
 const PREFIX_PROBE_TIMEOUT: Duration = Duration::from_millis(20);
 
@@ -70,15 +73,15 @@ fn task_for_output(
         })
 }
 
-/// A type-erased Rust decoder worker. Each worker thread creates and owns its Device, model and HBM
+/// A type-erased Rust decoder worker. Each actor task creates and owns its Device, model, and HBM
 /// cache for its full lifetime; async callers exchange only host-owned messages and events.
 pub(crate) struct DecoderExecutor {
     workers: Vec<DecoderGroupHandle>,
     processor: Arc<Processor>,
     limits: RequestLimits,
-    preprocessing: Arc<Semaphore>,
+    cpu_workers: CpuWorkLimiter,
     accepting: Arc<AtomicBool>,
-    shutdown_lock: tokio::sync::Mutex<bool>,
+    shutdown_lock: tokio::sync::Mutex<crate::lifecycle::ShutdownState>,
     router: Arc<Mutex<DpRouter>>,
     context_window: usize,
     output_width: Option<usize>,
@@ -95,6 +98,32 @@ struct DecoderGroupHandle {
     accepting: Arc<AtomicBool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     failure: tokio::sync::watch::Receiver<Option<String>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl DecoderGroupHandle {
+    async fn join(&self) -> Result<(), ServeError> {
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(task) = task {
+            task.await
+                .map_err(|error| ServeError::Internal(format!("decoder group task: {error}")))?;
+        }
+        Ok(())
+    }
+}
+
+async fn stop_decoder_groups(workers: &[DecoderGroupHandle]) {
+    let _ = join_all(workers.iter().map(|worker| async move {
+        let _ = worker.commands.send(WorkerMessage::Shutdown).await;
+        let mut stopped = worker.stopped.clone();
+        while !*stopped.borrow() && stopped.changed().await.is_ok() {}
+        let _ = worker.join().await;
+    }))
+    .await;
 }
 
 struct Command {
@@ -164,81 +193,102 @@ impl DecoderExecutor {
         scheduler: SchedulerConfig,
         router_profile: DpRoutingProfile,
         devices: crate::devices::Devices,
+        cpu_workers: CpuWorkLimiter,
     ) -> Result<Arc<Self>, ServeError> {
         let placement = model.resolve_placement()?;
         let topology = placement.decoder_topology()?;
         let first_group = placement.decoder_group(0)?.clone();
         let cache_budget =
             CacheBudget::new(model.kv_cache_blocks, model.max_kv_cache_bytes_per_group)?;
-        let processor = Arc::new(Processor::load(&snapshot)?);
-        let selected =
-            DecoderGroupLoadPlan::resolve(&snapshot, topology, first_group, cache_budget, &model)?;
+        let processor_snapshot = snapshot.clone();
+        let processor = tokio::task::spawn_blocking(move || Processor::load(&processor_snapshot))
+            .await
+            .map_err(|error| {
+                ServeError::Internal(format!("decoder processor load task: {error}"))
+            })??;
+        let plan_snapshot = snapshot.clone();
+        let plan_model = model.clone();
+        let selected = tokio::task::spawn_blocking(move || {
+            DecoderGroupLoadPlan::resolve(
+                &plan_snapshot,
+                topology,
+                first_group,
+                cache_budget,
+                &plan_model,
+            )
+        })
+        .await
+        .map_err(|error| ServeError::Internal(format!("decoder plan task: {error}")))??;
+        let processor = Arc::new(processor);
         let output = selected.output();
         let scoring_profile = model.task_profile.clone();
         let task = task_for_output(output, scoring_profile.as_ref())?;
         drop(selected);
         let cache_namespace_prefix = cache_namespace_prefix(&model, &snapshot);
-
         let mut workers = Vec::with_capacity(model.data_parallel);
         let mut route_states = Vec::with_capacity(model.data_parallel);
         let mut common_info = None;
         let accepting = Arc::new(AtomicBool::new(true));
+
         for group_index in 0..model.data_parallel {
             let group_placement = placement.decoder_group(group_index)?.clone();
             let chips_for_log = group_placement.chips().to_vec();
             let (commands, receiver) = mpsc::channel(GROUP_QUEUE_CAP);
-            let (ready_sender, ready_receiver) = std_mpsc::sync_channel(1);
+            let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
             let (stopped_sender, stopped_receiver) = tokio::sync::watch::channel(false);
             let (failure_sender, failure_receiver) = tokio::sync::watch::channel(None);
             let healthy = Arc::new(AtomicBool::new(false));
-            let thread_healthy = healthy.clone();
-            let thread_model = model.clone();
-            let thread_snapshot = snapshot.clone();
-            let thread_topology = topology;
-            let thread_scheduler = scheduler.clone();
-            let thread_processor = processor.clone();
-            let thread_devices = devices.clone();
-            let name = format!("opt-serve-{}-dp{}", model.alias, group_index);
-            thread::Builder::new()
-                .name(name)
-                .spawn(move || {
-                    run_group_thread(
-                        thread_model,
-                        thread_snapshot,
-                        thread_topology,
-                        group_placement,
-                        thread_scheduler,
-                        thread_processor,
-                        receiver,
-                        ready_sender,
-                        thread_healthy,
-                        stopped_sender,
-                        failure_sender,
-                        thread_devices,
-                    );
-                })
-                .map_err(ServeError::Io)?;
-            let startup = tokio::task::spawn_blocking(move || ready_receiver.recv())
-                .await
-                .map_err(|error| ServeError::Internal(format!("worker startup join: {error}")))?
-                .map_err(|error| {
-                    ServeError::ModelUnavailable(format!(
+            let task = tokio::spawn(run_group_actor(
+                model.clone(),
+                snapshot.clone(),
+                topology,
+                group_placement,
+                scheduler.clone(),
+                processor.clone(),
+                receiver,
+                ready_sender,
+                healthy.clone(),
+                stopped_sender,
+                failure_sender,
+                devices.clone(),
+                cpu_workers.clone(),
+            ));
+            let startup = match ready_receiver.await {
+                Ok(Ok(startup)) => startup,
+                Ok(Err(error)) => {
+                    let _ = task.await;
+                    stop_decoder_groups(&workers).await;
+                    return Err(ServeError::ModelUnavailable(format!(
+                        "model {:?} DP group {group_index}: {error}",
+                        model.alias
+                    )));
+                }
+                Err(error) => {
+                    let _ = task.await;
+                    stop_decoder_groups(&workers).await;
+                    return Err(ServeError::ModelUnavailable(format!(
                         "model {:?} DP group {group_index} exited during startup: {error}",
                         model.alias
-                    ))
-                })?;
-            let startup = startup.map_err(|error| {
-                ServeError::ModelUnavailable(format!(
-                    "model {:?} DP group {group_index}: {error}",
-                    model.alias
-                ))
-            })?;
+                    )));
+                }
+            };
             healthy.store(true, Ordering::Release);
+            let worker = DecoderGroupHandle {
+                id: GroupId::new(group_index as u32),
+                commands,
+                healthy,
+                accepting: accepting.clone(),
+                stopped: stopped_receiver,
+                failure: failure_receiver,
+                task: Mutex::new(Some(task)),
+            };
             if common_info.is_some_and(|info: WorkerInfo| {
                 info.window != startup.window
                     || info.rows != startup.rows
                     || info.output != startup.output
             }) {
+                workers.push(worker);
+                stop_decoder_groups(&workers).await;
                 return Err(ServeError::Unsupported(
                     "DP replicas expose different decoder limits".into(),
                 ));
@@ -246,14 +296,7 @@ impl DecoderExecutor {
             common_info = Some(startup);
             let id = GroupId::new(group_index as u32);
             route_states.push((id, GroupRouteState { healthy: true }));
-            workers.push(DecoderGroupHandle {
-                id,
-                commands,
-                healthy,
-                accepting: accepting.clone(),
-                stopped: stopped_receiver,
-                failure: failure_receiver,
-            });
+            workers.push(worker);
             tracing::info!(
                 model = %model.alias,
                 group = group_index,
@@ -265,14 +308,13 @@ impl DecoderExecutor {
         }
         let router = DpRouter::new(router_profile, route_states)?;
         let info = common_info.expect("positive DP degree has at least one group");
-        let preprocessing = Arc::new(Semaphore::new(limits.media_workers));
         Ok(Arc::new(Self {
             workers,
             processor,
             limits,
-            preprocessing,
+            cpu_workers,
             accepting,
-            shutdown_lock: tokio::sync::Mutex::new(false),
+            shutdown_lock: tokio::sync::Mutex::new(crate::lifecycle::ShutdownState::Running),
             router: Arc::new(Mutex::new(router)),
             context_window: info.window,
             output_width: info.output_width,
@@ -371,15 +413,11 @@ impl DecoderExecutor {
         token_count: usize,
         prefix_matches: &BTreeMap<GroupId, usize>,
     ) -> Result<RouteLease, ServeError> {
-        let mut router = self
-            .router
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for worker in &self.workers {
-            router.set_health(worker.id, worker.is_healthy())?;
-        }
-        drop(router);
-        RouteLease::reserve(self.router.clone(), token_count, prefix_matches)
+        let health = self
+            .workers
+            .iter()
+            .map(|worker| (worker.id, worker.is_healthy()));
+        RouteLease::reserve_with_health(self.router.clone(), token_count, prefix_matches, health)
     }
 }
 
@@ -399,7 +437,7 @@ impl Executor for DecoderExecutor {
                 let _ = worker.commands.send(WorkerMessage::Shutdown).await;
                 let mut stopped = worker.stopped.clone();
                 while !*stopped.borrow() && stopped.changed().await.is_ok() {}
-                Ok(())
+                worker.join().await
             }),
         )
         .await
@@ -433,25 +471,20 @@ impl GenerationExecutor for DecoderExecutor {
             }
         }
         let deadline = context.deadline();
-        let permit = wait_with_lifecycle(
-            self.preprocessing.clone().acquire_owned(),
-            &cancel,
-            deadline,
-        )
-        .await?
-        .map_err(|_| ServeError::Internal("generation preprocessing pool is closed".into()))?;
         let processor = self.processor.clone();
         let limits = self.limits.input.clone();
-        let preprocess = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let token_ids = processor.prepare_prompt(&request, &limits)?;
-            Ok::<_, ServeError>((token_ids, request))
-        });
-        let (token_ids, request) = wait_with_lifecycle(preprocess, &cancel, deadline)
-            .await?
-            .map_err(|error| {
-                ServeError::Internal(format!("generation preprocessing task: {error}"))
-            })??;
+        let (token_ids, request) = self
+            .cpu_workers
+            .spawn_blocking(
+                &cancel,
+                deadline,
+                "generation preprocessing task",
+                move || {
+                    let token_ids = processor.prepare_prompt(&request, &limits)?;
+                    Ok::<_, ServeError>((token_ids, request))
+                },
+            )
+            .await?;
         if token_ids.is_empty() {
             return Err(ServeError::InvalidRequest(
                 "tokenizer produced an empty prompt".into(),
@@ -517,7 +550,9 @@ impl GenerationExecutor for DecoderExecutor {
         let cancel_on_drop = cancel.drop_guard();
         let events = async_stream::stream! {
             let _cancel_on_drop = cancel_on_drop;
+            let mut terminal_seen = false;
             while let Some(event) = event_receiver.next().await {
+                terminal_seen |= is_terminal_generation_event(&event);
                 match &event {
                     Ok(GenerationEvent::Usage {
                         prompt_tokens,
@@ -548,13 +583,19 @@ impl GenerationExecutor for DecoderExecutor {
                 }
                 yield event;
             }
-            let failure = worker_failure.borrow().clone();
-            if let Some(failure) = failure {
-                yield Err(ServeError::ModelUnavailable(failure));
+            if !terminal_seen {
+                let failure = worker_failure.borrow().clone();
+                if let Some(failure) = failure {
+                    yield Err(ServeError::ModelUnavailable(failure));
+                }
             }
         };
         Ok(Box::pin(events))
     }
+}
+
+fn is_terminal_generation_event(event: &Result<GenerationEvent, ServeError>) -> bool {
+    event.is_err() || matches!(event, Ok(GenerationEvent::Finished { .. }))
 }
 
 #[async_trait]
@@ -579,18 +620,28 @@ impl RerankExecutor for DecoderExecutor {
                 ));
             }
         };
+        let (query, documents, top_n) = request.into_parts();
+        let processor = self.processor.clone();
         let limits = self.limits.input.clone();
-        let mut inputs = Vec::with_capacity(request.documents().len());
-        for document in request.documents() {
-            check_lifecycle(&cancel, context.deadline())?;
-            let tokens = self.processor.prepare_rerank_pair(
-                request.query(),
-                document,
-                pair_template,
-                &limits,
-            )?;
-            inputs.push(tokens);
-        }
+        let preprocessing_cancel = cancel.clone();
+        let deadline = context.deadline();
+        let inputs = self
+            .cpu_workers
+            .spawn_blocking(&cancel, deadline, "rerank preprocessing task", move || {
+                let mut inputs = Vec::with_capacity(documents.len());
+                for document in documents.iter() {
+                    check_lifecycle(&preprocessing_cancel, deadline)?;
+                    inputs.push(processor.prepare_rerank_pair(
+                        &query,
+                        document,
+                        pair_template,
+                        &limits,
+                    )?);
+                }
+                Ok::<_, ServeError>(inputs)
+            })
+            .await?;
+        check_lifecycle(&cancel, deadline)?;
         let scored = self.score_inputs(inputs, false, &context, &cancel).await?;
         let scalar_scores = scored
             .rows
@@ -606,8 +657,7 @@ impl RerankExecutor for DecoderExecutor {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let response =
-            finalize_rerank_scores(&scalar_scores, scored.prompt_tokens, request.top_n())?;
+        let response = finalize_rerank_scores(&scalar_scores, scored.prompt_tokens, top_n)?;
         Ok(response)
     }
 }
@@ -641,18 +691,35 @@ impl ClassificationExecutor for DecoderExecutor {
                 ));
             }
         };
+        let (texts, use_activation) = request.into_parts();
+        let processor = self.processor.clone();
         let limits = self.limits.input.clone();
-        let mut inputs = Vec::with_capacity(request.inputs().len());
-        for input in request.inputs() {
-            check_lifecycle(&cancel, context.deadline())?;
-            inputs.push(self.processor.prepare_text(input, &limits)?);
-        }
+        let preprocessing_cancel = cancel.clone();
+        let deadline = context.deadline();
+        let inputs = self
+            .cpu_workers
+            .spawn_blocking(
+                &cancel,
+                deadline,
+                "classification preprocessing task",
+                move || {
+                    texts
+                        .iter()
+                        .map(|text| {
+                            check_lifecycle(&preprocessing_cancel, deadline)?;
+                            processor.prepare_text(text, &limits)
+                        })
+                        .collect::<Result<Vec<_>, ServeError>>()
+                },
+            )
+            .await?;
+        check_lifecycle(&cancel, deadline)?;
         let scored = self.score_inputs(inputs, false, &context, &cancel).await?;
         let response = finalize_classification_scores(
             &scored.rows,
             scored.prompt_tokens,
             profile,
-            request.use_activation(),
+            use_activation,
         )?;
         Ok(response)
     }
@@ -701,6 +768,28 @@ fn request_namespace(model: &str, tenant: &str, adapter: Option<&str>) -> CacheN
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_failure_only_replaces_a_missing_terminal_generation_event() {
+        assert!(is_terminal_generation_event(&Err(ServeError::Cancelled)));
+        assert!(is_terminal_generation_event(&Ok(
+            GenerationEvent::Finished {
+                choice: 0,
+                reason: crate::request::FinishReason::Stop,
+            }
+        )));
+        assert!(!is_terminal_generation_event(&Ok(GenerationEvent::Usage {
+            prompt_tokens: 1,
+            cached_tokens: 0,
+            completion_tokens: 1,
+        })));
+        assert!(!is_terminal_generation_event(&Ok(GenerationEvent::Delta {
+            choice: 0,
+            token_ids: vec![1],
+            text: "x".into(),
+        })));
+    }
+
     #[test]
     fn prefixes_are_separate_for_models_tenants_and_adapters_without_delimiter_collisions() {
         assert_ne!(

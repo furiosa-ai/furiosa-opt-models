@@ -63,23 +63,23 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
-use furiosa_opt_serve::{HttpServer, HttpServerConfig, ServeConfig, ServingEngine, ServeError};
+use furiosa_opt_serve::{HttpServer, HttpServerConfig, ServingEngineConfig, ServingEngine, ServeError};
 
 #[tokio::main]
 async fn main() -> Result<(), ServeError> {
-    let config = ServeConfig::load("models.toml")?;
-    let engine = ServingEngine::builder(config).build().await?;
-    HttpServer::new(engine, HttpServerConfig::default()).serve().await
+    let config = ServingEngineConfig::load("models.toml")?;
+    let engine = ServingEngine::start(config).await?;
+    HttpServer::start(engine, HttpServerConfig::default()).await
 }
 ```
 
 `models.toml` contains only the model, scheduler, routing, and typed input-limit fields of the CLI example; omit `bind`, `api_key_env`, and `[limits].max_request_bytes`. Library callers configure those separately with `HttpServerConfig`. The CLI continues accepting its existing flat TOML layout and separates the two configurations before startup.
 
-Build the application with `cargo furiosa-opt build --release`. Applications can call `generate`, `embed`, `rerank`, `classify`, `encode`, and `generate_video` directly, and use `control`, `inspect`, and `benchmark` without the bundled transport. A direct Rust caller owns the engine's lifetime and calls `shutdown` to drain accepted work; `HttpServer::serve` handles that shutdown for the HTTP example above. The public exports are in [`lib.rs`](src/lib.rs), with signatures in the [Rust service reference](../../docs/reference/serve.md).
+Build the application with `cargo furiosa-opt build --release`. Applications can call `generate`, `embed`, `rerank`, `classify`, `encode`, and `generate_video` directly, and use `control`, `inspect`, and `benchmark` without the bundled transport. A direct Rust caller owns the engine's lifetime and calls `shutdown` to drain accepted work. `HttpServer::start` runs the listener until a process shutdown signal or server error, then drains the engine. The public exports are in [`lib.rs`](src/lib.rs), with signatures in the [Rust service reference](../../docs/reference/serve.md).
 
 ## Request path
 
-An HTTP handler or Rust caller submits a typed serving request to `ServingEngine`. The engine validates the model, task and limits, admits and schedules work, routes it to an execution group, and returns typed results. `HttpServer` owns a `ServingEngine` plus its listener, authentication, body limit, routes, transport metrics, and graceful shutdown; OpenAI handlers translate HTTP requests and results at that boundary.
+An HTTP handler or Rust caller submits a typed serving request to `ServingEngine`. The engine validates the model, task and limits, admits and schedules work, routes it to an execution group, and returns typed results. `HttpServer::start` owns the listener lifecycle, authentication, body limit, routes, transport metrics, and graceful shutdown; OpenAI handlers translate HTTP requests and results at that boundary.
 
 opt-models owns the model-call contract: decoder `Input`, `Sequence`, cache tables and `Metadata` describe token operands, computed history, and rows to return for one call. `Model::metadata` validates and packs host descriptions; `Model::forward` submits the call against caller-owned caches. One serving request can span many calls, and one call can batch multiple serving requests. The serving engine retains pending input/metadata, cache leases, loaded models and devices until accepted work completes, even after cancellation, before cache pages or model resources can be reused. It then commits serving-request progress and releases those resources. See the [model API reference](../../docs/reference/models.md) for native lifetime and completion contracts.
 
@@ -87,10 +87,10 @@ The source boundaries follow the request's transformation and resource ownership
 
 | Responsibility | Owning files | Central contracts |
 | --- | --- | --- |
-| Configuration and model profiles | `config.rs`, `profiles.rs` | `ServeConfig`, `ModelConfig`, `SchedulerConfig`, `ScoringTaskProfile` |
+| Configuration and model profiles | `config.rs`, `profiles.rs` | `ServingEngineConfig`, `ModelConfig`, `SchedulerConfig`, `ScoringTaskProfile` |
 | Typed service inputs and outputs | `request/` | `ServiceRequest`, `GenerateInput`, `GenerationEvent`, task results |
 | Executor contracts | `ports.rs` | Worker lifecycle plus typed generation, embedding, scoring, encoding, and video tasks |
-| Composition and orchestration | `service/` | `ServingEngine`, builder, registered executors, dispatch, model inspection, benchmark |
+| Composition and orchestration | `service/` | `ServingEngine`, registered executors, dispatch, model inspection, benchmark |
 | HTTP server and routes | `api/http/`, `api/openai/` | `HttpServer`, `HttpServerConfig`, native handlers, Completions/Responses DTOs and streams, shared typed normalization |
 | Input preparation | `preprocessing/` | Text tokenizer/chat templates and standalone Gemma4 image/audio/frame transforms |
 | Admission and scheduling | `scheduling/` | Input preflight, `Scheduler`, `DpRouter`, route leases |
@@ -105,7 +105,7 @@ The source boundaries follow the request's transformation and resource ownership
 
 Each decoder group has an independent scheduler that mixes prompt prefill with token generation under a per-step token budget. It tracks prompt progress, chunks long text prompts, and reserves a configurable share of each step for decode work.
 
-The scheduler bounds live sequences, queued requests, queued prompt tokens, prefill chunk size, and total step tokens. Its decode profile selects the prefill/decode budget split; defaults and validation live in `SchedulerConfig`.
+The scheduler always bounds live sequences, prefill chunk size, and total step tokens. Optional per-group `max_queued_requests` and `max_queued_prompt_tokens` limits both default to `None`; configure them to cap waiting work and its retained prompt IDs. Each data-parallel group enforces these limits independently. These limits count requests only after scheduler admission: a request waiting to send through the bounded actor mailbox is not counted and may still retain its prepared host payload. This is not a global in-flight admission cap.
 
 Data-parallel routing selects a healthy group using the configured policy and retains each request's route lease through completion. The serving engine carries opaque cache leases and reuses only completed page-aligned prefixes; opt-models provides physical page storage and model execution.
 
@@ -122,6 +122,11 @@ Host KV copies retain completed prefixes within `host_kv_cache_bytes`. Restores 
 The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-models's existing media APIs. Gemma4 preprocessing is owned by `preprocessing::gemma4`. Native execution follows opt-models's model kinds: `execution::model::{decoder, encoder, diffusion}`, with MiniMax H3 under `diffusion::minimax_h3`. Its layout and TeaCache hook translate the fixed FL2VA request through native components; weights and model functions remain in opt-models. `media::minimax_h3` owns the serving engine's worker, denoising schedule, and artifact conversion, while `media::video` packages model-independent video and stereo audio as MP4.
 
 Decoder prompts requiring image, audio, or video feature overrides are rejected. Native media encoders split large calls at their own compiled limits; cancellation is checked before upload, before submission, and after completion, so an accepted call finishes its internal chunks before cancellation is observed.
+
+`[limits].cpu_workers` caps concurrent CPU work across all models in one serving engine. Its default is `std::thread::available_parallelism()`, which follows the CPU resources visible to the process; lower it to reduce concurrent host work. This is a CPU concurrency limit, not a memory bound. Under the default Gemma4 profile, 128 maximum-size video frames can expand to about 3.69 GiB of FP32 patch values in one request before sequential NPU encoding.
+
+Token-embedding output has a separate existing per-request raw-value limit of 256 MiB. Its JSON serialization waits asynchronously for a `cpu_workers` permit, so a completed embedding result remains resident while waiting. This per-request limit does not bound aggregate memory across concurrent requests.
+
 
 ## Model options and management
 
@@ -210,7 +215,7 @@ Decoder media consumption, prompt embeddings, non-greedy sampling/logprobs/logit
 
 The model inventory owns checkpoint metadata; the processor, score-task, and H3 integration tests cover their concrete serving contracts. Use `ServingEngine::inspect_config(&config, alias).await` to resolve and inspect configured checkpoints; `inspect` synchronously reports metadata already held by the service. Hub downloads use the caller’s Tokio runtime, while checkpoint/model parsing runs off that runtime.
 
-NPU integration tests lease available chips through opt-kernels' shared reservation queue and configure replicas from the devices' actual placements. H3 leases one four-chip pipeline topology. The queue returns open devices, which `ServingEngineBuilder::with_devices` transfers to the execution loaders without reopening them; serving tests need no exclusive nextest override. Production device opening retains its fail-fast behavior.
+NPU integration tests lease available chips through opt-kernels' shared reservation queue and configure replicas from the devices' actual placements. H3 leases one four-chip pipeline topology. The queue returns open devices, which `ServingEngine::start_with_devices` transfers to the execution loaders without reopening them; serving tests need no exclusive nextest override. Production device opening retains its fail-fast behavior.
 
 - [Model inventory](../../docs/models/inventory.json)
 - [Processor fixtures](tests/serving_processor_fixtures.json)
