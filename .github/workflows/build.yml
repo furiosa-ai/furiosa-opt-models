@@ -120,6 +120,8 @@ jobs:
     container:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
+    env:
+      RUST_TEST_ARCHIVE: /tmp/rust.tar.zst
     # Budgets: warm allows adding several new kernels; cold compiles every kernel on a compiler bump.
     timeout-minutes: ${{ needs.compiler.outputs.cold-rust == 'true' && 90 || 35 }}
     steps:
@@ -169,12 +171,13 @@ jobs:
         if: inputs.suites
         timeout-minutes: ${{ needs.compiler.outputs.cold-rust == 'true' && 75 || 25 }}
         run: |
+          df -hT "$GITHUB_WORKSPACE" /tmp
           while sleep 30 >/dev/null 2>&1; do echo "building the Rust test archive"; done &
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
           cargo furiosa-opt nextest archive -p furiosa-opt-kernels -p furiosa-opt-models \
-            -p furiosa-opt-python -p furiosa-opt-serve --release --locked --archive-file rust.tar.zst --zstd-level 9
+            -p furiosa-opt-python -p furiosa-opt-serve --release --locked --archive-file "$RUST_TEST_ARCHIVE" --zstd-level 9
 
       - name: Run Rust doc tests
         if: inputs.suites
@@ -225,14 +228,14 @@ jobs:
       - name: Upload Rust test archive to S3
         if: inputs.suites && needs.compiler.outputs.archive-source == 's3'
         run: >-
-          uvx --from awscli aws s3 cp rust.tar.zst
+          uvx --from awscli aws s3 cp "$RUST_TEST_ARCHIVE"
           "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
           --region "$AWS_REGION" --only-show-errors
 
       - name: Upload Rust test archive
         if: inputs.suites && needs.compiler.outputs.archive-source == 'artifact'
         uses: actions/upload-artifact@v4
-        with: {name: build-rust, path: rust.tar.zst, overwrite: true, if-no-files-found: error, compression-level: 0, retention-days: 1}
+        with: {name: build-rust, path: '${{ env.RUST_TEST_ARCHIVE }}', overwrite: true, if-no-files-found: error, compression-level: 0, retention-days: 1}
 
   # The wheel builds the models extension module with features and flags of its own, so it reuses
   # little of the tests' build and runs beside it rather than after it.
