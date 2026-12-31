@@ -5,9 +5,10 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::{DPE_ACC_CAPACITY, DPE_CHUNK_BYTES, LANES, Operand, TRF_HALF, VRF_SCALE_LIMIT};
-use crate::primitives::hardware::engine::SLICES;
-use crate::tensor::layout::SizeOf;
+use super::{Contract, DPE_ACC_CAPACITY, DPE_CHUNK_BYTES, LANES, Operand, TRF_HALF};
+use crate::primitives::hardware::engine::{SLICES, Transport};
+use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::tensor::layout::{Packet, SizeOf};
 
 /// Bytes a fused transpose turns: one packet of the engine.
 const FLIT: usize = 32;
@@ -35,7 +36,7 @@ impl<const PART: PacketPart, W: Operand<true>, T: Operand, const ELEM_BYTES: usi
         PacketPart::Po => "PacketPo",
     });
     const SIZE: usize = {
-        let Split { po, pk } = packet::<W, T, ELEM_BYTES>();
+        let Split { po, pk } = Split::of::<W, T, ELEM_BYTES>();
         let unpacked = po == 1 && pk == DPE_CHUNK_BYTES / ELEM_BYTES;
         match PART {
             PacketPart::Po => {
@@ -66,17 +67,28 @@ impl<const PART: PacketPart, W: Operand<true>, T: Operand, const ELEM_BYTES: usi
     };
 }
 
-pub(super) type PacketPo<W, T, const B: usize> = PacketDim<{ PacketPart::Po }, W, T, B>;
-pub(super) type PacketPk<W, T, const B: usize> = PacketDim<{ PacketPart::Pk }, W, T, B>;
-pub(super) type PacketKStep<W, T, const B: usize> = PacketDim<{ PacketPart::KStep }, W, T, B>;
-pub(super) type FetchPo<W, T, const B: usize> = PacketDim<{ PacketPart::FetchPo }, W, T, B>;
-
 pub(super) type DstOutRow<O, L, D> = m![{ D } % ({ Symbol<ActDst<{ DstPart::Out }, O, L, D>> })];
 pub(super) type DstOutCol<O, L, D> = m![{ D } / ({ Symbol<ActDst<{ DstPart::Rows }, O, L, D>> })];
 pub(super) type DstTrfRow<O, L, D> =
     m![{ D } / ({ Symbol<ActDst<{ DstPart::Out }, O, L, D>> }) / ({ Symbol<SizeOf<L>> })];
 pub(super) type DstTrfCol<O, L, D> =
     m![{ D } % ({ Symbol<ActDst<{ DstPart::Rows }, O, L, D>> }) / ({ Symbol<SizeOf<L>> })];
+
+/// The packets of sums staged as `[Out, Rows, Lane]`, turned into `D` with the outputs innermost.
+pub(super) type OutsTurned<D, O, L, E> = Packets<
+    m![{ DstTrfRow<O, L, E> }, { DstOutRow<O, L, E> }],
+    m![{ L } # ({ Symbol<Packet<D>> })],
+    Turned<
+        m![
+            { DstTrfRow<O, L, E> },
+            { DstOutRow<O, L, E> } / ({ <D as CommitScalar>::Word }),
+            { L }
+        ],
+        m![{ DstOutRow<O, L, E> } % ({ <D as CommitScalar>::Word })],
+    >,
+    m![{ DstTrfRow<O, L, E> }, { DstOutRow<O, L, E> }],
+    L,
+>;
 
 /// Inputs of an unsplit packet: `MOST`, or the most that divide a slice's `K` where only split
 /// packets run.
@@ -113,10 +125,78 @@ impl<const PART: DstPart, OutSlice: M + 'static, Lane: M + 'static, DstElem: M +
         DstPart::Out => "ActDstOut",
         DstPart::Rows => "ActDstRows",
     });
-    const SIZE: usize = match PART {
-        DstPart::Out => act_out::<OutSlice, Lane, DstElem>(),
-        DstPart::Rows => rows::<OutSlice, Lane, DstElem>(),
+    const SIZE: usize = {
+        let rows = ActDst::<{ DstPart::Rows }, OutSlice, Lane, DstElem>::rows();
+        match PART {
+            DstPart::Out => DstElem::SIZE / rows,
+            DstPart::Rows => rows,
+        }
     };
+}
+
+impl<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static>
+    ActDst<{ DstPart::Rows }, OutSlice, Lane, DstElem>
+{
+    const fn rows() -> usize {
+        if Self::out_major() {
+            DstElem::CONST
+                .split_trailing_disjoint(OutSlice::CONST)
+                .1
+                .size()
+        } else {
+            DstElem::CONST
+                .split_leading_disjoint(OutSlice::CONST)
+                .0
+                .size()
+        }
+    }
+
+    /// Whether the outputs come before the rows, whose lanes are innermost.
+    pub(super) const fn out_major() -> bool {
+        matches!(
+            DstElem::CONST.try_split_tail(Lane::SIZE),
+            Some((_, tail)) if tail.eq(Lane::CONST)
+        )
+    }
+
+    /// Refuses a destination that is not whole rows of `Rows` by a part of the outputs.
+    pub(super) fn check<Rows: M + 'static>() {
+        const {
+            let out_major = Self::out_major();
+            let dst_rows = Self::rows();
+            let dst_out = DstElem::SIZE / dst_rows;
+            assert!(
+                OutSlice::CONST.disjoint(Rows::CONST),
+                "Act-in-TRF OutSlice and Rows axes must be disjoint"
+            );
+            assert!(
+                dst_rows >= Lane::SIZE
+                    && dst_rows.is_multiple_of(Lane::SIZE)
+                    && Rows::SIZE.is_multiple_of(dst_rows),
+                "Act-in-TRF destination rows must divide TRF rows in multiples of 8"
+            );
+            assert!(
+                DstElem::SIZE.is_multiple_of(dst_rows) && OutSlice::SIZE.is_multiple_of(dst_out),
+                "Act-in-TRF DstElem must factor into destination rows and a divisor of OutSlice"
+            );
+            assert!(
+                out_major || dst_out.is_multiple_of(LANES),
+                "Act-in-TRF row-major [DstRows, DstOut] requires DstOut divisible by 8"
+            );
+        }
+    }
+
+    /// Whether the rows take a pass of their own to turn.
+    pub(super) const fn turns<DstD: MaterializableScalar>(split_k: bool) -> bool {
+        let rows = Self::rows() / Lane::SIZE;
+        if Self::out_major() {
+            false
+        } else if split_k {
+            rows > 1
+        } else {
+            rows > FLIT / (LANES * size_of::<DstD>())
+        }
+    }
 }
 
 /// The outputs of a packet, and the elements of `K` for each.
@@ -153,219 +233,137 @@ impl Split {
         let acc_ok = lane == LANES && LANES * inner_time * self.po <= DPE_ACC_CAPACITY;
         po_ok && pk_ok && pkt_ok && k_ok && out_ok && acc_ok
     }
-}
 
-/// How the operands split a packet.
-pub(super) const fn packet<W: Operand<true>, T: Operand, const ELEM_BYTES: usize>() -> Split {
-    let chunk = DPE_CHUNK_BYTES / ELEM_BYTES;
-    if W::SPLIT > 0 {
-        Split {
-            po: W::Inner::SIZE,
-            pk: W::SPLIT,
+    /// How the operands split a packet.
+    pub(super) const fn of<W: Operand<true>, T: Operand, const ELEM_BYTES: usize>() -> Self {
+        let chunk = DPE_CHUNK_BYTES / ELEM_BYTES;
+        if W::SPLIT > 0 {
+            Split {
+                po: W::Inner::SIZE,
+                pk: W::SPLIT,
+            }
+        } else if let Some(po) = chunk.checked_div(T::SPLIT) {
+            Split { po, pk: T::SPLIT }
+        } else {
+            Split { po: 1, pk: chunk }
         }
-    } else if let Some(po) = chunk.checked_div(T::SPLIT) {
-        Split { po, pk: T::SPLIT }
-    } else {
-        Split { po: 1, pk: chunk }
+    }
+
+    /// Whether a packet of elements of `bytes` holds several outputs, or less of `K` than a chunk.
+    pub(super) const fn is_packed(self, bytes: usize) -> bool {
+        self.po > 1 || self.pk < DPE_CHUNK_BYTES / bytes
+    }
+
+    /// Refuses operands whose packets do not contract.
+    pub(super) fn check<W: Operand<true>, T: Operand, Lane: M, const ELEM_BYTES: usize>() {
+        const {
+            let () = W::VALID;
+            let () = T::VALID;
+            let Split { po, pk } = Self::of::<W, T, ELEM_BYTES>();
+            let flit = (DPE_CHUNK_BYTES / 2) / ELEM_BYTES;
+            assert!(
+                W::K::CONST.eq(T::K::CONST),
+                "Act-in-TRF weight K axis must match TRF K axis"
+            );
+            assert!(
+                W::SPLIT == 0
+                    || T::SPLIT == 0
+                    || T::SPLIT == W::SPLIT
+                    || T::SPLIT.is_multiple_of(W::SPLIT),
+                "packet-packed weight Pk must divide split-K TRF Pk"
+            );
+            assert!(
+                W::SPLIT > 0 || po == 1 || pk == flit,
+                "unpacked DM weights only support Po=2 at one-flit Pk; packet-pack weights for finer Pk"
+            );
+            assert!(
+                Split { po, pk }.fits(
+                    ELEM_BYTES,
+                    T::K::SIZE,
+                    W::Rows::SIZE,
+                    T::Inner::SIZE,
+                    Lane::SIZE,
+                ),
+                "Contract (Po, Pk) packet geometry or 8 * InnerTime * Po <= 1024 accumulator bound failed"
+            );
+        }
+    }
+
+    /// Whether a pass lands its outputs in each packet of `DstElem`, every digit in its operand.
+    pub(super) const fn lands<
+        OutSlice: M + 'static,
+        TrfRows: M + 'static,
+        Lane: M + 'static,
+        DstElem: M + 'static,
+    >(
+        self,
+    ) -> bool {
+        if self.po <= 1 || !DstElem::SIZE.is_multiple_of(Lane::SIZE) {
+            return false;
+        }
+        let Some((head, tail)) = DstElem::CONST.try_split_tail(Lane::SIZE) else {
+            return false;
+        };
+        if !tail.eq(Lane::CONST) {
+            return false;
+        }
+        let Some((hi_and_rows, out_lo)) = head.try_split_tail(self.po) else {
+            return false;
+        };
+        if !OutSlice::CONST.contains_map(out_lo) {
+            return false;
+        }
+        let (out_hi, dst_trf_rows) = hi_and_rows.split_trailing_disjoint(OutSlice::CONST);
+        if out_hi.is_empty() || !OutSlice::CONST.contains_map(out_hi) {
+            return false;
+        }
+        let dst_out = out_hi.concat(out_lo);
+        OutSlice::SIZE.is_multiple_of(dst_out.size())
+            && dst_out.size().is_multiple_of(self.po)
+            && (dst_trf_rows.is_empty()
+                || (TrfRows::CONST.contains_map(dst_trf_rows)
+                    && TrfRows::SIZE.is_multiple_of(dst_trf_rows.size())))
     }
 }
 
-pub(super) const fn is_packed<W: Operand<true>, T: Operand, const ELEM_BYTES: usize>() -> bool {
-    let Split { po, pk } = packet::<W, T, ELEM_BYTES>();
-    po > 1 || pk < DPE_CHUNK_BYTES / ELEM_BYTES
-}
-
-pub(super) fn check_packet<W: Operand<true>, T: Operand, Lane: M, const ELEM_BYTES: usize>() {
-    const {
-        let () = W::VALID;
-        let () = T::VALID;
-        let Split { po, pk } = packet::<W, T, ELEM_BYTES>();
-        let flit = (DPE_CHUNK_BYTES / 2) / ELEM_BYTES;
-        assert!(
-            W::K::CONST.eq(T::K::CONST),
-            "Act-in-TRF weight K axis must match TRF K axis"
-        );
-        assert!(
-            W::SPLIT == 0
-                || T::SPLIT == 0
-                || T::SPLIT == W::SPLIT
-                || T::SPLIT.is_multiple_of(W::SPLIT),
-            "packet-packed weight Pk must divide split-K TRF Pk"
-        );
-        assert!(
-            W::SPLIT > 0 || po == 1 || pk == flit,
-            "unpacked DM weights only support Po=2 at one-flit Pk; packet-pack weights for finer Pk"
-        );
-        assert!(
-            Split { po, pk }.fits(
-                ELEM_BYTES,
-                T::K::SIZE,
-                W::Rows::SIZE,
-                T::Inner::SIZE,
-                Lane::SIZE,
-            ),
-            "Contract (Po, Pk) packet geometry or 8 * InnerTime * Po <= 1024 accumulator bound failed"
-        );
-    }
-}
-
-/// Whether a pass lands `po` outputs in each packet of `DstElem`, with every digit in its operand.
-pub(super) const fn packed_act<
-    OutSlice: M + 'static,
-    TrfRows: M + 'static,
-    Lane: M + 'static,
-    DstElem: M + 'static,
->(
-    po: usize,
-) -> bool {
-    if po <= 1 || !DstElem::SIZE.is_multiple_of(Lane::SIZE) {
-        return false;
-    }
-    let Some((head, tail)) = DstElem::CONST.try_split_tail(Lane::SIZE) else {
-        return false;
-    };
-    if !tail.eq(Lane::CONST) {
-        return false;
-    }
-    let Some((hi_and_rows, out_lo)) = head.try_split_tail(po) else {
-        return false;
-    };
-    if !OutSlice::CONST.contains_map(out_lo) {
-        return false;
-    }
-    let (out_hi, dst_trf_rows) = hi_and_rows.split_trailing_disjoint(OutSlice::CONST);
-    if out_hi.is_empty() || !OutSlice::CONST.contains_map(out_hi) {
-        return false;
-    }
-    let dst_out = out_hi.concat(out_lo);
-    OutSlice::SIZE.is_multiple_of(dst_out.size())
-        && dst_out.size().is_multiple_of(po)
-        && (dst_trf_rows.is_empty()
-            || (TrfRows::CONST.contains_map(dst_trf_rows)
-                && TrfRows::SIZE.is_multiple_of(dst_trf_rows.size())))
-}
-
-pub(super) fn check_step<
-    Cluster: M,
-    Slice: M + 'static,
-    DstSlice: M + 'static,
-    Rows: M + 'static,
-    K: M,
-    OutSlice: M + 'static,
-    Lane: M,
-    TrfOuter: M,
-    KStep: M,
-    const ELEM_BYTES: usize,
-    const K_MIN: usize,
->() {
-    const {
-        assert!(
-            Cluster::SIZE <= 2 && Slice::SIZE <= SLICES && DstSlice::SIZE == Slice::SIZE,
-            "Contract cluster/slice exceeds hardware bounds or mismatches destination slice count"
-        );
-        assert!(Lane::SIZE == LANES, "Contract TRF lane count must equal 8");
-        assert!(
-            Rows::SIZE >= LANES && Rows::SIZE.is_multiple_of(LANES),
-            "Contract row tile must be a positive multiple of 8"
-        );
-        assert!(
-            K::SIZE >= K_MIN && K::SIZE.is_multiple_of(KStep::SIZE),
-            "Contract K must be at least 64B and aligned to the packet or format group"
-        );
-        assert!(
-            OutSlice::SIZE >= LANES && OutSlice::SIZE.is_multiple_of(LANES),
-            "Contract OutSlice must be a positive multiple of 8"
-        );
-        assert!(
-            TrfOuter::SIZE * K::SIZE * ELEM_BYTES <= TRF_HALF,
-            "Contract TRF operand exceeds 32 KiB half-bank"
-        );
-    }
-}
-
-pub(super) fn check_scales<ActScale: M, WeightScale: M>() {
-    const {
-        assert!(
-            (ActScale::SIZE + WeightScale::SIZE) * 4 <= VRF_SCALE_LIMIT,
-            "Contract VRF scale operands exceed 7 KiB budget"
-        );
-    }
-}
-
-pub(super) const fn out_major<Lane: M + 'static, DstElem: M + 'static>() -> bool {
-    matches!(
-        DstElem::CONST.try_split_tail(Lane::SIZE),
-        Some((_, tail)) if tail.eq(Lane::CONST)
-    )
-}
-
-pub(super) const fn rows<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static>() -> usize
-{
-    if out_major::<Lane, DstElem>() {
-        DstElem::CONST
-            .split_trailing_disjoint(OutSlice::CONST)
-            .1
-            .size()
-    } else {
-        DstElem::CONST
-            .split_leading_disjoint(OutSlice::CONST)
-            .0
-            .size()
-    }
-}
-
-pub(super) const fn act_out<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static>()
--> usize {
-    DstElem::SIZE / rows::<OutSlice, Lane, DstElem>()
-}
-
-pub(super) fn check_scatter<
-    OutSlice: M + 'static,
-    Rows: M + 'static,
-    Lane: M + 'static,
-    DstElem: M + 'static,
->() {
-    const {
-        let out_major = out_major::<Lane, DstElem>();
-        let dst_rows = rows::<OutSlice, Lane, DstElem>();
-        let dst_out = DstElem::SIZE / dst_rows;
-        assert!(
-            OutSlice::CONST.disjoint(Rows::CONST),
-            "Act-in-TRF OutSlice and Rows axes must be disjoint"
-        );
-        assert!(
-            dst_rows >= Lane::SIZE
-                && dst_rows.is_multiple_of(Lane::SIZE)
-                && Rows::SIZE.is_multiple_of(dst_rows),
-            "Act-in-TRF destination rows must divide TRF rows in multiples of 8"
-        );
-        assert!(
-            DstElem::SIZE.is_multiple_of(dst_rows) && OutSlice::SIZE.is_multiple_of(dst_out),
-            "Act-in-TRF DstElem must factor into destination rows and a divisor of OutSlice"
-        );
-        assert!(
-            out_major || dst_out.is_multiple_of(LANES),
-            "Act-in-TRF row-major [DstRows, DstOut] requires DstOut divisible by 8"
-        );
-    }
-}
-
-pub(super) const fn scatter_transpose<
-    DstD: MaterializableScalar,
-    OutSlice: M + 'static,
-    Lane: M + 'static,
-    DstElem: M + 'static,
->(
-    split_k: bool,
-) -> bool {
-    let out_major = out_major::<Lane, DstElem>();
-    let dst_trf_rows = rows::<OutSlice, Lane, DstElem>() / Lane::SIZE;
-    if out_major {
-        false
-    } else if split_k {
-        dst_trf_rows > 1
-    } else {
-        dst_trf_rows > FLIT / (LANES * size_of::<DstD>())
+impl<Dst, const BY: Transport> Contract<Dst, BY> {
+    /// Refuses a step that exceeds a slice, its registers or the lanes.
+    pub(super) fn check_step<
+        Cluster: M,
+        Slice: M + 'static,
+        DstSlice: M + 'static,
+        Rows: M + 'static,
+        K: M,
+        OutSlice: M + 'static,
+        Lane: M,
+        TrfOuter: M,
+        KStep: M,
+        const ELEM_BYTES: usize,
+        const K_MIN: usize,
+    >() {
+        const {
+            assert!(
+                Cluster::SIZE <= 2 && Slice::SIZE <= SLICES && DstSlice::SIZE == Slice::SIZE,
+                "Contract cluster/slice exceeds hardware bounds or mismatches destination slice count"
+            );
+            assert!(Lane::SIZE == LANES, "Contract TRF lane count must equal 8");
+            assert!(
+                Rows::SIZE >= LANES && Rows::SIZE.is_multiple_of(LANES),
+                "Contract row tile must be a positive multiple of 8"
+            );
+            assert!(
+                K::SIZE >= K_MIN && K::SIZE.is_multiple_of(KStep::SIZE),
+                "Contract K must be at least 64B and aligned to the packet or format group"
+            );
+            assert!(
+                OutSlice::SIZE >= LANES && OutSlice::SIZE.is_multiple_of(LANES),
+                "Contract OutSlice must be a positive multiple of 8"
+            );
+            assert!(
+                TrfOuter::SIZE * K::SIZE * ELEM_BYTES <= TRF_HALF,
+                "Contract TRF operand exceeds 32 KiB half-bank"
+            );
+        }
     }
 }
 

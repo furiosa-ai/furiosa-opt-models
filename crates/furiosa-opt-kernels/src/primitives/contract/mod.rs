@@ -11,14 +11,13 @@ use furiosa_opt_std::prelude::*;
 use super::Command;
 use super::hardware::engine::{TRF, Transport, VRF};
 use crate::tensor::layout::AxisFactor;
-pub use packets::{Epilogue, Nest};
+pub use packets::Nest;
 
 mod fp8;
 mod layout;
 mod native;
 mod packets;
 mod streams;
-mod sums;
 
 /// TRF ping-pong half-bank budget per slice (`32 KiB`).
 pub(crate) const TRF_HALF: usize = TRF / 2;
@@ -105,7 +104,11 @@ impl<
     );
 }
 
-/// A contraction into `Dst`: the order of its packets, and what becomes of its sums. `BY` says how the streamed one arrives, past the switch or not: only `Main` contracts.
+/// A contraction into `Dst`: the order of its packets, and what becomes of its sums. `BY` says how
+/// the streamed one arrives, past the switch or not: only `Main` contracts.
+///
+/// The sums of a [`Nest`] end as `(f, lanes, steps)`: what `f` makes of them, the place of the lanes,
+/// and the first steps to add where not all are, a number known at run time.
 #[derive(DeviceSend)]
 pub struct Contract<
     Dst,

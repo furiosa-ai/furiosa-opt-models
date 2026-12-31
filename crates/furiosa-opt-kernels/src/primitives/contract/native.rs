@@ -4,10 +4,9 @@
 use furiosa_opt_std::prelude::*;
 
 use super::Contract;
-use super::layout::{self, DstOutCol, DstOutRow, DstTrfCol, DstTrfRow};
-use super::sums::{store, store_turned, turn};
-use crate::primitives::Command;
+use super::layout::{ActDst, DstOutCol, DstOutRow, DstPart, DstTrfCol, DstTrfRow, OutsTurned};
 use crate::primitives::hardware::engine::{SLICES, Transport};
+use crate::primitives::{Command, contramap};
 use crate::tensor::layout::{AxisFactor, SizeOf, same_mapping};
 
 const BF16_BYTES: usize = 2;
@@ -62,7 +61,7 @@ where
                 "Native Act-in-TRF WeightElem must end with TRF K"
             );
         }
-        layout::check_step::<
+        Self::check_step::<
             Cluster,
             Slice,
             DstSlice,
@@ -75,92 +74,66 @@ where
             BF16_BYTES,
             BF16_CHUNK,
         >();
-        layout::check_scatter::<Outs<WeightElem, K>, Rows<TrfRows, Lane>, Lane, DstElem>();
+        ActDst::<{ DstPart::Rows }, Outs<WeightElem, K>, Lane, DstElem>::check::<Rows<TrfRows, Lane>>(
+        );
 
         let mut out: DmTensor<DstD, Chips, Cluster, DstSlice, DstElem> = DmTensor::new();
-        if const { layout::scatter_transpose::<DstD, Outs<WeightElem, K>, Lane, DstElem>(false) } {
+        let sums = device
+            .main
+            .begin(weight.view())
+            .fetch::<m![{ Outs<WeightElem, K> }, { K } / 16], m![{ K } % 16]>()
+            .collect::<m![{ Outs<WeightElem, K> }, { K } / 16], m![{ K } % 16]>()
+            .contract_outer::<m![{ Outs<WeightElem, K> }, { K } / 32, { TrfRows }], m![{ K } % 32], _, _, _>(act)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![{ Outs<WeightElem, K> }, { TrfRows }]>()
+            .contract_lane::<m![{ Outs<WeightElem, K> }, { TrfRows }], Lane>(LaneMode::Interleaved);
+        if const { ActDst::<{ DstPart::Rows }, Outs<WeightElem, K>, Lane, DstElem>::turns::<DstD>(false) }
+        {
             type Staged<D, X, C, S, O, L, E> =
                 DmTensor<D, X, C, S, m![{ RowPair<O, L, E> }, { L }]>;
-            let staged: Staged<DstD, Chips, Cluster, DstSlice, Outs<WeightElem, K>, Lane, DstElem> = {
-                let contracted = contract_bf16(&mut device.main, act, weight);
+            let staged: Staged<DstD, Chips, Cluster, DstSlice, Outs<WeightElem, K>, Lane, DstElem> =
                 if const { same_mapping::<Slice, DstSlice>() } {
                     let mut staged = DmTensor::<DstD, Chips, Cluster, DstSlice, _>::new();
-                    store(contracted, staged.view_mut());
+                    sums.trim_as::<DstD, Lane>().commit_view(staged.view_mut());
                     staged
                 } else {
-                    sum_slices::<
-                        _,
-                        _,
-                        _,
-                        DstSlice,
-                        _,
-                        RowPair<Outs<WeightElem, K>, Lane, DstElem>,
-                        _,
-                    >(contracted).trim_as::<DstD, Lane>()
-                    .commit()
-                }
-            };
-            turn::<
+                    sums.vector_init()
+                        .vector_inter_slice_reduce::<DstSlice, RowPair<Outs<WeightElem, K>, Lane, DstElem>>(InterSliceReduceOpF32::Add)
+                        .vector_final()
+                        .trim_as::<DstD, Lane>()
+                        .commit()
+                };
+            contramap::<
+                DmTensor<DstD, Chips, Cluster, DstSlice, DstElem>,
+                { Transport::Te(Tu::Main) },
+                OutsTurned<DstD, Outs<WeightElem, K>, Lane, DstElem>,
                 _,
-                _,
-                _,
-                _,
-                DstOutRow<Outs<WeightElem, K>, Lane, DstElem>,
-                DstTrfRow<Outs<WeightElem, K>, Lane, DstElem>,
-                Lane,
-                _,
-                _,
-            >(device, staged.view(), out.view_mut());
-            // SAFETY: `DstCluster::SIZE == Cluster::SIZE`; preserves physical cluster placement.
-            return unsafe { out.reshape::<Chips, DstCluster, DstSlice, DstElem>() };
-        }
-
-        let contracted = contract_bf16(&mut device.main, act, weight);
-        if const { layout::out_major::<Lane, DstElem>() } {
+            >(device, (staged.view(), out.view_mut()));
+        } else if const { ActDst::<{ DstPart::Rows }, Outs<WeightElem, K>, Lane, DstElem>::out_major() }
+        {
             type Kept<O, L, D> = m![{ DstOutCol<O, L, D> }, { DstTrfCol<O, L, D> }];
             if const { same_mapping::<Slice, DstSlice>() } {
-                store(contracted, out.view_mut());
+                sums.trim_as::<DstD, Lane>().commit_view(out.view_mut());
             } else {
-                store(
-                    sum_slices::<_, _, _, DstSlice, _, Kept<Outs<WeightElem, K>, Lane, DstElem>, _>(
-                        contracted,
-                    ),
-                    out.view_mut(),
-                );
+                sums.vector_init()
+                    .vector_inter_slice_reduce::<DstSlice, Kept<Outs<WeightElem, K>, Lane, DstElem>>(InterSliceReduceOpF32::Add)
+                    .vector_final()
+                    .trim_as::<DstD, Lane>()
+                    .commit_view(out.view_mut());
             }
-        } else if const { same_mapping::<Slice, DstSlice>() } {
-            store_turned::<
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                DstOutRow<Outs<WeightElem, K>, Lane, DstElem>,
-                DstTrfRow<Outs<WeightElem, K>, Lane, DstElem>,
-                _,
-            >(contracted, out.view_mut());
         } else {
-            store_turned::<
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                DstOutRow<Outs<WeightElem, K>, Lane, DstElem>,
-                DstTrfRow<Outs<WeightElem, K>, Lane, DstElem>,
-                _,
-            >(
-                sum_slices::<_, _, _, DstSlice, _, RowPair<Outs<WeightElem, K>, Lane, DstElem>, _>(
-                    contracted,
-                ),
-                out.view_mut(),
-            );
+            type Time<D, O, L, E> = m![{ DstOutRow<O, L, E> } / ({ <D as CommitScalar>::Word }), { DstTrfRow<O, L, E> }, { L }];
+            type Kept<D, O, L, E> = m![{ DstOutRow<O, L, E> } % ({ <D as CommitScalar>::Word })];
+            if const { same_mapping::<Slice, DstSlice>() } {
+                sums.turn_as::<DstD, Time<DstD, Outs<WeightElem, K>, Lane, DstElem>, Kept<DstD, Outs<WeightElem, K>, Lane, DstElem>>()
+                    .commit_view(out.view_mut());
+            } else {
+                sums.vector_init()
+                    .vector_inter_slice_reduce::<DstSlice, RowPair<Outs<WeightElem, K>, Lane, DstElem>>(InterSliceReduceOpF32::Add)
+                    .vector_final()
+                    .turn_as::<DstD, Time<DstD, Outs<WeightElem, K>, Lane, DstElem>, Kept<DstD, Outs<WeightElem, K>, Lane, DstElem>>()
+                    .commit_view(out.view_mut());
+            }
         }
         // SAFETY: `DstCluster::SIZE == Cluster::SIZE`; preserves physical cluster placement.
         unsafe { out.reshape::<Chips, DstCluster, DstSlice, DstElem>() }
@@ -216,7 +189,7 @@ where
         type Steps<R, KBlk, QSub, Head> = m![{ Stream<R, KBlk, QSub, Head> }, KBlk % 16 / 8];
         type Sums<R, KBlk, QSub> = m![R / 2, KBlk / 16, { QSub }, KBlk % 16 / 8];
         const {
-            groups::<QSl, QSub, KSl, R, KBlk>();
+            Self::check_groups::<QSl, QSub, KSl, R, KBlk>();
             assert!(
                 Head::SIZE >= 16 && Head::SIZE.is_multiple_of(16),
                 "Switch BF16 Contract requires Head divisible by 16"
@@ -289,7 +262,7 @@ where
         type Steps<R, QSub, KBlk, Ch> = m![{ Fetch<R, QSub, KBlk> }, Ch / 8];
         type Sums<R, QSub, Ch> = m![R / 2, { QSub }, Ch / 8];
         const {
-            groups::<QSl, QSub, KSl, R, KBlk>();
+            Self::check_groups::<QSl, QSub, KSl, R, KBlk>();
             assert!(
                 Channel::SIZE >= 8 && Channel::SIZE.is_multiple_of(8),
                 "Packeted Weight-in-TRF Contract requires Channel divisible by 8"
@@ -318,49 +291,19 @@ where
     }
 }
 
-/// Query and key groups that split a cluster, two rows and sixteen keys a packet.
-const fn groups<QSl: M, QSub: M, KSl: M, R: AxisName, KBlk: AxisName>() {
-    assert!(
-        QSl::SIZE * QSub::SIZE == SLICES && QSub::SIZE == KSl::SIZE,
-        "a BF16 attention Contract requires matching 256-slice query/key groups"
-    );
-    assert!(
-        R::SIZE >= 2
-            && R::SIZE.is_multiple_of(2)
-            && KBlk::SIZE >= 16
-            && KBlk::SIZE.is_multiple_of(16),
-        "a BF16 attention Contract requires even per-slice rows and KBlk divisible by 16"
-    );
-}
-
-fn contract_bf16<'l, X, C, S, Lane, R, K, W>(
-    main: &'l mut TuContext<{ Tu::Main }>,
-    act: &'l TrfTensor<bf16, X, C, S, Lane, Pair<R, K>>,
-    weight: &'l DmTensor<bf16, X, C, S, W>,
-) -> ContractTensor<'l, { Tu::Main }, f32, X, C, S, m![{ Outs<W, K> }, { R }], Lane>
-where
-    X: M,
-    C: M,
-    S: M,
-    Lane: M,
-    R: M,
-    K: M + 'static,
-    W: M,
-{
-    main.begin(weight.view())
-        .fetch::<m![{ Outs<W, K> }, { K } / 16], m![{ K } % 16]>()
-        .collect::<m![{ Outs<W, K> }, { K } / 16], m![{ K } % 16]>()
-        .contract_outer::<m![{ Outs<W, K> }, { K } / 32, { R }], m![{ K } % 32], _, _, _>(act)
-        .contract_packet::<m![1]>()
-        .contract_time::<m![{ Outs<W, K> }, { R }]>()
-        .contract_lane::<m![{ Outs<W, K> }, { R }], Lane>(LaneMode::Interleaved)
-}
-
-/// The sums of the slices that `To` does not tell apart, in `Rows` packets.
-fn sum_slices<X: M, C: M, S: M, To: M, Time: M, Rows: M, Lane: M>(
-    sums: ContractTensor<'_, { Tu::Main }, f32, X, C, S, Time, Lane>,
-) -> VectorFinalTensor<'_, { Tu::Main }, f32, X, C, To, Rows, Lane> {
-    sums.vector_init()
-        .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
-        .vector_final()
+impl<Dst, const BY: Transport> Contract<Dst, BY> {
+    /// Query and key groups that split a cluster, two rows and sixteen keys a packet.
+    const fn check_groups<QSl: M, QSub: M, KSl: M, R: AxisName, KBlk: AxisName>() {
+        assert!(
+            QSl::SIZE * QSub::SIZE == SLICES && QSub::SIZE == KSl::SIZE,
+            "a BF16 attention Contract requires matching 256-slice query/key groups"
+        );
+        assert!(
+            R::SIZE >= 2
+                && R::SIZE.is_multiple_of(2)
+                && KBlk::SIZE >= 16
+                && KBlk::SIZE.is_multiple_of(16),
+            "a BF16 attention Contract requires even per-slice rows and KBlk divisible by 16"
+        );
+    }
 }

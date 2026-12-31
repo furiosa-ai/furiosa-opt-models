@@ -4,9 +4,9 @@
 use furiosa_opt_std::prelude::*;
 
 use super::Contract;
-use super::packets::{Epilogue, Nest, Summed};
+use super::packets::Nest;
 use crate::primitives::Command;
-use crate::primitives::hardware::engine::Transport;
+use crate::primitives::hardware::engine::{Prefix, Transport};
 use crate::primitives::hardware::ve::{Interleaved, Lays, Order, Packets, Sink};
 
 /// The streamed operand, the registers, and where the sums go: `()` for a tensor of their own.
@@ -55,7 +55,7 @@ impl<
             Packets<Added, AddedPacket>,
             Packets<Sum, SumPacket, Kept, Wide, Fetch>,
         >,
-        Epilogue<F, Depth>,
+        (F, LaneMode, Option<Prefix<Depth>>),
     >
 where
     In: MaterializableScalar,
@@ -79,7 +79,7 @@ where
     SumPacket: M,
     Kept: Lays<Out, SumPacket>,
     F: for<'l> Fn(
-        Summed<'l, X, C, S, Sum, SumPacket>,
+        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sum, SumPacket>,
     ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
     Depth: M,
     P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
@@ -151,7 +151,7 @@ impl<
             Packets<Added, AddedPacket>,
             Packets<Sum, SumPacket, Kept, Wide, Fetch>,
         >,
-        Epilogue<F, Depth>,
+        (F, LaneMode, Option<Prefix<Depth>>),
     >
 where
     In: MaterializableScalar,
@@ -175,7 +175,7 @@ where
     SumPacket: M,
     Kept: Lays<Out, SumPacket>,
     F: for<'l> Fn(
-        Summed<'l, X, C, S, Sum, SumPacket>,
+        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sum, SumPacket>,
     ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
     Depth: M,
     P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
@@ -251,7 +251,7 @@ impl<
             Packets<Added, AddedPacket>,
             Packets<Sum, SumPacket, Kept, Wide, Fetch>,
         >,
-        Epilogue<F, Depth>,
+        (F, LaneMode, Option<Prefix<Depth>>),
     >
 where
     In: MaterializableScalar,
@@ -275,7 +275,7 @@ where
     SumPacket: M,
     Kept: Lays<Out, SumPacket>,
     F: for<'l> Fn(
-        Summed<'l, X, C, S, Sum, SumPacket>,
+        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sum, SumPacket>,
     ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
     Depth: M,
     P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,

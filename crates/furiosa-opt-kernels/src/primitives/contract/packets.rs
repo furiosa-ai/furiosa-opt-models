@@ -19,19 +19,6 @@ use crate::primitives::hardware::ve::{self, Lays, Packets, Sink};
 /// `Contract::<Dst, { Transport::Direct(Tu::Main) }, Nest<..>>::then(LaneMode::Interleaved, |x| x.scale(0.5))`
 pub struct Nest<Stream, Steps, Added, Sums>(PhantomData<fn() -> (Stream, Steps, Added, Sums)>);
 
-/// How the sums of a [`Nest`] leave: the place of the lanes, and what `F` makes of the sums. Of the
-/// steps along `Depth`, all are added or the first, a number known at run time.
-#[derive(Clone, Copy, Debug)]
-pub struct Epilogue<F, Depth = m![1]> {
-    f: F,
-    lanes: LaneMode,
-    steps: Option<Prefix<Depth>>,
-}
-
-/// The sums as they leave the lanes.
-pub(super) type Summed<'l, X, C, S, Time, Packet> =
-    ContractTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>;
-
 impl<Dst, const BY: Transport, Stream, Steps, Added, Time: M, Packet: M, Kept, Wide, Fetch>
     Contract<Dst, BY, Nest<Stream, Steps, Added, Packets<Time, Packet, Kept, Wide, Fetch>>>
 {
@@ -42,18 +29,15 @@ impl<Dst, const BY: Transport, Stream, Steps, Added, Time: M, Packet: M, Kept, W
         Dst,
         BY,
         Nest<Stream, Steps, Added, Packets<Time, Packet, Kept, Wide, Fetch>>,
-        Epilogue<
-            impl for<'l> Fn(Summed<'l, X, C, S, Time, Packet>) -> Summed<'l, X, C, S, Time, Packet>,
-        >,
+        (
+            impl for<'l> Fn(
+                ContractTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
+            ) -> ContractTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
+            LaneMode,
+            Option<Prefix<m![1]>>,
+        ),
     > {
-        Contract(
-            Epilogue {
-                f: ending(|sums| sums),
-                lanes,
-                steps: None,
-            },
-            PhantomData,
-        )
+        Contract((ending(|sums| sums), lanes, None), PhantomData)
     }
 
     /// `f` of the sums, which may combine them over an axis or over slices first.
@@ -75,12 +59,14 @@ impl<Dst, const BY: Transport, Stream, Steps, Added, Time: M, Packet: M, Kept, W
         Dst,
         BY,
         Nest<Stream, Steps, Added, Packets<Time, Packet, Kept, Wide, Fetch>>,
-        Epilogue<
+        (
             impl for<'l> Fn(
-                Summed<'l, X, C, S, Time, Packet>,
+                ContractTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
             )
                 -> VectorFinalTensor<'l, { Tu::Main }, D, X, C, To, Rows, Packet>,
-        >,
+            LaneMode,
+            Option<Prefix<m![1]>>,
+        ),
     >
     where
         F: for<'l> Fn(
@@ -103,22 +89,26 @@ impl<Dst, const BY: Transport, Stream, Steps, Added, Time: M, Packet: M, Kept, W
         Stashed: StashState,
     {
         Contract(
-            Epilogue {
-                f: ending(move |sums| f(sums.vector_init()).vector_final()),
+            (
+                ending(move |sums| f(sums.vector_init()).vector_final()),
                 lanes,
-                steps: None,
-            },
+                None,
+            ),
             PhantomData,
         )
     }
 }
 
-impl<Dst, const BY: Transport, Nest, F> Contract<Dst, BY, Nest, Epilogue<F>> {
+impl<Dst, const BY: Transport, Nest, F, All>
+    Contract<Dst, BY, Nest, (F, LaneMode, Option<Prefix<All>>)>
+{
     /// Adds the products of the first `steps` alone.
-    pub fn first<Depth>(self, steps: Prefix<Depth>) -> Contract<Dst, BY, Nest, Epilogue<F, Depth>> {
-        let Epilogue { f, lanes, .. } = self.0;
-        let steps = Some(steps);
-        Contract(Epilogue { f, lanes, steps }, PhantomData)
+    pub fn first<Depth>(
+        self,
+        steps: Prefix<Depth>,
+    ) -> Contract<Dst, BY, Nest, (F, LaneMode, Option<Prefix<Depth>>)> {
+        let (f, lanes, _) = self.0;
+        Contract((f, lanes, Some(steps)), PhantomData)
     }
 }
 
@@ -147,7 +137,7 @@ impl<
             Packets<Added, AddedPacket>,
             Packets<Sum, SumPacket, Kept, Wide, Fetch>,
         >,
-        Epilogue<F, Depth>,
+        (F, LaneMode, Option<Prefix<Depth>>),
     >
 {
     /// The products of `stream` and the registers `held`, added and laid in `sink`.
@@ -190,12 +180,12 @@ impl<
         Rows: M,
         Kept: Lays<Out, SumPacket>,
         F: for<'l> Fn(
-            Summed<'l, X, C, S, Sum, SumPacket>,
+            ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sum, SumPacket>,
         )
             -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
         K: Sink<Out, X, C, To, Elem>,
     {
-        let Epilogue { f, lanes, steps } = self.0;
+        let (f, lanes, steps) = self.0;
         let packets = stream
             .contract_outer::<Step, StepPacket, _, _, _>(held)
             .contract_packet::<AddedPacket>();
@@ -225,7 +215,7 @@ const fn ending<
 ) -> F
 where
     F: for<'l> Fn(
-        Summed<'l, X, C, S, Time, Packet>,
+        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
     ) -> TuTensor<'l, { Tu::Main }, P, D, X, C, To, Rows, Packet>,
 {
     f
