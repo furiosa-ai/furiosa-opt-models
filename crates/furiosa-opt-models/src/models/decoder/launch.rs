@@ -209,6 +209,7 @@ where
     let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
     let place = submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?;
     kept::<T, Row, Selected>(device, place, call.metadata.layout().kept)
+        .map_err(|error| Error::AfterAccept(Box::new(error)))
 }
 
 /// Launches a call whose rows may run with adapters, each layer's projections passed their terms
@@ -262,6 +263,7 @@ where
         }
     };
     kept::<T, Row, Selected>(device, place, call.metadata.layout().kept)
+        .map_err(|error| Error::AfterAccept(Box::new(error)))
 }
 
 /// The outputs of the `count` rows a call returns, which lead `place`.

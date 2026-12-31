@@ -108,7 +108,8 @@ impl<const K: Kind> Model<K, device::Dram> {
 
     /// Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
     /// on the caches it was packed on. It returns what the root's [`Kind`] names of the kept rows
-    /// once the device accepted the launch, and waits for no transfer.
+    /// once the device accepted the launch, and waits for no transfer. An output-handling error
+    /// after acceptance is returned as [`Error::AfterAccept`].
     pub fn forward(
         &self,
         device: &mut Device,

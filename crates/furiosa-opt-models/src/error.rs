@@ -25,6 +25,8 @@ pub enum Error {
     },
     /// The device refused or failed an allocation, a transfer or a launch.
     Device(furiosa_opt_std::Error),
+    /// A decoder launch was accepted before host-side output handling failed.
+    AfterAccept(Box<Error>),
     /// The caller passed an invalid shape, index, range, or option.
     InvalidInput(String),
     /// Host memory ran out, or a request exceeds its allocation budget.
@@ -108,6 +110,10 @@ impl fmt::Display for Error {
                 write!(formatter, "{name}: unsupported, {reason}")
             }
             Self::Device(source) => write!(formatter, "device: {source}"),
+            Self::AfterAccept(source) => write!(
+                formatter,
+                "decoder launch accepted before output handling failed: {source}"
+            ),
             Self::InvalidInput(reason) | Self::OutOfMemory(reason) | Self::Internal(reason) => {
                 formatter.write_str(reason)
             }
@@ -120,6 +126,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Device(source) => Some(source),
+            Self::AfterAccept(source) => Some(source),
             Self::Io(source) => Some(source),
             Self::Missing(_)
             | Self::Unexpected(_)
