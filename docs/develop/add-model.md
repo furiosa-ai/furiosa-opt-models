@@ -9,7 +9,7 @@ A new size of a served model reuses its kernels if they compile at its dimension
 
 | Step | Where |
 |---|---|
-| [Add missing leaf ops](#add-missing-leaf-ops), if any | `furiosa-opt-kernels/src/kernels/` |
+| [Add missing leaf ops](#add-missing-leaf-ops), if any | `furiosa-opt-kernels/src/functional/` |
 | [Define the composition](#define-the-composition) | `furiosa-opt-kernels/src/models/<model_kind>/<model_type>` |
 | [Check its config](#check-its-config) | [`furiosa-opt-models/src/checkpoint/config/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/mod.rs), in `common`, `decoder`, `encoder` or `diffusion` |
 | [Load its weights](#load-its-weights) | [`furiosa-opt-models/src/checkpoint/load/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/mod.rs) |
@@ -21,21 +21,20 @@ A new size of a served model reuses its kernels if they compile at its dimension
 
 ## Add missing leaf ops
 
-Skip this step when every operation the model needs already has a kernel in `crates/furiosa-opt-kernels/src/kernels/`.
+Skip this step when every operation the model needs already has a kernel in `crates/furiosa-opt-kernels/src/functional/`.
 Otherwise, write each missing operation as a leaf over the primitives of `primitives/`, following [Writing a kernel](kernel.md), before the composition uses it.
 A leaf that lacks a kernel still lets the model compile and load, but its first launch fails, so add the leaf before the first run.
 
 ## Define the composition
 
-`furiosa-opt-kernels` has six layers in strict dependency order, `tensor` < `primitives` < `kernels` < `functional` < `modules` < `models`, and each new item belongs to exactly one:
+`furiosa-opt-kernels` has five layers in strict dependency order, `tensor` < `primitives` < `functional` < `modules` < `models`, and each new item belongs to exactly one:
 
 | Layer | Holds |
 |---|---|
 | `tensor` | Data types that operations share: parameters, quantized forms, memories, live rows, caches |
 | `primitives` | The seven atomic operations (`contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`), with `Fill`, `upload` and `Sink`; the only code that runs a pass of a Tensor Unit |
-| `kernels` | Tiled device programs over the primitives, with no raw device unit |
-| `functional` | The `torch.nn.functional` names of `kernels`: re-exports only, with no register, transport or `unsafe` |
-| `modules` | `torch.nn.Module` mirrors that several models compose: no `crate::kernels` in shipped code, no model constants |
+| `functional` | The 32 canonical operations, grouped under the twelve `torch.nn.functional` modules, with no register, transport or `unsafe` |
+| `modules` | `torch.nn.Module` mirrors that several models compose: weight-owning blocks, with no register and no free function in shipped code, and no model constants |
 | `models` | Sized models |
 
 ### Where the file goes
@@ -151,7 +150,7 @@ A checkpoint tensor that no field reads fails the load unless an `ignore` prefix
 
 ## Register it
 
-Add one `Candidate` for each size and weight format to the table of its kind: `DECODERS`, `VISION_ENCODERS`, `AUDIO_ENCODERS` or `DIFFUSIONS`.
+Add one `registry::Entry` for each size and weight format to the table of its kind: `DECODERS`, `VISION_ENCODERS`, `AUDIO_ENCODERS` or `DIFFUSIONS`.
 This is where a size gets its name:
 
 | Field | States |
@@ -160,16 +159,16 @@ This is where a size gets its name:
 | `size` | The size as the hub spells it, such as `8B` |
 | `chips` | The chips the model compiles for, read from its topology |
 | `scope` | The prefix the checkpoint stores the model's tensors under, empty when there is none |
-| `check` | The function that refuses a checkpoint or option this candidate does not serve |
+| `check` | The function that refuses a checkpoint or option this entry does not serve |
 | `calls` | How its model is opened, packed and launched |
 
-Exactly one candidate must accept a checkpoint: `check` reads the config and tensor names, and two candidates that both accept one are an error.
+Exactly one entry must accept a checkpoint: `check` reads the config and tensor names, and two candidates that both accept one are an error.
 [`registry/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/decoder.rs) has a constructor for each way a decoder is launched (`adapted`, `plain` and `launched`), so a row names only the model type, its architecture, its size and its check.
 
 The registry alone chooses how a model runs: `Sequential<M>` walks its tree, or `Scheduled<M>` runs its `schedule.rs` ([Execution order](compose.md#execution-order)).
 
 The model's type ends here.
-[`registry::erased`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/erased.rs) pairs its parameters with the function that runs its calls as a `Model`, and a root holds that behind the `Erased` trait.
+[`registry`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) pairs its parameters with the function that runs its calls as a `Model`, and a root holds that as a `registry::Entry`.
 Roots and the Python binding therefore need no change for a new model.
 
 ## Pack its calls

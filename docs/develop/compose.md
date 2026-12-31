@@ -41,19 +41,18 @@ The shape of the API follows from four choices.
 | Kind | Location | Examples |
 |---|---|---|
 | Primitive | [`primitives/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/primitives/mod.rs) | `contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`, with `Fill`, `upload` and `Sink` |
-| Leaf operation | [`kernels/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/kernels/mod.rs) | `Add`, `RmsNorm`, `Linear` |
-| Function | [`functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) | `gelu_tanh`, `clamp`, `topk` |
+| Function | [`functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) | `gelu_tanh`, `clamp`, `topk`, `add` |
 | Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Backbone`, `HybridLayers` |
 | Model definition | `models/<kind>/<model_type>/` | `mistral::MistralForCausalLM`, `qwen3::CatalogBody` |
 | Schedule | `models/<kind>/<model_type>/schedule.rs` | `Scheduled<M>` |
 
-The layers depend in the order `tensor` < `primitives` < `kernels` < `functional` < `modules` < `models`: each names only the ones before it.
+The layers depend in the order `tensor` < `primitives` < `functional` < `modules` < `models`: each names only the ones before it.
 `tensor/` sits under all of them and holds only the data types they share.
 
 - Only primitives run a pass of a Tensor Unit: a primitive is one transfer, contraction or vector-engine pass, or a loop of them, and knows no model function.
-- A leaf operation is a `pub fn` that composes primitives into one mathematical function. It holds no state and no weight, and names no raw device unit.
-- A function is a leaf operation re-exported under `functional` under its `torch.nn.functional` name, for the callers that hold tensors alone. The groups follow `torch.nn.functional`: activation, attention, collective, convolution, elementwise, embedding, linear, normalization, quantization, rotary, routing and shape. A leaf with a register of the Tensor Unit in its signature stays in `kernels`, for the leaves and the schedules that fill the register.
-- A module is a `torch.nn.Module` mirror: it owns its weights and implements `Module<Args>` over only the operands it uses. Its shipped code names no `crate::kernels`, and inline tests may; it reaches the operations through `functional`, and `tests/architecture.rs` checks it.
+- A canonical operation is a `pub fn` that composes primitives into one mathematical function, with the signature `op(device, args)`. It holds no state and no weight, and names no raw device unit.
+- A function is a canonical operation under its `torch.nn.functional` name, for the callers that hold tensors alone. The groups follow `torch.nn.functional`: activation, attention, collective, convolution, elementwise, embedding, linear, normalization, quantization, rotary, routing and shape. An operation on a Tensor Unit other than `Main` takes that unit as `On<UNIT, A>`.
+- A module is a `torch.nn.Module` mirror: it owns its weights and implements `Module<Args>` over only the operands it uses. Its shipped code names no register and no free function; it reaches the operations through `functional`, and `tests/architecture.rs` checks it.
 - Modules hold no model constants; they take their children as type parameters. An array `[L; N]` stacks one kind of layer, and runs as a device loop with one copy of its code; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon. It says what is computed, and never names how it runs.
 - A schedule runs a whole model as one flat program ([Execution order](#execution-order)). It names only the model beside it.
@@ -85,7 +84,7 @@ Nothing dispatches at run time.
 These choices are types or values:
 
 - **Weight form:** a weight stored quantized is a [`Scaled`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quantization.rs), whose `Quantization` parameter says how its codes are restored to values, such as `Fp8Channel`, or `Nvfp4` with its scale applied `Early` or `Late`.
-- **Strategy:** a value defined beside its operation (such as a contraction's tiling in [`kernels/linear/tiling.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/kernels/linear/tiling.rs), or the [`Strategy`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/kernels/attention/strategy.rs) that attention takes as a parameter).
+- **Strategy:** a value defined beside its operation (such as a contraction's tiling in [`functional/linear/tiling.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/linear/tiling.rs), or the [`Strategy`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/attention/strategy.rs) that attention takes as a parameter).
 - **Cache:** `Scatter` has an impl for each cache it writes into, such as a layer's paged blocks.
 - **Placement:** a tensor's `Chip` mapping says which chips hold it. `ChipMap<N>` gives each of `N` chips a part or a copy of its own, and `AllReduce<N>` and `AllGather<N>` join them.
 - **Rows:** a launch compiles for an envelope of `R` rows, and [`Live<X, R>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) carries the rows a call fills. Leaves bound their loops by these live rows, so one envelope serves any row count up to `R`.
@@ -141,16 +140,16 @@ Each launch compiles the entry for its module and argument types, so a model add
 ## Weights and loading
 
 A model's weights are the leaves of its tree.
-`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) in two steps. The crate-internal `Load` parses a checkpoint into `T<Stored>`, or an update into `T<Delta>`, and `checkpoint::tree` moves trees between memories: `stage`, `load`, `upload`, `download`, `borrow`, `replace` and `overwrite`.
-A tree in `Stored`, `Staged` or `Dram` is what a model root in `host::Storage`, `host::Dram` or `device::Dram` holds.
+`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) in two steps. The crate-internal `Load` trait parses a checkpoint into a `host::Storage` tree, and `checkpoint::tree` moves trees between the three memories: `host::Storage`, `host::Dram` and `device::Dram`.
+A partial update is a `host::Storage` tree whose unchanged leaves are absent.
 
 - **The model and its weights are one type.** A tree is generic over its memory `X: Memory` ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/memory.rs)): `T<Dram>` owns its leaves in HBM, and a call borrows it as `T<&Dram>`, which kernels run on.
 - **A stack of equal layers is one tree.** In `(Depth<N>, X)` each leaf holds its `N` layers in one tensor with `Depth<N>` outermost, and `Depth::layer` takes one of them, so a device loop indexes layers without a second tree type.
-- **Direct loads keep nothing on host.** `Stored -> Dram` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
+- **Direct loads keep nothing on host.** `host::Storage -> device::Dram` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
 - **A load names each field.** `Loader::rename` lists the children whose checkpoint names differ from their fields, such as `("query", "q_proj")` ([`attention.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/modules/attention.rs)), so kernels hold no checkpoint name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/quantization/mod.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
 - **Tying is decided by type.** A size's type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
-- **Overwrites write in place; replacements share unchanged leaves.** [`tree::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/tree/motion.rs) parses a partial delta into `T<Delta>` and writes present leaves in place, while `tree::replace` builds a new tree that aliases untouched leaves zero-copy.
+- **Overwrites write in place; replacements share unchanged leaves.** [`tree::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/tree/motion.rs) takes a partial `host::Storage` tree and writes present leaves in place, while `tree::replace` builds a new tree that aliases untouched leaves zero-copy.
 
 ## Execution order
 
@@ -186,7 +185,7 @@ Which form runs a checkpoint is decided once, in `registry/`, and nowhere else.
 ## The model registry
 
 [The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) holds one table for each kind of model: `DECODERS`, `VISION_ENCODERS`, `AUDIO_ENCODERS` and `DIFFUSIONS`.
-A `Candidate` implements one upstream architecture at one size. The one whose `check` accepts the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
+A `registry::Entry` implements one upstream architecture at one size. The one whose `check` accepts the checkpoint loads, chosen by `registry::select`; choosing it reads the config and the tensor names, never a weight.
 An architecture the table does not list fails as `Unsupported`.
 The registry dispatches nothing after that choice; what a model computes stays in its family's code.
 

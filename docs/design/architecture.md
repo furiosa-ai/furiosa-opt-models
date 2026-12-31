@@ -20,7 +20,7 @@ An arrow points from a package to the one that depends on it.
 
 | Package | Owns | Public surface |
 | --- | --- | --- |
-| `furiosa-opt-kernels` | Device computation: operations, modules, sized model trees, execution order | `Module<Args>`, model types |
+| `furiosa-opt-kernels` | Device computation: primitives, functions, modules, sized model trees, execution order | `Module<Args>`, model types |
 | `furiosa-opt-models` | Checkpoint loading, config validation, the registry, memory transitions, KV cache storage, launches | `Checkpoint`, model roots, `Tensor`, `Metadata`, `Cache`, `Adapter` |
 | `furiosa-opt-python` | The Python binding of `furiosa-opt-models`, one to one, as the `furiosa_opt_models` wheel | The same names in Python |
 | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | Each framework's plugin interfaces |
@@ -130,13 +130,12 @@ A multi-component root also exposes views of its parts, such as the `Vae` of a `
 
 Pure device computation, with no checkpoint, host staging, serving or Python dependency.
 
-- **Six layers make up the crate, in strict dependency order: `tensor` < `primitives` < `kernels` < `functional` < `modules` < `models`.** A layer names only the layers before it, and [`tests/architecture.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/tests/architecture.rs) enforces the order.
+- **Five layers make up the crate, in strict dependency order: `tensor` < `primitives` < `functional` < `modules` < `models`.** A layer names only the layers before it, and [`tests/architecture.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/tests/architecture.rs) enforces the order.
   - `tensor` holds the data types (parameters, quantized forms, memories, live rows, caches) and runs nothing.
   - `primitives` holds the seven atomic operations (`contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`), with `Fill`, `upload` and `Sink`. They are the only code that runs a pass of a Tensor Unit.
-  - `kernels` holds the tiled device programs over the primitives, with no raw device unit.
-  - `functional` re-exports those kernels under their `torch.nn.functional` names, with no register, transport or `unsafe`.
-  - `modules` mirrors `torch.nn.Module`, and its shipped code names no `crate::kernels` (inline tests may).
-  - `models` holds the sized models: one `<model_kind>/<model_type>/` each, with its `mod.rs` and `schedule.rs`.
+  - `functional` holds the 32 canonical operations, grouped into the twelve `torch.nn.functional` modules, with no register, transport or `unsafe`.
+  - `modules` mirrors `torch.nn.Module`: each owns its weights, and its shipped code names no register or free function.
+  - `models` holds the sized models: `<model_kind>/<model_type>/` with its `mod.rs` and `schedule.rs`, or `<model_type>.rs` for a sequential-only model, and the shared decoder forms.
 - **`Module<Args>` is the only public device trait.** Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chips and PEs it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **Execution order is apart from the model tree.** A model runs as a `Sequential` walk of its tree or as a `Scheduled` flat program from its own `schedule.rs`, and `registry/` picks the form ([Execution order](../develop/compose.md#execution-order)).
 
@@ -162,7 +161,7 @@ Both are crate-internal ([`checkpoint/mod.rs`](https://github.com/furiosa-ai/fur
 ### Registry and sizing
 
 - **One source of truth.** Decoders, vision encoders, audio encoders and diffusion pipelines have one table each of their implementations, by upstream architecture and size; an architecture no table lists is refused ([The model registry](../develop/compose.md#the-model-registry)).
-- **Types end at the registry.** A decoder or encoder root holds its model as a `registry::erased::Erased`, which names only what a call takes and returns, so no root is generic over a model's dimensions.
+- **Types end at the registry.** A decoder or encoder root holds its model as a `registry::Entry`, which names only what a call takes and returns, so no root is generic over a model's dimensions. `registry::select` alone chooses between `Sequential<M>` and `Scheduled<M>`.
 - **Sizing comes before weights.** A root's `spec` fixes the chip count and a `cache::Spec` for each cache while HBM is still empty.
   A spec gives the entries that fit a memory budget (`fit`) and the most a cache can address (`capacity`), so a caller can allocate its caches first.
 
@@ -171,8 +170,8 @@ Both are crate-internal ([`checkpoint/mod.rs`](https://github.com/furiosa-ai/fur
 - **Decoder:** `CausalLM`, `Decoder` and `Classifier` take an `Input` of token IDs, or of embeddings in place of some, and the call's [metadata](#metadata). Each `Sequence` of the metadata names its cached positions, a `cache::Table` for each cache, the rows to keep and its `Adapter`.
 - **Cache:** one `Cache` stores the layers of one `cache::Spec`, either paged blocks of keys and values or recurrent states, back to back in one HBM allocation. A hybrid model lists several specs, and a call takes one cache for each.
   A cache allocates its layers or shares tensors the framework owns (`from_layers`), and exposes them for offload and RDMA.
-- **Decoder launches:** the three launch forms of a decoder, `dense`, `windowed` and `chunked`, implement one `Launches` trait.
-- **Shared parameters:** decoder, encoder and diffusion models hold their weights in one `Parameters<W>` type.
+- **Decoder launches:** the three forms of a decoder, `dense`, `windowed` and `chunked`, sit behind `Model::metadata` and `Model::forward`. A call that needs several launches partitions its steps there, and an empty output retires without a launch.
+- **Shared parameters:** decoder, encoder and diffusion models hold their weights in one `Parameters<X>` type, operated on through `parameters::Ops`.
 - **Encoder:** `Vision` and `Audio` turn `Image` and `Clip` inputs into rows of the language model's width.
 - **Diffusion:** a `Diffusion` holds several components that share its memory. `Text` encodes token IDs, a `Denoiser` maps a `Step` (`time` and `Latent`) to an `Output` and exposes its `embed`, `blocks` and `head` stages, and a `Vae` decodes latents.
 - **Asynchronous execution:** buffer dependencies order launches on the device, so a call takes the output of the one before without a host stall. A `Tensor` copy between a host and a device is `Prepared` work, as [metadata](#metadata) is.
@@ -227,12 +226,12 @@ Compositions exist across model types, and a model runs once every part below ho
 
 | Part | Holds | Blocks when |
 | --- | --- | --- |
-| `kernels/`, `functional/` of `furiosa-opt-kernels` | One kernel per operation, and the function that names it | A leaf operation has no kernel |
+| `primitives/`, `functional/` of `furiosa-opt-kernels` | One canonical operation per name, over the primitives | A leaf operation has no implementation |
 | `modules/`, `models/` of `furiosa-opt-kernels` | Compositions, sized instances | No sized instance |
 | `checkpoint/` of `furiosa-opt-models` | The config checks and the load of each weight tree | The checkpoint is refused |
-| `registry/` of `furiosa-opt-models` | A `Candidate` for each `architecture` and size | The `architecture` is refused |
+| `registry/` of `furiosa-opt-models` | A `registry::Entry` for each `architecture` and size | The `architecture` is refused |
 
-An operation without a kernel is a typed contract whose `forward` is `todo!()`.
+An operation without an implementation is a typed contract whose `forward` is `todo!()`.
 A model that uses it still compiles and loads, and its first launch fails with that operation's device panic.
 
 [Models](../models/index.md) names the checkpoints that run.
