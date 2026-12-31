@@ -42,18 +42,18 @@ pub(super) fn prime(device: &Device) -> Result<(), Error> {
 }
 
 /// Bytes a chip gives up for the longest prompt, counting the encoder rows it reads.
-pub(super) fn workspace_bytes(device: &Device, weights: &Denoiser<Dram>) -> usize {
+pub(super) fn workspace_bytes(device: &Device, parameters: &Denoiser<Dram>) -> usize {
     let rows = [EncodedRow::size(); DEFAULT_MAX_TEXT + 1];
     let metadata = [Offsets::size(), Visible::size(), Index::<Chips>::size()];
     // The projection and every refiner layer write a tensor each, as does the final norm.
-    let hidden = vec![Hidden::size(); weights.token_refiner.blocks.len() + 2];
+    let hidden = vec![Hidden::size(); parameters.token_refiner.blocks.len() + 2];
     occupied(device, rows.into_iter().chain(metadata).chain(hidden))
 }
 
 /// Launches the projection, the refiner layers and the final normalization in order. Reads the
 /// first output replica, zeroes non-token rows and distributes text to the four parts.
 pub(super) async fn refine(
-    weights: &Denoiser<Dram>,
+    parameters: &Denoiser<Dram>,
     device: &mut Device,
     packing: Packing,
     condition: &Tensor,
@@ -83,14 +83,14 @@ pub(super) async fn refine(
     // changes visibility inside that envelope while the key work extent stays full.
     let bound = KeyCount::upload(device, keys).await?;
     let mut hidden = Hidden::alloc(device)?;
-    let model = borrow::<Projection>(&weights.embeddings.condition_proj);
+    let model = borrow::<Projection>(&parameters.embeddings.condition_proj);
     let mut works = vec![
         launch(forward, (&mut *device, &model, (&rows, &offsets)))
             .output(&mut hidden)
             .submit()
             .accepted()?,
     ];
-    for layer in &weights.token_refiner.blocks {
+    for layer in &parameters.token_refiner.blocks {
         let model = borrow::<Layer>(layer);
         let mut output = Hidden::alloc(device)?;
         let args = (hidden, &visible, &bound);
@@ -102,7 +102,7 @@ pub(super) async fn refine(
         );
         hidden = output;
     }
-    let model = borrow::<Norm>(&weights.token_refiner.final_norm);
+    let model = borrow::<Norm>(&parameters.token_refiner.final_norm);
     let mut refined = Hidden::alloc(device)?;
     works.push(
         launch(forward, (&mut *device, &model, &hidden))

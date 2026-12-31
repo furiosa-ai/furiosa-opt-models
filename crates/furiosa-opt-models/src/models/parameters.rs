@@ -1,7 +1,8 @@
-//! The weights of a root in the memory they lie in, their type erased, and when they take an update.
+//! The parameters of a root in the memory they lie in, their type erased, and when they take an
+//! update.
 
 use crate::checkpoint::{Checkpoint, Load, Loader, Quantization, Transfer, View, tree};
-use crate::tensor::DeviceWeights;
+use crate::tensor::DeviceParameters;
 use crate::{Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::Device;
@@ -12,17 +13,17 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 pub(super) const SHARED: &str =
-    "device weights are shared with another handle; use replace instead";
+    "device parameters are shared with another handle; use replace instead";
 
-/// Weights in the type that one model's [`WeightOps`] name.
+/// The parameters of one model in the type that its [`Ops`] name.
 pub(crate) type Erased = Box<dyn Any + Send + Sync>;
 
-/// `value` as the type its [`WeightOps`] erased.
+/// `value` as the type its [`Ops`] erased.
 pub(crate) fn typed<T: 'static>(value: &dyn Any) -> &T {
-    (value.downcast_ref()).unwrap_or_else(|| unreachable!("a model's weights keep their type"))
+    (value.downcast_ref()).unwrap_or_else(|| unreachable!("a model's parameters keep their type"))
 }
 
-/// What every launch of a model reads alike, placed on a device beside its weights.
+/// What every launch of a model reads alike, placed on a device beside its parameters.
 pub(crate) trait Constants: Sized + Send + Sync + 'static {
     fn place(device: &mut Device) -> Result<Self, Error>;
 }
@@ -33,21 +34,23 @@ impl Constants for () {
     }
 }
 
-/// How the weights of one model move between memories. Each takes what the checkpoint is read by last
-/// but for the device, and names the weights in host memory and on a device by types of its own.
+/// How the parameters of one model move between memories. Each takes what the checkpoint is read by
+/// last but for the device, and names the parameters in host memory and on a device by types of its
+/// own.
 #[derive(Debug)]
-pub(crate) struct WeightOps {
+pub(crate) struct Ops {
     pub(crate) stage: fn(&Checkpoint, &dyn Any) -> Result<Erased, Error>,
     pub(crate) load: fn(&Checkpoint, &dyn Any, &mut Device) -> Result<Erased, Error>,
     pub(crate) upload: fn(&dyn Any, &dyn Any, &mut Device) -> Result<Erased, Error>,
     pub(crate) download: fn(&dyn Any, &mut Device) -> Result<Erased, Error>,
-    /// How the weights take new values of some of their leaves; none for weights that take no update.
+    /// How the parameters take new values of some of their leaves; none for parameters that take no
+    /// update.
     pub(crate) update: Option<(
-        // The leaves of an update, refused before any weight changes unless each is the model's.
+        // The leaves of an update, refused before any parameter changes unless each is the model's.
         fn(View<'_>, &dyn Any) -> Result<Box<dyn Any>, Error>,
-        // Host weights that share every leaf the update lacks.
+        // Host parameters that share every leaf the update lacks.
         fn(&dyn Any, &dyn Any) -> Result<Erased, Error>,
-        // Device weights that alias every leaf the update lacks.
+        // Device parameters that alias every leaf the update lacks.
         fn(&dyn Any, &dyn Any, &mut Device) -> Result<Erased, Error>,
         // Writes the leaves in place; a failure may leave only some of them written.
         fn(&mut dyn Any, &dyn Any, &mut Device) -> Result<(), Error>,
@@ -57,7 +60,7 @@ pub(crate) struct WeightOps {
 /// What a tree is read by: the prefix it is stored under and how its load quantizes it.
 type Opening = (&'static str, Option<Quantization>);
 
-impl WeightOps {
+impl Ops {
     /// Those of the tree `M`, which lies on a device as `(M, Arc<C>)`.
     pub(crate) const fn tree<M, C: Constants>() -> Self
     where
@@ -84,8 +87,8 @@ impl WeightOps {
                 let loaded = tree::upload::<M>(typed(staged), device)?;
                 Ok(Box::new((loaded, Arc::new(constants))))
             },
-            download: |weights, device| {
-                let (loaded, _) = typed::<(M, Arc<C>)>(weights);
+            download: |parameters, device| {
+                let (loaded, _) = typed::<(M, Arc<C>)>(parameters);
                 Ok(Box::new(tree::download::<M>(loaded, device)?))
             },
             update: Some((
@@ -99,14 +102,14 @@ impl WeightOps {
                     let staged = tree::replace_host::<M>(typed(staged), typed(delta))?;
                     Ok(Box::new(staged))
                 },
-                |weights, delta, device| {
-                    let (loaded, constants) = typed::<(M, Arc<C>)>(weights);
+                |parameters, delta, device| {
+                    let (loaded, constants) = typed::<(M, Arc<C>)>(parameters);
                     let loaded = tree::replace::<M>(loaded, typed(delta), device)?;
                     Ok(Box::new((loaded, Arc::clone(constants))))
                 },
-                |weights, delta, device| {
-                    let Some((loaded, _)) = weights.downcast_mut::<(M, Arc<C>)>() else {
-                        unreachable!("a model's weights keep their type")
+                |parameters, delta, device| {
+                    let Some((loaded, _)) = parameters.downcast_mut::<(M, Arc<C>)>() else {
+                        unreachable!("a model's parameters keep their type")
                     };
                     tree::overwrite::<M>(loaded, typed(delta), device)
                 },
@@ -115,12 +118,12 @@ impl WeightOps {
     }
 }
 
-/// The weights of a root in memory `X`.
+/// The parameters of a root in memory `X`.
 pub(crate) struct Parameters<X: Memory = device::Dram> {
-    weights: X::Weights,
+    held: X::Parameters,
     /// What the checkpoint is read by, the same for all of it and for an update.
     opening: Arc<dyn Any + Send + Sync>,
-    ops: &'static WeightOps,
+    ops: &'static Ops,
 }
 
 impl<X: Memory> fmt::Debug for Parameters<X> {
@@ -133,74 +136,74 @@ impl<X: Memory> fmt::Debug for Parameters<X> {
 }
 
 impl<X: Memory> Parameters<X> {
-    /// The parameters whose weights are `weights` in memory `Y`.
-    fn with<Y: Memory>(&self, weights: Y::Weights) -> Parameters<Y> {
+    /// These parameters where memory `Y` holds them as `held`.
+    fn with<Y: Memory>(&self, held: Y::Parameters) -> Parameters<Y> {
         Parameters {
-            weights,
+            held,
             opening: Arc::clone(&self.opening),
             ops: self.ops,
         }
     }
 
-    /// New device weights, which no other root aliases.
-    fn placed(&self, weights: Erased) -> Parameters {
-        self.with(DeviceWeights {
-            weights,
+    /// New device parameters, which no other root aliases.
+    fn placed(&self, erased: Erased) -> Parameters {
+        self.with(DeviceParameters {
+            erased,
             ownership: Arc::default(),
             poisoned: false,
         })
     }
 
-    /// The refusal of an update by weights that take none.
+    /// The refusal of an update by parameters that take none.
     fn fixed() -> Error {
         Error::Unsupported {
             name: "updates".into(),
-            reason: "the weights take none".into(),
+            reason: "the parameters take none".into(),
         }
     }
 }
 
 impl Parameters<host::Storage> {
-    /// The weights `checkpoint` stores, none of them read yet, which `ops` read by `opening`.
+    /// The parameters `checkpoint` stores, none of them read yet, which `ops` read by `opening`.
     pub(crate) fn new(
         checkpoint: Checkpoint,
         opening: impl Any + Send + Sync,
-        ops: &'static WeightOps,
+        ops: &'static Ops,
     ) -> Self {
         Self {
-            weights: checkpoint,
+            held: checkpoint,
             opening: Arc::new(opening),
             ops,
         }
     }
 
     pub(crate) fn to_host(&self) -> Result<Parameters<host::Dram>, Error> {
-        Ok(self.with((self.ops.stage)(&self.weights, &*self.opening)?))
+        Ok(self.with((self.ops.stage)(&self.held, &*self.opening)?))
     }
 
     pub(crate) fn to_device(&self, device: &mut Device) -> Result<Parameters, Error> {
-        Ok(self.placed((self.ops.load)(&self.weights, &*self.opening, device)?))
+        Ok(self.placed((self.ops.load)(&self.held, &*self.opening, device)?))
     }
 }
 
 impl Parameters<host::Dram> {
     pub(crate) fn to_device(&self, device: &mut Device) -> Result<Parameters, Error> {
-        Ok(self.placed((self.ops.upload)(&*self.weights, &*self.opening, device)?))
+        Ok(self.placed((self.ops.upload)(&*self.held, &*self.opening, device)?))
     }
 
     pub(crate) fn replace(&self, updates: HostTensors<'_>) -> Result<Self, Error> {
         let (read, restage, ..) = self.ops.update.ok_or_else(Self::fixed)?;
         let delta = updates.read(|source| read(source, &*self.opening))?;
-        Ok(self.with(restage(&*self.weights, &*delta)?))
+        Ok(self.with(restage(&*self.held, &*delta)?))
     }
 }
 
 impl Parameters {
-    /// The device weights, refused once a failed write may have torn them.
+    /// The device parameters, refused once a failed write may have torn them.
     pub(crate) fn loaded(&self) -> Result<&dyn Any, Error> {
-        match self.weights.poisoned {
+        match self.held.poisoned {
             true => Err(Error::Device(furiosa_opt_std::Error::Poisoned)),
-            false => Ok(&*self.weights.weights),
+            false => Ok(&*self.held.erased),
         }
     }
 
@@ -217,7 +220,7 @@ impl Parameters {
         let (read, _, replace, _) = self.ops.update.ok_or_else(Self::fixed)?;
         let delta = updates.read(|source| read(source, &*self.opening))?;
         let mut replaced = self.placed(replace(loaded, &*delta, device)?);
-        replaced.weights.ownership = Arc::clone(&self.weights.ownership);
+        replaced.held.ownership = Arc::clone(&self.held.ownership);
         Ok(replaced)
     }
 
@@ -228,22 +231,22 @@ impl Parameters {
     ) -> Result<(), Error> {
         self.loaded()?;
         let (read, .., overwrite) = self.ops.update.ok_or_else(Self::fixed)?;
-        let held = &mut self.weights;
+        let held = &mut self.held;
         if Arc::strong_count(&held.ownership) > 1 {
             return Err(Error::invalid(SHARED));
         }
         let delta = updates.read(|source| read(source, &*self.opening))?;
-        // A rejected delta leaves weights intact, but a failed write or unwind can tear them.
+        // A rejected delta leaves parameters intact, but a failed write or unwind can tear them.
         held.poisoned = true;
-        overwrite(&mut *held.weights, &*delta, device)?;
+        overwrite(&mut *held.erased, &*delta, device)?;
         held.poisoned = false;
         Ok(())
     }
 
-    /// Loaded `weights` that `ops` move, for tests that load no checkpoint.
+    /// Loaded `parameters` that `ops` move, for tests that load no checkpoint.
     #[cfg(test)]
-    pub(crate) fn hold(weights: impl Any + Send + Sync, ops: &'static WeightOps) -> Self {
-        Parameters::new(Checkpoint::default(), (), ops).placed(Box::new(weights))
+    pub(crate) fn hold(parameters: impl Any + Send + Sync, ops: &'static Ops) -> Self {
+        Parameters::new(Checkpoint::default(), (), ops).placed(Box::new(parameters))
     }
 }
 
@@ -294,8 +297,8 @@ mod tests {
     axes![Width = 8, Height = 8];
     type Leaf = HbmTensor<f32, m![1], m![Width]>;
 
-    /// An overwrite refused for its delta, or while a replaced model aliases the weights, leaves them
-    /// readable and writable, from tensors of either host memory.
+    /// An overwrite refused for its delta, or while a replaced model aliases the parameters, leaves
+    /// them readable and writable, from tensors of either host memory.
     #[test]
     fn keeps_refused_parameters() -> Result<(), Error> {
         let tensors = |tensors: &[(&str, usize)]| {
@@ -312,7 +315,7 @@ mod tests {
             tensors: valid.clone(),
             ..Default::default()
         };
-        let ops = const { &WeightOps::tree::<Leaf, ()>() };
+        let ops = const { &Ops::tree::<Leaf, ()>() };
         let opening: Opening = ("weight", None);
         let mut model = Parameters::new(checkpoint, opening, ops).to_device(&mut device)?;
 
@@ -343,10 +346,10 @@ mod tests {
         model.overwrite(&mut device, (&staged).into())
     }
 
-    /// A write that fails tears the weights, which then refuse every use; a replacement that fails
-    /// leaves the weights it was built from as they were.
+    /// A write that fails tears the parameters, which then refuse every use; a replacement that
+    /// fails leaves the parameters it was built from as they were.
     #[test]
-    fn refuses_weights_a_failed_write_tore() -> Result<(), Error> {
+    fn refuses_parameters_a_failed_write_tore() -> Result<(), Error> {
         type Channels = Scaled<
             HbmTensor<f8e4m3, m![1], m![Height, Width]>,
             HbmTensor<f32, m![1], m![Height]>,
@@ -370,7 +373,7 @@ mod tests {
             tensors: tensors.clone(),
             ..Default::default()
         };
-        let ops = const { &WeightOps::tree::<Channels, ()>() };
+        let ops = const { &Ops::tree::<Channels, ()>() };
         let opening: Opening = ("", None);
         let mut parameters = Parameters::new(checkpoint, opening, ops).to_device(&mut device)?;
         let mut refused = tensors.clone();

@@ -23,7 +23,7 @@ use super::metadata::{Metadata, Packed, Plan};
 use super::{Kind, Limits, Options};
 use crate::Error;
 use crate::checkpoint::{Checkpoint, View};
-use crate::models::WeightOps;
+use crate::models::parameters;
 use crate::registry::Candidate;
 use crate::tensor::{Dtype, Tensor, host};
 use furiosa_opt_std::prelude::*;
@@ -43,9 +43,9 @@ pub(crate) struct Entry {
     pub(super) adapter: Option<fn(&Checkpoint) -> Result<Adapter<host::Storage>, Error>>,
     /// The launches of one part of a call in the order they run, batch-invariant or not.
     pub(super) pack: fn(&Packed<'_>, bool) -> Result<Vec<Plan>, Error>,
-    /// How its weights move, read by a prefix and a quantization.
-    pub(super) ops: &'static WeightOps,
-    /// Runs a call on its loaded weights and returns once the device accepted its launches.
+    /// How its parameters move, read by a prefix and a quantization.
+    pub(super) ops: &'static parameters::Ops,
+    /// Runs a call on its loaded parameters and returns once the device accepted its launches.
     pub(super) forward: fn(&dyn Any, &mut Device, Call<'_>) -> Result<Tensor, Error>,
 }
 

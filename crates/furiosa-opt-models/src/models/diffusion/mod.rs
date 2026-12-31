@@ -146,7 +146,7 @@ pub enum Output {
 /// The metadata of one request in memory `X`, which its every denoising step reads: its packed
 /// positions, and its prompt, which the first step on a device refines.
 ///
-/// It retains the pipeline that packed it, whose weights take no overwrite until it is dropped.
+/// It retains the pipeline that packed it, whose parameters take no overwrite until it is dropped.
 #[derive(Clone)]
 pub struct Metadata<X = device::Dram> {
     conditioning: Conditioning,
@@ -362,7 +362,7 @@ enum Media {
     Audio,
 }
 
-/// What a diffusion pipeline root holds beside its weights, which its component views share.
+/// What a diffusion pipeline root holds beside its parameters, which its component views share.
 #[derive(Clone, Debug)]
 pub struct Pipeline {
     spec: Spec,
@@ -381,7 +381,7 @@ mod tests {
     use crate::checkpoint::config::diffusion::minimax_h3::tests::documents;
     use furiosa_opt_std::prelude::Topology;
 
-    /// A pipeline refuses another placement before it reads a weight, names the weights its
+    /// A pipeline refuses another placement before it reads a parameter, names the parameters its
     /// checkpoint lacks, and takes no overwrite while a view of it lives.
     #[test]
     fn refuses_a_pipeline_it_cannot_place_or_write() {
@@ -404,7 +404,7 @@ mod tests {
             Err(Error::Missing(names))
                 if names.iter().all(|name| name.starts_with("text_encoder.model.language_model."))
         ));
-        // Weights of no pipeline, which an overwrite that reached them would fail to write.
+        // Parameters of no pipeline, which an overwrite that reached them would fail to write.
         let parameters = Parameters::hold((), Placed::OPS);
         let mut pipeline = Diffusion::from_kind(stored.kind.clone(), parameters, None);
         let view = pipeline.text();

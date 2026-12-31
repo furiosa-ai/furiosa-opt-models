@@ -4,7 +4,7 @@ use super::metadata::{Batch, Metadata};
 use super::{Clip, Image, Options};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer, tree};
-use crate::models::{WeightOps, submit, typed};
+use crate::models::{parameters, submit, typed};
 use crate::registry::Candidate;
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
 use furiosa_opt_kernels::Module;
@@ -26,11 +26,11 @@ pub(crate) struct VisionEntry {
     pub(super) input: usize,
     /// Values of an output row.
     pub(super) output: usize,
-    /// How its weights move, read by a prefix and a quantization.
-    pub(super) ops: &'static WeightOps,
+    /// How its parameters move, read by a prefix and a quantization.
+    pub(super) ops: &'static parameters::Ops,
     /// Packs the metadata of a call on the host alone.
     pub(super) pack: fn(&[Image]) -> Result<Metadata<host::Dram>, Error>,
-    /// The rows of each input of a call on its loaded weights.
+    /// The rows of each input of a call on its loaded parameters.
     pub(super) forward:
         fn(&dyn Any, &mut Device, &[Image], &Metadata) -> Result<Vec<Tensor>, Error>,
 }
@@ -41,7 +41,7 @@ pub(crate) struct AudioEntry {
     pub(super) candidate: Candidate<Options>,
     pub(super) input: usize,
     pub(super) output: usize,
-    pub(super) ops: &'static WeightOps,
+    pub(super) ops: &'static parameters::Ops,
     pub(super) forward: fn(&dyn Any, &mut Device, &[Clip]) -> Result<Vec<Tensor>, Error>,
 }
 
@@ -98,7 +98,7 @@ impl VisionEntry {
             candidate,
             input: E::Patch::SIZE,
             output: E::Text::SIZE,
-            ops: const { &WeightOps::tree::<E, ()>() },
+            ops: const { &parameters::Ops::tree::<E, ()>() },
             pack: Metadata::images::<E>,
             forward: embed_vision::<E>,
         }
@@ -125,7 +125,7 @@ impl AudioEntry {
             candidate,
             input: E::Samples::SIZE,
             output: E::Text::SIZE,
-            ops: const { &WeightOps::tree::<E, ()>() },
+            ops: const { &parameters::Ops::tree::<E, ()>() },
             forward: embed_audio::<E>,
         }
     }
@@ -142,7 +142,7 @@ fn runs<Input: M>(
 }
 
 fn embed_vision<E>(
-    weights: &dyn Any,
+    parameters: &dyn Any,
     device: &mut Device,
     images: &[Image],
     metadata: &Metadata,
@@ -153,7 +153,7 @@ where
     for<'b, 'x, 's> E::In<&'b Dram>: Module<VisionInput<'x, 's, E, E::SmallRows>, Output = ()>
         + Module<VisionInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
-    let (encoder, _) = typed::<(E, Arc<()>)>(weights);
+    let (encoder, _) = typed::<(E, Arc<()>)>(parameters);
     let layout = metadata.layout();
     let patches = (images.iter())
         .map(|image| Rows::<bf16, Symbol<E::Patch>>::of(&image.patches))
@@ -183,7 +183,7 @@ where
 }
 
 fn embed_audio<E>(
-    weights: &dyn Any,
+    parameters: &dyn Any,
     device: &mut Device,
     clips: &[Clip],
 ) -> Result<Vec<Tensor>, Error>
@@ -193,7 +193,7 @@ where
     for<'b, 'x, 's> E::In<&'b Dram>: Module<AudioInput<'x, 's, E, E::SmallRows>, Output = ()>
         + Module<AudioInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
-    let (encoder, _) = typed::<(E, Arc<()>)>(weights);
+    let (encoder, _) = typed::<(E, Arc<()>)>(parameters);
     let frames = (clips.iter())
         .map(|clip| Rows::<bf16, Symbol<E::Samples>>::of(&clip.frames))
         .collect::<Result<Vec<_>, _>>()?;

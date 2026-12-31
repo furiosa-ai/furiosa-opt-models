@@ -94,7 +94,7 @@ impl Decoder {
         stitch.finish()
     }
 
-    /// Downloads the decoder's weights into host memory.
+    /// Downloads the decoder's parameters into host memory.
     pub(super) fn to_host(
         &self,
         device: &mut Device,

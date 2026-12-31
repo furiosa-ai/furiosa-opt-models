@@ -6,7 +6,7 @@ use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::metadata::{Metadata, Packed, Plan, Request};
 use crate::models::decoder::{Kind, Limits, cache};
-use crate::models::{WeightOps, submit, typed};
+use crate::models::{parameters, submit, typed};
 use crate::registry::Candidate;
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
@@ -204,18 +204,22 @@ impl Entry {
                 let works = Work::split(requests, tiling).into_iter();
                 Ok(works.map(|work| work.stage(packed, tiling)).collect())
             },
-            ops: const { &WeightOps::tree::<K, ()>() },
+            ops: const { &parameters::Ops::tree::<K, ()>() },
             forward: forward::<K>,
         }
     }
 }
 
-fn forward<K>(weights: &dyn Any, device: &mut Device, mut call: Call<'_>) -> Result<Tensor, Error>
+fn forward<K>(
+    parameters: &dyn Any,
+    device: &mut Device,
+    mut call: Call<'_>,
+) -> Result<Tensor, Error>
 where
     K: DeviceSend + 'static,
     for<'i, 'c> K: Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
 {
-    let (kernel, _) = typed::<(K, Arc<()>)>(weights);
+    let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
     let [cache] = call.caches();
     let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
     call.run::<i32, m![1]>(device, |device, tokens, _, mut views| {

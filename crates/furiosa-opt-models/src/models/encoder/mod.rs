@@ -5,7 +5,7 @@
 //!   frame; the frames of a video are one image each, or one image of all their patches.
 //! - [`Clip`] is frames of samples in HBM, one row each.
 //! - [`Vision`] and [`Audio`] validate a checkpoint's config and [`Options`] without a device,
-//!   stage weights in host memory, or load them onto a device to embed images and audio clips.
+//!   stage parameters in host memory, or load them onto a device to embed images and audio clips.
 //! - `forward` embeds the media of a call and only submits. That of a [`Vision`] also reads where
 //!   each patch lies: `metadata` packs it on the host alone, and `Metadata::to_device` places it in
 //!   one transfer.
@@ -176,14 +176,14 @@ impl Spec {
     }
 }
 
-/// What a vision encoder root holds beside its weights.
+/// What a vision encoder root holds beside its parameters.
 #[derive(Clone, Debug)]
 pub struct Visual {
     spec: Spec,
     listed: &'static VisionEntry,
 }
 
-/// What an audio encoder root holds beside its weights.
+/// What an audio encoder root holds beside its parameters.
 #[derive(Clone, Debug)]
 pub struct Auditory {
     spec: Spec,

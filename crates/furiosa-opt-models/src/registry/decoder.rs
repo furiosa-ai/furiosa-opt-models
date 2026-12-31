@@ -2,7 +2,7 @@
 //! the kernel that launches it.
 //!
 //! - A decoder runs as its schedule, [`Scheduled`]; none adds adapters, so a call that runs some
-//!   walks the tree, [`Sequential`], over the same weights. This module alone chooses.
+//!   walks the tree, [`Sequential`], over the same parameters. This module alone chooses.
 
 use crate::checkpoint::config::PREFIX;
 use crate::checkpoint::config::common::projections::Projections;

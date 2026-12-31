@@ -1,5 +1,5 @@
-//! The pipeline on its device, as one set of weights: the text encoder streams some layers, so placement
-//! needs the whole pipeline's memory budget.
+//! The pipeline on its device, as one set of parameters: the text encoder streams some layers, so
+//! placement needs the whole pipeline's memory budget.
 
 use super::components::Components;
 use super::packing::{
@@ -10,7 +10,7 @@ use super::request::{Prompt, Request};
 use super::{AudioRows, VideoRows, audio, denoiser, video};
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
 use crate::models::diffusion::{Input, Latent, Output, Step};
-use crate::models::{Erased, Parameters, WeightOps, typed};
+use crate::models::{Erased, Parameters, parameters, typed};
 use crate::tensor::alias;
 use crate::{Dtype, Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -22,7 +22,7 @@ use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;
 use tokio::sync::Mutex;
 
-/// The loaded pipeline: its weights, and the memory its steps' media pass through.
+/// The loaded pipeline: its parameters, and the memory its steps' media pass through.
 pub(crate) struct Placed {
     components: Components,
     state: Mutex<State>,
@@ -36,8 +36,9 @@ impl Placed {
 
     pub(crate) const DEPTH: usize = DEPTH;
 
-    /// How the pipeline's weights move, read by [`Inputs`]: [`Trees`] in host memory, this on a device.
-    pub(crate) const OPS: &'static WeightOps = &WeightOps {
+    /// How the pipeline's parameters move, read by [`Inputs`]: [`Trees`] in host memory, this on a
+    /// device.
+    pub(crate) const OPS: &'static parameters::Ops = &parameters::Ops {
         stage: |checkpoint, inputs| {
             let staged = Trees::read(checkpoint.view(), typed(inputs))?.stage()?;
             Ok(Box::new(staged))
@@ -70,7 +71,7 @@ impl Placed {
             },
             |placed, delta, device| {
                 let Some(placed) = placed.downcast_mut::<Self>() else {
-                    unreachable!("a model's weights keep their type")
+                    unreachable!("a model's parameters keep their type")
                 };
                 placed.components.overwrite(typed(delta), device)
             },
@@ -139,12 +140,12 @@ impl Placed {
         step: &Step,
         request: &Request,
     ) -> Result<Output, Error> {
-        let weights = &self.components.denoiser;
+        let parameters = &self.components.denoiser;
         // The refinement and the step each fit beside the request, so neither runs in the other.
-        let text = request.text(weights, device).await?;
+        let text = request.text(parameters, device).await?;
         let mut state = self.state.lock().await;
         let sample = state.upload(device, step, request.packing()).await?;
-        let velocities = denoiser::step(weights, device, request, text, &sample).await?;
+        let velocities = denoiser::step(parameters, device, request, text, &sample).await?;
         state.finish(device, request.packing(), velocities).await
     }
 
@@ -156,11 +157,11 @@ impl Placed {
         step: &Step,
         request: &Request,
     ) -> Result<(Tensor, Tensor), Error> {
-        let weights = &self.components.denoiser;
-        let text = request.text(weights, device).await?;
+        let parameters = &self.components.denoiser;
+        let text = request.text(parameters, device).await?;
         let mut state = self.state.lock().await;
         let sample = state.upload(device, step, request.packing()).await?;
-        let (hidden, time) = denoiser::embed(weights, device, request, text, &sample).await?;
+        let (hidden, time) = denoiser::embed(parameters, device, request, text, &sample).await?;
         Ok((
             Tensor::from_hbm(hidden, HIDDEN_SHAPE.to_vec())?,
             Tensor::from_hbm(time, TIME.to_vec())?,
@@ -176,10 +177,10 @@ impl Placed {
         time: &Tensor,
         request: &Request,
     ) -> Result<Tensor, Error> {
-        let weights = &self.components.denoiser;
+        let parameters = &self.components.denoiser;
         let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN_SHAPE)?;
         let time: denoiser::Time = placed(time, "time", &TIME)?;
-        let output = denoiser::block(weights, device, index, request, time, &input).await?;
+        let output = denoiser::block(parameters, device, index, request, time, &input).await?;
         Tensor::from_hbm(output, HIDDEN_SHAPE.to_vec())
     }
 
@@ -191,11 +192,11 @@ impl Placed {
         time: &Tensor,
         request: &Request,
     ) -> Result<Output, Error> {
-        let weights = &self.components.denoiser;
+        let parameters = &self.components.denoiser;
         let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN_SHAPE)?;
         let time: denoiser::Time = placed(time, "time", &TIME)?;
         let mut state = self.state.lock().await;
-        let velocities = denoiser::head(weights, device, request, time, &input).await?;
+        let velocities = denoiser::head(parameters, device, request, time, &input).await?;
         state.finish(device, request.packing(), velocities).await
     }
 

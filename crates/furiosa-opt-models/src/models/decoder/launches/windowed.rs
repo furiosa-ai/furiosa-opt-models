@@ -7,7 +7,7 @@ use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::metadata::{Metadata, Packed, Plan};
 use crate::models::decoder::{Kind, Limits, cache};
-use crate::models::{WeightOps, submit, typed};
+use crate::models::{parameters, submit, typed};
 use crate::registry::Candidate;
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
@@ -307,9 +307,9 @@ impl Entry {
                 }
                 Ok(launches)
             },
-            ops: const { &WeightOps::tree::<K, ()>() },
-            forward: |weights, device, call| {
-                let (kernel, _) = typed::<(K, Arc<()>)>(weights);
+            ops: const { &parameters::Ops::tree::<K, ()>() },
+            forward: |parameters, device, call| {
+                let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
                 serve(kernel, device, call, rotation, |rows, mut views| {
                     let mut longest =
                         || alias(&Metadata::next_view(&mut views)?, ..).map_err(Error::from);
@@ -378,9 +378,9 @@ impl Entry {
                 }
                 Ok(launches)
             },
-            ops: const { &WeightOps::tree::<K, ()>() },
-            forward: |weights, device, call| {
-                let (kernel, _) = typed::<(K, Arc<()>)>(weights);
+            ops: const { &parameters::Ops::tree::<K, ()>() },
+            forward: |parameters, device, call| {
+                let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
                 serve(
                     kernel,
                     device,

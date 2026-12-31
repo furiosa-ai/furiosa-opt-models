@@ -1,4 +1,4 @@
-//! The weight trees of H3's text encoder, denoiser and media decoders.
+//! The parameter trees of H3's text encoder, denoiser and media decoders.
 
 use crate::checkpoint::config::diffusion::minimax_h3::{Inputs, Layout};
 use crate::checkpoint::pipeline::Component;
@@ -11,7 +11,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::geometry::DEFAULT_MAX_TE
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, text, video};
 use furiosa_opt_kernels::tensor::memory::Memory;
 
-/// The weights of a whole pipeline in memory `X`, a tree a component.
+/// The parameters of a whole pipeline in memory `X`, a tree a component.
 pub(crate) struct Trees<X: Memory> {
     pub(super) denoiser: Denoiser<X>,
     pub(super) video: video::Decoder<Chips, X>,
@@ -20,7 +20,7 @@ pub(crate) struct Trees<X: Memory> {
 }
 
 impl Trees<host::Storage> {
-    /// The weights that `updates` holds under the pipeline's component prefixes; it needs no
+    /// The parameters that `updates` holds under the pipeline's component prefixes; it needs no
     /// document.
     pub(super) fn update(updates: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
         Loader::delta(updates).strict(|loader| {
@@ -29,7 +29,7 @@ impl Trees<host::Storage> {
         })
     }
 
-    /// The weights of `source`, whose documents say `inputs`, in one strict traversal.
+    /// The parameters of `source`, whose documents say `inputs`, in one strict traversal.
     pub(super) fn read(source: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
         let positions = inputs.text_encoder.positions;
         if positions.is_some_and(|positions| positions.get() < DEFAULT_MAX_TEXT) {
@@ -56,7 +56,7 @@ impl Trees<host::Storage> {
         loader: &mut Loader<'_>,
         layout: &Layout,
     ) -> Result<Self, Error> {
-        /// A component's tree, whose weights under `unread` no component reads.
+        /// A component's tree, whose parameters under `unread` no component reads.
         fn component<T: Load>(
             loader: &mut Loader<'_>,
             tree: &str,
@@ -155,7 +155,7 @@ mod tests {
     use crate::{Dtype, Tensor, host};
     use std::collections::BTreeMap;
 
-    /// An update reads the weights of any component without a document, passes over those no
+    /// An update reads the parameters of any component without a document, passes over those no
     /// component reads, and refuses a name or a shape the pipeline does not hold.
     #[test]
     fn parses_an_update_of_some_weights() {

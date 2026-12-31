@@ -109,7 +109,7 @@ pub(super) fn workspace_bytes(device: &Device) -> usize {
 /// Queues every stage in order through two slots of joint rows, so the device never waits for the
 /// host between them.
 pub(super) async fn step(
-    weights: &model::Denoiser<Dram>,
+    parameters: &model::Denoiser<Dram>,
     device: &mut Device,
     request: &Request,
     text: &Text,
@@ -123,7 +123,7 @@ pub(super) async fn step(
     let mut velocities = (Video::alloc(device)?, Audio::alloc(device)?);
     let mut works = Vec::with_capacity(DEPTH + 4);
     works.push(launch_embeddings(
-        weights,
+        parameters,
         device,
         request.rows(),
         (text, sample),
@@ -135,9 +135,9 @@ pub(super) async fn step(
         (&slots[0], &time),
         grouped(&slots[1])?,
     )?);
-    for (index, weights) in weights.blocks.iter().enumerate() {
+    for (index, parameters) in parameters.blocks.iter().enumerate() {
         works.push(launch_block(
-            weights,
+            parameters,
             device,
             request,
             (&grouped(&slots[(index + 1) % 2])?, &time),
@@ -148,7 +148,7 @@ pub(super) async fn step(
     let packed = &slots[DEPTH % 2];
     works.push(launch_leave(device, request, &last, packed)?);
     works.push(launch_heads(
-        weights,
+        parameters,
         device,
         request.rows(),
         (packed, &time),
@@ -162,7 +162,7 @@ pub(super) async fn step(
 
 /// Runs only the embedding stage, returning the rows the first block reads and the timesteps.
 pub(super) async fn embed(
-    weights: &model::Denoiser<Dram>,
+    parameters: &model::Denoiser<Dram>,
     device: &mut Device,
     request: &Request,
     text: &Text,
@@ -172,7 +172,7 @@ pub(super) async fn embed(
     let hidden = Hidden::alloc(device)?.into_buffer();
     let time = Time::alloc(device)?.into_buffer();
     let embeddings = launch_embeddings(
-        weights,
+        parameters,
         device,
         request.rows(),
         (text, sample),
@@ -186,14 +186,14 @@ pub(super) async fn embed(
 
 /// Runs one transformer block over `input` and returns the next hidden rows.
 pub(super) async fn block(
-    weights: &model::Denoiser<Dram>,
+    parameters: &model::Denoiser<Dram>,
     device: &mut Device,
     index: usize,
     request: &Request,
     time: Time,
     input: &Hidden,
 ) -> Result<Hidden, Error> {
-    let Some(weights) = weights.blocks.get(index) else {
+    let Some(parameters) = parameters.blocks.get(index) else {
         return Err(Error::InvalidInput(format!(
             "block index {index} out of range 0..{DEPTH}"
         )));
@@ -201,7 +201,7 @@ pub(super) async fn block(
     input.ready().await?;
     let mut output = Hidden::alloc(device)?;
     launch_block(
-        weights,
+        parameters,
         device,
         request,
         (input, &time.into_buffer()),
@@ -213,7 +213,7 @@ pub(super) async fn block(
 
 /// Runs the output heads over the final `input` hidden rows.
 pub(super) async fn head(
-    weights: &model::Denoiser<Dram>,
+    parameters: &model::Denoiser<Dram>,
     device: &mut Device,
     request: &Request,
     time: Time,
@@ -224,7 +224,7 @@ pub(super) async fn head(
     let mut output = (Video::alloc(device)?, Audio::alloc(device)?);
     let leave = launch_leave(device, request, input, &packed)?;
     let heads = launch_heads(
-        weights,
+        parameters,
         device,
         request.rows(),
         (&packed, &time.into_buffer()),
@@ -236,13 +236,13 @@ pub(super) async fn head(
 }
 
 fn launch_embeddings(
-    weights: &model::Denoiser<Dram>,
+    parameters: &model::Denoiser<Dram>,
     device: &mut Device,
     rows: &Rows,
     (text, sample): (&Text, &Sample),
     (packed, time): (&HbmBuffer, &HbmBuffer),
 ) -> Result<Work, Error> {
-    let model = borrow::<model::Embeddings>(&weights.embeddings);
+    let model = borrow::<model::Embeddings>(&parameters.embeddings);
     let media = (&sample.video, &sample.audio);
     let args = ((&sample.times, media, text), rows);
     let mut output: (Packed, EmbeddedTime) = (alias(packed, ..)?, embedded(time)?);
@@ -270,14 +270,14 @@ fn launch_enter(
 }
 
 fn launch_block(
-    weights: &BlockWeights,
+    parameters: &BlockWeights,
     device: &mut Device,
     request: &Request,
     (input, time): (&Hidden, &HbmBuffer),
     output: &mut Hidden,
 ) -> Result<Work, Error> {
     let args = (request.joint(), input, &active(time)?);
-    Ok(launch(forward, (device, weights, args))
+    Ok(launch(forward, (device, parameters, args))
         .output(output)
         .submit()
         .accepted()?)
@@ -298,13 +298,13 @@ fn launch_leave(
 }
 
 fn launch_heads(
-    weights: &model::Denoiser<Dram>,
+    parameters: &model::Denoiser<Dram>,
     device: &mut Device,
     rows: &Rows,
     (packed, time): (&HbmBuffer, &HbmBuffer),
     output: &mut (Video, Audio),
 ) -> Result<Work, Error> {
-    let model = borrow::<model::Heads>(&weights.heads);
+    let model = borrow::<model::Heads>(&parameters.heads);
     let (input, time): (Packed, EmbeddedTime) = (alias(packed, ..)?, embedded(time)?);
     let args = ((&input, &time), rows);
     Ok(launch(forward, (device, &model, args))

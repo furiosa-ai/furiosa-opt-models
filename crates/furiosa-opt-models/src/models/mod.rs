@@ -7,10 +7,11 @@
 //!   error; a failure after that surfaces where a result is read, which waits for the launch.
 //! - Nothing loads an entry before a call, so loading a tree compiles and binds none; a binary that
 //!   opens roots through the registry contains the kernels of every listed model.
-//! - A [`Model`] is a root of any kind: it moves between memories and takes updates of its weights,
-//!   and each kind adds `new` and the calls it serves.
-//! - [`Parameters`] are a root's weights in one memory, their type erased: the [`WeightOps`] of the
-//!   model move them between memories, and they refuse writes to shared or torn ones. [`Options`] is what every root takes when it opens.
+//! - A [`Model`] is a root of any kind: it moves between memories and takes updates of its
+//!   parameters, and each kind adds `new` and the calls it serves.
+//! - [`Parameters`] are a root's in one memory, their type erased: the [`parameters::Ops`] of the
+//!   model move them between memories, and they refuse writes to shared or torn ones.
+//! - [`Options`] is what every root takes when it opens.
 //! - [`Metadata`] is what a call reads beside its input: a root packs it on the host without the
 //!   device, so a framework prepares a call while the one before it runs.
 
@@ -26,7 +27,7 @@ pub use model::Model;
 pub use parameters::HostTensors;
 #[cfg(test)]
 use parameters::SHARED;
-pub(crate) use parameters::{Constants, Erased, Parameters, WeightOps, typed};
+pub(crate) use parameters::{Constants, Erased, Parameters, typed};
 
 use crate::Error;
 use furiosa_opt_kernels::Module;
@@ -70,7 +71,7 @@ where
 }
 
 /// Choices for opening a root, which every kind of model takes; a choice the registry refuses is
-/// reported before any weight is read.
+/// reported before any parameter is read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub(crate) chips: Option<usize>,

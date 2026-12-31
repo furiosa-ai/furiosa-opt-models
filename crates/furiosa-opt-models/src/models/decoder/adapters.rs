@@ -13,7 +13,7 @@
 use super::Metadata;
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, tree};
-use crate::models::{Parameters, WeightOps};
+use crate::models::{Parameters, parameters};
 use crate::tensor::{Dtype, Memory, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -239,7 +239,7 @@ impl<X: Memory> From<Parameters<X>> for Adapter<X> {
     }
 }
 
-impl WeightOps {
+impl parameters::Ops {
     /// Those of the adapter tree `T`, whose terms a load scales as the adapter's config says.
     const fn adapter<T>() -> Self
     where
@@ -268,7 +268,7 @@ impl Adapter<host::Storage> {
         T::In<host::Dram>: Send + Sync + 'static,
     {
         let _ = LoraConfig::try_from(checkpoint)?;
-        let ops = const { &WeightOps::adapter::<T>() };
+        let ops = const { &parameters::Ops::adapter::<T>() };
         Ok(Parameters::new(checkpoint.clone(), (), ops).into())
     }
 
@@ -299,7 +299,7 @@ impl Adapter<device::Dram> {
         T::In<host::Storage>: Load + 'static,
         T::In<host::Dram>: Send + Sync + 'static,
     {
-        let ops = const { &WeightOps::adapter::<T>() };
+        let ops = const { &parameters::Ops::adapter::<T>() };
         Parameters::hold((tree, Arc::new(())), ops).into()
     }
 
@@ -366,7 +366,7 @@ pub(super) mod tests {
     use super::*;
     use furiosa_opt_kernels::tensor::memory::{Memory, Patch, Visit};
 
-    /// An adapter tree of no weights, told apart by its value.
+    /// An adapter tree of no parameters, told apart by its value.
     #[derive(Debug, PartialEq)]
     pub(crate) struct MockTree(pub(crate) u32);
 

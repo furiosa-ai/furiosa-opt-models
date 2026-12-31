@@ -102,10 +102,10 @@ impl fmt::Debug for StorageBuffer {
 mod sealed {
     use std::fmt;
 
-    /// What holds a tensor's bytes, and a root's weights, in a memory.
+    /// What holds a tensor's bytes, and a root's parameters, in a memory.
     pub trait Backing {
         type Buffer: fmt::Debug + Send + Sync;
-        type Weights: Send + Sync;
+        type Parameters: Send + Sync;
 
         /// Another owner of the same bytes.
         fn share(buffer: &Self::Buffer) -> Self::Buffer;
@@ -114,7 +114,7 @@ mod sealed {
 
 impl Backing for host::Storage {
     type Buffer = StorageBuffer;
-    type Weights = Checkpoint;
+    type Parameters = Checkpoint;
 
     fn share(buffer: &StorageBuffer) -> StorageBuffer {
         buffer.clone()
@@ -124,7 +124,7 @@ impl Backing for host::Storage {
 /// Page-locked where the system provides it.
 impl Backing for host::Dram {
     type Buffer = Arc<HostBuffer>;
-    type Weights = Box<dyn Any + Send + Sync>;
+    type Parameters = Box<dyn Any + Send + Sync>;
 
     fn share(buffer: &Arc<HostBuffer>) -> Arc<HostBuffer> {
         Arc::clone(buffer)
@@ -140,10 +140,10 @@ pub struct DeviceBuffer {
     mapping: Arc<(Mapping, Mapping)>,
 }
 
-/// The weights of a root on a device, their type erased.
-pub struct DeviceWeights {
-    pub(crate) weights: Box<dyn Any + Send + Sync>,
-    /// Held by every root whose weights alias these.
+/// The parameters of a root on a device, their type erased.
+pub struct DeviceParameters {
+    pub(crate) erased: Box<dyn Any + Send + Sync>,
+    /// Held by every root whose parameters alias these.
     pub(crate) ownership: Arc<()>,
     /// Whether a failed write may have torn them.
     pub(crate) poisoned: bool,
@@ -205,7 +205,7 @@ impl DeviceBuffer {
 
 impl Backing for device::Dram {
     type Buffer = DeviceBuffer;
-    type Weights = DeviceWeights;
+    type Parameters = DeviceParameters;
 
     fn share(buffer: &DeviceBuffer) -> DeviceBuffer {
         DeviceBuffer {

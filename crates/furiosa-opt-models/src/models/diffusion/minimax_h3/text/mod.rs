@@ -34,7 +34,7 @@ impl Encoder {
     /// Primes encoder entries and uploads the layer prefix that fits beside a request of `request`
     /// bytes a chip and the larger of an encoding and another component's `stage` bytes.
     pub(crate) fn place(
-        weights: text::Body<host::Dram>,
+        parameters: text::Body<host::Dram>,
         device: &mut Device,
         request: usize,
         stage: usize,
@@ -52,9 +52,9 @@ impl Encoder {
             block_on(replicate(low).to_hbm(&mut device.pdma).into_future())?,
             block_on(replicate(high).to_hbm(&mut device.pdma).into_future())?,
         );
-        let embedding = upload::<text::Embedding>(&weights.embed_tokens, device)?;
-        drop(weights.embed_tokens);
-        let mut layers = Vec::from(weights.layers);
+        let embedding = upload::<text::Embedding>(&parameters.embed_tokens, device)?;
+        drop(parameters.embed_tokens);
+        let mut layers = Vec::from(parameters.layers);
         let layer = budget::footprint::<text::Layer>(&layers[0], device);
         let prompt = [
             HostPrompt::IMAGE_BYTES * Chips::SIZE,

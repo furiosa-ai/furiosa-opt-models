@@ -46,7 +46,7 @@ impl<const K: Kind, X: Memory> Model<K, X> {
 
 impl<const K: Kind> Model<K, host::Storage> {
     /// Select and validate an implementation from `checkpoint`'s config and `options`, reading no
-    /// weights and opening no device; refuses a checkpoint of another root.
+    /// parameters and opening no device; refuses a checkpoint of another root.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let source = checkpoint.view().quantized(options.quantization)?;
         let listed = Candidate::select(registry::DECODERS, source, &options)?;
@@ -163,7 +163,7 @@ impl<const K: Kind> Model<K, device::Dram> {
     }
 }
 
-/// What a decoder root holds beside its weights.
+/// What a decoder root holds beside its parameters.
 #[derive(Clone, Debug)]
 pub struct Decoding<const K: Kind> {
     spec: Spec,
@@ -172,7 +172,8 @@ pub struct Decoding<const K: Kind> {
 }
 
 impl<const K: Kind> Decoding<K> {
-    /// A classifier's once `updates` replaced weights: this one unless they hold another score head.
+    /// A classifier's once `updates` replaced parameters: this one unless they hold another score
+    /// head.
     fn updated(&self, updates: HostTensors<'_>) -> Result<Self, Error> {
         let mut updated = self.clone();
         let found =
@@ -183,8 +184,8 @@ impl<const K: Kind> Decoding<K> {
         Ok(updated)
     }
 
-    /// The label count of a score head: the rows its tokens or weights select, else the one `source`'s
-    /// config declares.
+    /// The label count of a score head: the rows its tokens or parameters select, else the one
+    /// `source`'s config declares.
     fn labels(source: View<'_>, scope: &str) -> Result<usize, Error> {
         let config = source.config();
         let explicit = match Tokens::read(config)? {
@@ -468,7 +469,7 @@ mod tests {
         ));
     }
 
-    /// A delta whose label count no head compiles is refused before a weight changes.
+    /// A delta whose label count no head compiles is refused before a parameter changes.
     #[test]
     fn refuses_a_bad_label_count_before_overwriting() {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
@@ -492,7 +493,7 @@ mod tests {
                 num_labels: Some(2),
             },
         };
-        // Weights of no decoder's type, which a delta that reached them would fail to write.
+        // Parameters of no decoder's type, which a delta that reached them would fail to write.
         let parameters = Parameters::hold((), listed.ops);
         let mut decoder =
             Classifier::<device::Dram>::from_kind(decoding, parameters, Some(Decoding::updated));

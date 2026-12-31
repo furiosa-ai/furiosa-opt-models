@@ -1,4 +1,4 @@
-//! The root of every kind of model: its life across the memories, and the weights it takes.
+//! The root of every kind of model: its life across the memories, and the parameters it takes.
 
 use super::parameters::{HostTensors, Parameters, SHARED};
 use crate::{Error, Memory, device, host};
@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub struct Model<K, X: Memory = device::Dram> {
     pub(super) kind: K,
     pub(super) parameters: Arc<Parameters<X>>,
-    /// The kind once an update replaced weights that it describes; refuses the update otherwise.
+    /// The kind once an update replaced parameters that it describes; refuses the update otherwise.
     updated: Option<fn(&K, HostTensors<'_>) -> Result<K, Error>>,
 }
 
@@ -45,21 +45,21 @@ impl<K: Clone, X: Memory> Model<K, X> {
 }
 
 impl<K: Clone> Model<K, host::Storage> {
-    /// Stage this model's weights from its checkpoint into host memory, opening no device.
+    /// Stage this model's parameters from its checkpoint into host memory, opening no device.
     pub fn to_host(&self) -> Result<Model<K, host::Dram>, Error> {
         Ok(self.with(self.parameters.to_host()?))
     }
 
-    /// Load this model's weights from its checkpoint into the memory of `device`; refuses a device
-    /// of a topology the model does not run on before a weight is read.
+    /// Load this model's parameters from its checkpoint into the memory of `device`; refuses a
+    /// device of a topology the model does not run on before a parameter is read.
     pub fn to_device(&self, device: &mut Device) -> Result<Model<K, device::Dram>, Error> {
         Ok(self.with(self.parameters.to_device(device)?))
     }
 }
 
 impl<K: Clone> Model<K, host::Dram> {
-    /// Upload this model's host-staged weights into the memory of `device`; refuses a device of a
-    /// topology the model does not run on.
+    /// Upload this model's host-staged parameters into the memory of `device`; refuses a device of
+    /// a topology the model does not run on.
     pub fn to_device(&self, device: &mut Device) -> Result<Model<K, device::Dram>, Error> {
         Ok(self.with(self.parameters.to_device(device)?))
     }
@@ -81,7 +81,7 @@ impl<K: Clone> Model<K, host::Dram> {
 }
 
 impl<K: Clone> Model<K, device::Dram> {
-    /// Download this model's weights into host memory.
+    /// Download this model's parameters into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Model<K, host::Dram>, Error> {
         Ok(self.with(self.parameters.to_host(device)?))
     }
@@ -99,7 +99,7 @@ impl<K: Clone> Model<K, device::Dram> {
         Ok(Self::from_kind(kind, parameters, self.updated))
     }
 
-    /// Overwrite this device model in place with the tensors of `updates`, refusing weights that
+    /// Overwrite this device model in place with the tensors of `updates`, refusing parameters that
     /// another handle shares: a replaced model, or a component view or metadata of a pipeline.
     pub fn overwrite<'a>(
         &mut self,

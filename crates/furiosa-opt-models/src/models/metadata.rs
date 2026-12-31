@@ -1,5 +1,5 @@
-//! What a call reads beside its input and weights, packed on the host and placed on a device in one
-//! transfer.
+//! What a call reads beside its input and parameters, packed on the host and placed on a device in
+//! one transfer.
 
 use crate::Error;
 use crate::tensor::{Dtype, Memory, Running, Tensor, device, host};

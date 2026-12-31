@@ -14,8 +14,8 @@
 //!   `cache::Table` for each; it borrows the views its decoder keeps of them.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
 //!   scores. In `host::Storage` a root validates a checkpoint's config and `Options` without a
-//!   device; `to_host` stages kernel-layout weights in host memory, and `to_device` loads weights
-//!   onto a device, where the root runs calls against them.
+//!   device; `to_host` stages kernel-layout parameters in host memory, and `to_device` loads
+//!   parameters onto a device, where the root runs calls against them.
 //! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
 //!   and `metadata` deduplicates shared adapters into the call's adapter slots.
 
@@ -162,7 +162,7 @@ pub struct Sequence {
 }
 
 /// Choices for building a decoder root; a choice the registry refuses is reported before any
-/// weight is read.
+/// parameter is read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     model: models::Options,

@@ -2,7 +2,8 @@
 //!
 //! - A [`Candidate`] implements one architecture at one size: `check` refuses a checkpoint it does
 //!   not serve as the options ask, from its config and tensor names alone. Each kind of root has a
-//!   table of its own, whose entries hold beside their candidate what moves its weights and runs it.
+//!   table of its own, whose entries hold beside their candidate what moves its parameters and runs
+//!   it.
 //! - [`Candidate::select`] picks the one entry of a table that serves a checkpoint. An architecture
 //!   the table does not list is `Unsupported`.
 

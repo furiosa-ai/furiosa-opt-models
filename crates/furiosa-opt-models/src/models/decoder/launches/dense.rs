@@ -6,7 +6,7 @@ use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::adapters::{Adapter, SLOTS};
 use crate::models::decoder::metadata::Metadata;
 use crate::models::decoder::{AdapterLimits, Kind, Limits, cache};
-use crate::models::{Constants, WeightOps, submit, typed};
+use crate::models::{Constants, parameters, submit, typed};
 use crate::registry::Candidate;
 use crate::tensor::{Dtype, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::Module;
@@ -30,8 +30,8 @@ type Args<'i, 'a, 's, 'b, const C: Config, L, O> = (
 /// What each layer's projections of dimensions `C` run with in a launch of adapters.
 type Held<'t, const C: Config> = decoder::Adapted<'t, C, SLOTS>;
 
-/// A decoder whose weights another kernel launches for the parts that run adapters, as the registry
-/// chooses it.
+/// A decoder whose parameters another kernel launches for the parts that run adapters, as the
+/// registry chooses it.
 pub(crate) trait Adapting {
     type Adapted;
 
@@ -114,9 +114,9 @@ impl Entry {
             limits: limits::<C, N, 0>,
             adapter: None,
             pack: |packed, batch_invariant| Ok(vec![packed.finish::<C>(batch_invariant)?]),
-            ops: const { &WeightOps::tree::<D, Masks<decoder::Windows<C>>>() },
-            forward: |weights, device, call| {
-                let (decoder, masks) = typed::<Placed<D, C>>(weights);
+            ops: const { &parameters::Ops::tree::<D, Masks<decoder::Windows<C>>>() },
+            forward: |parameters, device, call| {
+                let (decoder, masks) = typed::<Placed<D, C>>(parameters);
                 run::<O, C>(masks, device, call, |device, input, blocks, _, _| {
                     start::<D, O, _, C, N>(decoder, device, input, blocks, |_| Default::default())
                 })
@@ -158,8 +158,8 @@ impl Entry {
                 }
                 Ok(vec![packed.finish::<C>(batch_invariant)?])
             },
-            forward: |weights, device, call| {
-                let (decoder, masks) = typed::<Placed<D, C>>(weights);
+            forward: |parameters, device, call| {
+                let (decoder, masks) = typed::<Placed<D, C>>(parameters);
                 run::<O, C>(
                     masks,
                     device,

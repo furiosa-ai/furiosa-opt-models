@@ -26,7 +26,7 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    /// Primes the four-chip audio decoder entry on `device` for already uploaded weights.
+    /// Primes the four-chip audio decoder entry on `device` for already uploaded parameters.
     pub(super) fn new(
         model: audio::Decoder<Chips, Dram>,
         device: &mut Device,
@@ -66,7 +66,7 @@ impl Decoder {
             .collect())
     }
 
-    /// Downloads the decoder's weights into host memory.
+    /// Downloads the decoder's parameters into host memory.
     pub(super) fn to_host(
         &self,
         device: &mut Device,

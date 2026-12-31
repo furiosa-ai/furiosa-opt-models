@@ -1,4 +1,4 @@
-//! Build model roots from checkpoint configs in [`host::Storage`], load their weight trees into
+//! Build model roots from checkpoint configs in [`host::Storage`], load their parameters into
 //! [`device::Dram`], and run them for a serving framework.
 //!
 //! - A [`Checkpoint`] is JSON documents and tensors by name, given in memory or opened from a
@@ -8,11 +8,11 @@
 //!   its checkpoint, in [`host::Dram`] is staged for upload, and in [`device::Dram`] runs.
 //! - The `registry` lists every upstream architecture name with the decoders, media encoders, and
 //!   pipelines that implement it. `new` of [`Decoder`], [`CausalLM`], [`Classifier`], [`Vision`],
-//!   [`Audio`] and [`Diffusion`] validates a checkpoint's documents before any weight is read or
+//!   [`Audio`] and [`Diffusion`] validates a checkpoint's documents before any parameter is read or
 //!   device opened, and `spec` describes what the root serves.
 //! - The first three share one engine and differ in what a call returns: hidden values, token IDs
 //!   or scores. Each refuses a checkpoint of another.
-//! - Every root is a [`Model`] of its kind. Its `to_device` loads the weights onto a device and
+//! - Every root is a [`Model`] of its kind. Its `to_device` loads the parameters onto a device and
 //!   returns a root whose `forward` calls run compiled device work over [`device::Dram`] tensors.
 //! - A [`Tensor`]'s `to_device`, and its `to_host` from a device, return [`Prepared`] work:
 //!   `.await` runs it, `.submit()` starts it and returns [`Submitted`], and
@@ -21,8 +21,8 @@
 //!   them.
 //! - [`to_device`], [`to_host`] and [`copy`] move the bytes of many tensors in one batch: from host
 //!   memory, to it, and between tensors of one device without the host.
-//! - `replace` and `overwrite` update a loaded root's weights from [`HostTensors`] by name, without
-//!   a config.
+//! - `replace` and `overwrite` update a loaded root's parameters from [`HostTensors`] by name,
+//!   without a config.
 //! - [`VisibleChips`] numbers the chips a process sees as a framework does.
 //! - A call of a root takes `Metadata` beside its input: `metadata` packs it on the host alone, its
 //!   `to_device` places it, and `forward` runs on it. A framework prepares a call's while the

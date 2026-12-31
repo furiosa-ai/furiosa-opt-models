@@ -192,10 +192,10 @@ impl Request {
         &self.joint
     }
 
-    /// The prompt's rows, which `weights` refine on the first call.
+    /// The prompt's rows, which `parameters` refine on the first call.
     pub(super) async fn text(
         &self,
-        weights: &Denoiser<Dram>,
+        parameters: &Denoiser<Dram>,
         device: &mut Device,
     ) -> Result<&Text, Error> {
         let held = || {
@@ -206,7 +206,7 @@ impl Request {
         let refine = || async move {
             let condition =
                 (held().clone()).expect("a request holds its encoded rows until they are refined");
-            let text = condition::refine(weights, device, self.packing, &condition).await?;
+            let text = condition::refine(parameters, device, self.packing, &condition).await?;
             *held() = None;
             Ok::<_, Error>(text)
         };

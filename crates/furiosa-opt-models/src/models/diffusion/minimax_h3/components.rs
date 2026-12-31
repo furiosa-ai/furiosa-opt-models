@@ -13,7 +13,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 
-/// Loaded denoiser and decoder weights beside the partly streamed encoder.
+/// Loaded denoiser and decoder parameters beside the partly streamed encoder.
 pub(super) struct Components {
     pub(super) denoiser: Denoiser<Dram>,
     pub(super) video: video::Decoder,
@@ -24,7 +24,7 @@ pub(super) struct Components {
 }
 
 impl Components {
-    /// Uploads host weights to `device`, primes entries, and gives the text encoder's resident
+    /// Uploads host parameters to `device`, primes entries, and gives the text encoder's resident
     /// layers the memory that calls leave.
     pub(super) fn place(
         host: Trees<host::Dram>,
@@ -103,7 +103,7 @@ impl Components {
         })
     }
 
-    /// Writes `delta` into the loaded weights in place.
+    /// Writes `delta` into the loaded parameters in place.
     pub(super) fn overwrite(
         &mut self,
         delta: &Trees<host::Storage>,
@@ -115,7 +115,7 @@ impl Components {
         self.encoder.overwrite(&delta.text, device)
     }
 
-    /// Downloads every component's weights into the host form they were placed from.
+    /// Downloads every component's parameters into the host form they were placed from.
     pub(super) fn to_host(&self, device: &mut Device) -> Result<Trees<host::Dram>, Error> {
         Ok(Trees {
             denoiser: download::<Denoiser>(&self.denoiser, device)?,
