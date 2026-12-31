@@ -3,6 +3,7 @@
 
 use super::host::{HostAllocation, HostView};
 use super::{Dtype, Element};
+use crate::Error;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::types::IntoPyDict;
 use pyo3::{ffi, prelude::*};
@@ -261,7 +262,7 @@ impl Tensor {
         if self.lanes != 1 {
             return Err(PyValueError::new_err("unsupported tensor dtype"));
         }
-        let element = Element::from_dlpack(self.dtype)?;
+        let Element(dtype) = Element::from_dlpack(self.dtype)?;
         let ndim =
             usize::try_from(self.ndim).map_err(|_| PyValueError::new_err("negative rank"))?;
         // SAFETY: a non-null `shape` holds `ndim` axes, by this function's contract.
@@ -269,8 +270,7 @@ impl Tensor {
             .iter()
             .map(|&axis| usize::try_from(axis).map_err(|_| PyValueError::new_err("negative axis")))
             .collect::<PyResult<Vec<_>>>()?;
-        let length = element.bytes(&shape)?;
-        let Element(dtype) = element;
+        let length = dtype.nbytes(&shape).map_err(Error::from)?;
         if length == 0 {
             return Ok(super::Tensor::from_host_buffer(
                 Vec::new().into(),

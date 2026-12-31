@@ -50,14 +50,6 @@ impl Element {
     pub(super) fn to_dlpack(self) -> PyResult<[u8; 2]> {
         Self::find(|&(_, dtype, _)| dtype == self.0).map(|(_, _, code)| code)
     }
-
-    /// Bytes a contiguous tensor of `shape` spans.
-    pub(super) fn bytes(self, shape: &[usize]) -> PyResult<usize> {
-        shape
-            .iter()
-            .try_fold(self.0.size(), |size, &axis| size.checked_mul(axis))
-            .ok_or_else(|| PyValueError::new_err("tensor size overflows"))
-    }
 }
 
 impl TryFrom<&str> for Element {

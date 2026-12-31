@@ -168,21 +168,43 @@ _M = typing_extensions.TypeVar("_M", default=furiosa_opt_models.device.Dram)
 class Metadata(typing.Generic[_M]):
     r"""
     The metadata of one call in the memory its type names, which `metadata` of a root packs and
-    `forward` reads: each row's position and cache entry, its attention work and the rows the call
-    returns.
+    `forward` reads: each row's position and cache entry, its attention work and the rows the
+    call returns.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
-    def to_device(
-        self: Metadata[furiosa_opt_models.host.Dram], device: furiosa_opt_models.Device
+    @staticmethod
+    def empty(
+        device: furiosa_opt_models.Device, packed: Metadata[furiosa_opt_models.host.Dram]
     ) -> Metadata[furiosa_opt_models.device.Dram]:
         r"""
-        Copy to the memory of `device` in one transfer, returning once it is submitted; a call that
-        reads the metadata waits for it on the device.
+        Uninitialized memory of `device` that holds what `packed` does, which `to_device` of
+        packed metadata fills as its `out`; no call may read it before.
 
         Raises:
-            TypeError: This metadata is already in `device.Dram`.
+            TypeError: `packed` is not in `host.Dram`.
             RuntimeError: The device fails.
+        """
+    @typing.overload
+    def to_device(
+        self: Metadata[furiosa_opt_models.host.Dram],
+        device: furiosa_opt_models.Device,
+        out: None = None,
+    ) -> Metadata[furiosa_opt_models.device.Dram]: ...
+    @typing.overload
+    def to_device(
+        self: Metadata[furiosa_opt_models.host.Dram],
+        device: furiosa_opt_models.Device,
+        out: Metadata[furiosa_opt_models.device.Dram],
+    ) -> furiosa_opt_models.Submitted:
+        r"""
+        Copy to the memory of `device` in one transfer: into new memory, returned once the
+        copy is submitted, or into `out`, returning a `Submitted` handle. A call that reads
+        the metadata waits for it on the device.
+
+        Raises:
+            TypeError: This metadata is already in `device.Dram`, or `out` is not.
+            RuntimeError: `out` has no room for this metadata, or the device fails.
         """
 
 @typing.final

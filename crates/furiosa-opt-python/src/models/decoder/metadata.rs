@@ -3,45 +3,17 @@
 
 use super::{Cache, Input, Sequence};
 use crate::Error;
-use crate::models::{InMemory, place, shared};
+use crate::models::{InMemory, shared};
 use crate::tensor::{Context, Device, Tensor};
-use furiosa_opt_models::{self as models, decoder};
+use furiosa_opt_models::decoder;
 use pyo3::prelude::*;
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
-use std::convert::Infallible;
 use std::sync::RwLock;
 
-/// The metadata of one call in the memory its type names, which `metadata` of a root packs and
-/// `forward` reads: each row's position and cache entry, its attention work and the rows the call
-/// returns.
-#[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "furiosa_opt_models.decoder")]
-pub(crate) struct Metadata(
-    InMemory<Infallible, decoder::Metadata<models::host::Dram>, decoder::Metadata>,
-);
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl Metadata {
-    /// Copy to the memory of `device` in one transfer, returning once it is submitted; a call that
-    /// reads the metadata waits for it on the device.
-    ///
-    /// Raises:
-    ///     TypeError: This metadata is already in `device.Dram`.
-    ///     RuntimeError: The device fails.
-    #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-    fn to_device(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
-        device: &Device,
-    ) -> Result<Self, Error> {
-        Ok(Self(InMemory::Device(place(
-            py,
-            self.0.staged("metadata")?,
-            device,
-        )?)))
-    }
+metadata! {
+    /// The metadata of one call in the memory its type names, which `metadata` of a root packs and
+    /// `forward` reads: each row's position and cache entry, its attention work and the rows the
+    /// call returns.
+    decoder in "furiosa_opt_models.decoder"
 }
 
 impl Metadata {
@@ -67,14 +39,14 @@ impl Metadata {
         model: &RwLock<decoder::Model<K>>,
         device: &Device,
         input: &Input,
-        caches: &mut [PyRefMut<'_, Cache>],
+        mut caches: Vec<PyRefMut<'_, Cache>>,
     ) -> Result<Tensor, Error> {
         let metadata = self.0.placed("metadata")?;
         let mut caches: Vec<_> = caches.iter_mut().map(|cache| &mut cache.0).collect();
         let rows = device.run(py, |Context { device, runtime }| {
             // The runtime drives the launch the call submits.
             let _entered = runtime.enter();
-            shared(model).forward(device, &input.0, metadata, &mut caches)
+            shared(model).forward(device, &input.0, &shared(metadata), &mut caches)
         })?;
         Ok(Tensor::from_device(rows))
     }

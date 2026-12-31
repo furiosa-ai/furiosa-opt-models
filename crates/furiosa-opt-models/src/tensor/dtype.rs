@@ -3,6 +3,7 @@
 use std::any::TypeId;
 use std::{fmt, io};
 
+use crate::Error;
 use furiosa_opt_std::prelude::{Scalar, bf16, f8e4m3};
 
 /// The type of a tensor's elements, displayed as a safetensors header spells it.
@@ -35,6 +36,15 @@ impl Dtype {
             Self::U32 | Self::I32 | Self::F32 => 4,
             Self::U64 | Self::I64 | Self::F64 => 8,
         }
+    }
+
+    /// Bytes elements of `shape` span, refused where a process could not address them.
+    pub fn nbytes(self, shape: &[usize]) -> Result<usize, Error> {
+        shape
+            .iter()
+            .try_fold(self.size(), |bytes, &axis| bytes.checked_mul(axis))
+            .filter(|&bytes| isize::try_from(bytes).is_ok())
+            .ok_or_else(|| Error::InvalidInput("tensor size overflows".into()))
     }
 
     /// Whether a load converts elements of this type to and from FP32.

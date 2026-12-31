@@ -37,7 +37,7 @@ def test_quantizes_online(settings: Online, served: Path) -> None:
     arguments = EngineArgs(
         model=str(served), dtype="bfloat16", skip_tokenizer_init=True, **settings
     )
-    assert quantization(arguments.create_model_config()) == engine.Quantization.FP8_PER_TENSOR
+    assert quantization(arguments.create_model_config()) == engine.Quantization.FP8_TENSOR
 
 
 @pytest.mark.usefixtures("platform_env")

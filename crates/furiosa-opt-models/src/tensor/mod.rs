@@ -227,6 +227,11 @@ impl<X: Memory> Tensor<X> {
         self.dtype
     }
 
+    /// Bytes the values span, on each chip.
+    pub fn nbytes(&self) -> usize {
+        self.shape.iter().product::<usize>() * self.dtype.size()
+    }
+
     /// The tensor `buffer` of `size` bytes holds, refused unless they are exactly `shape` of
     /// `dtype`.
     fn checked(
@@ -309,7 +314,7 @@ impl Tensor<host::Storage> {
 impl Tensor<host::Dram> {
     /// A zeroed tensor of `shape`, page-locked where the system provides it.
     pub fn empty(shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        let size = byte_size(dtype, &shape)?;
+        let size = dtype.nbytes(&shape)?;
         Self::new(HostBuffer::zero(size), shape, dtype)
     }
 
@@ -367,7 +372,7 @@ impl Tensor<host::Dram> {
 impl Tensor<device::Dram> {
     /// An uninitialized tensor of `shape` on each chip of `device`.
     pub fn empty(device: &Device, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        let buffer = allocate(device, byte_size(dtype, &shape)?)?;
+        let buffer = allocate(device, dtype.nbytes(&shape)?)?;
         Self::new(device, buffer, shape, dtype)
     }
 
@@ -390,7 +395,7 @@ impl Tensor<device::Dram> {
         let held = split.size() / chips;
         let element = split.clone().modulo(held).pair(axes(inner, outer));
         let buffer = DeviceBuffer {
-            buffer: allocate(device, byte_size(dtype, &shape)? / chips)?,
+            buffer: allocate(device, dtype.nbytes(&shape)? / chips)?,
             mapping: Arc::new((split.stride(held), element)),
         };
         Self::mapped(buffer, shape, dtype)
@@ -428,7 +433,7 @@ impl Tensor<device::Dram> {
                 "rows {rows:?} are outside a tensor of {leading} rows"
             )));
         }
-        let row = byte_size(self.dtype, inner)?;
+        let row = self.dtype.nbytes(inner)?;
         let buffer = self.buffer().alias(rows.start * row..rows.end * row);
         let (chip, element) = self.mapping();
         let buffer = DeviceBuffer {
@@ -505,18 +510,9 @@ fn allocate(device: &Device, size: usize) -> Result<HbmBuffer, prelude::Error> {
     HbmBuffer::alloc(device, size.max(size_of::<u64>())).and_then(|buffer| buffer.alias(..size))
 }
 
-/// The bytes `shape` elements of `dtype` span.
-fn byte_size(dtype: Dtype, shape: &[usize]) -> Result<usize, Error> {
-    shape
-        .iter()
-        .try_fold(dtype.size(), |bytes, &axis| bytes.checked_mul(axis))
-        .filter(|&bytes| isize::try_from(bytes).is_ok())
-        .ok_or_else(|| Error::InvalidInput("tensor size overflows".into()))
-}
-
 /// Refuses `size` bytes that do not hold exactly `shape` elements of `dtype`.
 fn check_size(dtype: Dtype, shape: &[usize], size: usize) -> Result<(), Error> {
-    if byte_size(dtype, shape).ok() != Some(size) {
+    if dtype.nbytes(shape).ok() != Some(size) {
         return Err(Error::InvalidInput(format!(
             "{size} bytes do not hold {dtype} elements of shape {shape:?}"
         )));

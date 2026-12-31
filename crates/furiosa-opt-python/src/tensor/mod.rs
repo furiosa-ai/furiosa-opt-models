@@ -53,11 +53,6 @@ enum TensorMemory {
     Device(models::Tensor),
 }
 
-/// Bytes the values of `tensor` span, on each chip.
-fn nbytes<X: models::Memory>(tensor: &models::Tensor<X>) -> usize {
-    (tensor.shape().iter()).fold(tensor.dtype().size(), |size, &axis| size * axis)
-}
-
 /// Runtime-typed tensor in the memory its type names, of dtype `bool`, `uint8`, `int8`, `int16`,
 /// `int32`, `int64`, `float16`, `bfloat16`, `float32`, `float64`, `float8_e4m3fn` or
 /// `float8_e5m2`.
@@ -96,9 +91,9 @@ impl Tensor {
     #[getter]
     fn nbytes(&self) -> usize {
         match &self.0 {
-            TensorMemory::Storage(tensor) => nbytes(tensor),
+            TensorMemory::Storage(tensor) => tensor.nbytes(),
             TensorMemory::Host { view, .. } => view.len(),
-            TensorMemory::Device(tensor) => nbytes(tensor),
+            TensorMemory::Device(tensor) => tensor.nbytes(),
         }
     }
 
@@ -355,7 +350,7 @@ impl Tensor {
                     return Self::submit_to_host(py, device, tensor, host)?.into_py_any(py);
                 }
                 let host = Self::from_host_buffer(
-                    prelude::HostBuffer::zero(nbytes(tensor)),
+                    prelude::HostBuffer::zero(tensor.nbytes()),
                     tensor.shape().to_vec(),
                     tensor.dtype(),
                 );
@@ -443,7 +438,7 @@ impl Tensor {
                 tensor.slice(start..end).map_err(Error::from)?,
             )),
             TensorMemory::Host { view, dtype, .. } => {
-                let row = Element(*dtype).bytes(&shape[1..])?;
+                let row = dtype.nbytes(&shape[1..]).map_err(Error::from)?;
                 shape[0] = rows.slicelength;
                 Ok(Self(TensorMemory::Host {
                     view: view.slice(start * row..end * row),

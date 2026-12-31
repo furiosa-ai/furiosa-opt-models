@@ -45,6 +45,215 @@ macro_rules! match_memory {
     };
 }
 
+/// The `pymethods` of `$class`: `$methods`, then a `forward`, which calling the object runs too. The
+/// operands of `forward` come twice, by name and as they are declared; `as` types what it returns.
+macro_rules! callable {
+    ($class:ident { $($methods:tt)* }) => {
+        #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pyo3::pymethods]
+        impl $class {
+            $($methods)*
+        }
+    };
+    (
+        $class:ident { $($methods:tt)* }
+        $(#[$docs:meta])*
+        fn forward($this:ident, $py:ident, $device:ident, $($operand:ident),+; $($operands:tt)+)
+            -> { $($output:tt)+ } $(as [$($typed:tt)+])? { $($body:tt)+ }
+    ) => {
+        callable! {
+            $class {
+                $($methods)*
+
+                $(#[$docs])*
+                $(#[gen_stub(override_return_type($($typed)+))])?
+                fn forward(
+                    &$this,
+                    $py: pyo3::Python<'_>,
+                    $device: &$crate::tensor::Device,
+                    $($operands)+
+                ) -> $($output)+ {
+                    $($body)+
+                }
+
+                /// Alias for `forward`.
+                $(#[gen_stub(override_return_type($($typed)+))])?
+                fn __call__(
+                    &$this,
+                    $py: pyo3::Python<'_>,
+                    $device: &$crate::tensor::Device,
+                    $($operands)+
+                ) -> $($output)+ {
+                    $this.forward($py, $device, $($operand),+)
+                }
+            }
+        }
+    };
+}
+
+/// The model root `$class`, with its own `$methods` and `forward`, if it has one, beside those that
+/// move and update the weights of any root.
+macro_rules! root {
+    ($(#[$meta:meta])* $class:ident { $($methods:tt)* } $($forward:tt)*) => {
+        $(#[$meta])*
+        #[pyo3_stub_gen::derive::gen_stub_pyclass]
+        #[pyo3::pyclass(frozen, generic, module = "furiosa_opt_models")]
+        pub(crate) struct $class(
+            $crate::models::ModelMemory<
+                furiosa_opt_models::$class<furiosa_opt_models::host::Storage>,
+                furiosa_opt_models::$class<furiosa_opt_models::host::Dram>,
+                furiosa_opt_models::$class<furiosa_opt_models::device::Dram>,
+            >,
+        );
+
+        callable! {
+            $class {
+                $($methods)*
+
+                /// Stage this model's weights from its checkpoint, or download them from `device`,
+                /// which holds them, into host memory.
+                ///
+                /// Raises:
+                ///     TypeError: This model is already in `host.Dram`, or `device` is given without
+                ///         one in `device.Dram` or missing with one.
+                ///     ValueError: A tensor is missing, unexpected or malformed.
+                ///     RuntimeError: The device fails.
+                #[pyo3(signature = (device=None))]
+                fn to_host(
+                    &self,
+                    py: pyo3::Python<'_>,
+                    #[gen_stub(override_type(type_repr = "Device | None"))]
+                    device: Option<&$crate::tensor::Device>,
+                ) -> Result<Self, $crate::Error> {
+                    self.0.to_host(py, device).map(Self)
+                }
+
+                /// Load this model's weights from its checkpoint or host memory into the memory of
+                /// `device`.
+                ///
+                /// Raises:
+                ///     TypeError: This model is already in `device.Dram`.
+                ///     ValueError: A tensor is missing, unexpected or malformed.
+                ///     NotImplementedError: The model does not run on the chips of `device`.
+                ///     RuntimeError: The device fails.
+                fn to_device(
+                    &self,
+                    py: pyo3::Python<'_>,
+                    device: &$crate::tensor::Device,
+                ) -> Result<Self, $crate::Error> {
+                    self.0.to_device(py, device).map(Self)
+                }
+
+                /// Build a new model in the same memory from the tensors of `updates`, by their
+                /// checkpoint names, sharing every other leaf zero-copy.
+                ///
+                /// Raises:
+                ///     TypeError: This model is in `host.Storage`, or `device` is given without one in
+                ///         `device.Dram` or missing with one.
+                ///     ValueError: An update is malformed or incomplete.
+                ///     RuntimeError: The device fails.
+                #[pyo3(signature = (updates, *, device=None))]
+                fn replace(
+                    &self,
+                    py: pyo3::Python<'_>,
+                    updates: $crate::models::Updates,
+                    #[gen_stub(override_type(type_repr = "Device | None"))]
+                    device: Option<&$crate::tensor::Device>,
+                ) -> Result<Self, $crate::Error> {
+                    self.0.replace(py, &updates, device).map(Self)
+                }
+
+                /// Overwrite this model's weights in place with the tensors of `updates`, by their
+                /// checkpoint names.
+                ///
+                /// Raises:
+                ///     TypeError: This model is in `host.Storage`, or `device` is given without one in
+                ///         `device.Dram` or missing with one.
+                ///     ValueError: An update is malformed, incomplete, or shared with another handle.
+                ///     RuntimeError: The device fails.
+                #[pyo3(signature = (updates, *, device=None))]
+                fn overwrite(
+                    &self,
+                    py: pyo3::Python<'_>,
+                    updates: $crate::models::Updates,
+                    #[gen_stub(override_type(type_repr = "Device | None"))]
+                    device: Option<&$crate::tensor::Device>,
+                ) -> Result<(), $crate::Error> {
+                    self.0.overwrite(py, &updates, device)
+                }
+            }
+            $($forward)*
+        }
+    };
+}
+
+/// The `Metadata` of a call as `$held` packs it, in the submodule `$module`.
+macro_rules! metadata {
+    ($(#[$meta:meta])* $held:ident in $module:tt) => {
+        $(#[$meta])*
+        #[pyo3_stub_gen::derive::gen_stub_pyclass]
+        #[pyo3::pyclass(frozen, generic, module = $module)]
+        pub(crate) struct Metadata(
+            $crate::models::InMemory<
+                std::convert::Infallible,
+                $held::Metadata<furiosa_opt_models::host::Dram>,
+                std::sync::RwLock<$held::Metadata>,
+            >,
+        );
+
+        #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pyo3::pymethods]
+        impl Metadata {
+            /// Uninitialized memory of `device` that holds what `packed` does, which `to_device` of
+            /// packed metadata fills as its `out`; no call may read it before.
+            ///
+            /// Raises:
+            ///     TypeError: `packed` is not in `host.Dram`.
+            ///     RuntimeError: The device fails.
+            #[staticmethod]
+            fn empty(
+                py: pyo3::Python<'_>,
+                #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
+                device: &$crate::tensor::Device,
+                #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.host.Dram]", imports = ("furiosa_opt_models",)))]
+                packed: &Metadata,
+            ) -> Result<Self, $crate::Error> {
+                let packed = packed.0.staged("packed")?;
+                let placed = furiosa_opt_models::Metadata::empty(&device.lock(py)?.device, packed)?;
+                Ok(Self($crate::models::InMemory::Device(placed.into())))
+            }
+
+            /// Copy to the memory of `device` in one transfer: into new memory, returned once the
+            /// copy is submitted, or into `out`, returning a `Submitted` handle. A call that reads
+            /// the metadata waits for it on the device.
+            ///
+            /// Raises:
+            ///     TypeError: This metadata is already in `device.Dram`, or `out` is not.
+            ///     RuntimeError: `out` has no room for this metadata, or the device fails.
+            #[pyo3(signature = (device, out=None))]
+            #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.device.Dram] | furiosa_opt_models.Submitted", imports = ("furiosa_opt_models",)))]
+            fn to_device(
+                &self,
+                py: pyo3::Python<'_>,
+                #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
+                device: &$crate::tensor::Device,
+                #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram] | None", imports = ("furiosa_opt_models",)))]
+                out: Option<&Metadata>,
+            ) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+                use pyo3::IntoPyObjectExt;
+
+                let packed = self.0.staged("metadata")?;
+                if let Some(out) = out {
+                    let copy = $crate::models::refill(py, packed, device, out.0.placed("out")?)?;
+                    return copy.into_py_any(py);
+                }
+                let placed = $crate::models::place(py, packed, device)?;
+                Self($crate::models::InMemory::Device(placed)).into_py_any(py)
+            }
+        }
+    };
+}
+
 pub(crate) mod decoder;
 pub(crate) mod diffusion;
 pub(crate) mod encoder;
@@ -282,7 +491,7 @@ fn place<L: Send + Sync + 'static>(
     py: Python<'_>,
     packed: &models::Metadata<L, models::host::Dram>,
     device: &Device,
-) -> Result<models::Metadata<L>, Error> {
+) -> Result<RwLock<models::Metadata<L>>, Error> {
     let (placed, copy) = device.transfer(py, async |device| {
         let mut placed = models::Metadata::<L>::empty(device, packed)?;
         let copy = packed.to_device(device).output(&mut placed).submit();
@@ -290,7 +499,21 @@ fn place<L: Send + Sync + 'static>(
     })?;
     // A copy that already failed raises here; a later failure raises where a result is read.
     Submitted::new(py, copy)?;
-    Ok(placed)
+    Ok(RwLock::new(placed))
+}
+
+/// Submits the copy of the `packed` metadata of a call into `placed`, which lies on `device`.
+fn refill<L: Send + Sync + 'static>(
+    py: Python<'_>,
+    packed: &models::Metadata<L, models::host::Dram>,
+    device: &Device,
+    placed: &RwLock<models::Metadata<L>>,
+) -> Result<Submitted, Error> {
+    let copy = device.transfer(py, async |device| {
+        let mut placed = placed.write().unwrap_or_else(PoisonError::into_inner);
+        Ok::<_, Error>(packed.to_device(device).output(&mut *placed).submit())
+    })?;
+    Ok(Submitted::new(py, copy)?)
 }
 
 /// The refusal to move a `kind` into `memory`, where it already lies.
@@ -472,12 +695,12 @@ for root, width in ((Vision, 6912), (Audio, 640)):
         f\"precision='bfloat16', chips=1, input={width}, output=3840)\"
     ), model.spec
     assert model.spec == root(media).spec
+    refuses(lambda: root(media, chips=2), NotImplementedError)
     refuses(lambda: model(None, []), TypeError)
     refuses(lambda: model.replace({}), TypeError)
     refuses(lambda: model.overwrite({}), TypeError)
 pipeline = Checkpoint({'model_index.json': {'_class_name': 'MiniMaxH3Pipeline'}})
 refuses(lambda: Diffusion(pipeline, chips=0), ValueError)
-refuses(lambda: Diffusion(pipeline, chips=1), NotImplementedError)
 refuses(lambda: Diffusion(pipeline, architecture='Unknown'), NotImplementedError)
 refuses(
     lambda: Diffusion(pipeline, chips=4, architecture='MiniMaxH3Pipeline'),

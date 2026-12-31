@@ -9,9 +9,7 @@ use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
 use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::collections::BTreeMap;
-use std::fmt::Display;
 use std::path::PathBuf;
-use std::str::FromStr;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(configs, module)?)?;
@@ -34,8 +32,13 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Checkpoint {
             .map(|(name, document)| {
                 let name: String = name.extract()?;
                 let text: String = json.call_method1("dumps", (document,))?.extract()?;
-                let document = parse_config(&name, &text)?;
-                Ok((name, document))
+                match models::checkpoint::parse_json(text.as_bytes()) {
+                    Ok(document) => Ok((name, document)),
+                    Err(error) => {
+                        let reason = error.to_string();
+                        Err(Error::from(models::Error::InvalidData { name, reason }).into())
+                    }
+                }
             })
             .collect::<PyResult<_>>()?;
         let tensors = named_tensors(&object.getattr("tensors")?, |tensor| {
@@ -99,29 +102,6 @@ pub(crate) fn named_tensors<T>(
             Ok((name.extract::<String>()?, tensor))
         })
         .collect()
-}
-
-/// `json`, as Python's `json.dumps` writes it, parsed as the document `name`. Python spells an infinite float
-/// as a bare `Infinity`, which JSON lacks; `1e9999` overflows to the same float.
-fn parse_config<C: FromStr<Err: Display>>(name: &str, json: &str) -> Result<C, Error> {
-    let mut quoted = false;
-    let normalized: String = json
-        .split_inclusive('"')
-        .map(|part| {
-            let body = part.trim_end_matches('"');
-            let escapes = body.len() - body.trim_end_matches('\\').len();
-            let text = match quoted {
-                true => part.to_owned(),
-                false => part.replace("Infinity", "1e9999"),
-            };
-            quoted = !quoted || escapes % 2 == 1;
-            text
-        })
-        .collect();
-    normalized.parse::<C>().map_err(|error| {
-        let (name, reason) = (name.to_owned(), error.to_string());
-        models::Error::InvalidData { name, reason }.into()
-    })
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@
 //! These inputs cover positioned patch features and audio-frame rows. Another processor input form
 //! needs its own typed API; these classes are not a universal media container.
 
-use super::{InMemory, ModelMemory, Updates, place, shared};
+use super::{InMemory, ModelMemory, shared};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::tensor::{Context, Device, Element, Tensor, describe};
@@ -20,7 +20,6 @@ use furiosa_opt_models::{self as models, encoder};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
-use std::convert::Infallible;
 
 /// Adds the encoder spec and the media classes to `module`.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -31,310 +30,113 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Vision encoder root in the memory its type names, which embeds images.
-#[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "furiosa_opt_models")]
-pub(crate) struct Vision(
-    ModelMemory<
-        models::Vision<models::host::Storage>,
-        models::Vision<models::host::Dram>,
-        models::Vision<models::device::Dram>,
-    >,
-);
+/// An encoder root, with its own `$methods` and `forward`.
+macro_rules! encoder {
+    ($(#[$meta:meta])* $class:ident: $kind:literal { $($methods:tt)* } $($forward:tt)+) => {
+        root! {
+            $(#[$meta])*
+            $class {
+                /// Select and validate an encoder from `checkpoint`'s config and options, reading no
+                /// weights and opening no device.
+                ///
+                /// Raises:
+                ///     ValueError: The config names no architecture, no listed encoder serves the
+                ///         checkpoint, or an option value is invalid.
+                ///     NotImplementedError: The registry refuses the architecture, the checkpoint has
+                ///         no encoder of this kind, or a requested option is unsupported.
+                #[new]
+                #[pyo3(signature = (checkpoint, *, chips=None, architecture=None))]
+                fn new(
+                    checkpoint: Checkpoint,
+                    chips: Option<usize>,
+                    architecture: Option<String>,
+                ) -> Result<Self, Error> {
+                    let options = encoder_options(chips, architecture);
+                    let model = models::$class::<models::host::Storage>::new(&checkpoint.0, options)?;
+                    Ok(Self(ModelMemory::stored($kind, model)))
+                }
 
-#[gen_stub_pymethods]
-#[pymethods]
-impl Vision {
-    /// Select and validate a vision encoder from `checkpoint`'s config and options, reading no
-    /// weights and opening no device.
-    ///
-    /// Raises:
-    ///     ValueError: The config names no architecture, no listed encoder serves the
-    ///         checkpoint, or an option value is invalid.
-    ///     NotImplementedError: The registry refuses the architecture, the encoder has no vision
-    ///         path, or a requested option is unsupported.
-    #[new]
-    #[gen_stub(override_return_type(type_repr = "Vision[host.Storage]"))]
-    #[pyo3(signature = (checkpoint, *, chips=None, architecture=None))]
-    fn new(
-        checkpoint: Checkpoint,
-        chips: Option<usize>,
-        architecture: Option<String>,
-    ) -> Result<Self, Error> {
-        let options = encoder_options(chips, architecture);
-        let model = models::Vision::<models::host::Storage>::new(&checkpoint.0, options)?;
-        Ok(Self(ModelMemory::stored("vision encoder", model)))
+                /// Capabilities, topology, and input and output widths of this encoder.
+                #[getter]
+                fn spec(&self, py: Python<'_>) -> Spec {
+                    match_memory!(self.0.read(py), model => Spec(*model.spec()))
+                }
+
+                $($methods)*
+            }
+            $($forward)+
+        }
+    };
+}
+
+encoder! {
+    /// Vision encoder root in the memory its type names, which embeds images.
+    Vision: "vision encoder" {
+        /// Pack the call that embeds `images` on the host alone: another call may run on the device
+        /// meanwhile.
+        ///
+        /// Raises:
+        ///     ValueError: A patch is not of the model's features, or a position is outside those
+        ///         the model places.
+        #[gen_stub(override_return_type(type_repr = "encoder.Metadata[host.Dram]"))]
+        fn metadata(
+            &self,
+            py: Python<'_>,
+            #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Image]", imports = ("collections.abc",)))]
+            images: Vec<PyRef<'_, Image>>,
+        ) -> Result<Metadata, Error> {
+            let images: Vec<_> = images.iter().map(|image| image.image.clone()).collect();
+            let packed = match_memory!(self.0.read(py), model => model.metadata(&images))?;
+            Ok(Metadata(InMemory::Host(packed)))
+        }
     }
-
-    /// Capabilities, topology, and input and output widths of this vision encoder.
-    #[getter]
-    fn spec(&self, py: Python<'_>) -> Spec {
-        match_memory!(self.0.read(py), model => Spec(*model.spec()))
-    }
-
-    /// Stage this vision encoder's weights from its checkpoint, or download them from `device`,
-    /// which holds them, into host memory.
-    ///
-    /// Raises:
-    ///     TypeError: This vision encoder is already in `host.Dram`, or `device` is given without
-    ///         one in `device.Dram` or missing with one.
-    ///     ValueError: A tensor is missing, unexpected or malformed.
-    ///     RuntimeError: The device fails.
-    #[pyo3(signature = (device=None))]
-    #[gen_stub(override_return_type(type_repr = "Vision[host.Dram]"))]
-    fn to_host(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
-    ) -> Result<Self, Error> {
-        self.0.to_host(py, device).map(Self)
-    }
-
-    /// Load this vision encoder's weights from its checkpoint or host memory into the memory of
-    /// `device`.
-    ///
-    /// Raises:
-    ///     TypeError: This vision encoder is already in `device.Dram`.
-    ///     ValueError: A tensor is missing, unexpected or malformed.
-    ///     RuntimeError: The device fails.
-    #[gen_stub(override_return_type(type_repr = "Vision[device.Dram]"))]
-    fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
-        self.0.to_device(py, device).map(Self)
-    }
-
-    /// Build a new vision encoder in the same memory from the tensors of `updates`, by their
-    /// checkpoint names, sharing every other leaf zero-copy.
-    ///
-    /// Raises:
-    ///     TypeError: This vision encoder is in `host.Storage`, or `device` is given without one in
-    ///         `device.Dram` or missing with one.
-    ///     ValueError: An update is malformed or incomplete.
-    ///     RuntimeError: The device fails.
-    #[pyo3(signature = (updates, *, device=None))]
-    #[gen_stub(override_return_type(type_repr = "Vision[_M]"))]
-    fn replace(
-        &self,
-        py: Python<'_>,
-        updates: Updates,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
-    ) -> Result<Self, Error> {
-        self.0.replace(py, &updates, device).map(Self)
-    }
-
-    /// Overwrite this vision encoder's weights in place with the tensors of `updates`, by their
-    /// checkpoint names.
-    ///
-    /// Raises:
-    ///     TypeError: This vision encoder is in `host.Storage`, or `device` is given without one in
-    ///         `device.Dram` or missing with one.
-    ///     ValueError: An update is malformed, incomplete, or shared with another handle.
-    ///     RuntimeError: The device fails.
-    #[pyo3(signature = (updates, *, device=None))]
-    fn overwrite(
-        &self,
-        py: Python<'_>,
-        updates: Updates,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
-    ) -> Result<(), Error> {
-        self.0.overwrite(py, &updates, device)
-    }
-
-    /// Pack the call that embeds `images` on the host alone: another call may run on the device
-    /// meanwhile.
-    ///
-    /// Raises:
-    ///     ValueError: A patch is not of the model's features, or a position is outside those the
-    ///         model places.
-    #[gen_stub(override_return_type(type_repr = "encoder.Metadata[host.Dram]"))]
-    fn metadata(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Image]", imports = ("collections.abc",)))]
-        images: Vec<PyRef<'_, Image>>,
-    ) -> Result<Metadata, Error> {
-        let images: Vec<_> = images.iter().map(|image| image.image.clone()).collect();
-        let packed = match_memory!(self.0.read(py), model => model.metadata(&images))?;
-        Ok(Metadata(InMemory::Host(packed)))
-    }
-
     /// Embed `images`, which `metadata` was packed for, into `[patches, width]` BF16 rows, a tensor
     /// each in order, returned once the device accepted the call; reading them waits for it.
     ///
     /// Raises:
-    ///     TypeError: This vision encoder is not in `device.Dram`, or `metadata` is not.
+    ///     TypeError: This model is not in `device.Dram`, or `metadata` is not.
     ///     ValueError: `metadata` was packed for other images, or the model or a tensor lies on
     ///         another device.
     ///     RuntimeError: The device refuses the call.
-    #[gen_stub(override_return_type(type_repr = "builtins.list[Tensor[device.Dram]]", imports = ("builtins",)))]
     fn forward(
-        &self,
-        py: Python<'_>,
-        device: &Device,
+        self, py, device, images, metadata;
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Image]", imports = ("collections.abc",)))]
         images: Vec<PyRef<'_, Image>>,
-        #[gen_stub(override_type(type_repr = "encoder.Metadata[device.Dram]"))] metadata: &Metadata,
-    ) -> Result<Vec<Tensor>, Error> {
+        #[gen_stub(override_type(type_repr = "encoder.Metadata[device.Dram]"))]
+        metadata: &Metadata,
+    ) -> { Result<Vec<Tensor>, Error> }
+        as [type_repr = "builtins.list[Tensor[device.Dram]]", imports = ("builtins",)]
+    {
         let model = self.0.placed()?;
         let metadata = metadata.0.placed("metadata")?;
         let images: Vec<_> = images.iter().map(|image| image.image.clone()).collect();
         embed(py, device, |device| {
-            shared(model).forward(device, &images, metadata)
+            shared(model).forward(device, &images, &shared(metadata))
         })
-    }
-
-    /// Alias for `forward(device, images, metadata)`.
-    #[gen_stub(override_return_type(type_repr = "builtins.list[Tensor[device.Dram]]", imports = ("builtins",)))]
-    fn __call__(
-        &self,
-        py: Python<'_>,
-        device: &Device,
-        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Image]", imports = ("collections.abc",)))]
-        images: Vec<PyRef<'_, Image>>,
-        #[gen_stub(override_type(type_repr = "encoder.Metadata[device.Dram]"))] metadata: &Metadata,
-    ) -> Result<Vec<Tensor>, Error> {
-        self.forward(py, device, images, metadata)
     }
 }
 
-/// Audio encoder root in the memory its type names, which embeds audio clips.
-#[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "furiosa_opt_models")]
-pub(crate) struct Audio(
-    ModelMemory<
-        models::Audio<models::host::Storage>,
-        models::Audio<models::host::Dram>,
-        models::Audio<models::device::Dram>,
-    >,
-);
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl Audio {
-    /// Select and validate an audio encoder from `checkpoint`'s config and options, reading no
-    /// weights and opening no device.
-    ///
-    /// Raises:
-    ///     ValueError: The config names no architecture, no listed encoder serves the
-    ///         checkpoint, or an option value is invalid.
-    ///     NotImplementedError: The registry refuses the architecture, the encoder has no audio
-    ///         path, or a requested option is unsupported.
-    #[new]
-    #[gen_stub(override_return_type(type_repr = "Audio[host.Storage]"))]
-    #[pyo3(signature = (checkpoint, *, chips=None, architecture=None))]
-    fn new(
-        checkpoint: Checkpoint,
-        chips: Option<usize>,
-        architecture: Option<String>,
-    ) -> Result<Self, Error> {
-        let options = encoder_options(chips, architecture);
-        let model = models::Audio::<models::host::Storage>::new(&checkpoint.0, options)?;
-        Ok(Self(ModelMemory::stored("audio encoder", model)))
-    }
-
-    /// Capabilities, topology, and input and output widths of this audio encoder.
-    #[getter]
-    fn spec(&self, py: Python<'_>) -> Spec {
-        match_memory!(self.0.read(py), model => Spec(*model.spec()))
-    }
-
-    /// Stage this audio encoder's weights from its checkpoint, or download them from `device`,
-    /// which holds them, into host memory.
-    ///
-    /// Raises:
-    ///     TypeError: This audio encoder is already in `host.Dram`, or `device` is given without
-    ///         one in `device.Dram` or missing with one.
-    ///     ValueError: A tensor is missing, unexpected or malformed.
-    ///     RuntimeError: The device fails.
-    #[pyo3(signature = (device=None))]
-    #[gen_stub(override_return_type(type_repr = "Audio[host.Dram]"))]
-    fn to_host(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
-    ) -> Result<Self, Error> {
-        self.0.to_host(py, device).map(Self)
-    }
-
-    /// Load this audio encoder's weights from its checkpoint or host memory into the memory of
-    /// `device`.
-    ///
-    /// Raises:
-    ///     TypeError: This audio encoder is already in `device.Dram`.
-    ///     ValueError: A tensor is missing, unexpected or malformed.
-    ///     RuntimeError: The device fails.
-    #[gen_stub(override_return_type(type_repr = "Audio[device.Dram]"))]
-    fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
-        self.0.to_device(py, device).map(Self)
-    }
-
-    /// Build a new audio encoder in the same memory from the tensors of `updates`, by their
-    /// checkpoint names, sharing every other leaf zero-copy.
-    ///
-    /// Raises:
-    ///     TypeError: This audio encoder is in `host.Storage`, or `device` is given without one in
-    ///         `device.Dram` or missing with one.
-    ///     ValueError: An update is malformed or incomplete.
-    ///     RuntimeError: The device fails.
-    #[pyo3(signature = (updates, *, device=None))]
-    #[gen_stub(override_return_type(type_repr = "Audio[_M]"))]
-    fn replace(
-        &self,
-        py: Python<'_>,
-        updates: Updates,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
-    ) -> Result<Self, Error> {
-        self.0.replace(py, &updates, device).map(Self)
-    }
-
-    /// Overwrite this audio encoder's weights in place with the tensors of `updates`, by their
-    /// checkpoint names.
-    ///
-    /// Raises:
-    ///     TypeError: This audio encoder is in `host.Storage`, or `device` is given without one in
-    ///         `device.Dram` or missing with one.
-    ///     ValueError: An update is malformed, incomplete, or shared with another handle.
-    ///     RuntimeError: The device fails.
-    #[pyo3(signature = (updates, *, device=None))]
-    fn overwrite(
-        &self,
-        py: Python<'_>,
-        updates: Updates,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
-    ) -> Result<(), Error> {
-        self.0.overwrite(py, &updates, device)
-    }
-
+encoder! {
+    /// Audio encoder root in the memory its type names, which embeds audio clips.
+    Audio: "audio encoder" {}
     /// Embed `clips` into `[frames, width]` BF16 rows, a tensor each in order, returned once the
     /// device accepted the call; reading them waits for it.
     ///
     /// Raises:
-    ///     TypeError: This audio encoder is not in `device.Dram`.
+    ///     TypeError: This model is not in `device.Dram`.
     ///     ValueError: A frame is not of the model's samples, or the model or a tensor lies on
     ///         another device.
     ///     RuntimeError: The device refuses the call.
-    #[gen_stub(override_return_type(type_repr = "builtins.list[Tensor[device.Dram]]", imports = ("builtins",)))]
     fn forward(
-        &self,
-        py: Python<'_>,
-        device: &Device,
+        self, py, device, clips;
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Clip]", imports = ("collections.abc",)))]
         clips: Vec<PyRef<'_, Clip>>,
-    ) -> Result<Vec<Tensor>, Error> {
+    ) -> { Result<Vec<Tensor>, Error> }
+        as [type_repr = "builtins.list[Tensor[device.Dram]]", imports = ("builtins",)]
+    {
         let model = self.0.placed()?;
         let clips: Vec<_> = clips.iter().map(|clip| clip.clip.clone()).collect();
         embed(py, device, |device| shared(model).forward(device, &clips))
-    }
-
-    /// Alias for `forward(device, clips)`.
-    #[gen_stub(override_return_type(type_repr = "builtins.list[Tensor[device.Dram]]", imports = ("builtins",)))]
-    fn __call__(
-        &self,
-        py: Python<'_>,
-        device: &Device,
-        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Clip]", imports = ("collections.abc",)))]
-        clips: Vec<PyRef<'_, Clip>>,
-    ) -> Result<Vec<Tensor>, Error> {
-        self.forward(py, device, clips)
     }
 }
 
@@ -349,33 +151,10 @@ fn encoder_options(chips: Option<usize>, architecture: Option<String>) -> encode
     opts
 }
 
-/// The metadata of one call of a `Vision` encoder in the memory its type names, which `metadata`
-/// packs and `forward` reads: the launches that embed its images, and where each patch lies.
-#[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "furiosa_opt_models.encoder")]
-pub(crate) struct Metadata(
-    InMemory<Infallible, encoder::Metadata<models::host::Dram>, encoder::Metadata>,
-);
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl Metadata {
-    /// Copy to the memory of `device` in one transfer, returning once it is submitted; a call that
-    /// reads the metadata waits for it on the device.
-    ///
-    /// Raises:
-    ///     TypeError: This metadata is already in `device.Dram`.
-    ///     RuntimeError: The device fails.
-    #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-    fn to_device(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
-        device: &Device,
-    ) -> Result<Self, Error> {
-        let packed = self.0.staged("metadata")?;
-        Ok(Self(InMemory::Device(place(py, packed, device)?)))
-    }
+metadata! {
+    /// The metadata of one call of a `Vision` encoder in the memory its type names, which `metadata`
+    /// packs and `forward` reads: the launches that embed its images, and where each patch lies.
+    encoder in "furiosa_opt_models.encoder"
 }
 
 /// The rows `call` submits on `device`, a tensor for each input.

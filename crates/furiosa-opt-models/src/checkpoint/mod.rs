@@ -270,7 +270,7 @@ fn map_tensors(path: &Path) -> Result<Vec<(String, Tensor<host::Storage>)>, Erro
 
 /// `bytes` parsed as the JSON Python's `json` writes, which spells an infinite float as a bare
 /// `Infinity` or `-Infinity` outside strings; a bare `NaN` stays refused.
-fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
+pub fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
     let mut normalized = Vec::with_capacity(bytes.len());
     let (mut quoted, mut escaped, mut boundary, mut index) = (false, false, true, 0);
     while index < bytes.len() {

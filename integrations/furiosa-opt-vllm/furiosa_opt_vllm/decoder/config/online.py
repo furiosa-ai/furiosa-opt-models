@@ -89,4 +89,4 @@ def quantization(config: ModelConfig) -> engine.Quantization | None:
         ),
     )
     refuse(contracts, settings)
-    return engine.Quantization.FP8_PER_TENSOR
+    return engine.Quantization.FP8_TENSOR

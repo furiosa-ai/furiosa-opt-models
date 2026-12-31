@@ -12,7 +12,7 @@ use furiosa_opt_std::prelude::{
 };
 use furiosa_opt_std::runtime::{IntoOutput, Prepared, Returned, Submitted, Work};
 
-use super::{DeviceBuffer, Dtype, Tensor, allocate, byte_size, chip_shards, device, host};
+use super::{DeviceBuffer, Dtype, Tensor, allocate, chip_shards, device, host};
 use crate::Error;
 
 /// A started copy, which borrows nothing.
@@ -82,7 +82,8 @@ impl Work for ToDevice<'_> {
             output: Returned,
         } = self;
         let copy = (|| {
-            let size = byte_size(dtype, shape)
+            let size = dtype
+                .nbytes(shape)
                 .map_err(|_| prelude::Error::Invalid("the tensor's size overflows"))?;
             let mut target = Tensor::<device::Dram> {
                 buffer: DeviceBuffer::replicated(allocate(device, size)?, device, shape),

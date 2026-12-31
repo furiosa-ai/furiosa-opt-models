@@ -1,7 +1,7 @@
 //! Where a device opens, the opened device, and its batched copies.
 
+use super::Tensor;
 use super::host::{HostAllocation, HostView, Submitted};
-use super::{Tensor, nbytes};
 use crate::Error;
 use furiosa_opt_models as models;
 use furiosa_opt_std::prelude;
@@ -443,7 +443,7 @@ fn moved<'a, 'py: 'a>(
         .map(|(placed, host)| Ok((placed.as_device()?.clone(), host.as_host()?.0.clone())))
         .collect::<PyResult<Vec<_>>>()?;
     Ok((pairs.into_iter())
-        .filter(|(placed, host)| nbytes(placed) != 0 || host.len() != 0)
+        .filter(|(placed, host)| placed.nbytes() != 0 || host.len() != 0)
         .unzip())
 }
 
