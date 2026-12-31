@@ -43,17 +43,6 @@ pub(crate) trait GenerationExecutor: Executor {
         ))
     }
 
-    /// Return the canonical external cache salt for this loaded model and request identity.
-    fn external_cache_salt(
-        &self,
-        _tenant: Option<&str>,
-        _adapter: Option<&str>,
-    ) -> Result<String, ServeError> {
-        Err(ServeError::Unsupported(
-            "this generation executor does not expose an external cache identity".into(),
-        ))
-    }
-
     /// Return true only if each call honors `context.choice_index()` on choice-scoped events.
     fn supports_choice_fanout(&self) -> bool {
         false

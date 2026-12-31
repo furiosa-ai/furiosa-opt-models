@@ -140,7 +140,7 @@ pub struct ModelConfig {
     pub kv_event_publisher: Option<KvEventPublisherConfig>,
 }
 
-/// vLLM-compatible KV-event endpoints consumed by llm-d's event source.
+/// vLLM-compatible KV-event endpoints consumed by event sources such as llm-d.
 ///
 /// The port at `data_parallel_rank == 0` is the base; each additional local
 /// DP group uses the next port. Configure distinct bases for every model in a
@@ -149,15 +149,9 @@ pub struct ModelConfig {
 #[serde(deny_unknown_fields)]
 pub struct KvEventPublisherConfig {
     pub pod_id: String,
-    /// llm-d v1.1's vLLM-compatible event stream. Cache salts are raw vLLM `extra_keys`.
+    /// vLLM-compatible KV event stream. Cache salts are raw vLLM `extra_keys`.
     pub pub_bind_address: String,
     pub snapshot_bind_address: String,
-    /// Optional Ray SelectionService stream using Dynamo's tagged `extra_keys` profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dynamo_pub_bind_address: Option<String>,
-    /// Optional Dynamo ROUTER replay endpoint. Required with `dynamo_pub_bind_address`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay_bind_address: Option<String>,
 }
 
 impl KvEventPublisherConfig {
@@ -176,49 +170,13 @@ impl KvEventPublisherConfig {
             .map_err(|_| ServeError::Config("KV event data-parallel rank exceeds u32".into()))?;
         endpoint_with_rank(&self.pub_bind_address, last_rank)?;
         endpoint_with_rank(&self.snapshot_bind_address, last_rank)?;
-        match (
-            self.dynamo_pub_bind_address.as_deref(),
-            self.replay_bind_address.as_deref(),
-        ) {
-            (None, None) => {}
-            (Some(dynamo_pub), Some(replay)) if data_parallel == 1 => {
-                endpoint_with_rank(dynamo_pub, 0)?;
-                endpoint_with_rank(replay, 0)?;
-            }
-            (Some(_), Some(_)) => {
-                return Err(ServeError::Unsupported(
-                    "Ray KV event replay currently supports data_parallel=1".into(),
-                ));
-            }
-            _ => {
-                return Err(ServeError::Config(
-                    "dynamo_pub_bind_address and replay_bind_address must be configured together"
-                        .into(),
-                ));
-            }
-        }
         Ok(())
     }
 
-    pub(crate) fn endpoints_for_rank(
-        &self,
-        rank: u32,
-    ) -> Result<(String, String, Option<String>, Option<String>), ServeError> {
-        let dynamo_pub = self
-            .dynamo_pub_bind_address
-            .as_deref()
-            .map(|endpoint| endpoint_with_rank(endpoint, rank))
-            .transpose()?;
-        let replay = self
-            .replay_bind_address
-            .as_deref()
-            .map(|endpoint| endpoint_with_rank(endpoint, rank))
-            .transpose()?;
+    pub(crate) fn endpoints_for_rank(&self, rank: u32) -> Result<(String, String), ServeError> {
         Ok((
             endpoint_with_rank(&self.pub_bind_address, rank)?,
             endpoint_with_rank(&self.snapshot_bind_address, rank)?,
-            dynamo_pub,
-            replay,
         ))
     }
 }
@@ -775,7 +733,7 @@ mod request_limits_tests {
     }
 
     #[test]
-    fn original_llm_d_only_event_config_remains_valid() {
+    fn vllm_compatible_event_config_is_valid() {
         let config: KvEventPublisherConfig = toml::from_str(
             r#"
                 pod_id = "opt-serve-0"
@@ -788,52 +746,8 @@ mod request_limits_tests {
         config.validate("model", 1).unwrap();
         assert_eq!(
             config.endpoints_for_rank(0).unwrap(),
-            (
-                "tcp://0.0.0.0:5557".into(),
-                "tcp://0.0.0.0:5558".into(),
-                None,
-                None,
-            )
+            ("tcp://0.0.0.0:5557".into(), "tcp://0.0.0.0:5558".into(),)
         );
-    }
-
-    #[test]
-    fn ray_event_endpoints_are_optional_but_must_be_configured_as_a_pair() {
-        let config: KvEventPublisherConfig = toml::from_str(
-            r#"
-                pod_id = "opt-serve-0"
-                pub_bind_address = "tcp://0.0.0.0:5557"
-                snapshot_bind_address = "tcp://0.0.0.0:5558"
-                dynamo_pub_bind_address = "tcp://0.0.0.0:5560"
-                replay_bind_address = "tcp://0.0.0.0:5561"
-            "#,
-        )
-        .unwrap();
-
-        config.validate("model", 1).unwrap();
-        assert_eq!(
-            config.endpoints_for_rank(0).unwrap(),
-            (
-                "tcp://0.0.0.0:5557".into(),
-                "tcp://0.0.0.0:5558".into(),
-                Some("tcp://0.0.0.0:5560".into()),
-                Some("tcp://0.0.0.0:5561".into()),
-            )
-        );
-
-        let partial: KvEventPublisherConfig = toml::from_str(
-            r#"
-                pod_id = "opt-serve-0"
-                pub_bind_address = "tcp://0.0.0.0:5557"
-                snapshot_bind_address = "tcp://0.0.0.0:5558"
-                dynamo_pub_bind_address = "tcp://0.0.0.0:5560"
-            "#,
-        )
-        .unwrap();
-        assert!(matches!(
-            partial.validate("model", 1),
-            Err(ServeError::Config(_))
-        ));
     }
 }
 

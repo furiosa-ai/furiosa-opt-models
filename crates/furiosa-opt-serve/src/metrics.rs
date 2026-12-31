@@ -2,6 +2,7 @@
 
 use crate::ServeError;
 use crate::telemetry::replica_load::{
+    KV_CACHE_BLOCK_SIZE_TOKENS_HELP, KV_CACHE_BLOCK_SIZE_TOKENS_METRIC,
     KV_CACHE_BLOCKS_CAPACITY_HELP, KV_CACHE_BLOCKS_CAPACITY_METRIC, KV_CACHE_BLOCKS_RESIDENT_HELP,
     KV_CACHE_BLOCKS_RESIDENT_METRIC, KV_CACHE_USAGE_RATIO_HELP, KV_CACHE_USAGE_RATIO_METRIC,
     REPLICA_QUEUED_REQUESTS_HELP, REPLICA_QUEUED_REQUESTS_METRIC, REPLICA_RESERVED_TOKENS_HELP,
@@ -17,9 +18,14 @@ use std::{
 
 static PROMETHEUS_HANDLE: OnceLock<Result<PrometheusHandle, String>> = OnceLock::new();
 static REPLICA_LOADS: OnceLock<Mutex<BTreeMap<(String, String), ReplicaLoad>>> = OnceLock::new();
+static KV_CACHE_BLOCK_SIZES: OnceLock<Mutex<BTreeMap<(String, String), usize>>> = OnceLock::new();
 
 fn replica_loads() -> &'static Mutex<BTreeMap<(String, String), ReplicaLoad>> {
     REPLICA_LOADS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn kv_cache_block_sizes() -> &'static Mutex<BTreeMap<(String, String), usize>> {
+    KV_CACHE_BLOCK_SIZES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 fn write_replica_load(model: &str, group: &str, load: ReplicaLoad) {
@@ -63,6 +69,21 @@ pub(crate) fn record_reserved_replica_tokens(model: &str, group: usize, reserved
     write_replica_load(&key.0, &key.1, load);
 }
 
+/// Record the native token quantum used by one llm-d event publisher.
+pub(crate) fn record_kv_cache_block_size_tokens(model: &str, group: usize, block_size: usize) {
+    let key = (model.to_owned(), group.to_string());
+    kv_cache_block_sizes()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key.clone(), block_size);
+    metrics::gauge!(
+        KV_CACHE_BLOCK_SIZE_TOKENS_METRIC,
+        "model" => key.0,
+        "dp_group" => key.1
+    )
+    .set(block_size as f64);
+}
+
 /// Reapply replica gauges after a recorder is installed or before a scrape.
 pub(crate) fn refresh_replica_load_metrics() {
     let loads = replica_loads()
@@ -73,6 +94,20 @@ pub(crate) fn refresh_replica_load_metrics() {
         .collect::<Vec<_>>();
     for (model, group, load) in loads {
         write_replica_load(&model, &group, load);
+    }
+    let block_sizes = kv_cache_block_sizes()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .map(|((model, group), block_size)| (model.clone(), group.clone(), *block_size))
+        .collect::<Vec<_>>();
+    for (model, group, block_size) in block_sizes {
+        metrics::gauge!(
+            KV_CACHE_BLOCK_SIZE_TOKENS_METRIC,
+            "model" => model,
+            "dp_group" => group
+        )
+        .set(block_size as f64);
     }
 }
 
@@ -102,6 +137,10 @@ pub(crate) fn prometheus_handle() -> Result<PrometheusHandle, ServeError> {
                 KV_CACHE_BLOCKS_RESIDENT_HELP
             );
             metrics::describe_gauge!(KV_CACHE_USAGE_RATIO_METRIC, KV_CACHE_USAGE_RATIO_HELP);
+            metrics::describe_gauge!(
+                KV_CACHE_BLOCK_SIZE_TOKENS_METRIC,
+                KV_CACHE_BLOCK_SIZE_TOKENS_HELP
+            );
             refresh_replica_load_metrics();
             Ok(handle)
         })

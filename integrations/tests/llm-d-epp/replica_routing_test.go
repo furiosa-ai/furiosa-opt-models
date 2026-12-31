@@ -155,12 +155,18 @@ func readDocumentedConfig(t *testing.T) endpointPickerConfig {
 	if err != nil {
 		t.Fatalf("read replica-selection documentation: %v", err)
 	}
+	if !strings.Contains(string(doc), "llm-d.ai/engine-type: furiosa-opt-serve") {
+		t.Fatal("llm-d EPP documentation must label furiosa-opt-serve pods for engine metric selection")
+	}
+	if !strings.Contains(string(doc), "app: furiosa-opt-serve") {
+		t.Fatal("llm-d EPP documentation must label furiosa-opt-serve pods for KV-event discovery")
+	}
 	section := strings.Index(string(doc), "## llm-d Endpoint Picker")
 	if section < 0 {
 		t.Fatal("llm-d EPP configuration section is missing")
 	}
 	content := string(doc)[section:]
-	start := strings.Index(content, "```yaml\n")
+	start := strings.Index(content, "```yaml\nplugins:")
 	if start < 0 {
 		t.Fatal("llm-d EPP YAML configuration is missing")
 	}

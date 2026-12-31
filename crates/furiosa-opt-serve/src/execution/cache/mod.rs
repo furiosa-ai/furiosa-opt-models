@@ -29,11 +29,6 @@ use crate::telemetry::replica_load::{
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SEQUENCE_LEASE_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Copy)]
-pub(crate) enum EventWireProfile {
-    Llmd,
-    Dynamo,
-}
 static KV_CACHE_CAPACITY_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static KV_CACHE_RESIDENT_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
@@ -76,17 +71,15 @@ pub struct CacheNamespace {
     event_identity: Option<CacheEventIdentity>,
 }
 
-/// External router identity projected from this native cache namespace.
+/// vLLM-compatible event identity projected from this native cache namespace.
 ///
 /// The namespace itself remains the key used by PrefixIndex. These fields are a
-/// projection for the vLLM-compatible event streams. llm-d uses an immutable
-/// model alias and tenant-only salt; AI-Dynamo uses the full checkpoint and
-/// tenant salt. Each profile also includes the optional LoRA identity.
+/// projection consumed by external KV-event sources. The topic carries the
+/// model alias, and the first block carries the request tenant salt.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct CacheEventIdentity {
     pub(crate) model_name: String,
     pub(crate) llmd_cache_salt: String,
-    pub(crate) dynamo_cache_salt: String,
     pub(crate) llmd_lora_name: Option<String>,
 }
 
@@ -150,18 +143,25 @@ struct PagedCacheInner {
     pools: BTreeMap<PoolId, BlockPool>,
     block_tokens: Vec<usize>,
     prefix_index: Option<PrefixIndex>,
-    prefix_events: Arc<PrefixEventJournal>,
+    prefix_events: Option<Arc<PrefixEventJournal>>,
 }
 
 impl PagedCache {
     /// Create logical pools and enable prefix reuse when one aligned quantum fits every pool.
     pub fn new(pool_configs: Vec<PagedPoolConfig>) -> Result<Self, ServeError> {
-        Self::new_with_event_journal(pool_configs, PrefixEventJournal::new(0))
+        Self::new_inner(pool_configs, None)
     }
 
     pub(crate) fn new_with_event_journal(
         pool_configs: Vec<PagedPoolConfig>,
         prefix_events: Arc<PrefixEventJournal>,
+    ) -> Result<Self, ServeError> {
+        Self::new_inner(pool_configs, Some(prefix_events))
+    }
+
+    fn new_inner(
+        pool_configs: Vec<PagedPoolConfig>,
+        prefix_events: Option<Arc<PrefixEventJournal>>,
     ) -> Result<Self, ServeError> {
         if pool_configs.is_empty() {
             return Err(ServeError::Config(
@@ -212,7 +212,10 @@ impl PagedCache {
             .inner
             .lock()
             .map_err(|_| ServeError::Internal("paged-cache lock is poisoned".into()))?;
-        Ok(cache.prefix_events.snapshot(cache.prefix_index.as_ref()))
+        let journal = cache.prefix_events.as_ref().ok_or_else(|| {
+            ServeError::Unsupported("KV event publishing is not enabled for this cache".into())
+        })?;
+        Ok(journal.snapshot(cache.prefix_index.as_ref()))
     }
 
     /// Replay retained prefix mutations after `after_sequence`, or require a full snapshot.
@@ -224,7 +227,22 @@ impl PagedCache {
             .inner
             .lock()
             .map_err(|_| ServeError::Internal("paged-cache lock is poisoned".into()))?;
-        Ok(cache.prefix_events.replay_after(after_sequence))
+        cache
+            .prefix_events
+            .as_ref()
+            .map(|journal| journal.replay_after(after_sequence))
+            .ok_or_else(|| {
+                ServeError::Unsupported("KV event publishing is not enabled for this cache".into())
+            })
+    }
+
+    pub(crate) fn prefix_block_size_tokens(&self) -> Option<usize> {
+        self.inner.lock().ok().and_then(|cache| {
+            cache
+                .prefix_index
+                .as_ref()
+                .map(PrefixIndex::event_block_size)
+        })
     }
 
     /// Cache identity used by the loaded-decoder adapter to reject pages from another cache.
@@ -634,13 +652,22 @@ impl PagedCache {
         let PagedCacheInner {
             prefix_index,
             pools,
+            prefix_events,
             ..
         } = &mut *cache;
         let Some(index) = prefix_index.as_mut() else {
             return Ok(false);
         };
-        let events = index.insert(namespace.clone(), tokens, &pages_by_quantum, pools)?;
-        cache.prefix_events.record(events)?;
+        let events = index.insert(
+            namespace.clone(),
+            tokens,
+            &pages_by_quantum,
+            pools,
+            prefix_events.is_some(),
+        )?;
+        if let (Some(journal), Some(events)) = (prefix_events.as_ref(), events) {
+            journal.record(events)?;
+        }
         Ok(true)
     }
 
@@ -650,9 +677,9 @@ impl PagedCache {
             return;
         };
         if let Some(index) = cache.prefix_index.take() {
-            let _ = cache
-                .prefix_events
-                .record(vec![PrefixCacheEvent::AllBlocksCleared]);
+            if let Some(journal) = &cache.prefix_events {
+                let _ = journal.record(vec![PrefixCacheEvent::AllBlocksCleared]);
+            }
             drop(index);
         }
         for pool in cache.pools.values_mut() {
@@ -718,20 +745,21 @@ impl PagedCacheInner {
 
     /// Evict one least-recently-used prefix leaf whose pages have no live request owners.
     fn evict_lru_prefix(&mut self) -> Result<bool, ServeError> {
-        let evicted = match &mut self.prefix_index {
-            Some(index) => index.evict_lru_leaf(&mut self.pools)?,
-            None => None,
+        let collect_event = self.prefix_events.is_some();
+        let (evicted, event) = match &mut self.prefix_index {
+            Some(index) => index.evict_lru_leaf(&mut self.pools, collect_event)?,
+            None => (false, None),
         };
-        if let Some((block_id, namespace)) = evicted {
+        if evicted {
             metrics::counter!("opt_serve_kv_cache_prefix_evictions_total").increment(1);
-            self.prefix_events
-                .record(vec![PrefixCacheEvent::BlockRemoved {
+            if let (Some(journal), Some((block_id, namespace))) = (&self.prefix_events, event) {
+                journal.record(vec![PrefixCacheEvent::BlockRemoved {
                     block_id,
                     namespace,
                 }])?;
-            return Ok(true);
+            }
         }
-        Ok(false)
+        Ok(evicted)
     }
 
     fn allocate_with_eviction(
@@ -858,7 +886,12 @@ mod tests {
         let cache =
             PagedCache::new_with_event_journal(vec![PagedPoolConfig::new(2, 4).unwrap()], events)
                 .unwrap();
-        let namespace = CacheNamespace::new("event-source");
+        let namespace =
+            CacheNamespace::new("event-source").with_event_identity(CacheEventIdentity {
+                model_name: "event-source".into(),
+                llmd_cache_salt: "default".into(),
+                llmd_lora_name: None,
+            });
         let indexed = index_prompt(&cache, namespace.clone(), &[1, 2, 3, 4]);
 
         let initial = cache.prefix_event_snapshot().unwrap();
@@ -906,11 +939,27 @@ mod tests {
     }
 
     #[test]
+    fn event_collection_is_opt_in_for_ordinary_caches() {
+        let cache = PagedCache::new(vec![PagedPoolConfig::new(2, 4).unwrap()]).unwrap();
+        let indexed = index_prompt(&cache, CacheNamespace::new("ordinary"), &[1, 2, 3, 4]);
+        assert_eq!(indexed.page_counts(), [2]);
+        assert!(matches!(
+            cache.prefix_event_snapshot(),
+            Err(ServeError::Unsupported(message))
+                if message == "KV event publishing is not enabled for this cache"
+        ));
+    }
+
+    #[test]
     fn concurrent_prefix_snapshots_and_mutations_keep_one_lock_order() {
         use std::sync::Barrier;
         use std::time::Duration;
 
-        let cache = PagedCache::new(vec![PagedPoolConfig::new(2, 4).unwrap()]).unwrap();
+        let cache = PagedCache::new_with_event_journal(
+            vec![PagedPoolConfig::new(2, 4).unwrap()],
+            PrefixEventJournal::new(0),
+        )
+        .unwrap();
         let barrier = Arc::new(Barrier::new(2));
         let (writer_done_sender, writer_done_receiver) = std::sync::mpsc::channel();
         let (reader_done_sender, reader_done_receiver) = std::sync::mpsc::channel();

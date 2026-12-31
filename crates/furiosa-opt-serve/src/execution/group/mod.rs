@@ -96,6 +96,7 @@ pub(super) struct WorkerInfo {
     pub(super) rows: usize,
     pub(super) output_width: Option<usize>,
     pub(super) output: DecoderOutput,
+    pub(super) cache_block_size_tokens: Option<usize>,
 }
 
 impl DecoderGroupHandle {
@@ -464,6 +465,7 @@ async fn initialize_worker(
     let step_budget = effective_scheduler.step_token_budget;
     let scheduler = Scheduler::new(effective_scheduler)?.with_prompt_slots(profile.prompt_slots());
     let cache_namespace_prefix = cache_namespace_prefix(model, snapshot);
+    let cache_block_size_tokens = group.prefix_block_size_tokens();
     Ok((
         WorkerState {
             group_index,
@@ -485,6 +487,7 @@ async fn initialize_worker(
             rows: profile.row_limit(),
             output_width: profile.output_width(),
             output,
+            cache_block_size_tokens,
         },
     ))
 }

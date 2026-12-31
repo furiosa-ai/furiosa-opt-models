@@ -230,6 +230,7 @@ impl DecoderExecutor {
         let model_alias = model.alias.clone();
         let mut workers = Vec::with_capacity(model.data_parallel);
         let mut route_states = Vec::with_capacity(model.data_parallel);
+        let mut cache_block_sizes = Vec::with_capacity(model.data_parallel);
         let mut common_info = None;
         let accepting = Arc::new(AtomicBool::new(true));
 
@@ -290,12 +291,16 @@ impl DecoderExecutor {
                 info.window != startup.window
                     || info.rows != startup.rows
                     || info.output != startup.output
+                    || info.cache_block_size_tokens != startup.cache_block_size_tokens
             }) {
                 workers.push(worker);
                 stop_decoder_groups(&workers).await;
                 return Err(ServeError::Unsupported(
-                    "DP replicas expose different decoder limits".into(),
+                    "DP replicas expose different decoder limits or KV cache block sizes".into(),
                 ));
+            }
+            if let Some(block_size_tokens) = startup.cache_block_size_tokens {
+                cache_block_sizes.push((group_index, block_size_tokens));
             }
             common_info = Some(startup);
             let id = GroupId::new(group_index as u32);
@@ -308,6 +313,13 @@ impl DecoderExecutor {
                 context_window = startup.window,
                 row_limit = startup.rows,
                 "loaded opt-models decoder group"
+            );
+        }
+        for (group_index, block_size_tokens) in cache_block_sizes {
+            crate::metrics::record_kv_cache_block_size_tokens(
+                &model.alias,
+                group_index,
+                block_size_tokens,
             );
         }
         let router = DpRouter::new(router_profile, model.alias.clone(), route_states)?;
@@ -467,25 +479,6 @@ impl GenerationExecutor for DecoderExecutor {
         tokio::task::spawn_blocking(move || processor.prepare_prompt(&request, &limits))
             .await
             .map_err(|error| ServeError::Internal(format!("prompt tokenization task: {error}")))?
-    }
-
-    fn external_cache_salt(
-        &self,
-        tenant: Option<&str>,
-        adapter: Option<&str>,
-    ) -> Result<String, ServeError> {
-        let namespace = request_namespace(
-            &self.cache_namespace_prefix,
-            &self.model_alias,
-            tenant.unwrap_or("default"),
-            adapter,
-        );
-        namespace
-            .event_identity()
-            .map(|identity| identity.dynamo_cache_salt.clone())
-            .ok_or_else(|| {
-                ServeError::Internal("loaded model has no external cache identity".into())
-            })
     }
 
     fn supports_choice_fanout(&self) -> bool {
@@ -804,19 +797,12 @@ pub(super) fn request_namespace(
     tenant: &str,
     adapter: Option<&str>,
 ) -> CacheNamespace {
-    let revision = model_revision
-        .strip_prefix(model_alias)
-        .and_then(|suffix| suffix.strip_prefix(':'))
-        .unwrap_or(model_revision);
     let scope = serde_json::to_string(&(model_revision, tenant, adapter))
         .expect("request namespace strings serialize");
     let llmd_cache_salt = tenant.to_owned();
-    let dynamo_cache_salt =
-        serde_json::to_string(&(revision, tenant)).expect("request cache salt strings serialize");
     CacheNamespace::new(scope).with_event_identity(crate::execution::cache::CacheEventIdentity {
         model_name: model_alias.to_owned(),
         llmd_cache_salt,
-        dynamo_cache_salt,
         llmd_lora_name: adapter.map(str::to_owned),
     })
 }
@@ -888,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn external_event_identity_maps_revision_and_tenant_without_changing_native_scope() {
+    fn external_event_identity_maps_model_and_tenant_without_changing_native_scope() {
         let namespace = request_namespace(
             "chat-model:file://checkpoint-revision",
             "chat-model",
@@ -898,10 +884,6 @@ mod tests {
         let identity = namespace.event_identity().unwrap();
         assert_eq!(identity.model_name, "chat-model");
         assert_eq!(identity.llmd_cache_salt, "tenant-a");
-        assert_eq!(
-            identity.dynamo_cache_salt,
-            "[\"file://checkpoint-revision\",\"tenant-a\"]"
-        );
         assert_eq!(identity.llmd_lora_name.as_deref(), Some("adapter-a"));
         assert!(validate_llmd_cache_salt(&namespace, Some(&identity.llmd_cache_salt)).is_ok());
         assert!(matches!(

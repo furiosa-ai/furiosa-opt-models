@@ -11,12 +11,12 @@ use uuid::Uuid;
 use super::{CacheNamespace, PrefixIndex, ServeError};
 
 const RETAINED_EVENT_BATCHES: usize = 10_000;
+const RETAINED_EVENTS: usize = 65_536;
 
-/// One live cache page as represented by the native prefix index.
+/// One live cache page as represented by the llm-d vLLM event contract.
 ///
-/// `block_id` is an opaque event identity. Router integrations hash the token IDs
-/// with their own request-side algorithm; they must preserve this ID only for
-/// store/remove pairing and the parent chain.
+/// `block_id` and `parent_block_id` use the same request-side prefix hash chain
+/// as llm-d's `prefixhash` producer. The native radix node ID stays private.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PrefixEventBlock {
     pub(crate) block_id: u64,
@@ -67,6 +67,8 @@ pub(crate) enum PrefixEventReplay {
 #[derive(Debug)]
 struct JournalState {
     next_sequence: u64,
+    retained_events: usize,
+    trimmed_through: Option<u64>,
     batches: VecDeque<PrefixEventBatch>,
 }
 
@@ -89,6 +91,8 @@ impl PrefixEventJournal {
             data_parallel_rank,
             state: Mutex::new(JournalState {
                 next_sequence: 0,
+                retained_events: 0,
+                trimmed_through: None,
                 batches: VecDeque::new(),
             }),
         })
@@ -106,13 +110,45 @@ impl PrefixEventJournal {
         state.next_sequence = sequence
             .checked_add(1)
             .ok_or_else(|| ServeError::Internal("prefix-event sequence exhausted".into()))?;
+        state.retained_events = state.retained_events.saturating_add(events.len());
         state
             .batches
             .push_back(PrefixEventBatch { sequence, events });
-        if state.batches.len() > RETAINED_EVENT_BATCHES {
-            state.batches.pop_front();
+        while state.batches.len() > RETAINED_EVENT_BATCHES
+            || state.retained_events > RETAINED_EVENTS
+        {
+            if let Some(trimmed) = state.batches.pop_front() {
+                state.retained_events = state.retained_events.saturating_sub(trimmed.events.len());
+                state.trimmed_through = Some(trimmed.sequence);
+            }
         }
         Ok(())
+    }
+
+    pub(super) fn prefix_seed(model_name: &str, cache_salt: &str) -> u64 {
+        use xxhash_rust::xxh64::xxh64;
+
+        let mut seed_bytes = Vec::with_capacity(16 + model_name.len() + cache_salt.len());
+        seed_bytes.extend_from_slice(&(model_name.len() as u64).to_le_bytes());
+        seed_bytes.extend_from_slice(model_name.as_bytes());
+        seed_bytes.extend_from_slice(&(cache_salt.len() as u64).to_le_bytes());
+        seed_bytes.extend_from_slice(cache_salt.as_bytes());
+        xxh64(&seed_bytes, 0)
+    }
+
+    pub(super) fn prefix_hash(seed: u64, token_ids: &[u32], parent_hash: Option<u64>) -> u64 {
+        use xxhash_rust::xxh64::xxh64;
+
+        let mut token_bytes = Vec::with_capacity(token_ids.len() * std::mem::size_of::<u32>());
+        for token in token_ids {
+            token_bytes.extend_from_slice(&token.to_le_bytes());
+        }
+        let block_hash = xxh64(&token_bytes, 0);
+        let previous = parent_hash.unwrap_or(seed);
+        let mut chain_bytes = [0u8; 16];
+        chain_bytes[..8].copy_from_slice(&block_hash.to_le_bytes());
+        chain_bytes[8..].copy_from_slice(&previous.to_le_bytes());
+        xxh64(&chain_bytes, 0)
     }
 
     pub(super) fn snapshot(&self, index: Option<&PrefixIndex>) -> PrefixEventSnapshot {
@@ -143,8 +179,11 @@ impl PrefixEventJournal {
         let expected = after_sequence.map_or(0, |sequence| sequence.saturating_add(1));
         let cursor_is_ahead = after_sequence
             .is_some_and(|sequence| latest_sequence.is_none_or(|latest| sequence > latest));
-        let replay_gap = expected < state.next_sequence
-            && oldest_sequence.is_some_and(|oldest| expected < oldest);
+        let replay_gap = state
+            .trimmed_through
+            .is_some_and(|trimmed_through| expected <= trimmed_through)
+            || (expected < state.next_sequence
+                && oldest_sequence.is_some_and(|oldest| expected < oldest));
         if cursor_is_ahead || replay_gap {
             return PrefixEventReplay::SnapshotRequired {
                 oldest_sequence,
@@ -180,6 +219,29 @@ mod tests {
                 oldest_sequence: Some(1),
                 latest_sequence: Some(latest),
             } if latest == RETAINED_EVENT_BATCHES as u64
+        ));
+    }
+
+    #[test]
+    fn one_large_batch_is_trimmed_and_requires_an_authoritative_snapshot() {
+        let journal = PrefixEventJournal::new(0);
+        journal
+            .record(vec![
+                PrefixCacheEvent::AllBlocksCleared;
+                RETAINED_EVENTS + 1
+            ])
+            .unwrap();
+
+        assert!(matches!(
+            journal.replay_after(None),
+            PrefixEventReplay::SnapshotRequired {
+                oldest_sequence: None,
+                latest_sequence: Some(0),
+            }
+        ));
+        assert!(matches!(
+            journal.replay_after(Some(0)),
+            PrefixEventReplay::Available(events) if events.is_empty()
         ));
     }
 

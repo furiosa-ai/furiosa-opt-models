@@ -32,7 +32,8 @@ pub struct DecoderGroupInstance {
     pub(super) device: Device,
     pub(super) cache: PagedCache,
     pub(super) kv_event_publisher: Option<LlmdEventPublisher>,
-    pub(super) prefix_events: std::sync::Arc<PrefixEventJournal>,
+    pub(super) prefix_events: Option<std::sync::Arc<PrefixEventJournal>>,
+    prefix_block_size_tokens: Option<usize>,
     pub(super) profile: DecoderGroupProfile,
     pub(super) poisoned: bool,
     pub(super) host_prefixes: super::offload::HostPrefixes,
@@ -74,6 +75,9 @@ impl DecoderGroupInstance {
     pub(crate) fn adapter_slots(&self) -> usize {
         self.decoder.adapter_slots()
     }
+    pub(crate) fn prefix_block_size_tokens(&self) -> Option<usize> {
+        self.prefix_block_size_tokens
+    }
     pub(crate) fn adapter(
         &mut self,
         name: &str,
@@ -98,11 +102,16 @@ impl DecoderGroupInstance {
         self.host_prefixes.clear();
         let blocks = self.decoder.cache_blocks();
         self.decoder.reset_attachment();
-        let layout = super::super::cache_layout::CacheLayout::new_with_events(
-            self.decoder.cache_spec(),
-            blocks,
-            self.prefix_events.clone(),
-        )?;
+        let layout = match &self.prefix_events {
+            Some(events) => super::super::cache_layout::CacheLayout::new_with_events(
+                self.decoder.cache_spec(),
+                blocks,
+                events.clone(),
+            )?,
+            None => {
+                super::super::cache_layout::CacheLayout::new(self.decoder.cache_spec(), blocks)?
+            }
+        };
         layout.attach_decoder(&mut self.decoder)?;
         self.cache = layout.cache;
         if let Some(publisher) = &self.kv_event_publisher {

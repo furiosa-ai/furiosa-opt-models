@@ -104,33 +104,36 @@ impl DecoderGroupLoadPlan {
             topology: self.topology,
             decoder: decoder.profile(),
         };
-        let prefix_events = PrefixEventJournal::new(self.data_parallel_rank);
-        let layout = CacheLayout::new_with_events(
-            decoder.cache_spec(),
-            self.cache_budget.blocks.get(),
-            prefix_events.clone(),
-        )?;
+        let prefix_events = self
+            .kv_event_publisher
+            .as_ref()
+            .map(|_| PrefixEventJournal::new(self.data_parallel_rank));
+        let layout = match &prefix_events {
+            Some(events) => CacheLayout::new_with_events(
+                decoder.cache_spec(),
+                self.cache_budget.blocks.get(),
+                events.clone(),
+            )?,
+            None => CacheLayout::new(decoder.cache_spec(), self.cache_budget.blocks.get())?,
+        };
         layout.attach_decoder(&mut decoder)?;
         let kv_event_publisher = self
             .kv_event_publisher
             .map(|config| {
-                let (
-                    pub_bind_address,
-                    snapshot_bind_address,
-                    dynamo_pub_bind_address,
-                    replay_bind_address,
-                ) = config.endpoints_for_rank(self.data_parallel_rank)?;
+                let (pub_bind_address, snapshot_bind_address) =
+                    config.endpoints_for_rank(self.data_parallel_rank)?;
                 crate::execution::cache::LlmdEventPublisher::start(
                     layout.cache.clone(),
                     config.pod_id,
                     self.model_alias.clone(),
                     pub_bind_address,
                     snapshot_bind_address,
-                    dynamo_pub_bind_address,
-                    replay_bind_address,
                 )
             })
             .transpose()?;
+        let prefix_block_size_tokens = kv_event_publisher
+            .as_ref()
+            .and_then(|_| layout.cache.prefix_block_size_tokens());
         Ok(DecoderGroupInstance {
             decoder,
             draft: None,
@@ -138,6 +141,7 @@ impl DecoderGroupLoadPlan {
             cache: layout.cache,
             kv_event_publisher,
             prefix_events,
+            prefix_block_size_tokens,
             profile,
             poisoned: false,
             host_prefixes: super::offload::HostPrefixes::new(self.host_kv_bytes),

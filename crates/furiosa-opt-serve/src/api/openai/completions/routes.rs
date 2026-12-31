@@ -4,52 +4,18 @@ use super::*;
 use std::sync::Arc;
 use axum::Json;
 
-const FURIOSA_OPT_SERVE_EXTENSION: &str = "_furiosa_opt_serve";
-
 pub(crate) async fn chat_completions(
     axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
     request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let body = crate::api::http::parse_json(request)?;
-    let (mut wire, routing) = parse_chat_completion(body)?;
-    let (prompt_token_ids, cache_salt) = match routing {
-        Some(routing) => {
-            if let Some(selection_id) = routing.selection_id {
-                wire.request_id = Some(selection_id);
-            }
-            (Some(routing.prompt_token_ids), Some(routing.cache_salt))
-        }
-        None => (None, None),
-    };
-    chat_completions_inner(engine, wire, prompt_token_ids, cache_salt).await
-}
-
-/// Optional replica-selection context carried alongside Chat Completions fields.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FuriosaOptServeRoutingEnvelope {
-    ray: RayRoutingContext,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RayRoutingContext {
-    prompt_token_ids: Vec<u32>,
-    cache_salt: String,
-    selection_id: String,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum ChatCacheSalt {
-    Llmd(String),
-    Dynamo(String),
+    let (wire, routing) = parse_chat_completion(body)?;
+    chat_completions_inner(engine, wire, routing).await
 }
 
 struct ChatRoutingContext {
     prompt_token_ids: Vec<u32>,
-    cache_salt: ChatCacheSalt,
-    selection_id: Option<String>,
-    requires_streaming: bool,
+    cache_salt: String,
 }
 
 fn parse_chat_completion(
@@ -58,63 +24,22 @@ fn parse_chat_completion(
     let object = body
         .as_object_mut()
         .ok_or_else(|| ServeError::InvalidRequest("chat request must be a JSON object".into()))?;
-    let ray_routing = object
-        .remove(FURIOSA_OPT_SERVE_EXTENSION)
-        .map(|value| serde_json::from_value::<FuriosaOptServeRoutingEnvelope>(value))
-        .transpose()?
-        .map(|envelope| envelope.ray);
     let llmd_routing = parse_llmd_routing(object)?;
-    if ray_routing.is_some() && llmd_routing.is_some() {
-        return Err(ServeError::InvalidRequest(
-            "chat request cannot contain both Ray and llm-d routing context".into(),
-        ));
-    }
-    let routing = match (ray_routing, llmd_routing) {
-        (Some(ray), None) => {
-            if ray.prompt_token_ids.is_empty()
-                || ray.cache_salt.is_empty()
-                || ray.selection_id.is_empty()
-            {
-                return Err(ServeError::InvalidRequest(
-                    "Ray routing context fields must not be empty".into(),
-                ));
-            }
-            Some(ChatRoutingContext {
-                prompt_token_ids: ray.prompt_token_ids,
-                cache_salt: ChatCacheSalt::Dynamo(ray.cache_salt),
-                selection_id: Some(ray.selection_id),
-                requires_streaming: true,
-            })
-        }
-        (None, Some((prompt_token_ids, cache_salt))) => Some(ChatRoutingContext {
-            prompt_token_ids,
-            cache_salt: ChatCacheSalt::Llmd(cache_salt),
-            selection_id: None,
-            requires_streaming: false,
-        }),
-        (None, None) => None,
-        (Some(_), Some(_)) => unreachable!("mutually exclusive routing contexts were checked"),
-    };
+    let routing = llmd_routing.map(|(prompt_token_ids, cache_salt)| ChatRoutingContext {
+        prompt_token_ids,
+        cache_salt,
+    });
     let request: ChatCompletionRequest = serde_json::from_value(body)?;
-    if routing
-        .as_ref()
-        .is_some_and(|routing| routing.requires_streaming && request.stream != Some(true))
-    {
-        return Err(ServeError::InvalidRequest(
-            "Ray cache-aware routing requires streaming for token-load lifecycle tracking".into(),
-        ));
-    }
     Ok((request, routing))
 }
 
 #[derive(serde::Serialize)]
 pub(crate) struct TokenizedChatPrompt {
     prompt_token_ids: Vec<u32>,
-    cache_salt: String,
 }
 
-/// Render text chat with furiosa-opt-serve's tokenizer before a replica router
-/// selects a worker, so routing and generation use the same prompt token IDs.
+/// Render text chat before replica selection so routing and generation use the
+/// same prompt token IDs.
 pub(crate) async fn tokenize_chat_completion(
     axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
     request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
@@ -123,7 +48,7 @@ pub(crate) async fn tokenize_chat_completion(
     let wire: ChatCompletionRequest = serde_json::from_value(body)?;
     if wire.adapter.is_some() || wire.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
         return Err(ServeError::Unsupported(
-            "cache-aware replica routing currently supports text chat without adapters or tools"
+            "preselection tokenization currently supports text chat without adapters or tools"
                 .into(),
         ));
     }
@@ -134,11 +59,7 @@ pub(crate) async fn tokenize_chat_completion(
     };
     let input = GenerateInput::new(prompt, 1, sampling)?;
     let prompt_token_ids = engine.prepare_prompt(&wire.model, input).await?;
-    let cache_salt = engine.external_cache_salt(&wire.model, wire.user.as_deref(), None)?;
-    Ok(Json(TokenizedChatPrompt {
-        prompt_token_ids,
-        cache_salt,
-    }))
+    Ok(Json(TokenizedChatPrompt { prompt_token_ids }))
 }
 
 fn parse_llmd_routing(
@@ -184,9 +105,16 @@ fn parse_llmd_routing(
 async fn chat_completions_inner(
     engine: Arc<ServingEngine>,
     wire: ChatCompletionRequest,
-    prompt_token_ids: Option<Vec<u32>>,
-    cache_salt: Option<ChatCacheSalt>,
+    routing: Option<ChatRoutingContext>,
 ) -> Result<Response, ServeError> {
+    if routing
+        .as_ref()
+        .is_some_and(|routing| wire.user.as_deref().unwrap_or("default") != routing.cache_salt)
+    {
+        return Err(ServeError::InvalidRequest(
+            "llm-d cache_salt must match the request user tenant".into(),
+        ));
+    }
     if wire.logprobs.unwrap_or(false)
         || wire.top_logprobs.is_some_and(|value| value != 0)
         || wire.prompt_logprobs.is_some()
@@ -296,7 +224,10 @@ async fn chat_completions_inner(
             "structured generation is unsupported by this greedy frontend".into(),
         ));
     }
-    let prompt = match prompt_token_ids {
+    let prompt = match routing
+        .as_ref()
+        .map(|routing| routing.prompt_token_ids.clone())
+    {
         Some(token_ids) => crate::request::Prompt::TokenIds(token_ids),
         None => prompt(
             wire.messages,
@@ -330,23 +261,7 @@ async fn chat_completions_inner(
         Some(constraint) => input.with_constraint(constraint),
         None => input,
     };
-    let llmd_cache_salt = match cache_salt {
-        Some(ChatCacheSalt::Llmd(cache_salt)) => Some(cache_salt),
-        Some(ChatCacheSalt::Dynamo(cache_salt)) => {
-            let expected = engine.external_cache_salt(
-                &model,
-                wire.user.as_deref(),
-                wire.adapter.as_deref(),
-            )?;
-            if cache_salt != expected {
-                return Err(ServeError::InvalidRequest(
-                    "Ray cache_salt does not match the selected checkpoint and tenant".into(),
-                ));
-            }
-            None
-        }
-        None => None,
-    };
+    let llmd_cache_salt = routing.map(|routing| routing.cache_salt);
     let mut metadata = RequestMetadata::default()
         .with_id(request_id)
         .with_tenant(wire.user)
@@ -407,40 +322,11 @@ mod tests {
         })
     }
 
-    fn routing_body() -> Value {
-        let mut body = chat_body();
-        body.as_object_mut().unwrap().insert(
-            FURIOSA_OPT_SERVE_EXTENSION.into(),
-            serde_json::json!({
-                "ray": {
-                    "prompt_token_ids": [11, 12, 13],
-                    "cache_salt": "[\"revision\",\"tenant-a\"]",
-                    "selection_id": "ray-request-1",
-                }
-            }),
-        );
-        body
-    }
-
     #[test]
     fn ordinary_chat_body_uses_the_standard_request_without_routing_context() {
         let (request, routing) = parse_chat_completion(chat_body()).unwrap();
         assert_eq!(request.model, "model-alias");
         assert!(routing.is_none());
-    }
-
-    #[test]
-    fn ray_envelope_is_stripped_before_strict_openai_decoding() {
-        let (request, routing) = parse_chat_completion(routing_body()).unwrap();
-        let routing = routing.unwrap();
-        assert_eq!(request.model, "model-alias");
-        assert_eq!(routing.prompt_token_ids, [11, 12, 13]);
-        assert_eq!(
-            routing.cache_salt,
-            ChatCacheSalt::Dynamo("[\"revision\",\"tenant-a\"]".into())
-        );
-        assert_eq!(routing.selection_id.as_deref(), Some("ray-request-1"));
-        assert!(routing.requires_streaming);
     }
 
     #[test]
@@ -457,29 +343,17 @@ mod tests {
         let routing = routing.unwrap();
         assert_eq!(request.model, "model-alias");
         assert_eq!(routing.prompt_token_ids, [11, 12, 13]);
-        assert_eq!(routing.cache_salt, ChatCacheSalt::Llmd("tenant-a".into()));
-        assert!(routing.selection_id.is_none());
-        assert!(!routing.requires_streaming);
+        assert_eq!(routing.cache_salt, "tenant-a");
     }
 
     #[test]
-    fn chat_route_rejects_partial_or_mixed_routing_contexts() {
+    fn chat_route_rejects_partial_llmd_routing_context() {
         let mut partial = chat_body();
         partial
             .as_object_mut()
             .unwrap()
             .insert("cache_salt".into(), Value::String("tenant-a".into()));
         assert!(parse_chat_completion(partial).is_err());
-
-        let mut mixed = routing_body();
-        mixed.as_object_mut().unwrap().extend([
-            ("cache_salt".into(), Value::String("tenant-a".into())),
-            (
-                "kv_transfer_params".into(),
-                serde_json::json!({"prompt_token_ids": [11, 12, 13]}),
-            ),
-        ]);
-        assert!(parse_chat_completion(mixed).is_err());
     }
 
     #[test]
@@ -489,6 +363,17 @@ mod tests {
             .unwrap()
             .insert("prompt_token_ids".into(), serde_json::json!([11, 12, 13]));
         assert!(parse_chat_completion(body).is_err());
+    }
+
+    #[test]
+    fn tokenize_response_exposes_only_prompt_token_ids() {
+        let response = TokenizedChatPrompt {
+            prompt_token_ids: vec![11, 12, 13],
+        };
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({"prompt_token_ids": [11, 12, 13]})
+        );
     }
 }
 

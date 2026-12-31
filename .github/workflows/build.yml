@@ -127,7 +127,7 @@ jobs:
         with:
           go-version-file: integrations/tests/llm-d-epp/go.mod
 
-      - name: Test furiosa-opt-serve metrics with llm-d EPP plugins
+      - name: Test llm-d event hashes and furiosa-opt-serve metrics
         working-directory: integrations/tests/llm-d-epp
         run: go test -mod=readonly ./...
 
@@ -319,13 +319,12 @@ jobs:
 
           uv build crates/furiosa-opt-python --wheel --out-dir products
 
-      - name: Build and verify framework and Ray routing wheels
+      - name: Build and verify framework wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
-          uv build crates/furiosa-opt-serve/python --wheel --force-pep517 --out-dir products
 
-          for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang furiosa_opt_serve_ray; do
+          for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang; do
             test -s products/"$pkg"-*.whl
           done
 
@@ -336,19 +335,6 @@ jobs:
           uv pip install --no-deps products/furiosa_opt_models-*.whl
 
           python -m mypy.stubtest furiosa_opt_models
-
-      - name: Test the optional Ray routing wheel in an isolated environment
-        run: |
-          ray_venv="$RUNNER_TEMP/ray-routing-tests"
-          ray_requirements="$RUNNER_TEMP/ray-routing-requirements.txt"
-          ray_wheel=$(realpath products/furiosa_opt_serve_ray-*.whl)
-          uv export --project crates/furiosa-opt-serve/python --locked \
-            --extra test --no-emit-project -o "$ray_requirements"
-          uv venv --python 3.11 "$ray_venv"
-          uv pip install --python "$ray_venv/bin/python" --require-hashes \
-            -r "$ray_requirements"
-          uv pip install --python "$ray_venv/bin/python" --no-deps "$ray_wheel"
-          "$ray_venv/bin/python" -m pytest crates/furiosa-opt-serve/python/tests
 
       - name: Save kernels
         if: ${{ !cancelled() && steps.restore.outcome == 'success' }}

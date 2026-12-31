@@ -1,6 +1,15 @@
 //! Queue, token, and KV-cache load semantics exported by furiosa-opt-serve.
 
-include!(concat!(env!("OUT_DIR"), "/replica_load_metric_names.rs"));
+pub(crate) const REPLICA_QUEUED_REQUESTS_METRIC: &str = "furiosa_opt_serve_num_requests_waiting";
+pub(crate) const REPLICA_RUNNING_REQUESTS_METRIC: &str = "furiosa_opt_serve_num_requests_running";
+pub(crate) const REPLICA_RESERVED_TOKENS_METRIC: &str = "furiosa_opt_serve_num_tokens_reserved";
+pub(crate) const KV_CACHE_BLOCKS_CAPACITY_METRIC: &str =
+    "furiosa_opt_serve_kv_cache_blocks_capacity";
+pub(crate) const KV_CACHE_BLOCKS_RESIDENT_METRIC: &str =
+    "furiosa_opt_serve_kv_cache_blocks_resident";
+pub(crate) const KV_CACHE_USAGE_RATIO_METRIC: &str = "furiosa_opt_serve_kv_cache_usage_ratio";
+pub(crate) const KV_CACHE_BLOCK_SIZE_TOKENS_METRIC: &str =
+    "furiosa_opt_serve_kv_cache_block_size_tokens";
 
 /// Prometheus HELP text for [`REPLICA_QUEUED_REQUESTS_METRIC`].
 pub(crate) const REPLICA_QUEUED_REQUESTS_HELP: &str =
@@ -18,6 +27,9 @@ pub(crate) const KV_CACHE_BLOCKS_RESIDENT_HELP: &str = "Resident KV-cache blocks
 /// Prometheus HELP text for [`KV_CACHE_USAGE_RATIO_METRIC`].
 pub(crate) const KV_CACHE_USAGE_RATIO_HELP: &str =
     "Resident KV-cache blocks divided by total block capacity, in the range 0 to 1.";
+/// Prometheus HELP text for [`KV_CACHE_BLOCK_SIZE_TOKENS_METRIC`].
+pub(crate) const KV_CACHE_BLOCK_SIZE_TOKENS_HELP: &str =
+    "Native prefix cache token quantum used by the llm-d event publisher.";
 
 /// Queue and token pressure for one model and data-parallel group.
 ///

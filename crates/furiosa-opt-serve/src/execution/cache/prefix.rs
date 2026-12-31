@@ -9,6 +9,7 @@ use super::{
 #[derive(Debug, Default)]
 struct RadixNode {
     id: u64,
+    event_hash: Option<u64>,
     children: HashMap<Arc<[u32]>, u64>,
     pages: Option<Vec<PageRef>>,
     last_access: u64,
@@ -95,42 +96,51 @@ impl PrefixIndex {
         self.quantum
     }
 
-    /// Project the authoritative resident tree into opaque event blocks.
+    /// Project resident nodes into request-compatible external hash blocks.
     pub(super) fn snapshot_blocks(&self) -> Vec<PrefixEventBlock> {
         let block_size = self.event_block_size();
         let mut stack = self
             .namespaces
             .iter()
             .flat_map(|(namespace, roots)| {
-                roots.values().map(|node_id| (namespace.clone(), *node_id))
+                roots
+                    .values()
+                    .map(|node_id| (namespace.clone(), *node_id, 0usize))
             })
             .collect::<Vec<_>>();
         let mut blocks = Vec::new();
-        while let Some((namespace, node_id)) = stack.pop() {
+        while let Some((namespace, node_id, depth)) = stack.pop() {
             let Some(node) = self.nodes.get(&node_id) else {
                 continue;
             };
-            if node.pages.is_some() {
-                blocks.push(PrefixEventBlock {
-                    block_id: node.id,
-                    parent_block_id: node.parent,
-                    namespace: namespace.clone(),
-                    token_ids: node.edge.to_vec(),
-                    block_size,
-                });
+            if node.pages.is_some() && node.event_hash.is_some() {
+                blocks.push((
+                    depth,
+                    PrefixEventBlock {
+                        block_id: node.event_hash.expect("checked above"),
+                        parent_block_id: node
+                            .parent
+                            .and_then(|parent| self.nodes.get(&parent))
+                            .and_then(|parent| parent.event_hash),
+                        namespace: namespace.clone(),
+                        token_ids: node.edge.to_vec(),
+                        block_size,
+                    },
+                ));
             }
             stack.extend(
                 node.children
                     .values()
-                    .map(|child_id| (namespace.clone(), *child_id)),
+                    .map(|child_id| (namespace.clone(), *child_id, depth + 1)),
             );
         }
-        blocks.sort_by(|left, right| {
+        blocks.sort_by(|(left_depth, left), (right_depth, right)| {
             left.namespace
                 .cmp(&right.namespace)
+                .then_with(|| left_depth.cmp(right_depth))
                 .then_with(|| left.block_id.cmp(&right.block_id))
         });
-        blocks
+        blocks.into_iter().map(|(_, block)| block).collect()
     }
 
     /// Return only fully computed common pages below `max_tokens` and leave one prompt token.
@@ -214,7 +224,8 @@ impl PrefixIndex {
         tokens: &[u32],
         pages_by_quantum: &[Vec<PageRef>],
         pools: &mut BTreeMap<PoolId, BlockPool>,
-    ) -> Result<Vec<PrefixCacheEvent>, ServeError> {
+        collect_events: bool,
+    ) -> Result<Option<Vec<PrefixCacheEvent>>, ServeError> {
         let full_quanta = tokens.len() / self.quantum;
         if pages_by_quantum.len() < full_quanta {
             return Err(ServeError::InvalidRequest(
@@ -282,7 +293,18 @@ impl PrefixIndex {
         let access = self.clock;
         self.namespaces.entry(namespace.clone()).or_default();
         let block_size = self.event_block_size();
-        let mut events = Vec::new();
+        let mut events = collect_events.then(Vec::new);
+        let event_identity = namespace.event_identity();
+        let event_seed = if collect_events {
+            event_identity.map(|identity| {
+                super::events::PrefixEventJournal::prefix_seed(
+                    &identity.model_name,
+                    &identity.llmd_cache_salt,
+                )
+            })
+        } else {
+            None
+        };
         let mut parent = None;
         for (index, chunk) in tokens[..full_quanta * self.quantum]
             .chunks_exact(self.quantum)
@@ -332,8 +354,20 @@ impl PrefixIndex {
                 }
                 id
             };
+            let parent_event_hash = parent
+                .and_then(|parent| self.nodes.get(&parent))
+                .and_then(|parent| parent.event_hash);
             let child = self.nodes.get_mut(&id).expect("inserted child");
             if child.pages.is_none() {
+                let event_hash = event_seed
+                    .filter(|_| parent.is_none() || parent_event_hash.is_some())
+                    .map(|seed| {
+                        super::events::PrefixEventJournal::prefix_hash(
+                            seed,
+                            chunk,
+                            parent_event_hash,
+                        )
+                    });
                 let pages = pages_by_quantum[index].clone();
                 for page in &pages {
                     pools
@@ -344,13 +378,16 @@ impl PrefixIndex {
                         .retain_prefix(*page)?;
                 }
                 child.pages = Some(pages);
-                events.push(PrefixCacheEvent::BlockStored(PrefixEventBlock {
-                    block_id: child.id,
-                    parent_block_id: child.parent,
-                    namespace: namespace.clone(),
-                    token_ids: child.edge.to_vec(),
-                    block_size,
-                }));
+                child.event_hash = event_hash;
+                if let (Some(events), Some(block_id)) = (&mut events, event_hash) {
+                    events.push(PrefixCacheEvent::BlockStored(PrefixEventBlock {
+                        block_id,
+                        parent_block_id: parent_event_hash,
+                        namespace: namespace.clone(),
+                        token_ids: child.edge.to_vec(),
+                        block_size,
+                    }));
+                }
             }
             child.last_access = access;
             refresh_leaf_candidate(&mut self.lru, &mut self.candidates, &namespace, child);
@@ -404,10 +441,11 @@ impl PrefixIndex {
     pub(super) fn evict_lru_leaf(
         &mut self,
         pools: &mut BTreeMap<PoolId, BlockPool>,
-    ) -> Result<Option<(u64, CacheNamespace)>, ServeError> {
+        collect_event: bool,
+    ) -> Result<(bool, Option<(u64, CacheNamespace)>), ServeError> {
         let candidate = self.eviction_candidate(pools);
         let Some(candidate) = candidate else {
-            return Ok(None);
+            return Ok((false, None));
         };
         remove_leaf_candidate(&mut self.lru, &mut self.candidates, candidate.node_id);
         let namespace = candidate.namespace.as_ref();
@@ -415,6 +453,12 @@ impl PrefixIndex {
             .nodes
             .get_mut(&candidate.node_id)
             .ok_or_else(|| ServeError::Internal("radix eviction node vanished".into()))?;
+        let event = if collect_event {
+            leaf.event_hash
+                .map(|block_hash| (block_hash, candidate.namespace.as_ref().clone()))
+        } else {
+            None
+        };
         if let Some(pages) = leaf.pages.take() {
             for page in pages {
                 pools
@@ -447,10 +491,7 @@ impl PrefixIndex {
             }
             current = node.parent;
         }
-        Ok(Some((
-            candidate.node_id,
-            candidate.namespace.as_ref().clone(),
-        )))
+        Ok((true, event))
     }
 }
 
