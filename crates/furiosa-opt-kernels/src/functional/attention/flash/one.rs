@@ -133,7 +133,7 @@ impl<Trips: AxisName, Chips: M, const SCALE: usize> ScaledDotProductAttention
                 );
                 in_dm.relabel()
             };
-        let to_dm = |device: &mut Device, trip: usize| -> InDm<Chips> {
+        let stage = |device: &mut Device, trip: usize| -> InDm<Chips> {
             super::InDm {
                 rows: queries(device, &query, trip),
                 keys: tokens(device, &key, trip),
@@ -142,13 +142,13 @@ impl<Trips: AxisName, Chips: M, const SCALE: usize> ScaledDotProductAttention
             }
         };
         let mut transposed = ChannelMajor::<Chips>::new();
-        let (mut ready, first) = to_dm(device, 0).score(device);
+        let (mut ready, first) = stage(device, 0).score(device);
         sweep.stage(device, &first, &mut transposed);
         drop(first);
         // Each trip scores the next one's span under its own; the last hands on nothing.
         #[unroll]
         for trip in 0..Trips::SIZE - 1 {
-            let following = to_dm(device, trip + 1);
+            let following = stage(device, trip + 1);
             ready = sweep.trip(
                 device,
                 (ready, &mut transposed),

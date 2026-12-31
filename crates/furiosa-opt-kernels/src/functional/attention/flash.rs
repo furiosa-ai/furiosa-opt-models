@@ -256,12 +256,12 @@ trait Unit<Pairs: AxisName> {
         span: usize,
     ) -> Key<Chips, Groups, Head, K, KEYS> {
         let mut in_dm = Key::new();
-        Self::to_dm::<_, _, _, KEYS, WIDTH>(device, tokens, (unit, span), &mut in_dm);
+        Self::stage::<_, _, _, KEYS, WIDTH>(device, tokens, (unit, span), &mut in_dm);
         in_dm
     }
 
     /// [`Self::tokens`] of `(unit, span)`, written over `in_dm`.
-    fn to_dm<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn stage<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
         device: &mut Device,
         tokens: &Tokens<Spans, Pairs, Chips>,
         at: (usize, usize),
@@ -301,7 +301,7 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         )
     }
 
-    fn to_dm<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn stage<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
         device: &mut Device,
         tokens: &Tokens<Spans, Pairs, Chips>,
         (pair, span): (usize, usize),
@@ -375,7 +375,7 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         contramap::<Query<Chips>, { Transport::Tdma }, (), _>(device, tile)
     }
 
-    fn to_dm<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn stage<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
         device: &mut Device,
         tokens: &Tokens<Spans, Pairs, Chips>,
         (unit, span): (usize, usize),

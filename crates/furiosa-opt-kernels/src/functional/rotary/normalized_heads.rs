@@ -148,12 +148,8 @@ mod tests {
         norm: &Norm,
         rotation: &Rotation<Head, Chip, Panel>,
     ) -> HbmTensor<bf16, Chip, m![Panel, Heads, Head]> {
-        let normalized = NormalizedHeads::from_heads(
-            device,
-            |device, rows| norm.forward(device, rows),
-            input,
-            0,
-        );
+        let normalized =
+            NormalizedHeads::normalize(device, |device, rows| norm.forward(device, rows), input, 0);
         super::super::rotate(device, (&normalized, rotation))
     }
 

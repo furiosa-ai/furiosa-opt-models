@@ -223,7 +223,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     /// Starts tile `t` of the group from the first `S` of its `W` panels of a causal block: their
     /// summed weighted values over the row total; `PANELS` is `S`'s size.
     #[inline(always)]
-    pub(crate) fn seed_prefix<S: AxisName, const PANELS: usize, W: AxisName, T: AxisName>(
+    pub(crate) fn seed_lead<S: AxisName, const PANELS: usize, W: AxisName, T: AxisName>(
         context: &mut Device,
         carry: &mut Carry<KvHeads, Groups, Head, T>,
         partials: &DmTensor<

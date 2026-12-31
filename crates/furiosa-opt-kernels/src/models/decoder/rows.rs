@@ -191,7 +191,7 @@ where
 
     fn forward(&self, device: &mut Device, rows: &Rows<H>) -> Self::Output {
         let rows = contramap::<Spread<H, Capacity>, { Transport::Tdma }, (), _>(device, rows);
-        let tokens = self.0.to_dm(&mut *device).forward(&mut *device, &rows);
+        let tokens = self.0.stage(&mut *device).forward(&mut *device, &rows);
         Store.forward(device, &tokens)
     }
 }

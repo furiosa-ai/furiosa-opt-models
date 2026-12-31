@@ -67,7 +67,7 @@ impl<V: AxisName, Chips: M + 'static, Indices: Borrow<HbmTensor<i32, Chips, m![V
     Argmax<V, Chips, Indices>
 {
     /// This argmax with its ranks in data memory, as columns a projection's passes read.
-    pub(crate) fn to_dm<Hidden: AxisName>(
+    pub(crate) fn stage<Hidden: AxisName>(
         &self,
         device: &mut Device,
     ) -> Argmax<V, Chips, Columns<Hidden, V, i32, Chips>> {

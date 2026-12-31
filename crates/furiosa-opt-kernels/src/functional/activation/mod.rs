@@ -89,6 +89,7 @@ impl<In: AxisName, Chips: M> Silu for HbmTensorView<'_, f32, Chips, m![Timestep,
 }
 
 /// `x * sigmoid(1.702 * x)`.
+#[inline(always)]
 pub fn quick_gelu<
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     S: M + 'static,
@@ -107,6 +108,7 @@ pub fn quick_gelu<
 }
 
 /// The Gaussian error linear unit.
+#[inline(always)]
 pub fn gelu<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
@@ -131,6 +133,7 @@ pub fn gelu<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips:
 
 /// `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))`, the tanh approximation of GELU, in FP32 over
 /// three passes.
+#[inline(always)]
 pub fn gelu_tanh<
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     S: M + 'static,
@@ -188,6 +191,7 @@ pub fn gelu_tanh<
 }
 
 /// The logistic function.
+#[inline(always)]
 pub fn sigmoid<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
@@ -202,6 +206,7 @@ pub fn sigmoid<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chi
 }
 
 /// The hyperbolic tangent.
+#[inline(always)]
 pub fn tanh<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,

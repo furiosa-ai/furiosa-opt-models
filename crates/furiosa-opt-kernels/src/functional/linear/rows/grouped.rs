@@ -122,10 +122,10 @@ impl<I: AxisName, O: AxisName, Chips: M> Packed<'_, I, O, Chips> {
         for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
             let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
             let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-            rows.to_dm(device, 0, &mut first);
+            rows.stage(device, 0, &mut first);
             let slab = self.slab(device, pass);
             if const { <Bs<R> as M>::SIZE > 1 } {
-                rows.to_dm(device, 1, &mut second);
+                rows.stage(device, 1, &mut second);
             }
             let contract =
                 |device: &mut Device,
@@ -138,16 +138,16 @@ impl<I: AxisName, O: AxisName, Chips: M> Packed<'_, I, O, Chips> {
             let mut held: Result<Out, I, O, R, Chips, SinkOrder> = DmTensor::new();
             let register = fill(device, &first);
             contract(device, &register, &mut kept);
-            rows.to_dm(device, 2.min(last), &mut first);
+            rows.stage(device, 2.min(last), &mut first);
             for pair in 0..last / 2 {
                 let block = 2 * pair + 1;
                 let next = fill(device, &second);
                 contract(device, &next, &mut held);
-                rows.to_dm(device, (block + 2).min(last), &mut second);
+                rows.stage(device, (block + 2).min(last), &mut second);
                 output.store(device, &kept, (block - 1, pass));
                 let register = fill(device, &first);
                 contract(device, &register, &mut kept);
-                rows.to_dm(device, (block + 3).min(last), &mut first);
+                rows.stage(device, (block + 3).min(last), &mut first);
                 output.store(device, &held, (block, pass));
             }
             if const { <Bs<R> as M>::SIZE % 2 == 0 } {

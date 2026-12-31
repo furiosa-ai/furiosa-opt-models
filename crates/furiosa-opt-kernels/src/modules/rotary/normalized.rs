@@ -55,7 +55,7 @@ where
                 |device, rows| query.norm().forward(device, rows),
                 panel,
             );
-            let k = NormalizedHeads::from_heads(
+            let k = NormalizedHeads::normalize(
                 device,
                 |device, rows| key.norm().forward(device, rows),
                 key.value(),

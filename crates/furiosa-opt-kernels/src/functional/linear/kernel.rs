@@ -554,7 +554,7 @@ pub(crate) trait Tiling<In: AxisName, Out: AxisName>: 'static {
 
     /// Tile `at` of an `[Out, K]` tensor, `K` a row's inputs or its scales, each slice keeping
     /// `E`: its rows' share of `K`.
-    fn to_dm<D: MaterializableScalar, X: M, K: M, E: M>(
+    fn stage<D: MaterializableScalar, X: M, K: M, E: M>(
         device: &mut Device,
         tensor: &HbmTensor<D, X, m![Out, { K }]>,
         at: usize,
@@ -703,7 +703,7 @@ impl<In: AxisName, Out: AxisName> Tiling<In, Out> for Contraction<In, Out> {
     type Restorations = Restorations<In, Out>;
     type Restored = m![Out % ({ RestoredRows<In, Out> })];
 
-    fn to_dm<D: MaterializableScalar, X: M, K: M, E: M>(
+    fn stage<D: MaterializableScalar, X: M, K: M, E: M>(
         device: &mut Device,
         tensor: &HbmTensor<D, X, m![Out, { K }]>,
         at: usize,
@@ -1326,7 +1326,7 @@ impl<Rows: AxisName, In: AxisName, Out: AxisName, Chips: M, S: M, E: M, X: M>
                 Cluster<In, Out>,
                 ProjectionSlices<In, Out>,
                 m![Out % ({ Block<In, Out> }), 1 # 8],
-            > = Contraction::<In, Out>::to_dm(device, bias, slab);
+            > = Contraction::<In, Out>::stage(device, bias, slab);
             Offset(
                 map(
                     device,

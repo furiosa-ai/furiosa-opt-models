@@ -123,7 +123,7 @@ impl<
         );
     }
 
-    fn attend_window(
+    fn attend_pair(
         device: &mut Device,
         query: &DmQuery<Placement, Query, LocalKv, Groups, Head>,
         kv: &DmKv<Placement, Query, LocalKv, Head>,
@@ -143,7 +143,7 @@ impl<
         (partial, lse)
     }
 
-    fn load_panel(
+    fn load(
         device: &mut Device,
         (key, value): (
             &KvRows<Placement, Query, LocalKv, Head>,
@@ -198,13 +198,13 @@ impl<
             );
             let window = |device: &mut Device, panel| {
                 let mut kv = DmKv::new();
-                Self::load_panel(device, (key, value), panel, &mut kv);
+                Self::load(device, (key, value), panel, &mut kv);
                 if panel == diagonal {
                     let mut bias = DmBias::new();
                     Self::load_bias(device, mask, tile % MaskTiles::SIZE, &mut bias);
-                    Self::attend_window(device, &queries, &kv, &bias)
+                    Self::attend_pair(device, &queries, &kv, &bias)
                 } else {
-                    Self::attend_window(device, &queries, &kv, &zero_bias)
+                    Self::attend_pair(device, &queries, &kv, &zero_bias)
                 }
             };
             let mask = Self::windows(device, diagonal, window);

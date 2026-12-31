@@ -51,7 +51,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
     type Restorations = m![O % ({ Ns<I, O, R> }) / ({ Ns<I, O, R> })];
     type Restored = m![O % ({ Ns<I, O, R> })];
 
-    fn to_dm<D: MaterializableScalar, X: M, K: M, E: M>(
+    fn stage<D: MaterializableScalar, X: M, K: M, E: M>(
         device: &mut Device,
         tensor: &HbmTensor<D, X, m![O, { K }]>,
         at: usize,
@@ -182,7 +182,7 @@ pub(crate) trait Load<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     type Order: M;
 
     /// Block `block`'s rows into `in_dm`.
-    fn to_dm(
+    fn stage(
         &self,
         device: &mut Device,
         block: usize,
@@ -196,7 +196,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Load<I, O, R, Chips>
     type Envelope = R;
     type Order = Lines<I, O, R>;
 
-    fn to_dm(
+    fn stage(
         &self,
         device: &mut Device,
         block: usize,
@@ -220,7 +220,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Load<I, O, R,
     type Envelope = R;
     type Order = Columns<I, O, R, H>;
 
-    fn to_dm(
+    fn stage(
         &self,
         device: &mut Device,
         block: usize,

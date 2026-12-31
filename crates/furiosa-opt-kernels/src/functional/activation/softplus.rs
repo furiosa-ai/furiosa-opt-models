@@ -9,6 +9,7 @@ use furiosa_opt_std::prelude::*;
 const THRESHOLD: f32 = 20.0;
 
 /// `ln(1 + exp(x))`, and `x` itself above the threshold, as torch computes it.
+#[inline(always)]
 pub fn softplus<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,

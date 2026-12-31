@@ -56,22 +56,6 @@ pub type RotationTable = (Features<Head>, Features<Head>);
 pub type HostRotation = HostTensor<bf16, m![ChunkRows, Head]>;
 pub type DiagonalMask = causal::DiagonalMask<Chips, ChunkRows>;
 
-/// Build the common additive mask for the diagonal key panel.
-pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, causal::Mask<Query>> {
-    const {
-        assert!(Query::SIZE > 0 && Query::SIZE.is_multiple_of(causal::Panel::SIZE));
-        assert!(causal::Panel::SIZE.is_multiple_of(causal::Tile::SIZE));
-    }
-    let bias = (0..causal::Panel::SIZE * causal::Panel::SIZE).map(|at| {
-        if at % causal::Panel::SIZE <= at / causal::Panel::SIZE {
-            0.0
-        } else {
-            f32::NEG_INFINITY
-        }
-    });
-    HostTensor::from_vec(bias)
-}
-
 /// Gathers the prompt's padded embedding panels; padding uses a valid vocabulary ID.
 impl Module<&Tokens> for text::Embedding<&Dram> {
     type Output = HiddenChunk;
@@ -187,6 +171,22 @@ impl Prepared {
         };
         Ok((self.rows, tokens))
     }
+}
+
+/// Build the common additive mask for the diagonal key panel.
+pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, causal::Mask<Query>> {
+    const {
+        assert!(Query::SIZE > 0 && Query::SIZE.is_multiple_of(causal::Panel::SIZE));
+        assert!(causal::Panel::SIZE.is_multiple_of(causal::Tile::SIZE));
+    }
+    let bias = (0..causal::Panel::SIZE * causal::Panel::SIZE).map(|at| {
+        if at % causal::Panel::SIZE <= at / causal::Panel::SIZE {
+            0.0
+        } else {
+            f32::NEG_INFINITY
+        }
+    });
+    HostTensor::from_vec(bias)
 }
 
 #[cfg(test)]

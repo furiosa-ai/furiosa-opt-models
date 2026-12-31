@@ -75,7 +75,7 @@ impl<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>
 impl<Heads: AxisName, H: AxisName, T: AxisName, C: M> NormalizedHeads<Heads, T, H, C> {
     /// Normalize a panel whose rows hold consecutive heads in head order.
     #[inline(always)]
-    pub(crate) fn from_heads<R: AxisName>(
+    pub(crate) fn normalize<R: AxisName>(
         device: &mut Device,
         norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
         input: &HbmTensor<bf16, C, m![R, Heads, H]>,

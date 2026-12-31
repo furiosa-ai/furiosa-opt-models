@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Chips, ()> {
     /// Project a SwiGLU pair from a shared input register and store only its rounded product.
-    pub(crate) fn swiglu_prefix<LE, X, Y, U>(
+    pub(crate) fn gate<LE, X, Y, U>(
         &self,
         device: &mut Device,
         up_weight: &HbmTensor<bf16, Chips, m![O, I]>,
@@ -22,7 +22,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
         U: AxisName,
     {
         type Time<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> }) / 8];
-        self.run_prefix(
+        self.run(
             device,
             rows,
             work.with(()),

@@ -7,6 +7,7 @@ use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
 /// `min(max(x, LOWER), UPPER)` of every element, the bounds given as FP32 bits.
+#[inline(always)]
 pub fn clamp<
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     S: M + 'static,

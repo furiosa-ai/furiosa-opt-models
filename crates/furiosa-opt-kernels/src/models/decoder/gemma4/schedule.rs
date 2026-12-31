@@ -148,7 +148,7 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<Gemma4ForCausalLM> {
             );
         }
         let normed = normed(device, live, norm, &hidden);
-        let head = head.to_dm(&mut *device);
+        let head = head.stage(&mut *device);
         let mut tokens = Tokens::new();
         for tile in 0..live.count::<HeadRows>() {
             let rows = contramap::<

@@ -159,7 +159,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     /// Scaled scores of one 128-key panel in F32, written into `output`, a panel or a tile of a wider
     /// row: a softmax rounds only its probabilities.
     #[inline(always)]
-    pub(crate) fn fresh_scores<Q: M, E: M>(
+    pub(crate) fn scores<Q: M, E: M>(
         &self,
         context: &mut Device,
         projected: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,

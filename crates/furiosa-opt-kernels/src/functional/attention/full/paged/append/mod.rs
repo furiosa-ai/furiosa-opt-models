@@ -38,7 +38,7 @@ trait Group<KvHeads: AxisName, Groups: AxisName, Head: AxisName>: AxisName + Siz
         input: &Input<'_, KvHeads, Groups, Head, All, W>,
     ) -> GroupMask<KvHeads, Groups, Head, Self>;
     /// Writes the group's query tiles, from batch row `row`, in data memory.
-    fn to_dm<All: AxisName>(
+    fn stage<All: AxisName>(
         context: &mut Device,
         query: &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
         row: usize,
@@ -109,7 +109,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         }
         mask
     }
-    fn to_dm<All: AxisName>(
+    fn stage<All: AxisName>(
         context: &mut Device,
         query: &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
         row: usize,
@@ -259,10 +259,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             );
             partials
         };
-        Scoring::seed_prefix::<Span128, 1, _, _>(context, &mut *carry, &partials, &total, 0);
-        Scoring::seed_prefix::<Span256, 2, _, _>(context, &mut *carry, &partials, &total, 1);
-        Scoring::seed_prefix::<Span384, 3, _, _>(context, &mut *carry, &partials, &total, 2);
-        Scoring::seed_prefix::<Span512, 4, _, _>(context, &mut *carry, &partials, &total, 3);
+        Scoring::seed_lead::<Span128, 1, _, _>(context, &mut *carry, &partials, &total, 0);
+        Scoring::seed_lead::<Span256, 2, _, _>(context, &mut *carry, &partials, &total, 1);
+        Scoring::seed_lead::<Span384, 3, _, _>(context, &mut *carry, &partials, &total, 2);
+        Scoring::seed_lead::<Span512, 4, _, _>(context, &mut *carry, &partials, &total, 3);
     }
 }
 
@@ -293,7 +293,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
     ) -> GroupMask<KvHeads, Groups, Head, Self> {
         input.diagonal(context).relabel()
     }
-    fn to_dm<All: AxisName>(
+    fn stage<All: AxisName>(
         context: &mut Device,
         query: &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
         row: usize,
@@ -384,7 +384,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             let lse = running
                 .view_mut()
                 .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(t);
-            Queried::log_sum_exp(
+            Queried::lse(
                 context,
                 (
                     total
@@ -426,7 +426,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             let mut scores = Scores::<KvHeads, Groups>::new();
             input
                 .attention
-                .fresh_scores(context, query.clone(), &key, scores.view_mut());
+                .scores(context, query.clone(), &key, scores.view_mut());
             let (probabilities, lse) = Queried::softmax(context, scores.view());
             let value = Scoring::<KvHeads, Groups, Head>::load_values(
                 context,
@@ -737,7 +737,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         scores: &mut history::PanelScores<KvHeads, Groups, Half, TileGroup>,
         s: usize,
     ) {
-        self.score_tiles::<R, _, _>(context, // SAFETY: `R` names the `N` tiles the window holds.
+        self.score_each::<R, _, _>(context, // SAFETY: `R` names the `N` tiles the window holds.
         unsafe {
             queries
                 .view()
@@ -777,7 +777,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         partials: &mut history::Partials<KvHeads, Groups, Head, Half, TileGroup>,
         s: usize,
     ) {
-        Scoring::weigh_tiles::<R, _, _>(
+        Scoring::weigh_each::<R, _, _>(
             context, // SAFETY: `R` names the `N` tiles the window holds.
             unsafe {
                 probabilities.clone()
@@ -852,7 +852,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
                         m![{ Symbol<Chunks<W>> } = 1 # ({ Symbol<Chunks<W>> }), Cache / Block]>(p)
                     .alias()
             };
-            let (key, value) = Cached::last_panel(context, (pool, &entries, self.history), p);
+            let (key, value) = Cached::last(context, (pool, &entries, self.history), p);
             (last_key, last_value) =
                 Cached::clean(context, (&key, &value), (self.slots, self.lanes, p));
         }
@@ -922,7 +922,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         };
         // The first key panel loads ahead of the queries, so its fill runs under their copy.
         let key = source.key(context, 0);
-        let queries = T::to_dm::<All>(context, self.query, self.start + first * 128);
+        let queries = T::stage::<All>(context, self.query, self.start + first * 128);
         let mut carry = state::Carry::<KvHeads, Groups, Head, T>::new();
         let mut running = state::Running::<KvHeads, Groups, T>::new();
         let (boundary, keeps) = boundary;
@@ -1026,9 +1026,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         }
         for _ in 0..runs.early().count() {
             let early =
-                Cached::gathered_prefix::<Wide, _>(context, (self.table, pool, self.history), 0);
+                Cached::gather_lead::<Wide, _>(context, (self.table, pool, self.history), 0);
             self.attention
-                .fold_wide(context, &early, &queries, (&mut carry, &mut running));
+                .fold_full(context, &early, &queries, (&mut carry, &mut running));
         }
         self.fold_history(
             context,
@@ -1077,7 +1077,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         for b in 0..wide.count() {
             let block = Cached::gathered::<Wide, _>(context, blocks, wide.start() + b);
             self.attention
-                .fold_wide(context, &block, queries, (&mut *carry, &mut *running));
+                .fold_full(context, &block, queries, (&mut *carry, &mut *running));
         }
         let half = runs.half();
         for b in 0..half.count() {
@@ -1118,7 +1118,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
                     .tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>>(i);
                 let mut scores = Scores::<KvHeads, Groups>::new();
                 self.attention
-                    .fresh_scores(context, query, &key, scores.view_mut());
+                    .scores(context, query, &key, scores.view_mut());
                 let scores = Queried::mask_scores(context, &scores, &mask);
                 let (probabilities, lse) = Queried::softmax(context, scores.view());
                 let partial = Scoring::weight(context, probabilities.view(), &value);

@@ -53,8 +53,8 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Rotate<Live<(), R>>
         .tile::<m![{ tiles::S<R, Width, Head> }], 1, m![{ tiles::S<R, Width, Head> } = 1 # ({ tiles::S<R, Width, Head> }), { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }]>(at), landed.view_mut()));
         };
         let land = |device: &mut Device, at: usize, landing: &mut Landing<Width, Head, Chips>| {
-            tiles::Layout::<R, Width, Head, Chips>::to_dm(query, device, at, &mut landing.0.0);
-            tiles::Layout::<R, Width, Head, Chips>::to_dm(key, device, at, &mut landing.0.1);
+            tiles::Layout::<R, Width, Head, Chips>::stage(query, device, at, &mut landing.0.0);
+            tiles::Layout::<R, Width, Head, Chips>::stage(key, device, at, &mut landing.0.1);
             table(device, &rotation.low, at, &mut landing.1.0);
             table(device, &rotation.high, at, &mut landing.1.1);
         };

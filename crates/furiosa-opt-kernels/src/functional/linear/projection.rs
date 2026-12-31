@@ -29,7 +29,7 @@ impl<I: AxisName, O: AxisName> Tiling<I, O> for OneRow<I, O> {
     type Restorations = m![{ Elements<O> } / 4];
     type Restored = Elements<O>;
 
-    fn to_dm<D: MaterializableScalar, X: M, K: M, E: M>(
+    fn stage<D: MaterializableScalar, X: M, K: M, E: M>(
         device: &mut Device,
         tensor: &HbmTensor<D, X, m![O, { K }]>,
         at: usize,

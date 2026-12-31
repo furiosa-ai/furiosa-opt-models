@@ -23,7 +23,7 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Load
     type Envelope = R;
     type Order = <BlockedPanel<I, H, T, C> as Load<I, O, T, C>>::Order;
 
-    fn to_dm(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
+    fn stage(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
         const { assert!(RowBlock::<T>::SIZE == T::SIZE) };
         // SAFETY: a panel is contiguous in memory and holds whole feature chunks.
         let input: BlockedPanel<I, H, T, C> = unsafe {
@@ -31,7 +31,7 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Load
                 .tile::<m![{ N<R, T> }], 1, m![{ N<R, T> } = 1 # ({ N<R, T> }), { FeatureBlock<I, H, T> }]>(panel)
                 .alias()
         };
-        <BlockedPanel<I, H, T, C> as Load<I, O, T, C>>::to_dm(&input, device, 0, landed);
+        <BlockedPanel<I, H, T, C> as Load<I, O, T, C>>::stage(&input, device, 0, landed);
     }
 }
 
@@ -50,9 +50,9 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Load<I, O, T, C>
     type Envelope = R;
     type Order = <RowPanel<T, I, C> as Load<I, O, T, C>>::Order;
 
-    fn to_dm(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
+    fn stage(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
         const { assert!(RowBlock::<T>::SIZE == T::SIZE) };
-        <RowPanel<T, I, C> as Load<I, O, T, C>>::to_dm(
+        <RowPanel<T, I, C> as Load<I, O, T, C>>::stage(
             &Count::<R, T>::read(self.0, panel),
             device,
             0,
@@ -182,13 +182,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M, X: Load<I, O, T, 
     fn execute(self, device: &mut Device) -> Self::Output {
         let (gate, up, input, work) = self;
         let mut output = FeaturePanels::new();
-        Projection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(
-            device,
-            up,
-            input,
-            work,
-            &mut output,
-        );
+        Projection::<I, O, T, C, ()>::new(gate, &()).gate(device, up, input, work, &mut output);
         output
     }
 }

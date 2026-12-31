@@ -170,7 +170,7 @@ impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Scheduled<ForCausalLM> 
                 device, &whole,
             );
             let rows = model.norm.forward(device, &rows);
-            let head = model.lm_head.to_dm(device);
+            let head = model.lm_head.stage(device);
             let chosen = head.forward(device, &rows);
             let chosen = Store.forward(device, &chosen);
             let chosen = chosen

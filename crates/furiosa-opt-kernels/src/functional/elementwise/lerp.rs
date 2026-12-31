@@ -38,6 +38,7 @@ type Rows<S> = DmTensor<f32, m![1], m![1 # 2], Slices<S>, Elements<S>>;
 type Registers<S> = VrfTensor<f32, m![1], m![1 # 2], Slices<S>, Elements<S>>;
 
 /// `start + weight * (toward - start)` in FP32, over the first `S` elements of `[toward, start]`.
+#[inline(always)]
 pub fn lerp<P: M + 'static, S: M + 'static>(
     device: &mut Device,
     (ends, weight): (&[HbmTensor<f32, m![1], P>; 2], &Weight),

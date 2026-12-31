@@ -110,7 +110,7 @@ pub(crate) trait Layout<Count: AxisName, Width: AxisName, Head: AxisName, Chips:
     fn new() -> Self;
 
     /// Tile `at`, written into `tile`.
-    fn to_dm(
+    fn stage(
         &self,
         device: &mut Device,
         at: usize,
@@ -153,21 +153,21 @@ pub(crate) trait Layout<Count: AxisName, Width: AxisName, Head: AxisName, Chips:
             Tile<bf16, Width, Head, Chips, Self::Order>,
             Tile<bf16, Width, Head, Chips, Self::Order>,
         ) = (DmTensor::new(), DmTensor::new());
-        input.value().to_dm(device, first_tile, &mut first);
+        input.value().stage(device, first_tile, &mut first);
         if tiles > 1 {
-            input.value().to_dm(device, first_tile + 1, &mut second);
+            input.value().stage(device, first_tile + 1, &mut second);
         }
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
             pass(device, &first, first_tile + at, &mut kept);
             input
                 .value()
-                .to_dm(device, first_tile + (at + 2).min(tiles - 1), &mut first);
+                .stage(device, first_tile + (at + 2).min(tiles - 1), &mut first);
             output.store(device, &kept, first_tile + at);
             pass(device, &second, first_tile + at + 1, &mut held);
             input
                 .value()
-                .to_dm(device, first_tile + (at + 3).min(tiles - 1), &mut second);
+                .stage(device, first_tile + (at + 3).min(tiles - 1), &mut second);
             output.store(device, &held, first_tile + at + 1);
         }
         if tiles % 2 == 1 {
@@ -203,8 +203,8 @@ pub(crate) trait Layout<Count: AxisName, Width: AxisName, Head: AxisName, Chips:
         }
         let both_to_dm =
             |device: &mut Device, at: usize, both: &mut Both<Width, Head, Chips, Self::Order>| {
-                inputs.value().0.to_dm(device, first_tile + at, &mut both.0);
-                inputs.value().1.to_dm(device, first_tile + at, &mut both.1);
+                inputs.value().0.stage(device, first_tile + at, &mut both.0);
+                inputs.value().1.stage(device, first_tile + at, &mut both.1);
             };
         let (first_out, second_out) = outputs;
         let mut store_both =
@@ -272,7 +272,7 @@ impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M> Layout<Count, W
         HbmTensor::new()
     }
 
-    fn to_dm(
+    fn stage(
         &self,
         device: &mut Device,
         at: usize,
@@ -326,7 +326,7 @@ impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M> Layout<Count, W
         HbmTensor::new()
     }
 
-    fn to_dm(
+    fn stage(
         &self,
         device: &mut Device,
         at: usize,

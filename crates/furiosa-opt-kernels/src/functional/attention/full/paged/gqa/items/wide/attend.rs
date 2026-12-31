@@ -52,7 +52,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         };
         // Pair `pair`'s queries written in their half of `queries`: a column's query puts one
         // (head, group) row on a token slice, which its chain spreads over the column on chip.
-        let to_dm =
+        let stage =
             |context: &mut Device,
              (queries, pair): (&mut Self::WideQueries<Waves, Chips>, usize)| {
                 let rows = Table(&items.tables.queries).pair(pair);
@@ -211,7 +211,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 context,
                 &items.limits,
             );
-            to_dm(context, (&mut queries, 0));
+            stage(context, (&mut queries, 0));
             let in_dm = history(context, 0);
             (rounded, queries, keys, limits, in_dm)
         };
@@ -240,7 +240,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 for pair in 0..rest / 2 {
                     let next = history(context, 2 * pair + 1);
                     let _ = chain(context, &queries, &in_dm, (2 * pair, &mut rounded));
-                    to_dm(context, (&mut queries, pair + 1));
+                    stage(context, (&mut queries, pair + 1));
                     in_dm = history(context, 2 * pair + 2);
                     let _ = chain(context, &queries, &next, (2 * pair + 1, &mut rounded));
                     store(context, pair, &rounded, attended.view_mut());
@@ -265,7 +265,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 for pair in 0..rest / 2 {
                     let next = history(context, 2 * pair + 1);
                     let first = chain(context, &queries, &in_dm, (2 * pair, &mut rounded));
-                    to_dm(context, (&mut queries, pair + 1));
+                    stage(context, (&mut queries, pair + 1));
                     keep(context, 2 * pair, first, &mut kept);
                     in_dm = history(context, 2 * pair + 2);
                     let second = chain(context, &queries, &next, (2 * pair + 1, &mut rounded));

@@ -112,8 +112,8 @@ where
         // rows a pass so a pass's block scales fit the vector registers.
         let read = |device: &mut Device, index: usize| -> Tile<I, O> {
             let coded = (
-                OneRow::<I, O>::to_dm(device, &weight.codes, index),
-                OneRow::<I, O>::to_dm(device, &weight.scales, index),
+                OneRow::<I, O>::stage(device, &weight.codes, index),
+                OneRow::<I, O>::stage(device, &weight.scales, index),
             );
             Scaled::<
                 HbmTensor<f4e2m1, Chip, m![O, I]>,

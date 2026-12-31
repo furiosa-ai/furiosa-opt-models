@@ -62,7 +62,7 @@ where
             &mut *device,
             epsilon.view(),
         );
-        let to_dm = |device: &mut Device, at: usize, tile: &mut Tile<D, R, W, VECTORS, Chips>| {
+        let stage = |device: &mut Device, at: usize, tile: &mut Tile<D, R, W, VECTORS, Chips>| {
             contramap::<_, { Transport::Tdma }, (), _>(device, (input
                 .view()
                 .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 # (R / ({ T<W> })), R % ({ T<W> }), W]>(at), tile.view_mut()));
@@ -93,17 +93,17 @@ where
             Tile<bf16, R, W, VECTORS, Chips>,
             Tile<bf16, R, W, VECTORS, Chips>,
         ) = (DmTensor::new(), DmTensor::new());
-        to_dm(&mut *device, 0, &mut first);
+        stage(&mut *device, 0, &mut first);
         if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
-            to_dm(&mut *device, 1, &mut second);
+            stage(&mut *device, 1, &mut second);
         }
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
             standardize(&mut *device, &first, &mut kept);
-            to_dm(&mut *device, (at + 2).min(tiles - 1), &mut first);
+            stage(&mut *device, (at + 2).min(tiles - 1), &mut first);
             store(&mut *device, &kept, at);
             standardize(&mut *device, &second, &mut held);
-            to_dm(&mut *device, (at + 3).min(tiles - 1), &mut second);
+            stage(&mut *device, (at + 3).min(tiles - 1), &mut second);
             store(&mut *device, &held, at + 1);
         }
         if const { R::SIZE / TileRows::<W, VECTORS>::SIZE % 2 == 1 } {

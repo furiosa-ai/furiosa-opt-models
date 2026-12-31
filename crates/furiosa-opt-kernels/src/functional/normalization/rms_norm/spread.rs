@@ -38,7 +38,7 @@ where
             );
             R::SIZE / TileRows::<Width, VECTORS>::SIZE
         };
-        let to_dm = |device: &mut Device,
+        let stage = |device: &mut Device,
                      at: usize,
                      tile: &mut Tile<D, R, Width, VECTORS, Chips>| {
             contramap::<_, { Transport::Tdma }, (), _>(device, (input
@@ -119,17 +119,17 @@ where
             Tile<bf16, R, Width, VECTORS, Chips>,
             Tile<bf16, R, Width, VECTORS, Chips>,
         ) = (DmTensor::new(), DmTensor::new());
-        to_dm(&mut *device, 0, &mut first);
+        stage(&mut *device, 0, &mut first);
         if const { R::SIZE / TileRows::<Width, VECTORS>::SIZE > 1 } {
-            to_dm(&mut *device, 1, &mut second);
+            stage(&mut *device, 1, &mut second);
         }
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
             normalize(&mut *device, &first, &mut kept);
-            to_dm(&mut *device, (at + 2).min(tiles - 1), &mut first);
+            stage(&mut *device, (at + 2).min(tiles - 1), &mut first);
             store(&mut *device, &kept, at);
             normalize(&mut *device, &second, &mut held);
-            to_dm(&mut *device, (at + 3).min(tiles - 1), &mut second);
+            stage(&mut *device, (at + 3).min(tiles - 1), &mut second);
             store(&mut *device, &held, at + 1);
         }
         if const { R::SIZE / TileRows::<Width, VECTORS>::SIZE % 2 == 1 } {

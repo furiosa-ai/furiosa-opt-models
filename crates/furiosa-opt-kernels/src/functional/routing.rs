@@ -41,6 +41,7 @@ const NEGATIVE: TagGuard =
     TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
 /// Each row's `Selected` most likely experts and their probabilities.
+#[inline(always)]
 pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
     device: &mut Device,
     logits: &HbmTensor<bf16, C, m![R, Experts]>,
@@ -205,6 +206,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
 }
 
 /// Each row's probabilities divided by their sum.
+#[inline(always)]
 pub fn normalize<R: AxisName, K: AxisName, C: M>(
     device: &mut Device,
     probabilities: Probabilities<R, K, C>,

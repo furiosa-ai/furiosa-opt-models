@@ -53,7 +53,7 @@ impl<In: AxisName, Out: AxisName, X: M> Matrix<X> for HbmTensor<bf16, X, m![Out,
         device: &mut Device,
         at: usize,
     ) -> DmTensor<bf16, X, T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> {
-        T::to_dm(device, self, at)
+        T::stage(device, self, at)
     }
 }
 
@@ -94,9 +94,9 @@ impl<In: AxisName, Out: AxisName> Matrix
         type Selected<R> = m![{ R } = 1 # ({ R })];
         type SelectedMut<R> = m![{ R } = 1 #{!} ({ R })];
         let coded: DmTensor<f8e4m3, m![1], T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> =
-            T::to_dm(device, &self.codes, at);
+            T::stage(device, &self.codes, at);
         let scales: DmTensor<f32, m![1], T::Cluster, T::Slices, m![{ T::Rows }, 1 # 8]> =
-            T::to_dm(device, &self.scales, at);
+            T::stage(device, &self.scales, at);
         let mut restored = DmTensor::new();
         for part in 0..<T::Restorations as M>::SIZE {
             let decoded: DmTensor<
@@ -166,8 +166,8 @@ impl<In: AxisName, Out: AxisName> Matrix
         at: usize,
     ) -> DmTensor<bf16, m![1], T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> {
         let coded = (
-            T::to_dm(device, &self.codes, at),
-            T::to_dm(device, &self.scales, at),
+            T::stage(device, &self.codes, at),
+            T::stage(device, &self.scales, at),
         );
         let global = &self.extra;
         let global = contramap::<

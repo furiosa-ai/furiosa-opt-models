@@ -101,9 +101,9 @@ where
         let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
         // The first rows are written ahead of the weight, which the first contraction waits for
         // anyway.
-        rows.to_dm(device, 0, &mut first);
+        rows.stage(device, 0, &mut first);
         if const { <Bs<R> as M>::SIZE > 1 } {
-            rows.to_dm(device, 1, &mut second);
+            rows.stage(device, 1, &mut second);
         }
         let slab: Weight<I, O, R, Chips> = self.weight.slab(device, pass);
         let offsets = self.bias.pass(device, pass);
@@ -113,10 +113,10 @@ where
             let register = fill(device, &first);
             Bias::contract::<D, RE>(device, (&slab, &offsets), &register, &mut kept);
             let next = fill(device, &second);
-            rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
+            rows.stage(device, (block + 2).min(blocks - 1), &mut first);
             store(device, &kept, block);
             Bias::contract::<D, RE>(device, (&slab, &offsets), &next, &mut held);
-            rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
+            rows.stage(device, (block + 3).min(blocks - 1), &mut second);
             store(device, &held, block + 1);
         }
         if const { <Bs<R> as M>::SIZE % 2 == 1 } {
@@ -143,7 +143,7 @@ where
         Y: Store<D, I, O, R, Chips, Envelope = X::Envelope, Order = RE>,
         U: AxisName,
     {
-        self.run_prefix(
+        self.run(
             device,
             rows,
             work,
@@ -155,7 +155,7 @@ where
         );
     }
 
-    pub(super) fn run_prefix<D, LE, RE, X, Y, U, State>(
+    pub(super) fn run<D, LE, RE, X, Y, U, State>(
         &self,
         device: &mut Device,
         rows: &X,
@@ -188,10 +188,10 @@ where
         for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
             let mut first: InDm<I, O, R, Chips, LE> = DmTensor::new();
             let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
-            rows.to_dm(device, 0, &mut first);
+            rows.stage(device, 0, &mut first);
             let mut state = prepare(device, pass);
             if blocks > 1 {
-                rows.to_dm(device, 1, &mut second);
+                rows.stage(device, 1, &mut second);
             }
             let offsets = self.bias.pass(device, pass);
             let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
@@ -205,7 +205,7 @@ where
             let last = blocks - 1;
             let register = fill(device, &first);
             block(device, &mut state, &offsets, &register, &mut kept);
-            rows.to_dm(device, 2.min(last), &mut first);
+            rows.stage(device, 2.min(last), &mut first);
             // Keep each buffer's role fixed through the loop, as in the static pipelined
             // contraction. Runtime parity chooses only the final store, not a destination
             // inside every iteration. The next contraction overlaps the previous store.
@@ -213,11 +213,11 @@ where
                 let at = 2 * pair + 1;
                 let register = fill(device, &second);
                 block(device, &mut state, &offsets, &register, &mut held);
-                rows.to_dm(device, (at + 2).min(last), &mut second);
+                rows.stage(device, (at + 2).min(last), &mut second);
                 output.store(device, &kept, (at - 1, pass));
                 let register = fill(device, &first);
                 block(device, &mut state, &offsets, &register, &mut kept);
-                rows.to_dm(device, (at + 3).min(last), &mut first);
+                rows.stage(device, (at + 3).min(last), &mut first);
                 output.store(device, &held, (at, pass));
             }
             if blocks % 2 == 0 {

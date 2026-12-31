@@ -79,7 +79,7 @@ where
         let chosen = Live::<(), Capacity>::read(&selected.live);
         for index in 0..chosen.count::<Span>() {
             let tile = chosen.tile::<Span>(index);
-            let head = self.to_dm(&mut *context);
+            let head = self.stage(&mut *context);
             let read = Reader {
                 hidden,
                 rows: &selected.rows,

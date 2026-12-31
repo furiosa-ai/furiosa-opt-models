@@ -50,7 +50,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         };
         // Pair `pair`'s queries and lane limits into their halves of `lanes`: a column's two rows
         // put a head on a token slice for its chain to spread, and its limits on each slice.
-        let to_dm =
+        let stage =
             |context: &mut Device,
              ((queries, limits), pair): (&mut Self::PackedLanes<Waves, Chips>, usize)| {
                 let rows = Table(&items.tables.queries).pair(pair);
@@ -187,7 +187,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 context,
                 &items.keys,
             );
-            to_dm(context, (&mut lanes, 0));
+            stage(context, (&mut lanes, 0));
             let mut in_dm = history(context, 0);
             let chain =
                 |context: &mut Device,
@@ -201,7 +201,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             for pair in 0..rest / 2 {
                 let next = history(context, 2 * pair + 1);
                 chain(context, &lanes, &in_dm, (2 * pair, &mut rounded));
-                to_dm(context, (&mut lanes, pair + 1));
+                stage(context, (&mut lanes, pair + 1));
                 in_dm = history(context, 2 * pair + 2);
                 chain(context, &lanes, &next, (2 * pair + 1, &mut rounded));
                 store(context, pair, &rounded, attended.view_mut());

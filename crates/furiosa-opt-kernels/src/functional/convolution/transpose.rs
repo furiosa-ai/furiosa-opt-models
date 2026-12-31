@@ -137,6 +137,7 @@ impl<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Extent, X: M>
 }
 
 /// The phases of `phased` as consecutive rows of `output`.
+#[inline(always)]
 pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Extent, U: Extent, X: M>(
     device: &mut Device,
     (phased, output): (

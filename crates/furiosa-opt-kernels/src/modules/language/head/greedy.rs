@@ -55,13 +55,13 @@ where
     I: Borrow<HbmTensor<i32, Chips, m![V]>>,
 {
     /// This head with its bias and indices written in data memory.
-    pub(crate) fn to_dm(&self, device: &mut Device) -> InDm<'_, H, V, Chips> {
+    pub(crate) fn stage(&self, device: &mut Device) -> InDm<'_, H, V, Chips> {
         Greedy::new(
             Affine::new(
                 self.head.weight.borrow(),
                 Pass::land(device, self.head.bias.borrow()),
             ),
-            self.argmax.to_dm(device),
+            self.argmax.stage(device),
         )
     }
 }
@@ -99,7 +99,7 @@ mod tests {
         input: &HbmTensor<bf16, Chip, m![R, Hidden]>,
     ) -> HbmTensor<i32, Chip, m![R]> {
         let input = contramap::<Spread<Hidden, R>, { Transport::Tdma }, (), _>(device, input);
-        let tokens = head.to_dm(&mut *device).forward(&mut *device, &input);
+        let tokens = head.stage(&mut *device).forward(&mut *device, &input);
         contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &tokens)
     }
 

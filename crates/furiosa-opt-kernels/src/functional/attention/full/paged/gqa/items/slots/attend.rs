@@ -110,17 +110,17 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         )| {
             history_into(context, base + 1, other);
             let wave = (base, (&*odd, &mut *even, &mut *scale));
-            self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (current, wave));
+            self.slot_wave::<D, T, J, Waves, Chips, true>(context, tables, (current, wave));
             history_into(context, base + 2, current);
             let wave = (base + 1, (&*even, &mut *odd, &mut *scale));
-            self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (other, wave));
+            self.slot_wave::<D, T, J, Waves, Chips, false>(context, tables, (other, wave));
             for pair in 1..rest / 2 {
                 history_into(context, base + 2 * pair + 1, other);
                 let wave = (base + 2 * pair, (&*odd, &mut *even, &mut *scale));
-                self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (current, wave));
+                self.slot_wave::<D, T, J, Waves, Chips, false>(context, tables, (current, wave));
                 history_into(context, base + 2 * pair + 2, current);
                 let wave = (base + 2 * pair + 1, (&*even, &mut *odd, &mut *scale));
-                self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (other, wave));
+                self.slot_wave::<D, T, J, Waves, Chips, false>(context, tables, (other, wave));
             }
         };
         for _ in 0..any {
@@ -135,7 +135,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             let mut staged = <Self::SlotsQueries<Chips, J>>::new();
             let mut buf_a = <Self::SlotsInDm<Chips, D, T, J>>::new();
             let mut buf_b = <Self::SlotsInDm<Chips, D, T, J>>::new();
-            let (mut even, mut odd) = (self.slots_state(), self.slots_state());
+            let (mut even, mut odd) = (self.slot_state(), self.slot_state());
             let mut scale = <Self::SlotsLocal<Chips, J>>::new();
             gather_q(context, 0, &mut staged);
             history_into(context, 0, &mut buf_a);
@@ -160,19 +160,19 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     }
                     let wave = (base, (&odd, &mut even, &mut scale));
                     let rounded = if grp % 2 == 0 {
-                        self.slots_last::<D, T, J, Waves, Chips, true>(
+                        self.slot_last::<D, T, J, Waves, Chips, true>(
                             context,
                             tables,
                             (&buf_a, wave),
                         )
                     } else {
-                        self.slots_last::<D, T, J, Waves, Chips, true>(
+                        self.slot_last::<D, T, J, Waves, Chips, true>(
                             context,
                             tables,
                             (&buf_b, wave),
                         )
                     };
-                    self.slots_scatter::<J, _, Chips>(
+                    self.slot_scatter::<J, _, Chips>(
                         context,
                         (&grp_outputs, &rounded),
                         attended.view_mut(),
@@ -189,7 +189,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     if rest == 1 {
                         history_into(context, base + 1, &mut buf_b);
                         let wave = (base, (&odd, &mut even, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, true>(
+                        self.slot_wave::<D, T, J, Waves, Chips, true>(
                             context,
                             tables,
                             (&buf_a, wave),
@@ -203,7 +203,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         );
                         history_into(context, base + rest, &mut buf_b);
                         let wave = (base + rest - 1, (&odd, &mut even, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, false>(
+                        self.slot_wave::<D, T, J, Waves, Chips, false>(
                             context,
                             tables,
                             (&buf_a, wave),
@@ -217,12 +217,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         boundary(&mut *context);
                     }
                     let wave = (base + rest, (&even, &mut odd, &mut scale));
-                    let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
+                    let rounded = self.slot_last::<D, T, J, Waves, Chips, false>(
                         context,
                         tables,
                         (&buf_b, wave),
                     );
-                    self.slots_scatter::<J, _, Chips>(
+                    self.slot_scatter::<J, _, Chips>(
                         context,
                         (&grp_outputs, &rounded),
                         attended.view_mut(),
@@ -244,12 +244,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     gather_q(context, grp + 1, &mut staged);
                     history_into(context, base + shape.waves, &mut buf_b);
                     let wave = (base + rest, (&odd, &mut even, &mut scale));
-                    let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
+                    let rounded = self.slot_last::<D, T, J, Waves, Chips, false>(
                         context,
                         tables,
                         (&buf_a, wave),
                     );
-                    self.slots_scatter::<J, _, Chips>(
+                    self.slot_scatter::<J, _, Chips>(
                         context,
                         (&grp_outputs, &rounded),
                         attended.view_mut(),
@@ -276,12 +276,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         boundary(&mut *context);
                     }
                     let wave = (base + rest, (&odd, &mut even, &mut scale));
-                    let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
+                    let rounded = self.slot_last::<D, T, J, Waves, Chips, false>(
                         context,
                         tables,
                         (&buf_b, wave),
                     );
-                    self.slots_scatter::<J, _, Chips>(
+                    self.slot_scatter::<J, _, Chips>(
                         context,
                         (&grp_outputs, &rounded),
                         attended.view_mut(),
@@ -303,12 +303,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         boundary(&mut *context);
                     }
                     let wave = (base + rest, (&odd, &mut even, &mut scale));
-                    let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
+                    let rounded = self.slot_last::<D, T, J, Waves, Chips, false>(
                         context,
                         tables,
                         (&buf_a, wave),
                     );
-                    self.slots_scatter::<J, _, Chips>(
+                    self.slot_scatter::<J, _, Chips>(
                         context,
                         (&grp_outputs, &rounded),
                         attended.view_mut(),
@@ -320,7 +320,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
 }
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
-    fn slots_state<J: AxisName, Chips: M>(
+    fn slot_state<J: AxisName, Chips: M>(
         &self,
     ) -> Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>> {
         Running {
@@ -330,7 +330,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         }
     }
 
-    fn slots_operand<J: AxisName, Chips: M>(
+    fn slot_operand<J: AxisName, Chips: M>(
         context: &mut Device,
         tensor: &Self::SlotsLocal<Chips, J>,
     ) -> Self::SlotsOperand<Chips, J> {
@@ -341,7 +341,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     }
 
     /// A wave's scores, the keys each row sees, its values and each row's highest score a slice.
-    fn slots_scores<D: Records, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+    fn slot_scores<D: Records, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
         &self,
         context: &mut Device,
         ((positions, limits, heads), _): Self::SlotsTables<'_, Chips, T, J, Waves>,
@@ -442,7 +442,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     }
 
     /// The visible keys' weights below each row's peak in the register, and their sum a slice.
-    fn slots_weights<T: AxisName, J: AxisName, Chips: M>(
+    fn slot_weights<T: AxisName, J: AxisName, Chips: M>(
         &self,
         context: &mut Device,
         (scores, present, top): (
@@ -489,7 +489,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         (weights, local)
     }
 
-    fn slots_body<D: Records, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+    fn slot_body<D: Records, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
         &self,
         context: &mut Device,
         tables @ (_, slices): Self::SlotsTables<'_, Chips, T, J, Waves>,
@@ -506,8 +506,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         ),
     ) -> (Self::SlotsPartial<Chips, J>, Self::SlotsOperand<Chips, J>) {
         let (scores, present, values, local) =
-            self.slots_scores::<D, T, J, Waves, Chips>(context, tables, (in_dm, wave));
-        let before = Self::slots_operand::<J, Chips>(context, &old.peak);
+            self.slot_scores::<D, T, J, Waves, Chips>(context, tables, (in_dm, wave));
+        let before = Self::slot_operand::<J, Chips>(context, &old.peak);
         reduce(
             context,
             Reduce::<
@@ -518,7 +518,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             .within(reduce::Span(slices)),
             (local.view(), new.peak.view_mut()),
         );
-        let top = Self::slots_operand::<J, Chips>(context, &new.peak);
+        let top = Self::slot_operand::<J, Chips>(context, &new.peak);
         // Until a wave holds keys of a row, its peak is minus infinity and it carries nothing: two
         // such peaks have no difference to scale by.
         zip_with(
@@ -539,8 +539,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             ),
             (old.peak.view(), &top, scale.view_mut()),
         );
-        let (weights, local) =
-            self.slots_weights::<T, J, Chips>(context, (&scores, &present, &top));
+        let (weights, local) = self.slot_weights::<T, J, Chips>(context, (&scores, &present, &top));
         let now: Self::SlotsLocal<Chips, J> = reduce(
             context,
             Reduce::<
@@ -573,7 +572,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             }),
             (values.view(), &weights, ()),
         );
-        let factor = Self::slots_operand::<J, Chips>(context, scale);
+        let factor = Self::slot_operand::<J, Chips>(context, scale);
         // SAFETY: `1 # 8` and `Lane` lay out the same eight cells of each row.
         let (carried, wave_mass, mass): (
             Self::SlotsView<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
@@ -597,7 +596,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         (weighted, factor)
     }
 
-    fn slots_first_body<D: Records, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+    fn slot_first<D: Records, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
         &self,
         context: &mut Device,
         tables @ (_, slices): Self::SlotsTables<'_, Chips, T, J, Waves>,
@@ -613,7 +612,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         TrfTensor<bf16, Chips, m![Half], ColumnSlices<m![Block]>, m![Groups], m![J, KvHeads, T]>,
     ) {
         let (scores, present, values, local) =
-            self.slots_scores::<D, T, J, Waves, Chips>(context, tables, (in_dm, wave));
+            self.slot_scores::<D, T, J, Waves, Chips>(context, tables, (in_dm, wave));
         reduce(
             context,
             Reduce::<
@@ -624,9 +623,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             .within(reduce::Span(slices)),
             (local.view(), new.peak.view_mut()),
         );
-        let top = Self::slots_operand::<J, Chips>(context, &new.peak);
-        let (weights, local) =
-            self.slots_weights::<T, J, Chips>(context, (&scores, &present, &top));
+        let top = Self::slot_operand::<J, Chips>(context, &new.peak);
+        let (weights, local) = self.slot_weights::<T, J, Chips>(context, (&scores, &present, &top));
         reduce(
             context,
             Reduce::<
@@ -640,7 +638,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         (values, weights)
     }
 
-    fn slots_wave<
+    fn slot_wave<
         D: Records,
         T: AxisName,
         J: AxisName,
@@ -664,11 +662,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         ),
     ) {
         if const { FIRST } {
-            let (values, weights) = self.slots_first_body::<D, T, J, Waves, Chips>(
-                context,
-                tables,
-                (in_dm, (wave, new)),
-            );
+            let (values, weights) =
+                self.slot_first::<D, T, J, Waves, Chips>(context, tables, (in_dm, (wave, new)));
             contract(
                 context,
                 Contract::<
@@ -692,7 +687,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 (values.view(), &weights, new.sum.view_mut()),
             );
         } else {
-            let (weighted, factor) = self.slots_body::<D, T, J, Waves, Chips>(
+            let (weighted, factor) = self.slot_body::<D, T, J, Waves, Chips>(
                 context,
                 tables,
                 (in_dm, (wave, (old, new, scale))),
@@ -708,7 +703,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         }
     }
 
-    fn slots_last<
+    fn slot_last<
         D: Records,
         T: AxisName,
         J: AxisName,
@@ -732,11 +727,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         ),
     ) -> Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]> {
         if const { FIRST } {
-            let (values, weights) = self.slots_first_body::<D, T, J, Waves, Chips>(
-                context,
-                tables,
-                (in_dm, (wave, new)),
-            );
+            let (values, weights) =
+                self.slot_first::<D, T, J, Waves, Chips>(context, tables, (in_dm, (wave, new)));
             let weighted: Self::SlotsPartial<Chips, J> = contract(
                 context,
                 Contract::<
@@ -772,7 +764,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 (weighted.view(), &total),
             )
         } else {
-            let (weighted, factor) = self.slots_body::<D, T, J, Waves, Chips>(
+            let (weighted, factor) = self.slot_body::<D, T, J, Waves, Chips>(
                 context,
                 tables,
                 (in_dm, (wave, (old, new, scale))),
@@ -797,7 +789,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         }
     }
 
-    fn slots_scatter<J: AxisName, Rows: AxisName, Chips: M + 'static>(
+    fn slot_scatter<J: AxisName, Rows: AxisName, Chips: M + 'static>(
         &self,
         context: &mut Device,
         (outputs, rounded): (

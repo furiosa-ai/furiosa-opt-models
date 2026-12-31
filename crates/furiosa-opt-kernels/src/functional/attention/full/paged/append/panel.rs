@@ -61,7 +61,7 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
             >::on(|x| x.narrow(), |s| s.pad().max(1e-30f32)),
             exponent.view(),
         );
-        Queried::log_sum_exp(context, (total.view(), &maximum), lse.view_mut());
+        Queried::lse(context, (total.view(), &maximum), lse.view_mut());
         let divisor = Queried::operand(context, total.view());
         zip_with(
             context,
@@ -298,7 +298,7 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
             &mut *total,
             t,
         );
-        Queried::log_sum_exp(
+        Queried::lse(
             context,
             (
                 total
@@ -423,7 +423,7 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
 
     /// Each row's lse, `log total + top`, into `lse`.
     #[inline(always)]
-    pub(crate) fn log_sum_exp<Q: M, L: M>(
+    pub(crate) fn lse<Q: M, L: M>(
         context: &mut Device,
         (total, top): (
             DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,

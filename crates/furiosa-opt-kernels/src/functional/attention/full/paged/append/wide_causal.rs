@@ -161,10 +161,7 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
     }
 
     #[inline(always)]
-    fn switch_window(
-        device: &mut Device,
-        keys: WinKeys<KvHeads, Head>,
-    ) -> SwitchedWinKeys<KvHeads, Head> {
+    fn switch(device: &mut Device, keys: WinKeys<KvHeads, Head>) -> SwitchedWinKeys<KvHeads, Head> {
         contramap::<
             DmTensor<_, _, _, fresh::Switched<KvHeads, Head>, _>,
             { Transport::Switch(Tu::Main) },
@@ -192,7 +189,7 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     #[inline(always)]
-    fn window_panel(
+    fn panel(
         device: &mut Device,
         switched: &SwitchedWinKeys<KvHeads, Head>,
         panel: usize,
@@ -224,7 +221,7 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
 
     /// The four panels of `rows` from row `row`, the fourth zero past its row `last`.
     #[inline(always)]
-    fn cut_window<All: AxisName>(
+    fn cut_four<All: AxisName>(
         device: &mut Device,
         (rows, row): (&HbmTensor<bf16, Chip, m![All, KvHeads, Head]>, usize),
         ended: (&Causal, usize),
@@ -254,7 +251,7 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
     }
 
     #[inline(always)]
-    fn transpose_window(
+    fn transpose(
         device: &mut Device,
         vals: WinValsDims<KvHeads, Head>,
     ) -> TransposedValsDims<KvHeads, Head> {
@@ -366,7 +363,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     }
 
     #[inline(always)]
-    fn weigh_window<Tiles: AxisName>(
+    fn weigh_four<Tiles: AxisName>(
         device: &mut Device,
         weights: &WinWeights<Tiles, KvHeads, Groups>,
         val_t: &TransposedValsDims<KvHeads, Head>,
@@ -579,8 +576,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 .tile::<m![{ Symbol<TilePair> }], 1, m![{ TileOf<TilePair> }, Row % 8, Head]>(t)
         };
 
-        let k0 = Scoring::<KvHeads, Groups, Head>::window_panel(device, switched, 0);
-        let k1 = Scoring::<KvHeads, Groups, Head>::window_panel(device, switched, 1);
+        let k0 = Scoring::<KvHeads, Groups, Head>::panel(device, switched, 0);
+        let k1 = Scoring::<KvHeads, Groups, Head>::panel(device, switched, 1);
         Scoring::score_one(
             device,
             q_t(0),
@@ -600,7 +597,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         );
         drop(k0);
 
-        let k2 = Scoring::<KvHeads, Groups, Head>::window_panel(device, switched, 2);
+        let k2 = Scoring::<KvHeads, Groups, Head>::panel(device, switched, 2);
         Queried::bar(device, diag_dm, &mut scores, 0, 1);
         Scoring::score_one(
             device,
@@ -621,7 +618,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         );
         drop(k1);
 
-        let k3 = Scoring::<KvHeads, Groups, Head>::window_panel(device, switched, 3);
+        let k3 = Scoring::<KvHeads, Groups, Head>::panel(device, switched, 3);
         Queried::bar(device, diag_dm, &mut scores, 0, 2);
         Queried::bar(device, diag_dm, &mut scores, 1, 2);
         Scoring::score_one(
@@ -692,8 +689,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 .view()
                 .tile::<m![{ Symbol<TilePair> }], 1, m![{ TileOf<TilePair> }, Row % 8, Head]>(4 + t)
         };
-        let k0 = Scoring::<KvHeads, Groups, Head>::window_panel(device, switched, 0);
-        let k1 = Scoring::<KvHeads, Groups, Head>::window_panel(device, switched, 1);
+        let k0 = Scoring::<KvHeads, Groups, Head>::panel(device, switched, 0);
+        let k1 = Scoring::<KvHeads, Groups, Head>::panel(device, switched, 1);
         Scoring::score_one(
             device,
             q_t(0),
@@ -713,7 +710,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         );
         drop(k0);
 
-        let k2 = Scoring::<KvHeads, Groups, Head>::window_panel(device, switched, 2);
+        let k2 = Scoring::<KvHeads, Groups, Head>::panel(device, switched, 2);
         Queried::bar(device, diag_dm, &mut scores, 0, 1);
         Scoring::score_one(
             device,
@@ -734,7 +731,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         );
         drop(k1);
 
-        let k3 = Scoring::<KvHeads, Groups, Head>::window_panel(device, switched, 3);
+        let k3 = Scoring::<KvHeads, Groups, Head>::panel(device, switched, 3);
         Queried::bar(device, diag_dm, &mut scores, 0, 2);
         Queried::bar(device, diag_dm, &mut scores, 1, 2);
         Scoring::score_one(
@@ -891,37 +888,37 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
     );
         let diag_dm = self.bias(device);
         let keys0_dm = Cached::window_keys(device, self.key, row0);
-        let keys0 = Cached::switch_window(device, keys0_dm);
+        let keys0 = Cached::switch(device, keys0_dm);
         let scores0 =
             Scoring::score_eight(device, &queries, &keys0, &diag_dm, self.attention.scale);
         drop(keys0);
         let val0_dm = Cached::window_values(device, self.value, row0);
         let (w0, m0, l0) = Queried::softmax_safe(device, scores0);
-        let val0_t = Cached::transpose_window(device, val0_dm);
+        let val0_t = Cached::transpose(device, val0_dm);
         let mut keys1_dm = Cached::window_keys(device, self.key, row0 + 512);
         // NaN in a row past the chunk's last survives a mask and a zero weight, so those keys and
         // values are zero; a pair holds them only in its last tile.
         let ended = (self.causal, record.last());
         for _ in 0..record.cut(TilePair::SIZE - 1) {
-            let window = Cached::cut_window(device, (self.key, row0 + 512), ended);
+            let window = Cached::cut_four(device, (self.key, row0 + 512), ended);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (window.view(), keys1_dm.view_mut()),
             );
         }
-        let pv0 = Scoring::weigh_window(device, &w0, &val0_t);
+        let pv0 = Scoring::weigh_four(device, &w0, &val0_t);
         drop(w0);
         drop(val0_t);
         let lse0 = Queried::log_sum(device, &m0, &l0);
         drop(m0);
 
-        let keys1 = Cached::switch_window(device, keys1_dm);
+        let keys1 = Cached::switch(device, keys1_dm);
         let scores1 = Scoring::score_four(device, &queries, &keys1, &diag_dm, self.attention.scale);
         drop(keys1);
         drop(diag_dm);
         let mut val1_dm = Cached::window_values(device, self.value, row0 + 512);
         for _ in 0..record.cut(TilePair::SIZE - 1) {
-            let window = Cached::cut_window(device, (self.value, row0 + 512), ended);
+            let window = Cached::cut_four(device, (self.value, row0 + 512), ended);
             contramap::<_, { Transport::Tdma }, (), _>(device, (window.view(), val1_dm.view_mut()));
         }
         fn stat_half<'a, KvHeads: AxisName, Groups: AxisName>(
@@ -937,7 +934,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         >()
         .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![1 # 8]>>(h)
         }
-        fn stat_half_mut<'a, KvHeads: AxisName, Groups: AxisName>(
+        fn stat_mut<'a, KvHeads: AxisName, Groups: AxisName>(
             stat: &'a mut Stat<TilePair, KvHeads, Groups>,
             h: usize,
         ) -> DmTensorViewMut<
@@ -956,7 +953,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         >()
         .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![1 # 8]>>(h)
         }
-        fn carry_half_mut<'a, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
+        fn carry_mut<'a, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
             carry: &'a mut state::Carry<KvHeads, Groups, Head, TilePair>,
             h: usize,
         ) -> DmTensorViewMut<
@@ -1001,8 +998,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
 
         let lse0_h1 = stat_half(&lse0, 1);
         let (w1, dl1) = Queried::softmax_lse(device, scores1, lse0_h1.clone());
-        let val1_t = Cached::transpose_window(device, val1_dm);
-        let pv1 = Scoring::weigh_window(device, &w1, &val1_t);
+        let val1_t = Cached::transpose(device, val1_dm);
+        let pv1 = Scoring::weigh_four(device, &w1, &val1_t);
         drop(w1);
         drop(val1_t);
 
@@ -1023,7 +1020,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<TileGroup> }, Row % 8, Head]>>::on(
                 |x, inv_l0_h0| x.mul(inv_l0_h0),
             ),
-            (pv_half(&pv0, 0), &inv_l0_h0, carry_half_mut(&mut carry, 0)),
+            (pv_half(&pv0, 0), &inv_l0_h0, carry_mut(&mut carry, 0)),
         );
         drop(inv_l0_h0);
 
@@ -1032,10 +1029,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             { Transport::Direct(Tu::Main) },
             (),
             _,
-        >(
-            device,
-            (stat_half(&lse0, 0), stat_half_mut(&mut running, 0)),
-        );
+        >(device, (stat_half(&lse0, 0), stat_mut(&mut running, 0)));
 
         let denom: Stat<TileGroup, KvHeads, Groups> = zip_with(
             device,
@@ -1052,7 +1046,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<TileGroup> }, Row % 8, 1 # 8]>>::eights(
                 |x, lse0_h1_vrf| x.plain().first().ln().add(lse0_h1_vrf).pad(),
             ),
-            (denom.view(), &lse0_h1_vrf, stat_half_mut(&mut running, 1)),
+            (denom.view(), &lse0_h1_vrf, stat_mut(&mut running, 1)),
         );
         drop(lse0_h1_vrf);
 
@@ -1094,7 +1088,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
                 pv0_h1,
                 pv1.view(),
                 (&w_old, &w_new),
-                carry_half_mut(&mut carry, 1),
+                carry_mut(&mut carry, 1),
             ),
         );
         drop(w_old);

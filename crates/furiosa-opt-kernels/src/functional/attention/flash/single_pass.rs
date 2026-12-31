@@ -333,7 +333,7 @@ impl<
                        step: usize| {
             let span = (step + 2).min(Spans::SIZE - 1);
             let keys = U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, span);
-            U::to_dm::<_, _, Span, 64, { Span::SIZE }>(device, value, (unit, span), &mut values);
+            U::stage::<_, _, Span, 64, { Span::SIZE }>(device, value, (unit, span), &mut values);
             let staged = (visible, step + 1, &mut *transposed);
             self.trip(device, trip, (&rows, staged), (keys, values))
         };

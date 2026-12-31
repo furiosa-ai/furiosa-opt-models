@@ -144,7 +144,7 @@ pub(crate) type TailMask<KvHeads, Groups> =
 
 impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
     #[inline(always)]
-    pub(crate) fn last_panel(
+    pub(crate) fn last(
         context: &mut Device,
         input: (
             Layer<&Blocks<KvHeads, Head>>,
@@ -238,7 +238,7 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
 
     /// History block `at` of width `P` up to the history's `length`: the rows past it are unspecified.
     #[inline(always)]
-    pub(crate) fn gathered_prefix<P: Panel, W: AxisName>(
+    pub(crate) fn gather_lead<P: Panel, W: AxisName>(
         context: &mut Device,
         (table, pool, length): (&Table<W>, Layer<&Blocks<KvHeads, Head>>, &Index),
         at: usize,
@@ -447,7 +447,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     /// [`FoldBlock`] for a 1024-key [`Gathered`] block, each value fill 16 head dimensions of every
     /// key, so each contraction sums the whole block and no per-panel partials remain.
     #[inline(always)]
-    pub(crate) fn fold_wide<T: AxisName>(
+    pub(crate) fn fold_full<T: AxisName>(
         &self,
         context: &mut Device,
         in_dm: &InDm<KvHeads, Head, Wide>,
@@ -618,7 +618,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         scores: &mut PanelScores<KvHeads, Groups, P, T>,
         s: usize,
     ) {
-        self.score_tiles::<T, _, _>(
+        self.score_each::<T, _, _>(
             context,
             query,
             key,
@@ -630,7 +630,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
 
     /// One panel's scaled scores of the `T` tiles `query` holds in F32, one contraction, into `scores`.
     #[inline(always)]
-    pub(crate) fn score_tiles<T: AxisName, Q: M, E: M>(
+    pub(crate) fn score_each<T: AxisName, Q: M, E: M>(
         &self,
         context: &mut Device,
         query: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
@@ -689,7 +689,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         >,
         s: usize,
     ) {
-        Scoring::weigh_tiles::<T, _, _>(
+        Scoring::weigh_each::<T, _, _>(
             context,
             probabilities
                 .clone()
@@ -704,7 +704,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     /// One panel's probabilities of the `T` tiles `probabilities` holds times its values, one
     /// contraction, into `partials`.
     #[inline(always)]
-    pub(crate) fn weigh_tiles<T: AxisName, Q: M, E: M>(
+    pub(crate) fn weigh_each<T: AxisName, Q: M, E: M>(
         context: &mut Device,
         probabilities: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
         value: &fresh::Values<KvHeads, Groups, Head>,
