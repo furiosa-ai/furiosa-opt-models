@@ -73,9 +73,10 @@ def selected_frameworks() -> tuple[str, ...]:
     return selected
 
 
-def main() -> None:
+def matrix_rows(frameworks: tuple[str, ...] | None = None) -> list[dict[str, str]]:
+    """Return every supported framework, CPython, and dependency-profile combination."""
     rows = []
-    for framework in selected_frameworks():
+    for framework in frameworks or selected_frameworks():
         path = ROOT / f"integrations/furiosa-opt-{framework}/pyproject.toml"
         project = tomllib.loads(path.read_text())["project"]
         versions = python_versions(project["requires-python"])
@@ -88,6 +89,11 @@ def main() -> None:
             )
         if "test" in optional_dependencies and "3.11" in versions:
             rows.append({"framework": framework, "python": "3.11", "profile": "test"})
+    return rows
+
+
+def main() -> None:
+    rows = matrix_rows()
     print(json.dumps({"include": rows}, separators=(",", ":")))
 
 

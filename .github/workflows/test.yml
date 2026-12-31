@@ -205,32 +205,10 @@ jobs:
             [[ $outcome:$completed == "$expect" ]] || { echo "::error::$suite: got $outcome:$completed, expected $expect." >&2; exit 1; }
           done
 
-  python-license-plan:
-    if: inputs.run-vllm || inputs.run-sglang
-    runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
-    steps:
-      - name: Check out sources
-        uses: actions/checkout@v4
-        with: {ref: '${{ inputs.ref }}'}
-
-      - name: Read declared CPython support ranges
-        id: matrix
-        env:
-          RUN_VLLM: ${{ inputs.run-vllm }}
-          RUN_SGLANG: ${{ inputs.run-sglang }}
-        run: echo "matrix=$(python3 scripts/audit_python_license_matrix.py)" >> "$GITHUB_OUTPUT"
-
   python-license:
     if: inputs.run-vllm || inputs.run-sglang
-    needs: python-license-plan
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix: ${{ fromJSON(needs['python-license-plan'].outputs.matrix) }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -241,36 +219,30 @@ jobs:
         with: {python-version: '3.11', activate-environment: true, enable-cache: false}
 
       - name: Download tested wheels
+        id: wheels
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
 
-      - name: Install and audit ${{ matrix.framework }} ${{ matrix.profile }} Python ${{ matrix.python }} profile
-        uses: ./.github/actions/setup/python-suite
-        timeout-minutes: 170
+      - name: Install Rust for SGLang source profiles
+        if: inputs.run-sglang
+        uses: dtolnay/rust-toolchain@master
         with:
-          framework: ${{ matrix.framework }}
-          suite: license
-          python-version: ${{ matrix.python }}
-          license-profile: ${{ matrix.profile }}
+          toolchain: 1.92.0
 
-      - name: Verify dependency report and notices archive
-        if: always()
+      - name: Audit every Python license profile
+        if: ${{ steps.wheels.outcome == 'success' }}
+        timeout-minutes: 170
         env:
-          AUDIT_DIR: ${{ runner.temp }}/python-license-audit/${{ matrix.framework }}-${{ matrix.profile }}-py${{ matrix.python }}
-          EXPECTED_PROFILE: ${{ matrix.framework }}-${{ matrix.profile }}-cpython-${{ matrix.python }}-linux-x86_64
-          EXPECTED_AUDIT_SCOPE: ${{ matrix.profile == 'test' && 'development' || 'product' }}
-        run: |
-          uv run --locked --only-group build python scripts/audit_python_artifacts.py \
-            --license-audit-dir "$AUDIT_DIR" \
-            --license-profile "$EXPECTED_PROFILE" \
-            --license-scope "$EXPECTED_AUDIT_SCOPE"
+          RUN_VLLM: ${{ inputs.run-vllm }}
+          RUN_SGLANG: ${{ inputs.run-sglang }}
+        run: python scripts/run_python_license_matrix.py
 
-      - name: Retain resolved dependency report and notices
+      - name: Retain Python dependency reports and notices
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: python-license-${{ matrix.framework }}-${{ matrix.profile }}-py${{ matrix.python }}
-          path: ${{ runner.temp }}/python-license-audit/${{ matrix.framework }}-${{ matrix.profile }}-py${{ matrix.python }}/
-          if-no-files-found: error
+          name: python-license-audits
+          path: ${{ runner.temp }}/python-license-audit/
+          if-no-files-found: warn
           compression-level: 6
           retention-days: 90

@@ -332,6 +332,21 @@ def test_omni_matrix_stays_within_upstream_python_support(monkeypatch: pytest.Mo
     assert profile_python_versions("sglang", "deployment", versions) == versions
 
 
+def test_license_matrix_has_each_exact_framework_python_profile_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The consolidated audit still covers all 29 resolved dependency profiles."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    from audit_python_license_matrix import matrix_rows
+
+    rows = matrix_rows(("vllm", "sglang"))
+    keys = [(row["framework"], row["python"], row["profile"]) for row in rows]
+
+    assert len(keys) == 29
+    assert len(keys) == len(set(keys))
+    assert {row["framework"] for row in rows} == {"vllm", "sglang"}
+
+
 def test_embedded_python_component_license_is_written_to_archive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
