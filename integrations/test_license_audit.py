@@ -158,10 +158,7 @@ def test_legacy_soundfile_wheel_uses_inventory_for_its_exact_reviewed_binary(
         files = [copying_path, binary_file_path]
 
         def __init__(self) -> None:
-            copying = (
-                "GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n"
-                "or any later version\n"
-            )
+            copying = "GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\nor any later version\n"
             (tmp_path / copying_path).parent.mkdir(parents=True, exist_ok=True)
             (tmp_path / copying_path).write_text(copying)
             (tmp_path / binary_file_path).write_bytes(b"exact wheel binary")
@@ -187,9 +184,7 @@ def test_legacy_soundfile_wheel_uses_inventory_for_its_exact_reviewed_binary(
     for name in codec_versions:
         component = by_name[name]
         assert component["license_status"] == "Source-reviewed"
-        assert component["license_files"][0]["path"] == (
-            f"source-reviewed/{name}/LICENSE"
-        )
+        assert component["license_files"][0]["path"] == (f"source-reviewed/{name}/LICENSE")
 
     reported_binary_sha256 = "0" * 64
     _, unresolved_errors = audit_bundled_components(
@@ -200,8 +195,7 @@ def test_legacy_soundfile_wheel_uses_inventory_for_its_exact_reviewed_binary(
         clarifications,
     )
     assert any(
-        error[0] == "component:soundfile/bundled codec inventory"
-        for error in unresolved_errors
+        error[0] == "component:soundfile/bundled codec inventory" for error in unresolved_errors
     )
 
 
