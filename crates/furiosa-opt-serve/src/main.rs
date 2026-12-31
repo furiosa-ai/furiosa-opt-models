@@ -135,6 +135,9 @@ fn parse_config(text: &str) -> Result<(ServingEngineConfig, HttpServerConfig), S
     if let Some(api_key_env) = table.remove("api_key_env") {
         http.api_key_env = Some(api_key_env.try_into()?);
     }
+    if let Some(ray_routing_api_key_env) = table.remove("ray_routing_api_key_env") {
+        http.ray_routing_api_key_env = Some(ray_routing_api_key_env.try_into()?);
+    }
     if let Some(limits) = table.get_mut("limits").and_then(toml::Value::as_table_mut)
         && let Some(max_request_bytes) = limits.remove("max_request_bytes")
     {

@@ -2,51 +2,76 @@
 
 use super::*;
 use std::sync::Arc;
+use crate::api::http::{RayRoutingAuth, authorize_ray_routing};
+use axum::{extract::Extension, http::HeaderMap};
+
+const FURIOSA_OPT_SERVE_EXTENSION: &str = "_furiosa_opt_serve";
 
 pub(crate) async fn chat_completions(
     axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
-    request: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
+    Extension(ray_routing_auth): Extension<RayRoutingAuth>,
+    headers: HeaderMap,
+    request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
-    let wire = crate::api::http::parse_json(request)?;
-    chat_completions_inner(engine, wire, None, None).await
+    let body = crate::api::http::parse_json(request)?;
+    let (mut wire, routing) = parse_chat_completion(body, &headers, ray_routing_auth)?;
+    let (prompt_token_ids, cache_salt) = match routing {
+        Some(routing) => {
+            wire.request_id = Some(routing.selection_id);
+            (Some(routing.prompt_token_ids), Some(routing.cache_salt))
+        }
+        None => (None, None),
+    };
+    chat_completions_inner(engine, wire, prompt_token_ids, cache_salt).await
 }
 
-/// Ray Serve without Ray Serve LLM forwards exact furiosa-opt-serve token IDs
-/// and cache identity in this private Chat Completions envelope. This handler
-/// strips the envelope and delegates to the same core as the public route, so
-/// the OpenAI Chat Completions schema remains unchanged.
+/// Private namespaced routing context carried alongside an ordinary Chat Completions body.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RayChatCompletionRequest {
-    request: ChatCompletionRequest,
+struct FuriosaOptServeRoutingEnvelope {
+    ray: RayRoutingContext,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RayRoutingContext {
     prompt_token_ids: Vec<u32>,
     cache_salt: String,
     selection_id: String,
 }
 
-pub(crate) async fn ray_chat_completions(
-    axum::extract::State(engine): axum::extract::State<ServingEngine>,
-    request: Result<Json<RayChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
-) -> Result<Response, ServeError> {
-    let mut wire = crate::api::http::parse_json(request)?;
-    if wire.selection_id.is_empty() {
-        return Err(ServeError::InvalidRequest(
-            "Ray selection_id must not be empty".into(),
-        ));
-    }
-    if wire.request.stream != Some(true) {
+fn parse_chat_completion(
+    mut body: Value,
+    headers: &HeaderMap,
+    ray_routing_auth: RayRoutingAuth,
+) -> Result<(ChatCompletionRequest, Option<RayRoutingContext>), ServeError> {
+    let routing = match body
+        .as_object_mut()
+        .ok_or_else(|| ServeError::InvalidRequest("chat request must be a JSON object".into()))?
+        .remove(FURIOSA_OPT_SERVE_EXTENSION)
+    {
+        Some(value) => {
+            authorize_ray_routing(ray_routing_auth, headers)?;
+            let envelope: FuriosaOptServeRoutingEnvelope = serde_json::from_value(value)?;
+            if envelope.ray.prompt_token_ids.is_empty()
+                || envelope.ray.cache_salt.is_empty()
+                || envelope.ray.selection_id.is_empty()
+            {
+                return Err(ServeError::InvalidRequest(
+                    "trusted Ray routing context fields must not be empty".into(),
+                ));
+            }
+            Some(envelope.ray)
+        }
+        None => None,
+    };
+    let request: ChatCompletionRequest = serde_json::from_value(body)?;
+    if routing.is_some() && request.stream != Some(true) {
         return Err(ServeError::InvalidRequest(
             "Ray KV-aware routing requires a streaming completion for token-load lifecycle tracking".into(),
         ));
     }
-    wire.request.request_id = Some(wire.selection_id);
-    chat_completions_inner(
-        engine,
-        wire.request,
-        Some(wire.prompt_token_ids),
-        Some(wire.cache_salt),
-    )
-    .await
+    Ok((request, routing))
 }
 
 #[derive(serde::Serialize)]
@@ -58,9 +83,12 @@ pub(crate) struct RayTokenizedPrompt {
 /// Render text chat with the loaded Rust tokenizer so Ray and furiosa-opt-serve
 /// score exactly the same token and cache-namespace inputs.
 pub(crate) async fn ray_tokenize_chat_completion(
-    axum::extract::State(engine): axum::extract::State<ServingEngine>,
+    axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
+    Extension(ray_routing_auth): Extension<RayRoutingAuth>,
+    headers: HeaderMap,
     request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<RayTokenizedPrompt>, ServeError> {
+    authorize_ray_routing(ray_routing_auth, &headers)?;
     let body = crate::api::http::parse_json(request)?;
     let wire: ChatCompletionRequest = serde_json::from_value(body)?;
     if wire.adapter.is_some() || wire.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
@@ -87,7 +115,7 @@ pub(crate) async fn ray_tokenize_chat_completion(
 /// public OpenAI request type; the executor validates the salt against its
 /// resolved checkpoint and tenant before probing native cache state.
 pub(crate) async fn llmd_chat_completions(
-    axum::extract::State(engine): axum::extract::State<ServingEngine>,
+    axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
     request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let body = crate::api::http::parse_json(request)?;
@@ -137,7 +165,7 @@ fn parse_llmd_chat_completion(
 }
 
 async fn chat_completions_inner(
-    engine: ServingEngine,
+    engine: Arc<ServingEngine>,
     wire: ChatCompletionRequest,
     prompt_token_ids: Option<Vec<u32>>,
     llmd_cache_salt: Option<String>,
@@ -147,7 +175,7 @@ async fn chat_completions_inner(
         || wire.prompt_logprobs.is_some()
     {
         return Err(ServeError::Unsupported(
-            "logprobs are unsupported by this greedy serving engine".into(),
+            "logprobs are unsupported by this greedy frontend".into(),
         ));
     }
     let request_id = parse_request_id(wire.request_id)?;
@@ -248,7 +276,7 @@ async fn chat_completions_inner(
 
     if output_constraint.is_some() {
         return Err(ServeError::Unsupported(
-            "structured generation is unsupported by this greedy serving engine".into(),
+            "structured generation is unsupported by this greedy frontend".into(),
         ));
     }
     let prompt = match prompt_token_ids {
@@ -333,6 +361,104 @@ async fn chat_completions_inner(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use sha2::{Digest, Sha256};
+
+    fn chat_body() -> Value {
+        serde_json::json!({
+            "model": "model-alias",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+        })
+    }
+
+    fn routing_body() -> Value {
+        let mut body = chat_body();
+        body.as_object_mut().unwrap().insert(
+            FURIOSA_OPT_SERVE_EXTENSION.into(),
+            serde_json::json!({
+                "ray": {
+                    "prompt_token_ids": [11, 12, 13],
+                    "cache_salt": "[\"revision\",\"tenant-a\"]",
+                    "selection_id": "ray-request-1",
+                }
+            }),
+        );
+        body
+    }
+
+    #[test]
+    fn ordinary_chat_body_uses_the_standard_request_without_routing_auth() {
+        let (request, routing) = parse_chat_completion(
+            chat_body(),
+            &HeaderMap::new(),
+            RayRoutingAuth { key_hash: None },
+        )
+        .unwrap();
+        assert_eq!(request.model, "model-alias");
+        assert!(routing.is_none());
+    }
+
+    #[test]
+    fn ray_envelope_is_rejected_when_disabled_or_not_authenticated() {
+        let no_secret = parse_chat_completion(
+            routing_body(),
+            &HeaderMap::new(),
+            RayRoutingAuth { key_hash: None },
+        );
+        assert!(matches!(no_secret, Err(ServeError::Unauthorized(_))));
+
+        let expected: [u8; 32] = Sha256::digest(b"trusted-router").into();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-furiosa-opt-serve-routing-key",
+            HeaderValue::from_static("different-key"),
+        );
+        let untrusted = parse_chat_completion(
+            routing_body(),
+            &headers,
+            RayRoutingAuth {
+                key_hash: Some(expected),
+            },
+        );
+        assert!(matches!(untrusted, Err(ServeError::Unauthorized(_))));
+    }
+
+    #[test]
+    fn authenticated_ray_envelope_is_stripped_before_strict_openai_decoding() {
+        let expected: [u8; 32] = Sha256::digest(b"trusted-router").into();
+        let auth = RayRoutingAuth {
+            key_hash: Some(expected),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-furiosa-opt-serve-routing-key",
+            HeaderValue::from_static("trusted-router"),
+        );
+        let (request, routing) = parse_chat_completion(routing_body(), &headers, auth).unwrap();
+        let routing = routing.unwrap();
+        assert_eq!(request.model, "model-alias");
+        assert_eq!(routing.prompt_token_ids, [11, 12, 13]);
+        assert_eq!(routing.cache_salt, "[\"revision\",\"tenant-a\"]");
+        assert_eq!(routing.selection_id, "ray-request-1");
+    }
+
+    #[test]
+    fn unrecognized_public_fields_remain_rejected() {
+        let mut body = chat_body();
+        body.as_object_mut()
+            .unwrap()
+            .insert("prompt_token_ids".into(), serde_json::json!([11, 12, 13]));
+        assert!(
+            parse_chat_completion(body, &HeaderMap::new(), RayRoutingAuth { key_hash: None })
+                .is_err()
+        );
+    }
+}
+
 pub(crate) async fn completions(
     axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
     request: Result<Json<CompletionRequest>, axum::extract::rejection::JsonRejection>,
@@ -340,7 +466,7 @@ pub(crate) async fn completions(
     let wire = crate::api::http::parse_json(request)?;
     if wire.logprobs.is_some() || wire.prompt_logprobs.is_some() {
         return Err(ServeError::Unsupported(
-            "logprobs are unsupported by this greedy serving engine".into(),
+            "logprobs are unsupported by this greedy frontend".into(),
         ));
     }
     let request_id = parse_request_id(wire.request_id)?;

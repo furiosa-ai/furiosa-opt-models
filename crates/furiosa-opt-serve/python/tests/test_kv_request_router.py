@@ -92,6 +92,7 @@ def _router(workers, chosen_worker_id):
     router._routing_group = "default"
     router._tokenization_timeout_s = 1.0
     router._api_key = None
+    router._routing_api_key = "routing-secret"
     router._worker_ids = {}
     router._worker_metadata = {}
     router._request_worker = {}
@@ -107,6 +108,7 @@ def test_initialize_state_enables_selection_service_worker_publishers(monkeypatc
             self.replica_sync_port = replica_sync_port
 
     registry = object()
+    monkeypatch.setenv("FURIOSA_OPT_SERVE_RAY_ROUTING_KEY", "routing-secret")
     monkeypatch.setattr(dynamo.llm, "SelectionService", SelectionService)
     monkeypatch.setattr(ray, "get_actor", lambda _name, *, namespace: registry)
     router = FuriosaOptServeKVRequestRouter.__new__(FuriosaOptServeKVRequestRouter)
@@ -120,6 +122,7 @@ def test_initialize_state_enables_selection_service_worker_publishers(monkeypatc
     assert router._service.indexer_threads == 4
     assert 1 <= router._service.replica_sync_port <= 65535
     assert router._registry is registry
+    assert router._routing_api_key == "routing-secret"
 
 
 def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
@@ -128,6 +131,7 @@ def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            assert self.headers["x-furiosa-opt-serve-routing-key"] == "routing-secret"
             length = int(self.headers["content-length"])
             body = json.loads(self.rfile.read(length))
             assert body == {

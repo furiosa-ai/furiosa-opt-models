@@ -1,6 +1,7 @@
-REPLICA_QUEUED_REQUESTS_METRIC = "furiosa_opt_serve_replica_queued_requests"
-REPLICA_RUNNING_REQUESTS_METRIC = "furiosa_opt_serve_replica_running_requests"
-REPLICA_RESERVED_TOKENS_METRIC = "furiosa_opt_serve_replica_reserved_tokens"
+# furiosa-opt-serve metric names exported to Prometheus and mapped by routing profiles.
+REPLICA_QUEUED_REQUESTS_METRIC = "furiosa_opt_serve_num_requests_waiting"
+REPLICA_RUNNING_REQUESTS_METRIC = "furiosa_opt_serve_num_requests_running"
+REPLICA_RESERVED_TOKENS_METRIC = "furiosa_opt_serve_num_tokens_reserved"
 KV_CACHE_BLOCKS_CAPACITY_METRIC = "furiosa_opt_serve_kv_cache_blocks_capacity"
 KV_CACHE_BLOCKS_RESIDENT_METRIC = "furiosa_opt_serve_kv_cache_blocks_resident"
 KV_CACHE_USAGE_RATIO_METRIC = "furiosa_opt_serve_kv_cache_usage_ratio"

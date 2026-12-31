@@ -185,6 +185,7 @@ def test_opt_serve_adapter_uses_upstream_prefix_score_and_reservation_lifecycle(
         router._routing_group = "default"
         router._tokenization_timeout_s = 1.0
         router._api_key = None
+        router._routing_api_key = "routing-secret"
         router._worker_ids = {}
         router._worker_metadata = {}
         router._request_worker = {}

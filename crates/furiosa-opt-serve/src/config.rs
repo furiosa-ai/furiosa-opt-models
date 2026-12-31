@@ -1,3 +1,5 @@
+//! Server, model, and HTTP trust-boundary configuration.
+
 use std::{collections::HashSet, path::Path};
 
 use serde::{Deserialize, Serialize};

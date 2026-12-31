@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import socket
 import urllib.request
 import warnings
@@ -54,10 +55,12 @@ def _post_json(
     payload: Mapping[str, Any],
     timeout_s: float,
     api_key: str | None,
+    routing_api_key: str,
 ) -> dict[str, Any]:
     headers = {"content-type": "application/json"}
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
+    headers["x-furiosa-opt-serve-routing-key"] = routing_api_key
     request = urllib.request.Request(
         url,
         data=json.dumps(payload, separators=(",", ":")).encode(),
@@ -103,10 +106,16 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
         indexer_threads: int = 4,
         tokenization_timeout_s: float = 2.0,
         api_key: str | None = None,
+        routing_api_key_env: str = "FURIOSA_OPT_SERVE_RAY_ROUTING_KEY",
         replica_sync_port: int | None = None,
     ) -> None:
         if indexer_threads <= 0 or tokenization_timeout_s <= 0:
             raise ValueError("indexer thread count and timeout must be positive")
+        routing_api_key = os.environ.get(routing_api_key_env)
+        if not routing_api_key:
+            raise ValueError(
+                f"environment variable {routing_api_key_env!r} is required for trusted routing"
+            )
         if replica_sync_port is None:
             replica_sync_port = _free_tcp_port()
         elif not 1 <= replica_sync_port <= 65535:
@@ -126,6 +135,7 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
         self._routing_group = routing_group
         self._tokenization_timeout_s = tokenization_timeout_s
         self._api_key = api_key
+        self._routing_api_key = routing_api_key
         self._worker_ids: dict[str, int] = {}
         self._worker_metadata: dict[str, dict[str, Any]] = {}
         self._request_worker: dict[str, int] = {}
@@ -244,6 +254,7 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
                     body,
                     self._tokenization_timeout_s,
                     self._api_key,
+                    self._routing_api_key,
                 )
                 tokens = result.get("prompt_token_ids")
                 salt = result.get("cache_salt")

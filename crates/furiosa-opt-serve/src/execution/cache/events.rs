@@ -1,3 +1,8 @@
+//! Bounded mutation journal and snapshots for the native decoder prefix cache.
+//!
+//! The PrefixIndex remains the source of truth; this module retains only event
+//! batches needed for ordered replay between authoritative snapshots.
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
