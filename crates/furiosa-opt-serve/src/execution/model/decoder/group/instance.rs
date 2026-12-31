@@ -33,7 +33,7 @@ pub struct DecoderGroupInstance {
     pub(super) cache: PagedCache,
     pub(super) kv_event_publisher: Option<LlmdEventPublisher>,
     pub(super) prefix_events: Option<std::sync::Arc<PrefixEventJournal>>,
-    prefix_block_size_tokens: Option<usize>,
+    pub(super) prefix_block_size_tokens: Option<usize>,
     pub(super) profile: DecoderGroupProfile,
     pub(super) poisoned: bool,
     pub(super) host_prefixes: super::offload::HostPrefixes,

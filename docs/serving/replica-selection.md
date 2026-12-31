@@ -163,7 +163,7 @@ The event publisher projects resident native token blocks into the exact xxhash 
 
 ## Ray Serve
 
-furiosa-opt-serve exposes a standard OpenAI-compatible HTTP API that can sit behind generic Ray Serve. The runnable [Ray Serve example](../../examples/ray/serve_opt_serve.py) runs one `furiosa-opt-serve` child process inside each Serve replica and forwards the incoming HTTP request and streamed response. Ray's built-in router distributes requests among those deployment replicas; the example does not define a request router or scoring policy.
+furiosa-opt-serve exposes a standard OpenAI-compatible HTTP API that can sit behind generic Ray Serve. The runnable wrapper in `examples/ray/serve_opt_serve.py` runs one `furiosa-opt-serve` child process inside each Serve replica and forwards the incoming HTTP request and streamed response. Ray's built-in router distributes requests among those deployment replicas; the example does not define a request router or scoring policy.
 
 Install `ray[serve]` and `httpx` in the Ray environment. Install `furiosa-opt-serve` and stage the same model and TOML config path on each Ray node with the NPU resource. Configure the child server to bind a loopback address. Advertise one custom Ray resource per eligible NPU node and start the example with that resource name:
 
