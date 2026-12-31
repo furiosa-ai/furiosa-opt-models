@@ -14,9 +14,7 @@ use crate::{
     RequestId,
     config::ChatToolParser,
     error::ServeError,
-    request::{
-        GenerateInput, GenerationConstraint, RequestMetadata, SamplingConfig, ServiceRequest,
-    },
+    request::{GenerateInput, GenerationConstraint, RequestMetadata, ServiceRequest},
     service::{GenerationStream, ServingEngine},
 };
 
@@ -33,7 +31,7 @@ use stream::{ChatCompletionStream, TextCompletionStream, stream_response};
 mod input;
 mod routes;
 mod stream;
-pub(crate) use routes::{chat_completions, completions, tokenize_chat_completion};
+pub(crate) use routes::{chat_completions, completions};
 const VLLM_COMPLETION_DEFAULT_MAX_TOKENS: usize = 16;
 
 async fn collect_response(

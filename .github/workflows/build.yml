@@ -125,10 +125,10 @@ jobs:
       - name: Set up Go for the pinned llm-d test module
         uses: actions/setup-go@v6
         with:
-          go-version-file: integrations/tests/llm-d-epp/go.mod
+          go-version-file: integrations/tests/llm-d/go.mod
 
       - name: Test llm-d event hashes and furiosa-opt-serve metrics
-        working-directory: integrations/tests/llm-d-epp
+        working-directory: integrations/tests/llm-d
         run: go test -mod=readonly ./...
 
   rust:

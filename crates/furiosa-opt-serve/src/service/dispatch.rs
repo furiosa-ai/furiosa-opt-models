@@ -38,19 +38,6 @@ impl ServingEngine {
             .ok_or_else(|| ServeError::NotFound(alias.to_owned()))
     }
 
-    /// Tokenize with the configured model processor without creating device work.
-    pub(crate) async fn prepare_prompt(
-        &self,
-        alias: &str,
-        input: GenerateInput,
-    ) -> Result<Vec<u32>, ServeError> {
-        self.ensure_accepting()?;
-        let executor = self.executors(alias)?.generation().ok_or_else(|| {
-            ServeError::Unsupported(format!("model {alias:?} does not support generation"))
-        })?;
-        executor.prepare_prompt(input).await
-    }
-
     pub async fn generate(
         &self,
         request: ServiceRequest<GenerateInput>,

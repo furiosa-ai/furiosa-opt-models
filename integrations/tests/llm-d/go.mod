@@ -1,4 +1,4 @@
-module github.com/furiosa-ai/furiosa-opt-models/integrations/tests/llm-d-epp
+module github.com/furiosa-ai/furiosa-opt-models/integrations/tests/llm-d
 
 go 1.27.4
 

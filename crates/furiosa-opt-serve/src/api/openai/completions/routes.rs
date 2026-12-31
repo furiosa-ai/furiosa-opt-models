@@ -33,35 +33,6 @@ fn parse_chat_completion(
     Ok((request, routing))
 }
 
-#[derive(serde::Serialize)]
-pub(crate) struct TokenizedChatPrompt {
-    prompt_token_ids: Vec<u32>,
-}
-
-/// Render text chat before replica selection so routing and generation use the
-/// same prompt token IDs.
-pub(crate) async fn tokenize_chat_completion(
-    axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
-    request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<TokenizedChatPrompt>, ServeError> {
-    let body = crate::api::http::parse_json(request)?;
-    let wire: ChatCompletionRequest = serde_json::from_value(body)?;
-    if wire.adapter.is_some() || wire.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
-        return Err(ServeError::Unsupported(
-            "preselection tokenization currently supports text chat without adapters or tools"
-                .into(),
-        ));
-    }
-    let prompt = prompt(wire.messages, None)?;
-    let sampling = SamplingConfig {
-        chat_template_kwargs: wire.chat_template_kwargs.unwrap_or_default(),
-        ..SamplingConfig::default()
-    };
-    let input = GenerateInput::new(prompt, 1, sampling)?;
-    let prompt_token_ids = engine.prepare_prompt(&wire.model, input).await?;
-    Ok(Json(TokenizedChatPrompt { prompt_token_ids }))
-}
-
 fn parse_llmd_routing(
     object: &mut serde_json::Map<String, Value>,
 ) -> Result<Option<(Vec<u32>, String)>, ServeError> {
@@ -363,17 +334,6 @@ mod tests {
             .unwrap()
             .insert("prompt_token_ids".into(), serde_json::json!([11, 12, 13]));
         assert!(parse_chat_completion(body).is_err());
-    }
-
-    #[test]
-    fn tokenize_response_exposes_only_prompt_token_ids() {
-        let response = TokenizedChatPrompt {
-            prompt_token_ids: vec![11, 12, 13],
-        };
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            serde_json::json!({"prompt_token_ids": [11, 12, 13]})
-        );
     }
 }
 

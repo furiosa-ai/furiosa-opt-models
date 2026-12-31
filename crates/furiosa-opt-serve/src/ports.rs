@@ -32,17 +32,6 @@ pub type GenerationStream =
 pub(crate) trait GenerationExecutor: Executor {
     fn context_window(&self) -> usize;
 
-    /// Render and tokenize a request without admitting it to device work.
-    ///
-    /// External routers use this only when they must hash the exact prompt
-    /// representation consumed by this executor. Non-native executors may
-    /// leave the default unsupported.
-    async fn prepare_prompt(&self, _input: GenerateInput) -> Result<Vec<u32>, ServeError> {
-        Err(ServeError::Unsupported(
-            "this generation executor does not expose prompt tokenization".into(),
-        ))
-    }
-
     /// Return true only if each call honors `context.choice_index()` on choice-scoped events.
     fn supports_choice_fanout(&self) -> bool {
         false

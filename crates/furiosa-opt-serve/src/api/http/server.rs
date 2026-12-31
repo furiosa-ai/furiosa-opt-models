@@ -84,10 +84,6 @@ impl HttpServer {
                 "/v1/chat/completions",
                 post(crate::api::openai::chat_completions),
             )
-            .route(
-                "/tokenize",
-                post(crate::api::openai::tokenize_chat_completion),
-            )
             .route("/v1/completions", post(crate::api::openai::completions))
             .route("/v1/responses", post(crate::api::openai::responses))
             .route("/v1/native/generate", post(native_generate))
@@ -259,7 +255,6 @@ fn metrics_route(path: &str) -> &'static str {
         "/metrics" => "metrics",
         "/v1/models" => "models",
         "/v1/chat/completions" => "chat_completions",
-        "/tokenize" => "tokenize",
         "/v1/completions" => "completions",
         "/v1/responses" => "responses",
         "/v1/native/generate" => "native_generate",

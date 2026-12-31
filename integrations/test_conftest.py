@@ -554,7 +554,6 @@ def test_every_integration_test_file_lives_under_known_root() -> None:
 
     assert found, "No test files found under integrations/"
     roots = (
-        Path("tests/ray"),
         Path("furiosa-opt-vllm/tests/cpu"),
         Path("furiosa-opt-vllm/tests/npu"),
         Path("furiosa-opt-sglang/tests/cpu"),

@@ -25,7 +25,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -66,8 +65,8 @@ type endpointPickerConfig struct {
 	} `json:"schedulingProfiles"`
 }
 
-func TestDocumentedEPPConfigScrapesAndRanksOptServeReplicas(t *testing.T) {
-	config := readDocumentedConfig(t)
+func TestReadmeEPPConfigScrapesAndRanksOptServeReplicas(t *testing.T) {
+	config := readReadmeConfig(t)
 	metricsSource := findPlugin(t, config, "metrics-data-source")
 	extractor := findPlugin(t, config, "core-metrics-extractor")
 	scorerPlugin := findPlugin(t, config, "kv-cache-utilization-scorer")
@@ -148,27 +147,22 @@ func (endpoint scoringEndpoint) Clone() fwkdl.AttributeMap {
 	return endpoint.GetAttributes().Clone()
 }
 
-func readDocumentedConfig(t *testing.T) endpointPickerConfig {
+func readReadmeConfig(t *testing.T) endpointPickerConfig {
 	t.Helper()
-	path := filepath.Join("..", "..", "..", "docs", "serving", "replica-selection.md")
-	doc, err := os.ReadFile(path)
+	readme, err := os.ReadFile("README.md")
 	if err != nil {
-		t.Fatalf("read replica-selection documentation: %v", err)
+		t.Fatalf("read llm-d integration contract: %v", err)
 	}
-	if !strings.Contains(string(doc), "llm-d.ai/engine-type: furiosa-opt-serve") {
+	if !strings.Contains(string(readme), "llm-d.ai/engine-type: furiosa-opt-serve") {
 		t.Fatal("llm-d EPP documentation must label furiosa-opt-serve pods for engine metric selection")
 	}
-	if !strings.Contains(string(doc), "app: furiosa-opt-serve") {
+	if !strings.Contains(string(readme), "app: furiosa-opt-serve") {
 		t.Fatal("llm-d EPP documentation must label furiosa-opt-serve pods for KV-event discovery")
 	}
-	section := strings.Index(string(doc), "## llm-d Endpoint Picker")
-	if section < 0 {
-		t.Fatal("llm-d EPP configuration section is missing")
-	}
-	content := string(doc)[section:]
+	content := string(readme)
 	kind := strings.Index(content, "kind: EndpointPickerConfig")
 	if kind < 0 {
-		t.Fatal("documented llm-d EndpointPickerConfig is missing")
+		t.Fatal("llm-d README EndpointPickerConfig is missing")
 	}
 	start := strings.LastIndex(content[:kind], "```yaml\n")
 	if start < 0 {
