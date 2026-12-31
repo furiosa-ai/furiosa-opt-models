@@ -586,13 +586,7 @@ fn functions_have_torch_names() {
             "normalization" => &["rms_norm", "layer_norm", "apply_norm", "store"],
             "quantization" => &["quantize"],
             "rotary" => &["rotate", "embedding", "temper"],
-            "routing" => &[
-                "topk",
-                "normalize_l1",
-                "router_weights",
-                "combine_experts",
-                "reduce_experts",
-            ],
+            "routing" => &["topk", "normalize"],
             "shape" => &["reshape", "cat", "trim", "read_span", "write_span"],
             _ => &[],
         };

@@ -4,13 +4,21 @@
 //!   of another chip's expert yields a row of -0, which adds to any value without changing it, so
 //!   the chips' rows add up to its owner's row.
 //! - A selected row projects through its expert's matrix in FP32 and rounds once to BF16.
+//! - A row's selected rows add in FP32 in choice order, each times its probability, and the sum
+//!   rounds once to BF16.
 
+use crate::functional::collective::{AllReduce, ChipMap, all_reduce};
 use crate::functional::linear::{Linear, linear};
 use crate::functional::normalization::{Chunk, FeatureSlices};
+use crate::functional::routing::{OfSelection, Probabilities};
+use crate::primitives;
+use crate::primitives::order::Packets;
+use crate::primitives::reduce::Down;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::layout::BroadcastClusters as Cluster;
+use crate::tensor::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
 use crate::tensor::{Chip, live};
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 /// Each row's selected experts, best first, each in the first word of an eight-byte pair.
 pub(crate) type Indices<R, K, C = Chip> = HbmTensor<i32, C, m![R, K, 1 # 2]>;
@@ -23,6 +31,15 @@ type Slots<D, R, K, C> = HbmTensor<D, C, m![R, K, 1 # 2]>;
 
 /// The rows a projection writes at once beside its resident weight; a selected row takes the first.
 type Band = live::Rows<64>;
+
+/// Every row's selections, row after row.
+#[derive(Clone, Debug)]
+struct Selections<R, K>(PhantomData<(R, K)>);
+
+impl<R: AxisName, K: AxisName> AxisName for Selections<R, K> {
+    const NAME: Ident = Ident::new("Selections");
+    const SIZE: usize = R::SIZE * K::SIZE;
+}
 
 /// Each selection's expert among `weights`, clamped into them for another chip's expert, and
 /// its mask: all ones for an expert of `weights`, zero for the others.
@@ -206,6 +223,95 @@ impl<
             }
         }
         output
+    }
+}
+
+/// Each row's selected rows weighted by their probabilities, folded in FP32 in choice order and
+/// rounded once, on every chip of `C` its own rows.
+impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear<HbmTensor<bf16, C, m![R, W]>>
+    for (&Rows<R, K, W, C>, &Probabilities<R, K, C>)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> HbmTensor<bf16, C, m![R, W]> {
+        let (rows, probabilities) = self;
+        type Cs<W> = Symbol<Chunk<W>>;
+        type Lanes<R> = m![{ Layout<R>::Lanes }];
+        let rows = contramap::<
+            DmTensor<bf16, C, Cluster, FeatureSlices<W>, m![R, K, W % ({ Cs<W> })]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, rows);
+        let probabilities = contramap::<
+            DmTensor<f32, C, Cluster, m![256], m![R, K, 1 # 2]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, probabilities);
+        // SAFETY: every slice holds every probability; only the slice label changes.
+        let probabilities: DmTensor<f32, C, Cluster, FeatureSlices<W>, m![R, K, 1 # 2]> =
+            unsafe { probabilities.reshape() };
+        let mut sums: DmTensor<f32, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]> =
+            DmTensor::new();
+        // A group's probabilities take a 32-byte VRF packet each, so each group loads its own.
+        for group in 0..<Layout<R>::Groups as M>::SIZE {
+            let weight = contramap::<
+                VrfTensor<f32, C, Cluster, FeatureSlices<W>, m![{ Lanes<R> }, K, 1 # 8]>,
+                { Transport::Direct(Tu::Sub) },
+                OfSelection<m![{ Lanes<R> }, K], m![1 # 8]>,
+                _,
+            >(
+                &mut *device,
+                probabilities
+                    .view()
+                    .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, 1 # 2]>>(group),
+            );
+            type Order<R, K, W> = Packets<m![{ Lanes<R> }, K, W % ({ Cs<W> }) / 8], m![W % 8]>;
+            type Place<R, W> = Layout<R>::GroupMut<m![W % ({ Cs<W> })]>;
+            primitives::reduce(
+                &mut *device,
+                primitives::Reduce::<
+                    { ReduceOp::Sum },
+                    DmTensor<f32, C, Cluster, FeatureSlices<W>, Place<R, W>>,
+                    Down<K, Order<R, K, W>, m![{ Lanes<R> }, W % ({ Cs<W> }) / 8], m![W % 8]>,
+                >::on(|x| x.narrow().mul(&weight), |sum| sum.widen()),
+                (
+                    rows.view()
+                        .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, W % ({ Cs<W> })]>>(
+                            group,
+                        ),
+                    sums.view_mut()
+                        .tile::<Layout<R>::Groups, 1, Place<R, W>>(group),
+                ),
+            );
+        }
+        let rounded = map(
+            &mut *device,
+            Map::<
+                DmTensor<bf16, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]>,
+                Packets<m![R, W % ({ Cs<W> }) / 8], m![W % 8]>,
+            >::on(|sum| sum),
+            sums.view(),
+        );
+        contramap::<HbmTensor<bf16, C, m![R, W]>, { Transport::Tdma }, (), _>(device, &rounded)
+    }
+}
+
+/// The selected rows of every chip. A selection's row is nonzero on one chip, so they add exactly.
+impl<R: AxisName, K: AxisName, W: AxisName, const N: usize> AllReduce
+    for &Rows<R, K, W, ChipMap<N>>
+{
+    type Output = Rows<R, K, W, ChipMap<N>>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        type Flat<R, K> = Symbol<Selections<R, K>>;
+        // SAFETY: the rows' selections in order; every cell keeps its address.
+        let flat: HbmTensor<bf16, ChipMap<N>, m![{ Flat<R, K> }, W]> =
+            unsafe { self.view().alias() };
+        let flat = all_reduce(device, flat);
+        // SAFETY: as above, back to the rows' selections.
+        unsafe { flat.reshape() }
     }
 }
 

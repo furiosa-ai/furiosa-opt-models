@@ -1,22 +1,18 @@
-//! The routing of a mixture of experts: the experts selected for each row, their probabilities,
-//! and the selected rows weighted by them.
+//! The routing of a mixture of experts: the experts selected for each row and their probabilities.
 //!
 //! - A row selects its `K` most probable of `E` experts, best first; experts of an equal logit
 //!   (`-0` and `+0` alike) go in ascending order.
-//! - Probabilities and the weighted sums are FP32, a sum in choice order; a BF16 sum rounds once.
+//! - Probabilities are FP32.
 //! - Every op is generic over the chips its tensors lie on, each chip routing its own rows.
 
-use crate::functional::collective::{ChipMap, all_reduce};
-use crate::functional::linear::experts::{Indices, Rows};
-use crate::functional::normalization::{Chunk, FeatureSlices};
+use crate::functional::linear::experts::Indices;
 use crate::primitives;
 use crate::primitives::order::Packets;
-use crate::primitives::reduce::{Along, Down};
+use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
-use crate::tensor::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
+use crate::tensor::layout::BroadcastClusters as Cluster;
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 /// Each row's FP32 probabilities, paired with its selected experts, each in the first word of an
 /// eight-byte pair.
@@ -34,7 +30,8 @@ type PerSelection<D, R, K, C> = DmTensor<D, C, Cluster, m![R # 256], m![K, 1 # 2
 /// A row's experts, eight at a time.
 type OfExperts<E> = Packets<m![E / 8], m![E % 8]>;
 /// A row's selections, one a packet, stored as `Kept`.
-type OfSelection<K, Kept = m![1 # 2]> = Packets<m![{ K }], m![1 # 8], Kept, m![{ K }], m![1 # 2]>;
+pub(crate) type OfSelection<K, Kept = m![1 # 2]> =
+    Packets<m![{ K }], m![1 # 8], Kept, m![{ K }], m![1 # 2]>;
 
 /// Masks a selected key below every other; key differences stay within 2^25.
 const MASKED: i32 = -(1 << 30);
@@ -42,15 +39,6 @@ const MASKED: i32 = -(1 << 30);
 /// The logit's tag of a negative value.
 const NEGATIVE: TagGuard =
     TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
-
-/// Every row's selections, row after row.
-#[derive(Clone, Debug)]
-pub struct Selections<R, K>(PhantomData<(R, K)>);
-
-impl<R: AxisName, K: AxisName> AxisName for Selections<R, K> {
-    const NAME: Ident = Ident::new("Selections");
-    const SIZE: usize = R::SIZE * K::SIZE;
-}
 
 /// Each row's `Selected` most likely experts and their probabilities.
 pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
@@ -217,7 +205,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
 }
 
 /// Each row's probabilities divided by their sum.
-pub fn normalize_l1<R: AxisName, K: AxisName, C: M>(
+pub fn normalize<R: AxisName, K: AxisName, C: M>(
     device: &mut Device,
     probabilities: Probabilities<R, K, C>,
 ) -> Probabilities<R, K, C> {
@@ -245,95 +233,12 @@ pub fn normalize_l1<R: AxisName, K: AxisName, C: M>(
     contramap::<Probabilities<R, K, C>, { Transport::Tdma }, (), _>(device, &normalized)
 }
 
-/// Each row's selected rows, summed over the chips and weighted by their probabilities.
-pub fn reduce_experts<R: AxisName, K: AxisName, W: AxisName, const N: usize>(
-    device: &mut Device,
-    rows: &Rows<R, K, W, ChipMap<N>>,
-    probabilities: &Probabilities<R, K, ChipMap<N>>,
-) -> HbmTensor<bf16, ChipMap<N>, m![R, W]> {
-    type Flat<R, K> = Symbol<Selections<R, K>>;
-    // A selection's row is nonzero on one chip, so the chips' rows add exactly.
-    // SAFETY: the rows' selections in order; every cell keeps its address.
-    let flat: HbmTensor<bf16, ChipMap<N>, m![{ Flat<R, K> }, W]> = unsafe { rows.view().alias() };
-    let flat = all_reduce(&mut *device, flat);
-    // SAFETY: as above, back to the rows' selections.
-    let rows: Rows<R, K, W, ChipMap<N>> = unsafe { flat.view().alias() };
-    combine_experts(device, &rows, probabilities)
-}
-
-/// Each row's selected rows weighted by their probabilities, folded in FP32 in choice order and
-/// rounded once, on every chip of `C` its own rows.
-pub(crate) fn combine_experts<R: AxisName, K: AxisName, W: AxisName, C: M>(
-    device: &mut Device,
-    rows: &Rows<R, K, W, C>,
-    probabilities: &Probabilities<R, K, C>,
-) -> HbmTensor<bf16, C, m![R, W]> {
-    type Cs<W> = Symbol<Chunk<W>>;
-    type Lanes<R> = m![{ Layout<R>::Lanes }];
-    let rows = contramap::<
-        DmTensor<bf16, C, Cluster, FeatureSlices<W>, m![R, K, W % ({ Cs<W> })]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, rows);
-    let probabilities = contramap::<
-        DmTensor<f32, C, Cluster, m![256], m![R, K, 1 # 2]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, probabilities);
-    // SAFETY: every slice holds every probability; only the slice label changes.
-    let probabilities: DmTensor<f32, C, Cluster, FeatureSlices<W>, m![R, K, 1 # 2]> =
-        unsafe { probabilities.reshape() };
-    let mut sums: DmTensor<f32, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]> =
-        DmTensor::new();
-    // A group's probabilities take a 32-byte VRF packet each, so each group loads its own.
-    for group in 0..<Layout<R>::Groups as M>::SIZE {
-        let weight = contramap::<
-            VrfTensor<f32, C, Cluster, FeatureSlices<W>, m![{ Lanes<R> }, K, 1 # 8]>,
-            { Transport::Direct(Tu::Sub) },
-            OfSelection<m![{ Lanes<R> }, K], m![1 # 8]>,
-            _,
-        >(
-            &mut *device,
-            probabilities
-                .view()
-                .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, 1 # 2]>>(group),
-        );
-        type Order<R, K, W> = Packets<m![{ Lanes<R> }, K, W % ({ Cs<W> }) / 8], m![W % 8]>;
-        type Place<R, W> = Layout<R>::GroupMut<m![W % ({ Cs<W> })]>;
-        primitives::reduce(
-            &mut *device,
-            primitives::Reduce::<
-                { ReduceOp::Sum },
-                DmTensor<f32, C, Cluster, FeatureSlices<W>, Place<R, W>>,
-                Down<K, Order<R, K, W>, m![{ Lanes<R> }, W % ({ Cs<W> }) / 8], m![W % 8]>,
-            >::on(|x| x.narrow().mul(&weight), |sum| sum.widen()),
-            (
-                rows.view()
-                    .tile::<Layout<R>::Groups, 1, Layout<R>::Elements<m![K, W % ({ Cs<W> })]>>(
-                        group,
-                    ),
-                sums.view_mut()
-                    .tile::<Layout<R>::Groups, 1, Place<R, W>>(group),
-            ),
-        );
-    }
-    let rounded = map(
-        &mut *device,
-        Map::<
-            DmTensor<bf16, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]>,
-            Packets<m![R, W % ({ Cs<W> }) / 8], m![W % 8]>,
-        >::on(|sum| sum),
-        sums.view(),
-    );
-    contramap::<HbmTensor<bf16, C, m![R, W]>, { Transport::Tdma }, (), _>(device, &rounded)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Module;
+    use crate::functional::collective::ChipMap;
+    use crate::functional::linear::experts;
     use crate::functional::normalization::tests::random;
     use crate::modules::activation::Silu;
     use crate::modules::elementwise::Multiply;
@@ -429,7 +334,7 @@ mod tests {
     #[device(chip = 1)]
     fn reduce(
         device: &mut Device,
-        rows: &super::Rows<Rows, Selected, Hidden>,
+        rows: &experts::Rows<Rows, Selected, Hidden>,
         probabilities: &Probabilities<Rows, Selected>,
     ) -> HbmTensor<bf16, Chip, m![Rows, Hidden]> {
         Reduce::<1>.forward(device, (rows, probabilities))
@@ -617,7 +522,7 @@ mod tests {
     where
         Reduce<N>: for<'x> Module<
                 (
-                    &'x super::Rows<Eight, Picked, Model, C>,
+                    &'x experts::Rows<Eight, Picked, Model, C>,
                     &'x Probabilities<Eight, Picked, C>,
                 ),
                 Output = HbmTensor<bf16, C, m![Eight, Model]>,
@@ -770,7 +675,7 @@ mod tests {
     #[device(chip = 2)]
     fn reduce_two(
         device: &mut Device,
-        rows: &super::Rows<Eight, Picked, Model, Chips<2>>,
+        rows: &experts::Rows<Eight, Picked, Model, Chips<2>>,
         probabilities: &Probabilities<Eight, Picked, Chips<2>>,
     ) -> HbmTensor<bf16, Chips<2>, m![Eight, Model]> {
         Reduce::<2>.forward(device, (rows, probabilities))
