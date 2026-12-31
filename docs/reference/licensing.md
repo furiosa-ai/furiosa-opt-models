@@ -4,42 +4,28 @@ Use this page as the repository's source of truth for commercial use and redistr
 rules to the exact code, dependencies, models, and binaries in each delivery. The repository source
 is licensed under Apache-2.0; third-party components keep their own terms.
 
-The checked-in Rust inventory and CI Python product-profile reports together have observed
-Apache-2.0 (including a Python aggregate with LLVM-exception), BSD-2-Clause, BSD-3-Clause
-(including BSD-3-Clause-Open-MPI), ISC, MIT (including MIT-CMU), Zlib, PSF-2.0, Unicode-3.0,
-Unicode-DFS-2016, CNRI-Python, Python-2.0.1, MPL-2.0, LGPL variants, and GPL-3.0 with
-GCC-exception-3.1. Python reports also include 0BSD, MIT-0, CC0-1.0, Unlicense, BSL-1.0, and the
-custom `LicenseRef-Supervisor-4.3.0` term. This observed union does not mean each release profile
-contains every term; inspect the exact profile report and component license for the artifact being
-shipped. The allowlist in `deny.toml` is policy, not evidence that a license occurs in a release.
-
-Apache-2.0 permits commercial private modifications; keeping your changes private alone does not
-require publishing them. A hosted service that gives customers no software copy does not trigger
-the distribution source duties listed below. Separately licensed dependencies, models, SDKs,
-runtimes, firmware, and drivers still need review. A container, package, agent, or other copy given
-to a customer is a distribution. Before shipment, audit the exact artifact and dependencies,
-produce a release-specific inventory or SBOM, and prepare required notices and source or relinking
-materials. CI covers only its tested profiles; it is not a customer notice bundle, release lockfile,
-or blanket clearance for another build.
-
-For this repository's Apache-2.0 code, provide recipients a copy of the
-[LICENSE](https://github.com/furiosa-ai/furiosa-opt-models/blob/main/LICENSE), preserve the
-notices Apache-2.0 §4 requires, and include a readable copy of the
-[NOTICE](https://github.com/furiosa-ai/furiosa-opt-models/blob/main/NOTICE). Mark files you
-modified with prominent change notices. Keep each third-party license and notice with the
-component that requires it.
+CI audits the Rust dependency inventory and resolved Python product profiles. Their combined
+observed license union includes Apache-2.0 (the Python aggregate includes
+`Apache-2.0 WITH LLVM-exception`), BSD-2-Clause, BSD-3-Clause (including BSD-3-Clause-Open-MPI),
+ISC, MIT (including MIT-CMU), Zlib, PSF-2.0, Unicode-3.0, Unicode-DFS-2016, CNRI-Python,
+Python-2.0.1, MPL-2.0, LGPL variants, and GPL-3.0 with GCC-exception-3.1. The Python reports also
+include 0BSD, MIT-0, CC0-1.0, Unlicense, BSL-1.0, and the custom `LicenseRef-Supervisor-4.3.0`
+term. This union does not mean every profile contains every term; inspect the exact profile report
+and component license for the artifact being shipped. The allowlist in `deny.toml` is policy, not
+evidence that a license occurs in a release.
 
 ### Obligations by observed license family
 
-| License family | No customer copy: private use or hosted service | Customer copy: on-premises or binary distribution |
+| Topic | No software copy delivered: private use or hosted service | Software copy delivered: on-premises or binary distribution |
 | --- | --- | --- |
-| Apache-2.0 | Private commercial modifications and hosted access alone do not require publishing source. | Provide the license; retain notices required by §4; reproduce applicable upstream NOTICE attributions in a NOTICE, source, or documentation; mark modified files. Apache-2.0 grants no general permission to use trademarks and does not require source publication. |
-| MIT, BSD, ISC, Zlib, PSF, Unicode, CNRI-Python, Python-2.0.1, and Supervisor 4.3.0 | No distribution-triggered recipient notice duty arises solely from private use or hosted access without a copy. | Retain the exact copyright, license conditions, and disclaimer where required. BSD-3 bars endorsement using contributors' names; Zlib requires marking altered source and not misrepresenting it; PSF/Unicode restrict endorsement; MIT-CMU has an advertising restriction. Supervisor requires binary notices and prominent change/date notices on modified files; its `LICENSES.txt` has separate terms for bundled code. |
-| 0BSD, MIT-0, CC0-1.0, and Unlicense | No attribution condition arises solely from private use or hosted access. | These terms impose no attribution condition; identify the exact component and license text, and meet any additional terms in a combined expression. |
-| BSL-1.0 | No distribution-triggered source duty arises solely from private use or hosted access without a copy. | Include the copyright notice, license conditions, and disclaimer in materials accompanying object code. It requires neither source publication nor application relinking. CI checks the bundled SLEEF license text. |
-| MPL-2.0 | Private use or network access without giving a copy does not trigger its distribution source duty. | For executable distributions, make the corresponding Source Code Form available under MPL-2.0 and tell recipients how to obtain it, even if unmodified; also provide source for modified covered files. Unrelated parts of a Larger Work may remain closed. |
-| LGPL | Private use or network access without giving a copy does not trigger its distribution source duty. | Proprietary product code may stay closed when the exact LGPL duties are met: preserve notices; provide covered library source and changes; for dynamic linking, keep the library replaceable and provide required source and installation/relink instructions; for static incorporation, provide relinkable application object files or equivalent materials. |
-| GPL-3.0 with GCC Runtime Library Exception | Private use or network access without giving a copy does not trigger its distribution source duty. | Preserve GPL and exception notices and provide source for the distributed GCC runtime library. The exception allows proprietary application code to remain closed when using the covered runtime; it does not extend to unrelated GPL components. |
+| Use this repository (Apache-2.0) | You may modify and use it commercially; private changes or hosted access without giving customers a copy alone do not require publishing source. Review separate rights for dependencies, models, SDKs, runtimes, firmware, and drivers. | Audit the exact artifact and its dependencies; produce a release-specific inventory or SBOM. Provide the repository [LICENSE](https://github.com/furiosa-ai/furiosa-opt-models/blob/main/LICENSE) and readable [NOTICE](https://github.com/furiosa-ai/furiosa-opt-models/blob/main/NOTICE), plus the notices and source/relinking materials required by the rows below. CI reports only tested profiles; they are not a customer notice bundle or release clearance. |
+| Apache-2.0 components | No source publication duty arises solely from private use or hosted access. | Include the component license and retain notices required by §4; reproduce applicable upstream NOTICE attributions in a NOTICE, source, or documentation; mark modified files. Apache-2.0 grants no general permission to use trademarks. |
+| MIT, BSD, ISC, Zlib, PSF, Unicode, CNRI-Python, Python-2.0.1, and Supervisor 4.3.0 | No distribution-triggered recipient notice duty arises without providing a copy. | Retain the exact copyright, license conditions, and disclaimer where required. BSD-3 bars endorsement using contributors' names; Zlib requires marking altered source and not misrepresenting it; PSF/Unicode restrict endorsement; MIT-CMU has an advertising restriction. Supervisor requires binary notices and prominent change/date notices on modified files; its `LICENSES.txt` has separate terms for bundled code. |
+| 0BSD, MIT-0, CC0-1.0, and Unlicense | No attribution condition arises without providing a copy. | These terms impose no attribution condition; identify the exact component and license text, and meet any additional terms in a combined expression. |
+| BSL-1.0 | No distribution-triggered source duty arises without providing a copy. | Include the copyright notice, license conditions, and disclaimer in materials accompanying object code. It requires neither source publication nor application relinking. CI checks the bundled SLEEF license text. |
+| MPL-2.0 | No distribution source duty arises solely from private use or network access. | For executable distributions, make the corresponding Source Code Form available under MPL-2.0 and tell recipients how to obtain it, even if unmodified; also provide source for modified covered files. Unrelated parts of a Larger Work may remain closed. |
+| LGPL | No distribution source duty arises solely from private use or network access. | Proprietary product code may stay closed when the exact LGPL duties are met: preserve notices; provide covered library source and changes; for dynamic linking, keep the library replaceable and provide required source and installation/relink instructions; for static incorporation, provide relinkable application object files or equivalent materials. |
+| GPL-3.0 with GCC Runtime Library Exception | No distribution source duty arises solely from private use or network access. | Preserve GPL and exception notices and provide source for the distributed GCC runtime library. The exception allows proprietary application code to remain closed when using the covered runtime; it does not extend to unrelated GPL components. |
 
 For SPDX expressions joined with `AND`, meet each license's conditions; for `OR`, identify the
 alternative used. An exception in `WITH` applies only to its paired license. Other terms allowed by
