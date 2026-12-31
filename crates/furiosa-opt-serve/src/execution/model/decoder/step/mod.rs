@@ -327,9 +327,8 @@ mod forward_failure_tests {
         );
 
         assert!(matches!(error, DecoderStepError::FailedAfterAccept(_)));
-        let mut next = cache.allocate_sequence().unwrap();
         assert!(matches!(
-            next.reserve_append(0, &[1]),
+            cache.allocate_sequence(),
             Err(ServeError::Capacity(_))
         ));
     }
