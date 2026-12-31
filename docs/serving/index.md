@@ -2,7 +2,7 @@
 {%- set embedding = inventory.models | selectattr("id", "equalto", "Qwen/Qwen3-Embedding-0.6B") | first -%}
 # Serving
 
-See [replica-selection telemetry](replica-selection.md) for the llm-d and Ray metrics integrations.
+See [replica selection](replica-selection.md) for furiosa-opt-serve load metrics and the llm-d EPP integration.
 
 `furiosa-opt-serve`, vLLM, and SGLang are serving engines over the same model APIs on RNGD. `furiosa-opt-serve` calls the Rust APIs directly; the plugins connect vLLM and SGLang to the Python APIs. Serving engines own admission, scheduling, routing, cancellation, and serving-request lifecycle; their HTTP servers own listeners and routes.
 This page compares the three serving engines and shows the plugin serving tasks; the tabs switch together.
