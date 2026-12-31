@@ -16,9 +16,9 @@
 
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::linear::Linear;
-use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
+use crate::tensor::{Chip, view};
 use furiosa_opt_std::prelude::*;
 
 /// The rank a term holds for each module it adapts: an adapter of a lower rank is zero-padded, and
@@ -114,19 +114,16 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
             let term = self.terms[slot];
             let mut shrunk = HbmTensor::new();
             crate::Module::forward(&term.lora_a, &mut *device, (live.with(input), &mut shrunk));
-            // SAFETY: a window's rows of a selection are contiguous, and no launch writes one.
-            let selection: HbmTensor<bf16, Chip, m![Window, K]> = unsafe {
-                self.selections[slot]
-                    .view()
-                    .tile::<m![All / ({ Symbol<Window> })], 1, m![
-                        All / ({ Symbol<Window> }) = 1 # (All / ({ Symbol<Window> })),
-                        All % ({ Symbol<Window> }),
-                        K
-                    ]>(start / Window::SIZE)
-                    .relabel::<Chip, m![Window, K]>()
-                    .alias()
-            };
-            let selected = crate::Module::forward(&Multiply, &mut *device, (&shrunk, &selection));
+            let selection = view::alias_tile::<
+                m![All / ({ Symbol<Window> })],
+                1,
+                m![All % ({ Symbol<Window> }), K],
+                m![Window, K],
+                _,
+                _,
+                _,
+            >(&self.selections[slot], start / Window::SIZE);
+            let selected = crate::Module::forward(&Multiply, &mut *device, (&shrunk, &*selection));
             let mut update = HbmTensor::new();
             crate::Module::forward(
                 &term.lora_b,
