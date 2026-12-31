@@ -30,7 +30,7 @@ pub use cache::Cache;
 pub use metadata::Metadata;
 pub use model::{CausalLM, Classifier, Decoder, Model};
 
-pub(crate) use launches::Calls;
+pub(crate) use launches::{Adapting, Calls};
 
 use crate::Error;
 use crate::checkpoint::Quantization;

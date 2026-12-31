@@ -3,19 +3,21 @@
 
 use super::{Call, Calls};
 use crate::Error;
+use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::metadata::{Metadata, Packed, Plan, Request};
 use crate::models::decoder::{Kind, Limits, cache};
 use crate::models::{WeightOps, submit, typed};
-use crate::tensor::{Dtype, Tensor, alias};
+use crate::tensor::{Dtype, Tensor, alias, host};
+use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::mistral::Head;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
-    AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, DecodeItems, ForCausalLM, Input, MaxRows,
-    THETA, Wide, pack,
+    AttnBlocks, AttnPages, AttnWindows, DEPTH, DecodeItems, Input, MaxRows, THETA, Tokens, Wide,
+    pack,
 };
 use furiosa_opt_kernels::models::decoder::{ItemPacking, Tiling};
 use furiosa_opt_kernels::modules::rotary::Rotation;
 use furiosa_opt_kernels::tensor::cache::Block;
-use furiosa_opt_kernels::{Module, Scheduled};
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::any::Any;
@@ -158,12 +160,17 @@ fn items<'a>(
 }
 
 impl Calls {
-    /// The calls of Mistral-NeMo.
-    pub(crate) const fn chunked() -> Self {
+    /// The calls of Mistral-NeMo, launched by the kernel `K`.
+    pub(crate) const fn chunked<K>() -> Self
+    where
+        K: Transfer<In<Dram> = K> + DeviceSend + Send + Sync + 'static,
+        K::In<host::Storage>: Load + 'static,
+        K::In<host::Dram>: Send + Sync + 'static,
+        for<'i, 'c> K: Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
+    {
         Self {
             kind: Kind::Tokens,
-            chips: <Scheduled<ForCausalLM> as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips
-                as usize,
+            chips: <K as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize,
             kv_cache: Dtype::F8E4M3,
             limits: |_| Limits {
                 window: WINDOW,
@@ -186,14 +193,18 @@ impl Calls {
                 let works = Work::split(requests, tiling).into_iter();
                 packed.launches(works.map(|work| work.stage(packed, tiling)).collect())
             },
-            ops: const { &WeightOps::tree::<Scheduled<ForCausalLM>, ()>() },
-            forward,
+            ops: const { &WeightOps::tree::<K, ()>() },
+            forward: forward::<K>,
         }
     }
 }
 
-fn forward(weights: &dyn Any, device: &mut Device, mut call: Call<'_>) -> Result<Tensor, Error> {
-    let (kernel, _) = typed::<(Scheduled<ForCausalLM>, Arc<()>)>(weights);
+fn forward<K>(weights: &dyn Any, device: &mut Device, mut call: Call<'_>) -> Result<Tensor, Error>
+where
+    K: DeviceSend + 'static,
+    for<'i, 'c> K: Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
+{
+    let (kernel, _) = typed::<(K, Arc<()>)>(weights);
     let [cache] = call.caches();
     let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
     call.run(device, |device, tokens, mut views| {
@@ -213,7 +224,7 @@ fn forward(weights: &dyn Any, device: &mut Device, mut call: Call<'_>) -> Result
             },
             items: DecodeItems::bind(next)?,
         };
-        let mut chosen: HbmTensor<i32, Chips, m![MaxRows]> = DeviceOutput::alloc(device)?;
+        let mut chosen: Tokens = DeviceOutput::alloc(device)?;
         submit(device, kernel, (&input, &mut *blocks), &mut chosen)?;
         Ok(chosen.into_buffer())
     })

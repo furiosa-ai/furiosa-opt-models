@@ -4,17 +4,19 @@
 
 use super::{Call, Calls};
 use crate::Error;
+use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::metadata::{Metadata, Packed, Plan};
 use crate::models::decoder::{Kind, Limits, cache};
 use crate::models::{WeightOps, submit, typed};
-use crate::tensor::{Dtype, Tensor, alias};
+use crate::tensor::{Dtype, Tensor, alias, host};
+use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Layers};
 use furiosa_opt_kernels::models::decoder::rows::{self, KEYS, Reads};
 use furiosa_opt_kernels::models::decoder::{BlockIndex, PADDING_BIAS, muse_glimmer};
 use furiosa_opt_kernels::modules::rotary::{PairFrequencies, Rotation};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
-use furiosa_opt_kernels::{Module, Scheduled};
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::sync::Arc;
@@ -254,11 +256,20 @@ fn passes<R: AxisName, Own: AxisName, Global: AxisName>(launch: &Plan) -> [(Vec<
 }
 
 impl Calls {
-    /// The calls of Muse Glimmer, which rotates its sliding layers alone.
-    pub(crate) const fn windowed_muse() -> Self {
+    /// The calls of Muse Glimmer, which rotates its sliding layers alone, launched by the kernel `K`.
+    pub(crate) const fn windowed_muse<K>() -> Self
+    where
+        K: Transfer<In<Dram> = K> + DeviceSend + Send + Sync + 'static,
+        K::In<host::Storage>: Load + 'static,
+        K::In<host::Dram>: Send + Sync + 'static,
+        for<'i, 'c> K: Module<
+                (&'i muse_glimmer::Input, muse_glimmer::Caches<'c>),
+                Output = muse_glimmer::Tokens,
+            >,
+    {
         use muse_glimmer::{
-            Batch, FULL, ForCausalLM, FullWindows, Head, Input, KvHeads, Pass, SLIDING,
-            SlidingWindows, THETA, WINDOW,
+            Batch, FULL, FullWindows, Head, Input, KvHeads, Pass, SLIDING, SlidingWindows, THETA,
+            WINDOW,
         };
         Self {
             kind: Kind::Tokens,
@@ -285,9 +296,9 @@ impl Calls {
                 }
                 packed.launches(launches)
             },
-            ops: const { &WeightOps::tree::<Scheduled<ForCausalLM>, ()>() },
+            ops: const { &WeightOps::tree::<K, ()>() },
             forward: |weights, device, call| {
-                let (kernel, _) = typed::<(Scheduled<ForCausalLM>, Arc<()>)>(weights);
+                let (kernel, _) = typed::<(K, Arc<()>)>(weights);
                 serve(kernel, device, call, rotation, |rows, mut views| {
                     let mut longest =
                         || alias(&Metadata::next_view(&mut views)?, ..).map_err(Error::from);
@@ -300,11 +311,17 @@ impl Calls {
         }
     }
 
-    /// The calls of Gemma 4, which rotates each group by its own base.
-    pub(crate) const fn windowed_gemma() -> Self {
+    /// The calls of Gemma 4, which rotates each group by its own base, launched by the kernel `K`.
+    pub(crate) const fn windowed_gemma<K>() -> Self
+    where
+        K: Transfer<In<Dram> = K> + DeviceSend + Send + Sync + 'static,
+        K::In<host::Storage>: Load + 'static,
+        K::In<host::Dram>: Send + Sync + 'static,
+        for<'i, 'c> K: Module<(&'i gemma4::Input, gemma4::Caches<'c>), Output = gemma4::Tokens>,
+    {
         use gemma4::{
-            Batch, FULL, FullPass, Gemma4ForCausalLM, Input, Rotations, SLIDING, SlidingPass,
-            THETA, WINDOW, full, sliding,
+            Batch, FULL, FullPass, Input, Rotations, SLIDING, SlidingPass, THETA, WINDOW, full,
+            sliding,
         };
         Self {
             kind: Kind::Tokens,
@@ -340,9 +357,9 @@ impl Calls {
                 }
                 packed.launches(launches)
             },
-            ops: const { &WeightOps::tree::<Scheduled<Gemma4ForCausalLM>, ()>() },
+            ops: const { &WeightOps::tree::<K, ()>() },
             forward: |weights, device, call| {
-                let (kernel, _) = typed::<(Scheduled<Gemma4ForCausalLM>, Arc<()>)>(weights);
+                let (kernel, _) = typed::<(K, Arc<()>)>(weights);
                 serve(
                     kernel,
                     device,

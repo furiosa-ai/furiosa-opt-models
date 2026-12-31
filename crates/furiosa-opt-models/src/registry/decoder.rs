@@ -1,8 +1,8 @@
 //! The decoders, one per size and stored form of its projections, the checkpoints each serves and
 //! the kernel that launches it.
 //!
-//! - A decoder runs as its schedule; none adds adapters, so a call that runs some walks the tree over
-//!   the same weights. This module alone chooses.
+//! - A decoder runs as its schedule, [`Scheduled`]; none adds adapters, so a call that runs some
+//!   walks the tree, [`Sequential`], over the same weights. This module alone chooses.
 
 use super::Candidate;
 use crate::Error;
@@ -10,14 +10,15 @@ use crate::checkpoint::View;
 use crate::checkpoint::config::PREFIX;
 use crate::checkpoint::config::common::projections::Projections;
 use crate::checkpoint::config::decoder as config;
-use crate::models::decoder::{Calls, Options};
+use crate::models::decoder::{Adapting, Calls, Options};
 use furiosa_opt_kernels::models::decoder::{
-    self, llama, mistral, mistral3,
+    self, gemma4, llama, mistral, mistral3, muse_glimmer,
     qwen3::{
         self, ChannelScaled, Dense as Bf16, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B, RowScaled,
     },
 };
 use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
+use furiosa_opt_kernels::{Scheduled, Sequential};
 
 /// The NVFP4 form of Llama's published checkpoint.
 const LLAMA_NVFP4: Quantization = Quantization::nvfp4(Activations::Bf16, ScalePoint::Late);
@@ -27,7 +28,9 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "LlamaForCausalLM",
         "8B",
         Calls::dense::<
-            llama::LlamaForCausalLM<{ llama::CONFIG }, llama::BlockScaled, { llama::DEPTH }>,
+            Scheduled<
+                llama::LlamaForCausalLM<{ llama::CONFIG }, llama::BlockScaled, { llama::DEPTH }>,
+            >,
             decoder::Tokens,
             { llama::CONFIG },
             { llama::DEPTH },
@@ -38,7 +41,9 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "LlamaForCausalLM",
         "8B",
         Calls::dense::<
-            llama::LlamaForCausalLM<{ llama::CONFIG }, llama::ChannelScaled, { llama::DEPTH }>,
+            Scheduled<
+                llama::LlamaForCausalLM<{ llama::CONFIG }, llama::ChannelScaled, { llama::DEPTH }>,
+            >,
             decoder::Tokens,
             { llama::CONFIG },
             { llama::DEPTH },
@@ -49,10 +54,12 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "LlamaForCausalLM",
         "8B",
         Calls::adapted::<
-            llama::LlamaForCausalLM<
-                { llama::CONFIG },
-                llama::Dense<{ llama::CONFIG }>,
-                { llama::DEPTH },
+            Scheduled<
+                llama::LlamaForCausalLM<
+                    { llama::CONFIG },
+                    llama::Dense<{ llama::CONFIG }>,
+                    { llama::DEPTH },
+                >,
             >,
             decoder::Tokens,
             { llama::CONFIG },
@@ -64,10 +71,12 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "MistralForCausalLM",
         "Mistral-7B",
         Calls::adapted::<
-            mistral::paged::MistralForCausalLM<
-                { mistral::paged::CONFIG },
-                llama::Dense<{ mistral::paged::CONFIG }>,
-                32,
+            Scheduled<
+                mistral::paged::MistralForCausalLM<
+                    { mistral::paged::CONFIG },
+                    llama::Dense<{ mistral::paged::CONFIG }>,
+                    32,
+                >,
             >,
             decoder::Tokens,
             { mistral::paged::CONFIG },
@@ -78,7 +87,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
     Candidate::decoder(
         "MistralForCausalLM",
         "Mistral-Nemo-12B",
-        Calls::chunked(),
+        Calls::chunked::<Scheduled<mistral::nemo::ForCausalLM>>(),
         |source, _| config::mistral_nemo::check(source),
     ),
     Candidate {
@@ -87,7 +96,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
             "Mistral3ForConditionalGeneration",
             "14B",
             Calls::adapted::<
-                mistral3::Mistral3ForCausalLM,
+                Scheduled<mistral3::Mistral3ForCausalLM>,
                 decoder::Tokens,
                 { mistral3::CONFIG },
                 { mistral3::DEPTH },
@@ -98,32 +107,32 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
     Candidate::decoder(
         "Gemma4ForConditionalGeneration",
         "31B",
-        Calls::windowed_gemma(),
+        Calls::windowed_gemma::<Scheduled<gemma4::Gemma4ForCausalLM>>(),
         |source, _| config::gemma4::check(source),
     ),
     Candidate::decoder(
         "Gemma4ForCausalLM",
         "31B",
-        Calls::windowed_gemma(),
+        Calls::windowed_gemma::<Scheduled<gemma4::Gemma4ForCausalLM>>(),
         |source, _| config::gemma4::check(source),
     ),
     Candidate::decoder(
         "MuseGlimmerForConditionalGeneration",
         "30B",
-        Calls::windowed_muse(),
+        Calls::windowed_muse::<Scheduled<muse_glimmer::ForCausalLM>>(),
         |source, _| config::muse_glimmer::check(source),
     ),
     Candidate::decoder(
         "MuseGlimmerForCausalLM",
         "30B",
-        Calls::windowed_muse(),
+        Calls::windowed_muse::<Scheduled<muse_glimmer::ForCausalLM>>(),
         |source, _| config::muse_glimmer::check(source),
     ),
     Candidate::decoder(
         "Qwen3ForCausalLM",
         "0.6B",
         Calls::adapted::<
-            qwen3::Qwen3ForCausalLM<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28, true>,
+            Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28, true>>,
             decoder::Tokens,
             QWEN3_0_6B,
             28,
@@ -134,7 +143,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForCausalLM",
         "1.7B",
         Calls::adapted::<
-            qwen3::Qwen3ForCausalLM<QWEN3_1_7B, Bf16<QWEN3_1_7B>, 28, true>,
+            Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_1_7B, Bf16<QWEN3_1_7B>, 28, true>>,
             decoder::Tokens,
             QWEN3_1_7B,
             28,
@@ -145,7 +154,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForCausalLM",
         "4B",
         Calls::adapted::<
-            qwen3::Qwen3ForCausalLM<QWEN3_4B, Bf16<QWEN3_4B>, 36, true>,
+            Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_4B, Bf16<QWEN3_4B>, 36, true>>,
             decoder::Tokens,
             QWEN3_4B,
             36,
@@ -156,7 +165,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForCausalLM",
         "8B",
         Calls::adapted::<
-            qwen3::Qwen3ForCausalLM<QWEN3_8B, Bf16<QWEN3_8B>, 36, false>,
+            Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_8B, Bf16<QWEN3_8B>, 36, false>>,
             decoder::Tokens,
             QWEN3_8B,
             36,
@@ -167,7 +176,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForCausalLM",
         "8B",
         Calls::dense::<
-            qwen3::Qwen3ForCausalLM<QWEN3_8B, RowScaled, 36, false>,
+            Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_8B, RowScaled, 36, false>>,
             decoder::Tokens,
             QWEN3_8B,
             36,
@@ -180,7 +189,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForCausalLM",
         "0.6B",
         Calls::dense::<
-            qwen3::Qwen3ForCausalLM<QWEN3_0_6B, ChannelScaled<QWEN3_0_6B>, 28, true>,
+            Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, ChannelScaled<QWEN3_0_6B>, 28, true>>,
             decoder::Tokens,
             QWEN3_0_6B,
             28,
@@ -191,7 +200,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForCausalLM",
         "1.7B",
         Calls::dense::<
-            qwen3::Qwen3ForCausalLM<QWEN3_1_7B, ChannelScaled<QWEN3_1_7B>, 28, true>,
+            Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_1_7B, ChannelScaled<QWEN3_1_7B>, 28, true>>,
             decoder::Tokens,
             QWEN3_1_7B,
             28,
@@ -202,7 +211,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForCausalLM",
         "4B",
         Calls::dense::<
-            qwen3::Qwen3ForCausalLM<QWEN3_4B, ChannelScaled<QWEN3_4B>, 36, true>,
+            Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_4B, ChannelScaled<QWEN3_4B>, 36, true>>,
             decoder::Tokens,
             QWEN3_4B,
             36,
@@ -213,7 +222,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3Model",
         "0.6B",
         Calls::adapted::<
-            qwen3::Qwen3Model<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28>,
+            Scheduled<qwen3::Qwen3Model<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28>>,
             decoder::Values<QWEN3_0_6B>,
             QWEN3_0_6B,
             28,
@@ -226,7 +235,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
             "Qwen3Model",
             "0.6B",
             Calls::adapted::<
-                qwen3::Qwen3Model<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28>,
+                Scheduled<qwen3::Qwen3Model<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28>>,
                 decoder::Values<QWEN3_0_6B>,
                 QWEN3_0_6B,
                 28,
@@ -238,7 +247,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3Model",
         "1.7B",
         Calls::adapted::<
-            qwen3::Qwen3Model<QWEN3_1_7B, Bf16<QWEN3_1_7B>, 28>,
+            Scheduled<qwen3::Qwen3Model<QWEN3_1_7B, Bf16<QWEN3_1_7B>, 28>>,
             decoder::Values<QWEN3_1_7B>,
             QWEN3_1_7B,
             28,
@@ -251,7 +260,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
             "Qwen3Model",
             "1.7B",
             Calls::adapted::<
-                qwen3::Qwen3Model<QWEN3_1_7B, Bf16<QWEN3_1_7B>, 28>,
+                Scheduled<qwen3::Qwen3Model<QWEN3_1_7B, Bf16<QWEN3_1_7B>, 28>>,
                 decoder::Values<QWEN3_1_7B>,
                 QWEN3_1_7B,
                 28,
@@ -263,7 +272,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3Model",
         "4B",
         Calls::adapted::<
-            qwen3::Qwen3Model<QWEN3_4B, Bf16<QWEN3_4B>, 36>,
+            Scheduled<qwen3::Qwen3Model<QWEN3_4B, Bf16<QWEN3_4B>, 36>>,
             decoder::Values<QWEN3_4B>,
             QWEN3_4B,
             36,
@@ -276,7 +285,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
             "Qwen3Model",
             "4B",
             Calls::adapted::<
-                qwen3::Qwen3Model<QWEN3_4B, Bf16<QWEN3_4B>, 36>,
+                Scheduled<qwen3::Qwen3Model<QWEN3_4B, Bf16<QWEN3_4B>, 36>>,
                 decoder::Values<QWEN3_4B>,
                 QWEN3_4B,
                 36,
@@ -288,7 +297,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3Model",
         "8B",
         Calls::adapted::<
-            qwen3::Qwen3Model<QWEN3_8B, Bf16<QWEN3_8B>, 36>,
+            Scheduled<qwen3::Qwen3Model<QWEN3_8B, Bf16<QWEN3_8B>, 36>>,
             decoder::Values<QWEN3_8B>,
             QWEN3_8B,
             36,
@@ -301,7 +310,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
             "Qwen3Model",
             "8B",
             Calls::adapted::<
-                qwen3::Qwen3Model<QWEN3_8B, Bf16<QWEN3_8B>, 36>,
+                Scheduled<qwen3::Qwen3Model<QWEN3_8B, Bf16<QWEN3_8B>, 36>>,
                 decoder::Values<QWEN3_8B>,
                 QWEN3_8B,
                 36,
@@ -313,7 +322,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForSequenceClassification",
         "0.6B",
         Calls::dense::<
-            qwen3::Qwen3ForSequenceClassification<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28>,
+            Scheduled<qwen3::Qwen3ForSequenceClassification<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28>>,
             decoder::Scores,
             QWEN3_0_6B,
             28,
@@ -324,7 +333,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForSequenceClassification",
         "1.7B",
         Calls::dense::<
-            qwen3::Qwen3ForSequenceClassification<QWEN3_1_7B, Bf16<QWEN3_1_7B>, 28>,
+            Scheduled<qwen3::Qwen3ForSequenceClassification<QWEN3_1_7B, Bf16<QWEN3_1_7B>, 28>>,
             decoder::Scores,
             QWEN3_1_7B,
             28,
@@ -335,7 +344,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForSequenceClassification",
         "4B",
         Calls::dense::<
-            qwen3::Qwen3ForSequenceClassification<QWEN3_4B, Bf16<QWEN3_4B>, 36>,
+            Scheduled<qwen3::Qwen3ForSequenceClassification<QWEN3_4B, Bf16<QWEN3_4B>, 36>>,
             decoder::Scores,
             QWEN3_4B,
             36,
@@ -346,7 +355,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Qwen3ForSequenceClassification",
         "8B",
         Calls::dense::<
-            qwen3::Qwen3ForSequenceClassification<QWEN3_8B, Bf16<QWEN3_8B>, 36>,
+            Scheduled<qwen3::Qwen3ForSequenceClassification<QWEN3_8B, Bf16<QWEN3_8B>, 36>>,
             decoder::Scores,
             QWEN3_8B,
             36,
@@ -372,6 +381,14 @@ impl Candidate<Options, Calls> {
             check,
             calls,
         }
+    }
+}
+
+impl<M> Adapting for Scheduled<M> {
+    type Adapted = Sequential<M>;
+
+    fn adapting(&self) -> &Sequential<M> {
+        Sequential::of(&self.0)
     }
 }
 

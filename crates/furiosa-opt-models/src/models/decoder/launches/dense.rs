@@ -8,12 +8,12 @@ use crate::models::decoder::metadata::Metadata;
 use crate::models::decoder::{AdapterLimits, Kind, Limits, cache};
 use crate::models::{Constants, WeightOps, submit, typed};
 use crate::tensor::{Dtype, Rows, Tensor, alias, block_on, host};
+use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{Input as LanguageInput, Selected};
 use furiosa_opt_kernels::tensor::cache::Blocks;
 use furiosa_opt_kernels::tensor::memory::Dram;
-use furiosa_opt_kernels::{Module, Scheduled, Sequential};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::io;
@@ -28,6 +28,14 @@ type Args<'i, 'a, 's, 'b, const C: Config, L, O> = (
 
 /// What each layer's projections of dimensions `C` run with in a call of adapters.
 type Held<'t, const C: Config> = decoder::Adapted<'t, C, SLOTS>;
+
+/// A decoder whose weights another kernel launches for the calls that run adapters, as the registry
+/// chooses it.
+pub(crate) trait Adapting {
+    type Adapted;
+
+    fn adapting(&self) -> &Self::Adapted;
+}
 
 /// What a launch writes of each row it may select, one after another.
 pub(crate) trait Kept: DeviceOutput {
@@ -64,53 +72,49 @@ impl Kept for decoder::Scores {
 }
 
 impl Calls {
-    /// The calls of a decoder `M` of dimensions `C` and `N` layers: its schedule runs one as a launch that
-    /// writes `O`.
-    pub(crate) const fn dense<M, O, const C: Config, const N: usize>() -> Self
+    /// The calls of a decoder of dimensions `C` and `N` layers: the kernel `D` runs one as a launch
+    /// that writes `O`.
+    pub(crate) const fn dense<D, O, const C: Config, const N: usize>() -> Self
     where
-        Scheduled<M>: Transfer<In<Dram> = Scheduled<M>> + DeviceSend + Send + Sync + 'static,
-        <Scheduled<M> as Transfer>::In<host::Storage>: Load + 'static,
-        <Scheduled<M> as Transfer>::In<host::Dram>: Send + Sync + 'static,
+        D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
+        <D as Transfer>::In<host::Storage>: Load + 'static,
+        <D as Transfer>::In<host::Dram>: Send + Sync + 'static,
         Masks<decoder::Windows<C>>: Send + Sync + 'static,
         O: Kept,
         [decoder::Layer<()>; N]: DeviceSend,
-        for<'i, 'a, 's, 'b> Scheduled<M>:
+        for<'i, 'a, 's, 'b> D:
             Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], O>, Output = ()>,
     {
         Self {
             kind: O::KIND,
-            chips: <Scheduled<M> as Module<Args<C, [decoder::Layer<()>; N], O>>>::TOPOLOGY.chips
-                as usize,
+            chips: <D as Module<Args<C, [decoder::Layer<()>; N], O>>>::TOPOLOGY.chips as usize,
             kv_cache: Dtype::Bf16,
             limits: limits::<C, N, 0>,
             adapter: None,
             pack: |packed, batch_invariant| packed.finish::<C>(batch_invariant),
-            ops: const { &WeightOps::tree::<Scheduled<M>, Masks<decoder::Windows<C>>>() },
+            ops: const { &WeightOps::tree::<D, Masks<decoder::Windows<C>>>() },
             forward: |weights, device, call| {
-                let (decoder, masks) = typed::<Placed<Scheduled<M>, C>>(weights);
-                run::<Scheduled<M>, O, _, C, N>(decoder, masks, device, call, |_| {
-                    Default::default()
-                })
+                let (decoder, masks) = typed::<Placed<D, C>>(weights);
+                run::<D, O, _, C, N>(decoder, masks, device, call, |_| Default::default())
             },
         }
     }
 
     /// [`Calls::dense`] calls that may also run adapters: every projection of a layer adds the terms of
-    /// the adapter its row names. No schedule adds them, so such a call walks the tree over the same
-    /// weights.
-    pub(crate) const fn adapted<M, O, const C: Config, const N: usize>() -> Self
+    /// the adapter its row names, in the kernel `D` gives for them.
+    pub(crate) const fn adapted<D, O, const C: Config, const N: usize>() -> Self
     where
-        Scheduled<M>: Transfer<In<Dram> = Scheduled<M>> + DeviceSend + Send + Sync + 'static,
-        <Scheduled<M> as Transfer>::In<host::Storage>: Load + 'static,
-        <Scheduled<M> as Transfer>::In<host::Dram>: Send + Sync + 'static,
+        D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
+        <D as Transfer>::In<host::Storage>: Load + 'static,
+        <D as Transfer>::In<host::Dram>: Send + Sync + 'static,
         Masks<decoder::Windows<C>>: Send + Sync + 'static,
-        Sequential<M>: DeviceSend,
+        D: Adapting<Adapted: DeviceSend>,
         O: Kept,
         [decoder::Layer<()>; N]: DeviceSend,
-        for<'i, 'a, 's, 'b> Scheduled<M>:
+        for<'i, 'a, 's, 'b> D:
             Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], O>, Output = ()>,
         for<'t> [decoder::Layer<Held<'t, C>>; N]: DeviceSend,
-        for<'i, 'a, 's, 'b, 't> Sequential<M>:
+        for<'i, 'a, 's, 'b, 't> D::Adapted:
             Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer<Held<'t, C>>; N], O>, Output = ()>,
         decoder::Adapter<C, N, Dram>:
             Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
@@ -127,10 +131,10 @@ impl Calls {
                 packed.finish::<C>(batch_invariant)
             },
             forward: |weights, device, call| {
-                let (decoder, masks) = typed::<Placed<Scheduled<M>, C>>(weights);
+                let (decoder, masks) = typed::<Placed<D, C>>(weights);
                 let bound = &call.metadata.layout().adapters;
                 let Some(held) = Adapter::held::<decoder::Adapter<C, N, Dram>>(bound)? else {
-                    return run::<Scheduled<M>, O, _, C, N>(decoder, masks, device, call, |_| {
+                    return run::<D, O, _, C, N>(decoder, masks, device, call, |_| {
                         Default::default()
                     });
                 };
@@ -146,15 +150,9 @@ impl Calls {
                     let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
                     (Default::default(), states)
                 };
-                run::<Sequential<M>, O, _, C, N>(
-                    Sequential::of(&decoder.0),
-                    masks,
-                    device,
-                    call,
-                    slot,
-                )
+                run::<D::Adapted, O, _, C, N>(decoder.adapting(), masks, device, call, slot)
             },
-            ..Self::dense::<M, O, C, N>()
+            ..Self::dense::<D, O, C, N>()
         }
     }
 }

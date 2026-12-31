@@ -12,6 +12,7 @@ mod chunked;
 mod dense;
 mod windowed;
 
+pub(crate) use dense::Adapting;
 #[cfg(test)]
 pub(super) use dense::limits;
 
