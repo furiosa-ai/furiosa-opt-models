@@ -26,7 +26,8 @@ outputs:
 runs:
   using: composite
   steps:
-    # SGLang source installs build Rust-backed components; the vLLM source build does not use Rust.
+    # SGLang 0.5.22's srt_empty source profile requires Rust.
+    # vLLM 0.31's empty-device profile has optional Rust extensions and does not require the toolchain.
     - name: Install Rust for the SGLang source build
       if: >-
         ${{ contains(inputs.framework, 'sglang') &&
