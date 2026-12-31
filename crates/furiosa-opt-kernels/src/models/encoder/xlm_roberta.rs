@@ -20,7 +20,7 @@ pub type Retrieval<V, P, S, W, I, H, const L: usize> =
     language::Pooler<bert::Body<V, P, S, W, I, H, L>, Head<W, V>>;
 
 /// Caller-selected row normalized to a dense retrieval vector.
-pub type Dense = language::Pooler<Cast<f32>, language::SequenceHead<Gather, Normalize>>;
+pub type Dense = language::Pooler<Cast<f32>, language::Readout<Gather, Normalize>>;
 
 /// Maximum token weight scattered to each vocabulary index.
 pub type Sparse<W, V> = language::Pooler<Weights<W>, ScatterMax<V>>;

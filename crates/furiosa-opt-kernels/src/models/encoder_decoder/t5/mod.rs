@@ -12,10 +12,9 @@ use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::Store;
-use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::Rms;
-use crate::modules::{attention, feedforward, multimodal, transformer};
+use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
@@ -124,7 +123,8 @@ where
 }
 
 /// Token lookup into the shared F32 embedding table.
-pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<f32, m![1], m![Vocabulary, Width]>>;
+pub type Embedding<Vocabulary, Width> =
+    language::Embedding<Vocabulary, Width, m![1], HbmTensor<f32, m![1], m![Vocabulary, Width]>>;
 
 type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
     attention::Attention<

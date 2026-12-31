@@ -7,7 +7,6 @@
 use crate::Module;
 use crate::modules::activation::Softplus;
 use crate::modules::elementwise::{Add, Convert as Cast};
-use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
 use crate::modules::recurrent::Ssm;
@@ -146,7 +145,14 @@ pub type Decoder<
     const BIAS: usize = 0,
     const CONVOLUTION_BIAS: usize = 1,
 > = Body<
-    CastEmbedding<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>>,
+    CastEmbedding<
+        language::Embedding<
+            Vocabulary,
+            Width,
+            m![1],
+            HbmTensor<bf16, m![1], m![Vocabulary, Width]>,
+        >,
+    >,
     [Layer<Width, Intermediate, Kernel, State, Rank, BIAS, CONVOLUTION_BIAS>; LAYERS],
     Norm<Width>,
 >;

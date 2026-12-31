@@ -1,7 +1,6 @@
 //! Input embeddings that add segment, position, condition or n-gram features to token embeddings.
 
 use crate::Module;
-use crate::functional::attention::table::Offset;
 use crate::functional::embedding;
 use crate::functional::embedding::{Ids, Launch, Vectors};
 use crate::functional::normalization::Spread;
@@ -56,7 +55,7 @@ where
     }
 }
 
-/// Look up token features by a row byte offset or by token IDs.
+/// Look up token features by token IDs.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Embedding<
@@ -80,30 +79,6 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Table>
     }
 }
 
-/// Embedding parameters whose row and column counts come from the checkpoint.
-#[derive(DeviceSend)]
-pub struct Lookup<Weight> {
-    pub weight: Weight,
-}
-
-impl<Weight> Lookup<Weight> {
-    pub fn new(weight: Weight) -> Self {
-        Self { weight }
-    }
-}
-
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Table> Module<&Offset<Chips>>
-    for Embedding<Vocabulary, Hidden, Chips, Table>
-where
-    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
-{
-    type Output = HbmTensor<bf16, Chips, m![Hidden]>;
-
-    fn forward(&self, device: &mut Device, offset: &Offset<Chips>) -> Self::Output {
-        embedding::embedding(device, (offset, self.weight.borrow()))
-    }
-}
-
 /// Select the row of one token ID, at the byte offset of its row.
 impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Table> Module<&HbmTensor<i32, Chips, m![1]>>
     for Embedding<Vocabulary, Hidden, Chips, Table>
@@ -114,7 +89,7 @@ where
 
     fn forward(&self, device: &mut Device, id: &HbmTensor<i32, Chips, m![1]>) -> Self::Output {
         let offset = Module::forward(&ByteOffset::<bf16, m![Hidden]>::default(), &mut *device, id);
-        Module::forward(self, device, &offset)
+        embedding::embedding(device, (&offset, self.weight.borrow()))
     }
 }
 
@@ -164,11 +139,12 @@ where
     }
 }
 
-impl<D: Scalar, Vocabulary: AxisName, Width: AxisName, Rows: AxisName, Chips: M + 'static>
+/// The rows of a table of either float type, one a token ID.
+impl<D: Scalar, Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
     Module<&HbmTensor<i32, Chips, m![Rows]>>
-    for Lookup<HbmTensor<D, Chips, m![Vocabulary, Width]>>
+    for Embedding<Vocabulary, Hidden, Chips, HbmTensor<D, Chips, m![Vocabulary, Hidden]>>
 {
-    type Output = HbmTensor<D, Chips, m![Rows, Width]>;
+    type Output = HbmTensor<D, Chips, m![Rows, Hidden]>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<i32, Chips, m![Rows]>) -> Self::Output {
         todo!("NPU embedding lookup into contiguous rows")

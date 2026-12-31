@@ -1,11 +1,11 @@
-//! Heads that read a body's output: readouts, poolers, and retrieval, sparse and masked heads.
+//! Heads that read a body's output: readouts, poolers, argmaxes and classifiers.
 
 use crate::Module;
 use crate::tensor::memory::Transfer;
 pub use classifier::Classifier;
 use furiosa_opt_std::prelude::*;
 pub use greedy::Greedy;
-pub use pooled::{FeatureHead, Pooler, SelectRow, SequenceHead};
+pub use pooled::{FeatureHead, Pooler, SelectRow};
 pub use readout::Selected;
 
 pub(super) mod argmax;

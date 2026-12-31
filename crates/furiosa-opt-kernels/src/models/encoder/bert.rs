@@ -6,7 +6,6 @@ use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Convert as Cast};
 use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::Gather;
-use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::{attention, feedforward, language};
@@ -104,7 +103,8 @@ pub type Embeddings<Vocabulary, Positions, Segments, Width> = SummedEmbeddings<
     Norm<Width>,
 >;
 
-pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>;
+pub type Embedding<Vocabulary, Width> =
+    language::Embedding<Vocabulary, Width, m![1], HbmTensor<bf16, m![1], m![Vocabulary, Width]>>;
 
 pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, Scalar<f32>>;
 
@@ -126,7 +126,7 @@ pub type Linear<In, Out, D = bf16> =
     Affine<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; 1]>;
 
 /// Caller-selected feature rows passed to a sequence head.
-pub type Selected<Head> = language::SequenceHead<Gather, Head>;
+pub type Selected<Head> = language::Readout<Gather, Head>;
 
 /// F32 dense projection and tanh applied to selected rows.
 #[derive(DeviceSend)]
@@ -315,7 +315,7 @@ pub type BertForSequenceClassification<
     Mlp,
     Norm,
     Add,
-    language::SequenceHead<Pool, Score>,
+    language::Readout<Pool, Score>,
     DEPTH,
 >;
 

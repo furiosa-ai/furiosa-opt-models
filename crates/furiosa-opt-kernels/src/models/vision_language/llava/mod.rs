@@ -13,6 +13,7 @@ use crate::modules::indexing::Gather;
 use crate::modules::shape::Reshape;
 use crate::modules::{attention, language as text};
 use crate::tensor::cache::{Block, Blocks};
+use crate::tensor::scalar::Index;
 use furiosa_opt_std::prelude::*;
 pub use language::{Head, Heads, Hidden, LAYERS, Vocabulary, Windows};
 
@@ -77,8 +78,8 @@ pub type States<'a> = (
 /// One decoder row and the image feature replacements selected for that row.
 #[derive(DeviceSend)]
 pub struct Context<'a, Images> {
-    /// Byte offset of the token embedding row.
-    pub token: Offset,
+    /// The token's ID.
+    pub token: Index<m![1]>,
     /// Image inputs or encoded feature rows paired with replacement offsets.
     pub images: Images,
     /// Writable language-layer caches and their attention operands.

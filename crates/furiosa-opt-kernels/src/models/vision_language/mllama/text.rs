@@ -9,10 +9,9 @@ use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Convert, Multiply, RowScale};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::Scatter;
-use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
-use crate::modules::normalization::head::Untiled;
+use crate::modules::normalization::head;
 use crate::modules::rotary::SplitHalf;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language, multimodal, transformer};
@@ -122,7 +121,8 @@ impl<Q: AxisName> Module<&mut Input<Q>> for encoder::Model {
     }
 }
 
-type Embedding = Lookup<HbmTensor<bf16, m![1], m![Embeddings, Hidden]>>;
+type Embedding =
+    language::Embedding<Embeddings, Hidden, m![1], HbmTensor<bf16, m![1], m![Embeddings, Hidden]>>;
 
 pub type Layer = transformer::PreNorm<SelfAttention, Mlp, Norm, Add>;
 
@@ -184,8 +184,8 @@ where
 }
 
 // A decoded row and the image rows come in no whole norm tile.
-type Query = decoder::HeadNorm<Linear<Hidden, Hidden>, Untiled<Head>>;
-type Key = decoder::HeadNorm<Linear<Hidden, KvWidth>, Untiled<Head>>;
+type Query = decoder::HeadNorm<Linear<Hidden, Hidden>, head::HeadNorm<Head>>;
+type Key = decoder::HeadNorm<Linear<Hidden, KvWidth>, head::HeadNorm<Head>>;
 
 /// Bias-free vocabulary projection returned as F32 scores.
 #[derive(DeviceSend)]

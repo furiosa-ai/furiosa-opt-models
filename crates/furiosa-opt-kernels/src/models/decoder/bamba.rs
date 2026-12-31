@@ -13,7 +13,6 @@ use crate::modules::attention::dot_product;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::{Gather, Scatter};
-use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
 use crate::modules::{attention, language, transformer};
@@ -145,7 +144,15 @@ axes![
 ];
 
 type Backbone = language::Normalized<
-    language::Backbone<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>, Layers>,
+    language::Backbone<
+        language::Embedding<
+            Vocabulary,
+            Width,
+            m![1],
+            HbmTensor<bf16, m![1], m![Vocabulary, Width]>,
+        >,
+        Layers,
+    >,
     Norm,
 >;
 

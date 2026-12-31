@@ -14,7 +14,6 @@ use crate::modules::convolution::Convolution;
 use crate::modules::elementwise::{Add, Scale};
 use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::{Gather, Scatter};
-use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
@@ -80,7 +79,8 @@ where
     }
 }
 
-type Embedding<Count, Width> = Lookup<HbmTensor<f32, m![1], m![Count, Width]>>;
+type Embedding<Count, Width> =
+    language::Embedding<Count, Width, m![1], HbmTensor<f32, m![1], m![Count, Width]>>;
 
 type EncoderLayer<W, I, H, A> = transformer::PreNorm<
     attention::Attention<Projection<W>, Identity, Attend<H>, Linear<W, W>, "out_proj">,

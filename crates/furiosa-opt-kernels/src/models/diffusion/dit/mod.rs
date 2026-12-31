@@ -8,7 +8,6 @@ use crate::modules::diffusion::{self, AdaptiveNorm};
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
 use crate::modules::image::Unpatch;
-use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
 use crate::modules::shape::Split;
 use crate::modules::vision::Patch;
@@ -99,7 +98,12 @@ pub struct TimeEmbedding {
 
 pub type Conditioning = language::ConditionedEmbedding<
     TimeEmbedding,
-    Lookup<HbmTensor<f32, m![1], m![Classes, {Symbol<Hidden>}]>>,
+    language::Embedding<
+        Classes,
+        Hidden,
+        m![1],
+        HbmTensor<f32, m![1], m![Classes, {Symbol<Hidden>}]>,
+    >,
     Add,
 >;
 

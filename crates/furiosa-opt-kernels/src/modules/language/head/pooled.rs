@@ -1,4 +1,4 @@
-//! Heads that read one pooled or selected row of a body's output, and the masked head.
+//! Heads that read one pooled or selected row of a body's output.
 
 use crate::Module;
 use crate::tensor::memory::Transfer;
@@ -72,27 +72,6 @@ where
     fn forward(&self, device: &mut Device, (input, operand): &mut (I, C)) -> O {
         let hidden = self.body.forward(&mut *device, input);
         self.head.forward(device, (&hidden, &*operand))
-    }
-}
-
-/// Pools hidden rows using the supplied operand, then computes sequence scores.
-#[derive(Clone, DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct SequenceHead<Pool, Score> {
-    pub pool: Pool,
-    pub score: Score,
-}
-
-impl<Args, Y, Z, Pool, Score> Module<Args> for SequenceHead<Pool, Score>
-where
-    Pool: Module<Args, Output = Y>,
-    Score: for<'y> Module<&'y Y, Output = Z>,
-{
-    type Output = Z;
-
-    fn forward(&self, device: &mut Device, args: Args) -> Z {
-        let pooled = self.pool.forward(&mut *device, args);
-        self.score.forward(device, &pooled)
     }
 }
 

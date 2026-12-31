@@ -15,7 +15,6 @@ use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::feedforward::moe::{Reduce, TopK};
-use crate::modules::indexing::ByteOffset;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::{Adjacent, Frequencies};
@@ -47,26 +46,6 @@ pub type DeepseekV2ForCausalLM = language::Decoder<
 pub type Body = DeepseekV2ForCausalLM::Body;
 
 pub type Head = DeepseekV2ForCausalLM::Head;
-
-#[derive(DeviceSend)]
-pub struct OffsetEmbedding<Hidden, Table> {
-    pub table: Table,
-    pub hidden: PhantomData<Hidden>,
-}
-
-impl<I, Offset, O, Hidden, Table> Module<I> for OffsetEmbedding<Hidden, Table>
-where
-    Hidden: AxisName,
-    ByteOffset<bf16, m![Hidden]>: Module<I, Output = Offset>,
-    Table: for<'o> Module<&'o Offset, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let index = ByteOffset::<bf16, m![Hidden]>::default().forward(&mut *device, input);
-        self.table.forward(device, &index)
-    }
-}
 
 /// Projects the queries and the shared key/value latent, rotating only their rotary channels.
 #[derive(DeviceSend)]
@@ -237,7 +216,7 @@ where
     }
 }
 
-type Embedding = OffsetEmbedding<Hidden, language::Embedding<Vocabulary, Hidden>>;
+type Embedding = language::Embedding<Vocabulary, Hidden>;
 
 type Projection = LatentProjection<
     Query,

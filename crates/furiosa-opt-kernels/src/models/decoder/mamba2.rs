@@ -9,7 +9,6 @@ use crate::Module;
 use crate::functional::elementwise::clamp;
 use crate::modules::activation::Softplus;
 use crate::modules::elementwise::Add;
-use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
 use crate::modules::recurrent::{CausalConvolution, SelectiveScan};
@@ -92,7 +91,14 @@ pub type Decoder<
     const LOWER: usize = { TIME_STEP_LIMIT[0].to_bits() as usize },
     const UPPER: usize = { TIME_STEP_LIMIT[1].to_bits() as usize },
 > = Body<
-    CastEmbedding<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>>,
+    CastEmbedding<
+        language::Embedding<
+            Vocabulary,
+            Width,
+            m![1],
+            HbmTensor<bf16, m![1], m![Vocabulary, Width]>,
+        >,
+    >,
     [Layer<
         Width,
         Intermediate,

@@ -198,6 +198,39 @@ impl<X, R: AxisName, B: AxisName> Live<X, R, B> {
         (self.rows + T::SIZE - 1) / T::SIZE
     }
 
+    /// Runs the live rows as tiles of `Large` rows and at most one of `Medium` or of `Small` for the
+    /// rest, each by its closure, which takes the tile's index among those of its size.
+    pub(crate) fn tiles<D, Large: AxisName, Medium: AxisName, Small: AxisName>(
+        &self,
+        context: &mut D,
+        (mut large, mut medium, mut small): (
+            impl FnMut(&mut D, usize),
+            impl FnMut(&mut D, usize),
+            impl FnMut(&mut D, usize),
+        ),
+    ) {
+        const {
+            assert!(Large::SIZE == 2 * Medium::SIZE && Small::SIZE < Medium::SIZE);
+            assert!(Large::SIZE.is_multiple_of(Small::SIZE));
+        };
+        let rows = self.rows();
+        let count = (rows + const { Medium::SIZE - 1 }) / const { Large::SIZE };
+        let rest = (rows % const { Large::SIZE } + const { Large::SIZE - Small::SIZE - 1 })
+            % const { Large::SIZE };
+        for index in 0..count {
+            large(context, index);
+        }
+        for _ in 0..(rest + const { Large::SIZE - Medium::SIZE + Small::SIZE })
+            % const { Large::SIZE }
+            / const { Large::SIZE - Medium::SIZE + Small::SIZE }
+        {
+            medium(context, const { Large::SIZE / Medium::SIZE } * count);
+        }
+        for _ in 0..rest / const { Large::SIZE - Small::SIZE } {
+            small(context, const { Large::SIZE / Small::SIZE } * count);
+        }
+    }
+
     /// The groups of `L` envelope rows the live rows touch, as `(first, count)`; none for no rows.
     /// The count subtracts nothing, so a loop over it stays bounded for a runtime start.
     #[expect(

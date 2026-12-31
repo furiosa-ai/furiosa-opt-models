@@ -1,11 +1,12 @@
 //! A greedy head over a body's normalized rows: it reads the tokens of the rows a launch selects.
 
-use super::greedy::{InDm, Tree};
 use crate::Module;
 use crate::functional::embedding::{embedding, gather::Span};
-use crate::functional::linear::stream::Held;
+use crate::functional::linear::stream::{Columns, Held};
 use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::indexing::Store;
+use crate::modules::language::{Argmax, Greedy};
+use crate::modules::linear::Affine;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
@@ -58,7 +59,7 @@ impl<Capacity: AxisName> Selected<Capacity> {
     }
 }
 
-impl<Width: AxisName, V: AxisName, W, B, I> Tree<Width, V, W, B, I>
+impl<Width: AxisName, V: AxisName, W, B, I> Greedy<Width, V, Affine<W, B>, Argmax<V, Chip, I>>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, Width]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
@@ -80,89 +81,60 @@ where
         for index in 0..chosen.count::<Span>() {
             let tile = chosen.tile::<Span>(index);
             let head = self.stage(&mut *context);
-            let read = Reader {
-                hidden,
-                rows: &selected.rows,
-                head: &head,
-                tile,
-            };
-            tiles::<_, Capacity, Held<Width>, Held<Width, 2>, Rows<8>>(
-                tile,
+            let source = (hidden, &selected.rows, tile);
+            tile.tiles::<_, Held<Width>, Held<Width, 2>, Rows<8>>(
                 &mut (&mut *context, &mut *tokens),
                 (
-                    |(device, tokens), index| read.tile::<Held<Width>>(device, tokens, index),
-                    |(device, tokens), index| read.tile::<Held<Width, 2>>(device, tokens, index),
-                    |(device, tokens), index| read.tile::<Rows<8>>(device, tokens, index),
+                    |(device, tokens), index| {
+                        head.tile::<Capacity, Held<Width>>(device, source, index, tokens)
+                    },
+                    |(device, tokens), index| {
+                        head.tile::<Capacity, Held<Width, 2>>(device, source, index, tokens)
+                    },
+                    |(device, tokens), index| {
+                        head.tile::<Capacity, Rows<8>>(device, source, index, tokens)
+                    },
                 ),
             );
         }
     }
 }
 
-/// Reads the tokens of one span of the selected rows, a tile at a time.
-struct Reader<'a, Width: AxisName, V: AxisName, Capacity: AxisName> {
-    hidden: &'a HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
-    rows: &'a HbmTensor<i32, Chip, m![Capacity]>,
-    head: &'a InDm<'a, Width, V>,
-    tile: Live<(), Capacity>,
-}
-
-impl<Width: AxisName, V: AxisName, Capacity: AxisName> Reader<'_, Width, V, Capacity> {
-    /// Gathers tile `index` of `R` rows, reads it by the head, and stores its tokens where its
-    /// rows sit among the launch's selected ones.
-    fn tile<R: AxisName>(
+/// The staged head: its bias and ranks lie in data memory.
+impl<Width: AxisName, V: AxisName>
+    Greedy<
+        Width,
+        V,
+        Affine<&HbmTensor<bf16, Chip, m![V, Width]>, Columns<Width, V, f32>>,
+        Argmax<V, Chip, Columns<Width, V, i32>>,
+    >
+{
+    /// Gathers tile `index` of `R` rows of the span `span` of the selected `rows` among `hidden`,
+    /// reads it, and stores its tokens where its rows sit among the launch's selected ones.
+    fn tile<Capacity: AxisName, R: AxisName>(
         &self,
         device: &mut Device,
-        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
+        (hidden, rows, span): (
+            &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+            &HbmTensor<i32, Chip, m![Capacity]>,
+            Live<(), Capacity>,
+        ),
         index: usize,
+        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
     ) {
-        let rows: Spread<Width, R> =
-            embedding(&mut *device, (self.hidden, self.rows, self.tile, index));
-        let selected = self.head.forward(&mut *device, &rows);
+        let rows: Spread<Width, R> = embedding(&mut *device, (hidden, rows, span, index));
+        let selected = self.forward(&mut *device, &rows);
         Store.forward(
             device,
-            (&selected, (tokens, self.tile.start() / R::SIZE + index)),
+            (&selected, (tokens, span.start() / R::SIZE + index)),
         );
-    }
-}
-
-fn tiles<D, R: AxisName, Large: AxisName, Medium: AxisName, Small: AxisName>(
-    live: Live<(), R>,
-    context: &mut D,
-    (mut large, mut medium, mut small): (
-        impl FnMut(&mut D, usize),
-        impl FnMut(&mut D, usize),
-        impl FnMut(&mut D, usize),
-    ),
-) {
-    const {
-        assert!(Large::SIZE == 2 * Medium::SIZE && Small::SIZE < Medium::SIZE);
-        assert!(Large::SIZE.is_multiple_of(Small::SIZE));
-    };
-    let rows = live.rows();
-    let count = (rows + const { Medium::SIZE - 1 }) / const { Large::SIZE };
-    let rest = (rows % const { Large::SIZE } + const { Large::SIZE - Small::SIZE - 1 })
-        % const { Large::SIZE };
-    for index in 0..count {
-        large(context, index);
-    }
-    for _ in 0..(rest + const { Large::SIZE - Medium::SIZE + Small::SIZE }) % const { Large::SIZE }
-        / const { Large::SIZE - Medium::SIZE + Small::SIZE }
-    {
-        medium(context, const { Large::SIZE / Medium::SIZE } * count);
-    }
-    for _ in 0..rest / const { Large::SIZE - Small::SIZE } {
-        small(context, const { Large::SIZE / Small::SIZE } * count);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::Greedy;
     use super::*;
     use crate::functional::normalization::tests::blocked;
-    use crate::modules::language::Argmax;
-    use crate::modules::linear::Affine;
     use crate::tests::DEVICE;
 
     axes![Hidden = 4096, Padded = 152064];

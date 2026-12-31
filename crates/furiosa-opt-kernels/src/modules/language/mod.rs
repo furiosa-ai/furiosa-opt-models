@@ -5,12 +5,10 @@ use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::Index;
 pub use backbone::Backbone;
-pub use embedding::{ConditionedEmbedding, Embedding, Lookup};
+pub use embedding::{ConditionedEmbedding, Embedding};
 use furiosa_opt_std::prelude::*;
 pub use head::argmax::Argmax;
-pub use head::{
-    Classifier, FeatureHead, Greedy, Pooler, Readout, SelectRow, Selected, SequenceHead,
-};
+pub use head::{Classifier, FeatureHead, Greedy, Pooler, Readout, SelectRow, Selected};
 pub use layers::Stacked;
 use std::marker::PhantomData;
 

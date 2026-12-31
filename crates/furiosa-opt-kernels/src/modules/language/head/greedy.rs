@@ -6,7 +6,6 @@ use crate::functional::linear::stream::{Columns, Pass};
 use crate::functional::normalization::Spread;
 use crate::modules::language::Argmax;
 use crate::modules::linear::{Affine, Biased};
-use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -35,27 +34,26 @@ impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
     }
 }
 
-/// A greedy head with its bias and the argmax's indices in data memory, where each call's passes
-/// read them.
-pub(crate) type InDm<'a, H, V, Chips = Chip> = Greedy<
-    H,
-    V,
-    Affine<&'a HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
-    Argmax<V, Chips, Columns<H, V, i32, Chips>>,
->;
-
-/// A greedy head whose projection's weight, bias and argmax ranks are held as `W`, `B` and `I`:
-/// HBM tensors, or borrows of them in a borrowed tree.
-pub(super) type Tree<H, V, W, B, I, Chips = Chip> = Greedy<H, V, Affine<W, B>, Argmax<V, Chips, I>>;
-
-impl<H: AxisName, V: AxisName, W, B, I, Chips: M + 'static> Tree<H, V, W, B, I, Chips>
+/// The projection's weight, bias and the argmax's ranks are HBM tensors, or borrows of them in a
+/// borrowed tree.
+impl<H: AxisName, V: AxisName, W, B, I, Chips: M + 'static>
+    Greedy<H, V, Affine<W, B>, Argmax<V, Chips, I>>
 where
     W: Borrow<HbmTensor<bf16, Chips, m![V, H]>>,
     B: Borrow<HbmTensor<f32, Chips, m![V]>>,
     I: Borrow<HbmTensor<i32, Chips, m![V]>>,
 {
-    /// This head with its bias and indices written in data memory.
-    pub(crate) fn stage(&self, device: &mut Device) -> InDm<'_, H, V, Chips> {
+    /// This head with its bias and indices written in data memory, where each call's passes read
+    /// them.
+    pub(crate) fn stage(
+        &self,
+        device: &mut Device,
+    ) -> Greedy<
+        H,
+        V,
+        Affine<&HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
+        Argmax<V, Chips, Columns<H, V, i32, Chips>>,
+    > {
         Greedy::new(
             Affine::new(
                 self.head.weight.borrow(),
@@ -68,7 +66,12 @@ where
 
 /// Each row's token; every row of the envelope is projected.
 impl<H: AxisName, V: AxisName, R: AxisName, Chips: M + 'static> Module<&Spread<H, R, Chips>>
-    for InDm<'_, H, V, Chips>
+    for Greedy<
+        H,
+        V,
+        Affine<&HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
+        Argmax<V, Chips, Columns<H, V, i32, Chips>>,
+    >
 {
     type Output = linear::argmax::Selected<R, Chips>;
 
@@ -84,6 +87,7 @@ mod tests {
     use super::*;
     use crate::functional::attention::geometry::Hidden as Width;
     use crate::primitives::{Transport, contramap};
+    use crate::tensor::Chip;
     use crate::tensor::live::Rows;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

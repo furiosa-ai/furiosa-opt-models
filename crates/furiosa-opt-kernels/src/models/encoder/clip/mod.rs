@@ -7,7 +7,6 @@ use crate::functional::attention::table::Offset;
 use crate::modules::attention::dot_product;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::{First, Identity};
-use crate::modules::language::Lookup;
 use crate::modules::language::{self, FeatureHead, Readout};
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::{LayerNorm, Normalize};
@@ -102,8 +101,8 @@ where
 }
 
 pub type Embeddings<Vocabulary, Positions, Width> = language::ConditionedEmbedding<
-    Lookup<HbmTensor<f32, m![1], m![Vocabulary, Width]>>,
-    Lookup<HbmTensor<f32, m![1], m![Positions, Width]>>,
+    language::Embedding<Vocabulary, Width, m![1], HbmTensor<f32, m![1], m![Vocabulary, Width]>>,
+    language::Embedding<Positions, Width, m![1], HbmTensor<f32, m![1], m![Positions, Width]>>,
     Add,
 >;
 
