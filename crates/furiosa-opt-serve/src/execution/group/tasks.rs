@@ -38,9 +38,7 @@ pub(super) async fn execute_scores(
         profile.output(),
         DecoderOutput::Scores | DecoderOutput::Hidden
     ) {
-        return Err(ServeError::Unsupported(
-            "model does not return floating rows".into(),
-        ));
+        return Err(ServeError::Unsupported("model does not return floating rows".into()).into());
     }
     if inputs.is_empty()
         || inputs.iter().any(Vec::is_empty)
@@ -50,7 +48,8 @@ pub(super) async fn execute_scores(
     {
         return Err(ServeError::InvalidRequest(
             "floating task requires nonempty sequences within the model context".into(),
-        ));
+        )
+        .into());
     }
     let prompt_tokens = inputs
         .iter()
@@ -155,9 +154,9 @@ pub(super) async fn execute_scores(
             [count] if *count == total => 1,
             [count, width] if *count == total && *width > 0 => *width,
             _ => {
-                return Err(ServeError::Device(
-                    "floating model output has invalid shape".into(),
-                ));
+                return Err(
+                    ServeError::Device("floating model output has invalid shape".into()).into(),
+                );
             }
         };
         let values = output
@@ -173,7 +172,8 @@ pub(super) async fn execute_scores(
         {
             return Err(ServeError::Device(
                 "floating model output has invalid count or values".into(),
-            ));
+            )
+            .into());
         }
         let mut cursor = 0;
         for ((index, completed), &count) in indices.into_iter().zip(completed).zip(counts) {
@@ -181,7 +181,8 @@ pub(super) async fn execute_scores(
             if sequence.is_some() || count == 0 {
                 return Err(ServeError::Device(
                     "floating task returned an invalid sequence or empty rows".into(),
-                ));
+                )
+                .into());
             }
             for row in values[cursor * width..(cursor + count) * width].chunks_exact(width) {
                 rows[index] = row.to_vec();
@@ -202,9 +203,9 @@ pub(super) async fn execute_scores(
                 .zip(&inputs)
                 .any(|(rows, tokens)| rows.len() != tokens.len()))
     {
-        return Err(ServeError::Device(
-            "floating task did not return every requested row".into(),
-        ));
+        return Err(
+            ServeError::Device("floating task did not return every requested row".into()).into(),
+        );
     }
     check_lifecycle(&cancel, deadline)?;
     Ok(ScoreOutput {

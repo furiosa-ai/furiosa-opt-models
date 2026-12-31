@@ -96,7 +96,7 @@ impl HttpServer {
             .layer(TraceLayer::new_for_http())
             .layer(middleware::from_fn_with_state(auth, authenticate))
             .layer(middleware::from_fn(record_http_metrics))
-            .layer(Extension(metrics))
+            .layer(Extension(metrics.clone()))
             .with_state(Arc::new(engine.shared()));
         Ok((listener, app, metrics))
     }
@@ -106,7 +106,7 @@ async fn run_http(
     listener: TcpListener,
     app: Router,
     metrics: PrometheusHandle,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
     let server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
     tokio::pin!(server);
@@ -289,6 +289,7 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    use tokio_util::sync::CancellationToken;
 
     struct ShutdownProbe(Arc<AtomicUsize>);
     #[async_trait::async_trait]

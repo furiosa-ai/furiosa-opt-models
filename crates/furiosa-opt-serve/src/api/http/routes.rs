@@ -338,7 +338,7 @@ mod tests {
             probe.clone(),
         );
         let task = tokio::spawn(native_generate(
-            State(engine),
+            State(std::sync::Arc::new(engine)),
             Ok(Json(NativeGenerateRequest {
                 model: "transport-fixture".into(),
                 adapter: None,

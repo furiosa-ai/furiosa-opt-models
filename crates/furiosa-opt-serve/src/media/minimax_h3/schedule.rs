@@ -157,8 +157,8 @@ impl H3DenoiseSchedule {
         })?;
         let video = std::mem::take(&mut self.video);
         let audio = std::mem::take(&mut self.audio);
-        let video_scratch = std::mem::take(&mut self.video_scratch);
-        let audio_scratch = std::mem::take(&mut self.audio_scratch);
+        let mut video_scratch = std::mem::take(&mut self.video_scratch);
+        let mut audio_scratch = std::mem::take(&mut self.audio_scratch);
         let advance_cancel = cancel.clone();
         let deadline = context.deadline();
         let (video, audio, video_scratch, audio_scratch, result) = cpu_workers

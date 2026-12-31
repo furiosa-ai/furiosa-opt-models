@@ -162,6 +162,7 @@ mod tests {
     use super::*;
     use crate::{
         config::ServingEngineConfig,
+        cpu::CpuWorkLimiter,
         ports::Executor,
         ports::GenerationStream,
         request::{
@@ -255,11 +256,14 @@ mod tests {
                 ExecutorRegistration::Generate(Arc::new(HostExecutor { window: 32 })),
             )
             .unwrap();
+        let config = ServingEngineConfig::default();
+        let cpu_workers = CpuWorkLimiter::new(config.limits.cpu_workers);
         let engine = ServingEngine {
             inner: Arc::new(ServeInner {
-                config: ServingEngineConfig::default(),
+                config,
                 model_info: BTreeMap::new(),
                 executors: BTreeMap::from([("m".into(), tasks)]),
+                cpu_workers,
                 accepting: AtomicBool::new(true),
                 shutdown_complete: tokio::sync::Mutex::new(
                     crate::lifecycle::ShutdownState::Running,

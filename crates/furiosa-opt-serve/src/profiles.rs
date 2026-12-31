@@ -295,18 +295,14 @@ impl ReasoningStream {
     pub(crate) fn finish(&mut self) -> (String, String) {
         if !self.started {
             self.started = true;
-            return (
-                self.reasoning(std::mem::take(&mut self.prefix)),
-                String::new(),
-            );
+            let prefix = std::mem::take(&mut self.prefix);
+            return (self.reasoning(prefix), String::new());
         }
         if self.closed {
             return (String::new(), String::new());
         }
-        (
-            self.reasoning(std::mem::take(&mut self.pending)),
-            String::new(),
-        )
+        let pending = std::mem::take(&mut self.pending);
+        (self.reasoning(pending), String::new())
     }
 
     fn push_body(&mut self, text: &str) -> (String, String) {
