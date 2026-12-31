@@ -175,6 +175,7 @@ fi
 if [[ $SUITE == license ]]; then
   # Test/deployment audits use development scope; deployable profiles use product scope.
   fw=${frameworks[0]}
+  venv="${PYTHON_SUITE_VENV:-$PWD/.venv-$fw}"
   audit_scope=product
   [[ $LICENSE_PROFILE != test ]] || audit_scope=development
   audit_dir="$RUNNER_TEMP/python-license-audit/$fw-py$PYTHON_VERSION-$LICENSE_PROFILE"
