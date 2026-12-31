@@ -30,8 +30,8 @@ if TYPE_CHECKING:
 
 @final
 @dataclass(frozen=True, slots=True, eq=False)
-class Media:
-    """SGLang's encoder model: the loaded media encoders on their device."""
+class Encoder:
+    """The model of an encoder-only worker: the loaded media encoders on their device."""
 
     vision: engine.Vision[engine.device.Dram] | None
     audio: engine.Audio[engine.device.Dram] | None
@@ -105,7 +105,7 @@ def load(
     device = engine.Device(
         engine.Placement.visible([int(device_config.gpu_id)], range(engine.Placement.PE_COUNT))
     )
-    return Media(
+    return Encoder(
         None if vision is None else vision.to_device(device),
         None if audio is None else audio.to_device(device),
         device,

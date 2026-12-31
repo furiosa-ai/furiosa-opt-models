@@ -137,8 +137,8 @@ class Worker(WorkerBase):
 
     def reset_encoder_cache(self) -> None:
         runner = self._runner()
-        if isinstance(runner, Encoder) and runner.model is not None:
-            runner.model.transfers.clear()
+        if isinstance(runner, Encoder):
+            runner.transfers.clear()
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Take the context length vLLM fits to cache memory for `--max-model-len -1`, before the

@@ -13,7 +13,6 @@ encoder cache connector, which another instance's language model reads.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NoReturn, final
 
 import torch
@@ -28,41 +27,11 @@ from furiosa_opt_vllm.encoder.config import stored
 from furiosa_opt_vllm.encoder.inputs import check, prepare_audio, prepare_vision
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from vllm.config import VllmConfig
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
     from vllm.v1.outputs import ModelRunnerOutput
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class Media:
-    """Loaded media encoders, and host rows vLLM has not freed."""
-
-    vision: engine.Vision[engine.device.Dram] | None
-    audio: engine.Audio[engine.device.Dram] | None
-    device: engine.Device
-    # Host rows by hash are both the processed-hash set and the connector's source.
-    transfers: dict[str, torch.Tensor] = field(default_factory=dict)
-
-    def embed_vision(
-        self, features: Sequence[MultiModalFeatureSpec]
-    ) -> list[engine.Tensor[engine.device.Dram]]:
-        if self.vision is None:
-            raise NotImplementedError("the loaded encoder has no vision capability")
-        images = [prepare_vision(feature, self.device) for feature in features]
-        metadata = self.vision.metadata(images).to_device(self.device)
-        return self.vision.forward(self.device, images, metadata)
-
-    def embed_audio(
-        self, features: Sequence[MultiModalFeatureSpec]
-    ) -> list[engine.Tensor[engine.device.Dram]]:
-        if self.audio is None:
-            raise NotImplementedError("the loaded encoder has no audio capability")
-        clips = [prepare_audio(feature, self.device) for feature in features]
-        return self.audio.forward(self.device, clips)
 
 
 @final
@@ -71,7 +40,11 @@ class Encoder:
 
     def __init__(self, config: VllmConfig) -> None:
         self.vllm_config = config
-        self.model: Media | None = None
+        self.device: engine.Device | None = None
+        self.vision: engine.Vision[engine.device.Dram] | None = None
+        self.audio: engine.Audio[engine.device.Dram] | None = None
+        # Host rows by hash are both the processed-hash set and the connector's source.
+        self.transfers: dict[str, torch.Tensor] = {}
         # req_id -> its media items, which vLLM schedules by index.
         self.features: dict[str, Sequence[MultiModalFeatureSpec]] = {}
 
@@ -85,11 +58,9 @@ class Encoder:
         # Rank 0's chip holds the encoder.
         chips = [current_platform.device_id_to_physical_device_id(0)]
         device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
-        self.model = Media(
-            vision.to_device(device) if vision is not None else None,
-            audio.to_device(device) if audio is not None else None,
-            device,
-        )
+        self.vision = vision.to_device(device) if vision is not None else None
+        self.audio = audio.to_device(device) if audio is not None else None
+        self.device = device
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return {}
@@ -102,55 +73,66 @@ class Encoder:
             raise ValueError("the encoder has no persistent cache")
 
     def execute_model(self, scheduler: SchedulerOutput) -> ModelRunnerOutput:
-        if self.model is None:
+        """Embed the scheduled items and save each through the connector, then return vLLM's output
+        of a step that samples nothing, which finishes a request once embedded."""
+        if self.device is None:
             raise RuntimeError("load_model must precede execution")
         for req_id in scheduler.finished_req_ids:
             _ = self.features.pop(req_id, None)
         self.features |= {new.req_id: new.mm_features for new in scheduler.scheduled_new_reqs}
-        return step(self.model, scheduler, self.features)
+        for identifier in scheduler.free_encoder_mm_hashes:
+            _ = self.transfers.pop(identifier, None)
+        with ECConnectorModelRunnerMixin.maybe_get_ec_connector_output(
+            scheduler, encoder_cache=self.transfers
+        ):
+            # vLLM 0.31's _try_schedule_encoder_inputs omits cached and duplicate hashes, and its
+            # _batch_mm_inputs_from_scheduler skips data-less specs, which this path mirrors.
+            scheduled = [
+                feature
+                for req_id, indices in scheduler.scheduled_encoder_inputs.items()
+                for index in indices
+                if (feature := self.features[req_id][index]).data is not None
+            ]
+            audio = [feature for feature in scheduled if feature.modality == "audio"]
+            vision = [feature for feature in scheduled if feature.modality in ("image", "video")]
+            if len(audio) + len(vision) < len(scheduled):
+                unserved = {feature.modality for feature in scheduled} - {"audio", "image", "video"}
+                raise NotImplementedError(
+                    f"the media encoder embeds no {', '.join(sorted(unserved))}"
+                )
+            for items, embed in ((vision, self.embed_vision), (audio, self.embed_audio)):
+                if not items:
+                    continue
+                host_rows = download(embed(items, self.device), items, self.device)
+                # vLLM's helper requires torch tensors, so run it after the required host transfer.
+                sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(items))
+                # The upstream check above establishes one 2D output per feature.
+                for feature, rows in zip(items, host_rows, strict=True):
+                    self.transfers[feature.identifier] = rows
+                    ECConnectorModelRunnerMixin.maybe_save_ec_to_connector(
+                        self.transfers, feature.identifier
+                    )
+            return make_empty_encoder_model_runner_output(scheduler)
+
+    def embed_vision(
+        self, features: Sequence[MultiModalFeatureSpec], device: engine.Device
+    ) -> list[engine.Tensor[engine.device.Dram]]:
+        if self.vision is None:
+            raise NotImplementedError("the loaded encoder has no vision capability")
+        images = [prepare_vision(feature, device) for feature in features]
+        metadata = self.vision.metadata(images).to_device(device)
+        return self.vision.forward(device, images, metadata)
+
+    def embed_audio(
+        self, features: Sequence[MultiModalFeatureSpec], device: engine.Device
+    ) -> list[engine.Tensor[engine.device.Dram]]:
+        if self.audio is None:
+            raise NotImplementedError("the loaded encoder has no audio capability")
+        clips = [prepare_audio(feature, device) for feature in features]
+        return self.audio.forward(device, clips)
 
     def sample_tokens(self, _grammar: GrammarOutput | None) -> NoReturn:
         raise RuntimeError("an encoder-only step samples nothing")
-
-
-def step(
-    model: Media,
-    scheduler: SchedulerOutput,
-    features: Mapping[str, Sequence[MultiModalFeatureSpec]],
-) -> ModelRunnerOutput:
-    """An encoder-only step: the scheduled items embedded and each saved through the connector,
-    then vLLM's output of a step that samples nothing, which finishes a request once embedded."""
-    for identifier in scheduler.free_encoder_mm_hashes:
-        _ = model.transfers.pop(identifier, None)
-    with ECConnectorModelRunnerMixin.maybe_get_ec_connector_output(
-        scheduler, encoder_cache=model.transfers
-    ):
-        # vLLM 0.31's _try_schedule_encoder_inputs omits cached and duplicate hashes, and its
-        # _batch_mm_inputs_from_scheduler skips data-less specs, which this path mirrors.
-        scheduled = [
-            feature
-            for req_id, indices in scheduler.scheduled_encoder_inputs.items()
-            for index in indices
-            if (feature := features[req_id][index]).data is not None
-        ]
-        audio = [feature for feature in scheduled if feature.modality == "audio"]
-        vision = [feature for feature in scheduled if feature.modality in ("image", "video")]
-        if len(audio) + len(vision) < len(scheduled):
-            unserved = {feature.modality for feature in scheduled} - {"audio", "image", "video"}
-            raise NotImplementedError(f"the media encoder embeds no {', '.join(sorted(unserved))}")
-        for items, embed in ((vision, model.embed_vision), (audio, model.embed_audio)):
-            if not items:
-                continue
-            host_rows = download(embed(items), items, model.device)
-            # vLLM's helper requires torch tensors, so run it after the required host transfer.
-            sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(items))
-            # The upstream check above establishes one 2D output per feature.
-            for feature, rows in zip(items, host_rows, strict=True):
-                model.transfers[feature.identifier] = rows
-                ECConnectorModelRunnerMixin.maybe_save_ec_to_connector(
-                    model.transfers, feature.identifier
-                )
-        return make_empty_encoder_model_runner_output(scheduler)
 
 
 def download(

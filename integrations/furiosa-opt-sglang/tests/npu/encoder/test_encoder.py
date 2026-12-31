@@ -12,7 +12,7 @@ import torch
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 from tests.integrations.device import Device
 
-from furiosa_opt_sglang.encoder.runner import Media
+from furiosa_opt_sglang.encoder.runner import Encoder
 
 pytestmark = pytest.mark.checkpoint(id="unsloth/gemma-4-12b-it-NVFP4")
 
@@ -37,7 +37,7 @@ def test_encoder_matches_transformers(checkpoint: Path) -> None:
         device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
         vision = vision_storage.to_device(device)
         audio = audio_storage.to_device(device)
-        model = Media(vision, audio, device)
+        model = Encoder(vision, audio, device)
 
         generator = torch.Generator().manual_seed(0)
         vision_width = vision.spec.input
