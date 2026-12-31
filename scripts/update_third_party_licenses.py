@@ -1,16 +1,57 @@
 #!/usr/bin/env python3
-"""Render cargo-about JSON while sharing identical license text and retaining attributions."""
+"""Generate or verify the Rust third-party license inventory and wheel notices."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
-import sys
+import subprocess
+import tempfile
+import tomllib
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 COPYRIGHT_LINE = re.compile(r"^\s*Copyright(?:\s|$)")
+CARGO_ABOUT_FILE_SHA256 = {
+    ("dma-heap@0.4.1", "LICENSE"): (
+        "e8a7d9965899acdb689b6302eb703f2c85dcb5f052587eff113e4c989860cf8d"
+    ),
+}
+
+
+def cargo_about_config(policy_path: Path) -> str:
+    """Generate cargo-about's required config from deny.toml's single license policy."""
+    policy = tomllib.loads(policy_path.read_text())["licenses"]
+    accepted = set(policy["allow"])
+    for exception in policy.get("exceptions", []):
+        accepted.update(exception["allow"])
+
+    lines = ["accepted = ["]
+    lines.extend(f"    {json.dumps(license_id)}," for license_id in sorted(accepted))
+    lines.extend(["]", "ignore-dev-dependencies = true"])
+
+    for clarification in policy.get("clarify", []):
+        crate = clarification["crate"]
+        name = crate.split("@", 1)[0]
+        lines.extend(
+            ["", f"[{name}.clarify]", f"license = {json.dumps(clarification['expression'])}"]
+        )
+        for license_file in clarification.get("license-files", []):
+            key = crate, license_file["path"]
+            checksum = CARGO_ABOUT_FILE_SHA256.get(key)
+            if checksum is None:
+                raise ValueError(f"missing cargo-about checksum for {crate}:{license_file['path']}")
+            lines.extend(
+                [
+                    "",
+                    f"[[{name}.clarify.files]]",
+                    f"path = {json.dumps(license_file['path'])}",
+                    f"checksum = {json.dumps(checksum)}",
+                ]
+            )
+    return "\n".join(lines) + "\n"
 
 
 def normalize_text(text: str) -> str:
@@ -39,7 +80,7 @@ def package_label(package: dict[str, Any]) -> str:
 
 
 def render(report: dict[str, Any]) -> str:
-    """Group only license texts identical after relocating copyright lines to attribution."""
+    """Share identical license texts while retaining package-specific attributions."""
     records = report.get("licenses")
     if not isinstance(records, list) or not records:
         raise ValueError("cargo-about returned no license records")
@@ -94,8 +135,8 @@ def render(report: dict[str, Any]) -> str:
     ]
     for (name, license_id), variants in sorted(groups.items()):
         lines.extend([f"## {name} (`{license_id}`)", ""])
-        ordered = [variants[body] for body in sorted(variants)]
-        for index, group in enumerate(ordered, start=1):
+        for index, body in enumerate(sorted(variants), start=1):
+            group = variants[body]
             lines.extend([f"### License text variant {index}", "", "#### Used by", ""])
             lines.extend(f"- {label}" for label in sorted(group["packages"]))
             if group["notices"]:
@@ -119,19 +160,65 @@ def render(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
-    if len(sys.argv) != 3:
-        print("usage: render_rust_license_report.py INPUT_JSON OUTPUT_MARKDOWN", file=sys.stderr)
-        return 2
-    input_path, output_path = map(Path, sys.argv[1:])
-    try:
-        report = json.loads(input_path.read_text())
+def sync_file(source: Path, destination: Path, check: bool) -> None:
+    """Copy one source of truth to package artifacts or require an exact copy."""
+    source_bytes = source.read_bytes()
+    if check:
+        if destination.read_bytes() != source_bytes:
+            raise SystemExit(f"{destination} differs from {source}")
+    else:
+        destination.write_bytes(source_bytes)
+
+
+def update(root: Path, check: bool) -> None:
+    engine = root / "crates/furiosa-opt-python"
+    packages = (
+        engine,
+        root / "integrations/furiosa-opt-vllm",
+        root / "integrations/furiosa-opt-sglang",
+    )
+    for package in packages:
+        sync_file(root / "LICENSE", package / "LICENSE", check)
+        sync_file(root / "NOTICE", package / "NOTICE", check)
+
+    with tempfile.TemporaryDirectory() as directory:
+        temporary = Path(directory)
+        config = temporary / "about.toml"
+        report_path = temporary / "cargo-about.json"
+        output = temporary / "THIRD-PARTY-LICENSES.md"
+        config.write_text(cargo_about_config(root / "deny.toml"))
+        subprocess.run(
+            [
+                "cargo",
+                "about",
+                "generate",
+                "--manifest-path",
+                str(engine / "Cargo.toml"),
+                "--config",
+                str(config),
+                "--all-features",
+                "--locked",
+                "--fail",
+                "--format",
+                "json",
+                "--output-file",
+                str(report_path),
+            ],
+            check=True,
+            cwd=root,
+        )
+        report = json.loads(report_path.read_text())
         if not isinstance(report, dict):
             raise ValueError("cargo-about report root must be an object")
-        output_path.write_text(render(report), encoding="utf-8", newline="")
-    except (OSError, json.JSONDecodeError, ValueError) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
+        output.write_text(render(report), encoding="utf-8", newline="")
+        sync_file(output, engine / "THIRD-PARTY-LICENSES.md", check)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="verify instead of updating files")
+    args = parser.parse_args()
+    update(Path(__file__).resolve().parents[1], args.check)
     return 0
 
 

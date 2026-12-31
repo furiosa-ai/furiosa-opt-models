@@ -4,10 +4,13 @@ set -euo pipefail
 [[ $SUITE =~ ^(cpu|npu|license)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu, npu, or license)." >&2; exit 1; }
 read -ra frameworks <<< "$FRAMEWORKS"
 (( ${#frameworks[@]} > 0 )) || { echo "::error::Expected at least one framework." >&2; exit 1; }
+if (( ${#frameworks[@]} > 1 )) && [[ $SUITE != npu ]]; then
+  echo "::error::Multiple frameworks may share a suite only on the NPU chip pool." >&2
+  exit 1
+fi
 
 run_framework() {
   local fw=$1 workers=$2
-  local profile="test,diffusion"
   export UV_PRERELEASE=if-necessary-or-explicit
   if [[ $SUITE == license && $fw == engine ]]; then
     echo "::error::The license profile requires vllm or sglang." >&2
@@ -27,15 +30,35 @@ run_framework() {
     local wheel
     wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
     [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${fw}-*.whl." >&2; exit 1; }
-    if [[ $SUITE != license || $LICENSE_PROFILE == test || $LICENSE_PROFILE == deployment ]]; then
-      local framework_version
-      framework_version=$("$venv/bin/python" - "$fw" <<'PY'
+    local framework_config framework_version framework_extras plugin_spec
+    framework_config=$("$venv/bin/python" - "$fw" "$SUITE" "$LICENSE_PROFILE" <<'PY'
 import pathlib, sys, tomllib
-framework = sys.argv[1]
+framework, suite, license_profile = sys.argv[1:]
 manifest = pathlib.Path(f"integrations/furiosa-opt-{framework}/pyproject.toml")
-print(tomllib.loads(manifest.read_text())["tool"]["furiosa-opt"]["framework"]["version"])
+data = tomllib.loads(manifest.read_text())
+version = data["tool"]["furiosa-opt"]["framework"]["version"]
+optional = data["project"].get("optional-dependencies", {})
+if suite != "license":
+    extras = ["test", "diffusion"]
+elif license_profile == "base":
+    extras = []
+elif license_profile == "test":
+    extras = sorted(optional)
+elif license_profile == "deployment":
+    extras = sorted(extra for extra in optional if extra != "test")
+elif license_profile in optional:
+    extras = [license_profile]
+else:
+    raise SystemExit(f"unknown {framework} license profile: {license_profile}")
+print(version)
+print(",".join(extras) or "-")
 PY
-      )
+    )
+    mapfile -t framework_config <<< "$framework_config"
+    framework_version=${framework_config[0]}
+    framework_extras=${framework_config[1]}
+    [[ $framework_extras != - ]] || framework_extras=""
+    if [[ $SUITE != license || $LICENSE_PROFILE == test || $LICENSE_PROFILE == deployment ]]; then
       if [[ $fw == vllm ]]; then
         # Build in the target environment so vLLM's dynamic requirements
         # use CPU PyTorch and VLLM_TARGET_DEVICE=empty.
@@ -57,39 +80,12 @@ PY
           -e "$sglang_source/python[srt_empty]"
       fi
     fi
-    uv pip install --python "$venv/bin/python" \
-      products/furiosa_opt_models-*.whl "$wheel"
-    if [[ $SUITE == license ]]; then
-      license_extras=$("$venv/bin/python" - "$fw" "$LICENSE_PROFILE" <<'PY'
-import pathlib, sys, tomllib
-framework, profile = sys.argv[1:]
-manifest = pathlib.Path(f"integrations/furiosa-opt-{framework}/pyproject.toml")
-optional = tomllib.loads(manifest.read_text())["project"].get("optional-dependencies", {})
-if profile == "base":
-    extras = []
-elif profile in {"test", "deployment"}:
-    extras = sorted(set(optional) - {"test"})
-    if profile == "test" and "test" in optional:
-        extras.append("test")
-elif profile in optional and profile != "test":
-    extras = [profile]
-else:
-    raise SystemExit(f"unknown {framework} license profile: {profile}")
-print(",".join(extras))
-PY
-      )
-      if [[ -n $license_extras ]]; then
-        uv pip install --python "$venv/bin/python" "${wheel}[$license_extras]"
-      else
-        uv pip install --python "$venv/bin/python" "$wheel"
-      fi
-      if [[ $LICENSE_PROFILE != test && $LICENSE_PROFILE != deployment ]]; then
-        "$venv/bin/python" scripts/check_python_artifacts.py \
-          --product-environment "$fw"
-      fi
-    else
-      uv pip install --python "$venv/bin/python" "${wheel}[$profile]"
+    plugin_spec=$wheel
+    if [[ -n $framework_extras ]]; then
+      plugin_spec="${wheel}[$framework_extras]"
     fi
+    uv pip install --python "$venv/bin/python" \
+      products/furiosa_opt_models-*.whl "$plugin_spec"
     target="integrations/furiosa-opt-${fw}/tests/$SUITE"
     packages=(furiosa_opt_models "furiosa_opt_${fw}")
   fi
@@ -161,35 +157,32 @@ else
 fi
 
 if [[ $SUITE == license ]]; then
-  for fw in "${frameworks[@]}"; do
-    audit_scope=product
-    if [[ $LICENSE_PROFILE == test ]]; then
-      audit_scope=development
-    fi
-    audit_dir="$RUNNER_TEMP/python-license-audit/$fw-$LICENSE_PROFILE-py$PYTHON_VERSION"
-    mkdir -p "$audit_dir"
-    audit_args=(
-      --environment "$PWD/.venv-$fw"
-      --label "$fw-$LICENSE_PROFILE-cpython-$PYTHON_VERSION-linux-x86_64"
-      --scope "$audit_scope"
-      --python-version "$PYTHON_VERSION"
-      --json-output "$audit_dir/dependencies.json"
-      --notices-output "$audit_dir/THIRD-PARTY-NOTICES.zip"
-    )
-    audit_status=0
-    uv run --locked --only-group dev \
-      python scripts/audit_python_environment.py "${audit_args[@]}" || audit_status=$?
-    profile_status=0
-    if [[ $LICENSE_PROFILE == deployment || $LICENSE_PROFILE == test ]]; then
-      "$PWD/.venv-$fw/bin/python" scripts/check_python_artifacts.py \
-        --environment "$fw" || profile_status=$?
-    else
-      "$PWD/.venv-$fw/bin/python" scripts/check_python_artifacts.py \
-        --product-environment "$fw" || profile_status=$?
-    fi
-    if (( audit_status != 0 || profile_status != 0 )); then
-      exit 1
-    fi
-  done
+  fw=${frameworks[0]}
+  audit_scope=product
+  [[ $LICENSE_PROFILE != test ]] || audit_scope=development
+  audit_dir="$RUNNER_TEMP/python-license-audit/$fw-$LICENSE_PROFILE-py$PYTHON_VERSION"
+  mkdir -p "$audit_dir"
+  audit_args=(
+    --environment "$PWD/.venv-$fw"
+    --label "$fw-$LICENSE_PROFILE-cpython-$PYTHON_VERSION-linux-x86_64"
+    --scope "$audit_scope"
+    --python-version "$PYTHON_VERSION"
+    --json-output "$audit_dir/dependencies.json"
+    --notices-output "$audit_dir/THIRD-PARTY-NOTICES.zip"
+  )
+  audit_status=0
+  uv run --locked --only-group dev \
+    python scripts/audit_python_environment.py "${audit_args[@]}" || audit_status=$?
+  profile_status=0
+  if [[ $LICENSE_PROFILE == deployment || $LICENSE_PROFILE == test ]]; then
+    "$PWD/.venv-$fw/bin/python" scripts/check_python_artifacts.py \
+      --environment "$fw" || profile_status=$?
+  else
+    "$PWD/.venv-$fw/bin/python" scripts/check_python_artifacts.py \
+      --product-environment "$fw" || profile_status=$?
+  fi
+  if (( audit_status != 0 || profile_status != 0 )); then
+    exit 1
+  fi
 fi
 echo "completed=true" >> "$GITHUB_OUTPUT"

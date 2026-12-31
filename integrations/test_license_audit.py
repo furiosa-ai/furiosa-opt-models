@@ -107,7 +107,7 @@ def test_rust_license_report_deduplicates_text_and_keeps_attributions(
 ) -> None:
     """Shared license terms appear once while each crate's copyright notice remains visible."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from render_rust_license_report import render
+    from update_third_party_licenses import render
 
     body = "Permission is hereby granted, free of charge, to any person obtaining a copy."
     report = {

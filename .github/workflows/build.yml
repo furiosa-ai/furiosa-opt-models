@@ -293,7 +293,7 @@ jobs:
           tar --extract --gzip --file "$RUNNER_TEMP/cargo-about.tar.gz" --directory "$RUNNER_TEMP/cargo-about/archive"
           install -m 0755 "$RUNNER_TEMP/cargo-about/archive/cargo-about-0.9.3-x86_64-unknown-linux-musl/cargo-about" "$RUNNER_TEMP/cargo-about/bin/cargo-about"
           export PATH="$RUNNER_TEMP/cargo-about/bin:$PATH"
-          scripts/update-third-party-licenses.sh --check
+          python scripts/update_third_party_licenses.py --check
 
       - name: Audit Python wheel build dependency closure
         run: >-
