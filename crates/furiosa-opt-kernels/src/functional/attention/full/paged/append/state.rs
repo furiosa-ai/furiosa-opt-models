@@ -29,70 +29,6 @@ type PanelSum<KvHeads, Groups, Head, S> = Reduce<
     >,
 >;
 
-/// A group's tiles of a state owner: an owner of its own, or its group's half of a pair's.
-pub(crate) trait Tiles<KvHeads: AxisName, Groups: AxisName, Head: AxisName> {
-    type Group: M;
-    type GroupSlot: M;
-    type Tile: M;
-    type TileSlot: M;
-    fn group(
-        &self,
-    ) -> DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::Group>;
-    fn group_mut(
-        &mut self,
-    ) -> DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::GroupSlot>;
-    fn tile(
-        &self,
-        t: usize,
-    ) -> DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::Tile>;
-    fn tile_mut(
-        &mut self,
-        t: usize,
-    ) -> DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::TileSlot>;
-}
-
-/// Either owner of a group of its own: its tiles' attended values or their running lse.
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, E: M>
-    Tiles<KvHeads, Groups, Head>
-    for DmTensor<
-        f32,
-        Chip,
-        Cluster<KvHeads>,
-        Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, Row % 8, { E }],
-    >
-{
-    type Group = m![{ Symbol<T> }, Row % 8, { E }];
-    type GroupSlot = m![{ Symbol<T> }, Row % 8, { E }];
-    type Tile = m![{ TileOf<T> }, Row % 8, { E }];
-    type TileSlot = m![{ TileSlot<T> }, Row % 8, { E }];
-    fn group(
-        &self,
-    ) -> DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::Group> {
-        self.view()
-    }
-    fn group_mut(
-        &mut self,
-    ) -> DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::GroupSlot>
-    {
-        self.view_mut()
-    }
-    fn tile(
-        &self,
-        t: usize,
-    ) -> DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::Tile> {
-        self.view().tile::<m![{ Symbol<T> }], 1, Self::Tile>(t)
-    }
-    fn tile_mut(
-        &mut self,
-        t: usize,
-    ) -> DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::TileSlot>
-    {
-        self.view_mut()
-            .tile::<m![{ Symbol<T> }], 1, Self::TileSlot>(t)
-    }
-}
-
 pub(crate) fn operand<KvHeads: AxisName, Groups: AxisName, E: M>(
     context: &mut Device,
     value: DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
@@ -238,10 +174,9 @@ pub(crate) fn seed<
     Head: AxisName,
     S: AxisName,
     T: AxisName,
-    C: Tiles<KvHeads, Groups, Head>,
 >(
     context: &mut Device,
-    carry: &mut C,
+    carry: &mut Carry<KvHeads, Groups, Head, T>,
     partials: &DmTensor<
         f32,
         Chip,
@@ -267,7 +202,9 @@ pub(crate) fn seed<
                 partials
                     .view()
                     .tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>>(t),
-                carry.tile_mut(t),
+                carry
+                    .view_mut()
+                    .tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>>(t),
             ),
         );
     }
@@ -283,10 +220,9 @@ pub(crate) fn seed_prefix<
     Head: AxisName,
     W: AxisName,
     T: AxisName,
-    C: Tiles<KvHeads, Groups, Head>,
 >(
     context: &mut Device,
-    carry: &mut C,
+    carry: &mut Carry<KvHeads, Groups, Head, T>,
     partials: &DmTensor<
         f32,
         Chip,
@@ -314,7 +250,12 @@ pub(crate) fn seed_prefix<
     reduce(
         context,
         PanelSum::<KvHeads, Groups, Head, S>::on(|x| x.narrow(), |sum| sum.div(&total).widen()),
-        (panels, carry.tile_mut(t)),
+        (
+            panels,
+            carry
+                .view_mut()
+                .tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>>(t),
+        ),
     );
 }
 
@@ -326,11 +267,12 @@ pub(crate) fn absorb<
     Head: AxisName,
     S: AxisName,
     T: AxisName,
-    C: Tiles<KvHeads, Groups, Head>,
-    R: Tiles<KvHeads, Groups, Head>,
 >(
     context: &mut Device,
-    (carry, running): (&mut C, &mut R),
+    (carry, running): (
+        &mut Carry<KvHeads, Groups, Head, T>,
+        &mut Running<KvHeads, Groups, T>,
+    ),
     partials: &DmTensor<
         f32,
         Chip,
@@ -349,7 +291,7 @@ pub(crate) fn absorb<
         m![{ Symbol<T> }, Row % 8, 1 # 8],
     > = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
         context,
-        running.group(),
+        running.view(),
     );
     let mass: Running<KvHeads, Groups, T> = zip_with(
         context,
@@ -361,7 +303,7 @@ pub(crate) fn absorb<
         ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<T> }, Row % 8, 1 # 8]>>::eights(|x, held| {
             x.plain().first().ln().add(held).pad()
         }),
-        (mass.view(), &held, running.group_mut()),
+        (mass.view(), &held, running.view_mut()),
     );
     let kept: Running<KvHeads, Groups, T> = zip_with(
         context,
@@ -383,7 +325,9 @@ pub(crate) fn absorb<
                 Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Row % 8, Head / 8], m![Head % 8]>>::on(
                     |x| x.narrow().mul(&kept).widen(),
                 ),
-                carry.tile(t),
+                carry
+                    .view()
+                    .tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>>(t),
             );
         let divisor = operand(
             context,
@@ -400,7 +344,9 @@ pub(crate) fn absorb<
                 partials
                     .view()
                     .tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>>(t),
-                carry.tile_mut(t),
+                carry
+                    .view_mut()
+                    .tile::<m![{ Symbol<T> }], 1, TileRowSlot<Head, T>>(t),
             ),
         );
     }

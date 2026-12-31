@@ -19,8 +19,8 @@ pub(super) fn causal_block<
     ),
     queries: &history::Group<KvHeads, Groups, Head, T>,
     state: (
-        &mut impl state::Tiles<KvHeads, Groups, Head>,
-        &mut impl state::Tiles<KvHeads, Groups, Head>,
+        &mut state::Carry<KvHeads, Groups, Head, T>,
+        &mut state::Running<KvHeads, Groups, T>,
     ),
     (guest, boundary, keeps): (impl Fn() -> usize, &mut H, usize),
 ) where

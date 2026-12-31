@@ -57,8 +57,8 @@ trait Group<KvHeads: AxisName, Groups: AxisName, Head: AxisName>: AxisName + Siz
         ),
         source: &mut impl PanelSource<KvHeads, Groups, Head, Self::Fresh>,
         state: (
-            &mut impl state::Tiles<KvHeads, Groups, Head>,
-            &mut impl state::Tiles<KvHeads, Groups, Head>,
+            &mut state::Carry<KvHeads, Groups, Head, Self>,
+            &mut state::Running<KvHeads, Groups, Self>,
         ),
     );
     /// Folds the chunk's own panels between the last whole block before the record's first tile
@@ -171,8 +171,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         ),
         source: &mut impl PanelSource<KvHeads, Groups, Head, Self::Fresh>,
         (carry, running): (
-            &mut impl state::Tiles<KvHeads, Groups, Head>,
-            &mut impl state::Tiles<KvHeads, Groups, Head>,
+            &mut state::Carry<KvHeads, Groups, Head, Self>,
+            &mut state::Running<KvHeads, Groups, Self>,
         ),
     ) {
         let (score_rows, mask_rows) = (
@@ -194,25 +194,49 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         panel::causal_softmax::<Cache, { Cache::SIZE }, _, _, _, _, _>(
             context,
             (score_rows.clone(), mask_rows.clone()),
-            (&mut probabilities, &mut total, running.tile_mut(0)),
+            (
+                &mut probabilities,
+                &mut total,
+                running
+                    .view_mut()
+                    .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(0),
+            ),
             0,
         );
         panel::causal_softmax::<Keys256, { Keys256::SIZE }, _, _, _, _, _>(
             context,
             (score_rows.clone(), mask_rows.clone()),
-            (&mut probabilities, &mut total, running.tile_mut(1)),
+            (
+                &mut probabilities,
+                &mut total,
+                running
+                    .view_mut()
+                    .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(1),
+            ),
             1,
         );
         panel::causal_softmax::<Keys384, { Keys384::SIZE }, _, _, _, _, _>(
             context,
             (score_rows.clone(), mask_rows.clone()),
-            (&mut probabilities, &mut total, running.tile_mut(2)),
+            (
+                &mut probabilities,
+                &mut total,
+                running
+                    .view_mut()
+                    .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(2),
+            ),
             2,
         );
         panel::causal_softmax::<Keys512, { Keys512::SIZE }, _, _, _, _, _>(
             context,
             (score_rows.clone(), mask_rows.clone()),
-            (&mut probabilities, &mut total, running.tile_mut(3)),
+            (
+                &mut probabilities,
+                &mut total,
+                running
+                    .view_mut()
+                    .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(3),
+            ),
             3,
         );
         let partials = {
@@ -251,34 +275,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             );
             partials
         };
-        state::seed_prefix::<Span128, 1, _, _, _, _, _, _>(
-            context,
-            &mut *carry,
-            &partials,
-            &total,
-            0,
-        );
-        state::seed_prefix::<Span256, 2, _, _, _, _, _, _>(
-            context,
-            &mut *carry,
-            &partials,
-            &total,
-            1,
-        );
-        state::seed_prefix::<Span384, 3, _, _, _, _, _, _>(
-            context,
-            &mut *carry,
-            &partials,
-            &total,
-            2,
-        );
-        state::seed_prefix::<Span512, 4, _, _, _, _, _, _>(
-            context,
-            &mut *carry,
-            &partials,
-            &total,
-            3,
-        );
+        state::seed_prefix::<Span128, 1, _, _, _, _, _>(context, &mut *carry, &partials, &total, 0);
+        state::seed_prefix::<Span256, 2, _, _, _, _, _>(context, &mut *carry, &partials, &total, 1);
+        state::seed_prefix::<Span384, 3, _, _, _, _, _>(context, &mut *carry, &partials, &total, 2);
+        state::seed_prefix::<Span512, 4, _, _, _, _, _>(context, &mut *carry, &partials, &total, 3);
     }
 }
 
@@ -354,8 +354,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         ),
         source: &mut impl PanelSource<KvHeads, Groups, Head, Self::Fresh>,
         (carry, running): (
-            &mut impl state::Tiles<KvHeads, Groups, Head>,
-            &mut impl state::Tiles<KvHeads, Groups, Head>,
+            &mut state::Carry<KvHeads, Groups, Head, Self>,
+            &mut state::Running<KvHeads, Groups, Self>,
         ),
     ) {
         let (score_rows, mask_rows) = (
@@ -398,7 +398,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                 (&mut probabilities, &mut total),
                 t,
             );
-            let lse = running.tile_mut(t);
+            let lse = running
+                .view_mut()
+                .tile::<m![{ Symbol<Self> }], 1, TileStatisticSlot<Self>>(t);
             panel::log_sum_exp(
                 context,
                 (
@@ -974,7 +976,7 @@ fn grouped<
     );
     // At most one block precedes a group's tiles: the previous group's panels.
     for _ in 0..record.preceding() {
-        preceding::<Half, T, _, _, _, _, _, _>(
+        preceding::<Half, T, _, _, _, _>(
             context,
             input.attention,
             &mut Reuse::<KvHeads, Head, _>(&*kept, 0, PhantomData),
@@ -1210,14 +1212,15 @@ fn preceding<
     Groups: AxisName,
     Head: AxisName,
     S: PanelSource<KvHeads, Groups, Head, P>,
-    C: state::Tiles<KvHeads, Groups, Head>,
-    R: state::Tiles<KvHeads, Groups, Head>,
 >(
     context: &mut Device,
     attention: &Scoring<KvHeads, Groups, Head>,
     source: &mut S,
     queries: &history::Group<KvHeads, Groups, Head, T>,
-    (carry, running): (&mut C, &mut R),
+    (carry, running): (
+        &mut state::Carry<KvHeads, Groups, Head, T>,
+        &mut state::Running<KvHeads, Groups, T>,
+    ),
 ) {
     let key = source.key(context, 0);
     let mut scores = history::PanelScores::<KvHeads, Groups, P, T>::new();
@@ -1238,7 +1241,12 @@ fn preceding<
     let mut total = state::Running::<KvHeads, Groups, T>::new();
     #[unroll]
     for t in 0..T::SIZE {
-        let top = state::operand(context, running.tile(t));
+        let top = state::operand(
+            context,
+            running
+                .view()
+                .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
+        );
         panel::exponentiate(
             context,
             (score_rows.clone(), &top),
