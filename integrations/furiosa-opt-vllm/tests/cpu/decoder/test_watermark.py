@@ -14,6 +14,7 @@ from support.batches import admitted, scheduled
 from vllm import SamplingParams
 from vllm.config import VllmConfig
 from vllm.config.model import LogprobsMode
+from vllm.config.watermarking import WatermarkConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.sample.sampler import Sampler
@@ -43,13 +44,12 @@ def configured(
     checkpoint: Path, watermark: Watermark, mode: LogprobsMode = "raw_logprobs"
 ) -> VllmConfig:
     """vLLM's configuration of the checkpoint in `checkpoint`, served with `watermark`."""
-    return EngineArgs(
-        model=str(checkpoint),
-        dtype="bfloat16",
-        skip_tokenizer_init=True,
-        logprobs_mode=mode,
-        watermark_config={**watermark},
+    config = EngineArgs(
+        model=str(checkpoint), dtype="bfloat16", skip_tokenizer_init=True, logprobs_mode=mode
     ).create_engine_config()
+    # Startup refuses a watermark until a decoder call returns the scores it draws from.
+    config.watermark_config = WatermarkConfig(**watermark)
+    return config
 
 
 def scores(rows: int) -> torch.Tensor:

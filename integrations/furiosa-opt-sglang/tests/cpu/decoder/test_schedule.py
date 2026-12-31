@@ -1,13 +1,18 @@
+"""A scheduled step's tokens and positions as one engine call reads them, and its results."""
+
 import inspect
 from array import array
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
+from host import BLOCK, Model
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-from furiosa_opt_sglang.decoder.inputs import Inputs
+from furiosa_opt_sglang.decoder.inputs import Inputs, Sampled, Token
 from furiosa_opt_sglang.decoder.weights import Module
 
 
@@ -43,6 +48,71 @@ def test_refuses_counts_that_do_not_partition_the_tokens(
     """Scheduled lengths split the flat token buffer exactly, each within its sequence."""
     with pytest.raises(ValueError, match="partition 2 tokens"):
         _ = Inputs.parse([4, 5], lengths, totals)
+
+
+def serving(host: Any) -> tuple[Any, Any, Model]:
+    """A runner of two requests whose rows of the request table name blocks 1 and 3, their batch,
+    and the runner's model."""
+    model = Model()
+    decoder = SimpleNamespace(
+        active=model, device=host, vocabulary=90, cache=SimpleNamespace(block_size=BLOCK)
+    )
+    slots = torch.stack([torch.arange(block * BLOCK, (block + 1) * BLOCK) for block in (3, 0, 1)])
+    runner = SimpleNamespace(
+        model=SimpleNamespace(decoder=decoder, pool=SimpleNamespace(storage={})),
+        req_to_token_pool=SimpleNamespace(req_to_token=slots),
+    )
+    requests = [SimpleNamespace(kv=SimpleNamespace(req_pool_idx=row)) for row in (2, 0)]
+    return runner, SimpleNamespace(reqs=requests), model
+
+
+def test_runs_a_step_in_one_call(host: Any) -> None:
+    """A prompt step longer than a launch runs in one call. Its tokens stay on the device until
+    SGLang processes it, and the next step's rows take them there."""
+    runner, batch, model = serving(host)
+    prompts = ((1, 2, 3, 4, 5, 6), (7, 8))
+    output = Inputs(prompts, (0, 0)).forward(runner, batch, every=False, feed={})
+    assert output is not None and len(model.calls) == 1
+    step = Sampled(output, 2, host)
+    assert step.next_token_ids.tolist() == [0, 0]
+    step.collect()
+    first = [Model.select(prompt) for prompt in prompts]
+    assert step.next_token_ids.tolist() == first
+    assert step.next_token_ids.dtype == torch.int64
+    # SGLang may process a result twice; the second time it keeps what the first read.
+    step.collect()
+    assert step.next_token_ids.tolist() == first
+
+    # The placeholder of a fed row is never read, whether every row is fed or one.
+    second = [Model.select((*prompt, token)) for prompt, token in zip(prompts, first, strict=True)]
+    both = {0: Token(output, 0), 1: Token(output, 1)}
+    placed = Inputs(((89,), (89,)), (6, 2))
+    fed = placed.forward(runner, batch, every=False, feed=both)
+    assert fed is not None and fed.numpy().tolist() == second
+    mixed = Inputs(((89,), (first[1],)), (6, 2))
+    fed = mixed.forward(runner, batch, every=False, feed={0: both[0]})
+    assert fed is not None and fed.numpy().tolist() == second
+    assert model.calls[1:] == [first, first]
+
+
+def test_returns_every_row_of_a_verified_step(host: Any) -> None:
+    """A step that keeps every row returns them request after request."""
+    runner, batch, _ = serving(host)
+    chains = ((1, 2, 3), (4, 5))
+    output = Inputs(chains, (0, 0)).forward(runner, batch, every=True, feed={})
+    assert output is not None
+    assert output.numpy().tolist() == [
+        Model.select(chain[: end + 1]) for chain in chains for end in range(len(chain))
+    ]
+
+
+def test_runs_no_call_for_an_empty_step(host: Any) -> None:
+    runner, _, model = serving(host)
+    empty: Any = SimpleNamespace(reqs=[])
+    output = Inputs((), ()).forward(runner, empty, every=False, feed={})
+    step = Sampled(output, 0, host)
+    step.collect()
+    assert output is None and model.calls == [] and step.next_token_ids.tolist() == []
 
 
 def test_sampling_state_is_classified_for_device_selection() -> None:

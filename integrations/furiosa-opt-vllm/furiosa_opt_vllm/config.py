@@ -1,15 +1,16 @@
 """What the plugin serves of vLLM's options whatever model it runs, and the requirement each refusal
 names.
 
-- `Section` parses the plugin's own options from vLLM's `additional_config`.
 - A `Contract` table holds what each option must be, and `refuse` applies one; `refuse_unserved`
   applies those of the whole server, and each model kind has its own beside it.
+- `Section` parses the plugin's own options from vLLM's `additional_config`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Generic, Self, TypeVar
 
 import torch
@@ -24,71 +25,6 @@ from furiosa_opt_vllm.bindings import CONVOLUTIONAL, RECURRENT
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-
-# A chip or PE index, which no bool or float stands for.
-Index = Annotated[int, Field(strict=True, ge=0)]
-
-
-class Placement(BaseModel):
-    """Physical chips, in rank order, and the half-open range `pes` of the PEs used on each."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
-
-    chips: tuple[Index, ...]
-    pes: tuple[Index, Index]
-
-    @model_validator(mode="after")
-    def check(self) -> Self:
-        """The engine's placement decides which chips and PEs place a model."""
-        try:
-            _ = self.engine()
-        except (ValueError, OverflowError) as error:
-            raise PydanticCustomError("placement", "{reason}", {"reason": str(error)}) from None
-        return self
-
-    def engine(self) -> engine.Placement:
-        """These chips and PEs as the engine's placement."""
-        return engine.Placement(list(self.chips), range(*self.pes))
-
-
-class Section(BaseModel):
-    """The plugin's options, each at its default unless `additional_config["furiosa"]` sets it."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
-
-    # Where the draft model loads; by default on the target's chips.
-    draft_placement: Placement | None = None
-
-    @classmethod
-    def parse(cls, config: VllmConfig) -> Section:
-        """The section of `config`'s `additional_config`, refused if malformed or if it places a
-        draft model `config` does not name."""
-        option, settings = "additional_config.furiosa", config.additional_config
-        try:
-            section = cls.model_validate(
-                settings.get("furiosa", {}) if isinstance(settings, dict) else settings
-            )
-        except ValidationError as error:
-            raise Refused(
-                option,
-                "; ".join(
-                    ".".join(map(str, (option, *detail["loc"]))) + f": {detail['msg']}"
-                    for detail in error.errors()
-                ),
-            ) from None
-        speculation = config.speculative_config
-        if section.draft_placement is not None and (
-            speculation is None or speculation.method != "draft_model"
-        ):
-            raise Refused(
-                "additional_config.furiosa.draft_placement",
-                "requires speculative_config.method=draft_model",
-            )
-        return section
-
-
-Subject = TypeVar("Subject")
-
 # vLLM's spellings of a `--kv-cache-dtype` of one element type, under the engine's dtype name;
 # `auto` keeps the engine's. Whether a model caches in that dtype is the engine's to decide.
 CACHE_DTYPES: Final[Mapping[str, str | None]] = {
@@ -102,6 +38,25 @@ CACHE_DTYPES: Final[Mapping[str, str | None]] = {
 # own cache.
 PER_TOKEN: Final = "naive-quantized"
 
+# vLLM's entry point group of logits processors, whose module needs the platform that imports this.
+LOGITSPROCS_GROUP: Final = "vllm.logits_processors"
+
+Subject = TypeVar("Subject")
+
+
+def refuse_unserved(config: VllmConfig) -> None:
+    """Refuse the first option of `config` the plugin serves for no model of its kind."""
+    refuse(SERVED, config)
+    if config.is_mm_encoder_only:
+        refuse(ENCODER_ONLY, config, ", which an encoder-only instance does not run")
+
+
+def refuse(contracts: tuple[Contract[Subject], ...], subject: Subject, reason: str = "") -> None:
+    """Refuse `subject` by the first of `contracts` it breaks, for `reason` past the requirement."""
+    for contract in contracts:
+        if not contract.accepts(subject):
+            raise Refused(contract.option, contract.requirement + reason)
+
 
 @dataclass(frozen=True, slots=True)
 class Contract(Generic[Subject]):
@@ -110,13 +65,6 @@ class Contract(Generic[Subject]):
     option: str
     accepts: Callable[[Subject], bool]
     requirement: str
-
-
-def refuse(contracts: tuple[Contract[Subject], ...], subject: Subject, reason: str = "") -> None:
-    """Refuse `subject` by the first of `contracts` it breaks, for `reason` past the requirement."""
-    for contract in contracts:
-        if not contract.accepts(subject):
-            raise Refused(contract.option, contract.requirement + reason)
 
 
 SERVED: Final[tuple[Contract[VllmConfig], ...]] = (
@@ -201,14 +149,22 @@ SERVED: Final[tuple[Contract[VllmConfig], ...]] = (
         lambda c: not c.cache_config.kv_cache_dtype_skip_layers,
         "does not support --kv-cache-dtype-skip-layers",
     ),
-    # Under Model Runner V2 vLLM admits only V2's processors, which read per-request buffers that
-    # vLLM allocates on a torch device; the runner's batch holds V1's on the host.
+    # vLLM applies the processors that installed packages register to every generation request.
     Contract(
         "logits_processors",
         lambda c: (
-            not (c.model_config and c.model_config.logits_processors) or not c.use_v2_model_runner
+            not (m := c.model_config)
+            or not (
+                m.logits_processors
+                or (m.runner_type == "generate" and entry_points(group=LOGITSPROCS_GROUP))
+            )
         ),
-        "serves custom logits processors only under VLLM_USE_V2_MODEL_RUNNER=0",
+        "runs no custom logits processor: a decoder call returns tokens, not the scores one reads",
+    ),
+    Contract(
+        "watermark_config",
+        lambda c: c.watermark_config is None,
+        "draws no watermark: a decoder call returns tokens, not the scores one draws from",
     ),
     # A hybrid prefix hit at a match unit finer than the block asks the runner to copy the block;
     # the block size is aligned only after this check, so every explicit unit is refused.
@@ -275,9 +231,63 @@ ENCODER_ONLY: Final[tuple[Contract[VllmConfig], ...]] = (
     ),
 )
 
+# A chip or PE index, which no bool or float stands for.
+Index = Annotated[int, Field(strict=True, ge=0)]
 
-def refuse_unserved(config: VllmConfig) -> None:
-    """Refuse the first option of `config` the plugin serves for no model of its kind."""
-    refuse(SERVED, config)
-    if config.is_mm_encoder_only:
-        refuse(ENCODER_ONLY, config, ", which an encoder-only instance does not run")
+
+class Section(BaseModel):
+    """The plugin's options, each at its default unless `additional_config["furiosa"]` sets it."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
+
+    # Where the draft model loads; by default on the target's chips.
+    draft_placement: Placement | None = None
+
+    @classmethod
+    def parse(cls, config: VllmConfig) -> Section:
+        """The section of `config`'s `additional_config`, refused if malformed or if it places a
+        draft model `config` does not name."""
+        option, settings = "additional_config.furiosa", config.additional_config
+        try:
+            section = cls.model_validate(
+                settings.get("furiosa", {}) if isinstance(settings, dict) else settings
+            )
+        except ValidationError as error:
+            raise Refused(
+                option,
+                "; ".join(
+                    ".".join(map(str, (option, *detail["loc"]))) + f": {detail['msg']}"
+                    for detail in error.errors()
+                ),
+            ) from None
+        speculation = config.speculative_config
+        if section.draft_placement is not None and (
+            speculation is None or speculation.method != "draft_model"
+        ):
+            raise Refused(
+                "additional_config.furiosa.draft_placement",
+                "requires speculative_config.method=draft_model",
+            )
+        return section
+
+
+class Placement(BaseModel):
+    """Physical chips, in rank order, and the half-open range `pes` of the PEs used on each."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
+
+    chips: tuple[Index, ...]
+    pes: tuple[Index, Index]
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        """The engine's placement decides which chips and PEs place a model."""
+        try:
+            _ = self.engine()
+        except (ValueError, OverflowError) as error:
+            raise PydanticCustomError("placement", "{reason}", {"reason": str(error)}) from None
+        return self
+
+    def engine(self) -> engine.Placement:
+        """These chips and PEs as the engine's placement."""
+        return engine.Placement(list(self.chips), range(*self.pes))

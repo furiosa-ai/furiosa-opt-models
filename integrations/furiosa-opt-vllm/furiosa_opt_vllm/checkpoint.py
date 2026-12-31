@@ -2,33 +2,36 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, TypeVar
+from typing import TYPE_CHECKING, Self
 
 import huggingface_hub
 from pydantic import JsonValue, TypeAdapter
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import refusing
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from vllm.config import ModelConfig
 
-Stored = TypeVar("Stored")
 
-
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Source:
     """A checkpoint as vLLM names it: a directory, or a Hub repository at `revision` that downloads
-    into `cache`. `overrides` replace fields of its own config."""
+    into `cache`. `overrides` replace fields of its own config.
+
+    `config` decides whether a model serves it before `open` fetches a weight.
+    """
 
     model: str
     revision: str | None
     overrides: Mapping[str, JsonValue]
     cache: str | None = None
+    # The directory and the configs of the first `open`, which every later one keeps, as vLLM keeps
+    # the config it resolved at startup.
+    pinned: tuple[Path, dict[str, JsonValue]] | None = field(default=None, init=False)
 
     @classmethod
     def of(cls, model: ModelConfig, cache: str | None = None) -> Self:
@@ -37,8 +40,22 @@ class Source:
         overrides = {} if callable(model.hf_overrides) else model.hf_overrides
         return cls(model.model, model.revision, overrides, cache)
 
-    def stored(self) -> engine.Checkpoint:
-        """The checkpoint as its config alone: no weight is mapped or downloaded."""
+    def config(self) -> engine.Checkpoint:
+        """The checkpoint as its configs alone: no weight is mapped or downloaded."""
+        configs = self._configs() if self.pinned is None else self.pinned[1]
+        return engine.Checkpoint(dict(configs), {})
+
+    def open(self) -> engine.Checkpoint:
+        """The checkpoint's tensors, mapped from its files as they are now. The first call downloads
+        them; a directory gone since then is an `OSError`."""
+        if self.pinned is None:
+            self.pinned = self._fetch()
+        directory, configs = self.pinned
+        return engine.Checkpoint(
+            engine.checkpoint.configs(directory) | configs, engine.checkpoint.tensors(directory)
+        )
+
+    def _configs(self) -> dict[str, JsonValue]:
         path = Path(self.model) / "config.json"
         if not Path(self.model).is_dir():
             path = Path(
@@ -46,43 +63,25 @@ class Source:
                     self.model, "config.json", revision=self.revision, cache_dir=self.cache
                 )
             )
-        return engine.Checkpoint({"config.json": self._config(path)}, {})
+        return self._parse(path)
 
-    def fetch(self) -> Self:
-        """This checkpoint as the directory of its files, downloading its safetensors, else binary
-        weights. Every open of it keeps the config fields it has now, as vLLM keeps the config it
-        resolved at startup."""
+    def _fetch(self) -> tuple[Path, dict[str, JsonValue]]:
+        """The directory of the files, downloading safetensors, else binary weights."""
+        directory = Path(self.model)
+        if not directory.is_dir():
+            for suffix in ("safetensors", "bin"):
+                directory = Path(
+                    huggingface_hub.snapshot_download(
+                        self.model,
+                        revision=self.revision,
+                        cache_dir=self.cache,
+                        allow_patterns=["config.json", f"*.{suffix}*", "*.pt"],
+                    )
+                )
+                if any(directory.glob("*.safetensors")):
+                    break
+        return directory.resolve(), self._parse(directory / "config.json")
 
-        def download(suffix: str) -> str:
-            return huggingface_hub.snapshot_download(
-                self.model,
-                revision=self.revision,
-                cache_dir=self.cache,
-                allow_patterns=["config.json", f"*.{suffix}*", "*.pt"],
-            )
-
-        directory = self.model
-        if not Path(directory).is_dir():
-            directory = download("safetensors")
-            if not any(Path(directory).glob("*.safetensors")):
-                directory = download("bin")
-        config = self._config(Path(directory) / "config.json")
-        return replace(self, model=directory, revision=None, overrides=config)
-
-    def open(self) -> engine.Checkpoint:
-        """The checkpoint's tensors, mapped from its files as they are now, fetching them first."""
-        source = self.fetch()
-        checkpoint = engine.Checkpoint.open(source.model)
-        checkpoint.configs["config.json"] = dict(source.overrides)
-        return checkpoint
-
-    def verify(self, option: str, build: Callable[[engine.Checkpoint], Stored]) -> Stored:
-        """What `build` constructs from the checkpoint, refused under `option` if it cannot. The
-        config alone decides first, so a refused checkpoint downloads no weight."""
-        with refusing(option):
-            _ = build(self.stored())
-            return build(self.open())
-
-    def _config(self, path: Path) -> dict[str, JsonValue]:
+    def _parse(self, path: Path) -> dict[str, JsonValue]:
         own = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
-        return own | dict(self.overrides)
+        return {"config.json": own | dict(self.overrides)}

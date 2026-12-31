@@ -15,7 +15,7 @@ platform makes `--kv-offloading-size` select.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import islice
+from itertools import islice, pairwise
 from time import monotonic
 from typing import TYPE_CHECKING, final
 
@@ -31,7 +31,6 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.decoder.cache import runs
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -133,35 +132,28 @@ class Host(OffloadingWorker):
         )
         blocks = [int(block) for block in device.block_ids]
         assert len(rows) == len(blocks) == count
-        moved = runs(blocks, rows, self.chips)
+        moved = self.runs(blocks, rows, self.chips)
         return [
             (layer[block : block + length], held[row : row + length])
             for layer, held in zip(self.layers, self.rows, strict=True)
             for block, row, length in moved
         ]
 
-
-@dataclass(frozen=True, slots=True)
-class Job:
-    """A submitted store or load: its copies, their bytes and when they were submitted."""
-
-    transfers: tuple[engine.Submitted, ...]
-    size: int
-    started: float
-
-    def done(self) -> bool:
-        """Whether every copy ended, without waiting; a failed copy it reaches raises."""
-        return all(transfer.done() for transfer in self.transfers)
-
-    def settle(self) -> RuntimeError | None:
-        """Wait until every copy ended, then return the first failure among them."""
-        failure: RuntimeError | None = None
-        for transfer in self.transfers:
-            try:
-                transfer.wait()
-            except RuntimeError as error:
-                failure = failure or error
-        return failure
+    @staticmethod
+    def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int, int]]:
+        """`device` blocks beside the `host` rows they move to or from, as `(block, row, length)`
+        runs that each move in one copy: blocks and rows that both step by one. A copy moves each
+        chip's part of its blocks in turn while a row holds every chip's part of one block, so on
+        more than one chip a run is one block."""
+        starts = [
+            i
+            for i in range(len(device))
+            if i == 0 or chips > 1 or (device[i] - device[i - 1], host[i] - host[i - 1]) != (1, 1)
+        ]
+        return [
+            (device[start], host[start], end - start)
+            for start, end in pairwise([*starts, len(device)])
+        ]
 
 
 @final
@@ -216,3 +208,26 @@ class Jobs:
         failure = next((error for error in failures if error is not None), None)
         if failure is not None:
             raise failure
+
+
+@dataclass(frozen=True, slots=True)
+class Job:
+    """A submitted store or load: its copies, their bytes and when they were submitted."""
+
+    transfers: tuple[engine.Submitted, ...]
+    size: int
+    started: float
+
+    def done(self) -> bool:
+        """Whether every copy ended, without waiting; a failed copy it reaches raises."""
+        return all(transfer.done() for transfer in self.transfers)
+
+    def settle(self) -> RuntimeError | None:
+        """Wait until every copy ended, then return the first failure among them."""
+        failure: RuntimeError | None = None
+        for transfer in self.transfers:
+            try:
+                transfer.wait()
+            except RuntimeError as error:
+                failure = failure or error
+        return failure

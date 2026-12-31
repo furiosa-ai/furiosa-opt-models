@@ -23,10 +23,9 @@ from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.speculative.draft import (
     DraftRequest,
     DraftSession,
-    draft_placement,
-    resolve_mask_token,
-    validate_draft_decoder,
-    validate_draft_vocabulary,
+    mask_token,
+    place,
+    refuse_mismatch,
 )
 
 if TYPE_CHECKING:
@@ -51,8 +50,9 @@ class Drafter:
 
     @classmethod
     def load(cls, options: ServerArgs, target: Decoder, context: int) -> Drafter:
-        """Load the draft `options` name beside `target`, whose requests grow to `context` tokens,
-        after matching tokenizer IDs and cache shape."""
+        """Load the draft `options` name beside `target`, whose requests grow to `context` tokens.
+        Its tokenizer and config decide first, so a refused draft opens no device and downloads no
+        weight."""
         serving, model = get_serving(), get_model()
         path = options.speculative_draft_model_path
         revision = options.speculative_draft_model_revision
@@ -72,8 +72,9 @@ class Drafter:
                 "speculative_draft_model_path",
                 "speculative_draft_model_path requires the target's token-to-id mapping",
             )
-        source = Source(path, revision, {}, model.download_dir).fetch()
-        vocabulary = source.overrides.get("vocab_size")
+        source = Source(path, revision, {}, model.download_dir)
+        config = source.config().configs["config.json"]
+        vocabulary = config.get("vocab_size")
         chips = target.model.spec.chips
         loads: Options = {
             "chips": chips,
@@ -83,23 +84,27 @@ class Drafter:
             # As the target's load is under deterministic inference.
             "batch_invariant": get_exec().deterministic.enable_deterministic_inference,
         }
-        # The stored root is selected from the config alone, so a draft model whose cache cannot
-        # follow the target's is refused before a device opens or a weight is read.
         with refusing("speculative_draft_model_path"):
-            if not isinstance(vocabulary, int):
+            # A JSON boolean is an `int` too, and names no size.
+            if type(vocabulary) is not int:
                 raise ValueError("requires a draft config that names its vocab_size")
-            validate_draft_vocabulary(target.vocabulary, vocabulary)
-            mask = resolve_mask_token(source.overrides, vocabulary)
-            stored = engine.CausalLM(source.open(), **loads)
-            validate_draft_decoder(target.model.spec, stored.spec, context)
+            if vocabulary != target.vocabulary:
+                raise ValueError(
+                    f"draft vocabulary size {vocabulary} does not match target vocabulary size "
+                    + f"{target.vocabulary}"
+                )
+            mask = mask_token(config, vocabulary)
+            described = engine.CausalLM(source.config(), **loads)
+            refuse_mismatch(target.model.spec, described.spec, context)
         requested = DraftPlacement.requested()
         with refusing(DRAFT_PLACEMENT_ENV):
-            placement = draft_placement(
+            placement = place(
                 target.device.placement, None if requested is None else requested.engine(), chips
             )
         colocated = placement == target.device.placement
         device = target.device if colocated else engine.Device(placement)
         with refusing("speculative_draft_model_path"):
+            stored = engine.CausalLM(source.open(), **loads)
             return cls(Decoder.load(stored, source, device, vocabulary, options=loads), mask)
 
     def capacity(self, target: Decoder, target_memory: int, utilization: float) -> int:
@@ -119,13 +124,6 @@ class Drafter:
             self.decoder.vocabulary,
             self.mask,
         )
-
-    def reload(self, source: Root[engine.host.Storage]) -> None:
-        """Replace the served weights by those of `source`, and forget the prefixes they cached. A
-        failed load leaves none on the device, and the ones staged before in host memory."""
-        self.decoder = self.decoder.sleep()
-        self.reset()
-        self.decoder = self.decoder.reload(source)
 
     def propose(self, requests: Sequence[Decoding]) -> list[list[int]]:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
@@ -152,3 +150,10 @@ class Drafter:
         """Forget every cached request prefix."""
         self.session.reset()
         self.held.clear()
+
+    def reload(self, source: Root[engine.host.Storage]) -> None:
+        """Replace the served weights by those of `source`, and forget the prefixes they cached. A
+        failed load leaves none on the device, and the ones staged before in host memory."""
+        self.decoder = self.decoder.sleep()
+        self.reset()
+        self.decoder = self.decoder.reload(source)

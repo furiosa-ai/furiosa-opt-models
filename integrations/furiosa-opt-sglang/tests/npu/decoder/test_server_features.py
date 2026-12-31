@@ -1,5 +1,5 @@
-"""Long prompts, tensor parallelism, deterministic inference and the memory saver preserve the
-served generation contract."""
+"""Long prompts, deterministic inference and the memory saver preserve the served generation
+contract."""
 
 import json
 import shutil
@@ -8,21 +8,14 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
-from typing import Final, NotRequired, TypedDict
+from typing import Final
 
 import pytest
 import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load, save
-from serving import DEFAULT, EMBEDDING_WITNESS, TOP, Chips, install, served
+from serving import DEFAULT, EMBEDDING_WITNESS, Chips, install, served
 from tests.integrations.inventory import INVENTORY, Session
-
-
-class Row(TypedDict):
-    id: str
-    task: str
-    serve: NotRequired[list[str]]
-    flags: NotRequired[list[str]]
 
 
 @pytest.mark.feature(name="Long contexts, up to the compiled window")
@@ -48,39 +41,6 @@ def test_preserves_long_prompt(server: Callable[..., HTTPResponse]) -> None:
     with server("/generate", {"input_ids": prompts, "sampling_params": params}) as response:
         answers = [item["output_ids"] for item in json.load(response)]
     assert answers == expected
-
-
-@pytest.mark.feature(name="Tensor parallelism over a compiled chip count")
-@pytest.mark.feature(name="Sampling, logprobs and logit controls")
-@pytest.mark.parametrize("row", [DEFAULT], ids=[DEFAULT["id"]])
-def test_preserves_tokens(tmp_path_factory: pytest.TempPathFactory, chips: Chips, row: Row) -> None:
-    """TP2 and TP1 greedy tokens are mutually top-five-close from their first differing token."""
-    results = []
-    for tensor in (1, 2):
-        configured = row | {"flags": ["--tp-size", str(tensor), "--context-length", "1024"]}
-        with chips.serve(tmp_path_factory, configured) as send:
-            body = {
-                "text": "The capital of France is",
-                "return_logprob": True,
-                "top_logprobs_num": TOP,
-                "sampling_params": {"temperature": 0, "max_new_tokens": 8, "ignore_eos": True},
-            }
-            with send("/generate", body) as response:
-                results.append(json.load(response))
-    first, second = results
-    assert len(first["output_ids"]) == len(second["output_ids"]) == 8
-    differing = False
-    for a, b, left, right in zip(
-        first["output_ids"],
-        second["output_ids"],
-        first["meta_info"]["output_top_logprobs"],
-        second["meta_info"]["output_top_logprobs"],
-        strict=True,
-    ):
-        differing |= a != b
-        if differing:
-            assert a in {token for _, token, _ in right}
-            assert b in {token for _, token, _ in left}
 
 
 # Up to 16 requests share a step, which prefills 128 prompt tokens at most: behind another

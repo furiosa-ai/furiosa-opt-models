@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -76,12 +79,69 @@ def test_hierarchical_cache_moves_adjacent_pages_in_one_copy(
     assert offload.runs(device, host, chips) == moved
 
 
+def test_snapshots_replace_only_their_token_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The token pool reads and writes single rows of the engine's blocks, in the order SGLang names
+    their slots, and leaves the other rows of those blocks as they are."""
+    import torch
+
+    import furiosa_opt_models as engine
+    from furiosa_opt_sglang.decoder.cache import Cache, Pages
+
+    heads, width, layers, block = 2, 3, 2, 4
+    entry = block * 2 * heads * width * 2
+
+    class Accelerator:
+        """A device whose memory is the host's."""
+
+        def to_host(self, pairs: Sequence[tuple[Any, Any]]) -> Any:
+            for source, target in pairs:
+                torch.from_dlpack(target)[:] = torch.from_dlpack(source).reshape(target.shape)
+            return SimpleNamespace(wait=lambda: None)
+
+        to_device = to_host
+
+    def storage(_spec: object, _device: object, blocks: int) -> Any:
+        return SimpleNamespace(
+            layers=[engine.Tensor.empty([blocks, entry], "uint8") for _ in range(layers)]
+        )
+
+    monkeypatch.setattr(engine.decoder, "Cache", storage)
+    spec: Any = SimpleNamespace(block_size=block, layers=range(layers))
+    device: Any = Accelerator()
+    cache = Cache(device, Pages(spec, 1, torch.bfloat16, heads, width), 4 * block)
+
+    def rows(slots: Sequence[int], start: int) -> list[list[list[torch.Tensor]]]:
+        """A snapshot whose every value differs from the others'."""
+        shape = (layers, len(slots), 2, heads, width)
+        values = torch.arange(start, start + math.prod(shape)).reshape(shape).to(torch.bfloat16)
+        return [[list(layer.unbind(dim=1))] for layer in values]
+
+    whole = list(range(2 * block))
+    written = rows(whole, 0)
+    cache.load_cpu_copy(written, torch.tensor(whole))
+    # Two slots of the second block, and one of the first, out of order.
+    few = [6, 1, 4]
+    replaced = rows(few, 128)
+    cache.load_cpu_copy(replaced, torch.tensor(few))
+    read = cache.get_cpu_copy(torch.tensor(whole))
+    for [got], [before], [after] in zip(read, written, replaced, strict=True):
+        for part, old, new in zip(got, before, after, strict=True):
+            expected = old.clone()
+            expected[few] = new
+            assert torch.equal(part, expected)
+    empty = torch.empty(0, dtype=torch.int64)
+    assert cache.get_cpu_copy(empty)[0][0][0].shape == (0, heads, width)
+    cache.load_cpu_copy(rows([], 0), empty)
+    with pytest.raises(ValueError, match="snapshot shape or dtype differs"):
+        cache.load_cpu_copy(rows([0, 1], 0), torch.tensor([0]))
+
+
 def test_mamba_state_fits_the_framework_pool() -> None:
     """SGLang's hybrid pool allocates the state layout the plugin's Mamba configuration declares."""
     import torch
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 
-    from furiosa_opt_sglang.decoder.cache import MambaConfig
+    from furiosa_opt_sglang.decoder.cache.recurrent import MambaConfig
 
     config = MambaConfig(hidden_size=8, num_hidden_layers=2)
     pool = HybridReqToTokenPool(

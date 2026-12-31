@@ -1,15 +1,14 @@
 """SGLang's diffusion pipeline over engine-owned components.
 
 - `Pipeline` loads the engine's components and keeps SGLang's request stages.
-- `TextEncoder`, `Transformer`, `VideoVae` and `AudioVae` expose each component's calls
-  through the Torch module interfaces those stages call.
+- Each `Component` exposes one of them through the Torch module interface that those stages call.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import torch
 from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage, PipelineStage
@@ -21,18 +20,13 @@ import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused
 
 from . import bindings
-from .config import PipelineConfig, admit, configure_vaes, normalize_and_validate_options
+from .config import PipelineConfig, admit, configure_vaes, verify
 from .inputs import CHIPS, SAMPLE_RATE, Step
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 
-
-class Admission(PipelineStage):
-    @override
-    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
-        admit(batch)
-        return batch
+Root = TypeVar("Root")
 
 
 class Pipeline(bindings.Pipeline):
@@ -41,7 +35,7 @@ class Pipeline(bindings.Pipeline):
     pipeline_config_cls = PipelineConfig
 
     def __init__(self, model_path: str, server_args: ServerArgs) -> None:
-        normalize_and_validate_options(server_args)
+        verify(server_args)
         self._placement = engine.Placement.visible(range(CHIPS), range(engine.Placement.PE_COUNT))
         super().__init__(model_path, server_args)
 
@@ -74,10 +68,11 @@ class Pipeline(bindings.Pipeline):
         self, server_args: ServerArgs, loaded_modules: dict[str, nn.Module] | None = None
     ) -> dict[str, Any]:
         _ = self._load_config()
-        if (partition := self.release_metadata.partition) != "fl2va":
+        if (partition := self.release_metadata.partition) != bindings.PARTITION:
             raise Refused(
                 "model_path",
-                f"loads only the FL2VA partition; the checkpoint declares {partition!r}",
+                f"loads only the {bindings.PARTITION} partition; the checkpoint declares "
+                + f"{partition!r}",
             )
         processor = configure_vaes(self, server_args)
         config = server_args.pipeline_config
@@ -111,42 +106,96 @@ class Pipeline(bindings.Pipeline):
         return self
 
 
-def upload(values: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
-    return engine.Tensor.from_dlpack(values).to_device(device)
+class Component(nn.Module, Generic[Root]):
+    """A component of the engine's pipeline on `device`, called with host tensors."""
 
-
-def download(values: engine.Tensor[engine.device.Dram], device: engine.Device) -> torch.Tensor:
-    return torch.from_dlpack(values.to_host(device))
-
-
-class TextEncoder(nn.Module):
-    def __init__(
-        self, component: engine.diffusion.Text[engine.device.Dram], device: engine.Device
-    ) -> None:
+    def __init__(self, component: Root, device: engine.Device) -> None:
         super().__init__()
         self.component = component
         self.accelerator = device
 
+    def _upload(self, values: torch.Tensor) -> engine.Tensor[engine.device.Dram]:
+        return engine.Tensor.from_dlpack(values).to_device(self.accelerator)
+
+    def _download(self, values: engine.Tensor[engine.device.Dram]) -> torch.Tensor:
+        return torch.from_dlpack(values.to_host(self.accelerator))
+
+
+class TextEncoder(Component[engine.diffusion.Text[engine.device.Dram]]):
     def encode_ids(self, input_ids: torch.Tensor, **media: object) -> torch.Tensor:
         if media:
             raise Refused("conditions", "encodes text alone, without media inputs")
-        tokens = upload(input_ids.to(torch.int32).flatten(), self.accelerator)
-        return download(self.component.forward(self.accelerator, tokens), self.accelerator)
+        tokens = self._upload(input_ids.to(torch.int32).flatten())
+        return self._download(self.component.forward(self.accelerator, tokens))
 
 
-class Vae(nn.Module):
-    """A decoder of video or audio latents."""
+class Transformer(Component[engine.diffusion.Denoiser[engine.device.Dram]]):
+    # SGLang builds attention metadata for this backend; the engine runs the attention.
+    _resolved_attention_backend: None = None
 
     def __init__(
-        self, component: engine.diffusion.Vae[engine.device.Dram], device: engine.Device
+        self, component: engine.diffusion.Denoiser[engine.device.Dram], device: engine.Device
     ) -> None:
-        super().__init__()
-        self.component = component
-        self.accelerator = device
+        super().__init__(component, device)
+        # The latest request's prompt, and its metadata on the device, which its steps share.
+        self.prompt: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.metadata: engine.diffusion.Metadata[engine.device.Dram] | None = None
+
+    @override
+    def forward(
+        self,
+        *,
+        update_mask: torch.Tensor,
+        block_combined_indices: torch.Tensor,
+        local_embedding_layout: object,
+        **call: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # The engine computes its own layout and AdaLN, and `Step` refuses calls that mask rows.
+        del update_mask, block_combined_indices, local_embedding_layout
+        step = Step.parse(**call)
+        latent = engine.diffusion.Latent.audio_video(
+            self._upload(step.video), self._upload(step.audio)
+        )
+        output = self.component.forward(
+            self.accelerator,
+            engine.diffusion.Step(time=self._upload(step.time), latent=latent),
+            self.conditioning(step),
+        )
+        assert output.audio is not None, "an audio and video step returns both velocities"
+        video = self._download(output.video)
+        return video[step.selected], self._download(output.audio)
+
+    def conditioning(self, step: Step) -> engine.diffusion.Metadata[engine.device.Dram]:
+        """The metadata of the request of `step`, placed on the device at its first step."""
+        prompt = step.condition, step.position
+        if (
+            self.metadata is None
+            or self.prompt is None
+            or not all(map(torch.equal, self.prompt, prompt))
+        ):
+            # The pipeline reserves device memory for one request's metadata.
+            self.prompt = self.metadata = None
+            operands = engine.diffusion.Input(
+                condition=self._upload(step.condition),
+                position=engine.Tensor.from_dlpack(step.position),
+            )
+            self.metadata = self.component.metadata(operands).to_device(self.accelerator)
+            # SGLang owns the condition's storage and may write the next request there.
+            self.prompt = step.condition.clone(), step.position
+        return self.metadata
+
+    def prepare_adaln_plans(self, step_timesteps: list[torch.Tensor]) -> None:
+        """The engine computes AdaLN; this adapter supplies no SGLang cache slots."""
+
+    def _resolve_attention_backend_once(self) -> None:
+        """SGLang resolves the backend before it reads `_resolved_attention_backend`."""
+
+
+class Vae(Component[engine.diffusion.Vae[engine.device.Dram]]):
+    """A decoder of video or audio latents."""
 
     def decode(self, latents: torch.Tensor) -> torch.Tensor:
-        output = self.component.forward(self.accelerator, upload(latents, self.accelerator))
-        return download(output, self.accelerator)
+        return self._download(self.component.forward(self.accelerator, self._upload(latents)))
 
 
 class VideoVae(Vae):
@@ -183,65 +232,8 @@ class AudioVae(Vae):
         self.sample_rate = sample_rate
 
 
-class Transformer(nn.Module):
-    # SGLang builds attention metadata for this backend; the engine runs the attention.
-    _resolved_attention_backend: None = None
-
-    def __init__(
-        self, component: engine.diffusion.Denoiser[engine.device.Dram], device: engine.Device
-    ) -> None:
-        super().__init__()
-        self.component = component
-        self.accelerator = device
-        # The latest request's prompt, and its metadata on the device, which its steps share.
-        self.prompt: tuple[torch.Tensor, torch.Tensor] | None = None
-        self.metadata: engine.diffusion.Metadata[engine.device.Dram] | None = None
-
+class Admission(PipelineStage):
     @override
-    def forward(
-        self,
-        *,
-        update_mask: torch.Tensor,
-        block_combined_indices: torch.Tensor,
-        local_embedding_layout: object,
-        **call: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # The engine computes its own layout and AdaLN, and `Step` refuses calls that mask rows.
-        del update_mask, block_combined_indices, local_embedding_layout
-        step = Step.parse(**call)
-        latent = engine.diffusion.Latent.audio_video(
-            upload(step.video, self.accelerator), upload(step.audio, self.accelerator)
-        )
-        output = self.component.forward(
-            self.accelerator,
-            engine.diffusion.Step(time=upload(step.time, self.accelerator), latent=latent),
-            self.conditioning(step),
-        )
-        assert output.audio is not None, "an audio and video step returns both velocities"
-        video = download(output.video, self.accelerator)
-        return video[step.selected], download(output.audio, self.accelerator)
-
-    def conditioning(self, step: Step) -> engine.diffusion.Metadata[engine.device.Dram]:
-        """The metadata of the request of `step`, placed on the device at its first step."""
-        prompt = step.condition, step.position
-        if (
-            self.metadata is None
-            or self.prompt is None
-            or not all(map(torch.equal, self.prompt, prompt))
-        ):
-            # The pipeline reserves device memory for one request's metadata.
-            self.prompt = self.metadata = None
-            operands = engine.diffusion.Input(
-                condition=upload(step.condition, self.accelerator),
-                position=engine.Tensor.from_dlpack(step.position),
-            )
-            self.metadata = self.component.metadata(operands).to_device(self.accelerator)
-            # SGLang owns the condition's storage and may write the next request there.
-            self.prompt = step.condition.clone(), step.position
-        return self.metadata
-
-    def prepare_adaln_plans(self, step_timesteps: list[torch.Tensor]) -> None:
-        """The engine computes AdaLN; this adapter supplies no SGLang cache slots."""
-
-    def _resolve_attention_backend_once(self) -> None:
-        """SGLang resolves the backend before it reads `_resolved_attention_backend`."""
+    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        admit(batch)
+        return batch

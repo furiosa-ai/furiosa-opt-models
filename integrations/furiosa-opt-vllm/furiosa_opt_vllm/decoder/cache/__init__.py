@@ -1,10 +1,9 @@
 """The caches of a decoder as vLLM pages them: the spec vLLM keeps of each layer, the memory the
-caches may take and the blocks that fit it, the blocks a copy to or from host memory moves at once,
-and the recurrent state layout of a hybrid checkpoint."""
+caches may take and the blocks that fit it, and the recurrent state layout of a hybrid
+checkpoint."""
 
 from __future__ import annotations
 
-from itertools import pairwise
 from typing import TYPE_CHECKING, ClassVar, Final, NoReturn, final
 
 import torch
@@ -33,7 +32,6 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
     from furiosa_opt_vllm.decoder.model import Decoder
-
 
 # The layouts in which each layer's blocks fill one contiguous range, as a layer's view reads them.
 LAYOUTS: Final = tuple(
@@ -96,44 +94,10 @@ def budget(device: engine.Device, utilization: float) -> int:
     return max(0, device.available - headroom)
 
 
-def block_bytes(caches: Sequence[engine.decoder.cache.Spec]) -> int:
-    """Bytes per chip that one block of every cache of `caches` takes together."""
-    return sum(cache.total_entry_bytes for cache in caches)
-
-
 def fit(caches: Sequence[engine.decoder.cache.Spec], memory: int) -> int:
     """Blocks each cache of `caches` may hold when they share `memory` bytes per chip."""
-    return min(memory // block_bytes(caches), *(cache.capacity for cache in caches))
-
-
-def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int, int]]:
-    """`device` blocks beside the `host` rows they move to or from, as `(block, row, length)`
-    runs that each move in one copy: blocks and rows that both step by one. A copy moves each
-    chip's part of its blocks in turn while a row holds every chip's part of one block, so on more
-    than one chip a run is one block."""
-    starts = [
-        i
-        for i in range(len(device))
-        if i == 0 or chips > 1 or (device[i] - device[i - 1], host[i] - host[i - 1]) != (1, 1)
-    ]
-    return [
-        (device[start], host[start], end - start) for start, end in pairwise([*starts, len(device)])
-    ]
-
-
-class Recurrence(BaseModel):
-    """The fields of a hybrid config that size its recurrent state."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-
-    model_type: HybridType
-    hidden_size: int
-    mamba_expand: int
-    mamba_n_groups: int
-    mamba_n_heads: int
-    mamba_d_head: int
-    mamba_d_state: int
-    mamba_d_conv: int
+    size = sum(cache.total_entry_bytes for cache in caches)
+    return min(memory // size, *(cache.capacity for cache in caches))
 
 
 @final
@@ -186,3 +150,18 @@ class Hybrid(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCachin
     @override
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.mamba2_state_copy_func()
+
+
+class Recurrence(BaseModel):
+    """The fields of a hybrid config that size its recurrent state."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+
+    model_type: HybridType
+    hidden_size: int
+    mamba_expand: int
+    mamba_n_groups: int
+    mamba_n_heads: int
+    mamba_d_head: int
+    mamba_d_state: int
+    mamba_d_conv: int

@@ -20,7 +20,7 @@ import furiosa_opt_sglang.diffusion  # noqa: F401
 from furiosa_opt_sglang import Refused
 from furiosa_opt_sglang.diffusion.config import (
     admit,
-    normalize_and_validate_options,
+    verify,
     video_processor,
 )
 
@@ -93,7 +93,7 @@ for path in sys.argv[1:]:
 
 def test_pins_the_served_revision() -> None:
     options = arguments(component_attention_backends="transformer=fa")
-    normalize_and_validate_options(options)
+    verify(options)
     assert options.revision == INVENTORY.revisions[MODEL]
 
 
@@ -136,7 +136,7 @@ def test_pins_the_served_revision() -> None:
 def test_refuses_options(options: dict[str, object], option: str, reason: str) -> None:
     """Startup refuses an option the engine's pipeline would ignore, by name."""
     with pytest.raises(Refused, match=reason) as refused:
-        normalize_and_validate_options(arguments(**options))
+        verify(arguments(**options))
     assert refused.value.option == option
 
 

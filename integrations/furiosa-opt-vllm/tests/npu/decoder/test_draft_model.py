@@ -105,7 +105,7 @@ def test_proposes_greedy_drafts(
 ) -> None:
     """Drafts proposed together are each request's greedy drafts of its known tokens after rejected
     and accepted suffixes, retirement and reset with reassigned blocks, also when its known tokens
-    take more than one call's rows."""
+    take more than one launch's rows."""
     spec = target.model.spec
     assert spec.architecture == "Qwen3ForCausalLM"
     (cache,) = spec.cache

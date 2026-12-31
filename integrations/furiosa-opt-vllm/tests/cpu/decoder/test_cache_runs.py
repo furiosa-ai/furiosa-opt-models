@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from furiosa_opt_vllm.decoder.cache import runs
+from furiosa_opt_vllm.decoder.cache.offload import Host
 
 
 @pytest.mark.parametrize(
@@ -22,4 +22,4 @@ def test_moves_adjacent_blocks_in_one_copy(
     blocks: list[int], rows: list[int], chips: int, moved: list[tuple[int, int, int]]
 ) -> None:
     """Adjacent blocks coalesce on one chip and stay single-block on multi-chip caches."""
-    assert runs(blocks, rows, chips) == moved
+    assert Host.runs(blocks, rows, chips) == moved

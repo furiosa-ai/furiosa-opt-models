@@ -24,25 +24,53 @@ if TYPE_CHECKING:
     import furiosa_opt_models as engine
 
 
-class Options(TypedDict, total=False):
-    """Keyword options of a decoder root."""
+def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) -> None:
+    """Refuse under `option` the checkpoint of `model_config` if the engine cannot construct its
+    decoder with `loads`, or would load as BF16 what SGLang found quantized. The config alone
+    decides, so a refused checkpoint downloads no weight."""
+    from furiosa_opt_sglang.checkpoint import Source
 
-    chips: int
-    kv_cache: str | None
-    architecture: str
-    batch_invariant: bool
+    with refusing(option):
+        _ = root(model_config)(Source.of(model_config).config(), **loads)
+    method = model_config.quantization
+    if method is not None and getattr(model_config.hf_config, "quantization_config", None) is None:
+        raise Refused(
+            option, f"reads a quantization only from config.json, which declares no {method}"
+        )
 
 
-def root(
-    model_config: ModelConfig,
-) -> type[engine.CausalLM] | type[engine.Decoder] | type[engine.Classifier]:
-    """The engine root of `model_config`'s checkpoint: scores for a sequence classifier, greedy
-    tokens to generate with, or the hidden rows SGLang pools."""
-    import furiosa_opt_models as engine
+def verify_draft(server_args: ServerArgs, tensor: int) -> None:
+    """Refuse a draft the engine does not load on `tensor` chips, or a quantization of it other than
+    its checkpoint's own."""
+    from sglang.srt.configs.model_config import ModelConfig
 
-    if sequence_classifier(model_config):
-        return engine.Classifier
-    return engine.CausalLM if model_config.is_generation else engine.Decoder
+    # Without the operator's method, which SGLang would keep over the checkpoint's own.
+    draft = ModelConfig(
+        server_args.speculative_draft_model_path,
+        trust_remote_code=server_args.trust_remote_code,
+        revision=server_args.speculative_draft_model_revision,
+        is_draft_model=True,
+    )
+    stored: str = draft.quantization or "BF16"
+    # SGLang resolves `unquant` to none, and `modelopt` to a method of that family.
+    method = server_args.speculative_draft_model_quantization
+    if method not in (None, stored, stored.partition("_")[0]):
+        raise Refused(
+            "speculative_draft_model_quantization",
+            f"{method} is not the draft checkpoint's own quantization, {stored}; "
+            "the engine quantizes no draft at load, so omit it or pass unquant",
+        )
+    verify_checkpoint(draft, {"chips": tensor}, "speculative_draft_model_path")
+
+
+def verify_prefixes(server_args: ServerArgs, model_config: ModelConfig) -> None:
+    """Refuse sharing cached prefixes over a checkpoint under which each request keeps its own
+    cache."""
+    declared: dict[str, str] = getattr(model_config.hf_config, "quantization_config", None) or {}
+    if declared.get("format") == PER_TOKEN and not server_args.disable_radix_cache:
+        raise Refused(
+            "disable_radix_cache", f"requires --disable-radix-cache for a {PER_TOKEN} checkpoint"
+        )
 
 
 def options(
@@ -102,50 +130,22 @@ def options(
     return loads
 
 
-def verify_prefixes(server_args: ServerArgs, model_config: ModelConfig) -> None:
-    """Refuse sharing cached prefixes over a checkpoint under which each request keeps its own
-    cache."""
-    declared: dict[str, str] = getattr(model_config.hf_config, "quantization_config", None) or {}
-    if declared.get("format") == PER_TOKEN and not server_args.disable_radix_cache:
-        raise Refused(
-            "disable_radix_cache", f"requires --disable-radix-cache for a {PER_TOKEN} checkpoint"
-        )
+def root(
+    model_config: ModelConfig,
+) -> type[engine.CausalLM] | type[engine.Decoder] | type[engine.Classifier]:
+    """The engine root of `model_config`'s checkpoint: scores for a sequence classifier, greedy
+    tokens to generate with, or the hidden rows SGLang pools."""
+    import furiosa_opt_models as engine
+
+    if sequence_classifier(model_config):
+        return engine.Classifier
+    return engine.CausalLM if model_config.is_generation else engine.Decoder
 
 
-def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) -> None:
-    """Refuse under `option` the checkpoint of `model_config` if the engine cannot construct its
-    decoder with `loads`, or would load as BF16 what SGLang found quantized. The config alone
-    decides, so a refused checkpoint downloads no weight."""
-    from furiosa_opt_sglang.checkpoint import Source
+class Options(TypedDict, total=False):
+    """Keyword options of a decoder root."""
 
-    with refusing(option):
-        _ = root(model_config)(Source.of(model_config).stored(), **loads)
-    method = model_config.quantization
-    if method is not None and getattr(model_config.hf_config, "quantization_config", None) is None:
-        raise Refused(
-            option, f"reads a quantization only from config.json, which declares no {method}"
-        )
-
-
-def verify_draft(server_args: ServerArgs, tensor: int) -> None:
-    """Refuse a draft the engine does not load on `tensor` chips, or a quantization of it other than
-    its checkpoint's own."""
-    from sglang.srt.configs.model_config import ModelConfig
-
-    # Without the operator's method, which SGLang would keep over the checkpoint's own.
-    draft = ModelConfig(
-        server_args.speculative_draft_model_path,
-        trust_remote_code=server_args.trust_remote_code,
-        revision=server_args.speculative_draft_model_revision,
-        is_draft_model=True,
-    )
-    stored: str = draft.quantization or "BF16"
-    # SGLang resolves `unquant` to none, and `modelopt` to a method of that family.
-    method = server_args.speculative_draft_model_quantization
-    if method not in (None, stored, stored.partition("_")[0]):
-        raise Refused(
-            "speculative_draft_model_quantization",
-            f"{method} is not the draft checkpoint's own quantization, {stored}; "
-            "the engine quantizes no draft at load, so omit it or pass unquant",
-        )
-    verify_checkpoint(draft, {"chips": tensor}, "speculative_draft_model_path")
+    chips: int
+    kv_cache: str | None
+    architecture: str
+    batch_invariant: bool

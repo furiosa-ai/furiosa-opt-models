@@ -2,22 +2,36 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Self, final
 
+from typing_extensions import override
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import bindings
+from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.config import Contract, refuse
 
 if TYPE_CHECKING:
+    from pydantic import JsonValue
     from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-REVISION: Final = "42ed227ee7df40d41602854ae760620d6eb651fe"
+
+def verify(config: OmniDiffusionConfig) -> None:
+    """Pin the served revision in `config`, and refuse the options a pipeline would ignore."""
+    refuse(SERVED, config)
+    config.revision = bindings.REVISION
+
 
 SERVED: Final[tuple[Contract[OmniDiffusionConfig], ...]] = (
-    Contract("revision", lambda c: c.revision in (None, REVISION), f"requires revision={REVISION}"),
+    Contract(
+        "revision",
+        lambda c: c.revision in (None, bindings.REVISION),
+        f"requires revision={bindings.REVISION}",
+    ),
     Contract(
         "parallel_config",
         lambda c: c.parallel_config.world_size == 1,
@@ -46,45 +60,60 @@ SERVED: Final[tuple[Contract[OmniDiffusionConfig], ...]] = (
 )
 
 
-def verify(config: OmniDiffusionConfig) -> None:
-    """Pin the served revision in `config`, and refuse the options a pipeline would ignore."""
-    refuse(SERVED, config)
-    config.revision = REVISION
+@final
+@dataclass(slots=True)
+class Pipeline(Source):
+    """A pipeline's checkpoint: the configs and weights of its components, each in a folder. A
+    repository may hold one pipeline for each group of tasks, of which `task` selects one."""
 
+    # vLLM-Omni's class of the pipeline.
+    name: str | None = None
+    task: str | None = None
 
-def directory(od_config: OmniDiffusionConfig) -> Path:
-    if od_config.model is None:
-        raise ValueError("a pipeline checkpoint is required")
-    path = Path(od_config.model)
-    if not path.is_dir():
-        path = Path(
-            download_weights_from_hf_specific(
-                od_config.model,
+    @classmethod
+    def served(cls, config: OmniDiffusionConfig) -> Self:
+        """The checkpoint of the pipeline `config` names."""
+        if config.model is None:
+            raise ValueError("a pipeline checkpoint is required")
+        return cls(
+            config.model, config.revision, {}, name=config.model_class_name, task=config.task_type
+        )
+
+    def directory(self) -> Path:
+        """The folder of the pipeline's components, downloading their configs until `open` pins
+        it."""
+        if self.pinned is not None:
+            return self.pinned[0]
+        root = Path(self.model)
+        if not root.is_dir():
+            root = Path(
+                download_weights_from_hf_specific(
+                    self.model,
+                    None,
+                    ["*.json"],
+                    self.revision,
+                    ignore_patterns=["*.safetensors.index.json"],
+                    require_all=True,
+                )
+            )
+            # The weights follow from the commit of these configs, wherever a branch moves.
+            self.revision = root.name
+        return bindings.partition(root, self.task) if self.name == bindings.PIPELINE else root
+
+    @override
+    def _configs(self) -> dict[str, JsonValue]:
+        return engine.checkpoint.configs(self.directory())
+
+    @override
+    def _fetch(self) -> tuple[Path, dict[str, JsonValue]]:
+        directory = self.directory()
+        if not Path(self.model).is_dir():
+            whole = directory.name == self.revision
+            _ = download_weights_from_hf_specific(
+                self.model,
                 None,
-                ["*.json"],
-                od_config.revision,
-                ignore_patterns=["*.safetensors.index.json"],
+                ["**" if whole else f"{directory.name}/**"],
+                self.revision,
                 require_all=True,
             )
-        )
-    if od_config.model_class_name != bindings.PIPELINE:
-        return path
-    partitions = {"fl2va": "FL2VA", "ref2va": "Ref2VA"}
-    selected = bindings.partition(str(path), od_config.task_type)
-    root = path.parent if path.name in partitions.values() else path
-    return root / partitions[selected]
-
-
-def fetch(od_config: OmniDiffusionConfig, path: Path) -> None:
-    assert od_config.model is not None
-    if Path(od_config.model).is_dir():
-        return
-    snapshot = next(parent for parent in (path, *path.parents) if parent.parent.name == "snapshots")
-    relative = path.relative_to(snapshot)
-    _ = download_weights_from_hf_specific(
-        od_config.model,
-        None,
-        [f"{relative}/**" if relative.parts else "**"],
-        snapshot.name,
-        require_all=True,
-    )
+        return directory.resolve(), engine.checkpoint.configs(directory)

@@ -1,3 +1,4 @@
+from importlib.metadata import EntryPoint, EntryPoints
 from pathlib import Path
 from typing import Final, Literal, TypedDict, get_args
 
@@ -23,6 +24,7 @@ from vllm.inputs import EngineInput, embeds_input, tokens_input
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.models import ModelRegistry
 from vllm.sampling_params import SamplingParams
+from vllm.v1.sample.logits_processor import LOGITSPROCS_GROUP
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
 import furiosa_opt_models as engine
@@ -258,8 +260,9 @@ def test_refuses_families(config: PretrainedConfig, tmp_path: Path) -> None:
 
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize("runner", ["0", "1"], ids=["v1", "v2"])
-def test_admits_processors(served: Path, monkeypatch: pytest.MonkeyPatch, runner: str) -> None:
-    """Custom processors are accepted under V1 and explicitly refused under V2."""
+@pytest.mark.feature(name="Custom logits processors", when="unsupported")
+def test_refuses_processors(served: Path, monkeypatch: pytest.MonkeyPatch, runner: str) -> None:
+    """A processor reads scores a decoder call does not return, under either model runner."""
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", runner)
     arguments = EngineArgs(
         model=str(served),
@@ -267,12 +270,32 @@ def test_admits_processors(served: Path, monkeypatch: pytest.MonkeyPatch, runner
         skip_tokenizer_init=True,
         logits_processors=[MinPLogitsProcessor],
     )
-    if runner == "1":
-        assert refusal(arguments) == "logits_processors"
-    else:
-        config = arguments.create_engine_config()
-        assert not config.use_v2_model_runner
-        assert config.model_config.logits_processors == [MinPLogitsProcessor]
+    assert refusal(arguments) == "logits_processors"
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.feature(name="Custom logits processors", when="unsupported")
+def test_refuses_installed_processors(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """vLLM applies a processor an installed package registers to every request, so startup refuses
+    it as one the command line names."""
+    registered = EntryPoint("custom", "package:Processor", LOGITSPROCS_GROUP)
+
+    def installed(*, group: str) -> EntryPoints:
+        return EntryPoints([registered]).select(group=group)
+
+    monkeypatch.setattr("furiosa_opt_vllm.config.entry_points", installed)
+    arguments = EngineArgs(model=str(served), dtype="bfloat16", skip_tokenizer_init=True)
+    assert refusal(arguments) == "logits_processors"
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.feature(name="Watermarking", when="unsupported")
+def test_refuses_a_watermark(served: Path) -> None:
+    """A watermark draws from scores a decoder call does not return."""
+    arguments = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True, watermark_config={"key": 7}
+    )
+    assert refusal(arguments) == "watermark_config"
 
 
 @pytest.mark.usefixtures("platform_env")

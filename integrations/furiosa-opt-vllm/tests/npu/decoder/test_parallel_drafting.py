@@ -74,12 +74,12 @@ def reference() -> CausalReference:
     ).eval()
 
 
-# The long prompt's known tokens are three rows past a Qwen3-0.6B call, so the first step takes two
-# calls whatever the count, and its masks follow the known tokens in the second.
+# The long prompt's known tokens are three rows past a Qwen3-0.6B launch, so the first step's call
+# takes two whatever the count, and its masks follow the known tokens in the second.
 @pytest.mark.parametrize(
     ("count", "disjoint"),
     [(4, False), (18, False), (4, True)],
-    ids=["one-call", "two-calls", "separate-draft-chip"],
+    ids=["short", "long", "separate-draft-chip"],
 )
 def test_proposes_parallel_drafts(
     config: VllmConfig, reference: CausalReference, count: int, disjoint: bool
@@ -87,7 +87,7 @@ def test_proposes_parallel_drafts(
     """Each request's drafts are the draft model's greedy tokens at its last known position and
     at `count - 1` mask tokens after it, as one Transformers forward of them all computes them:
     proposed together, after accepted and rejected drafts whose positions the next step writes
-    again, and for known tokens that take more than one call's rows. The disjoint case runs the
+    again, and for known tokens that take more than one launch's rows. The disjoint case runs the
     target on rank 0's chip and the draft on rank 1's chip."""
     if disjoint and len(Device.installed()) < 2:
         pytest.skip("separate draft placement needs two installed NPU chips")
@@ -283,8 +283,8 @@ def baseline() -> list[list[int]]:
             ]
 
 
-# A batch-invariant Qwen3-0.6B call takes 16 rows: four drafts' masks fit one, eighteen take two.
-@pytest.fixture(scope="module", params=[4, 18], ids=["one-call", "two-calls"])
+# A batch-invariant Qwen3-0.6B launch takes 16 rows: four drafts' masks fit one, eighteen take two.
+@pytest.fixture(scope="module", params=[4, 18], ids=["one-launch", "two-launches"])
 def llm(request: pytest.FixtureRequest, _baseline: list[list[int]]) -> Generator[LLM]:
     """The same engine as the baseline's, drafting in parallel."""
     with pytest.MonkeyPatch.context() as patch:

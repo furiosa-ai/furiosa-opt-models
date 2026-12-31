@@ -1,14 +1,15 @@
 import json
 from fnmatch import fnmatchcase
+from importlib import import_module
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, rmtree
 
 import pytest
 from tests.integrations.inventory import INVENTORY
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.diffusion.config import directory, fetch
+from furiosa_opt_vllm.diffusion.config import Pipeline
 from furiosa_opt_vllm.diffusion.runner import build
 
 REVISION = INVENTORY.revisions["MiniMaxAI/MiniMax-H3"]
@@ -210,7 +211,7 @@ def test_selects_the_partition_of_a_local_snapshot(
     config = OmniDiffusionConfig(
         model=str(snapshot / selected), model_class_name="MiniMaxH3Pipeline", task_type="t2va"
     )
-    assert directory(config) == snapshot / "FL2VA"
+    assert Pipeline.served(config).directory() == snapshot / "FL2VA"
 
 
 @pytest.mark.parametrize("revision", [None, "main", "release", "a" * 40])
@@ -223,12 +224,76 @@ def test_downloads_weights_from_the_preflight_snapshot(
         revision=revision,
         enforce_eager=True,
     )
-    path = directory(config)
-    fetch(config, path)
+    source = Pipeline.served(config)
+    assert source.config().configs == source.open().configs
     first, second = moving_checkpoint
     assert (first / "FL2VA/fetched").read_text() == first.name
     assert not (second / "FL2VA/fetched").exists()
     assert config.model == "test-org/checkpoint" and config.revision == revision
+
+
+def test_reopens_a_removed_pipeline_with_its_own_error(
+    moving_checkpoint: tuple[Path, Path],
+) -> None:
+    """A local pipeline unmounted since its first open is a missing file, not a repository."""
+    snapshot, _ = moving_checkpoint
+    source = Pipeline.served(
+        OmniDiffusionConfig(model=str(snapshot), model_class_name="MiniMaxH3Pipeline")
+    )
+    _ = source.open()
+    rmtree(snapshot)
+    with pytest.raises(OSError, match="No such file"):
+        _ = source.open()
+
+
+CHECKPOINT_CODE = """
+from pathlib import Path
+
+from safetensors.torch import load_file
+from torch import nn
+
+
+class Pretrained(nn.Linear):
+    devices = []
+
+    @classmethod
+    def from_pretrained(cls, path):
+        built = cls(3, 2)
+        built.load_state_dict(load_file(Path(path) / "model.safetensors"), assign=True)
+        cls.devices.append(built.weight.device.type)
+        return built
+
+
+class Vae(Pretrained):
+    pass
+"""
+
+
+def test_builds_checkpoint_code_without_its_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A component that checkpoint code loads is built from the shapes of its stored tensors; past
+    the build, the class loads their values as before."""
+    import torch
+    from safetensors.torch import save_file
+
+    from furiosa_opt_vllm.diffusion import runner
+
+    folder = tmp_path / "video_vae"
+    folder.mkdir()
+    _ = (folder / "config.json").write_text(json.dumps({"auto_map": {"AutoModel": "code.Vae"}}))
+    save_file({"weight": torch.ones(2, 3), "bias": torch.ones(2)}, folder / "model.safetensors")
+    _ = (tmp_path / "checkpoint_code.py").write_text(CHECKPOINT_CODE)
+    monkeypatch.syspath_prepend(tmp_path)
+    vae = import_module("checkpoint_code").Vae
+    monkeypatch.setattr(runner, "get_class_from_dynamic_module", lambda *_: vae)
+    monkeypatch.setattr(runner, "initialize_model", lambda _: vae.from_pretrained(str(folder)))
+    config = OmniDiffusionConfig(model="test-org/checkpoint", trust_remote_code=True)
+    built = runner.construct(config, tmp_path, ["video_vae"])
+    assert isinstance(built, vae) and not [*built.parameters()]
+    assert torch.equal(vae.from_pretrained(str(folder)).weight, torch.ones(2, 3))
+    assert vae.devices == ["meta", "cpu"]
+    assert "from_pretrained" not in vars(vae), "the inherited loader is inherited again"
 
 
 def test_text_encoder_refuses_media() -> None:

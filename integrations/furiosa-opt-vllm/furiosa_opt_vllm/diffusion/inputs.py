@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Final, NotRequired, Self, TypedDict
 
 import torch
 
+import furiosa_opt_models as engine
+
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.abstract import VideoTokenLayout
 
@@ -17,16 +19,6 @@ FRAMES: Final = 124
 GRID: Final = (37, 24, 42)
 VIDEO: Final = 0
 AUDIO: Final = 2
-
-
-class Rows(TypedDict):
-    position_ids: torch.Tensor
-
-
-class Packed(TypedDict):
-    cu_seqlens_q: torch.Tensor
-    max_seqlen_q: int
-    num_requests: NotRequired[int]
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -172,3 +164,23 @@ class Step:
             video_mask=video_mask | skip_mask_out_condition,
             audio_mask=audio_mask | skip_mask_out_condition,
         )
+
+    def to_engine(self, device: engine.Device) -> engine.diffusion.Step:
+        """The time and latents of this step on `device`, as the engine's denoiser takes them."""
+        time, video, audio = (
+            engine.Tensor.from_dlpack(values).to_device(device)
+            for values in (self.time, self.video, self.audio)
+        )
+        return engine.diffusion.Step(
+            time=time, latent=engine.diffusion.Latent.audio_video(video, audio)
+        )
+
+
+class Rows(TypedDict):
+    position_ids: torch.Tensor
+
+
+class Packed(TypedDict):
+    cu_seqlens_q: torch.Tensor
+    max_seqlen_q: int
+    num_requests: NotRequired[int]

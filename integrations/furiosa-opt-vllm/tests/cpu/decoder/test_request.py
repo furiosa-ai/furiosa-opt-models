@@ -8,7 +8,6 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-from furiosa_opt_vllm.decoder.causal import draw
 from furiosa_opt_vllm.decoder.inputs import State
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
@@ -191,8 +190,8 @@ def test_continues_stream(state: State) -> None:
         """Each scheduled request's token, drawn from even scores, so that it is the random
         stream's alone."""
         _ = state.update(step)
-        even = {req_id: [torch.zeros(32)] for req_id in step.num_scheduled_tokens}
-        drawn, _, _ = draw(Sampling(Sampler()), state, even, step, None)
+        even = {req_id: torch.zeros(32) for req_id in step.num_scheduled_tokens}
+        drawn, _, _ = Sampling(Sampler()).draw(even, state)
         return {req_id: tokens[0] for req_id, tokens in drawn.items()}
 
     first = sampled(resent({"a": ([1, 2], []), "b": ([1, 2], [])}, params))
@@ -244,12 +243,12 @@ def test_restores_draw(state: State, resend: bool) -> None:
     params = SamplingParams(temperature=1, seed=7)
     step = resent({"a": ([1, 2], [])}, params)
     _ = state.update(step)
-    first, _, _ = draw(Sampling(Sampler()), state, {"a": [torch.zeros(32)]}, step, None)
+    first, _, _ = Sampling(Sampler()).draw({"a": torch.zeros(32)}, state)
     _ = state.report(first)
     step = resent({"a": ([1, 2], [])}, params) if resend else schedule(state, {}, {"a": 0}, {})
 
     _ = state.update(step)
-    resumed, _, _ = draw(Sampling(Sampler()), state, {"a": [torch.zeros(32)]}, step, None)
+    resumed, _, _ = Sampling(Sampler()).draw({"a": torch.zeros(32)}, state)
 
     assert resumed == first
 
@@ -261,14 +260,14 @@ def test_restores_pending(state: State) -> None:
     _ = state.update(step)
     expected = []
     for _ in range(3):
-        drawn, _, _ = draw(Sampling(Sampler()), state, {"a": [torch.zeros(32)]}, step, None)
+        drawn, _, _ = Sampling(Sampler()).draw({"a": torch.zeros(32)}, state)
         state.report(drawn)
         expected.extend(drawn["a"])
 
     _ = state.update(resent({"a": ([1, 2], expected[:1])}, params))
     resumed = []
     for _ in range(2):
-        drawn, _, _ = draw(Sampling(Sampler()), state, {"a": [torch.zeros(32)]}, step, None)
+        drawn, _, _ = Sampling(Sampler()).draw({"a": torch.zeros(32)}, state)
         state.report(drawn)
         resumed.extend(drawn["a"])
     assert resumed == expected[1:]

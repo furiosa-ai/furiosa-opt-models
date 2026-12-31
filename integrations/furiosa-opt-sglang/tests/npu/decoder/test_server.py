@@ -23,25 +23,6 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     serve_each(metafunc, {"test_greedy_matches": TEXT_ALL})
 
 
-@pytest.mark.parametrize(
-    "server",
-    [DEFAULT | {"flags": ["--dp-size", "2", "--load-balance-method", "round_robin"]}],
-    indirect=True,
-    ids=["dp2"],
-)
-@pytest.mark.feature(name="Data parallelism")
-def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
-    """Two data-parallel replicas, each on its own chip and taking requests in turn, answer one
-    prompt with the same greedy tokens."""
-    params = {"temperature": 0, "max_new_tokens": 8, "ignore_eos": True}
-    answers = []
-    for _ in range(2):
-        body = {"text": "The capital of France is", "sampling_params": params}
-        with server("/generate", body) as response:
-            answers.append(json.load(response)["output_ids"])
-    assert answers[0] == answers[1]
-
-
 GREEDY = "serves only greedy decoding, without logprobs or logit changes"
 
 

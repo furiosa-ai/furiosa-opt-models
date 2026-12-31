@@ -60,9 +60,12 @@ class Decoder:
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention cache")
 
-    def reopen(self) -> Root[engine.host.Storage]:
-        """This decoder's root on its checkpoint's files as they are now."""
-        return type(self.model)(self.source.open(), **self.options)
+    @property
+    def active(self) -> Root[engine.device.Dram]:
+        """The root on the device, which a decoder without weights there refuses."""
+        if self.placed is None:
+            raise RuntimeError(RELEASED)
+        return self.placed
 
     def sleep(self) -> Decoder:
         """This decoder without weights on the device; those host memory keeps stay."""
@@ -82,12 +85,16 @@ class Decoder:
         staged = None if self.staged is None else source.to_host()
         return replace(self, staged=staged, placed=(staged or source).to_device(self.device))
 
-    @property
-    def active(self) -> Root[engine.device.Dram]:
-        """The root on the device, which a decoder without weights there refuses."""
-        if self.placed is None:
-            raise RuntimeError(RELEASED)
-        return self.placed
+    def reopen(self) -> Root[engine.host.Storage]:
+        """This decoder's root on its checkpoint's files as they are now."""
+        return type(self.model)(self.source.open(), **self.options)
+
+    def blocks(self, memory: int, *others: Decoder) -> int:
+        """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number
+        their blocks alike, within the I32 byte offsets a layer addresses its blocks by."""
+        specs = [decoder.cache for decoder in (self, *others)]
+        fits = memory // sum(spec.total_entry_bytes for spec in specs)
+        return min(fits, *(spec.capacity for spec in specs))
 
     @property
     def rows(self) -> int:
@@ -98,10 +105,3 @@ class Decoder:
     def num_labels(self) -> int | None:
         """The labels a sequence classifier scores each kept row on, or None for another root."""
         return self.model.spec.num_labels
-
-    def blocks(self, memory: int, *others: Decoder) -> int:
-        """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number
-        their blocks alike, within the I32 byte offsets a layer addresses its blocks by."""
-        specs = [decoder.cache for decoder in (self, *others)]
-        fits = memory // sum(spec.total_entry_bytes for spec in specs)
-        return min(fits, *(spec.capacity for spec in specs))

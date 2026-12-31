@@ -93,7 +93,7 @@ def test_refuses_an_unquantizable_checkpoint_before_its_download(
     def fetch(source: Source) -> Source:
         raise AssertionError(f"{source.model} downloaded for a refused quantization")
 
-    monkeypatch.setattr(Source, "fetch", fetch)
+    monkeypatch.setattr(Source, "open", fetch)
     arguments = EngineArgs(
         model="Qwen/Qwen3-8B",
         revision=INVENTORY.revisions["Qwen/Qwen3-8B"],

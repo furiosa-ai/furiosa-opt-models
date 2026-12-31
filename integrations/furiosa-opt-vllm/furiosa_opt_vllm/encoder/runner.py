@@ -12,8 +12,8 @@ encoder cache connector, which another instance's language model reads.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, NoReturn, final
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, NoReturn, cast, final
 
 import torch
 from vllm.platforms import current_platform
@@ -23,8 +23,7 @@ from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.checkpoint import Source
-from furiosa_opt_vllm.encoder.config import stored
-from furiosa_opt_vllm.encoder.inputs import check, prepare_audio, prepare_vision
+from furiosa_opt_vllm.encoder.config import encoders
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -51,16 +50,18 @@ class Encoder:
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         if load_dummy_weights:
             raise ValueError("the engine loads only checkpoint weights")
-        model = self.vllm_config.model_config
-        check(model.architectures)
-        source = Source.of(model, self.vllm_config.load_config.download_dir)
-        vision, audio = stored(source.open())
+        config = self.vllm_config
+        source = Source.of(config.model_config, config.load_config.download_dir)
+        vision, audio = encoders(source.open())
         # Rank 0's chip holds the encoder.
         chips = [current_platform.device_id_to_physical_device_id(0)]
         device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
-        self.vision = vision.to_device(device) if vision is not None else None
-        self.audio = audio.to_device(device) if audio is not None else None
-        self.device = device
+        # Together, so that a failed load keeps no encoder on the device.
+        self.vision, self.audio, self.device = (
+            None if vision is None else vision.to_device(device),
+            None if audio is None else audio.to_device(device),
+            device,
+        )
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return {}
@@ -103,7 +104,7 @@ class Encoder:
             for items, embed in ((vision, self.embed_vision), (audio, self.embed_audio)):
                 if not items:
                     continue
-                host_rows = download(embed(items, self.device), items, self.device)
+                host_rows = self.download(embed(items, self.device), items, self.device)
                 # vLLM's helper requires torch tensors, so run it after the required host transfer.
                 sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(items))
                 # The upstream check above establishes one 2D output per feature.
@@ -117,38 +118,66 @@ class Encoder:
     def embed_vision(
         self, features: Sequence[MultiModalFeatureSpec], device: engine.Device
     ) -> list[engine.Tensor[engine.device.Dram]]:
+        """Embed the patches of each image and video that are no padding, by their positions."""
         if self.vision is None:
             raise NotImplementedError("the loaded encoder has no vision capability")
-        images = [prepare_vision(feature, device) for feature in features]
+        images: list[engine.encoder.Image] = []
+        for feature in features:
+            data = self.fields(feature)
+            if feature.modality == "video":
+                patches = data["pixel_values_videos"].flatten(0, -2)
+                positions = data["pixel_position_ids_videos"].flatten(0, -2)
+            else:
+                patches, positions = data["pixel_values"], data["pixel_position_ids"]
+            # The processor positions a padding row at -1.
+            valid = ~(positions == -1).all(dim=-1)
+            rows = engine.Tensor.from_dlpack(patches[valid].to(torch.bfloat16).detach())
+            images.append(engine.encoder.Image(rows.to_device(device), positions[valid].tolist()))
         metadata = self.vision.metadata(images).to_device(device)
         return self.vision.forward(device, images, metadata)
 
     def embed_audio(
         self, features: Sequence[MultiModalFeatureSpec], device: engine.Device
     ) -> list[engine.Tensor[engine.device.Dram]]:
+        """Embed the frames of each clip that its mask marks valid."""
         if self.audio is None:
             raise NotImplementedError("the loaded encoder has no audio capability")
-        clips = [prepare_audio(feature, device) for feature in features]
+        clips: list[engine.encoder.Clip] = []
+        for feature in features:
+            data = self.fields(feature)
+            frames = data["input_features_padded"][data["input_features_mask"].to(torch.bool)]
+            rows = engine.Tensor.from_dlpack(frames.to(torch.bfloat16).detach())
+            clips.append(engine.encoder.Clip(rows.to_device(device)))
         return self.audio.forward(device, clips)
+
+    @staticmethod
+    def fields(feature: MultiModalFeatureSpec) -> Mapping[str, torch.Tensor]:
+        """The processor's fields of `feature`, which vLLM types as nested tensors."""
+        assert feature.data is not None, "the step schedules no feature without data"
+        return cast("Mapping[str, torch.Tensor]", feature.data.get_data())
+
+    @staticmethod
+    def download(
+        items: Sequence[engine.Tensor[engine.device.Dram]],
+        features: Sequence[MultiModalFeatureSpec],
+        device: engine.Device,
+    ) -> list[torch.Tensor]:
+        """Expose each feature's BF16 rows on the host without widening through NumPy, overlapping
+        the transfers of several items."""
+        # vLLM's helper checks item count and rank; it does not compare rows with each
+        # PlaceholderRange.
+        for feature, rows in zip(features, items, strict=True):
+            count, positions = rows.shape[0], feature.mm_position.get_num_embeds()
+            if count != positions:
+                raise ValueError(
+                    f"{feature.modality} has {count} rows for {positions} placeholders"
+                )
+        hosts = [engine.Tensor.empty(rows.shape, "bfloat16") for rows in items]
+        transfers = [rows.to_host(device, host) for rows, host in zip(items, hosts, strict=True)]
+        for transfer in transfers:
+            transfer.wait()
+        # PyTorch shares each host tensor's memory while the encoder cache connector consumes it.
+        return [torch.from_dlpack(host) for host in hosts]
 
     def sample_tokens(self, _grammar: GrammarOutput | None) -> NoReturn:
         raise RuntimeError("an encoder-only step samples nothing")
-
-
-def download(
-    items: Sequence[engine.Tensor[engine.device.Dram]],
-    features: Sequence[MultiModalFeatureSpec],
-    device: engine.Device,
-) -> list[torch.Tensor]:
-    """Expose each feature's BF16 rows on the host without widening through NumPy, overlapping the
-    transfers of several items."""
-    # vLLM's helper checks item count and rank; it does not compare rows with each PlaceholderRange.
-    for feature, rows in zip(features, items, strict=True):
-        if (count := rows.shape[0]) != (positions := feature.mm_position.get_num_embeds()):
-            raise ValueError(f"{feature.modality} has {count} rows for {positions} placeholders")
-    hosts = [engine.Tensor.empty(rows.shape, "bfloat16") for rows in items]
-    transfers = [rows.to_host(device, host) for rows, host in zip(items, hosts, strict=True)]
-    for transfer in transfers:
-        transfer.wait()
-    # PyTorch shares each host tensor's memory while the encoder cache connector consumes it.
-    return [torch.from_dlpack(host) for host in hosts]

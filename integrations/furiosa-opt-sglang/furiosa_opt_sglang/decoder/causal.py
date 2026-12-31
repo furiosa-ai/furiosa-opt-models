@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, final
 
-from furiosa_opt_sglang.decoder.inputs import Inputs, Sampled, Token, forward
+from furiosa_opt_sglang.decoder.inputs import Inputs, Sampled, Token
 from furiosa_opt_sglang.decoder.runner import Runner
 
 if TYPE_CHECKING:
@@ -17,7 +17,7 @@ class Causal(Runner):
     """Generates with a causal language model, whose calls select each row's token on the device."""
 
     def issue(self, batch: ScheduleBatch) -> Sampled:
-        """Submit the step's engine calls and return its result without waiting for them."""
+        """Submit the step's engine call and return its result without waiting for it."""
         sampling = batch.sampling_info
         # SGLang fills the step's grammars as it builds a ForwardBatch, which the engine call skips.
         sampling.grammars = (
@@ -39,11 +39,10 @@ class Causal(Runner):
             for i, request in enumerate(batch.reqs)
             if (decode or request in running) and (token := self.selected.get(slots[i])) is not None
         }
-        steps = forward(self, batch, Inputs.scheduled(batch), every=False, feed=feed)
-        calls = tuple((kept, tokens) for kept, tokens in steps if kept)
-        for kept, tokens in calls:
-            self.selected.update((slots[i], Token(tokens, row)) for row, (i, _) in enumerate(kept))
-        return Sampled(calls, len(slots), self.model.decoder.device)
+        output = Inputs.scheduled(batch).forward(self, batch, every=False, feed=feed)
+        if output is not None:
+            self.selected.update((slot, Token(output, row)) for row, slot in enumerate(slots))
+        return Sampled(output, len(slots), self.model.decoder.device)
 
 
 def greedy(sampling: SamplingBatchInfo) -> bool:

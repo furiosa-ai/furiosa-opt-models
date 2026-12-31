@@ -15,7 +15,7 @@ from furiosa_opt_sglang import Refused
 from furiosa_opt_sglang.config import Contract, refuse
 
 from . import bindings
-from .inputs import COMPONENTS, FPS, FRAMES, HEIGHT, REVISION, WIDTH
+from .inputs import COMPONENTS, FPS, FRAMES, HEIGHT, WIDTH
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.configs.models.base import ModelConfig
@@ -41,7 +41,11 @@ SERVED: Final = (
         Contract.absent(option, f"selects its checkpoint through model_path alone; omit {option}")
         for option in ("model_variant", "model_subfolder")
     ),
-    Contract("revision", Contract.one_of(None, REVISION), f"requires revision={REVISION}"),
+    Contract(
+        "revision",
+        Contract.one_of(None, bindings.REVISION),
+        f"requires revision={bindings.REVISION}",
+    ),
 )
 
 # Weights and kernels of SGLang's own modules, which the engine's components replace.
@@ -88,34 +92,7 @@ REQUEST: Final = (
 )
 
 
-class PipelineConfig(bindings.PipelineConfig):
-    """SGLang's profile without an attention backend, as the engine runs the transformer's."""
-
-    @override
-    def resolve_transformer_attention_backend(self, server_args: ServerArgs) -> None:
-        from sglang.multimodal_gen.runtime.layers.attention.selector import (
-            get_global_forced_attn_backend,
-        )
-
-        components, roles = ServerArgs._split_component_attention_backends(
-            server_args.component_attention_backends,
-            server_args.component_attention_backend_roles,
-        )
-        selected = {
-            "--attention-backend": get_global_forced_attn_backend()
-            or server_args.attention_backend,
-            "transformer": components.get("transformer"),
-        } | {
-            f"transformer.{role}": backend for role, backend in roles.get("transformer", {}).items()
-        }
-        for option, backend in selected.items():
-            name = str(getattr(backend, "name", backend)).strip().lower()
-            # SGLang's own default for the model resolves to `fa` or `fa2`.
-            if backend is not None and name not in ("fa", "fa2"):
-                raise Refused(option, f"runs transformer attention in the engine, not by {name!r}")
-
-
-def normalize_and_validate_options(server_args: ServerArgs) -> None:
+def verify(server_args: ServerArgs) -> None:
     """Pin the served revision, and refuse options the engine's pipeline would ignore."""
     if not current_platform.is_cpu():
         raise Refused(
@@ -124,7 +101,7 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
             + "SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu",
         )
     refuse(SERVED, server_args)
-    server_args.revision = REVISION
+    server_args.revision = bindings.REVISION
     for option in COMPONENT_OPTIONS:
         for component, value in getattr(server_args, option).items():
             if component in COMPONENTS and value:
@@ -159,6 +136,54 @@ def admit(batch: Req) -> None:
         )
 
 
+class PipelineConfig(bindings.PipelineConfig):
+    """SGLang's profile without an attention backend, as the engine runs the transformer's."""
+
+    @override
+    def resolve_transformer_attention_backend(self, server_args: ServerArgs) -> None:
+        from sglang.multimodal_gen.runtime.layers.attention.selector import (
+            get_global_forced_attn_backend,
+        )
+
+        components, roles = ServerArgs._split_component_attention_backends(
+            server_args.component_attention_backends,
+            server_args.component_attention_backend_roles,
+        )
+        selected = {
+            "--attention-backend": get_global_forced_attn_backend()
+            or server_args.attention_backend,
+            "transformer": components.get("transformer"),
+        } | {
+            f"transformer.{role}": backend for role, backend in roles.get("transformer", {}).items()
+        }
+        for option, backend in selected.items():
+            name = str(getattr(backend, "name", backend)).strip().lower()
+            # SGLang's own default for the model resolves to `fa` or `fa2`.
+            if backend is not None and name not in ("fa", "fa2"):
+                raise Refused(option, f"runs transformer attention in the engine, not by {name!r}")
+
+
+def configure_vaes(pipeline: Pipeline, server_args: ServerArgs) -> object:
+    """Configure native VAE metadata and return its video postprocessor without loading weights."""
+    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+        get_diffusers_component_config,
+    )
+
+    def configured(component: str, config: ModelConfig) -> dict[str, Any]:
+        path = pipeline._resolve_component_path(server_args, component, component)
+        model = get_diffusers_component_config(component_path=path)
+        if component == "video_vae" and (source := model.get("source_path")):
+            # The component's own values override those of the checkpoint it wraps.
+            model = get_diffusers_component_config(component_path=str(Path(path) / source)) | model
+        config.update_model_arch(model)
+        config.post_init()
+        return model
+
+    video = configured("video_vae", server_args.pipeline_config.vae_config)
+    _ = configured("audio_vae", server_args.pipeline_config.audio_vae_config)
+    return video_processor(server_args, video)
+
+
 def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) -> object:
     """Build SGLang's tensor postprocessor from the config without loading VAE weights."""
     arch = server_args.pipeline_config.vae_config.arch_config
@@ -182,24 +207,3 @@ def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) ->
         pixel_norm_type=model_config.get("pixel_norm_type", "imagenet"),
         use_3d_conv=model_config.get("use_3d_conv", False),
     )
-
-
-def configure_vaes(pipeline: Pipeline, server_args: ServerArgs) -> object:
-    """Configure native VAE metadata and return its video postprocessor without loading weights."""
-    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-        get_diffusers_component_config,
-    )
-
-    def configured(component: str, config: ModelConfig) -> dict[str, Any]:
-        path = pipeline._resolve_component_path(server_args, component, component)
-        model = get_diffusers_component_config(component_path=path)
-        if component == "video_vae" and (source := model.get("source_path")):
-            # The component's own values override those of the checkpoint it wraps.
-            model = get_diffusers_component_config(component_path=str(Path(path) / source)) | model
-        config.update_model_arch(model)
-        config.post_init()
-        return model
-
-    video = configured("video_vae", server_args.pipeline_config.vae_config)
-    _ = configured("audio_vae", server_args.pipeline_config.audio_vae_config)
-    return video_processor(server_args, video)

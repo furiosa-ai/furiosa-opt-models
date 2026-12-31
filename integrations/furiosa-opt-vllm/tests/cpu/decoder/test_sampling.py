@@ -9,8 +9,8 @@ import torch
 from support.batches import admitted, batch, scheduled
 from vllm import SamplingParams
 from vllm.config.model import LogprobsMode
+from vllm.config.watermarking import WatermarkConfig
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 from vllm.v1.sample.ops.topk_topp_sampler import random_sample
 from vllm.v1.sample.rejection_sampler import RejectionSampler
@@ -21,7 +21,6 @@ from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.watermarker import RandomSampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-from furiosa_opt_vllm.decoder.causal import draw
 from furiosa_opt_vllm.decoder.config.request import greedy
 from furiosa_opt_vllm.decoder.sampling import Sampling
 from furiosa_opt_vllm.decoder.speculative import Speculation, accepted
@@ -108,10 +107,12 @@ def test_matches_fp64(variant: Literal["plain", "rejection", "dual-key"], served
         speculative_config={"method": "ngram", "num_speculative_tokens": 2}
         if variant == "rejection"
         else None,
-        watermark_config={"key": 7, "algorithm": "dual_key_gumbel", "alpha": 0.4419158997424826}
-        if variant == "dual-key"
-        else None,
     ).create_engine_config()
+    if variant == "dual-key":
+        # Startup refuses a watermark until a decoder call returns the scores it draws from.
+        config.watermark_config = WatermarkConfig(
+            key=7, algorithm="dual_key_gumbel", alpha=0.4419158997424826
+        )
     params = SamplingParams(temperature=1, seed=0 if variant == "plain" else 1)
     requests = [admitted("a", [1], params, generated=[0])]
     selection = (
@@ -204,10 +205,8 @@ def drawn_by(
         logprobs_mode=mode,
         return_sampling_mask=masks,
     ).create_engine_config()
-    values = {requests[0].req_id: [torch.arange(8, dtype=torch.float32)]}
-    return draw(
-        Sampling.parse(config), scheduled(requests), values, SchedulerOutput.make_empty(), None
-    )
+    scores = {requests[0].req_id: torch.arange(8, dtype=torch.float32)}
+    return Sampling.parse(config).draw(scores, scheduled(requests))
 
 
 @pytest.mark.usefixtures("platform_env")

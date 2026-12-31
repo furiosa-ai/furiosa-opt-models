@@ -191,9 +191,11 @@ def test_every_plugin_test_mirrors_the_plugin_source(framework: str) -> None:
     assert not repeated, f"{framework} repeats test basenames: {repeated}"
 
 
-# A model family by name. Mamba is absent: the frameworks name a kind of layer and its options so.
+# A model family by name. Bare "mamba" is absent: frameworks name a layer kind so.
 FAMILY = re.compile(
-    r"llama|qwen|mistral|gemma|minimax|bamba|(?<![0-9a-z])h3(?![0-9a-z])", re.IGNORECASE
+    r"llama|qwen|mistral|gemma|minimax|bamba|fl2va|ref2va"
+    r"|mamba2?forcausallm|(?<![0-9a-z])h3(?![0-9a-z])",
+    re.IGNORECASE,
 )
 
 BINDINGS = {

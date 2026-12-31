@@ -17,8 +17,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     resolved_plan,
 )
 
-# The Hub repositories that publish the checkpoint, and the options of its AdaLN in SGLang.
+# The Hub repositories that publish the checkpoint, the one commit and the released partition of it
+# that the engine's components read, and the options of its AdaLN in SGLang.
 REPOSITORIES: Final = ("MiniMaxAI/MiniMax-H3", "MiniMax/MiniMax-H3")
+REVISION: Final = "42ed227ee7df40d41602854ae760620d6eb651fe"
+PARTITION: Final = "fl2va"
 ADALN: Final = ("minimax_h3_adaln_cache_path", "minimax_h3_adaln_online")
 
 # The `model_index.json` field that marks a released partition, its parser, and a request's plan.
@@ -35,8 +38,10 @@ def detect(model_path: str) -> bool:
 
 __all__ = [
     "ADALN",
+    "PARTITION",
     "RELEASE",
     "REPOSITORIES",
+    "REVISION",
     "Pipeline",
     "PipelineConfig",
     "Release",

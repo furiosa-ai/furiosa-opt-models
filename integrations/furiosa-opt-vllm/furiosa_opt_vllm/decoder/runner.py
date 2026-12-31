@@ -37,39 +37,8 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
     from vllm.v1.worker.gpu.kv_connector import KVConnector
 
-
 # The device memory vLLM's sleep mode releases, by the tag vLLM names it with.
 Tag: TypeAlias = Literal["weights", "kv_cache"]
-
-
-@dataclass(slots=True)
-class Loaded:
-    """A runner once `load_model` loaded its decoder, what selects its tokens, with a draft model if
-    one proposes them, and its LoRA adapters if enabled."""
-
-    decoder: Decoder
-    selection: Sampling | Speculation
-    adapters: Adapters | None
-
-    @property
-    def drafter(self) -> Drafter | None:
-        """The draft model loaded beside the target, if the speculative method uses one."""
-        return self.selection.drafter if isinstance(self.selection, Speculation) else None
-
-
-@dataclass(slots=True)
-class Ready:
-    """A loaded runner once `initialize_kv_cache` allocated its caches."""
-
-    loaded: Loaded
-    state: State
-    # The blocks of each cache, which waking allocates again.
-    blocks: int
-    # One cache for each spec of the decoder, whose blocks a request's block tables name in order;
-    # none while they sleep.
-    caches: list[engine.decoder.Cache]
-    # vLLM's driver of the KV connector around each step, which does nothing without one.
-    connector: KVConnector
 
 
 class Runner(ABC):
@@ -143,7 +112,9 @@ class Runner(ABC):
         elif memory > device.available:
             raise ValueError("requested KV memory exceeds available memory")
         caches = loaded.decoder.model.spec.cache
-        blocks, size = cache.fit(caches, memory), cache.block_bytes(caches)
+        # What one block of every cache takes on a chip.
+        size = sum(spec.total_entry_bytes for spec in caches)
+        blocks = cache.fit(caches, memory)
         if loaded.drafter is not None:
             blocks = loaded.drafter.capacity(blocks, size)
         return blocks * size
@@ -276,3 +247,33 @@ class Runner(ABC):
                 del woken
                 raise
         loaded.decoder = woken
+
+
+@dataclass(slots=True)
+class Loaded:
+    """A runner once `load_model` loaded its decoder, what selects its tokens, with a draft model if
+    one proposes them, and its LoRA adapters if enabled."""
+
+    decoder: Decoder
+    selection: Sampling | Speculation
+    adapters: Adapters | None
+
+    @property
+    def drafter(self) -> Drafter | None:
+        """The draft model loaded beside the target, if the speculative method uses one."""
+        return self.selection.drafter if isinstance(self.selection, Speculation) else None
+
+
+@dataclass(slots=True)
+class Ready:
+    """A loaded runner once `initialize_kv_cache` allocated its caches."""
+
+    loaded: Loaded
+    state: State
+    # The blocks of each cache, which waking allocates again.
+    blocks: int
+    # One cache for each spec of the decoder, whose blocks a request's block tables name in order;
+    # none while they sleep.
+    caches: list[engine.decoder.Cache]
+    # vLLM's driver of the KV connector around each step, which does nothing without one.
+    connector: KVConnector

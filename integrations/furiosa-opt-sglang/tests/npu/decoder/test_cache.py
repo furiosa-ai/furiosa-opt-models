@@ -34,7 +34,7 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
     from furiosa_opt_sglang.decoder.model import Decoder
 
-    origin = Source(checkpoint, revision, {}).fetch()
+    origin = Source(checkpoint, revision, {})
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
     model = engine.CausalLM(origin.open())
@@ -67,7 +67,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
     from furiosa_opt_sglang.decoder.model import Decoder
 
-    origin = Source(checkpoint, revision, {}).fetch()
+    origin = Source(checkpoint, revision, {})
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))

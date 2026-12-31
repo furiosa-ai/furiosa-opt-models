@@ -126,7 +126,7 @@ def loaded(checkpoint: Path, distributed: None) -> Iterator[Loaded]:
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
 
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.diffusion.config import directory
+    from furiosa_opt_vllm.diffusion.config import Pipeline
     from furiosa_opt_vllm.diffusion.runner import Adapter, Runner, compose, construct
 
     del distributed
@@ -182,7 +182,8 @@ def loaded(checkpoint: Path, distributed: None) -> Iterator[Loaded]:
         "video_vae": loaded.video,
         "audio_vae": loaded.audio,
     }
-    wrapper = compose(construct(external, directory(external), components), components, device)
+    path = Pipeline.served(external).directory()
+    wrapper = compose(construct(external, path, components), components, device)
     if not isinstance(wrapper, MiniMaxH3Pipeline):
         pytest.fail("external-conditioning wrapper is another pipeline", pytrace=False)
     loaded.model = wrapper
@@ -287,16 +288,15 @@ def forward(loaded: Loaded) -> Forward:
 def test_submodules_match_full_denoiser(loaded: Loaded, forward: Forward) -> None:
     """Running `embed -> blocks[0..N] -> head` over device tensors matches `Denoiser.forward`."""
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.diffusion.runner import to_step, upload
 
     native, device = loaded.transformer, loaded.device
     step = Step.parse(**forward.kwargs)
     prompt = engine.diffusion.Input(
-        condition=upload(step.condition, device),
+        condition=engine.Tensor.from_dlpack(step.condition).to_device(device),
         position=engine.Tensor.from_dlpack(step.position),
     )
     metadata = native.metadata(prompt).to_device(device)
-    operands = to_step(step, device)
+    operands = step.to_engine(device)
     expected = native.forward(device, operands, metadata)
 
     hidden, time = native.embed().forward(device, operands, metadata)

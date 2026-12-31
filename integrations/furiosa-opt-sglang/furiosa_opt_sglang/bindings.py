@@ -8,16 +8,27 @@ from __future__ import annotations
 
 from typing import Final
 
-from transformers import BambaConfig as Hybrid
+# The configurations of the models that keep recurrent state; a hybrid's layers either attend or
+# keep it.
+from transformers import BambaConfig as HybridConfig
+from transformers import Mamba2Config, MambaConfig
 
-# The model types that keep recurrent state.
-RECURRENT: Final = ("mamba", "mamba2", "bamba")
-
-# The architecture of a `Hybrid` configuration, whose layers either attend or keep recurrent state.
-HYBRID: Final = "BambaForCausalLM"
+# The architecture of each model type that keeps recurrent state.
+RECURRENT: Final = {
+    "mamba": "MambaForCausalLM",
+    "mamba2": "Mamba2ForCausalLM",
+    "bamba": "BambaForCausalLM",
+}
 
 # The architecture and model type whose media processor gives each patch row its position.
 POSITIONED: Final = "Gemma4UnifiedForConditionalGeneration"
 POSITIONED_TYPE: Final = "gemma4_unified"
 
-__all__ = ["HYBRID", "POSITIONED", "POSITIONED_TYPE", "RECURRENT", "Hybrid"]
+__all__ = [
+    "POSITIONED",
+    "POSITIONED_TYPE",
+    "RECURRENT",
+    "HybridConfig",
+    "Mamba2Config",
+    "MambaConfig",
+]

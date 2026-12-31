@@ -1,17 +1,15 @@
-"""SGLang's model object, and its controls of the decoder's weights.
+"""The served weights as SGLang asks for them.
 
-- `Module` holds what SGLang calls the model: a `Decoder`, its token pool and its draft model.
-- `Saver` releases and restores the module's memory by SGLang's tags. Weights that come back from
-  the files may differ from those the cached rows were computed with, so releasing them also flushes
-  SGLang's cache, as its own weight updates do.
-- The engine loads weights from a checkpoint's files only and reads none back, so `Updater`,
-  `Exporter` and `Controls` refuse every other weight update or export with that reason.
+- `Module` is what SGLang calls the model, and what its runner updates and exports weights by: a
+  `Decoder`, its token pool and its draft model. It releases and restores their device memory by
+  SGLang's tags, and reloads the served checkpoint from its files.
+- `Controls` answers the scheduler. It moves the module's memory in SGLang's order of tags, and
+  refuses the updates and reads that SGLang would start before it asks the runner.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, NoReturn, final
 
@@ -24,15 +22,8 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqOutput,
 )
 from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
-from sglang.srt.model_executor.model_runner_components.weight_exporter import WeightExporter
-from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
-from sglang.srt.runtime_context import get_model
-from sglang.srt.utils.torch_memory_saver_adapter import _TorchMemorySaverAdapterNoop
+from sglang.srt.runtime_context import get_exec
 from typing_extensions import override
-
-from furiosa_opt_sglang.decoder.cache import Cache
-from furiosa_opt_sglang.decoder.model import Decoder
-from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -45,10 +36,16 @@ if TYPE_CHECKING:
         UpdateWeightsFromTensorReqInput,
     )
 
+    from furiosa_opt_sglang.decoder.cache import Cache
+    from furiosa_opt_sglang.decoder.model import Decoder
+    from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
 
-# TODO: Support tensor updates once the engine can load weights from host tensors.
-LOAD_UNSUPPORTED: Final = "the engine has no API to load weights from host tensors"
-READ_UNSUPPORTED: Final = "the engine has no API to read device weights"
+
+LOAD_UNSUPPORTED: Final = (
+    "furiosa-opt-sglang updates weights from the served checkpoint's files alone, not from host "
+    "tensors"
+)
+READ_UNSUPPORTED: Final = "furiosa-opt-sglang does not export the weights it serves"
 
 
 @final
@@ -77,7 +74,8 @@ class Module(torch.nn.Module):
             case "weights" if not self.asleep:
                 self.decoder = self.decoder.sleep()
                 self.asleep = True
-                # Woken from the files, the weights may no longer be those the cached rows hold.
+                # Woken from the files, the weights may no longer be those the cached rows were
+                # computed with, so they flush the cache as SGLang's own weight updates do.
                 stale = self.decoder.staged is None and self.pool.storage is not None
                 if stale and not flush():
                     raise RuntimeError("SGLang kept requests while releasing the weights")
@@ -123,34 +121,6 @@ class Module(torch.nn.Module):
                 raise
         self.decoder = loaded
 
-
-@final
-class Saver(_TorchMemorySaverAdapterNoop):
-    """SGLang controls admission and tag order; this adapter moves engine storage."""
-
-    # The scheduler builds its adapter before the model; `Controls` binds the two.
-    module: Module
-    flush: Callable[[], bool]
-
-    @property
-    @override
-    def enabled(self) -> bool:
-        return True
-
-    @override
-    def pause(self, tag: str) -> None:
-        self.module.release(tag, self.flush)
-
-    @override
-    def resume(self, tag: str) -> None:
-        self.module.wake(tag)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Updater(WeightUpdater):
-    """Reloads the served checkpoint; `Controls` answers the updates SGLang does not ask here."""
-
-    @override
     def update_weights_from_disk(
         self,
         model_path: str,
@@ -158,59 +128,59 @@ class Updater(WeightUpdater):
         weight_name_filter: Callable[[str], bool] | None = None,
         recapture_cuda_graph: bool = False,
     ) -> tuple[bool, str]:
+        """Reload the served checkpoint, which `model_path` names as the server did or by its
+        directory; whether it did, and SGLang's message."""
+        # The engine captures no CUDA graph.
+        del recapture_cuda_graph
         if load_format not in (None, "auto"):
             return False, "checkpoint reload requires load_format=auto"
         if weight_name_filter is not None:
-            return False, "the engine reloads the entire checkpoint"
-        module: Module = self.get_model()
-        path, configured = Path(model_path), get_model().model_path
-        if path.is_dir():
-            served = path.resolve() == Path(module.decoder.source.model)
-        else:
-            served = model_path == configured and not Path(configured).is_dir()
-        if not served:
+            return False, "checkpoint reload replaces every weight"
+        source = self.decoder.source
+        if model_path != source.model and Path(model_path).resolve() != source.directory:
             return False, "checkpoint reload reads only the served checkpoint"
         try:
-            module.reload()
+            self.reload()
         except (OSError, RuntimeError, ValueError) as error:
             return False, str(error)
         return True, "Reloaded the served checkpoint."
 
-    def refused(self, *args: object, **kwargs: object) -> tuple[bool, str]:
+    def update_refused(self, *args: object, **kwargs: object) -> tuple[bool, str]:
         return False, LOAD_UNSUPPORTED
 
-    init_weights_update_group = refused
-    destroy_weights_update_group = refused
-    load_weights_from_distributed = refused
-    update_weights_from_tensor = refused
-    update_weights_from_ipc = refused
+    init_weights_update_group = update_refused
+    destroy_weights_update_group = update_refused
+    update_weights_from_ipc = update_refused
 
-
-class Exporter(WeightExporter):
-    """Refuses every read of the device's weights."""
-
-    def refused(self, *args: object, **kwargs: object) -> tuple[bool, str]:
+    def export_refused(self, *args: object, **kwargs: object) -> tuple[bool, str]:
         return False, READ_UNSUPPORTED
 
-    def unsupported(self, *args: object, **kwargs: object) -> NoReturn:
+    init_weights_send_group_for_remote_instance = export_refused
+    send_weights_to_remote_instance = export_refused
+
+    def save_refused(self, *args: object, **kwargs: object) -> NoReturn:
         raise NotImplementedError(READ_UNSUPPORTED)
 
-    init_weights_send_group_for_remote_instance = refused
-    send_weights_to_remote_instance = refused
-    get_weights_by_name = unsupported
-    save_remote_model = unsupported
-    save_sharded_model = unsupported
+    save_remote_model = save_refused
+    save_sharded_model = save_refused
 
 
+@final
 class Controls(SchedulerWeightUpdaterManager):
-    """Report unsupported operations that the base manager cannot defer to the runner."""
+    """SGLang's scheduler side of the weights, over the runner's `Module`."""
 
     @override
     def __post_init__(self) -> None:
         super().__post_init__()
-        if isinstance(self.memory_saver_adapter, Saver):
-            self.memory_saver_adapter.module = self.tp_worker.model_runner.model
-            self.memory_saver_adapter.flush = self.flush_cache
+        if get_exec().features.enable_memory_saver:
+            # SGLang pauses and resumes the tags of a request on this adapter, in its own order.
+            self.memory_saver_adapter = self
+
+    def pause(self, tag: str) -> None:
+        self.tp_worker.model_runner.model.release(tag, self.flush_cache)
+
+    def resume(self, tag: str) -> None:
+        self.tp_worker.model_runner.model.wake(tag)
 
     @override
     def begin_weight_update(

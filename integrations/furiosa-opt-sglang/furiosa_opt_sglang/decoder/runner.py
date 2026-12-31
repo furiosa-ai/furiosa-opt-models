@@ -31,7 +31,7 @@ from furiosa_opt_sglang.decoder.inputs import Token
 from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.speculative import Corpus
 from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
-from furiosa_opt_sglang.decoder.weights import READ_UNSUPPORTED, Exporter, Module, Updater
+from furiosa_opt_sglang.decoder.weights import READ_UNSUPPORTED, Module
 
 if TYPE_CHECKING:
     from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
@@ -48,17 +48,6 @@ class Runner(ModelRunner):
     proposer: Corpus | Drafter | None
     canary_manager: CanaryManager | None = None
     prefill_aware_swa = False
-
-    @property
-    @override
-    def preloaded_weights_bytes(self) -> int:
-        return 0
-
-    @property
-    @override
-    def logical_max_total_num_tokens(self) -> int:
-        # The base asks SGLang's KV configurator, which only the replaced pool allocation builds.
-        return self.req_to_token_pool.schedulable_token_capacity(self.max_total_num_tokens)
 
     @override
     def initialize(self) -> None:
@@ -86,7 +75,7 @@ class Runner(ModelRunner):
             raise Refused("SGLANG_EMBEDDINGS_SPARSE_HEAD", "serves no sparse embedding head")
         # The operator's options keep the tensor degree the platform resolved to one scheduler.
         tensor = get_parallel().tp_size
-        source = Source.of(config, settings.download_dir).fetch()
+        source = Source.of(config, settings.download_dir)
         loads = options(
             config,
             tensor,
@@ -195,27 +184,22 @@ class Runner(ModelRunner):
 
     @override
     def init_weight_updater(self) -> None:
-        self.weight_updater = Updater(
-            tp_rank=get_parallel().tp_rank,
-            device=self.device,
-            gpu_id=self.gpu_id,
-            model_config=self.model_config,
-            custom_weight_loaders=get_model().custom_weight_loader,
-            get_model=lambda: self.model,
-            update_model_fields=self.update_model_fields,
-            recapture_cuda_graph=self.recapture_decode_cuda_graph,
-            get_model_runner=lambda: self,
-        )
+        self.weight_updater = self.model
 
     @override
     def init_weight_exporter(self) -> None:
-        self.weight_exporter = Exporter(
-            tp_rank=get_parallel().tp_rank,
-            tp_size=get_parallel().tp_size,
-            gpu_id=self.gpu_id,
-            get_model_path=lambda: self.model_config.model_path,
-            get_model=lambda: self.model,
-        )
+        self.weight_exporter = self.model
+
+    @property
+    @override
+    def preloaded_weights_bytes(self) -> int:
+        return 0
+
+    @property
+    @override
+    def logical_max_total_num_tokens(self) -> int:
+        # The base asks SGLang's KV configurator, which only the replaced pool allocation builds.
+        return self.req_to_token_pool.schedulable_token_capacity(self.max_total_num_tokens)
 
     @override
     def check_weights(self, *args: object, **kwargs: object) -> NoReturn:

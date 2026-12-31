@@ -10,11 +10,10 @@ from transformers import AutoConfig
 import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder.speculative import pinned
 from furiosa_opt_sglang.decoder.speculative.draft import (
-    draft_placement,
+    mask_token,
     paged_blocks,
-    resolve_mask_token,
-    validate_draft_decoder,
-    validate_draft_vocabulary,
+    place,
+    refuse_mismatch,
 )
 
 TARGET = "Qwen/Qwen3-1.7B"
@@ -29,9 +28,9 @@ def spec(model: str) -> engine.decoder.Spec:
 
 def test_requires_the_context_window() -> None:
     target, draft = spec(TARGET), spec(DRAFT)
-    validate_draft_decoder(target, draft, draft.window)
+    refuse_mismatch(target, draft, draft.window)
     with pytest.raises(ValueError, match="shorter than required context"):
-        validate_draft_decoder(target, draft, draft.window + 1)
+        refuse_mismatch(target, draft, draft.window + 1)
 
 
 def test_requires_paged_caches() -> None:
@@ -41,19 +40,13 @@ def test_requires_paged_caches() -> None:
         _ = paged_blocks([recurrent], "draft")
 
 
-def test_requires_the_target_vocabulary() -> None:
-    validate_draft_vocabulary(2, 2)
-    with pytest.raises(ValueError, match="draft vocabulary size 3 does not match"):
-        validate_draft_vocabulary(2, 3)
-
-
 TWO = engine.Placement([0, 1], range(8))
 
 
 @pytest.mark.parametrize("chips", [None, [0, 1], [2, 3]], ids=["default", "target", "disjoint"])
 def test_places_a_draft_on_the_target_or_disjoint_chips(chips: list[int] | None) -> None:
     requested = None if chips is None else engine.Placement(chips, range(8))
-    assert draft_placement(TWO, requested, 2) == (requested or TWO)
+    assert place(TWO, requested, 2) == (requested or TWO)
 
 
 @pytest.mark.parametrize(
@@ -67,7 +60,7 @@ def test_places_a_draft_on_the_target_or_disjoint_chips(chips: list[int] | None)
 )
 def test_refuses_a_partly_shared_placement(requested: engine.Placement, reason: str) -> None:
     with pytest.raises(ValueError, match=reason):
-        _ = draft_placement(TWO, requested, 2)
+        _ = place(TWO, requested, 2)
 
 
 @pytest.mark.parametrize(
@@ -87,7 +80,7 @@ def test_refuses_a_partly_shared_placement(requested: engine.Placement, reason: 
 )
 def test_reads_the_first_mask_key(config: dict[str, object], token: int | None) -> None:
     """The first mask key present decides, even when it names no token."""
-    assert resolve_mask_token(config, 8) == token
+    assert mask_token(config, 8) == token
 
 
 @pytest.mark.parametrize(
@@ -104,7 +97,7 @@ def test_reads_the_first_mask_key(config: dict[str, object], token: int | None) 
 def test_refuses_a_mask_token_outside_the_vocabulary(config: dict[str, object]) -> None:
     """The key that decides is refused, not passed over for a later valid one."""
     with pytest.raises(ValueError, match="mask token ID"):
-        _ = resolve_mask_token(config, 8)
+        _ = mask_token(config, 8)
 
 
 def test_reads_the_draft_config_at_its_revision() -> None:

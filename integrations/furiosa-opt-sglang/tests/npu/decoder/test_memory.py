@@ -114,7 +114,7 @@ def test_refuses_reload_while_released(server: Callable[..., HTTPResponse]) -> N
 def test_refuses_tensor_updates(
     server: Callable[..., HTTPResponse], path: str, body: dict[str, list[str]]
 ) -> None:
-    """Tensor controls report the missing engine load capability."""
+    """Tensor updates are refused with the plugin's reason, which names their source."""
     with pytest.raises(HTTPError) as error:
         _ = server(path, body)
     with error.value as response:

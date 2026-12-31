@@ -1,8 +1,9 @@
 """The options a decoder serves and loads with.
 
 - `refuse_unserved` applies the contracts of adapters, speculative decoding and cache offloading.
-- `options` builds the keyword options of the engine root that serves a checkpoint, and `verify`
-  loads its config alone, so that a refusal reaches the user before the engine core starts.
+- `verify` selects the engine root of the checkpoint from its config alone, so that a refusal
+  reaches the user before the engine core starts or a weight is downloaded.
+- `options` builds the keyword options that `root` opens the checkpoint with.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from typing import TYPE_CHECKING, Required, TypeAlias, TypedDict, TypeVar
 from vllm import envs
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm import Refused, refusing
 from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.config import CACHE_DTYPES, refuse
 from furiosa_opt_vllm.decoder.config.drafting import DRAFT_MODEL, SPECULATION
@@ -43,24 +44,21 @@ def refuse_unserved(config: VllmConfig) -> None:
         refuse(OFFLOADING, config)
 
 
-class Options(TypedDict, total=False):
-    """Keyword options of the engine's decoder roots."""
-
-    chips: Required[int]
-    kv_cache: str | None
-    architecture: str
-    batch_invariant: bool
-    quantization: engine.Quantization | None
-    adapters: bool
-
-
-def shared(parallel: ParallelConfig, cache_dtype: str | None) -> Options:
-    """The keyword options a target and a draft model both load with."""
-    return {
-        "chips": parallel.tensor_parallel_size,
-        "kv_cache": cache_dtype,
-        "batch_invariant": bool(envs.VLLM_BATCH_INVARIANT),
-    }
+def verify(config: VllmConfig) -> None:
+    """Refuse the checkpoint of `config` unless the engine loads it, and LoRA settings past its
+    limits: a rank above theirs, or more adapters in a batch than a call runs."""
+    loads = options(config)
+    source = Source.of(config.model_config, config.load_config.download_dir)
+    with refusing("model"):
+        model = root(source.config(), loads)
+    lora, limits = config.lora_config, model.spec.adapters
+    if lora is None:
+        return
+    assert limits is not None, "options for LoRA select a model that runs adapters"
+    if lora.max_lora_rank > limits.rank:
+        raise Refused("max_lora_rank", f"supports max_lora_rank up to {limits.rank}")
+    if lora.max_loras > limits.slots:
+        raise Refused("max_loras", f"supports max_loras up to {limits.slots}")
 
 
 def options(config: VllmConfig) -> Options:
@@ -99,17 +97,21 @@ def root(stored: engine.Checkpoint, options: Options) -> Root[engine.host.Storag
     raise refusals[0]
 
 
-def verify(config: VllmConfig) -> None:
-    """Refuse the checkpoint of `config` unless the engine loads it, and LoRA settings past its
-    limits: a rank above theirs, or more adapters in a batch than a call runs."""
-    loads = options(config)
-    source = Source.of(config.model_config, config.load_config.download_dir)
-    model = source.verify("model", lambda stored: root(stored, loads))
-    lora, limits = config.lora_config, model.spec.adapters
-    if lora is None:
-        return
-    assert limits is not None, "options for LoRA select a model that runs adapters"
-    if lora.max_lora_rank > limits.rank:
-        raise Refused("max_lora_rank", f"supports max_lora_rank up to {limits.rank}")
-    if lora.max_loras > limits.slots:
-        raise Refused("max_loras", f"supports max_loras up to {limits.slots}")
+def shared(parallel: ParallelConfig, cache_dtype: str | None) -> Options:
+    """The keyword options a target and a draft model both load with."""
+    return {
+        "chips": parallel.tensor_parallel_size,
+        "kv_cache": cache_dtype,
+        "batch_invariant": bool(envs.VLLM_BATCH_INVARIANT),
+    }
+
+
+class Options(TypedDict, total=False):
+    """Keyword options of the engine's decoder roots."""
+
+    chips: Required[int]
+    kv_cache: str | None
+    architecture: str
+    batch_invariant: bool
+    quantization: engine.Quantization | None
+    adapters: bool

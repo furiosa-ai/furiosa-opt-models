@@ -7,14 +7,12 @@ from typing import TYPE_CHECKING, assert_never
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, refusing
-from furiosa_opt_vllm.checkpoint import Source
-from furiosa_opt_vllm.decoder.cache import block_bytes, budget, fit
+from furiosa_opt_vllm.decoder.cache import budget, fit
 from furiosa_opt_vllm.decoder.speculative.draft import (
     DraftRequest,
     DraftSession,
-    draft_placement,
-    validate_draft_decoder,
-    validate_draft_vocabulary,
+    place,
+    refuse_mismatch,
 )
 
 if TYPE_CHECKING:
@@ -27,18 +25,6 @@ if TYPE_CHECKING:
     from furiosa_opt_vllm.decoder.model import Decoder
     from furiosa_opt_vllm.decoder.runner import Tag
     from furiosa_opt_vllm.decoder.speculative import Draft
-
-
-def tokenizer_vocabulary(config: ModelConfig) -> Mapping[str, int]:
-    """The token-to-ID mapping of vLLM's resolved tokenizer settings."""
-    from vllm import tokenizers
-
-    return tokenizers.get_tokenizer(
-        config.tokenizer,
-        revision=config.tokenizer_revision,
-        tokenizer_mode=config.tokenizer_mode,
-        trust_remote_code=config.trust_remote_code,
-    ).get_vocab()
 
 
 @dataclass(slots=True)
@@ -68,27 +54,28 @@ class Drafter:
             )
         if target_config is None:
             raise refused("requires the target tokenizer configuration")
-        # The vocabulary decides before the draft model loads, so a refusal reads no weight.
-        vocabulary = draft.model.get_vocab_size()
-        with refusing("speculative_config.model"):
-            validate_draft_vocabulary(target.vocabulary, vocabulary)
+        # The configs decide whether the draft model can follow the target, so a refused one opens
+        # no device and downloads no weight.
+        if (vocabulary := draft.model.get_vocab_size()) != target.vocabulary:
+            raise refused(
+                f"draft vocabulary size {vocabulary} does not match target vocabulary size "
+                + str(target.vocabulary)
+            )
         if tokenizer_vocabulary(target_config) != tokenizer_vocabulary(draft.model):
             raise refused(
                 "speculative_config.model requires matching target and draft token-to-ID mappings"
             )
-        source = Source.of(draft.model, draft.download_dir).fetch()
-        options = draft.options
-        # The config alone selects the stored model, so a draft model whose cache cannot follow the
-        # target's is refused before a device opens or a weight is read.
+        source, options = draft.source, draft.options
         with refusing("speculative_config.model"):
-            model = engine.CausalLM(source.open(), **options)
-            validate_draft_decoder(target.model.spec, model.spec, draft.max_model_len)
+            spec = engine.CausalLM(source.config(), **options).spec
+            refuse_mismatch(target.model.spec, spec, draft.max_model_len)
         requested = None if draft.placement is None else draft.placement.engine()
         device = target.device
         with refusing("additional_config.furiosa.draft_placement"):
-            placement = draft_placement(device.placement, requested, options["chips"])
+            placement = place(device.placement, requested, options["chips"])
             if placement != device.placement:
                 device = engine.Device(placement)
+        model = engine.CausalLM(source.open(), **options)
         # The draft model sleeps as the target does and takes its token IDs.
         decoder = replace(
             target, model=model, options=options, source=source, device=device
@@ -105,7 +92,8 @@ class Drafter:
         device = self.decoder.device
         if device.placement == self.target_device.placement:
             shared = blocks * target_bytes_per_block
-            blocks = shared // (target_bytes_per_block + block_bytes(caches))
+            size = sum(cache.total_entry_bytes for cache in caches)
+            blocks = shared // (target_bytes_per_block + size)
             return min(blocks, *(cache.capacity for cache in caches))
         memory = budget(device, self.draft.memory_utilization)
         return min(blocks, fit(caches, memory))
@@ -166,3 +154,15 @@ class Drafter:
         """Forget what the cache holds of `req_id`, whose blocks vLLM freed or replaced."""
         if self.session is not None:
             self.session.retire(req_id)
+
+
+def tokenizer_vocabulary(config: ModelConfig) -> Mapping[str, int]:
+    """The token-to-ID mapping of vLLM's resolved tokenizer settings."""
+    from vllm import tokenizers
+
+    return tokenizers.get_tokenizer(
+        config.tokenizer,
+        revision=config.tokenizer_revision,
+        tokenizer_mode=config.tokenizer_mode,
+        trust_remote_code=config.trust_remote_code,
+    ).get_vocab()

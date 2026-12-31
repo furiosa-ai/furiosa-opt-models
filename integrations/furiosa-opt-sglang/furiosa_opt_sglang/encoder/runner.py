@@ -14,7 +14,7 @@ import furiosa_opt_models as engine
 from furiosa_opt_sglang.bindings import POSITIONED_TYPE
 from furiosa_opt_sglang.checkpoint import Source
 from furiosa_opt_sglang.encoder import inputs
-from furiosa_opt_sglang.encoder.config import stored
+from furiosa_opt_sglang.encoder.config import encoders
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -26,6 +26,47 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
     from furiosa_opt_sglang.encoder.inputs import EncoderResult
+
+
+def load(
+    original: Callable[..., object],
+    *,
+    model_config: ModelConfig,
+    load_config: LoadConfig,
+    device_config: DeviceConfig,
+) -> object:
+    """Replace the framework model on encoder-only workers with a registered encoder adapter."""
+    from sglang.srt.runtime_context import get_disagg
+
+    if not get_disagg().encoder_only:
+        return original(
+            model_config=model_config, load_config=load_config, device_config=device_config
+        )
+    inputs.admit(model_config.hf_config.architectures or ())
+    source = Source.of(model_config, load_config.download_dir)
+    vision, audio = encoders(source.open())
+    device = engine.Device(
+        engine.Placement.visible([int(device_config.gpu_id)], range(engine.Placement.PE_COUNT))
+    )
+    return Encoder(
+        None if vision is None else vision.to_device(device),
+        None if audio is None else audio.to_device(device),
+        device,
+    )
+
+
+async def preprocess(
+    original: Callable[..., Awaitable[EncoderResult]],
+    preprocessor: EncoderPreprocessor,
+    items: Sequence[object],
+    modality: Modality,
+) -> EncoderResult:
+    """Preprocess what the plugin reads itself before SGLang's generic path."""
+    if preprocessor.model_type == POSITIONED_TYPE:
+        result = await inputs.preprocess(preprocessor, items, modality)
+        if result is not None:
+            return result
+    return await original(preprocessor, items, modality)
 
 
 @final
@@ -52,8 +93,8 @@ class Encoder:
         if self.audio is None:
             raise NotImplementedError("the loaded encoder has no audio capability")
         spec = self.audio.spec
-        clips = [inputs.prepare_audio(item, spec.input, self.device) for item in items]
-        return download(self.audio.forward(self.device, clips), spec.output, self.device)
+        clips = [inputs.clip(item, spec.input, self.device) for item in items]
+        return self._download(self.audio.forward(self.device, clips), spec.output)
 
     def embed(
         self, items: list[MultimodalDataItem], modality: Literal["image", "video"]
@@ -61,66 +102,25 @@ class Encoder:
         if self.vision is None:
             raise NotImplementedError("the loaded encoder has no vision capability")
         spec = self.vision.spec
-        images = [inputs.prepare_vision(item, modality, spec.input, self.device) for item in items]
+        images = [inputs.image(item, modality, spec.input, self.device) for item in items]
         # The engine returns one tensor per item; SGLang checks the flattened row count against the
         # preprocessing token counts.
         metadata = self.vision.metadata(images).to_device(self.device)
         rows = self.vision.forward(self.device, images, metadata)
-        return download(rows, spec.output, self.device)
+        return self._download(rows, spec.output)
 
-
-def download(
-    rows: Sequence[engine.Tensor[engine.device.Dram]], width: int, device: engine.Device
-) -> torch.Tensor:
-    # Vision and Audio encoders guarantee BF16 [rows, width] tensors.
-    joined = engine.Tensor.empty([sum(part.shape[0] for part in rows), width], "bfloat16")
-    ends = accumulate(part.shape[0] for part in rows)
-    transfers = [
-        part.to_host(device, joined[end - part.shape[0] : end])
-        for part, end in zip(rows, ends, strict=True)
-    ]
-    for transfer in transfers:
-        transfer.wait()
-    # PyTorch shares the host tensor's memory while SGLang consumes its rows.
-    return torch.from_dlpack(joined)
-
-
-def load(
-    original: Callable[..., object],
-    *,
-    model_config: ModelConfig,
-    load_config: LoadConfig,
-    device_config: DeviceConfig,
-) -> object:
-    """Replace the framework model on encoder-only workers with a registered encoder adapter."""
-    from sglang.srt.runtime_context import get_disagg
-
-    if not get_disagg().encoder_only:
-        return original(
-            model_config=model_config, load_config=load_config, device_config=device_config
-        )
-    inputs.check(model_config.hf_config.architectures or ())
-    source = Source.of(model_config, load_config.download_dir)
-    vision, audio = stored(source.open())
-    device = engine.Device(
-        engine.Placement.visible([int(device_config.gpu_id)], range(engine.Placement.PE_COUNT))
-    )
-    return Encoder(
-        None if vision is None else vision.to_device(device),
-        None if audio is None else audio.to_device(device),
-        device,
-    )
-
-
-async def preprocess(
-    original: Callable[..., Awaitable[EncoderResult]],
-    preprocessor: EncoderPreprocessor,
-    items: Sequence[object],
-    modality: Modality,
-) -> EncoderResult:
-    """Preprocess what the plugin reads itself before SGLang's generic path."""
-    if preprocessor.model_type == POSITIONED_TYPE:
-        result = await inputs.preprocess(preprocessor, items, modality)
-        if result is not None:
-            return result
-    return await original(preprocessor, items, modality)
+    def _download(
+        self, rows: Sequence[engine.Tensor[engine.device.Dram]], width: int
+    ) -> torch.Tensor:
+        """The embeddings `rows` of every item as one host tensor of `width` columns."""
+        # Vision and Audio encoders guarantee BF16 [rows, width] tensors.
+        joined = engine.Tensor.empty([sum(part.shape[0] for part in rows), width], "bfloat16")
+        ends = accumulate(part.shape[0] for part in rows)
+        transfers = [
+            part.to_host(self.device, joined[end - part.shape[0] : end])
+            for part, end in zip(rows, ends, strict=True)
+        ]
+        for transfer in transfers:
+            transfer.wait()
+        # PyTorch shares the host tensor's memory while SGLang consumes its rows.
+        return torch.from_dlpack(joined)

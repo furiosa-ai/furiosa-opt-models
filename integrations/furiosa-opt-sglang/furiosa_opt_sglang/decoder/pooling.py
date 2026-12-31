@@ -8,7 +8,7 @@ import torch
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType, pool_hidden_states
 from typing_extensions import override
 
-from furiosa_opt_sglang.decoder.inputs import Inputs, forward
+from furiosa_opt_sglang.decoder.inputs import Inputs
 from furiosa_opt_sglang.decoder.runner import Runner
 
 if TYPE_CHECKING:
@@ -29,14 +29,10 @@ class Pooling(Runner):
         """Pool hidden rows for embeddings and only the last score for each sequence."""
         decoder = self.model.decoder
         labels = decoder.num_labels
-        steps = forward(self, batch, Inputs.scheduled(batch), every=labels is None, feed={})
+        kept = Inputs.scheduled(batch).forward(self, batch, every=labels is None, feed={})
+        assert kept is not None, "SGLang embeds no empty batch"
         # A classifier's columns past its labels are unspecified; `:None` keeps every hidden value.
-        rows = torch.cat(
-            [
-                torch.as_tensor(output.to_host(decoder.device).numpy())[:, :labels]
-                for _, output in steps
-            ]
-        )
+        rows = torch.as_tensor(kept.to_host(decoder.device).numpy())[:, :labels]
         # Pooling score rows again with LAST would select from the score batch as though it held
         # every token's hidden state.
         output = (

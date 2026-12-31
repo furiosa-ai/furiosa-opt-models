@@ -48,13 +48,14 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     from furiosa_opt_sglang.decoder.speculative import drafter as drafting
     from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
 
-    target_source = Source(TARGET, INVENTORY.revisions[TARGET], {}).fetch()
-    target_directory = target_source.model
+    target_source = Source(TARGET, INVENTORY.revisions[TARGET], {})
+    target_model = engine.CausalLM(target_source.open())
+    target_directory = str(target_source.directory)
     target_config = AutoConfig.from_pretrained(target_directory)
     target_tokenizer = AutoTokenizer.from_pretrained(target_directory)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
     target = Decoder.load(
-        engine.CausalLM(target_source.open()),
+        target_model,
         target_source,
         device,
         target_config.vocab_size,

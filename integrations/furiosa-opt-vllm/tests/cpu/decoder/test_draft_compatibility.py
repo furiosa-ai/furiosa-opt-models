@@ -3,22 +3,26 @@ device opens."""
 
 from __future__ import annotations
 
-import json
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
+import huggingface_hub
 import pytest
-from huggingface_hub import hf_hub_download
 from support import refused
 from tests.integrations.inventory import INVENTORY
 from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.decoder.speculative import Draft, speculative
+from furiosa_opt_vllm.checkpoint import Source
+from furiosa_opt_vllm.config import Placement
+from furiosa_opt_vllm.decoder.model import Decoder
+from furiosa_opt_vllm.decoder.speculative import Draft, drafter, speculative
 from furiosa_opt_vllm.decoder.speculative.draft import (
-    draft_placement,
     paged_blocks,
-    validate_draft_decoder,
+    place,
+    refuse_mismatch,
 )
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
@@ -48,9 +52,9 @@ def test_refuses_draft_placement_without_draft_model(served: Path, method: str |
 def test_places_the_draft_on_the_target_or_apart() -> None:
     """A draft model runs on the target's own placement or on chips the target does not use."""
     target, apart = engine.Placement([1, 2], range(8)), engine.Placement([3, 4], range(8))
-    assert draft_placement(target, None, 2) == target
-    assert draft_placement(target, engine.Placement([1, 2], range(8)), 2) == target
-    assert draft_placement(target, apart, 2) == apart
+    assert place(target, None, 2) == target
+    assert place(target, engine.Placement([1, 2], range(8)), 2) == target
+    assert place(target, apart, 2) == apart
 
 
 @pytest.mark.parametrize(
@@ -65,18 +69,16 @@ def test_places_the_draft_on_the_target_or_apart() -> None:
 def test_refuses_a_placement(requested: engine.Placement, reason: str) -> None:
     """A placement that shares only part of the target's, or lacks a chip a rank, is refused."""
     with pytest.raises(ValueError, match=reason):
-        _ = draft_placement(engine.Placement([1, 2], range(8)), requested, 2)
+        _ = place(engine.Placement([1, 2], range(8)), requested, 2)
 
 
 def test_refuses_unlike_caches_and_windows() -> None:
     """A draft model needs paged caches of the target's blocks and a window of the target's
     context."""
-    path = hf_hub_download(MODEL, "config.json", revision=INVENTORY.revisions[MODEL])
-    config = json.loads(Path(path).read_bytes())
-    spec = engine.CausalLM(engine.Checkpoint({"config.json": config}, {})).spec
-    validate_draft_decoder(spec, spec, spec.window)
+    spec = engine.CausalLM(Source(MODEL, INVENTORY.revisions[MODEL], {}).config()).spec
+    refuse_mismatch(spec, spec, spec.window)
     with pytest.raises(ValueError, match="shorter than required context"):
-        validate_draft_decoder(spec, spec, spec.window + 1)
+        refuse_mismatch(spec, spec, spec.window + 1)
     with pytest.raises(ValueError, match="draft decoder requires paged attention caches"):
         _ = paged_blocks([*spec.cache, engine.decoder.cache.Spec.Recurrent([1], 64)], "draft")
 
@@ -99,3 +101,60 @@ def test_refuses_tokenless_target() -> None:
 
     assert error.value.option == "speculative_config.model"
     assert "target whose attention cache takes token IDs" in error.value.requirement
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("refused_by", "option", "reason"),
+    [
+        ("vocabulary", "speculative_config.model", "does not match target vocabulary size"),
+        ("tokenizer", "speculative_config.model", "matching target and draft token-to-ID"),
+        ("window", "speculative_config.model", "shorter than required context"),
+        ("placement", "additional_config.furiosa.draft_placement", "must provide 1 chips; got 2"),
+    ],
+)
+def test_refuses_a_draft_before_its_weights(
+    refused_by: str, option: str, reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Startup and the load decide on a draft model by its config: a refused one downloads no
+    weight."""
+    downloaded: list[str] = []
+    download = huggingface_hub.snapshot_download
+
+    def recorded(repo: str, **options: object) -> str:
+        downloaded.append(repo)
+        return download(repo, **options)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", recorded)
+    source = {"model": MODEL, "revision": INVENTORY.revisions[MODEL]}
+    config = EngineArgs(
+        **source,
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        speculative_config={"method": "draft_model", "num_speculative_tokens": 3, **source},
+    ).create_engine_config()
+    draft = speculative(config)
+    assert isinstance(draft, Draft)
+    checkpoint = Source(MODEL, source["revision"], {})
+    target = Decoder(
+        model=engine.CausalLM(checkpoint.config()),
+        stages=False,
+        options={"chips": 1},
+        source=checkpoint,
+        device=SimpleNamespace(placement=engine.Placement([0], range(8))),
+        vocabulary=draft.model.get_vocab_size(),
+    )
+    match refused_by:
+        case "vocabulary":
+            target = replace(target, vocabulary=target.vocabulary + 1)
+        case "tokenizer":
+            vocabularies = iter([{"a": 0}, {"a": 1}])
+            monkeypatch.setattr(drafter, "tokenizer_vocabulary", lambda _: next(vocabularies))
+        case "window":
+            draft = replace(draft, max_model_len=target.model.spec.window + 1)
+        case _:
+            draft = replace(draft, placement=Placement(chips=(2, 3), pes=(0, 8)))
+    with pytest.raises(Refused, match=reason) as error:
+        _ = Drafter.load(draft, target, config.model_config)
+    assert error.value.option == option
+    assert downloaded == []

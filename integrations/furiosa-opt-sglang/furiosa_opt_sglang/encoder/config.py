@@ -10,7 +10,7 @@ from furiosa_opt_sglang import refusing
 from furiosa_opt_sglang.bindings import POSITIONED
 from furiosa_opt_sglang.checkpoint import Source
 from furiosa_opt_sglang.config import Contract
-from furiosa_opt_sglang.encoder.inputs import check
+from furiosa_opt_sglang.encoder.inputs import admit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -21,25 +21,6 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 UNCACHED: Final = "uses no KV cache in --encoder-only mode"
-
-
-def stored(
-    checkpoint: engine.Checkpoint,
-) -> tuple[engine.Vision[engine.host.Storage] | None, engine.Audio[engine.host.Storage] | None]:
-    """The vision and audio encoders `checkpoint` serves on one chip, reading no weight."""
-    refusals: list[NotImplementedError] = []
-
-    def served(model: Callable[..., T]) -> T | None:
-        try:
-            return model(checkpoint, chips=1)
-        except NotImplementedError as error:
-            refusals.append(error)
-            return None
-
-    vision, audio = served(engine.Vision), served(engine.Audio)
-    if vision is None and audio is None:
-        raise refusals[0]
-    return vision, audio
 
 
 # The decoder options an encoder would ignore, at the values that describe it: one chip, its own
@@ -64,9 +45,9 @@ def verify(model_config: ModelConfig) -> None:
     """Refuse `model_config` unless the plugin reads its processor and the engine serves its
     encoders, from its config alone."""
     with refusing("model_path"):
-        check(model_config.hf_config.architectures or ())
+        admit(model_config.hf_config.architectures or ())
         # The encoder reads no weight the language model's quantization covers.
-        _ = stored(Source.of(model_config).stored())
+        _ = encoders(Source.of(model_config).config())
 
 
 def allow(original: Callable[..., object], server_args: ServerArgs) -> object:
@@ -78,7 +59,7 @@ def allow(original: Callable[..., object], server_args: ServerArgs) -> object:
         return original(server_args)
     model_config = model_config_of(server_args)
     try:
-        check(model_config.hf_config.architectures or ())
+        admit(model_config.hf_config.architectures or ())
     except NotImplementedError:
         return original(server_args)
 
@@ -93,3 +74,22 @@ def allow(original: Callable[..., object], server_args: ServerArgs) -> object:
         ):
             return None
         raise
+
+
+def encoders(
+    checkpoint: engine.Checkpoint,
+) -> tuple[engine.Vision[engine.host.Storage] | None, engine.Audio[engine.host.Storage] | None]:
+    """The vision and audio encoders `checkpoint` serves on one chip, reading no weight."""
+    refusals: list[NotImplementedError] = []
+
+    def served(model: Callable[..., T]) -> T | None:
+        try:
+            return model(checkpoint, chips=1)
+        except NotImplementedError as error:
+            refusals.append(error)
+            return None
+
+    vision, audio = served(engine.Vision), served(engine.Audio)
+    if vision is None and audio is None:
+        raise refusals[0]
+    return vision, audio

@@ -45,7 +45,7 @@ class Decoder:
         the decoder's window."""
         settings = config.model_config
         loads = options(config)
-        source = Source.of(settings, config.load_config.download_dir).fetch()
+        source = Source.of(settings, config.load_config.download_dir)
         model = root(source.open(), loads)
         window = model.spec.window
         if settings.max_model_len > window:
