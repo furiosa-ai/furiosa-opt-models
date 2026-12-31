@@ -36,7 +36,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
 
-      - name: Audit direct Python license metadata
+      - name: Audit Python direct dependency license metadata
         run: uv run --locked --only-group dev python scripts/audit_python_license_metadata.py
 
       - name: Audit Python development dependency closure
