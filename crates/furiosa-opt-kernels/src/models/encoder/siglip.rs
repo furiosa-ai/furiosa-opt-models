@@ -1,7 +1,7 @@
 //! SigLIP: text and image encoders, their pairwise logits, and the image tower on its own.
 use super::clip;
-use super::clip::Linear;
-use super::clip::vision::{Body, Layer, Mlp, Norm, Patches, RowNorm};
+use super::clip::text_model::{self, Linear};
+use super::clip::vision_model::{Body, Layer, Mlp, Norm, Patches, RowNorm};
 use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::modules::activation::NewGelu;
@@ -40,7 +40,7 @@ pub type SiglipModel<
 
 /// SigLIP's final text row projected and normalized per input.
 pub type Text<V, P, W, I, H, O, const N: usize> =
-    Readout<Readout<clip::Text<V, P, W, I, H, N, NewGelu>, TextHead<W, O>>, Normalize>;
+    Readout<Readout<text_model::Text<V, P, W, I, H, N, NewGelu>, TextHead<W, O>>, Normalize>;
 
 /// Final text row selection followed by linear projection.
 #[derive(DeviceSend)]
@@ -67,7 +67,7 @@ pub type Image<C, H, W, P, D, I, A, const N: usize> =
     Readout<Readout<VisionBody<C, H, W, P, D, I, A, N>, VisionHead<D, I, A>>, Normalize>;
 
 /// SigLIP text operands; its fixed final-row pooling needs no caller offset.
-pub type Input<W, P, const N: usize> = clip::Operands<W, P, N>;
+pub type Input<W, P, const N: usize> = text_model::Operands<W, P, N>;
 
 /// SigLIP patch features paired with their attention-pooled vector.
 pub type Vision<C, H, W, P, D, I, A, const N: usize> =

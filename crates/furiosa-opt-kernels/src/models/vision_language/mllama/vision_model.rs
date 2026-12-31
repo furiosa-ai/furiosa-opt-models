@@ -1,5 +1,5 @@
 //! Tiled image encoding with intermediate features projected into language width.
-use super::tiles::{Captured, Class, GatedPosition, Mask, Merge, Pad, PatchRows, Positions};
+
 use super::*;
 use crate::Module;
 use crate::functional::convolution::image::Grid;
@@ -7,13 +7,14 @@ use crate::functional::shape::Sum;
 use crate::modules::activation::{Gelu, Tanh};
 use crate::modules::elementwise::Add;
 use crate::modules::identity::{First, Identity};
-use crate::modules::linear;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::vision::Patch;
-use crate::modules::{attention, feedforward, transformer};
-use crate::tensor::{
-    layout::Single, memory::Transfer, prelude::Device, prelude::DeviceSend, scalar::Scalar,
-};
+use crate::modules::{attention, feedforward, linear, transformer};
+use crate::tensor::layout::Single;
+use crate::tensor::memory::Transfer;
+use crate::tensor::prelude;
+use crate::tensor::prelude::{Device, DeviceSend};
+use crate::tensor::scalar::Scalar;
 use std::marker::PhantomData;
 
 /// Local and global image features merged with captures and projected into text width.
@@ -168,3 +169,65 @@ where
         self.add.forward(device, (input, branch, &gate))
     }
 }
+
+// # Positions, class rows, padding and mask of the tiles' rows; which tiles hold an image is the caller's metadata
+
+type Gate = HbmTensor<f32, m![1], m![1]>;
+
+/// Flattened tile and row coordinates.
+#[derive(Clone, Debug)]
+pub struct PatchRows<T, R>(PhantomData<(T, R)>);
+
+impl<T: AxisName, R: AxisName> AxisName for PatchRows<T, R> {
+    const NAME: Ident = Ident::new("ImageRows");
+    const SIZE: usize = T::SIZE * R::SIZE;
+}
+
+/// Final features followed by N captured layers, feature-major within the captures.
+#[derive(Clone, Debug)]
+pub struct Captured<W, const N: usize>(PhantomData<W>);
+
+impl<W: AxisName, const N: usize> AxisName for Captured<W, N> {
+    const NAME: Ident = Ident::new("CapturedFeatures");
+    const SIZE: usize = W::SIZE * (N + 1);
+}
+
+/// x + tanh(gate) * embedding[aspect_id, tile, feature], broadcast over rows.
+#[derive(DeviceSend)]
+pub struct Positions<D: prelude::Scalar, A: AxisName, T: AxisName, W: AxisName> {
+    /// Aspect-ratio table with flattened tile and feature coordinates.
+    pub embedding: HbmTensor<D, m![1], m![A, {Symbol<PatchRows<T,W>>}]>,
+    /// Scalar controlling the table contribution through tanh.
+    pub gate: Gate,
+}
+
+/// `x + (1 - tanh(gate)) * embedding + tanh(gate) * tiles[aspect_id]`.
+#[derive(DeviceSend)]
+pub struct GatedPosition<D: prelude::Scalar, A: AxisName, T: AxisName, R: AxisName, W: AxisName> {
+    /// Shared row positions, broadcast over tiles.
+    pub embedding: HbmTensor<D, m![1], m![R, W]>,
+    /// Aspect-ratio-specific positions with flattened tile, row and feature coordinates.
+    pub tiles: HbmTensor<D, m![1], m![A, {Symbol<PatchRows<T,PatchRows<R,W>>>}]>,
+    /// Scalar blending the shared and aspect-ratio-specific positions through tanh.
+    pub gate: Gate,
+}
+
+/// Prepend the learned class row independently to each tile.
+#[derive(DeviceSend)]
+pub struct Class<D: prelude::Scalar, W: AxisName> {
+    /// Class features shared by all tiles.
+    pub embedding: HbmTensor<D, m![1], m![W]>,
+}
+
+/// Zero-pad each tile's rows to Output, preserving the input rows.
+#[derive(DeviceSend)]
+pub struct Pad<Output>(pub PhantomData<Output>);
+
+/// Remove padded rows; columns are final features then feature-major, layer-minor captures.
+#[derive(DeviceSend)]
+pub struct Merge<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
+
+/// Attention bias is zero for visible pairs and BF16 minimum when both endpoints are masked.
+/// Padded rows and rows of invalid tiles are masked.
+#[derive(DeviceSend)]
+pub struct Mask<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);

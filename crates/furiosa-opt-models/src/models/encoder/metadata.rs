@@ -168,7 +168,7 @@ impl Batch {
 mod tests {
     use super::*;
     use crate::{Dtype, Tensor};
-    use furiosa_opt_kernels::models::vision_language::gemma4_unified::Encoder;
+    use furiosa_opt_kernels::models::vision_language::gemma4::Encoder;
     use furiosa_opt_kernels::tensor::memory::Dram;
 
     /// Launches hold every row of every item once and in order, and none more than the largest.

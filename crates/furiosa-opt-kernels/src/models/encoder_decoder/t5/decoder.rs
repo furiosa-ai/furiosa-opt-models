@@ -1,6 +1,6 @@
 //! Causal decoding appends self history and either creates or reads immutable encoder memory.
 
-use super::{Embedding, Linear, Mask, Norm, Positions, relative};
+use super::{Embedding, Linear, Mask, Norm, Positions, RelativeBias, RelativeTable};
 use crate::Module;
 use crate::modules::attention;
 use crate::modules::attention::dot_product;
@@ -18,7 +18,7 @@ pub type Model<Vocabulary, Width, KvWidth, Heads, Buckets, F, S, const LAYERS: u
         Body<
             Decoder<Vocabulary, Width, KvWidth, Heads, F, LAYERS>,
             Norm<Width>,
-            relative::Bias<relative::Table<Buckets, Heads>, false>,
+            RelativeBias<RelativeTable<Buckets, Heads>, false>,
         >,
         Head<Vocabulary, Width, S>,
     >;

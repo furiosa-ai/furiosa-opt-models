@@ -56,8 +56,8 @@ src/models/diffusion/minimax_h3/transformer/schedule.rs: .relabel x53
 src/models/diffusion/minimax_h3/transformer/schedule.rs: .reshape x16
 src/models/diffusion/minimax_h3/transformer/schedule.rs: .tile x102
 src/models/diffusion/minimax_h3/transformer/schedule.rs: unsafe x16
-src/models/vision_language/gemma4_unified/schedule.rs: .pad
-src/models/vision_language/gemma4_unified/schedule.rs: .relabel x2
-src/models/vision_language/gemma4_unified/schedule.rs: .reshape x2
-src/models/vision_language/gemma4_unified/schedule.rs: .tile x2
-src/models/vision_language/gemma4_unified/schedule.rs: unsafe x2
+src/models/vision_language/gemma4/schedule.rs: .pad
+src/models/vision_language/gemma4/schedule.rs: .relabel x2
+src/models/vision_language/gemma4/schedule.rs: .reshape x2
+src/models/vision_language/gemma4/schedule.rs: .tile x2
+src/models/vision_language/gemma4/schedule.rs: unsafe x2

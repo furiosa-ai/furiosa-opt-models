@@ -6,7 +6,7 @@ use crate::checkpoint::config::PREFIX;
 use crate::checkpoint::config::encoder::gemma4_unified as config;
 use crate::models::encoder::{AudioProgram, VisionProgram};
 use furiosa_opt_kernels::Scheduled;
-use furiosa_opt_kernels::models::vision_language::gemma4_unified;
+use furiosa_opt_kernels::models::vision_language::gemma4;
 use furiosa_opt_kernels::tensor::memory::Dram;
 
 /// Gemma 4, whose one checkpoint stores the encoders of both modalities.
@@ -14,10 +14,10 @@ const GEMMA4: &str = "Gemma4UnifiedForConditionalGeneration";
 
 /// Every encoder of images.
 pub(crate) static VISION_ENCODERS: &[Entry<VisionProgram>] = &[Entry::vision::<
-    Scheduled<gemma4_unified::Encoder<Dram>>,
+    Scheduled<gemma4::Encoder<Dram>>,
 >(GEMMA4, "12B", config::check)
 .scoped(PREFIX)];
 
 /// Every encoder of audio.
 pub(crate) static AUDIO_ENCODERS: &[Entry<AudioProgram>] =
-    &[Entry::audio::<gemma4_unified::Encoder<Dram>>(GEMMA4, "12B", config::check).scoped(PREFIX)];
+    &[Entry::audio::<gemma4::Encoder<Dram>>(GEMMA4, "12B", config::check).scoped(PREFIX)];

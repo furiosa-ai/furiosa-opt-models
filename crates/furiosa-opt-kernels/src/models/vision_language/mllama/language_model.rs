@@ -1,5 +1,5 @@
 //! Self-attention decoding interleaved with gated reads of cached image features.
-use super::{encoder, *};
+use super::*;
 use crate::Module;
 use crate::functional::attention::table::{KeyValue, Read, Selection};
 use crate::functional::embedding::gather::RowStorage;
@@ -20,7 +20,7 @@ use crate::tensor::{memory::Transfer, prelude::Device, prelude::DeviceSend, scal
 use std::marker::PhantomData;
 
 /// The image encoder and the decoder whose cross-attention layers read its features.
-pub type Model = multimodal::EncoderDecoder<vision::Model, Decoder>;
+pub type Model = multimodal::EncoderDecoder<vision_model::Model, Decoder>;
 
 /// Normalized text body followed by its vocabulary head.
 pub type Decoder = language::Readout<Body, Logits>;
@@ -110,7 +110,7 @@ impl<Q: AxisName> Module<&mut Input<Q, ()>> for Body {
     }
 }
 
-impl<Q: AxisName> Module<&mut Input<Q>> for encoder::Model {
+impl<Q: AxisName> Module<&mut Input<Q>> for ImageEncoder {
     type Output = Rows<bf16, Q, Hidden>;
 
     fn forward(&self, device: &mut Device, input: &mut Input<Q>) -> Self::Output {

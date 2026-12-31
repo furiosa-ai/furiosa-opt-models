@@ -2,10 +2,3 @@ src/models/decoder/channel_scaled.rs
 src/models/decoder/dense.rs
 src/models/decoder/launch.rs
 src/models/decoder/rows.rs
-src/models/encoder/clip/pool.rs
-src/models/encoder_decoder/t5/relative.rs
-src/models/vision_language/gemma4_unified/mod.rs
-src/models/vision_language/gemma4_unified/position.rs
-src/models/vision_language/gemma4_unified/schedule.rs
-src/models/vision_language/llava/embedding.rs
-src/models/vision_language/mllama/tiles.rs

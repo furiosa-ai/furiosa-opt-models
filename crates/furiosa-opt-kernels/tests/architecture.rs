@@ -263,7 +263,7 @@ const PUBLISHED: &[(&str, &[&str])] = &[
     ),
     ("encoder", &["bert", "clip", "siglip", "xlm_roberta"]),
     ("encoder_decoder", &["mt5", "t5", "whisper"]),
-    ("vision_language", &["llava", "mllama"]),
+    ("vision_language", &["gemma4", "llava", "mllama"]),
 ];
 
 /// What Hugging Face and Diffusers call the parts of a model that have a config of their own.
@@ -273,11 +273,9 @@ const COMPONENTS: &[&str] = &[
     "decoder",
     "encoder",
     "image_encoder",
-    "language",
     "language_model",
     "multi_modal_projector",
     "scheduler",
-    "text",
     "text_encoder",
     "text_encoder_2",
     "text_model",
@@ -285,7 +283,6 @@ const COMPONENTS: &[&str] = &[
     "unet",
     "vae",
     "video_vae",
-    "vision",
     "vision_model",
     "vision_tower",
     "vocoder",

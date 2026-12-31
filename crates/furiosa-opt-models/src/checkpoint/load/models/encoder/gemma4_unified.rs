@@ -1,6 +1,6 @@
 //! [`Load`] implementation for the root of the media encoders.
 
-use furiosa_opt_kernels::models::vision_language::gemma4_unified::Embedders;
+use furiosa_opt_kernels::models::vision_language::gemma4::Embedders;
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};

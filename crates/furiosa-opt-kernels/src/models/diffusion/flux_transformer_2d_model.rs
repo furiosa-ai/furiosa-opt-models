@@ -14,7 +14,7 @@ use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::functional::rotary;
 use crate::functional::shape::{Sum, reshape};
 use crate::models::diffusion::autoencoder_kl;
-use crate::models::encoder::clip;
+use crate::models::encoder::clip::text_model;
 use crate::models::encoder_decoder::t5;
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product::DotProduct;
@@ -902,13 +902,13 @@ pub mod encode {
     }
 
     /// Unprojected pooled text features from the smaller text tower.
-    pub type Clip = clip::Encoder<
-        clip::Text<Width<49408>, Tokens<77>, Width<768>, Width<3072>, Width<12>, 12>,
+    pub type Clip = text_model::Encoder<
+        text_model::Text<Width<49408>, Tokens<77>, Width<768>, Width<3072>, Width<12>, 12>,
         Identity,
     >;
 
     /// Token-level text features from the gated feed-forward tower.
-    pub type T5 = t5::Encoder<
+    pub type T5 = t5::encoder::Encoder<
         Width<32128>,
         Width<4096>,
         Width<4096>,
@@ -930,11 +930,15 @@ pub mod encode {
     pub type Coordinates = HbmTensor<f32, m![1], m![{Symbol<Sum<Text,Patches>>},3]>;
 
     /// Text operands and byte offset of the selected pooling row.
-    pub type ClipInput = (clip::Operands<Width<768>, Tokens<77>, 12>, Offset);
+    pub type ClipInput = (text_model::Operands<Width<768>, Tokens<77>, 12>, Offset);
 
     /// Text operands and coordinates in the same joint row order as attention.
     #[derive(DeviceSend)]
-    pub struct Context<C = ClipInput, T = t5::Context<Width<4096>, Text, 24>, R = Coordinates> {
+    pub struct Context<
+        C = ClipInput,
+        T = t5::encoder::Context<Width<4096>, Text, 24>,
+        R = Coordinates,
+    > {
         /// Pooled text inputs and row selection.
         pub clip: C,
         /// Token text inputs and writable layer captures.

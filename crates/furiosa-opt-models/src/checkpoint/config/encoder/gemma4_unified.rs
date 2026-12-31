@@ -5,9 +5,7 @@
 use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::{fixed, parse};
-use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
-    Embed, Positions, Samples, Text,
-};
+use furiosa_opt_kernels::models::vision_language::gemma4::{Embed, Positions, Samples, Text};
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
 

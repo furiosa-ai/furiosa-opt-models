@@ -1,8 +1,8 @@
 //! CLIP patch features at the configured layer, followed by the learned image projector.
 
-use super::language::Hidden;
+use super::language_model::Hidden;
 use crate::Module;
-use crate::models::encoder::clip::vision;
+use crate::models::encoder::clip::vision_model;
 use crate::modules::activation::Gelu;
 use crate::modules::elementwise::Convert as Cast;
 use crate::modules::feedforward::Mlp;
@@ -31,8 +31,16 @@ where
     }
 }
 
-type Body =
-    vision::ClipBody<Channels, Height, Width, Patch, Embedding, Intermediate, Heads, SELECTED>;
+type Body = vision_model::ClipBody<
+    Channels,
+    Height,
+    Width,
+    Patch,
+    Embedding,
+    Intermediate,
+    Heads,
+    SELECTED,
+>;
 
 type Offsets = HbmTensor<i32, m![1], m![Patches]>;
 
@@ -60,19 +68,19 @@ type Linear<I, O> =
     linear::Linear<HbmTensor<f32, m![1], m![O, I]>, [HbmTensor<f32, m![1], m![O]>; 1]>;
 
 /// RGB image in channel, row, column order.
-pub type Pixels = vision::Pixels<Channels, Height, Width>;
+pub type Pixels = vision_model::Pixels<Channels, Height, Width>;
 
 /// Spatial patch count, excluding the class token.
-pub type Patches = vision::Patches<Height, Width, Patch>;
+pub type Patches = vision_model::Patches<Height, Width, Patch>;
 
 /// Encoder rows, including the leading class token.
-pub type Tokens = vision::Tokens<Height, Width, Patch>;
+pub type Tokens = vision_model::Tokens<Height, Width, Patch>;
 
 /// Selected image patch features before projection into language width.
 pub type Features = Rows<f32, Patches, Embedding>;
 
 /// Pixels and writable captures for the selected encoder depth.
-pub type Context = vision::Context<Pixels, Embedding, Tokens, SELECTED>;
+pub type Context = vision_model::Context<Pixels, Embedding, Tokens, SELECTED>;
 
 /// Projected image patch rows used to replace language placeholders.
 pub type Projected = Rows<bf16, Patches, Hidden>;
