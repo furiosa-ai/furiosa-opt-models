@@ -3,7 +3,7 @@ use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::functional::embedding::gather::RowStorage;
 use crate::modules::indexing::Gather;
-use crate::primitives::layout::Single;
+use crate::tensor::layout::Single;
 use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 

@@ -118,7 +118,7 @@ where
                 .view()
                 .reshape::<Chips, ActCluster, ActSlice, WeightElem>()
         };
-        check_fp8_geometry::<ActCluster, ActSlice, ScaleSlice, Lane, TrfElem, WeightElem>();
+        check_geometry::<ActCluster, ActSlice, ScaleSlice, Lane, TrfElem, WeightElem>();
         layout::check_scales::<ActScale, WeightScaleVrf>();
         const {
             assert!(
@@ -193,7 +193,7 @@ where
             &VrfTensor<f32, Chips, Cluster, DstSlice, ScaleElem>,
         ),
     ) -> Self::Output {
-        check_fp8_geometry::<Cluster, Slice, DstSlice, Lane, TrfElem, WeightElem>();
+        check_geometry::<Cluster, Slice, DstSlice, Lane, TrfElem, WeightElem>();
         const {
             assert!(
                 ScaleElem::SIZE * size_of::<f32>() <= VRF_SCALE_LIMIT,
@@ -326,7 +326,7 @@ where
     }
 }
 
-fn check_fp8_geometry<Cluster, Slice, DstSlice, Lane, TrfElem, WeightElem>()
+fn check_geometry<Cluster, Slice, DstSlice, Lane, TrfElem, WeightElem>()
 where
     Cluster: M,
     Slice: M + 'static,

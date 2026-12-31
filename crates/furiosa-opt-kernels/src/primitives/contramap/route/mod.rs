@@ -6,8 +6,8 @@ use furiosa_opt_std::prelude::*;
 use super::{Contramap, PktElem, PktTime};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::layout::{Packet, SizeOf, Switched};
 use crate::primitives::hardware::ve::{Beside, Call, Order, Sink};
+use crate::tensor::layout::{Packet, SizeOf, Switched};
 use layout::{Extent, Part, Route};
 
 mod broadcast;
@@ -54,7 +54,137 @@ where
                 .view()
                 .reshape::<Chips, DstCluster, SrcSlice, SrcElem>()
         };
-        switch_dm(&mut device.sub, view)
+        let unit = &mut device.sub;
+        type Pkt<D> = Symbol<Packet<D>>;
+        type Aligned<S, To> = <S as Switched>::NamedBy<To>;
+        type FlatElem<E> = Symbol<SizeOf<E>>;
+        const {
+            assert!(
+                SrcSlice::SIZE == Aligned::<SrcSlice, DstSlice>::SIZE,
+                "Switch Dm -> Dm aligned slice count must match"
+            );
+        }
+        if const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::broadcast_layout().permute }
+        {
+            let bcast =
+                const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::broadcast_layout() };
+            type BcastTime<SS, SE, DS, DE, D> = Pair<
+                PktTime<D, SE>,
+                Modulo<
+                    Stride<
+                        PktTime<D, DE>,
+                        Symbol<Extent<{ Part::BroadcastPost }, false, SS, SE, DS, DE, Pkt<D>>>,
+                    >,
+                    Symbol<Extent<{ Part::BroadcastSlice }, false, SS, SE, DS, DE, Pkt<D>>>,
+                >,
+            >;
+            // SAFETY: equivalent physical slice count; Broadcast slots carry identical data.
+            let view = unsafe {
+                view.reshape::<Chips, DstCluster, Aligned<SrcSlice, DstSlice>, SrcElem>()
+            };
+            return pass::<
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                PktTime<D, SrcElem>,
+                BcastTime<SrcSlice, SrcElem, DstSlice, DstElem, D>,
+                _,
+                _,
+            >(unit, view, bcast.config);
+        }
+        let config = Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG;
+        if const {
+            SrcElem::CONST.try_split_tail(Packet::<D>::SIZE).is_none()
+                || (SrcElem::SIZE == DstElem::SIZE
+                    && (SrcElem::SIZE == Packet::<D>::SIZE
+                        || matches!(
+                            Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG,
+                            SwitchConfig::Transpose { .. }
+                        )))
+        } {
+            let out: DmTensor<D, Chips, DstCluster, DstSlice, FlatElem<DstElem>> = if const {
+                matches!(
+                    Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG,
+                    SwitchConfig::Transpose { .. }
+                )
+            } {
+                // SAFETY: identical slice/element counts; PreTrans aligns Broadcast slots for Transpose.
+                let flat = unsafe {
+                    view.reshape::<
+                            Chips,
+                            DstCluster,
+                            PreTrans<SrcSlice, SrcElem, DstSlice, DstElem, D>,
+                            FlatElem<SrcElem>,
+                        >()
+                };
+                whole(unit, flat, config)
+            } else {
+                // SAFETY: identical slice count and flat element count; slice routing preserves Elem.
+                let flat = unsafe {
+                    view.reshape::<Chips, DstCluster, Aligned<SrcSlice, DstSlice>, FlatElem<SrcElem>>()
+                };
+                whole(unit, flat, config)
+            };
+            // SAFETY: SrcElem == DstElem and FlatElem<DstElem>::SIZE == DstElem::SIZE.
+            return unsafe { out.reshape::<Chips, DstCluster, DstSlice, DstElem>() };
+        }
+        if const {
+            matches!(
+                Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG,
+                SwitchConfig::InterTranspose { .. }
+            )
+        } {
+            let layout =
+                const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::inter_layout() };
+            if layout.permute {
+                type PermTime<const PART: Part, SS, SE, DS, DE, D, TMap> = Pair<
+                    Pair<
+                        Stride<TMap, Symbol<Extent<PART, true, SS, SE, DS, DE, Pkt<D>>>>,
+                        Modulo<TMap, Symbol<Extent<PART, false, SS, SE, DS, DE, Pkt<D>>>>,
+                    >,
+                    Modulo<
+                        Stride<TMap, Symbol<Extent<PART, false, SS, SE, DS, DE, Pkt<D>>>>,
+                        Symbol<Extent<{ Part::InterSlice }, false, SS, SE, DS, DE, Pkt<D>>>,
+                    >,
+                >;
+                return pass::<
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    PermTime<
+                        { Part::InterSource },
+                        SrcSlice,
+                        SrcElem,
+                        DstSlice,
+                        DstElem,
+                        D,
+                        PktTime<D, SrcElem>,
+                    >,
+                    PermTime<
+                        { Part::InterTarget },
+                        SrcSlice,
+                        SrcElem,
+                        DstSlice,
+                        DstElem,
+                        D,
+                        PktTime<D, DstElem>,
+                    >,
+                    _,
+                    _,
+                >(unit, view, layout.config);
+            }
+            return whole(unit, view, config);
+        }
+        // SAFETY: equivalent physical slice count; Broadcast slots carry identical data.
+        let view =
+            unsafe { view.reshape::<Chips, DstCluster, Aligned<SrcSlice, DstSlice>, SrcElem>() };
+        whole(unit, view, config)
     }
 }
 
@@ -109,164 +239,6 @@ where
         .collect::<O::Time, O::Packet>()
         .commit_trim::<O::Kept>()
         .commit_to(sink)
-}
-
-/// Resolves `SwitchConfig` from `(SrcSlice, SrcTime) -> (DstSlice, DstTime)` at compile time.
-const fn switch_config<SrcSlice, SrcTime, DstSlice, DstTime>() -> SwitchConfig
-where
-    SrcSlice: Switched,
-    SrcTime: M + 'static,
-    DstSlice: M + 'static,
-    DstTime: M + 'static,
-{
-    Route::resolve(
-        SrcSlice::CONST,
-        SrcTime::CONST,
-        DstSlice::CONST,
-        DstTime::CONST,
-    )
-}
-
-fn switch_dm<const T: Tu, D, Chips, Cluster, SrcSlice, SrcElem, DstSlice, DstElem>(
-    tu: &mut TuContext<T>,
-    input: DmTensorView<'_, D, Chips, Cluster, SrcSlice, SrcElem>,
-) -> DmTensor<D, Chips, Cluster, DstSlice, DstElem>
-where
-    D: MaterializableScalar,
-    Chips: M,
-    Cluster: M,
-    SrcSlice: Switched,
-    SrcElem: M + 'static,
-    DstSlice: M + 'static,
-    DstElem: M + 'static,
-{
-    type Pkt<D> = Symbol<Packet<D>>;
-    type Aligned<S, To> = <S as Switched>::NamedBy<To>;
-    type FlatElem<E> = Symbol<SizeOf<E>>;
-    const {
-        assert!(
-            SrcSlice::SIZE == Aligned::<SrcSlice, DstSlice>::SIZE,
-            "Switch Dm -> Dm aligned slice count must match"
-        );
-    }
-    if const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::broadcast_layout().permute } {
-        let bcast =
-            const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::broadcast_layout() };
-        type BcastTime<SS, SE, DS, DE, D> = Pair<
-            PktTime<D, SE>,
-            Modulo<
-                Stride<
-                    PktTime<D, DE>,
-                    Symbol<Extent<{ Part::BroadcastPost }, false, SS, SE, DS, DE, Pkt<D>>>,
-                >,
-                Symbol<Extent<{ Part::BroadcastSlice }, false, SS, SE, DS, DE, Pkt<D>>>,
-            >,
-        >;
-        // SAFETY: equivalent physical slice count; Broadcast slots carry identical data.
-        let view =
-            unsafe { input.reshape::<Chips, Cluster, Aligned<SrcSlice, DstSlice>, SrcElem>() };
-        return pass::<
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            PktTime<D, SrcElem>,
-            BcastTime<SrcSlice, SrcElem, DstSlice, DstElem, D>,
-            _,
-            _,
-        >(tu, view, bcast.config);
-    }
-    let config = Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG;
-    if const {
-        SrcElem::CONST.try_split_tail(Packet::<D>::SIZE).is_none()
-            || (SrcElem::SIZE == DstElem::SIZE
-                && (SrcElem::SIZE == Packet::<D>::SIZE
-                    || matches!(
-                        Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG,
-                        SwitchConfig::Transpose { .. }
-                    )))
-    } {
-        let out: DmTensor<D, Chips, Cluster, DstSlice, FlatElem<DstElem>> = if const {
-            matches!(
-                Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG,
-                SwitchConfig::Transpose { .. }
-            )
-        } {
-            // SAFETY: identical slice/element counts; PreTrans aligns Broadcast slots for Transpose.
-            let flat = unsafe {
-                input.reshape::<
-                        Chips,
-                        Cluster,
-                        PreTrans<SrcSlice, SrcElem, DstSlice, DstElem, D>,
-                        FlatElem<SrcElem>,
-                    >()
-            };
-            whole(tu, flat, config)
-        } else {
-            // SAFETY: identical slice count and flat element count; slice routing preserves Elem.
-            let flat = unsafe {
-                input.reshape::<Chips, Cluster, Aligned<SrcSlice, DstSlice>, FlatElem<SrcElem>>()
-            };
-            whole(tu, flat, config)
-        };
-        // SAFETY: SrcElem == DstElem and FlatElem<DstElem>::SIZE == DstElem::SIZE.
-        return unsafe { out.reshape::<Chips, Cluster, DstSlice, DstElem>() };
-    }
-    if const {
-        matches!(
-            Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG,
-            SwitchConfig::InterTranspose { .. }
-        )
-    } {
-        let layout =
-            const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::inter_layout() };
-        if layout.permute {
-            type PermTime<const PART: Part, SS, SE, DS, DE, D, TMap> = Pair<
-                Pair<
-                    Stride<TMap, Symbol<Extent<PART, true, SS, SE, DS, DE, Pkt<D>>>>,
-                    Modulo<TMap, Symbol<Extent<PART, false, SS, SE, DS, DE, Pkt<D>>>>,
-                >,
-                Modulo<
-                    Stride<TMap, Symbol<Extent<PART, false, SS, SE, DS, DE, Pkt<D>>>>,
-                    Symbol<Extent<{ Part::InterSlice }, false, SS, SE, DS, DE, Pkt<D>>>,
-                >,
-            >;
-            return pass::<
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                PermTime<
-                    { Part::InterSource },
-                    SrcSlice,
-                    SrcElem,
-                    DstSlice,
-                    DstElem,
-                    D,
-                    PktTime<D, SrcElem>,
-                >,
-                PermTime<
-                    { Part::InterTarget },
-                    SrcSlice,
-                    SrcElem,
-                    DstSlice,
-                    DstElem,
-                    D,
-                    PktTime<D, DstElem>,
-                >,
-                _,
-                _,
-            >(tu, input, layout.config);
-        }
-        return whole(tu, input, config);
-    }
-    // SAFETY: equivalent physical slice count; Broadcast slots carry identical data.
-    let view = unsafe { input.reshape::<Chips, Cluster, Aligned<SrcSlice, DstSlice>, SrcElem>() };
-    whole(tu, view, config)
 }
 
 /// A pass along `config` that reads and writes elements in their own order.

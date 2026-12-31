@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{DPE_ACC_CAPACITY, DPE_CHUNK_BYTES, LANES, Operand, TRF_HALF, VRF_SCALE_LIMIT};
 use crate::primitives::hardware::engine::SLICES;
-use crate::primitives::hardware::layout::SizeOf;
+use crate::tensor::layout::SizeOf;
 
 /// Bytes a fused transpose turns: one packet of the engine.
 const FLIT: usize = 32;
@@ -35,7 +35,7 @@ impl<const PART: PacketPart, W: Operand<true>, T: Operand, const ELEM_BYTES: usi
         PacketPart::Po => "PacketPo",
     });
     const SIZE: usize = {
-        let (po, pk) = packet::<W, T, ELEM_BYTES>();
+        let Split { po, pk } = packet::<W, T, ELEM_BYTES>();
         let unpacked = po == 1 && pk == DPE_CHUNK_BYTES / ELEM_BYTES;
         match PART {
             PacketPart::Po => {
@@ -115,52 +115,63 @@ impl<const PART: DstPart, OutSlice: M + 'static, Lane: M + 'static, DstElem: M +
     });
     const SIZE: usize = match PART {
         DstPart::Out => act_out::<OutSlice, Lane, DstElem>(),
-        DstPart::Rows => act_rows::<OutSlice, Lane, DstElem>(),
+        DstPart::Rows => rows::<OutSlice, Lane, DstElem>(),
     };
 }
 
-/// Validates `(Po, Pk)` packet-packing and DPE accumulator capacity (`8 * InnerTime * Po <= 1024`).
-const fn fits(
-    po: usize,
-    pk: usize,
-    elem_bytes: usize,
-    k_slice: usize,
-    out_slice: usize,
-    inner_time: usize,
-    lane: usize,
-) -> bool {
-    let po_ok = matches!(po, 1 | 2 | 4 | 8);
-    let pk_ok = if elem_bytes == 1 {
-        matches!(pk, 64 | 32 | 16 | 8)
-    } else if elem_bytes == 2 {
-        matches!(pk, 32 | 16 | 8)
-    } else {
-        false
-    };
-    let pkt_bytes = po * pk * elem_bytes;
-    let pkt_ok = matches!(pkt_bytes, 32 | 64);
-    let k_min = DPE_CHUNK_BYTES / elem_bytes;
-    let k_ok = k_slice >= k_min && k_slice.is_multiple_of(pk);
-    let out_ok = out_slice > 0 && out_slice.is_multiple_of(po);
-    let acc_ok = lane == LANES && LANES * inner_time * po <= DPE_ACC_CAPACITY;
-    po_ok && pk_ok && pkt_ok && k_ok && out_ok && acc_ok
+/// The outputs of a packet, and the elements of `K` for each.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Split {
+    pub(super) po: usize,
+    pub(super) pk: usize,
 }
 
-/// `(Po, Pk)`: the outputs of a packet, and the elements of `K` for each.
-pub(super) const fn packet<W: Operand<true>, T: Operand, const ELEM_BYTES: usize>() -> (usize, usize)
-{
+impl Split {
+    /// Whether packets of elements of `bytes` pack so, within the accumulators of a DPE
+    /// (`8 * inner_time * po <= 1024`).
+    const fn fits(
+        self,
+        bytes: usize,
+        k_slice: usize,
+        out_slice: usize,
+        inner_time: usize,
+        lane: usize,
+    ) -> bool {
+        let po_ok = matches!(self.po, 1 | 2 | 4 | 8);
+        let pk_ok = if bytes == 1 {
+            matches!(self.pk, 64 | 32 | 16 | 8)
+        } else if bytes == 2 {
+            matches!(self.pk, 32 | 16 | 8)
+        } else {
+            false
+        };
+        let pkt_bytes = self.po * self.pk * bytes;
+        let pkt_ok = matches!(pkt_bytes, 32 | 64);
+        let k_min = DPE_CHUNK_BYTES / bytes;
+        let k_ok = k_slice >= k_min && k_slice.is_multiple_of(self.pk);
+        let out_ok = out_slice > 0 && out_slice.is_multiple_of(self.po);
+        let acc_ok = lane == LANES && LANES * inner_time * self.po <= DPE_ACC_CAPACITY;
+        po_ok && pk_ok && pkt_ok && k_ok && out_ok && acc_ok
+    }
+}
+
+/// How the operands split a packet.
+pub(super) const fn packet<W: Operand<true>, T: Operand, const ELEM_BYTES: usize>() -> Split {
     let chunk = DPE_CHUNK_BYTES / ELEM_BYTES;
     if W::SPLIT > 0 {
-        (W::Inner::SIZE, W::SPLIT)
+        Split {
+            po: W::Inner::SIZE,
+            pk: W::SPLIT,
+        }
     } else if let Some(po) = chunk.checked_div(T::SPLIT) {
-        (po, T::SPLIT)
+        Split { po, pk: T::SPLIT }
     } else {
-        (1, chunk)
+        Split { po: 1, pk: chunk }
     }
 }
 
 pub(super) const fn is_packed<W: Operand<true>, T: Operand, const ELEM_BYTES: usize>() -> bool {
-    let (po, pk) = packet::<W, T, ELEM_BYTES>();
+    let Split { po, pk } = packet::<W, T, ELEM_BYTES>();
     po > 1 || pk < DPE_CHUNK_BYTES / ELEM_BYTES
 }
 
@@ -168,7 +179,7 @@ pub(super) fn check_packet<W: Operand<true>, T: Operand, Lane: M, const ELEM_BYT
     const {
         let () = W::VALID;
         let () = T::VALID;
-        let (po, pk) = packet::<W, T, ELEM_BYTES>();
+        let Split { po, pk } = packet::<W, T, ELEM_BYTES>();
         let flit = (DPE_CHUNK_BYTES / 2) / ELEM_BYTES;
         assert!(
             W::K::CONST.eq(T::K::CONST),
@@ -186,9 +197,7 @@ pub(super) fn check_packet<W: Operand<true>, T: Operand, Lane: M, const ELEM_BYT
             "unpacked DM weights only support Po=2 at one-flit Pk; packet-pack weights for finer Pk"
         );
         assert!(
-            fits(
-                po,
-                pk,
+            Split { po, pk }.fits(
                 ELEM_BYTES,
                 T::K::SIZE,
                 W::Rows::SIZE,
@@ -283,16 +292,16 @@ pub(super) fn check_scales<ActScale: M, WeightScale: M>() {
     }
 }
 
-pub(super) const fn act_out_major<Lane: M + 'static, DstElem: M + 'static>() -> bool {
+pub(super) const fn out_major<Lane: M + 'static, DstElem: M + 'static>() -> bool {
     matches!(
         DstElem::CONST.try_split_tail(Lane::SIZE),
         Some((_, tail)) if tail.eq(Lane::CONST)
     )
 }
 
-pub(super) const fn act_rows<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static>()
--> usize {
-    if act_out_major::<Lane, DstElem>() {
+pub(super) const fn rows<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static>() -> usize
+{
+    if out_major::<Lane, DstElem>() {
         DstElem::CONST
             .split_trailing_disjoint(OutSlice::CONST)
             .1
@@ -307,7 +316,7 @@ pub(super) const fn act_rows<OutSlice: M + 'static, Lane: M + 'static, DstElem: 
 
 pub(super) const fn act_out<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static>()
 -> usize {
-    DstElem::SIZE / act_rows::<OutSlice, Lane, DstElem>()
+    DstElem::SIZE / rows::<OutSlice, Lane, DstElem>()
 }
 
 pub(super) fn check_scatter<
@@ -317,8 +326,8 @@ pub(super) fn check_scatter<
     DstElem: M + 'static,
 >() {
     const {
-        let out_major = act_out_major::<Lane, DstElem>();
-        let dst_rows = act_rows::<OutSlice, Lane, DstElem>();
+        let out_major = out_major::<Lane, DstElem>();
+        let dst_rows = rows::<OutSlice, Lane, DstElem>();
         let dst_out = DstElem::SIZE / dst_rows;
         assert!(
             OutSlice::CONST.disjoint(Rows::CONST),
@@ -349,8 +358,8 @@ pub(super) const fn scatter_transpose<
 >(
     split_k: bool,
 ) -> bool {
-    let out_major = act_out_major::<Lane, DstElem>();
-    let dst_trf_rows = act_rows::<OutSlice, Lane, DstElem>() / Lane::SIZE;
+    let out_major = out_major::<Lane, DstElem>();
+    let dst_trf_rows = rows::<OutSlice, Lane, DstElem>() / Lane::SIZE;
     if out_major {
         false
     } else if split_k {
@@ -364,13 +373,13 @@ pub(super) const fn scatter_transpose<
 mod tests {
     use super::*;
 
-    /// [`fits`] enforces packet byte width, alignment, and DPE accumulator capacity.
+    /// [`Split::fits`] enforces packet byte width, alignment, and DPE accumulator capacity.
     #[test]
     fn validates_packet_geometry_and_acc_capacity() {
-        assert!(fits(1, 64, 1, 128, 32, 4, 8));
-        assert!(fits(4, 16, 1, 128, 32, 4, 8));
-        assert!(fits(2, 16, 2, 64, 32, 4, 8));
-        assert!(!fits(8, 8, 1, 128, 32, 17, 8));
-        assert!(!fits(3, 16, 1, 128, 32, 4, 8));
+        assert!(Split { po: 1, pk: 64 }.fits(1, 128, 32, 4, 8));
+        assert!(Split { po: 4, pk: 16 }.fits(1, 128, 32, 4, 8));
+        assert!(Split { po: 2, pk: 16 }.fits(2, 64, 32, 4, 8));
+        assert!(!Split { po: 8, pk: 8 }.fits(1, 128, 32, 17, 8));
+        assert!(!Split { po: 3, pk: 16 }.fits(1, 128, 32, 4, 8));
     }
 }

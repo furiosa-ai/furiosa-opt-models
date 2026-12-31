@@ -2,5 +2,4 @@
 //! tensors and the vector engine. It knows no primitive.
 
 pub(crate) mod engine;
-pub mod layout;
 pub mod ve;

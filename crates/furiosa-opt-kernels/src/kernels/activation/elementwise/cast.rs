@@ -1,23 +1,10 @@
 //! Convert tensor elements while preserving their logical row and feature axes.
 
 use super::Flat;
-use crate::primitives::layout;
 use crate::primitives::order::Packets;
 use crate::primitives::{Map, map};
+use crate::tensor::{layout, view};
 use furiosa_opt_std::prelude::*;
-
-/// A narrow float format, by the largest finite magnitude its quantizers scale a group to.
-pub(crate) trait Finite {
-    const LARGEST: f32;
-}
-
-impl Finite for f8e4m3 {
-    const LARGEST: f32 = 448.0;
-}
-
-impl Finite for f4e2m1 {
-    const LARGEST: f32 = 6.0;
-}
 
 // An owned identity cast forwards the allocation, without a device instruction or copy.
 /// How the flattened elements move: fetched as wide as `D` packs them.
@@ -77,15 +64,13 @@ pub fn cast<
     input: &DmTensor<In, X, C, S, E>,
 ) -> DmTensor<Out, X, C, S, E> {
     const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-    // SAFETY: flattening preserves slice ownership and contiguous element order.
-    let input = unsafe { input.view().reshape::<X, C, S, m![{ Symbol<Flat<E>> }]>() };
+    let input = view::flatten(input.view());
     let output = map(
         device,
         Map::<DmTensor<Out, X, C, S, m![{ Symbol<Flat<E>> }]>, Order<In, E>>::on(|x| x),
         input,
     );
-    // SAFETY: inverse of the local flattening above.
-    unsafe { output.reshape() }
+    view::unflatten(output)
 }
 
 pub(crate) fn cast_codes<In, Out, Chips: M, K: M, S: M, E: M + 'static>(
@@ -97,13 +82,11 @@ where
     Out: MaterializableScalar,
     f32: CastEngineCast<Out>,
 {
-    // SAFETY: flatten the physical element order within each unchanged DM slice.
-    let input = unsafe { input.reshape::<Chips, K, S, m![{ Symbol<Flat<E>> }]>() };
+    let input = view::flatten(input.view());
     let output = map(
         device,
         Map::<DmTensor<Out, Chips, K, S, m![{ Symbol<Flat<E>> }]>, Order<In, E>>::cast(),
-        input.view(),
+        input,
     );
-    // SAFETY: conversion preserves each element's physical position; restore its labels.
-    unsafe { output.reshape() }
+    view::unflatten(output)
 }

@@ -3,6 +3,8 @@
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
+use super::relate::innermost_divisible;
+
 axes![Single = 1, Eight = 8, Sixteen = 16];
 
 /// Row tile bounded by N; a non-divisible capacity falls back to one lane group.
@@ -44,7 +46,7 @@ pub(crate) type BroadcastSlices = m![1 # 256];
 
 /// Flattened logical element count, independent of the input's named axes.
 #[derive(Clone, Debug)]
-pub(crate) struct Flat<S>(PhantomData<S>);
+pub struct Flat<S>(PhantomData<S>);
 
 impl<S: M + 'static> AxisName for Flat<S> {
     const NAME: Ident = Ident::new("Flat");
@@ -90,4 +92,17 @@ pub struct Packet<D>(PhantomData<D>);
 impl<D: Scalar> AxisName for Packet<D> {
     const NAME: Ident = Ident::new("Packet");
     const SIZE: usize = 256 / D::BITS;
+}
+
+/// Values of `D` a fetch of `E` takes a packet: 16 where they are two bytes each and lie together.
+#[derive(Clone, Debug)]
+pub(crate) struct FetchWidth<D, E>(PhantomData<(D, E)>);
+
+impl<D: Scalar, E: M + 'static> AxisName for FetchWidth<D, E> {
+    const NAME: Ident = Ident::new("Fetched");
+    const SIZE: usize = if D::BITS == 16 && innermost_divisible(E::CONST, 16) {
+        16
+    } else {
+        8
+    };
 }

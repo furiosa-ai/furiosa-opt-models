@@ -7,7 +7,7 @@ use super::{FP8_BYTES, OutSlice, PktTime, Po, Rows, TrfRows};
 use crate::primitives::contract::Operand;
 use crate::primitives::contract::layout::{self, DstOutCol, DstOutRow, DstTrfCol, DstTrfRow};
 use crate::primitives::contract::sums::{reorder, store, store_turned, turn};
-use crate::primitives::hardware::layout::{SizeOf, same_mapping};
+use crate::tensor::layout::{SizeOf, same_mapping};
 
 pub(super) fn commit_packed<
     DstD,
@@ -43,13 +43,13 @@ pub(super) fn commit_packed<
     type O<W> = OutSlice<W>;
     let packed_dst = const {
         layout::packed_act::<O<WeightElem>, TrfRows<TrfElem>, Lane, DstElem>(
-            layout::packet::<WeightElem, TrfElem, FP8_BYTES>().0,
+            layout::packet::<WeightElem, TrfElem, FP8_BYTES>().po,
         )
     };
     if !packed_dst {
         layout::check_scatter::<O<WeightElem>, Rows<TrfElem, Lane>, Lane, DstElem>();
     }
-    let out_major = const { layout::act_out_major::<Lane, DstElem>() };
+    let out_major = const { layout::out_major::<Lane, DstElem>() };
     if packed_dst {
         type PackedRed<D, L> = m![{ D } / ({ Symbol<SizeOf<L>> })];
         commit_scaled::<
@@ -174,7 +174,7 @@ pub(super) fn commit_packed<
             { DstOutRow<O<W>, L, D> } / ({ Po<W, E> }),
             { DstOutRow<O<W>, L, D> } % ({ Po<W, E> })
         ];
-        commit_scaled_transposed::<
+        commit_transposed::<
             PktTime<WeightElem, TrfElem>,
             RowRed1<WeightElem, TrfElem, Lane, DstElem>,
             DstOutRow<O<WeightElem>, Lane, DstElem>,
@@ -234,7 +234,7 @@ pub(super) fn commit_scaled<
         let mut raw: DmTensor<f32, Chips, Cluster, DstSlice, m![{ Time }, { Lane }]> =
             DmTensor::new();
         store(operands.lane::<Time>(&mut device.main), raw.view_mut());
-        store(scales.scale_raw(&mut device.main, raw.view()), dst);
+        store(scales.scale(&mut device.main, raw.view()), dst);
     } else {
         store(
             scales.scale_reduced::<_, _, ReducedTime, _>(operands.lane::<Time>(&mut device.main)),
@@ -243,7 +243,7 @@ pub(super) fn commit_scaled<
     }
 }
 
-pub(super) fn commit_scaled_transposed<
+pub(super) fn commit_transposed<
     Time,
     ReducedTime,
     Outer,
@@ -287,7 +287,7 @@ pub(super) fn commit_scaled_transposed<
             DmTensor::new();
         store(operands.lane::<Time>(&mut device.main), raw.view_mut());
         store_turned::<_, _, _, _, _, _, _, _, Outer, Inner, _>(
-            scales.scale_raw(&mut device.main, raw.view()),
+            scales.scale(&mut device.main, raw.view()),
             dst,
         );
     } else {

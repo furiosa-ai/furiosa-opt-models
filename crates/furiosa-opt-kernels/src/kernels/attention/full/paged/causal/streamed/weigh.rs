@@ -20,7 +20,7 @@ pub fn exponents<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
         ZipWith::<Weights<Chips, KvHeads, Groups>>::eights(|x, (hidden, top)| {
             let seen = x
                 .tagged(hidden)
-                .select(HIDDEN, const { f32::from_bits(LOWEST) });
+                .select(HIDDEN.into(), const { f32::from_bits(LOWEST) });
             seen.narrow().mul_add(-scale, top).neg_exp().widen()
         }),
         (raw.view(), (hidden, top)),

@@ -3,10 +3,10 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::kernels::activation::elementwise::Flat;
-use crate::primitives::layout::same_mapping;
 use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Map, Reduce, map, reduce};
+use crate::tensor::layout::same_mapping;
 
 /// Each of `Lead`'s parts `K` of an axis.
 type Parts<Lead, K> = Packets<m![{ Lead }, { K } / 8], m![{ K } % 8]>;

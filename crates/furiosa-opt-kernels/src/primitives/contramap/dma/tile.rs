@@ -6,10 +6,10 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::super::Contramap;
-use super::check_dm_bounds;
+use super::check_bounds;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::layout::{disjoint_axis_dividing, has_axis, leading_axes};
+use crate::tensor::layout::{disjoint_axis, has_axis, leading_axes};
 
 type Tiles<Cap, C, S, E, I> = m![Cap / ({ Symbol<TileCount<Cap, C, S, E, I>> })];
 type TileRows<Cap, C, S, E, I> =
@@ -82,7 +82,7 @@ where
         device: &mut Device,
         (src, index): (&'a HbmTensor<D, Chips, Pair<Symbol<Cap>, Inner>>, usize),
     ) -> Self::Output {
-        check_dm_bounds::<Cluster, Slice>();
+        check_bounds::<Cluster, Slice>();
         if const {
             matches!(leading_axes(Elem::CONST).1, Some(Factor::Axis { size, .. }) if size == Inner::SIZE)
         } {
@@ -186,7 +186,7 @@ const fn resolve<Cap: AxisName, C: M + 'static, S: M + 'static, E: M + 'static, 
             return (name, size, size);
         }
     }
-    match disjoint_axis_dividing(all, I::CONST, Cap::SIZE) {
+    match disjoint_axis(all, I::CONST, Cap::SIZE) {
         Some(info) => info,
         None => (Ident::new("Tile"), 1, 1),
     }

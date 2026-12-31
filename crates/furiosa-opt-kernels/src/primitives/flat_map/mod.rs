@@ -6,6 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::Command;
 use super::hardware::engine::Prefix;
+use crate::tensor::cache::{Blocks, KeyValue, Layer};
 
 mod gather;
 mod scatter;
@@ -33,6 +34,32 @@ impl<S> Entry<S> {
     /// names a row of it: the hardware steps from table to table and checks no offset.
     pub const unsafe fn unchecked(stack: S, at: usize) -> Self {
         Self { stack, at }
+    }
+}
+
+impl Entry<()> {
+    /// The first entry of a layer of the KV cache, whose blocks follow one another in memory.
+    ///
+    /// The host bounds the offsets by the layer's blocks: the hardware checks none of them.
+    #[inline(always)]
+    pub fn from_layer<Heads: AxisName, Head: AxisName, Block: AxisName, D: Scalar, Chip: M>(
+        layer: Layer<&Blocks<Heads, Head, Block, D, Chip>>,
+    ) -> Entry<&Stack<D, Chip, m![Block, KeyValue, Heads, Head]>> {
+        Entry {
+            stack: &layer.blocks.tokens,
+            at: layer.entry,
+        }
+    }
+
+    /// [`from_layer`](Self::from_layer), to write.
+    #[inline(always)]
+    pub fn from_layer_mut<Heads: AxisName, Head: AxisName, Block: AxisName, D: Scalar, Chip: M>(
+        layer: Layer<&mut Blocks<Heads, Head, Block, D, Chip>>,
+    ) -> Entry<&mut Stack<D, Chip, m![Block, KeyValue, Heads, Head]>> {
+        Entry {
+            stack: &mut layer.blocks.tokens,
+            at: layer.entry,
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::commit::{commit_scaled, commit_scaled_transposed};
+use super::commit::{commit_scaled, commit_transposed};
 use super::lanes::{Feed, Operands, Scales};
 use super::{OutSlice, Rows, Unpacked};
 use crate::primitives::contract::layout::{DstOutCol, DstOutRow, DstTrfCol, DstTrfRow};
@@ -79,7 +79,7 @@ pub(super) fn commit_unpacked<
             _,
             _,
         >(device, tmp.view(), dst);
-    } else if const { layout::act_out_major::<Lane, DstElem>() } {
+    } else if const { layout::out_major::<Lane, DstElem>() } {
         if const { DstTrfCol::<O<WeightElem>, Lane, DstElem>::SIZE == 1 } {
             commit_scaled::<
                 Unpacked<WeightElem, TrfElem>,
@@ -116,7 +116,7 @@ pub(super) fn commit_unpacked<
             >(device, operands, scales, dst);
         }
     } else if const { DstTrfRow::<O<WeightElem>, Lane, DstElem>::SIZE == 1 } {
-        commit_scaled_transposed::<
+        commit_transposed::<
             Unpacked<WeightElem, TrfElem>,
             DstOutRow<O<WeightElem>, Lane, DstElem>,
             DstOutRow<O<WeightElem>, Lane, DstElem>,
@@ -135,7 +135,7 @@ pub(super) fn commit_unpacked<
             _,
         >(device, operands, scales, dst);
     } else {
-        commit_scaled_transposed::<
+        commit_transposed::<
             Unpacked<WeightElem, TrfElem>,
             RowPair<WeightElem, Lane, DstElem>,
             DstOutRow<O<WeightElem>, Lane, DstElem>,

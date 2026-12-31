@@ -5,9 +5,9 @@ use crate::Module;
 use crate::functional::attention;
 use crate::functional::embedding::scatter;
 use crate::functional::embedding::scatter::Slots;
-use crate::primitives::layout::Single;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
+use crate::tensor::layout::Single;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 

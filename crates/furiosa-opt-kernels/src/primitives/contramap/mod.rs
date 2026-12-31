@@ -13,7 +13,7 @@ pub use upload::upload;
 
 use super::Command;
 use super::hardware::engine::Transport;
-use super::hardware::layout::Packet;
+use crate::tensor::layout::Packet;
 use crate::tensor::memory::Depth;
 use crate::tensor::quantization::{Quantization, Scaled};
 

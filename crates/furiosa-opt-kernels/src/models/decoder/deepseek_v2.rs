@@ -22,7 +22,7 @@ use crate::modules::rotary::{Adjacent, Frequencies};
 use crate::modules::shape::{Reshape, Split};
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::primitives::layout::Single;
+use crate::tensor::layout::Single;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -331,7 +331,7 @@ pub mod compressed {
     use crate::functional::attention::latent::{
         Bias, History, LatentKeyValue, ProjectionWidth, Query, Rows, Slot, Table,
     };
-    use crate::primitives::layout::Single;
+    use crate::tensor::layout::Single;
     use furiosa_opt_std::prelude::*;
     use std::marker::PhantomData;
 

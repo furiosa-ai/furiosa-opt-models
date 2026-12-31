@@ -12,7 +12,7 @@ use crate::functional::rotary::Rotation;
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::attention;
 use crate::modules::indexing::Store;
-use crate::primitives::layout::Packet;
+use crate::tensor::layout::Packet;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Dram;
 use crate::tensor::scalar::Index;

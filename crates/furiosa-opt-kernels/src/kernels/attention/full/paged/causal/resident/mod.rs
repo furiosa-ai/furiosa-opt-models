@@ -10,6 +10,7 @@ pub use super::shared::{
 use super::{BlockTable, HeadSpill, Reach};
 
 use crate::kernels::attention::full::Pieces;
+use crate::primitives::tag::Guard;
 use crate::tensor::cache::{Block, KeyValue};
 pub use decode::{decode_keys, decode_values, transpose_values};
 use furiosa_opt_std::prelude::*;
@@ -39,14 +40,11 @@ pub const SLICE_KEYS: usize = 64;
 pub const KEY_SLICE_LEVELS: usize = 5;
 pub const CEILING: f32 = 2.5e30;
 
-pub const ABSENT: TagGuard =
-    TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+pub const ABSENT: Guard = Guard::set(0);
 
-pub const CLEARED: TagGuard =
-    TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+pub const CLEARED: Guard = Guard::clear(0);
 
-pub const SECOND_CLEARED: TagGuard =
-    TagGuard::matches([BitReq::Ignore, BitReq::Zero, BitReq::Ignore, BitReq::Ignore]);
+pub const SECOND_CLEARED: Guard = Guard::clear(1);
 
 pub type Channel<Head> = ValueChannels<Head, 16>;
 

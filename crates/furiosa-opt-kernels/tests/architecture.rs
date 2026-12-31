@@ -90,9 +90,22 @@ const TREE: &[(&str, &[&str])] = &[
             "zip_with",
         ],
     ),
+    ("src/primitives/hardware", &["engine.rs", "mod.rs", "ve"]),
     (
-        "src/primitives/hardware",
-        &["engine.rs", "layout", "mod.rs", "ve"],
+        "src/tensor",
+        &[
+            "buffer.rs",
+            "cache.rs",
+            "layout",
+            "live.rs",
+            "memory.rs",
+            "mod.rs",
+            "parameter.rs",
+            "prelude.rs",
+            "quantization.rs",
+            "scalar.rs",
+            "view.rs",
+        ],
     ),
     // The kinds of model a serving engine tells apart.
     (
@@ -248,10 +261,9 @@ fn model(path: &str) -> Option<&str> {
     (!SHARED.contains(&name)).then_some(name)
 }
 
-/// Whether `code` names a primitive that computes. A layout computes nothing, nor does a move.
+/// Whether `code` names a primitive that computes. A move computes nothing.
 fn computes(code: &str) -> bool {
     code.replace("primitives::{Transport,contramap}", "")
-        .replace("primitives::layout", "")
         .contains("primitives")
 }
 
@@ -1151,10 +1163,6 @@ fn primitives_do_not_know_functions() {
 #[test]
 fn primitives_stay_small_and_closed() {
     const LINES: usize = 350;
-    const SEALED: &[&str] = &[
-        "src/primitives/mod.rs",
-        "src/primitives/hardware/layout/reflect.rs",
-    ];
     let open: Vec<_> = sources(PRIMITIVES)
         .into_iter()
         .filter(|(path, text)| {
@@ -1162,7 +1170,7 @@ fn primitives_stay_small_and_closed() {
                 .filter(|line| !line.is_empty() && !line.starts_with("//"))
                 .count();
             let code = code(text);
-            let bad_trait = names(text, &["pub trait"]) && !SEALED.contains(&path.as_str());
+            let bad_trait = names(text, &["pub trait"]) && path != "src/primitives/mod.rs";
             let leaks_sealed = names(
                 &code,
                 &[

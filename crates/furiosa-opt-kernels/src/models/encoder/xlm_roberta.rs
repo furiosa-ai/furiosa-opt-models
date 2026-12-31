@@ -8,7 +8,7 @@ use crate::modules::language;
 use crate::modules::language::ScatterMax;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Normalize;
-use crate::primitives::layout::Single;
+use crate::tensor::layout::Single;
 use furiosa_opt_std::prelude::*;
 
 /// Shared encoder with the requested retrieval heads.

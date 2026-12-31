@@ -1328,8 +1328,8 @@ mod tests {
     use crate::kernels::attention::{Flash, Strategy};
     use crate::kernels::normalization::tests::random;
     use crate::modules::attention::dot_product::Attention;
-    use crate::primitives::layout::Single;
     use crate::primitives::{Transport, contramap};
+    use crate::tensor::layout::Single;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::F32;

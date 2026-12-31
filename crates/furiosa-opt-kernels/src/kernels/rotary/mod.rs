@@ -4,12 +4,12 @@
 use crate::kernels::activation::elementwise::Flat;
 use crate::kernels::activation::elementwise::cast::CastTo;
 use crate::kernels::attention::full::heads::tiles;
-use crate::primitives::layout;
-use crate::primitives::layout::BroadcastClusters as Cluster;
 use crate::primitives::order::Packets;
 use crate::primitives::zip_with::{Between, Interleave, Unzip};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::Chip;
+use crate::tensor::layout;
+use crate::tensor::layout::BroadcastClusters as Cluster;
 use crate::tensor::live::Live;
 use core::fmt;
 use core::marker::PhantomData;
@@ -184,9 +184,9 @@ impl<R: AxisName> PairFrequencies<R> {
 pub mod group {
 
     use crate::primitives::contramap::Transposed;
-    use crate::primitives::layout::{BroadcastClusters, BroadcastSlices};
     use crate::primitives::order::Packets;
     use crate::primitives::{Map, Transport, contramap, map};
+    use crate::tensor::layout::{BroadcastClusters, BroadcastSlices};
     use crate::tensor::memory::{Dram, Memory};
     use crate::tensor::{Chip, live};
     use furiosa_opt_std::prelude::*;
@@ -1226,8 +1226,8 @@ where
 mod tests {
     use super::Chip;
     use crate::kernels::attention::tests::Head;
-    use crate::primitives::layout::Single;
     use crate::primitives::{Transport, contramap};
+    use crate::tensor::layout::Single;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

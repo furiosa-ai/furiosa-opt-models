@@ -53,11 +53,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             |context: &mut Device, wave: usize, dst: &mut Self::SlotsInDm<Chips, D, T, J>| {
                 let indices = row(&items.entries, wave);
                 let lengths = row(&items.lengths, wave);
-                // SAFETY: the host bounds every index up to the longest run by this layer's blocks.
                 flat_map::<DmTensor<_, _, _, _, _>, (), _>(
                     context,
                     (
-                        unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
+                        Entry::from_layer(pool),
                         &indices,
                         Lengths::<m![T], _, true>::new(&lengths, 0),
                         dst.view_mut(),

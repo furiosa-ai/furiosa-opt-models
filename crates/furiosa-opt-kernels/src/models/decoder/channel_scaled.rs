@@ -38,7 +38,6 @@ use crate::modules::transformer::PreNorm;
 use crate::primitives::contract::Operand;
 use crate::primitives::contramap::ClusterSwap;
 use crate::primitives::hardware::ve::Packets;
-use crate::primitives::layout::reduces_only_axis;
 use crate::primitives::reduce::Slices;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
@@ -46,6 +45,7 @@ use crate::primitives::{
 };
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
+use crate::tensor::layout::only_axis;
 use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::tensor::quantization::{Quantization, Scaled, WeightShape};
 use crate::tensor::scalar::F32;
@@ -3506,7 +3506,7 @@ where
 {
     const {
         assert!(
-            reduces_only_axis::<Over>(SrcS::CONST, DstS::CONST),
+            only_axis::<Over>(SrcS::CONST, DstS::CONST),
             "slices join over the reduced axis alone"
         );
     }
@@ -3561,7 +3561,7 @@ fn joined<
 ) -> DmTensor<D, Chip, DstC, S, E> {
     const {
         assert!(
-            reduces_only_axis::<Over>(SrcC::CONST, DstC::CONST),
+            only_axis::<Over>(SrcC::CONST, DstC::CONST),
             "clusters join over the reduced axis alone"
         );
     }

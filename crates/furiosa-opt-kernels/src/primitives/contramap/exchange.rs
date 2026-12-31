@@ -4,7 +4,7 @@
 use furiosa_opt_std::prelude::*;
 
 use super::Contramap;
-use super::dma::check_dm_bounds;
+use super::dma::check_bounds;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 
@@ -64,7 +64,7 @@ where
         input: &DmTensor<D, Chips, Cluster, Slice, SrcElem>,
     ) -> Self::Output {
         const { check_order(ORDER, Chips::SIZE) };
-        check_dm_bounds::<Cluster, Slice>();
+        check_bounds::<Cluster, Slice>();
         if const { ORDER.len() == 2 } {
             input
                 .view()
@@ -98,7 +98,7 @@ where
         device: &mut Device,
         (input, order): (&DmTensor<D, Chips, Cluster, Slice, SrcElem>, [usize; N]),
     ) -> Self::Output {
-        check_dm_bounds::<Cluster, Slice>();
+        check_bounds::<Cluster, Slice>();
         input.view().chip_shuffle(order).to_dm(&mut device.tdma)
     }
 }
@@ -125,7 +125,7 @@ where
         device: &mut Device,
         input: DmRedistributeView<'a, D, Chips, Cluster, Slice, Part, Whole, Axes, Stage>,
     ) -> Self::Output {
-        check_dm_bounds::<Cluster, Slice>();
+        check_bounds::<Cluster, Slice>();
         input.to_dm(&mut device.tdma)
     }
 }

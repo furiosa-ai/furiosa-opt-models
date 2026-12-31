@@ -6,9 +6,9 @@ use crate::kernels::normalization::{
 };
 use crate::primitives::contramap::Fill;
 use crate::primitives::hardware::ve::{Own, Packets, Sink};
-use crate::primitives::layout::Single;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
+use crate::tensor::layout::Single;
 use furiosa_opt_std::prelude::*;
 
 type Elements<E> = m![{ Symbol<Flat<E>> }];
@@ -304,9 +304,9 @@ mod tests {
     use crate::kernels::normalization::{RowMajor, Spread};
     use crate::modules::diffusion::GatedAdd;
     use crate::modules::elementwise::Add;
-    use crate::primitives::layout::{Eight, Single};
     use crate::primitives::{Transport, contramap};
     use crate::tensor::Chip;
+    use crate::tensor::layout::{Eight, Single};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

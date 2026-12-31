@@ -159,9 +159,9 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::kernels::activation::elementwise::cast::Finite;
     use crate::tensor::quantization::InputScales;
     use crate::tensor::quantization::{Activations, Quantization};
+    use crate::tensor::scalar::Finite;
     use furiosa_opt_std::runtime::launch;
     use std::iter;
 

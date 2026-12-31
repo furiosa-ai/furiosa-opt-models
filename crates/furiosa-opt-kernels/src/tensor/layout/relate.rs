@@ -10,6 +10,28 @@ pub(crate) const fn same_mapping<A: M + 'static, B: M + 'static>() -> bool {
     TypeId::of::<A>() == TypeId::of::<B>() || A::CONST.eq(B::CONST)
 }
 
+/// Whether `B` names the elements of `A`, one level of a tensor of `whole`, where they lie: the one
+/// mapping, or other names for its digits, and for its copies where `COPIES`. A name that another
+/// level has is none for these.
+pub(crate) const fn keeps_places<A: M + 'static, B: M + 'static, const COPIES: bool>(
+    whole: ConstMapping,
+) -> bool {
+    if same_mapping::<A, B>() {
+        return true;
+    }
+    let mut i = 0;
+    while i < whole.factors().len() {
+        let digit = ConstMapping::of(whole.factors()[i]);
+        let named =
+            matches!(whole.factors()[i], Factor::Axis { .. }) && B::CONST.shares_axis(digit);
+        if named && !A::CONST.shares_axis(digit) {
+            return false;
+        }
+        i += 1;
+    }
+    A::CONST.relabels(B::CONST, COPIES as usize)
+}
+
 /// Whether `dst` is `src` with its copies under names that neither the slices nor the packets of
 /// the source hold.
 pub(crate) const fn matches_broadcast(
@@ -50,7 +72,7 @@ pub(crate) const fn has_copies(map: ConstMapping) -> bool {
 }
 
 /// Whether `dst` shrinks the digits of `A` alone and keeps every other one of `src`.
-pub(crate) const fn reduces_only_axis<A: AxisName>(src: ConstMapping, dst: ConstMapping) -> bool {
+pub(crate) const fn only_axis<A: AxisName>(src: ConstMapping, dst: ConstMapping) -> bool {
     let axis = Factor::axis::<A>();
     let (from, to) = (src.factors(), dst.factors());
     if dst.extent_of(axis) >= src.extent_of(axis) {
@@ -58,10 +80,10 @@ pub(crate) const fn reduces_only_axis<A: AxisName>(src: ConstMapping, dst: Const
     }
     let (mut i, mut j) = (0, 0);
     loop {
-        while i < from.len() && !is_other_axis(from[i], axis) {
+        while i < from.len() && !other_axis(from[i], axis) {
             i += 1;
         }
-        while j < to.len() && !is_other_axis(to[j], axis) {
+        while j < to.len() && !other_axis(to[j], axis) {
             if to[j].same_axis(axis) && !src.contains(to[j]) {
                 return false;
             }
@@ -77,7 +99,7 @@ pub(crate) const fn reduces_only_axis<A: AxisName>(src: ConstMapping, dst: Const
     }
 }
 
-const fn is_other_axis(factor: Factor, axis: Factor) -> bool {
+const fn other_axis(factor: Factor, axis: Factor) -> bool {
     matches!(factor, Factor::Axis { .. }) && !factor.same_axis(axis)
 }
 
@@ -112,6 +134,23 @@ pub(crate) const fn has_axis(map: ConstMapping, factor: Factor) -> bool {
     false
 }
 
+/// Whether the innermost `factor` elements split at every power of two without sharing an axis.
+pub(crate) const fn innermost_divisible(map: ConstMapping, factor: usize) -> bool {
+    let Some((_, tail)) = map.try_split_tail(factor) else {
+        return false;
+    };
+    let mut divisor = 2;
+    while divisor < factor {
+        if let Some((hi, lo)) = tail.try_split_tail(divisor)
+            && !hi.shares_axis(lo)
+        {
+            return false;
+        }
+        divisor *= 2;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,11 +166,28 @@ mod tests {
         assert!(same_mapping::<m![Rows / 8, Rows % 8], m![Rows]>());
     }
 
+    /// A level takes other names for its digits in their places, and none that another level has.
+    #[test]
+    fn a_level_keeps_its_places() {
+        axes![Slot = 64];
+        let whole = <m![Odd # 4, Rows]>::CONST;
+        assert!(keeps_places::<m![Rows], m![Slot], false>(whole));
+        assert!(keeps_places::<m![Odd # 4], m![Odd # 4], false>(whole));
+        assert!(keeps_places::<m![64], m![Slot], true>(whole));
+        assert!(!keeps_places::<m![64], m![Slot], false>(whole));
+        assert!(!keeps_places::<m![Rows], m![Rows % 8, Rows / 8], true>(
+            whole
+        ));
+        assert!(!keeps_places::<m![Width], m![Rows, Slot = 2], true>(
+            <m![Rows, Width]>::CONST
+        ));
+    }
+
     /// A reduction shrinks the digits of its own axis and no other.
     #[test]
     fn a_reduction_shrinks_one_axis() {
         let both = <m![Rows, Width]>::CONST;
-        assert!(reduces_only_axis::<Width>(both, <m![Rows]>::CONST));
-        assert!(!reduces_only_axis::<Width>(both, <m![Width]>::CONST));
+        assert!(only_axis::<Width>(both, <m![Rows]>::CONST));
+        assert!(!only_axis::<Width>(both, <m![Width]>::CONST));
     }
 }

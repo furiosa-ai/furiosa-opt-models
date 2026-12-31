@@ -10,7 +10,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::Command;
 use super::hardware::engine::{TRF, Transport, VRF};
-use super::hardware::layout::AxisFactor;
+use crate::tensor::layout::AxisFactor;
 pub use packets::{Epilogue, Nest};
 
 mod fp8;

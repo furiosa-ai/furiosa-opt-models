@@ -1,7 +1,7 @@
 //! Moves queries and cached keys and values into the slices that multiply them.
 
 use super::*;
-use crate::primitives::{Entry, Map, Transport, ZipWith, contramap, flat_map, map, zip_with};
+use crate::primitives::{Entry, Map, Transport, ZipWith, contramap, flat_map, map, tag, zip_with};
 use crate::tensor::cache::{Block, Blocks, Layer};
 
 /// Loads query block `.2` beside the blocks loaded before it.
@@ -47,7 +47,6 @@ pub fn land_span<
     ),
     span: usize,
 ) -> Landed<D, Chips, KvHeads, Head> {
-    // SAFETY: table offsets address whole blocks of this layer's cache.
     let landed: DmTensor<
         D,
         Chips,
@@ -57,7 +56,7 @@ pub fn land_span<
     > = flat_map::<DmTensor<_, _, _, _, _>, (), _>(
         device,
         (
-            unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
+            Entry::from_layer(pool),
             &shared::span_entries::<Keys<KvHeads>, _, _>(table, span),
         ),
     );
@@ -116,7 +115,7 @@ pub fn decode_live_values<
     zip_with(
         device,
         ZipWith::<DmTensor<bf16, _, _, _, m![{ K<KvHeads> } % 4, Head]>>::eights(|x, dead| {
-            x.tagged(dead).and(Branched::imm(HIDDEN, 0.0f32))
+            x.tagged(dead).and(tag::imm(HIDDEN, 0.0f32))
         }),
         (tokens(value, 1), dead, channels(values)),
     );

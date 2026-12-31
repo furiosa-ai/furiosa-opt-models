@@ -14,7 +14,7 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
-use crate::primitives::layout::Single;
+use crate::tensor::layout::Single;
 use furiosa_opt_std::prelude::*;
 
 /// Token lookup, causal decoder stack, final normalization, and vocabulary head.

@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::primitives::hardware::layout::Packet as Flit;
+use crate::tensor::layout::{FetchWidth, Packet as Flit};
 
 /// The order in which a pass reads a tensor, where it is not that of its destination's elements:
 /// `Time` packets of eight values `Packet`.
@@ -321,36 +321,6 @@ impl<D: MaterializableScalar, X: M, C: M, S: M, Lane: M, E: M>
     > {
         <Packets<m![{ Lane }, { E } / ({ Symbol<Flit<D>> })], m![{ E } % ({ Symbol<Flit<D>> })]> as Order<D, ()>>::fetch(begun)
     }
-}
-
-/// Values of `D` a fetch of `E` takes a packet: 16 where they are two bytes each and lie together.
-#[derive(Clone, Debug)]
-pub(crate) struct FetchWidth<D, E>(PhantomData<(D, E)>);
-
-impl<D: Scalar, E: M + 'static> AxisName for FetchWidth<D, E> {
-    const NAME: Ident = Ident::new("Fetched");
-    const SIZE: usize = if D::BITS == 16 && innermost_divisible(E::CONST, 16) {
-        16
-    } else {
-        8
-    };
-}
-
-/// Whether the innermost `factor` elements split at every power of two without sharing an axis.
-pub(crate) const fn innermost_divisible(map: ConstMapping, factor: usize) -> bool {
-    let Some((_, tail)) = map.try_split_tail(factor) else {
-        return false;
-    };
-    let mut divisor = 2;
-    while divisor < factor {
-        if let Some((hi, lo)) = tail.try_split_tail(divisor)
-            && !hi.shares_axis(lo)
-        {
-            return false;
-        }
-        divisor *= 2;
-    }
-    true
 }
 
 /// The stream of what a pass has begun, in the packets of `O` before any stage.

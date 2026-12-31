@@ -27,9 +27,9 @@ mod tests {
     use crate::kernels::normalization::RowMajor;
     use crate::kernels::normalization::tests::{random, residual};
     use crate::modules::normalization::RmsNorm;
-    use crate::primitives::layout::{Eight, Single, Sixteen};
     use crate::primitives::{Transport, contramap};
     use crate::tensor::Parameter;
+    use crate::tensor::layout::{Eight, Single, Sixteen};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

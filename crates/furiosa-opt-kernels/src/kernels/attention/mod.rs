@@ -1,9 +1,9 @@
 //! Scaled dot-product attention: each query's softmax-weighted values over the keys it sees.
 
 use crate::kernels::linear;
-use crate::primitives::layout::{RowGroups as Layout, Tile};
 use crate::tensor::Chip;
 use crate::tensor::cache::KeyValue;
+use crate::tensor::layout::{RowGroups as Layout, Tile};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 #[cfg(test)]

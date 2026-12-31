@@ -101,7 +101,7 @@ pub fn visible_peaks<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
         >::untagged(
             |x| {
                 x.tagged(hidden)
-                    .select(HIDDEN, const { f32::from_bits(LOWEST) })
+                    .select(HIDDEN.into(), const { f32::from_bits(LOWEST) })
                     .narrow()
                     .mul(scale)
             },

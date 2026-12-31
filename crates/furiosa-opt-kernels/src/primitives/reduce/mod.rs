@@ -5,8 +5,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::Command;
-use super::hardware::layout::SizeOf;
-use crate::primitives::hardware::layout::has_copies;
+use crate::tensor::layout::SizeOf;
+use crate::tensor::layout::has_copies;
 pub(crate) use intra::Everywhere;
 pub use intra::{Along, Down};
 pub use slices::{Across, Slices};

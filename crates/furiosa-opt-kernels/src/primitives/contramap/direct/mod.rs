@@ -6,8 +6,8 @@ use furiosa_opt_std::prelude::*;
 use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{Transport, VRF};
-use crate::primitives::hardware::layout::Packet;
 use crate::primitives::hardware::ve::{Alone, Call, Order, Sink};
+use crate::tensor::layout::Packet;
 use crate::tensor::quantization::{Quantization, Scaled};
 
 mod registers;
@@ -44,7 +44,7 @@ where
                 "Direct Dm -> Vrf cluster, slice, and element counts must match"
             );
         }
-        check_vrf::<DstD, DstElem>();
+        check::<DstD, DstElem>();
         // SAFETY: equivalent physical cluster/slice/element counts; preserves per-slice elements.
         let view = unsafe {
             input
@@ -183,7 +183,7 @@ where
         .commit_to(sink)
 }
 
-pub(super) fn check_vrf<DstD: VeScalar, Elem: M>() {
+pub(super) fn check<DstD: VeScalar, Elem: M>() {
     const {
         let bytes = Elem::SIZE * DstD::BITS / 8;
         assert!(bytes <= VRF, "VRF transfer exceeds 8 KiB per slice");

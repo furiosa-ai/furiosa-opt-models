@@ -3,7 +3,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::primitives::hardware::layout::Packet;
+use crate::tensor::layout::Packet;
 
 /// The packets of `stream` stored in `into`.
 pub(super) fn store<P, D, X, C, S, To, Time, Pkt, Elem>(

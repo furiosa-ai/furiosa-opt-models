@@ -11,11 +11,11 @@ use crate::kernels::linear::experts::{Indices, Rows};
 use crate::kernels::normalization::{Chunk, FeatureSlices};
 use crate::kernels::scalar;
 use crate::primitives;
-use crate::primitives::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
 use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Down};
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
+use crate::tensor::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

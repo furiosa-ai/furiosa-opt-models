@@ -16,10 +16,11 @@ pub(in crate::primitives) use stages::{
     run, tagging,
 };
 pub(in crate::primitives) use stream::Four;
-pub(crate) use stream::{Eight, Fetched, Past8, Stream, cos_first};
+pub(crate) use stream::{Eight, Fetched, Lanes, Past8, Stream, cos_first};
 
 mod call;
 mod fetch;
 mod layout;
 mod stages;
 mod stream;
+pub mod tag;

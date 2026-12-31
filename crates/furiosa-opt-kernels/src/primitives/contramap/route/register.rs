@@ -4,14 +4,14 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::super::direct::check_vrf;
+use super::super::direct::check;
 use super::super::{Contramap, PktElem, PktTime};
+use super::PreTrans;
 use super::layout::Route;
-use super::{PreTrans, switch_config};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{TRF, Transport};
-use crate::primitives::hardware::layout::{Packet, Switched};
 use crate::primitives::hardware::ve::Order;
+use crate::tensor::layout::{Packet, Switched};
 
 #[derive(Clone, Debug)]
 struct WidePkt<D, SS, SE, DS, L, DE>(PhantomData<(D, SS, SE, DS, L, DE)>);
@@ -26,7 +26,7 @@ impl<
 > AxisName for WidePkt<D, SS, SE, DS, L, DE>
 {
     const NAME: Ident = Ident::new("WidePkt");
-    const SIZE: usize = match trf_wide_packet::<D, SS, SE, DS, L, DE>() {
+    const SIZE: usize = match wide_packet::<D, SS, SE, DS, L, DE>() {
         Some((wide, _)) => wide,
         None => Packet::<D>::SIZE,
     };
@@ -56,7 +56,87 @@ where
         device: &mut Device,
         input: &DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
     ) -> Self::Output {
-        switch_trf(&mut device.sub, input.view())
+        const {
+            assert!(
+                SrcCluster::SIZE == DstCluster::SIZE
+                    && SrcSlice::SIZE == <SrcSlice::NamedBy<DstSlice>>::SIZE,
+                "Switch Dm -> Trf cluster and aligned slice counts must match"
+            );
+            let bytes = Lane::SIZE * DstElem::SIZE * D::BITS / 8;
+            assert!(bytes <= TRF, "Switch TRF transfer exceeds 64 KiB per slice");
+            assert!(
+                SrcElem::SIZE.is_multiple_of(Packet::<D>::SIZE)
+                    && DstElem::SIZE.is_multiple_of(Packet::<D>::SIZE),
+                "Switch TRF transfer must be flit-aligned"
+            );
+        }
+        let unit = &mut device.sub;
+        type DstTime<D, L, E> = m![{ L }, { PktTime<D, E> }];
+        let config = const {
+            if let Some((_, cfg)) = wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>() {
+                cfg
+            } else {
+                Route::between::<SrcSlice, PktTime<D, SrcElem>, DstSlice, DstTime<D, Lane, DstElem>>(
+                )
+            }
+        };
+        if const { wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>().is_some() } {
+            type Wp<D, SS, SE, DS, L, DE> = Symbol<WidePkt<D, SS, SE, DS, L, DE>>;
+            // SAFETY: equivalent physical cluster/slice count; Broadcast slots carry identical data.
+            let view = unsafe {
+                input
+                    .view()
+                    .reshape::<Chips, DstCluster, SrcSlice::NamedBy<DstSlice>, SrcElem>()
+            };
+            return unit
+                .begin(view)
+                .fetch::<
+                    m![{ SrcElem } / ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
+                    m![{ SrcElem } % ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
+                >()
+                .switch::<
+                    DstSlice,
+                    m![{ Lane }, { DstElem } / ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
+                >(config)
+                .collect::<DstTime<D, Lane, DstElem>, PktElem<D, DstElem>>()
+                .to_trf();
+        }
+        if const {
+            wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>().is_none()
+                && matches!(
+                    Route::between::<
+                        SrcSlice,
+                        PktTime<D, SrcElem>,
+                        DstSlice,
+                        DstTime<D, Lane, DstElem>,
+                    >(),
+                    SwitchConfig::Transpose { .. }
+                )
+        } {
+            // SAFETY: equivalent physical cluster count; preserve SrcSlice for Transpose.
+            let view = unsafe {
+                input
+                    .view()
+                    .reshape::<Chips, DstCluster, SrcSlice, SrcElem>()
+            };
+            return unit
+                .begin(view)
+                .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
+                .switch::<DstSlice, DstTime<D, Lane, DstElem>>(config)
+                .collect::<DstTime<D, Lane, DstElem>, PktElem<D, DstElem>>()
+                .to_trf();
+        }
+        // SAFETY: equivalent physical cluster/slice count; Broadcast slots carry identical data.
+        let view = unsafe {
+            input
+                .view()
+                .reshape::<Chips, DstCluster, SrcSlice::NamedBy<DstSlice>, SrcElem>()
+        };
+        unit.begin(view)
+            .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
+            .switch::<DstSlice, DstTime<D, Lane, DstElem>>(config)
+            .collect::<DstTime<D, Lane, DstElem>, PktElem<D, DstElem>>()
+            .to_trf()
     }
 }
 
@@ -90,7 +170,7 @@ where
                 "Switch Dm -> Vrf cluster and aligned slice counts must match"
             );
         }
-        check_vrf::<D, DstElem>();
+        check::<D, DstElem>();
         let config = Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::CONFIG;
         if const {
             matches!(
@@ -201,7 +281,7 @@ fn vrf_switch<
         .to_vrf()
 }
 
-const fn trf_wide_packet<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>()
+const fn wide_packet<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>()
 -> Option<(usize, SwitchConfig)>
 where
     D: MaterializableScalar,
@@ -245,97 +325,4 @@ where
         wide *= 2;
     }
     None
-}
-
-fn switch_trf<
-    const T: Tu,
-    D,
-    Chips,
-    SrcCluster,
-    DstCluster,
-    SrcSlice,
-    SrcElem,
-    DstSlice,
-    Lane,
-    DstElem,
->(
-    tu: &mut TuContext<T>,
-    input: DmTensorView<'_, D, Chips, SrcCluster, SrcSlice, SrcElem>,
-) -> TrfTensor<D, Chips, DstCluster, DstSlice, Lane, DstElem>
-where
-    D: MaterializableScalar + 'static,
-    Chips: M,
-    SrcCluster: M,
-    DstCluster: M,
-    SrcSlice: Switched,
-    SrcElem: M + 'static,
-    DstSlice: M + 'static,
-    Lane: M + 'static,
-    DstElem: M + 'static,
-{
-    const {
-        assert!(
-            SrcCluster::SIZE == DstCluster::SIZE
-                && SrcSlice::SIZE == <SrcSlice::NamedBy<DstSlice>>::SIZE,
-            "Switch Dm -> Trf cluster and aligned slice counts must match"
-        );
-        let bytes = Lane::SIZE * DstElem::SIZE * D::BITS / 8;
-        assert!(bytes <= TRF, "Switch TRF transfer exceeds 64 KiB per slice");
-        assert!(
-            SrcElem::SIZE.is_multiple_of(Packet::<D>::SIZE)
-                && DstElem::SIZE.is_multiple_of(Packet::<D>::SIZE),
-            "Switch TRF transfer must be flit-aligned"
-        );
-    }
-    type DstTime<D, L, E> = m![{ L }, { PktTime<D, E> }];
-    let config = const {
-        if let Some((_, cfg)) = trf_wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>() {
-            cfg
-        } else {
-            switch_config::<SrcSlice, PktTime<D, SrcElem>, DstSlice, DstTime<D, Lane, DstElem>>()
-        }
-    };
-    if const { trf_wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>().is_some() } {
-        type Wp<D, SS, SE, DS, L, DE> = Symbol<WidePkt<D, SS, SE, DS, L, DE>>;
-        // SAFETY: equivalent physical cluster/slice count; Broadcast slots carry identical data.
-        let view =
-            unsafe { input.reshape::<Chips, DstCluster, SrcSlice::NamedBy<DstSlice>, SrcElem>() };
-        return tu
-            .begin(view)
-            .fetch::<
-                m![{ SrcElem } / ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
-                m![{ SrcElem } % ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
-            >()
-            .switch::<
-                DstSlice,
-                m![{ Lane }, { DstElem } / ({ Wp<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem> })],
-            >(config)
-            .collect::<DstTime<D, Lane, DstElem>, PktElem<D, DstElem>>()
-            .to_trf();
-    }
-    if const {
-        trf_wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>().is_none()
-            && matches!(
-                switch_config::<SrcSlice, PktTime<D, SrcElem>, DstSlice, DstTime<D, Lane, DstElem>>(
-                ),
-                SwitchConfig::Transpose { .. }
-            )
-    } {
-        // SAFETY: equivalent physical cluster count; preserve SrcSlice for Transpose.
-        let view = unsafe { input.reshape::<Chips, DstCluster, SrcSlice, SrcElem>() };
-        return tu
-            .begin(view)
-            .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
-            .switch::<DstSlice, DstTime<D, Lane, DstElem>>(config)
-            .collect::<DstTime<D, Lane, DstElem>, PktElem<D, DstElem>>()
-            .to_trf();
-    }
-    // SAFETY: equivalent physical cluster/slice count; Broadcast slots carry identical data.
-    let view =
-        unsafe { input.reshape::<Chips, DstCluster, SrcSlice::NamedBy<DstSlice>, SrcElem>() };
-    tu.begin(view)
-        .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
-        .switch::<DstSlice, DstTime<D, Lane, DstElem>>(config)
-        .collect::<DstTime<D, Lane, DstElem>, PktElem<D, DstElem>>()
-        .to_trf()
 }

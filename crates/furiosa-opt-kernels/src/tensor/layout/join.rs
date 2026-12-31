@@ -6,7 +6,7 @@ use super::relate::has_axis;
 
 /// The first axis of `map` that `other` lacks and whose full extent divides `cap`: its name, its
 /// size and its extent here.
-pub(crate) const fn disjoint_axis_dividing(
+pub(crate) const fn disjoint_axis(
     map: ConstMapping,
     other: ConstMapping,
     cap: usize,
@@ -28,7 +28,7 @@ pub(crate) const fn disjoint_axis_dividing(
 
 /// `(name, size, local half, chunk, rest)` where `hbm` leads with a strided outer split of an axis
 /// whose part on each of `chips` chips lies in `local`.
-pub(crate) const fn split_outer_join(
+pub(crate) const fn split_join(
     local: ConstMapping,
     hbm: ConstMapping,
     chips: usize,

@@ -19,7 +19,7 @@ use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::primitives::layout::Single;
+use crate::tensor::layout::Single;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

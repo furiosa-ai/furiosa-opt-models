@@ -10,6 +10,7 @@ use crate::kernels::activation::elementwise::Flat;
 use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
+use crate::tensor::view;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -132,16 +133,10 @@ where
             && SwiGluVrf::<Elem>::SIZE.is_multiple_of(8)
             && Elem::SIZE / SwiGluVrf::<Elem>::SIZE <= if matches!(UNIT, Tu::Sub) { 8 } else { 4 }
     } {
-        // SAFETY: whole chunks cover the elements here. A host build also checks a `relabel` where
-        // this branch is not taken, and there a chunk may end past them.
-        let (gate, up) = unsafe {
-            (
-                gate.view()
-                    .reshape::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>(),
-                up.view()
-                    .reshape::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>(),
-            )
-        };
+        type Chunked<'a, D, Chips, Cluster, Slice, Elem> =
+            DmTensorView<'a, D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>;
+        let gate: Chunked<_, _, _, _, Elem> = view::relabel(gate.view());
+        let up: Chunked<_, _, _, _, Elem> = view::relabel(up.view());
         let mut out: DmTensor<D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]> =
             DmTensor::new();
         #[unroll]

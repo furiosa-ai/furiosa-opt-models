@@ -55,7 +55,7 @@ pub fn visible_peak<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
             >::untagged(
                 |x| {
                     x.tagged(tags)
-                        .select(ABSENT, f32::from_bits(LOWEST))
+                        .select(ABSENT.into(), f32::from_bits(LOWEST))
                         .narrow()
                 },
                 |m| m.pad(),
@@ -110,7 +110,7 @@ pub fn visible_exponents<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName
                 >,
             >::eights(|x, (tags, top)| {
                 x.tagged(tags)
-                    .select(ABSENT, f32::from_bits(LOWEST))
+                    .select(ABSENT.into(), f32::from_bits(LOWEST))
                     .narrow()
                     .sub(top)
                     .exp()
@@ -144,7 +144,7 @@ pub fn clear_hidden<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
                     Slices,
                     m![Queries % { TILE_ROWS }, Keys % { SLICE_KEYS }],
                 >,
-            >::eights(|x, tags| x.tagged(tags).select(ABSENT, 0.0f32)),
+            >::eights(|x, tags| x.tagged(tags).select(ABSENT.into(), 0.0f32)),
             (group(raw, at), tags, head_group(weights, (head, at))),
         );
     }

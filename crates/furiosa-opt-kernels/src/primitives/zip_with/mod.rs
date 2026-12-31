@@ -34,9 +34,19 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
     ) -> ZipWith<DmTensor<Out, X, C, S, Elem>, Own<Elem>, T, Fours<F, Beside>>
     where
         F: for<'l> Fn(
-            Quarter<'l, T, Narrow, X, C, S, Elem>,
+            Quarter<'l, T, Narrow, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
             Held,
-        ) -> Quarter<'l, T, Stage, X, C, S, Elem, Stashed>,
+        ) -> Quarter<
+            'l,
+            T,
+            Stage,
+            X,
+            C,
+            S,
+            m![{ Elem } / 8],
+            m![{ Elem } % 8],
+            Stashed,
+        >,
         Stage: stage::Stage,
         Stashed: StashState,
     {

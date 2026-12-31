@@ -11,6 +11,7 @@ use super::{BlockTable, HeadSpill, Reach};
 
 use crate::kernels::attention::full::Pieces;
 use crate::kernels::attention::full::paged::gqa::items::LocalHeads;
+use crate::primitives::tag::Guard;
 use crate::tensor::cache::{Block, KeyValue};
 use furiosa_opt_std::prelude::*;
 pub use land::{decode_keys, decode_live_values, decode_values, land_queries, land_span};
@@ -36,8 +37,7 @@ axes![Limits = 3];
 pub const NONE: usize = 0;
 pub const DIAGONAL: usize = 1;
 
-pub const HIDDEN: TagGuard =
-    TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+pub const HIDDEN: Guard = Guard::set(0);
 
 pub type ClusterHeads<KvHeads> = LocalHeads<KvHeads>;
 pub type PerCluster<KvHeads> = Symbol<ClusterHeads<KvHeads>>;

@@ -2,7 +2,9 @@
 
 use furiosa_opt_std::prelude::stage::VeOrder::{self, IntraFirst};
 use furiosa_opt_std::prelude::stage::Way::{self, Way4, Way8};
-use furiosa_opt_std::prelude::stage::{CanTransitionTo, Fp, Standalone};
+use furiosa_opt_std::prelude::stage::{
+    CanTransitionTo, Fp, Narrow, Standalone, VeTensorContext, Widen,
+};
 use furiosa_opt_std::prelude::*;
 
 /// `Time` packets of `Packet` values of `D`, past stage `Stage` of the vector engine: FP32 four
@@ -85,6 +87,118 @@ pub(crate) type Four<
     Stashed,
     const ORDER: VeOrder = { IntraFirst },
 > = Stream<'l, T, Stage, X, C, S, Time, Lane, D, Stashed, Standalone, ORDER, { Way4 }>;
+
+/// Eight lanes in the middle of a stage function whose FP32 arithmetic takes them four at a time.
+///
+/// `|x| x.abs().fp(|x| x.div(LARGEST)).max(FLOOR)`
+pub(crate) trait Lanes<
+    'l,
+    const T: Tu,
+    D: VeScalar,
+    X: M,
+    C: M,
+    S: M,
+    Time: M,
+    Packet: M,
+    Stashed: StashState,
+    Context: VeTensorContext,
+    const ORDER: VeOrder,
+>: Sized
+{
+    /// `f` of each packet's halves, one after the other, joined again.
+    fn fp<F, Stage, After>(
+        self,
+        f: F,
+    ) -> Stream<'l, T, Widen, X, C, S, Time, Packet, D, After, Context, ORDER, { Way8 }>
+    where
+        F: FnOnce(
+            Stream<
+                'l,
+                T,
+                Narrow,
+                X,
+                C,
+                S,
+                m![{ Time }, { Packet } / 4],
+                m![{ Packet } % 4],
+                D,
+                Stashed,
+                Context,
+                ORDER,
+            >,
+        ) -> Stream<
+            'l,
+            T,
+            Stage,
+            X,
+            C,
+            S,
+            m![{ Time }, { Packet } / 4],
+            m![{ Packet } % 4],
+            D,
+            After,
+            Context,
+            ORDER,
+        >,
+        Stage: stage::Stage + CanTransitionTo<Widen>,
+        After: StashState;
+}
+
+impl<'l, const T: Tu, From, D, X, C, S, Time, Packet, Stashed, Context, const ORDER: VeOrder>
+    Lanes<'l, T, D, X, C, S, Time, Packet, Stashed, Context, ORDER>
+    for Stream<'l, T, From, X, C, S, Time, Packet, D, Stashed, Context, ORDER, { Way8 }>
+where
+    From: stage::Stage + CanTransitionTo<Narrow>,
+    D: VeScalar,
+    X: M,
+    C: M,
+    S: M,
+    Time: M,
+    Packet: M,
+    Stashed: StashState,
+    Context: VeTensorContext,
+{
+    #[inline(always)]
+    fn fp<F, Stage, After>(
+        self,
+        f: F,
+    ) -> Stream<'l, T, Widen, X, C, S, Time, Packet, D, After, Context, ORDER, { Way8 }>
+    where
+        F: FnOnce(
+            Stream<
+                'l,
+                T,
+                Narrow,
+                X,
+                C,
+                S,
+                m![{ Time }, { Packet } / 4],
+                m![{ Packet } % 4],
+                D,
+                Stashed,
+                Context,
+                ORDER,
+            >,
+        ) -> Stream<
+            'l,
+            T,
+            Stage,
+            X,
+            C,
+            S,
+            m![{ Time }, { Packet } / 4],
+            m![{ Packet } % 4],
+            D,
+            After,
+            Context,
+            ORDER,
+        >,
+        Stage: stage::Stage + CanTransitionTo<Widen>,
+        After: StashState,
+    {
+        f(self.vector_narrow_split()).vector_widen_concat()
+    }
+}
 
 /// The cosine of the first stream of `pair`, with the second as it is.
 pub(crate) fn cos_first<'l, const T: Tu, Stage, X: M, C: M, S: M, Time: M, Packet: M>(

@@ -1,10 +1,10 @@
 use super::{Cache, partition, shard};
 use crate::kernels::activation::elementwise::cast::CastTo;
 use crate::kernels::attention::table::{BlockCounts, BlockIndex};
-use crate::primitives::layout::BroadcastClusters as Cluster;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue};
+use crate::tensor::layout::BroadcastClusters as Cluster;
 use crate::tensor::scalar::Index;
 use furiosa_opt_std::prelude::*;
 

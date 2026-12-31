@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use furiosa_opt_kernels::tensor::view::{Regroup, Rename};
 use furiosa_opt_std::prelude::*;
 
 axes![Row = 64, Outer = 4, Inner = 8];
@@ -89,4 +90,34 @@ fn axes_of_one_name_collide() {
     assert!(!narrow.disjoint(wide));
     assert!(narrow.shares_axis(wide));
     assert!(!narrow.contains_map(wide));
+}
+
+/// A view takes the names that leave each element in its place: new ones for digits and for the
+/// copies of slices, but none in another order, none for copies in a write, and none for cells that
+/// no digit names unless their level stays as it is.
+#[test]
+fn a_view_renames_elements_in_their_places() {
+    axes![Lane = 64, Slot = 64];
+    type Chips = m![1];
+    type Rows<S, E> = DmTensorView<'static, bf16, Chips, m![1], S, E>;
+    type RowsMut<S, E> = DmTensorViewMut<'static, bf16, Chips, m![1], S, E>;
+    type Padded = m![Outer # 6, Inner];
+
+    let read = [
+        <Rows<m![64], m![Row]> as Rename<Rows<m![Lane], m![Slot / 8, Slot % 8]>>>::RELABELS,
+        <Rows<m![Lane], Padded> as Regroup<Rows<m![Slot], Padded>>>::REGROUPS,
+        <Rows<m![64], Padded> as Regroup<Rows<m![Lane], Padded>>>::RECASTS,
+    ];
+    assert_eq!(read, [true; 3]);
+    let moved = [
+        <Rows<m![64], m![Outer, Inner]> as Rename<Rows<m![64], m![Inner, Outer]>>>::RELABELS,
+        <Rows<m![Lane], Padded> as Regroup<Rows<m![Inner, Slot % 8], Padded>>>::REGROUPS,
+        <Rows<m![64], Padded> as Regroup<Rows<m![Inner, Slot % 8], Padded>>>::RECASTS,
+    ];
+    assert_eq!(moved, [false; 3]);
+    let written = [
+        <RowsMut<m![64], m![Row]> as Rename<RowsMut<m![Lane], m![Row]>>>::RELABELS,
+        <RowsMut<m![64], Padded> as Regroup<RowsMut<m![Lane], Padded>>>::RECASTS,
+    ];
+    assert_eq!(written, [false; 2]);
 }

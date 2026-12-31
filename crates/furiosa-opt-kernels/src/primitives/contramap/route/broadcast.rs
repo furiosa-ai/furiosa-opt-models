@@ -165,7 +165,7 @@ impl Route<(), (), (), (), ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::switch_config;
+    use super::Route;
     use furiosa_opt_std::prelude::*;
 
     axes![
@@ -185,7 +185,7 @@ mod tests {
         type OutSlice = m![Hidden / 256, QWidth % 2048 / 128];
         type InTime = m![Cap % 8, QWidth % 128 / 64];
         type OutTime = m![Cap % 8, QWidth % 128 / 64, Cap / (Cap / 4)];
-        let cfg = const { switch_config::<InSlice, InTime, OutSlice, OutTime>() };
+        let cfg = const { Route::between::<InSlice, InTime, OutSlice, OutTime>() };
         assert_eq!(
             cfg,
             SwitchConfig::Broadcast1 {
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn resolves_broadcast01() {
         let cfg = const {
-            switch_config::<m![C], m![T], m![C / 4, D % 4], m![T / 2, C / 2 % 2, T % 2, C % 2]>()
+            Route::between::<m![C], m![T], m![C / 4, D % 4], m![T / 2, C / 2 % 2, T % 2, C % 2]>()
         };
         assert_eq!(
             cfg,
@@ -211,7 +211,7 @@ mod tests {
         );
 
         let split_time =
-            const { switch_config::<m![C], m![T], m![C / 4, D % 4], m![T / 2, C % 4, T % 2]>() };
+            const { Route::between::<m![C], m![T], m![C / 4, D % 4], m![T / 2, C % 4, T % 2]>() };
         assert_eq!(
             split_time,
             SwitchConfig::Broadcast01 {
@@ -229,7 +229,7 @@ mod tests {
         type OutSlice = m![OutGroups, Hidden % 1024 / 128];
         type InTime = m![Cap % 8, Cap % 16 / 8];
         type OutTime = m![Cap % 8, Cap % 16 / 8, Hidden % 128 / 32, Cap / (Cap / 8)];
-        let cfg = const { switch_config::<InSlice, InTime, OutSlice, OutTime>() };
+        let cfg = const { Route::between::<InSlice, InTime, OutSlice, OutTime>() };
         assert_eq!(
             cfg,
             SwitchConfig::TransposedBroadcast1 {

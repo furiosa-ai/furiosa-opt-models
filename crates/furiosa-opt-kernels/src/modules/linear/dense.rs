@@ -3,8 +3,8 @@
 use super::Affine;
 use crate::Module;
 use crate::functional::linear::{Matrix, Projected, kernel, rows};
-use crate::primitives::layout;
 use crate::tensor::Parameter;
+use crate::tensor::layout;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;

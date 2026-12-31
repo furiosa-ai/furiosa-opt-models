@@ -14,12 +14,12 @@ use crate::kernels::shape::packed::Timestep;
 use crate::modules::activation::Silu;
 use crate::primitives::contramap::AllGather;
 use crate::primitives::hardware::ve::{Packets, Turned};
-use crate::primitives::layout::SizeOf;
 use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
+use crate::tensor::layout::SizeOf;
 use crate::tensor::memory;
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;

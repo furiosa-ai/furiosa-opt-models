@@ -10,8 +10,8 @@ use super::super::{Contramap, PktElem, PktTime};
 use super::{MAIN, SUB};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::TRF;
-use crate::primitives::hardware::layout::Packet;
 use crate::primitives::hardware::ve::Order;
+use crate::tensor::layout::Packet;
 
 #[derive(Clone, Debug)]
 struct HalfPacket<D>(PhantomData<D>);
@@ -136,7 +136,7 @@ where
     Lane: M + 'static,
     Elem: M + 'static,
 {
-    const fn is_half_flit<D: Scalar, Source: M, Lane: M, Elem: M>() -> bool {
+    const fn half_flit<D: Scalar, Source: M, Lane: M, Elem: M>() -> bool {
         let per_lane = if Lane::SIZE > 0 && Source::SIZE.is_multiple_of(Lane::SIZE) {
             Source::SIZE / Lane::SIZE
         } else {
@@ -156,7 +156,7 @@ where
         let bytes = Lane::SIZE * Elem::SIZE * D::BITS / 8;
         assert!(bytes <= TRF, "Direct TRF transfer exceeds 64 KiB per slice");
         assert!(
-            is_half_flit::<D, Source, Lane, Elem>() || Source::SIZE == Lane::SIZE * Elem::SIZE,
+            half_flit::<D, Source, Lane, Elem>() || Source::SIZE == Lane::SIZE * Elem::SIZE,
             "Direct Dm -> Trf element count must match"
         );
         assert!(
@@ -166,7 +166,7 @@ where
     }
     // SAFETY: equivalent physical cluster/slice counts; preserves per-slice data ownership.
     let input = unsafe { input.view().reshape::<X, C, S, Source>() };
-    if const { is_half_flit::<D, Source, Lane, Elem>() } {
+    if const { half_flit::<D, Source, Lane, Elem>() } {
         type Time16<D, Source> = m![{ Source } / ({ Symbol<HalfPacket<D>> })];
         type Pkt16<D, Source> = m![{ Source } % ({ Symbol<HalfPacket<D>> })];
         type PadPkt<D, Source> =

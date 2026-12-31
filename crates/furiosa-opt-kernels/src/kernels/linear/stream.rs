@@ -12,10 +12,11 @@ use crate::kernels::linear::{Groups, kernel};
 use crate::kernels::normalization;
 use crate::kernels::normalization::{FeatureSlices, Spread};
 use crate::primitives::hardware::engine::TRF;
-use crate::primitives::layout::{RowGroups as Layout, Tile};
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
+use crate::tensor::layout::{RowGroups as Layout, Tile};
+use crate::tensor::view;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -408,9 +409,8 @@ fn stage<
     type Slices<Hidden, V> = Slice<Hidden, V>;
     if const { Hidden::SIZE == 16 * 256 } {
         // Every slice holds sixteen features in both clusters, preserving the source addresses.
-        // SAFETY: sixteen features a slice are those the source holds. A host build also checks a
-        // `relabel` where this branch is not taken, and there a slice holds another count.
-        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
+        let input: DmTensorView<_, _, Cluster<V>, m![Hidden / 16 # 256], Element> =
+            view::relabel(input);
         contramap::<
             TrfTensor<_, _, _, _, _, _>,
             { Transport::Switch(Tu::Sub) },

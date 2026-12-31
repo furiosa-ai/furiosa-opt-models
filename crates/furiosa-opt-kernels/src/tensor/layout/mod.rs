@@ -1,0 +1,14 @@
+//! What a layout says when the kernel compiles, and the mappings that layouts share.
+
+pub(crate) use join::{disjoint_axis, join_axis, split_join};
+pub(crate) use reflect::{AxisFactor, SizeOf, Switched};
+pub(crate) use relate::{
+    has_axis, has_copies, keeps_places, leading_axes, matches_broadcast, only_axis, same_mapping,
+};
+pub(crate) use rows::{BroadcastClusters, BroadcastSlices, FetchWidth};
+pub use rows::{Clusters, Eight, Flat, Lanes, Packet, Packets, RowGroups, Single, Sixteen, Tile};
+
+mod join;
+mod reflect;
+mod relate;
+mod rows;

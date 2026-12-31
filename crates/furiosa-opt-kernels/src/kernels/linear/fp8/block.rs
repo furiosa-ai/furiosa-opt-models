@@ -3,13 +3,13 @@
 
 use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
-use crate::kernels::activation::elementwise::cast::Finite;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::order::{Dense, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Contract, Map, Reduce, Transport, contract, contramap, map, reduce};
 use crate::tensor::quantization::{BlockScales, Quantization};
+use crate::tensor::scalar::Finite;
 use furiosa_opt_std::prelude::*;
 
 axes![

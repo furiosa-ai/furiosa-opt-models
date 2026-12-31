@@ -14,11 +14,10 @@ pub fn land_span<Chips: M + 'static, KvHeads: AxisName, Head: AxisName, W: AxisN
     span: usize,
     landed: &mut Landed<Chips, KvHeads, Head>,
 ) {
-    // SAFETY: host table bounds every page within this layer's pool.
     flat_map::<DmTensor<_, _, _, _, _>, (), _>(
         device,
         (
-            unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
+            Entry::from_layer(pool),
             &shared::span_entries::<Keys, _, _>(table, span),
             landed.view_mut(),
         ),

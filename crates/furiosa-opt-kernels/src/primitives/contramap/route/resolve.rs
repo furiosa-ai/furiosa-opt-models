@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::layout::Route;
 use crate::primitives::hardware::engine::SLICES;
-use crate::primitives::hardware::layout::matches_broadcast;
+use crate::tensor::layout::matches_broadcast;
 
 impl Route<(), (), (), (), ()> {
     pub(super) const fn resolve_flat(
@@ -90,6 +90,22 @@ impl Route<(), (), (), (), ()> {
             }
         }
         Self::custom_broadcast(in_slice, in_time, out_slice, out_time)
+    }
+
+    /// The route between slices and packets named by types.
+    pub(super) const fn between<SrcSlice, SrcTime, DstSlice, DstTime>() -> SwitchConfig
+    where
+        SrcSlice: M + 'static,
+        SrcTime: M + 'static,
+        DstSlice: M + 'static,
+        DstTime: M + 'static,
+    {
+        Self::resolve(
+            SrcSlice::CONST,
+            SrcTime::CONST,
+            DstSlice::CONST,
+            DstTime::CONST,
+        )
     }
 
     pub(super) const fn matches_outer(
@@ -219,7 +235,6 @@ impl Route<(), (), (), (), ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::switch_config;
     use super::Route;
     use furiosa_opt_std::prelude::*;
 
@@ -228,7 +243,7 @@ mod tests {
     /// Identical slice and time mappings resolve to `Forwarding`.
     #[test]
     fn resolves_forwarding() {
-        let cfg = const { switch_config::<m![C], m![T], m![C], m![T]>() };
+        let cfg = const { Route::between::<m![C], m![T], m![C], m![T]>() };
         assert_eq!(cfg, SwitchConfig::Forwarding);
     }
 
@@ -236,7 +251,7 @@ mod tests {
     #[test]
     fn resolves_transpose() {
         let single =
-            const { switch_config::<m![C], m![T], m![C / 64, C % 2, C / 2 % 32], m![T]>() };
+            const { Route::between::<m![C], m![T], m![C / 64, C % 2, C / 2 % 32], m![T]>() };
         assert_eq!(
             single,
             SwitchConfig::Transpose {
@@ -246,7 +261,7 @@ mod tests {
         );
 
         let three = const {
-            switch_config::<
+            Route::between::<
                 m![C / 128, C / 8 % 16, C % 8],
                 m![T],
                 m![C / 128, C % 8, C / 8 % 16],
@@ -262,7 +277,7 @@ mod tests {
         );
 
         let split = const {
-            switch_config::<m![C / 16, C % 16], m![T], m![C / 16, C % 4, C / 4 % 4], m![T]>()
+            Route::between::<m![C / 16, C % 16], m![T], m![C / 16, C % 4, C / 4 % 4], m![T]>()
         };
         assert_eq!(
             split,
@@ -277,8 +292,12 @@ mod tests {
     #[test]
     fn resolves_inter_transpose() {
         let general = const {
-            switch_config::<m![C], m![T], m![C / 32, T / 2 % 2, C % 16], m![T / 4, T % 2, C / 16 % 2]>(
-            )
+            Route::between::<
+                m![C],
+                m![T],
+                m![C / 32, T / 2 % 2, C % 16],
+                m![T / 4, T % 2, C / 16 % 2],
+            >()
         };
         assert_eq!(
             general,
@@ -308,7 +327,7 @@ mod tests {
     #[test]
     fn resolves_custom_broadcast() {
         let cfg =
-            const { switch_config::<m![A, B], m![T], m![B % 4, B / 4, A % 4, A / 4], m![T]>() };
+            const { Route::between::<m![A, B], m![T], m![B % 4, B / 4, A % 4, A / 4], m![T]>() };
         assert_eq!(cfg, SwitchConfig::CustomBroadcast { ring_size: 256 });
     }
 
@@ -318,7 +337,7 @@ mod tests {
     fn separates_padded_broadcast() {
         axes![ChoiceK = 8, ExpI = 256];
         let padded = const {
-            switch_config::<
+            Route::between::<
                 m![ChoiceK # 16, 1 # 8, ExpI / 128],
                 m![T],
                 m![ChoiceK # 16, Hidden % 1024 / 128, ExpI / 128],
@@ -328,7 +347,7 @@ mod tests {
         assert_eq!(padded, SwitchConfig::CustomBroadcast { ring_size: 16 });
 
         let bcast = const {
-            switch_config::<
+            Route::between::<
                 m![ChoiceK # 16, 8, ExpI / 128],
                 m![T],
                 m![ChoiceK # 16, Hidden % 1024 / 128, ExpI / 128],

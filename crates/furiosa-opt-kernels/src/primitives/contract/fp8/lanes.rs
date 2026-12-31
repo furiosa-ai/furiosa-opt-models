@@ -14,7 +14,7 @@ struct SplitK<W, T>(PhantomData<fn() -> (W, T)>);
 impl<W: Operand<true>, T: Operand> AxisName for SplitK<W, T> {
     const NAME: Ident = Ident::new("SplitK");
     const SIZE: usize = {
-        let pk = packet::<W, T, FP8_BYTES>().1;
+        let pk = packet::<W, T, FP8_BYTES>().pk;
         if T::SPLIT > pk && T::SPLIT.is_multiple_of(pk) {
             T::SPLIT
         } else {
@@ -83,7 +83,7 @@ pub(super) struct Scales<'a, Chips: M, Cluster: M, Slice: M, Weight: M, Act: M> 
 impl<Chips: M, Cluster: M, DstSlice: M, Weight: M, Act: M>
     Scales<'_, Chips, Cluster, DstSlice, Weight, Act>
 {
-    pub(super) fn scale_raw<'l, const T: Tu, Time: M, Lane: M>(
+    pub(super) fn scale<'l, const T: Tu, Time: M, Lane: M>(
         self,
         tu: &'l mut TuContext<T>,
         raw: DmTensorView<'l, f32, Chips, Cluster, DstSlice, m![{ Time }, { Lane }]>,

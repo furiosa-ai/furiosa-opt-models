@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::convolution::image::Vector;
 use crate::functional::elementwise::add::addcmul;
-use crate::primitives::layout::Single;
+use crate::tensor::layout::Single;
 use crate::tensor::memory::{Rows, Transfer};
 use furiosa_opt_std::prelude::*;
 

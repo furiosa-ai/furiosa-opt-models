@@ -60,7 +60,7 @@ impl<'a, D: MaterializableScalar, X: M, Source: M, C: M, S: M, E: M>
     type Output = DmTensor<D, X, C, S, E>;
 
     fn execute(self, device: &mut Device, source: HbmTensorView<'a, D, X, Source>) -> Self::Output {
-        check_dm_bounds::<C, S>();
+        check_bounds::<C, S>();
         source.to_dm(&mut device.tdma)
     }
 }
@@ -191,7 +191,7 @@ where
         device: &mut Device,
         source: DmTensorView<'a, D, SrcX, SrcC, SrcS, SrcE>,
     ) -> Self::Output {
-        check_dm_bounds::<C, S>();
+        check_bounds::<C, S>();
         let mut dst = DmTensor::new();
         source.to_dm_view(&mut device.tdma, dst.view_mut());
         dst
@@ -256,7 +256,7 @@ pub(super) fn copy<
     }
 }
 
-pub(super) fn check_dm_bounds<Cluster: M, Slice: M>() {
+pub(super) fn check_bounds<Cluster: M, Slice: M>() {
     const {
         assert!(
             Cluster::SIZE <= 2 && Slice::SIZE <= SLICES,

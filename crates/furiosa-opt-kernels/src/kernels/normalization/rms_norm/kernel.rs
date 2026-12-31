@@ -3,10 +3,10 @@
 use super::gain::whole_lanes;
 use super::share;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::layout::Flat;
 use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
 use crate::primitives::{Map, Reduce, map, reduce};
+use crate::tensor::layout::Flat;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

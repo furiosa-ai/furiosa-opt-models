@@ -68,28 +68,16 @@ pub(crate) trait Stages<
     ) -> VectorFinalTensor<'l, T, D, X, C, To, Rows, Lanes>;
 }
 
-/// The four lanes of `Elem` in its own order, split from packets of eight.
-pub(crate) type Quarter<'l, const T: Tu, Stage, X, C, S, Elem, Stashed = Fresh> =
-    Stream<'l, T, Stage, X, C, S, m![{ Elem } / 4], m![{ Elem } % 4], f32, Stashed>;
+/// Packets of eight in halves, one after the other.
+pub(crate) type Quarter<'l, const T: Tu, Stage, X, C, S, Time, Packet, Stashed = Fresh> =
+    Stream<'l, T, Stage, X, C, S, m![{ Time }, { Packet } / 4], m![{ Packet } % 4], f32, Stashed>;
 
-impl<const T: Tu, X: M, C: M, S: M, Elem: M, F, Stage, Stashed>
-    Stages<
-        T,
-        X,
-        C,
-        S,
-        m![{ Elem } / 8],
-        m![{ Elem } % 8],
-        S,
-        m![{ Elem } / 8],
-        m![{ Elem } % 8],
-        f32,
-        (),
-    > for Fours<F, Alone>
+impl<const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, F, Stage, Stashed>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, ()> for Fours<F, Alone>
 where
     F: for<'l> Fn(
-        Quarter<'l, T, Narrow, X, C, S, Elem>,
-    ) -> Quarter<'l, T, Stage, X, C, S, Elem, Stashed>,
+        Quarter<'l, T, Narrow, X, C, S, Time, Packet>,
+    ) -> Quarter<'l, T, Stage, X, C, S, Time, Packet, Stashed>,
     Stage: stage::Stage + CanTransitionTo<Widen>,
     Stashed: StashState,
 {
@@ -97,9 +85,9 @@ where
 
     fn run<'l>(
         &self,
-        stream: VectorInitTensor<'l, T, f32, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
+        stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         (): (),
-    ) -> VectorFinalTensor<'l, T, f32, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]> {
+    ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
         let stream = stream
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split();
@@ -107,25 +95,13 @@ where
     }
 }
 
-impl<const T: Tu, X: M, C: M, S: M, Elem: M, Held, F, Stage, Stashed>
-    Stages<
-        T,
-        X,
-        C,
-        S,
-        m![{ Elem } / 8],
-        m![{ Elem } % 8],
-        S,
-        m![{ Elem } / 8],
-        m![{ Elem } % 8],
-        f32,
-        Held,
-    > for Fours<F, Beside>
+impl<const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, Held, F, Stage, Stashed>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, Held> for Fours<F, Beside>
 where
     F: for<'l> Fn(
-        Quarter<'l, T, Narrow, X, C, S, Elem>,
+        Quarter<'l, T, Narrow, X, C, S, Time, Packet>,
         Held,
-    ) -> Quarter<'l, T, Stage, X, C, S, Elem, Stashed>,
+    ) -> Quarter<'l, T, Stage, X, C, S, Time, Packet, Stashed>,
     Stage: stage::Stage + CanTransitionTo<Widen>,
     Stashed: StashState,
 {
@@ -133,9 +109,9 @@ where
 
     fn run<'l>(
         &self,
-        stream: VectorInitTensor<'l, T, f32, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
+        stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         held: Held,
-    ) -> VectorFinalTensor<'l, T, f32, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]> {
+    ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
         let stream = stream
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split();

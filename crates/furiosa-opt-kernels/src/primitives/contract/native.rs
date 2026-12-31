@@ -8,7 +8,7 @@ use super::layout::{self, DstOutCol, DstOutRow, DstTrfCol, DstTrfRow};
 use super::sums::{store, store_turned, turn};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{SLICES, Transport};
-use crate::primitives::hardware::layout::{AxisFactor, SizeOf, same_mapping};
+use crate::tensor::layout::{AxisFactor, SizeOf, same_mapping};
 
 const BF16_BYTES: usize = 2;
 const BF16_CHUNK: usize = 32;
@@ -116,7 +116,7 @@ where
         }
 
         let contracted = contract_bf16(&mut device.main, act, weight);
-        if const { layout::act_out_major::<Lane, DstElem>() } {
+        if const { layout::out_major::<Lane, DstElem>() } {
             type Kept<O, L, D> = m![{ DstOutCol<O, L, D> }, { DstTrfCol<O, L, D> }];
             if const { same_mapping::<Slice, DstSlice>() } {
                 store(contracted, out.view_mut());
@@ -216,7 +216,7 @@ where
         type Steps<R, KBlk, QSub, Head> = m![{ Stream<R, KBlk, QSub, Head> }, KBlk % 16 / 8];
         type Sums<R, KBlk, QSub> = m![R / 2, KBlk / 16, { QSub }, KBlk % 16 / 8];
         const {
-            check_groups::<QSl, QSub, KSl, R, KBlk>();
+            groups::<QSl, QSub, KSl, R, KBlk>();
             assert!(
                 Head::SIZE >= 16 && Head::SIZE.is_multiple_of(16),
                 "Switch BF16 Contract requires Head divisible by 16"
@@ -289,7 +289,7 @@ where
         type Steps<R, QSub, KBlk, Ch> = m![{ Fetch<R, QSub, KBlk> }, Ch / 8];
         type Sums<R, QSub, Ch> = m![R / 2, { QSub }, Ch / 8];
         const {
-            check_groups::<QSl, QSub, KSl, R, KBlk>();
+            groups::<QSl, QSub, KSl, R, KBlk>();
             assert!(
                 Channel::SIZE >= 8 && Channel::SIZE.is_multiple_of(8),
                 "Packeted Weight-in-TRF Contract requires Channel divisible by 8"
@@ -319,7 +319,7 @@ where
 }
 
 /// Query and key groups that split a cluster, two rows and sixteen keys a packet.
-const fn check_groups<QSl: M, QSub: M, KSl: M, R: AxisName, KBlk: AxisName>() {
+const fn groups<QSl: M, QSub: M, KSl: M, R: AxisName, KBlk: AxisName>() {
     assert!(
         QSl::SIZE * QSub::SIZE == SLICES && QSub::SIZE == KSl::SIZE,
         "a BF16 attention Contract requires matching 256-slice query/key groups"

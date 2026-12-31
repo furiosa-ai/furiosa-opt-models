@@ -8,7 +8,7 @@ use super::Contramap;
 use super::dma::copy;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::layout::{SizeOf, join_axis, split_outer_join};
+use crate::tensor::layout::{SizeOf, join_axis, split_join};
 
 type EveryChip<Chips> = Resize<Broadcast<8>, Symbol<SizeOf<Chips>>>;
 type Joined<X, C, S, E, H> = m![
@@ -111,7 +111,10 @@ where
                 &mut device.tdma,
                 every_chip::<_, SrcChips, _, _, HbmElem>(&mut dst),
             );
-        } else if const { joins_outer::<SrcChips, Cluster, Slice, Elem, HbmElem>() } {
+        } else if const {
+            let all = Elem::CONST.concat(Slice::CONST).concat(Cluster::CONST);
+            split_join(all, HbmElem::CONST, SrcChips::SIZE).is_some()
+        } {
             input.view().to_hbm_view(
                 &mut device.tdma,
                 every_chip::<_, SrcChips, _, _, OuterJoined<SrcChips, Cluster, Slice, Elem, HbmElem>>(
@@ -221,17 +224,6 @@ const fn resolve_join<
     }
 }
 
-const fn joins_outer<
-    X: M + 'static,
-    C: M + 'static,
-    S: M + 'static,
-    E: M + 'static,
-    H: M + 'static,
->() -> bool {
-    let all = E::CONST.concat(S::CONST).concat(C::CONST);
-    split_outer_join(all, H::CONST, X::SIZE).is_some()
-}
-
 const fn resolve_outer<
     X: M + 'static,
     C: M + 'static,
@@ -240,7 +232,7 @@ const fn resolve_outer<
     H: M + 'static,
 >() -> (Ident, usize, usize, usize, usize) {
     let all = E::CONST.concat(S::CONST).concat(C::CONST);
-    match split_outer_join(all, H::CONST, X::SIZE) {
+    match split_join(all, H::CONST, X::SIZE) {
         Some(found) => found,
         None => (Ident::new("SplitOuter"), 1, 1, 1, H::SIZE / X::SIZE),
     }

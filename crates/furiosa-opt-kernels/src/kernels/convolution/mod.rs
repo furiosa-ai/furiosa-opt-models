@@ -23,9 +23,9 @@
 use crate::kernels::convolution::image::Grid;
 use crate::kernels::linear;
 use crate::primitives::contract::Nest;
-use crate::primitives::layout::Single;
 use crate::primitives::order::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
+use crate::tensor::layout::Single;
 use crate::tensor::{Chip, Parameter};
 use core::marker::PhantomData;
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Scaled, Stereo, Window};

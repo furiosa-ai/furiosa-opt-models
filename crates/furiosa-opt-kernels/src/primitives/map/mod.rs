@@ -4,12 +4,12 @@ use furiosa_opt_std::prelude::stage::{Narrow, Tag};
 use furiosa_opt_std::prelude::*;
 
 use super::Command;
-use super::hardware::layout::Packet as Flit;
 use super::hardware::ve::{
     Alone, Call, Eight, Eights, Fours, Lays, Order, Own, Packets, Plain, Quarter, Stages, read, run,
 };
 use crate::primitives::hardware::ve::Sink;
 
+mod convert;
 mod round;
 mod table;
 
@@ -33,8 +33,18 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
     ) -> Map<DmTensor<Out, X, C, S, Elem>, Own<Elem>, T, Fours<F, Alone>>
     where
         F: for<'l> Fn(
-            Quarter<'l, T, Narrow, X, C, S, Elem>,
-        ) -> Quarter<'l, T, Stage, X, C, S, Elem, Stashed>,
+            Quarter<'l, T, Narrow, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
+        ) -> Quarter<
+            'l,
+            T,
+            Stage,
+            X,
+            C,
+            S,
+            m![{ Elem } / 8],
+            m![{ Elem } % 8],
+            Stashed,
+        >,
         Stage: stage::Stage,
         Stashed: StashState,
     {
@@ -105,8 +115,18 @@ impl<const T: Tu, X: M, C: M, S: M, Elem: M> Map<VrfTensor<f32, X, C, S, Elem>, 
     ) -> Map<VrfTensor<f32, X, C, S, Elem>, Own<Elem>, T, Fours<F, Alone>>
     where
         F: for<'l> Fn(
-            Quarter<'l, T, Narrow, X, C, S, Elem>,
-        ) -> Quarter<'l, T, Stage, X, C, S, Elem, Stashed>,
+            Quarter<'l, T, Narrow, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
+        ) -> Quarter<
+            'l,
+            T,
+            Stage,
+            X,
+            C,
+            S,
+            m![{ Elem } / 8],
+            m![{ Elem } % 8],
+            Stashed,
+        >,
         Stage: stage::Stage,
         Stashed: StashState,
     {
@@ -140,6 +160,20 @@ impl<const T: Tu, Dst, Time: M, Packet: M, Kept, FetchTime, Fetch>
         Stashed: StashState,
     {
         Map(Eights::new(None, f), PhantomData)
+    }
+
+    /// As [`on`](Self::on), four lanes wide.
+    pub const fn fours<X: M, C: M, S: M, F, Stage, Stashed>(
+        f: F,
+    ) -> Map<Dst, Packets<Time, Packet, Kept, FetchTime, Fetch>, T, Fours<F, Alone>>
+    where
+        F: for<'l> Fn(
+            Quarter<'l, T, Narrow, X, C, S, Time, Packet>,
+        ) -> Quarter<'l, T, Stage, X, C, S, Time, Packet, Stashed>,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Map(Fours::new(PhantomData, f), PhantomData)
     }
 
     /// `f` of an I32 source.
@@ -324,40 +358,6 @@ where
         read::<_, Plain<Elem>, _, _, _, _, _, _, _>(device.main.begin(input))
             .vector_intra_slice_tag(TagMode::Comparison(self.0))
             .vector_log(&mut device.sub)
-    }
-}
-
-impl<'a, const T: Tu, Args, K, R, In, Out, X, C, S, Source, Elem, Time, Packet, Kept, Wide, Fetch>
-    Command<Args>
-    for Map<DmTensor<Out, X, C, S, Elem>, Converted<Packets<Time, Packet, Kept, Wide, Fetch>>, T>
-where
-    Device: AsMut<TuContext<T>>,
-    Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Sink<Out, X, C, S, Elem, Output = R>,
-    In: MaterializableScalar + FetchCast<f32>,
-    Out: MaterializableScalar,
-    f32: CastEngineCast<Out>,
-    X: M,
-    C: M,
-    S: M,
-    Source: M,
-    Elem: M,
-    Time: M,
-    Packet: M,
-    Kept: M,
-    Packets<Time, Packet, Kept, Wide, Fetch>: Order<In, Time = Time, Packet = Packet>,
-{
-    type Output = R;
-
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let (input, sink) = args.split();
-        device.tu::<T>()
-                .begin(input)
-                .fetch::<<Packets<Time, Packet, Kept, Wide, Fetch> as Order<In>>::FetchTime, <Packets<Time, Packet, Kept, Wide, Fetch> as Order<In>>::Fetch>()
-                .fetch_cast::<f32>()
-                .collect::<Time, Packet>()
-                .cast::<Out, m![{ Packet } # ({ Symbol<Flit<Out>> })]>()
-                .commit_trim::<Kept>().commit_to(sink)
     }
 }
 

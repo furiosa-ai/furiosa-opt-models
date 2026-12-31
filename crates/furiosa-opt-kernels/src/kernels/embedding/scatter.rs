@@ -4,11 +4,12 @@ use crate::kernels::attention;
 use crate::kernels::linear::argmax::Selected;
 use crate::kernels::normalization::{Chunk, RowMajor, Spread};
 pub use crate::kernels::shape::Run;
-use crate::primitives::layout::{Lanes, RowGroups as Layout, Single, Tile};
 use crate::primitives::order::Packets;
 use crate::primitives::{Entry, Keyed, Map, Transport, contramap, flat_map, map};
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
+use crate::tensor::layout::{Lanes, RowGroups as Layout, Single, Tile};
 use crate::tensor::live::Live;
+use crate::tensor::view;
 use crate::tensor::{Chip, live};
 use furiosa_opt_std::prelude::*;
 use std::marker::{ConstParamTy, PhantomData};
@@ -130,21 +131,16 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
                     .tile::<m![KeyValue], 1, m![T % { P }, KeyValue = 1 #{!} 2, Head]>(1),
             ),
         );
-        // SAFETY: the immutable window contains the store's slots in row order.
-        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
-            self.slot
-                .view()
-                .tile::<m![Reach], N, m![Reach = { N } # Reach]>(row)
-                .reshape::<Chips, m![T # Reach]>()
-                .alias()
-        };
-        // SAFETY: the host reserves a distinct slot for every live row; all fit the selected
-        // layer and exclude committed history.
+        let destination = view::alias_tile::<m![Reach], N, m![1], m![T], _, _, _>(self.slot, row);
+        // The host reserves a distinct slot for every live row, past the committed history.
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
             device,
             (
-                unsafe { Entry::unchecked(&mut self.pool.blocks.tokens, self.pool.entry) },
-                &destination,
+                Entry::from_layer_mut(Layer {
+                    blocks: &mut *self.pool.blocks,
+                    entry: self.pool.entry,
+                }),
+                &*destination,
                 token.view(),
             ),
         );
@@ -222,17 +218,10 @@ impl KvScatter {
                 1,
                 m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
             >(1)));
-        // SAFETY: the immutable window contains the chunk's slots in row order.
-        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
-            slots
-                .view()
-                .tile::<m![R], N, m![R = { N } # R]>(row)
-                .relabel::<Chips, m![T # R]>()
-                .alias()
-        };
+        let destination = view::alias_tile::<m![R], N, m![1], m![T], _, _, _>(slots, row);
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
             device,
-            (&mut layer.tokens, &destination, token.view()),
+            (&mut layer.tokens, &*destination, token.view()),
         );
     }
 
@@ -299,20 +288,15 @@ impl KvScatter {
             >::cast(),
             token.view(),
         );
-        // SAFETY: the immutable window contains the chunk's slots in row order.
-        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
-            slots
-                .view()
-                .tile::<m![SlotsCap], N, m![SlotsCap = { N } # SlotsCap]>(row)
-                .relabel::<Chips, m![T # SlotsCap]>()
-                .alias()
-        };
-        // SAFETY: host slots are distinct within the layer's allocated block range.
+        let destination = view::alias_tile::<m![SlotsCap], N, m![1], m![T], _, _, _>(slots, row);
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
             device,
             (
-                unsafe { Entry::unchecked(&mut layer.tokens, entry) },
-                &destination,
+                Entry::from_layer_mut(Layer {
+                    blocks: &mut *layer,
+                    entry,
+                }),
+                &*destination,
                 cast.view(),
             ),
         );
@@ -899,7 +883,7 @@ mod tests {
     use crate::kernels::attention::tests::{Blocks, Head, KvHeads};
     use crate::kernels::normalization::tests::random;
     use crate::modules::indexing::{Scatter, Store};
-    use crate::primitives::layout::{Eight, Single, Sixteen};
+    use crate::tensor::layout::{Eight, Single, Sixteen};
     use crate::tensor::live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Index;

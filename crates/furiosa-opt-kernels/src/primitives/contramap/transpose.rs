@@ -8,8 +8,8 @@ use furiosa_opt_std::prelude::*;
 use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::layout::Packet;
 use crate::primitives::hardware::ve::{Alone, Call, Order, Packets, Sink};
+use crate::tensor::layout::Packet;
 
 /// The packets of `Order` turned: `Time` packets of the values `Kept`.
 pub struct Transposed<Order, Time, Kept>(PhantomData<fn() -> (Order, Time, Kept)>);

@@ -2,8 +2,8 @@
 //! source element type.
 
 use crate::primitives::hardware::engine::SLICES;
-pub(crate) use crate::primitives::layout::Flat;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
+pub(crate) use crate::tensor::layout::Flat;
 pub use accumulate::{accumulate_sum, accumulate_tile};
 pub(crate) use add::zero;
 use furiosa_opt_std::prelude::*;
@@ -209,8 +209,8 @@ mod tests {
     use crate::modules::activation::Silu;
     use crate::modules::elementwise::{Add, Multiply};
     use crate::modules::indexing::Store;
-    use crate::primitives::layout::Sixteen;
     use crate::primitives::{Transport, contramap};
+    use crate::tensor::layout::Sixteen;
     use crate::tensor::live::tests::origins;
     use crate::tensor::live::{Live, Rows};
     use crate::tensor::scalar::Index;

@@ -13,7 +13,7 @@ use crate::modules::normalization::LayerNorm;
 use crate::modules::residual::Weighted;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, transformer};
-use crate::primitives::layout::Single;
+use crate::tensor::layout::Single;
 use crate::tensor::scalar::Scalar;
 use std::marker::PhantomData;
 

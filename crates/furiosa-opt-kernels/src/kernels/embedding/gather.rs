@@ -2,10 +2,10 @@
 
 use crate::kernels::normalization::{Blocked, Offset, Spread};
 use crate::primitives::contramap::upload;
-use crate::primitives::layout::RowGroups as Layout;
 use crate::primitives::{Entry, Keyed, Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
+use crate::tensor::layout::RowGroups as Layout;
 use crate::tensor::live;
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Index;
@@ -199,14 +199,7 @@ pub fn embedding_heads<
     context: &mut Device,
     Read { pool, indices, .. }: Read<'_, Heads, Head, C, S, E, I, Chips, D>,
 ) -> DmTensor<D, Chips, C, S, E> {
-    // SAFETY: the caller supplies offsets in range of this layer's blocks.
-    flat_map::<DmTensor<_, _, _, _, _>, (), _>(
-        context,
-        (
-            unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
-            indices,
-        ),
-    )
+    flat_map::<DmTensor<_, _, _, _, _>, (), _>(context, (Entry::from_layer(pool), indices))
 }
 
 /// As [`embedding_heads`], only up to each prefix length; what lies past it is unspecified.
@@ -230,11 +223,10 @@ pub fn embedding_prefix<
         ..
     }: Prefix<Read<'_, Heads, Head, C, S, E, I, Chips, D>, Sparse, &HbmTensor<i32, Chips, L>>,
 ) -> DmTensor<D, Chips, C, S, E> {
-    // SAFETY: the caller bounds every index up to the longest prefix by this layer's blocks.
     flat_map::<DmTensor<_, _, _, _, _>, (), _>(
         context,
         (
-            unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
+            Entry::from_layer(pool),
             indices,
             Lengths::<Sparse, _, true>::new(lengths, offset),
         ),
@@ -268,11 +260,10 @@ pub fn embedding_scratch<
         &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
     >,
 ) -> DmTensor<D, Chips, C, S, E> {
-    // SAFETY: the caller bounds every index up to the longest prefix by this layer's blocks.
     flat_map::<DmTensor<_, _, _, _, _>, (), _>(
         context,
         (
-            unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
+            Entry::from_layer(pool),
             indices,
             Lengths::<Sparse, _, true>::new(lengths, offset),
         ),
@@ -334,7 +325,7 @@ mod tests {
     use crate::Module;
     use crate::kernels::attention::geometry::Hidden;
     use crate::modules::indexing::Gather;
-    use crate::primitives::layout::{Eight, Single, Sixteen};
+    use crate::tensor::layout::{Eight, Single, Sixteen};
     use furiosa_opt_std::runtime::launch;
 
     #[device(chip = 1)]

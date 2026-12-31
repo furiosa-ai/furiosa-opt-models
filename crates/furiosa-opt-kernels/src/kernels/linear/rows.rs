@@ -20,9 +20,11 @@ use super::panels::Count;
 use super::{Matrix, tiling};
 use crate::primitives;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::{layout, ve};
+use crate::primitives::hardware::ve;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, contramap, map};
+use crate::tensor::layout;
+use crate::tensor::view;
 pub(crate) use live::Projection as LiveProjection;
 
 pub(crate) mod grouped;
@@ -534,13 +536,11 @@ pub(crate) fn linear_parts<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: A
                 input,
                 pass,
                 |device: &mut Device, kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>, block| {
-                    // SAFETY: a pass keeps `W` outputs here. A host build also checks a `relabel`
-                    // where this branch is not taken, and there it keeps another count.
-                    let blocked = unsafe {
-                        output
-                            .view_mut()
-                            .reshape::<Chips, m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })]>()
-                    };
+                    let blocked: HbmTensorViewMut<
+                        bf16,
+                        Chips,
+                        m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })],
+                    > = view::relabel(output.view_mut());
                     let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
                         { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
                     ]>(block);

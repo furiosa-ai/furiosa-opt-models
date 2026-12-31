@@ -6,10 +6,10 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::BitReq::{Ignore, One};
 use furiosa_opt_std::prelude::*;
 
-use crate::kernels::activation::elementwise::cast::Finite;
 use crate::primitives::hardware::ve::{Dense, Packets, Sink};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
+use crate::tensor::scalar::Finite;
 
 // The 16 values one E4M3 scale covers, apart from the block they belong to.
 axes![Group = 16];

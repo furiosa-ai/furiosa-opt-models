@@ -2,7 +2,7 @@
 
 use crate::primitives::contramap::Columns;
 
-use crate::primitives::{Transport, ZipWith, contramap, zip_with};
+use crate::primitives::{Transport, ZipWith, contramap, tag, zip_with};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
@@ -23,7 +23,7 @@ pub fn decode_keys<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>(
                     Cmp::False,
                     Cmp::False,
                 ])
-                .and(Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32))
+                .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
             },
         ),
         (tokens(landed, 0), (), key.view_mut()),
@@ -69,7 +69,7 @@ pub fn decode_values<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>(
                     Cmp::False,
                     Cmp::False,
                 ])
-                .and(Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32))
+                .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
             },
         ),
         (transposed.view(), (), channels),

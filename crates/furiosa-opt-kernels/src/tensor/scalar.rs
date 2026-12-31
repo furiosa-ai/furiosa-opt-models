@@ -3,6 +3,7 @@
 use furiosa_opt_std::prelude::*;
 
 use super::Chip;
+use super::layout::{BroadcastClusters, BroadcastSlices};
 use super::memory::Transfer;
 
 /// A norm's epsilon, an attention scale or a learned gate.
@@ -32,4 +33,67 @@ impl<const BITS: usize> F32<BITS> {
     pub fn host<C: M + 'static, S: M + 'static>() -> HostTensor<f32, m![{ C }, { S }]> {
         HostTensor::from_vec(vec![f32::from(Self); C::SIZE * S::SIZE])
     }
+}
+
+/// Scalar repeated over the eight cells of a vector packet in both clusters and 256 slices.
+pub(crate) type Packet<D = i32, Chips = Chip> =
+    DmTensor<D, Chips, BroadcastClusters, BroadcastSlices, m![1 # 8]>;
+
+/// One value for every element of the tensor beside it. It is no `Broadcast`, as `m![1]` names the
+/// mapping of that name.
+#[derive(Clone, Copy, Debug)]
+pub struct Repeated<T>(pub T);
+
+/// A scalar that a pass reads as FP32 and stores from FP32.
+pub trait Float: CommitScalar<Lane = f32> + FetchCast<f32> {}
+
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>> Float for D {}
+
+/// A scalar that a pass reads as FP32.
+pub trait Readable: MaterializableScalar + FetchCast<f32> {}
+
+impl<D: MaterializableScalar + FetchCast<f32>> Readable for D {}
+
+/// A scalar that a pass reads as BF16.
+pub trait Bf16In: MaterializableScalar + FetchCast<bf16> {}
+
+impl<D: MaterializableScalar + FetchCast<bf16>> Bf16In for D {}
+
+/// A scalar that the cast engine rounds FP32 to.
+pub trait Code: MaterializableScalar {
+    /// `stream` rounded, each packet padded to one of the engine.
+    #[doc(hidden)]
+    fn round<'l, const T: Tu, P, X: M, C: M, S: M, Time: M, Packet: M, Padded: M>(
+        stream: TuTensor<'l, T, P, f32, X, C, S, Time, Packet>,
+    ) -> CastTensor<'l, T, Self, X, C, S, Time, Padded>
+    where
+        P: CanApplyCast;
+}
+
+impl<D: MaterializableScalar> Code for D
+where
+    f32: CastEngineCast<D>,
+{
+    #[inline(always)]
+    fn round<'l, const T: Tu, P, X: M, C: M, S: M, Time: M, Packet: M, Padded: M>(
+        stream: TuTensor<'l, T, P, f32, X, C, S, Time, Packet>,
+    ) -> CastTensor<'l, T, D, X, C, S, Time, Padded>
+    where
+        P: CanApplyCast,
+    {
+        stream.cast::<D, Padded>()
+    }
+}
+
+/// A narrow float format, by the largest finite magnitude its quantizers scale a group to.
+pub(crate) trait Finite {
+    const LARGEST: f32;
+}
+
+impl Finite for f8e4m3 {
+    const LARGEST: f32 = 448.0;
+}
+
+impl Finite for f4e2m1 {
+    const LARGEST: f32 = 6.0;
 }

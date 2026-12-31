@@ -19,9 +19,9 @@ use crate::kernels::linear::tiling;
 use crate::kernels::normalization::Spread;
 use crate::kernels::quantization::nvfp4::{Group, Quantization};
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::layout::Tile;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
+use crate::tensor::layout::Tile;
 use crate::tensor::live::Live;
 use crate::tensor::quantization::{GroupScales, ScalePoint, Scaled, TensorScale};
 use crate::tensor::{Chip, quantization};
@@ -355,7 +355,7 @@ pub(super) fn broadcast(
 mod tests {
     use super::super::tests::{linear, noise, projection, quantized};
     use super::*;
-    use crate::primitives::layout::{Eight, Sixteen};
+    use crate::tensor::layout::{Eight, Sixteen};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
     use crate::tensor::quantization::InputScales;

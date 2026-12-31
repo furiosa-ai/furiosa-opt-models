@@ -186,7 +186,7 @@ mod tests {
     use crate::kernels::normalization::tests::random;
     use crate::kernels::normalization::{RowMajor, Spread};
     use crate::modules::linear::scaled::TensorScaled;
-    use crate::primitives::layout::Sixteen;
+    use crate::tensor::layout::Sixteen;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Index;

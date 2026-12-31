@@ -16,7 +16,6 @@ use super::block::{FLOOR, GROUP, Group, RECIPROCAL};
 use crate::kernels::linear::owners::{self, Copies, Halves};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, VRF};
-use crate::primitives::layout::Eight;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
@@ -24,6 +23,7 @@ use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
 use crate::tensor::Chip;
+use crate::tensor::layout::Eight;
 use crate::tensor::live::Live;
 use crate::tensor::quantization::{BlockScales, Quantization, Scaled};
 
@@ -537,7 +537,7 @@ mod tests {
     use super::super::block::tests::{hash, integers, layout, powers, reference};
     use super::*;
     use crate::Module;
-    use crate::primitives::layout::Eight;
+    use crate::tensor::layout::Eight;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

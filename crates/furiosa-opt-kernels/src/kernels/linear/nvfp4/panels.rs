@@ -22,10 +22,10 @@ use crate::kernels::linear::owners::{self, Copies, Halves};
 use crate::kernels::quantization::nvfp4::{Group, Quantization};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, TRF, VRF};
-use crate::primitives::layout::Eight;
 use crate::primitives::order::{Looked, Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
 use crate::tensor::Chip;
+use crate::tensor::layout::Eight;
 use crate::tensor::live::{self, Live};
 use crate::tensor::quantization::{
     self, CodePanels, InputScales, PANEL, ScalePanels, ScalePoint, Scaled, TensorScale,

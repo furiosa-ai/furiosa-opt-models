@@ -6,14 +6,15 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::kernels::activation::elementwise::Flat;
-use crate::kernels::activation::elementwise::cast::Finite;
-use crate::primitives::layout::{AxisFactor, same_mapping};
-use crate::primitives::order::{Dense, Packets};
+use crate::primitives::order::{Dense, Lanes, Packets};
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{
     Command, Contramap, Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with,
 };
+use crate::tensor::layout::{AxisFactor, same_mapping};
 use crate::tensor::quantization::{Quantization, Scaled};
+use crate::tensor::scalar::Finite;
+use crate::tensor::view;
 
 pub(crate) mod nvfp4;
 
@@ -109,26 +110,24 @@ where
         assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
     }
     type FlatE<E> = m![{ Symbol<Flat<E>> }];
-    let flat = amax.view().relabel::<X, C, S, FlatE<E>>();
     let scaled = map(device, Map::<
         Dm<f32, X, C, S, FlatE<E>>,
         Packets<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>,
         T,
     >::on(|amax| {
-        amax.narrow().div(f8e4m3::LARGEST).widen().max(FLOOR)
-    }), flat);
-    // SAFETY: inverse of the local flattening above.
-    unsafe { scaled.reshape() }
+        amax.fp(|amax| amax.div(f8e4m3::LARGEST)).max(FLOOR)
+    }), view::flatten(amax.view()));
+    view::unflatten(scaled)
 }
 
 /// Each row's scale by its largest magnitude, reduced over the slices where `DstS` joins them.
 pub(crate) fn scale_rows<
     const T: Tu,
-    X: M,
-    C: M,
+    X: M + 'static,
+    C: M + 'static,
     SrcS: M + 'static,
     DstS: M + 'static,
-    Lead: M,
+    Lead: M + 'static,
     K: AxisFactor + 'static,
 >(
     device: &mut Device,
@@ -162,9 +161,7 @@ where
             ),
             input.view(),
         );
-        // SAFETY: `SrcS` and `DstS` are one mapping here. A host build also checks a `relabel` where
-        // this branch is not taken, and there they differ.
-        unsafe { scales.reshape() }
+        view::regroup(scales)
     } else {
         reduce(
             device,
@@ -213,11 +210,10 @@ where
     map(
         device,
         Map::<Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>, Order<Lead, Inner>, T>::on(|x| {
-            let x = x.narrow();
             if const { matches!(Q, Quantization::Fp8Tensor) } {
-                x.mul(scale).widen()
+                x.fp(|x| x.mul(scale))
             } else {
-                x.div(scale).widen()
+                x.fp(|x| x.div(scale))
             }
         }),
         input.view(),
@@ -275,7 +271,7 @@ where
             Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>,
             Packets<m![{ Chunks }, { Lead }, { Chunk } / 8], m![{ Chunk } % 8]>,
             T,
-        >::on(|x| x.narrow().mul(scale).widen()),
+        >::fours(|x| x.mul(scale)),
         view,
     )
 }
@@ -292,11 +288,11 @@ pub(crate) fn quantize<const T: Tu, X, C, S, ScaleS, Lead, K>(
 >
 where
     Device: AsMut<TuContext<T>>,
-    X: M,
-    C: M,
+    X: M + 'static,
+    C: M + 'static,
     S: M + 'static,
     ScaleS: M + 'static,
-    Lead: M,
+    Lead: M + 'static,
     K: AxisFactor + 'static,
     Contramap<VrfTensor<f32, X, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:
         for<'b> Command<&'b Dm<f32, X, C, ScaleS, Lead>, Output = VrfTensor<f32, X, C, S, Lead>>,

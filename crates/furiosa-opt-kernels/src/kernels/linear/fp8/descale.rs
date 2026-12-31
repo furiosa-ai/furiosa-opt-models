@@ -1,6 +1,6 @@
 //! The scales that a contraction of FP8 codes leaves to a pass of its own.
 
-use crate::primitives::layout::SizeOf;
+use crate::tensor::layout::SizeOf;
 
 use furiosa_opt_std::prelude::*;
 

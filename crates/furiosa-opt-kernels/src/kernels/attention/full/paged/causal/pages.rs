@@ -5,6 +5,7 @@ use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::Block;
 use crate::tensor::scalar::Index;
+use crate::tensor::view;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 use std::io;
@@ -126,7 +127,5 @@ fn window<W: AxisName, Chips: M + 'static, X: AxisName, const N: usize>(
     let window = table
         .view()
         .tile::<P<W>, N, m![{ P<W> } = { N } # ({ P<W> })]>(at);
-    // SAFETY: the caller's branch has `X` of `N` positions. A host build also checks a `relabel`
-    // where that branch is not taken, and there `X` has another count.
-    unsafe { window.reshape::<Chips, m![{ Symbol<X> } # ({ P<W> })]>() }
+    view::relabel(window)
 }
