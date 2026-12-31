@@ -5,6 +5,7 @@
 The vLLM and SGLang plugins serve model functions through each framework's own Python and HTTP APIs, and the model computation runs on RNGD.
 This page shows each serving task for both frameworks; the tabs switch together.
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
+For disaggregated prefill over RDMA between a GPU instance and an RNGD instance through vLLM, see [Disaggregated prefill](disaggregated-prefill.md).
 
 ## Feature support
 
@@ -39,7 +40,8 @@ Diffusion serving uses separate framework APIs; see [Diffusion serving](diffusio
 | Data parallelism | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Run data-parallel replicas](#run-data-parallel-replicas) |
 | Pipeline, expert and context parallelism | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | LoRA | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
-| Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Disaggregated prefill (GPU and RNGD over RDMA) | <span class="support support-yes">Supported</span> (through `RNGDTransferConnector`) | <span class="support support-no">Not yet</span> | [Disaggregated prefill](disaggregated-prefill.md) |
+| Other KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Disaggregated encoder and encoder caches | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | [Embed media on an encoder-only instance](#embed-media-on-an-encoder-only-instance) |
 | Per-request metrics | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
 | Batch invariance | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Keep outputs independent of the batch](#keep-outputs-independent-of-the-batch) |
@@ -423,4 +425,4 @@ Why each feature is not served yet:
 - **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and SGLang's `fp8` quantizes the activations or keeps channel scales, neither of which furiosa-opt-models' per-tensor weight-only load computes.
 - **Pipeline, expert and context parallelism**, and serving across nodes.
 - **LoRA with SGLang**: `--enable-lora` and `--lora-paths` are refused; the SGLang plugin runs no adapter yet.
-- **Disaggregated prefill, KV connectors and a disaggregated encoder**: no cache row moves to another instance, and of a disaggregated encoder only the [encoder-only instance](#embed-media-on-an-encoder-only-instance) runs.
+- **Third-party KV connectors, disaggregated prefill with SGLang, and a disaggregated encoder**: vLLM supports [disaggregated prefill](disaggregated-prefill.md) between a GPU and an RNGD through `RNGDTransferConnector`, not NIXL, Mooncake, MoRIIO or LMCache; SGLang moves no cache row to another instance, and of a disaggregated encoder only the [encoder-only instance](#embed-media-on-an-encoder-only-instance) runs.

@@ -405,6 +405,12 @@ impl Tensor<device::Dram> {
         (chip, element)
     }
 
+    /// Where the values start in each chip's device memory, in bytes: the offset a peer device
+    /// addresses them by, such as an RDMA NIC that the chip's memory is registered with.
+    pub fn addr(&self) -> usize {
+        self.buffer.buffer.addr()
+    }
+
     pub(crate) fn buffer(&self) -> &HbmBuffer {
         &self.buffer.buffer
     }

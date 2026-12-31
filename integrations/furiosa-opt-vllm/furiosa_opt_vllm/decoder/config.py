@@ -403,6 +403,19 @@ ENCODER_ONLY: Final[tuple[Contract[VllmConfig], ...]] = (
 # The KV connector `--kv-offloading-size` selects, by the class and module vLLM's factory loads.
 CONNECTOR: Final = "RNGDOffloadingConnector"
 CONNECTOR_MODULE: Final = "furiosa_opt_vllm.decoder.cache.offload"
+# The KV connector of a disaggregated prefill, which `--kv-transfer-config` names.
+PREFILL: Final = "RNGDTransferConnector"
+PREFILL_MODULE: Final = "furiosa_opt_vllm.kvlink"
+
+
+def transferring(config: VllmConfig) -> bool:
+    """Whether `config` moves prefilled prompts through `PREFILL`."""
+    transfer = config.kv_transfer_config
+    return transfer is not None and (transfer.kv_connector, transfer.kv_connector_module_path) == (
+        PREFILL,
+        PREFILL_MODULE,
+    )
+
 
 CONNECTORS: Final[tuple[Contract[VllmConfig], ...]] = (
     Contract(
@@ -429,8 +442,58 @@ CONNECTORS: Final[tuple[Contract[VllmConfig], ...]] = (
         lambda c: (
             not (t := c.kv_transfer_config)
             or (t.kv_connector, t.kv_connector_module_path) == (CONNECTOR, CONNECTOR_MODULE)
+            or transferring(c)
         ),
-        f"serves no KV connector but {CONNECTOR}, which --kv-offloading-size selects",
+        f"serves no KV connector but {CONNECTOR}, which --kv-offloading-size selects, and "
+        + f"{PREFILL} of {PREFILL_MODULE}, a disaggregated prefill's consumer",
+    ),
+)
+
+# What a disaggregated prefill through `PREFILL` asks of the instance.
+DISAGGREGATED: Final[tuple[Contract[VllmConfig], ...]] = (
+    # The instance receives prompts a GPU prefilled, hands the ones it prefilled to a GPU, or both.
+    Contract(
+        "kv_role",
+        lambda c: (
+            (t := c.kv_transfer_config) is not None
+            and t.kv_role in ("kv_consumer", "kv_producer", "kv_both")
+        ),
+        f"moves prompts through {PREFILL} as kv_consumer, kv_producer or kv_both",
+    ),
+    # A producer writes into the cache storage of one chip, which one worker exports.
+    Contract(
+        "tensor_parallel_size",
+        lambda c: c.parallel_config.tensor_parallel_size == 1,
+        "receives prefilled prompts at tensor_parallel_size=1: a producer fills one chip's cache",
+    ),
+    Contract(
+        "pipeline_parallel_size",
+        lambda c: c.parallel_config.pipeline_parallel_size == 1,
+        "receives prefilled prompts at pipeline_parallel_size=1: one worker exports the cache",
+    ),
+    Contract(
+        "data_parallel_size",
+        lambda c: c.parallel_config.data_parallel_size == 1,
+        "receives prefilled prompts at data_parallel_size=1: one worker exports the cache",
+    ),
+    Contract(
+        "kv_transfer_config",
+        lambda c: (
+            not (m := c.model_config)
+            or (m.runner_type == "generate" and not (m.has_inner_state or m.is_encoder_decoder))
+        ),
+        "receives the attention cache of a decoder, not recurrent state or encoder memory",
+    ),
+    Contract(
+        "kv_transfer_config",
+        lambda c: not c.is_mm_encoder_only,
+        "receives the attention cache of a decoder, which an encoder-only instance does not run",
+    ),
+    # Sleep mode frees the cache storage whose export the NIC holds.
+    Contract(
+        "enable_sleep_mode",
+        lambda c: not (c.model_config and c.model_config.enable_sleep_mode),
+        "receives prefilled prompts without sleep mode, which frees the cache a producer fills",
     ),
 )
 
@@ -516,7 +579,9 @@ def refuse_unserved(config: VllmConfig) -> None:
         if speculation.method == "draft_model":
             refuse(DRAFT_MODEL, speculation)
     refuse(CONNECTORS, config)
-    if (transfer := config.kv_transfer_config) is not None:
+    if transferring(config):
+        refuse(DISAGGREGATED, config)
+    elif (transfer := config.kv_transfer_config) is not None:
         refuse(TRANSFER, transfer)
         refuse(OFFLOADING, config)
 
@@ -661,6 +726,12 @@ def offloading_transfer(config: VllmConfig) -> KVTransferConfig | None:
 
     size = config.cache_config.kv_offloading_size
     backend = config.cache_config.kv_offloading_backend
+    if transferring(config) and size is not None:
+        raise Refused(
+            "kv_offloading_size",
+            f"receives prefilled prompts through {PREFILL} without --kv-offloading-size: one "
+            + "connector serves the cache",
+        )
     if size is None or backend != "native" or envs.VLLM_USE_SIMPLE_KV_OFFLOAD:
         return None
     transfer = config.kv_transfer_config or KVTransferConfig()
@@ -697,7 +768,9 @@ def greedy(params: SamplingParams) -> bool:
         and not params.bad_words
         and params.structured_outputs is None
         and params.trace_decode_token_ids is None
-        and not params.extra_args
+        # A producer's transfer parameters say where a prompt's cache comes from, not how its
+        # tokens are chosen.
+        and not (params.extra_args or {}).keys() - {"kv_transfer_params"}
     )
 
 

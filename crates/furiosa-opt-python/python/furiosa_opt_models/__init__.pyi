@@ -1073,6 +1073,15 @@ class Tensor(typing.Generic[_M]):
         Raises:
             TypeError: This tensor is not in `device.Dram`.
         """
+    @property
+    def addr(self: Tensor[device.Dram]) -> builtins.int:
+        r"""
+        Where the values start in each chip's device memory, in bytes: the offset a peer device
+        addresses them by, such as an RDMA NIC that the chip's memory is registered with.
+
+        Raises:
+            TypeError: This tensor is not in `device.Dram`.
+        """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def __new__(

@@ -54,6 +54,7 @@ jobs:
               - '**'
             vllm:
               - 'integrations/furiosa-opt-vllm/**'
+              - 'integrations/furiosa-opt-kvlink/**'
             sglang:
               - 'integrations/furiosa-opt-sglang/**'
             shared:
@@ -102,6 +103,7 @@ jobs:
               - '!crates/furiosa-opt-python/**'
               - '!integrations/*.py'
               - '!integrations/furiosa-opt-vllm/**'
+              - '!integrations/furiosa-opt-kvlink/**'
               - '!integrations/furiosa-opt-sglang/**'
 
   lint:

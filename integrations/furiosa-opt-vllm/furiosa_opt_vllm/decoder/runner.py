@@ -46,6 +46,7 @@ from furiosa_opt_vllm.decoder.lora import Adapters
 from furiosa_opt_vllm.decoder.sampling import Sampling
 from furiosa_opt_vllm.decoder.speculative import Draft, Method, Speculation, speculative
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
+from furiosa_opt_vllm.kvlink import RNGDTransferConnector
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -287,10 +288,16 @@ class Runner(ABC):
         if has_kv_transfer_group():
             connector = get_kv_transfer_group()
             # The platform admits only the offloading connector, for a decoder whose layers share
-            # one cache.
-            assert isinstance(connector, RNGDOffloadingConnector)
-            (offloaded,) = caches
-            connector.register(offloaded, loaded.decoder.device)
+            # one cache, and the transfer connector of a disaggregated prefill.
+            if isinstance(connector, RNGDTransferConnector):
+                # Either side of a transfer learns what the caches' rows hold.
+                connector.register(
+                    caches, loaded.decoder.device, loaded.decoder.model.spec.kv_cache
+                )
+            else:
+                assert isinstance(connector, RNGDOffloadingConnector)
+                (offloaded,) = caches
+                connector.register(offloaded, loaded.decoder.device)
             # vLLM's attention layers, which the engine replaces, hold no cache tensors to register.
             driver = get_kv_connector(self.vllm_config, {})
         self.stage = Ready(loaded, state, config.num_blocks, caches, driver)

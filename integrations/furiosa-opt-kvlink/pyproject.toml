@@ -1,0 +1,20 @@
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "furiosa-opt-kvlink"
+version = "0.1.0"
+description = "RDMA transport for KV cache blocks between a GPU producer and FuriosaAI NPUs"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11,<3.15"
+# No dependencies: both the NPU plugin and a stock GPU vLLM install it, and it loads libibverbs
+# (and, on a producer, libcuda) from the system at run time.
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8,<9.2"]
+
+[tool.uv.build-backend]
+module-root = ""

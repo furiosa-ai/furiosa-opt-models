@@ -253,6 +253,7 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
     overload(tensor, forms);
     for (method, overloads) in [
         ("mapping", &[&[DEVICE][..]][..]),
+        ("addr", &[&[DEVICE]]),
         ("is_pinned", &[&[HOST]]),
         ("detach", &[&[STORAGE]]),
         ("numpy", &[&[HOST]]),

@@ -41,22 +41,32 @@ runs:
             export UV_PRERELEASE=if-necessary-or-explicit
           fi
 
-          local venv=".venv-$fw" target packages=()
+          local venv=".venv-$fw" target=() packages=()
           uv venv --python 3.11 "$venv"
 
           if [[ $fw == engine ]]; then
             uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints-$fw.txt"
             uv pip install --python "$venv/bin/python" -c "$RUNNER_TEMP/dev-constraints-$fw.txt" \
               products/furiosa_opt_models-*.whl numpy pytest
-            target="crates/furiosa-opt-python/python/tests"
+            target=("crates/furiosa-opt-python/python/tests")
             packages=(furiosa_opt_models)
           else
             local wheel
             wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
             [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${fw}-*.whl." >&2; exit 1; }
-            uv pip install --python "$venv/bin/python" products/furiosa_opt_models-*.whl "${wheel}[test]"
-            target="integrations/furiosa-opt-${fw}/tests/$SUITE"
+            local wheels=(products/furiosa_opt_models-*.whl "${wheel}[test]")
+            target=("integrations/furiosa-opt-${fw}/tests/$SUITE")
             packages=(furiosa_opt_models "furiosa_opt_${fw}")
+            if [[ $fw == vllm ]]; then
+              # The plugin requires its RDMA transport, which no index serves; the transport's
+              # tests need no device.
+              wheels+=(products/furiosa_opt_kvlink-*.whl)
+              packages+=(furiosa_opt_kvlink)
+              if [[ $SUITE == cpu ]]; then
+                target+=(integrations/furiosa-opt-kvlink/tests/cpu)
+              fi
+            fi
+            uv pip install --python "$venv/bin/python" "${wheels[@]}"
           fi
 
           export PATH="$PWD/$venv/bin:$PATH"
@@ -83,7 +93,7 @@ runs:
             fi
           fi
 
-          pytest "${flags[@]}" "$target"
+          pytest "${flags[@]}" "${target[@]}"
         }
 
         if (( ${#frameworks[@]} == 1 )); then

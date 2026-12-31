@@ -556,6 +556,8 @@ def test_every_integration_test_file_lives_under_known_root() -> None:
     roots = (
         Path("furiosa-opt-vllm/tests/cpu"),
         Path("furiosa-opt-vllm/tests/npu"),
+        # The vLLM plugin's RDMA transport, whose tests run with the plugin's CPU suite.
+        Path("furiosa-opt-kvlink/tests/cpu"),
         Path("furiosa-opt-sglang/tests/cpu"),
         Path("furiosa-opt-sglang/tests/npu"),
     )

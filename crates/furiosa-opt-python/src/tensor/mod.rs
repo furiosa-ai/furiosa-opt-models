@@ -122,6 +122,16 @@ impl Tensor {
         Ok((chip.to_string(), element.to_string()))
     }
 
+    /// Where the values start in each chip's device memory, in bytes: the offset a peer device
+    /// addresses them by, such as an RDMA NIC that the chip's memory is registered with.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `device.Dram`.
+    #[getter]
+    fn addr(&self) -> PyResult<usize> {
+        Ok(self.as_device()?.addr())
+    }
+
     /// Copy nested Python lists or tuples of numbers into a host tensor as `dtype`, by default
     /// int32, the index type of a call, when every value is an integer and float32 otherwise.
     ///
