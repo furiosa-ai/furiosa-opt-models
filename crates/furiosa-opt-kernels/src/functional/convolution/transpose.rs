@@ -7,7 +7,7 @@
 //! - Depthwise by two: an output block of four input rows times two phases takes eight lanes, and a
 //!   window pair of sixteen input rows covers its reach (`x[t + 2 ..= t + 8]`). Its output is the
 //!   signal's fixed-point copy, which SnakeBeta reads.
-use super::frames::{Blocks, FrameAxis, Frames, Groups, LEAD, Phase, Stereo, Window};
+use super::frames::{Blocks, Extent, FrameAxis, Frames, Groups, LEAD, Phase, Stereo};
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Interpolate, Lag, Packet, Split, Term, frames};
 use crate::primitives::contract::Nest;
@@ -64,7 +64,7 @@ pub type UpBand<X = Chip> = HbmTensor<bf16, X, m![Quad, Phase, Half, Split, Term
 
 /// `u[c, 2t + p] = sum_m w_p[m] x[c, clamp(t + m - 5)]`, then its Q10.21 fixed-point copy, for
 /// every row of each block; `input` repeats its edge samples over its padding rows.
-impl<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Window, X: M>
+impl<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Extent, X: M>
     Interpolate<frames::Upsampled<i32, C, S, X>> for (&Frames<D, C, S, X>, &UpBand<X>)
 {
     #[inline(always)]
@@ -137,7 +137,7 @@ impl<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Window, X: M>
 }
 
 /// The phases of `phased` as consecutive rows of `output`.
-pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Window, U: Window, X: M>(
+pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Extent, U: Extent, X: M>(
     device: &mut Device,
     (phased, output): (
         &Frames<f32, Phased<Out, STRIDE>, S, X>,
@@ -152,7 +152,7 @@ pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Window, U: Window, X
 
 #[cfg(test)]
 mod tests {
-    use super::super::frames::{FrameRows, Frames, LEAD, Span, Stereo, Window};
+    use super::super::frames::{Extent, FrameRows, Frames, LEAD, Span, Stereo};
     use super::Phased;
     use crate::tensor::Chip;
     use crate::tests::DEVICE;
@@ -164,7 +164,7 @@ mod tests {
     axes![Wide = 512, Narrow = 8];
 
     impl Fixture {
-        pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Window, U: Window>(
+        pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Extent, U: Extent>(
             device: &mut Device,
             phased: &Frames<f32, Phased<Out, STRIDE>, S>,
         ) -> Frames<f32, Out, U> {
@@ -175,7 +175,7 @@ mod tests {
 
         /// Each phase of a row is written as the row's consecutive samples, for a stride of two and
         /// five.
-        async fn unfolds<Out: AxisName, const STRIDE: usize, S: Window, U: Window>(
+        async fn unfolds<Out: AxisName, const STRIDE: usize, S: Extent, U: Extent>(
             run: impl AsyncFnOnce(
                 &mut Device,
                 &Frames<f32, Phased<Out, STRIDE>, S>,

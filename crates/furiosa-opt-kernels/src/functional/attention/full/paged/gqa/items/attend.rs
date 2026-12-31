@@ -1,368 +1,11 @@
 use super::*;
 use crate::primitives::Prefix;
 use crate::primitives::contract::Nest;
-use crate::primitives::order::{Looked, Packets, Turned};
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
-
-/// Keys and values as the pool stores them, and the schedule that fits their fetch rate.
-pub(crate) trait ItemKvScalar: MaterializableScalar + FetchCast<f32> {
-    /// The factors of slots `T` outside and inside a head's 32-channel chunk of prepared values.
-    type Outer<T: AxisName>: M;
-    type Inner<T: AxisName>: M;
-    /// Whether waves no row merges run a loop of their own, which keeps nothing for a merge and
-    /// repeats the commands of the loop that does.
-    const SPLIT_LOOP: bool;
-
-    fn score_keys<
-        KvHeads: AxisName,
-        Head: AxisName,
-        Chips: M,
-        Cluster: M,
-        S: M,
-        T: AxisName,
-        L: M,
-        R: M,
-    >(
-        context: &mut Device,
-        keys: DmTensorView<
-            '_,
-            Self,
-            Chips,
-            Cluster,
-            S,
-            m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
-        >,
-        lanes: &TrfTensor<bf16, Chips, Cluster, S, L, m![KvHeads % ({ Local<KvHeads> }), Head]>,
-        scale: f32,
-        units: usize,
-        raw: DmTensorViewMut<'_, f32, Chips, Cluster, S, m![T / 8, { R }, T % 8]>,
-    );
-
-    /// The values of the first `units` units, every non-finite one zero.
-    fn prepare_values<KvHeads: AxisName, Head: AxisName, Chips: M, Cluster: M, S: M, T: AxisName>(
-        context: &mut Device,
-        vals: DmTensorView<
-            '_,
-            Self,
-            Chips,
-            Cluster,
-            S,
-            m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
-        >,
-        units: usize,
-    ) -> DmTensor<
-        bf16,
-        Chips,
-        Cluster,
-        S,
-        m![
-            { Self::Outer<T> },
-            KvHeads % ({ Local<KvHeads> }),
-            Head / 32,
-            { Self::Inner<T> },
-            Head % 32
-        ],
-    >;
-
-    fn score_slot_keys<
-        KvHeads: AxisName,
-        Groups: AxisName,
-        Head: AxisName,
-        Chips: M,
-        Cluster: M,
-        S: M,
-        T: AxisName,
-        J: AxisName,
-    >(
-        context: &mut Device,
-        keys: DmTensorView<'_, Self, Chips, Cluster, S, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>,
-        lanes: &TrfTensor<bf16, Chips, Cluster, S, m![Groups], m![J, KvHeads, Head]>,
-        scale: f32,
-    ) -> DmTensor<f32, Chips, Cluster, S, m![{ m![J, KvHeads, Groups] }, T]>;
-}
-
-impl ItemKvScalar for bf16 {
-    type Outer<T: AxisName> = m![1];
-    type Inner<T: AxisName> = m![T];
-    const SPLIT_LOOP: bool = false;
-
-    fn score_keys<
-        KvHeads: AxisName,
-        Head: AxisName,
-        Chips: M,
-        Cluster: M,
-        S: M,
-        T: AxisName,
-        L: M,
-        R: M,
-    >(
-        context: &mut Device,
-        keys: DmTensorView<
-            '_,
-            Self,
-            Chips,
-            Cluster,
-            S,
-            m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
-        >,
-        lanes: &TrfTensor<bf16, Chips, Cluster, S, L, m![KvHeads % ({ Local<KvHeads> }), Head]>,
-        scale: f32,
-        units: usize,
-        raw: DmTensorViewMut<'_, f32, Chips, Cluster, S, m![T / 8, { R }, T % 8]>,
-    ) {
-        type Keys<T, KvHeads> = m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8];
-        type Fetches<T, KvHeads, Head> =
-            Packets<m![{ Keys<T, KvHeads> }, Head / 16], m![Head % 16]>;
-        contract(
-            &mut *context,
-            Contract::<
-                DmTensor<f32, _, _, _, m![1]>,
-                { Transport::Direct(Tu::Main) },
-                Nest<
-                    Fetches<T, KvHeads, Head>,
-                    Packets<m![{ Keys<T, KvHeads> }, Head / 32], m![Head % 32]>,
-                    Packets<Keys<T, KvHeads>, m![1]>,
-                    Packets<
-                        Keys<T, KvHeads>,
-                        m![{ L } # 8],
-                        Turned<
-                            m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8 / 2, { L }],
-                            m![T % 2],
-                        >,
-                    >,
-                >,
-            >::then(LaneMode::Interleaved, |x| x.scale(scale)),
-            (keys, lanes, (raw, Leading::<m![T / 8]>::new(units))),
-        );
-    }
-
-    fn prepare_values<
-        KvHeads: AxisName,
-        Head: AxisName,
-        Chips: M,
-        Cluster: M,
-        S: M,
-        T: AxisName,
-    >(
-        context: &mut Device,
-        vals: DmTensorView<
-            '_,
-            Self,
-            Chips,
-            Cluster,
-            S,
-            m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
-        >,
-        _: usize,
-    ) -> DmTensor<
-        bf16,
-        Chips,
-        Cluster,
-        S,
-        m![1, KvHeads % ({ Local<KvHeads> }), Head / 32, T, Head % 32],
-    > {
-        zip_with(
-            context,
-            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, ()| {
-                x.compared([
-                    Cmp::Less(f32::INFINITY),
-                    Cmp::Greater(f32::NEG_INFINITY),
-                    Cmp::False,
-                    Cmp::False,
-                ])
-                .and(Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32))
-            }),
-            (vals, ()),
-        )
-    }
-
-    fn score_slot_keys<
-        KvHeads: AxisName,
-        Groups: AxisName,
-        Head: AxisName,
-        Chips: M,
-        Cluster: M,
-        S: M,
-        T: AxisName,
-        J: AxisName,
-    >(
-        context: &mut Device,
-        keys: DmTensorView<'_, Self, Chips, Cluster, S, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>,
-        lanes: &TrfTensor<bf16, Chips, Cluster, S, m![Groups], m![J, KvHeads, Head]>,
-        scale: f32,
-    ) -> DmTensor<f32, Chips, Cluster, S, m![{ m![J, KvHeads, Groups] }, T]> {
-        contract(
-            &mut *context,
-            Contract::<
-                DmTensor<f32, _, _, _, _>,
-                { Transport::Direct(Tu::Main) },
-                Nest<
-                    Packets<m![J, KvHeads, T, Head / 16], m![Head % 16]>,
-                    Packets<m![J, KvHeads, T, Head / 32], m![Head % 32]>,
-                    Packets<m![J, KvHeads, T], m![1]>,
-                    Packets<
-                        m![J, KvHeads, T],
-                        m![Groups # 8],
-                        Turned<m![J, KvHeads, T / 2, Groups], m![T % 2]>,
-                    >,
-                >,
-            >::then(LaneMode::Interleaved, |x| x.scale(scale)),
-            (keys, lanes, ()),
-        )
-    }
-}
-
-impl ItemKvScalar for f8e4m3 {
-    type Outer<T: AxisName> = m![T / 8];
-    type Inner<T: AxisName> = m![T % 8];
-    const SPLIT_LOOP: bool = true;
-
-    fn score_keys<
-        KvHeads: AxisName,
-        Head: AxisName,
-        Chips: M,
-        Cluster: M,
-        S: M,
-        T: AxisName,
-        L: M,
-        R: M,
-    >(
-        context: &mut Device,
-        keys: DmTensorView<
-            '_,
-            Self,
-            Chips,
-            Cluster,
-            S,
-            m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
-        >,
-        lanes: &TrfTensor<bf16, Chips, Cluster, S, L, m![KvHeads % ({ Local<KvHeads> }), Head]>,
-        scale: f32,
-        units: usize,
-        raw: DmTensorViewMut<'_, f32, Chips, Cluster, S, m![T / 8, { R }, T % 8]>,
-    ) {
-        contract(
-            context,
-            Contract::<
-                DmTensor<f32, Chips, Cluster, S, m![T / 8, { R }, T % 8]>,
-                { Transport::Direct(Tu::Main) },
-                Nest<
-                    Looked<
-                        bf16,
-                        Packets<
-                            m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16],
-                            m![Head % 16],
-                        >,
-                    >,
-                    Packets<
-                        m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 32],
-                        m![Head % 32],
-                    >,
-                    Packets<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8], m![1]>,
-                    Packets<
-                        m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8],
-                        m![{ L } # 8],
-                        Turned<
-                            m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8 / 2, { L }],
-                            m![T % 2],
-                        >,
-                    >,
-                >,
-            >::then(LaneMode::Interleaved, |x| x.scale(scale)),
-            (keys, lanes, (raw, Leading::<m![T / 8]>::new(units))),
-        );
-    }
-
-    fn prepare_values<
-        KvHeads: AxisName,
-        Head: AxisName,
-        Chips: M,
-        Cluster: M,
-        S: M,
-        T: AxisName,
-    >(
-        context: &mut Device,
-        vals: DmTensorView<
-            '_,
-            Self,
-            Chips,
-            Cluster,
-            S,
-            m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
-        >,
-        units: usize,
-    ) -> DmTensor<
-        bf16,
-        Chips,
-        Cluster,
-        S,
-        m![T / 8, KvHeads % ({ Local<KvHeads> }), Head / 32, T % 8, Head % 32],
-    > {
-        let mut out: DmTensor<
-            bf16,
-            Chips,
-            Cluster,
-            S,
-            m![T / 8, KvHeads % ({ Local<KvHeads> }), Head / 32, T % 8, Head % 32],
-        > = DmTensor::new();
-        map(
-            context,
-            Map::<
-                DmTensor<
-                    bf16,
-                    Chips,
-                    Cluster,
-                    S,
-                    m![T / 8, KvHeads % ({ Local<KvHeads> }), Head / 32, T % 8, Head % 32],
-                >,
-                Packets<
-                    m![T / 8, KvHeads % ({ Local<KvHeads> }), Head / 32, T % 8, Head % 32 / 8],
-                    m![Head % 8],
-                >,
-            >::on(|x| x),
-            (vals, out.view_mut(), Prefix::<m![T / 8]>::new(units)),
-        );
-        out
-    }
-
-    fn score_slot_keys<
-        KvHeads: AxisName,
-        Groups: AxisName,
-        Head: AxisName,
-        Chips: M,
-        Cluster: M,
-        S: M,
-        T: AxisName,
-        J: AxisName,
-    >(
-        context: &mut Device,
-        keys: DmTensorView<'_, Self, Chips, Cluster, S, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>,
-        lanes: &TrfTensor<bf16, Chips, Cluster, S, m![Groups], m![J, KvHeads, Head]>,
-        scale: f32,
-    ) -> DmTensor<f32, Chips, Cluster, S, m![{ m![J, KvHeads, Groups] }, T]> {
-        contract(
-            context,
-            Contract::<
-                DmTensor<f32, Chips, Cluster, S, m![{ m![J, KvHeads, Groups] }, T]>,
-                { Transport::Direct(Tu::Main) },
-                Nest<
-                    Looked<bf16, Packets<m![J, KvHeads, T, Head / 16], m![Head % 16]>>,
-                    Packets<m![J, KvHeads, T, Head / 32], m![Head % 32]>,
-                    Packets<m![J, KvHeads, T], m![1]>,
-                    Packets<
-                        m![J, KvHeads, T],
-                        m![Groups # 8],
-                        Turned<m![J, KvHeads, T / 2, Groups], m![T % 2]>,
-                    >,
-                >,
-            >::then(LaneMode::Interleaved, |x| x.scale(scale)),
-            (keys, lanes, ()),
-        )
-    }
-}
 
 #[allow(
     dead_code,
@@ -376,7 +19,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         VrfTensor<D, Chips, Self::ItemCluster, S, E>;
     /// A head's 32-channel chunk of consecutive slots is contiguous, so the value contraction's
     /// fetch steps slots 64 bytes apart rather than on one bank group.
-    type ItemValues<S: M, T: AxisName, Chips: M, Kv: ItemKvScalar> = Self::ItemDm<
+    type ItemValues<S: M, T: AxisName, Chips: M, Kv: Records> = Self::ItemDm<
         S,
         bf16,
         m![
@@ -433,7 +76,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         Limit: M,
         Waves: AxisName,
         Chips: M,
-        Kv: ItemKvScalar,
+        Kv: Records,
     >(
         &self,
         context: &mut Device,
@@ -477,17 +120,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             ]),
             distance.view(),
         );
-        let lanes: TrfTensor<
-            bf16,
-            Chips,
-            Self::ItemCluster,
-            S,
-            L,
-            m![KvHeads % ({ Local<KvHeads> }), Head],
-        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-            context,
-            heads.view(),
-        );
         // Every row's scores over each slice's first `units` eight-slot units, from one key
         // stream; later slots keep any bits.
         let mut raw = <Self::ItemDm<S, f32, m![T / 8, { R }, T % 8], Chips>>::new();
@@ -498,7 +130,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 1,
                 m![T, KeyValue = 1 # 2, KvHeads % ({ Local<KvHeads> }), Head],
             >(0),
-            &lanes,
+            heads.view(),
             self.scale,
             units,
             raw.view_mut(),

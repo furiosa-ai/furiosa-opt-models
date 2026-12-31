@@ -11,7 +11,7 @@ use crate::functional::attention::Strategy;
 #[doc(inline)]
 pub use crate::functional::attention::full::paged::{
     Packing as ItemPacking, Tiling,
-    chunks::{Masks, Packing as ChunkPacking},
+    chunks::{Masks, Plan as ChunkPacking},
 };
 #[doc(inline)]
 pub use crate::functional::attention::table::{BlockIndex, FIELDS, PADDING_BIAS};

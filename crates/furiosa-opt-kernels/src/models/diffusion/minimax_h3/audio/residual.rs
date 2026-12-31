@@ -1,7 +1,7 @@
 //! Sums and means of audio frames.
 
 use crate::Module;
-use crate::functional::convolution::frames::{Blocked, Edge, Frames, LEAD, Pads, Window, Zero};
+use crate::functional::convolution::frames::{Blocked, Edge, Extent, Frames, LEAD, Pads, Zero};
 use crate::functional::elementwise::add;
 use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
@@ -26,7 +26,7 @@ impl<P> Clone for Mean<P> {
 impl<P> Copy for Mean<P> {}
 
 /// `x + y` on every row of each block.
-impl<C: AxisName, S: Window, X: M> Module<(&Frames<f32, C, S, X>, &Frames<f32, C, S, X>, ())>
+impl<C: AxisName, S: Extent, X: M> Module<(&Frames<f32, C, S, X>, &Frames<f32, C, S, X>, ())>
     for Sum
 {
     type Output = Blocked<f32, C, S, X>;
@@ -42,7 +42,7 @@ impl<C: AxisName, S: Window, X: M> Module<(&Frames<f32, C, S, X>, &Frames<f32, C
     }
 }
 
-impl<C: AxisName, S: Window, X: M> Module<((&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>), f32)>
+impl<C: AxisName, S: Extent, X: M> Module<((&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>), f32)>
     for Sum
 {
     type Output = Blocked<f32, C, S, X>;
@@ -56,7 +56,7 @@ impl<C: AxisName, S: Window, X: M> Module<((&Blocked<f32, C, S, X>, &Blocked<f32
     }
 }
 
-impl<'x, 'y, C: AxisName, S: Window, X: M>
+impl<'x, 'y, C: AxisName, S: Extent, X: M>
     Module<(&'x Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>)> for Sum
 {
     type Output = Frames<f32, C, S, X>;
@@ -75,7 +75,7 @@ impl<'x, 'y, C: AxisName, S: Window, X: M>
 }
 
 /// A residual composition may lend an already borrowed input alongside its owned branch.
-impl<'x, 'a, 'y, C: AxisName, S: Window, X: M>
+impl<'x, 'a, 'y, C: AxisName, S: Extent, X: M>
     Module<(&'x &'a Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>)> for Sum
 {
     type Output = Frames<f32, C, S, X>;
@@ -89,7 +89,7 @@ impl<'x, 'a, 'y, C: AxisName, S: Window, X: M>
     }
 }
 
-impl<'x, C: AxisName, S: Window, P: Pads, X: M>
+impl<'x, C: AxisName, S: Extent, P: Pads, X: M>
     Module<&'x (
         Frames<f32, C, S, X>,
         (Frames<f32, C, S, X>, Frames<f32, C, S, X>),

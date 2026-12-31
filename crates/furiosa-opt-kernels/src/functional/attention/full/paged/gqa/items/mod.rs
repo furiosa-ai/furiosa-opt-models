@@ -17,7 +17,6 @@ use super::*;
 use crate::functional::attention::ScaledDotProductAttention;
 use crate::tensor::scalar::F32;
 use crate::tensor::scalar::Index;
-pub(crate) use attend::ItemKvScalar;
 use core::marker::PhantomData;
 use furiosa_opt_std::runtime::HbmBuffer;
 pub use packing::{Packing, Tiling};

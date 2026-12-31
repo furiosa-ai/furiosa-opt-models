@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::functional::convolution::frames::{
-    Blocked, Doubled, Frames, LEAD, Pads, Scaled, Stereo, Window,
+    Blocked, Doubled, Extent, Frames, LEAD, Pads, Scaled, Stereo,
 };
 use crate::functional::convolution::image::Image;
 use crate::functional::convolution::tiling::Strategy;
@@ -36,7 +36,7 @@ where
     Out: AxisName,
     Tap: AxisName,
     P: Pads,
-    S: Window,
+    S: Extent,
     X: M,
     T: Borrow<HbmTensor<bf16, X, m![{ Symbol<Produced<Out>> }, Tap, In]>>,
     B: Borrow<Bias<Out, X>>,
@@ -65,7 +65,7 @@ impl<'x, C: AxisName, S, T, X: M, W> Module<(&'x Frames<bf16, C, T, X>, PhantomD
     for Convolution<W, (), 2>
 where
     S: Scaled<Doubled, Output = T>,
-    T: Window,
+    T: Extent,
     W: Borrow<DownBand<X>>,
 {
     type Output = Blocked<bf16, C, S, X>;
@@ -79,7 +79,7 @@ where
     }
 }
 
-impl<'x, C: AxisName, S: Window, X: M, T> Module<&'x Frames<bf16, C, S, X>>
+impl<'x, C: AxisName, S: Extent, X: M, T> Module<&'x Frames<bf16, C, S, X>>
     for Convolution<Band<C, X, T>>
 where
     T: Borrow<HbmTensor<bf16, X, m![Lane, Term, Lag, C]>>,

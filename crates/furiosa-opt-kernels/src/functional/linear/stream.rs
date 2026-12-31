@@ -70,9 +70,9 @@ pub(crate) type PassRows<Hidden, V> = Symbol<Pass<Hidden, V>>;
 
 /// The hidden features each slice contracts, its block of every hidden row.
 #[derive(Clone, Debug)]
-pub(crate) struct Contraction<Hidden>(PhantomData<Hidden>);
+pub(crate) struct StreamTile<Hidden>(PhantomData<Hidden>);
 
-impl<Hidden: AxisName> AxisName for Contraction<Hidden> {
+impl<Hidden: AxisName> AxisName for StreamTile<Hidden> {
     const NAME: Ident = Ident::new("Contraction");
 
     const SIZE: usize = {
@@ -95,7 +95,7 @@ impl<Hidden: AxisName> AxisName for Contraction<Hidden> {
     };
 }
 
-type Chunk<Hidden> = Symbol<Contraction<Hidden>>;
+type Chunk<Hidden> = Symbol<StreamTile<Hidden>>;
 
 /// One of `PARTS` equal parts of the rows a projection's registers hold at once, 128 at most.
 #[derive(Clone, Debug)]

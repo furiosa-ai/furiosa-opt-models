@@ -19,7 +19,7 @@ use crate::functional::linear::kernel::Contraction;
 use crate::functional::linear::owners::{Owned, Ring};
 use crate::functional::normalization::Spread;
 use crate::functional::quantization::Quantize;
-use crate::functional::quantization::nvfp4::{Group, Quantization};
+use crate::functional::quantization::nvfp4::{Group, Layout};
 use crate::primitives::hardware::engine::{TRF, VRF};
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
@@ -83,7 +83,7 @@ type Selected<R, I> = m![{ Index<R> } = 1 # ({ Index<R> }), { Lanes<R> }, { Bloc
 type SelectedMut<R, I> =
     m![{ Index<R> } = 1 #{!} ({ Index<R> }), { Lanes<R> }, { Blocks<I> }, Group];
 /// The NVFP4 quantization of a batch's rows, each under its own block scales.
-type Batched<I, R> = Quantization<
+type Batched<I, R> = Layout<
     m![{ Lanes<R> }, { Blocks<I> }],
     m![{ Lanes<R> }, { Blocks<I> }, Group],
     m![{ Lanes<R> }, { Blocks<I> }, Group / 8],

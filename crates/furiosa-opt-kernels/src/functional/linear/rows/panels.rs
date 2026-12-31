@@ -39,7 +39,7 @@ struct Input<'a, R: AxisName, I: AxisName, T: AxisName, C: M>(
     &'a PromptRows<R, I, C>,
     core::marker::PhantomData<T>,
 );
-pub(crate) struct Output<'a, R: AxisName, O: AxisName, T: AxisName, C: M>(
+pub(crate) struct PanelOut<'a, R: AxisName, O: AxisName, T: AxisName, C: M>(
     &'a mut PromptRows<R, O, C>,
     core::marker::PhantomData<T>,
 );
@@ -62,7 +62,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Load<I, O, T, C>
 }
 
 impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Store<bf16, I, O, T, C>
-    for Output<'_, R, O, T, C>
+    for PanelOut<'_, R, O, T, C>
 {
     type Envelope = R;
     type Order = Rows<I, O, T>;
@@ -258,7 +258,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M, X: Load<I, O, T, 
             device,
             input,
             work.with(()),
-            &mut Output(&mut output, core::marker::PhantomData::<T>),
+            &mut PanelOut(&mut output, core::marker::PhantomData::<T>),
         );
         output
     }

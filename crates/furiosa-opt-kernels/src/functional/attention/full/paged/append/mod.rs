@@ -1443,7 +1443,7 @@ mod tests {
         .to_hbm(&mut context.pdma)
         .await
         .expect("host transfer");
-        let mut packing = chunks::Packing::<Windows>::new::<Sequences>();
+        let mut packing = chunks::Plan::<Windows>::new::<Sequences>();
         (packing.count, packing.q[0], packing.h[0]) = (1, q as i32, h as i32);
         let [.., (work, _)] = packing.reads().unwrap();
         let chunk = Chunk {

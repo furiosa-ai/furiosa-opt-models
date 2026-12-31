@@ -1,7 +1,7 @@
 //! Transposed convolutions over audio frames.
 
 use crate::Module;
-use crate::functional::convolution::frames::{Factor, Frames, Pads, Scaled, Window};
+use crate::functional::convolution::frames::{Extent, Factor, Frames, Pads, Scaled};
 use crate::functional::convolution::tiling::Strategy;
 use crate::functional::convolution::transpose::{Bias, Coefficients, Phased, Three, UpBand};
 use crate::functional::convolution::{conv1d, frames, interpolate, unfold};
@@ -29,7 +29,7 @@ where
     In: AxisName,
     Out: AxisName,
     S: Scaled<Factor<STRIDE>, Output = U>,
-    U: Window,
+    U: Extent,
     P: Pads,
     X: M,
     T: Borrow<HbmTensor<bf16, X, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>>,
@@ -56,7 +56,7 @@ where
     }
 }
 
-impl<'x, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Window, X: M, U>
+impl<'x, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Extent, X: M, U>
     Module<&'x Frames<D, C, S, X>> for ConvolutionTranspose<U, (), 2>
 where
     U: Borrow<UpBand<X>>,

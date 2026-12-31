@@ -4,7 +4,7 @@
 //! Each stereo channel retains its own contiguous span, including computed rows past the live
 //! samples. The caller supplies zeros in the input frame's padding rows.
 use crate::Module;
-use crate::functional::convolution::frames::{Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
+use crate::functional::convolution::frames::{Blocks, Extent, Frames, Groups, LEAD, Row, Stereo};
 pub use crate::functional::convolution::{Band, Lag, Lane, Term};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Interleaved, Packets};
@@ -35,7 +35,7 @@ impl<C: AxisName, X: M, T> Waveform<C, X, T> {
 }
 
 /// `clamp(sum_k sum_c w[k, c] x[t + k - 3, c], -1, 1)` for seven taps.
-impl<'x, C: AxisName, S: Window, X: M, T> Module<&'x Frames<bf16, C, S, X>> for Waveform<C, X, T>
+impl<'x, C: AxisName, S: Extent, X: M, T> Module<&'x Frames<bf16, C, S, X>> for Waveform<C, X, T>
 where
     T: Borrow<HbmTensor<bf16, X, m![Lane, Term, Lag, C]>>,
 {

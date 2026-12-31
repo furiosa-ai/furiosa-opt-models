@@ -1,6 +1,6 @@
 //! Causal grouped-query attention over contiguous prompt panels.
 
-use crate::functional::attention::full::paged::chunks::Cache as Panel;
+pub(crate) use crate::functional::attention::full::paged::chunks::Cache as Panel;
 use crate::functional::attention::gqa::shard::{Local, Partial, Partition};
 use crate::functional::linear::panels::Count;
 use crate::primitives::contramap::Fill;
@@ -14,7 +14,7 @@ use std::marker::PhantomData;
 pub type DiagonalMask<Placement, Query> = HbmTensor<f32, Placement, Mask<Query>>;
 
 /// The shards of a causal prompt tile's keys.
-pub(crate) struct Shards<
+pub(crate) struct CausalShards<
     Placement: M,
     Query: AxisName,
     LocalKv: AxisName,
@@ -30,14 +30,14 @@ pub(crate) type QueryRows<Placement, Query, LocalKv, Groups, Head> =
 pub(crate) type KvRows<Placement, Query, LocalKv, Head> =
     HbmTensor<bf16, Placement, m![Query, LocalKv, Head]>;
 
-type Tile = Rows<64>;
+pub(crate) type Tile = Rows<64>;
 type QueryTiles<Query> = m![Query / Tile];
 type QueryTile<Query, LocalKv, Groups, Head> =
     m![Query / Tile = 1 # (Query / Tile), Query % Tile, LocalKv, Groups, Head];
 type QueryTileMut<Query, LocalKv, Groups, Head> =
     m![Query / Tile = 1 #{!} (Query / Tile), Query % Tile, LocalKv, Groups, Head];
 type MaskTiles = Rows<{ Panel::SIZE / Tile::SIZE }>;
-type Mask<Query> = m![MaskTiles, Query % Tile, Panel];
+pub(crate) type Mask<Query> = m![MaskTiles, Query % Tile, Panel];
 
 type Clusters<Query> = m![Query % Tile / 32];
 type QueryLanes<Query, LocalKv> = m![LocalKv, Query % Tile % 32];
@@ -66,7 +66,7 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
-> Partition for Shards<Placement, Query, LocalKv, Groups, Head, SCALE>
+> Partition for CausalShards<Placement, Query, LocalKv, Groups, Head, SCALE>
 {
     type Chip = Placement;
     type Cluster = Clusters<Query>;
@@ -102,7 +102,7 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
-> Shards<Placement, Query, LocalKv, Groups, Head, SCALE>
+> CausalShards<Placement, Query, LocalKv, Groups, Head, SCALE>
 {
     fn load_bias(
         device: &mut Device,
@@ -224,27 +224,12 @@ impl<
     }
 }
 
-/// Build the common additive mask for the diagonal key panel.
-pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, Mask<Query>> {
-    const {
-        assert!(Query::SIZE > 0 && Query::SIZE.is_multiple_of(Panel::SIZE));
-        assert!(Panel::SIZE.is_multiple_of(Tile::SIZE));
-    }
-    let bias = (0..Panel::SIZE * Panel::SIZE).map(|at| {
-        if at % Panel::SIZE <= at / Panel::SIZE {
-            0.0
-        } else {
-            f32::NEG_INFINITY
-        }
-    });
-    HostTensor::from_vec(bias)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Module;
     use crate::models::diffusion::minimax_h3::text::causal::Causal;
+    use crate::models::diffusion::minimax_h3::text::request::diagonal_mask;
     use crate::tensor::scalar::Index;
     use furiosa_opt_std::runtime::launch;
 

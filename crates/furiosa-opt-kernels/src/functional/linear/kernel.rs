@@ -17,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::ConstParamTy;
 
 /// A projection's tiling: the measured choices and the geometry they fix.
-struct Config {
+struct BlockConfig {
     /// Input features one contraction part holds.
     chunk: usize,
     /// Output features one block holds.
@@ -32,7 +32,7 @@ struct Config {
     routing: Routing,
 }
 
-impl Config {
+impl BlockConfig {
     /// The tiling of `(chunk, block, passes, routing)` for `shape`: the remaining
     /// geometry follows from them, and a choice the slice layout cannot hold is refused.
     const fn new(
@@ -67,8 +67,8 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     };
 
     /// The tiling of `(In, Out)` and the geometry it fixes.
-    const fn config() -> Config {
-        Config::new(Self::SHAPE, Self::SHAPE.tile())
+    const fn config() -> BlockConfig {
+        BlockConfig::new(Self::SHAPE, Self::SHAPE.tile())
     }
 }
 
@@ -86,9 +86,9 @@ impl<In: AxisName, Out: AxisName> AxisName for Contraction<In, Out> {
 
 pub(crate) type Chunk<In, Out> = Symbol<Contraction<In, Out>>;
 
-/// A size that the tiling of a projection fixes, each a field of its [`Config`] or made of them.
+/// A size that the tiling of a projection fixes, each a field of its [`BlockConfig`] or made of them.
 #[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
-pub enum Choice {
+pub enum BlockDim {
     Block,
     Carve,
     Top,
@@ -99,22 +99,22 @@ pub enum Choice {
     Restored,
 }
 
-/// The [`Choice`] of the projection of `In` to `Out`.
+/// The [`BlockDim`] of the projection of `In` to `Out`.
 #[derive(Clone, Debug)]
-pub struct Tiled<In, Out, const CHOICE: Choice>(PhantomData<(In, Out)>);
+pub struct Tiled<In, Out, const CHOICE: BlockDim>(PhantomData<(In, Out)>);
 
-impl<In: AxisName, Out: AxisName, const CHOICE: Choice> AxisName for Tiled<In, Out, CHOICE> {
+impl<In: AxisName, Out: AxisName, const CHOICE: BlockDim> AxisName for Tiled<In, Out, CHOICE> {
     const NAME: Ident = Ident::new("Tiled");
 
     const SIZE: usize = {
         let c = Contraction::<In, Out>::config();
         match CHOICE {
-            Choice::Block => c.block,
-            Choice::Carve => c.top * c.passes,
-            Choice::Top => c.top,
-            Choice::Padded => c.padded,
-            Choice::Passes => c.passes,
-            Choice::Restored => {
+            BlockDim::Block => c.block,
+            BlockDim::Carve => c.top * c.passes,
+            BlockDim::Top => c.top,
+            BlockDim::Padded => c.padded,
+            BlockDim::Passes => c.passes,
+            BlockDim::Restored => {
                 let mut rows = 64;
                 while !c.block.is_multiple_of(rows) {
                     rows /= 2;
@@ -125,12 +125,12 @@ impl<In: AxisName, Out: AxisName, const CHOICE: Choice> AxisName for Tiled<In, O
     };
 }
 
-pub(crate) type Block<In, Out> = Symbol<Tiled<In, Out, { Choice::Block }>>;
-pub(crate) type Carve<In, Out> = Symbol<Tiled<In, Out, { Choice::Carve }>>;
-pub(crate) type Top<In, Out> = Symbol<Tiled<In, Out, { Choice::Top }>>;
-pub(crate) type Padded<In, Out> = Symbol<Tiled<In, Out, { Choice::Padded }>>;
-pub(crate) type Passes<In, Out> = Symbol<Tiled<In, Out, { Choice::Passes }>>;
-type RestoredRows<In, Out> = Symbol<Tiled<In, Out, { Choice::Restored }>>;
+pub(crate) type Block<In, Out> = Symbol<Tiled<In, Out, { BlockDim::Block }>>;
+pub(crate) type Carve<In, Out> = Symbol<Tiled<In, Out, { BlockDim::Carve }>>;
+pub(crate) type Top<In, Out> = Symbol<Tiled<In, Out, { BlockDim::Top }>>;
+pub(crate) type Padded<In, Out> = Symbol<Tiled<In, Out, { BlockDim::Padded }>>;
+pub(crate) type Passes<In, Out> = Symbol<Tiled<In, Out, { BlockDim::Passes }>>;
+type RestoredRows<In, Out> = Symbol<Tiled<In, Out, { BlockDim::Restored }>>;
 
 type Parts<In, Out> = m![In / ({ Chunk<In, Out> })];
 type Chunked<In, Out> = m![In % ({ Chunk<In, Out> })];
@@ -330,7 +330,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X>
 }
 
 /// A view of a contraction's input rows, on chip or in HBM, that a stage copies from.
-pub(crate) trait Source {
+pub(crate) trait Input {
     type Chips: M;
 
     fn copy<'a, C: M, S: M, E: M>(
@@ -341,7 +341,7 @@ pub(crate) trait Source {
         Self: 'a;
 }
 
-impl<'v, X: M, ViewCluster: M, ViewSlices: M, ViewElements: M> Source
+impl<'v, X: M, ViewCluster: M, ViewSlices: M, ViewElements: M> Input
     for DmTensorView<'v, bf16, X, ViewCluster, ViewSlices, ViewElements>
 {
     type Chips = X;
@@ -357,7 +357,7 @@ impl<'v, X: M, ViewCluster: M, ViewSlices: M, ViewElements: M> Source
     }
 }
 
-impl<'v, X: M, ViewElements: M> Source for HbmTensorView<'v, bf16, X, ViewElements> {
+impl<'v, X: M, ViewElements: M> Input for HbmTensorView<'v, bf16, X, ViewElements> {
     type Chips = X;
 
     fn copy<'a, C: M, S: M, E: M>(
@@ -453,7 +453,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X>
 
 impl<In: AxisName, Out: AxisName, Rows: AxisName> Staged<In, Out, Rows> {
     /// The live rows, group `at` of eight read by `group(at)`.
-    pub(crate) fn of<U: Source<Chips = m![1]>>(
+    pub(crate) fn of<U: Input<Chips = m![1]>>(
         device: &mut Device,
         live: Live<(), Rows>,
         group: impl Fn(usize) -> U,
@@ -843,7 +843,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
 
     /// Every row of `input`, staged once, against every slab of `weight`; `epilogue(slab)` writes
     /// that slab's sums.
-    fn resident<Rows: AxisName, V: Source, W, E>(
+    fn resident<Rows: AxisName, V: Input, W, E>(
         device: &mut Device,
         weight: &W,
         input: V,
@@ -1151,8 +1151,8 @@ where
     In: AxisName,
     Out: AxisName,
     Rows: AxisName,
-    V: Source<Chips = m![1]>,
-    U: Source<Chips = m![1]>,
+    V: Input<Chips = m![1]>,
+    U: Input<Chips = m![1]>,
     W: Matrix<In = In, Out = Out>,
     Group: Fn(usize) -> U,
 {
@@ -1348,7 +1348,7 @@ impl<Rows: AxisName, In: AxisName, Out: AxisName, Chips: M, S: M, E: M, X: M>
 impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X> {
     /// Every row of `input`, as batches of `B` read them.
     #[inline(always)]
-    fn whole<B: AxisName, V: Source<Chips = X>>(device: &mut Device, input: V) -> Self {
+    fn whole<B: AxisName, V: Input<Chips = X>>(device: &mut Device, input: V) -> Self {
         match const { Self::route::<B>() } {
             Routing::Replicated => {
                 let mut rows = DmTensor::new();

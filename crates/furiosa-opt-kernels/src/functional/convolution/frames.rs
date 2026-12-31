@@ -50,7 +50,7 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Span<ROWS, BLOCK,
 }
 
 /// A span the device programs window.
-pub(crate) trait Window: AxisName + Sized {
+pub(crate) trait Extent: AxisName + Sized {
     /// Rows a slice holds.
     const BLOCK: usize;
     /// Live samples of the span; the rows after them are padding.
@@ -123,9 +123,9 @@ pub struct Factor<const N: usize>;
 /// Anti-aliased doubling that keeps each slice's block count.
 pub struct Doubled;
 
-/// A span that scales by `By` into another [`Window`].
-pub(crate) trait Scaled<By>: Window {
-    type Output: Window;
+/// A span that scales by `By` into another [`Extent`].
+pub(crate) trait Scaled<By>: Extent {
+    type Output: Extent;
 }
 
 /// Every row of a frame.
@@ -149,7 +149,7 @@ impl<S: AxisName> AxisName for FrameAxis<S> {
 #[derive(Clone, Debug)]
 pub struct BlockAxis<S>(PhantomData<S>);
 
-impl<S: Window> AxisName for BlockAxis<S> {
+impl<S: Extent> AxisName for BlockAxis<S> {
     const NAME: Ident = Ident::new("Block");
     const SIZE: usize = S::BLOCK;
 }
@@ -186,7 +186,7 @@ pub type Row<S> = m![{ Symbol<S> } % ({ Block<S> })];
 #[derive(Clone, Debug)]
 pub struct Groups<S>(PhantomData<S>);
 
-impl<S: Window> AxisName for Groups<S> {
+impl<S: Extent> AxisName for Groups<S> {
     const NAME: Ident = Ident::new("Groups");
     const SIZE: usize = S::BLOCK / 8;
 }
@@ -204,7 +204,7 @@ type PadRows<D, C, X> = DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, PadAxi
 /// What the padding rows of a frame hold, for the consumer of the frame.
 pub(crate) trait Pads {
     /// Writes the `LEAD` rows on each side of the `samples` live samples.
-    fn fill<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
+    fn fill<D: MaterializableScalar, C: AxisName, S: Extent, X: M>(
         device: &mut Device,
         frames: &mut Frames<D, C, S, X>,
         samples: usize,
@@ -216,7 +216,7 @@ pub(crate) trait Pads {
 pub struct Zero;
 
 impl Pads for Zero {
-    fn fill<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
+    fn fill<D: MaterializableScalar, C: AxisName, S: Extent, X: M>(
         device: &mut Device,
         frames: &mut Frames<D, C, S, X>,
         samples: usize,
@@ -238,7 +238,7 @@ impl Pads for Zero {
 pub struct Edge;
 
 impl Pads for Edge {
-    fn fill<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
+    fn fill<D: MaterializableScalar, C: AxisName, S: Extent, X: M>(
         device: &mut Device,
         frames: &mut Frames<D, C, S, X>,
         samples: usize,
@@ -267,7 +267,7 @@ impl Pads for Edge {
     }
 }
 
-impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Window for Span<ROWS, BLOCK, LIVE> {
+impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Extent for Span<ROWS, BLOCK, LIVE> {
     const BLOCK: usize = BLOCK;
     const SAMPLES: usize = LIVE;
 

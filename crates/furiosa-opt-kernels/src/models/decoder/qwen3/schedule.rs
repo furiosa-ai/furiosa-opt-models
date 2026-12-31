@@ -2,7 +2,7 @@
 //!
 //! - [`dense`] and [`channel_scaled`] run every layer as one flat program, over the norms of this
 //!   family's query and key heads.
-//! - [`Stored`] lands the weights of this family's layer for [`dense`]; Llama's and Mistral's are of
+//! - [`Weights`] lands the weights of this family's layer for [`dense`]; Llama's and Mistral's are of
 //!   the same type.
 //! - Every function that only a device runs is `#[inline]`, or the crate would generate host code
 //!   for it.
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::models::decoder::dense::{
     Coded, DownRowsTile, DownTiles, DownWeight, Gain, GateUpSource, GateWeight, KeyWeight,
-    OutputWeight, QuerySource, QueryWeight, Stored, gate_up_tile, land,
+    OutputWeight, QuerySource, QueryWeight, Weights, gate_up_tile, land,
 };
 use crate::models::decoder::launch::{self, Norm};
 use crate::models::decoder::{
@@ -220,7 +220,7 @@ impl<'i, 'a, 's, 'b>
     }
 }
 
-impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
+impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Weights<C>
     for Dense<C, H, EPSILON>
 {
     type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static> =
@@ -318,7 +318,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
 /// One scale an output, as a load leaves it.
 type ScaleRow = m![1 # 8];
 
-impl<const C: Config> Stored<C> for ChannelScaled<C> {
+impl<const C: Config> Weights<C> for ChannelScaled<C> {
     type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static> = Coded<Cl, S, Out, In>;
 
     #[inline]

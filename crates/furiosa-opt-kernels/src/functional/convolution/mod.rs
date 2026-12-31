@@ -28,7 +28,7 @@ use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::layout::Single;
 use crate::tensor::{Chip, Parameter};
 use core::marker::PhantomData;
-use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Scaled, Stereo, Window};
+use frames::{Blocked, Doubled, Extent, FrameRows, Frames, Groups, LEAD, Scaled, Stereo};
 use furiosa_opt_std::prelude::*;
 use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 pub(crate) use transpose::unfold;
@@ -195,9 +195,9 @@ impl<C: AxisName, S: Scaled<Doubled>, X: M> Interpolate<Blocked<bf16, C, S, X>>
             DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![{ Symbol<Groups<S>> }, Reach, C]>;
         // SAFETY: each window's sixteen-row groups are relabeled as the output's eight-row groups.
         let near: Rows<C, S, X> =
-            unsafe { <S::Output as Window>::read(&mut *device, input, LEAD - 5).reshape() };
+            unsafe { <S::Output as Extent>::read(&mut *device, input, LEAD - 5).reshape() };
         let far: Rows<C, S, X> =
-            unsafe { <S::Output as Window>::read(&mut *device, input, LEAD - 5 + 16).reshape() };
+            unsafe { <S::Output as Extent>::read(&mut *device, input, LEAD - 5 + 16).reshape() };
         let band = contramap::<
             DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![Lane, Split, Term, Reach]>,
             { Transport::Tdma },
@@ -248,7 +248,7 @@ impl<C: AxisName, S: Scaled<Doubled>, X: M> Interpolate<Blocked<bf16, C, S, X>>
 
 /// `y[t] = sum_k sum_c w[k, c] x[c, t + k - 3]` for seven taps, the input channels into one;
 /// `input` holds zeros in its padding rows.
-impl<C: AxisName, S: Window, X: M> Conv1d
+impl<C: AxisName, S: Extent, X: M> Conv1d
     for (
         &Frames<bf16, C, S, X>,
         &HbmTensor<bf16, X, m![Lane, Term, Lag, C]>,
@@ -332,7 +332,7 @@ impl<
     In: AxisName,
     Out: AxisName,
     Tap: AxisName,
-    S: Window,
+    S: Extent,
     X: M,
 > Conv1d
     for (
@@ -524,7 +524,7 @@ pub(crate) fn interpolate<Out, A: Interpolate<Out>>(device: &mut Device, args: A
 #[cfg(test)]
 pub(crate) mod tests {
     use super::frames;
-    use super::frames::{FrameRows, Frames, LEAD, Pads, Span, Stereo, Window};
+    use super::frames::{Extent, FrameRows, Frames, LEAD, Pads, Span, Stereo};
     use crate::tensor::Chip;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -594,7 +594,7 @@ pub(crate) mod tests {
 
     /// The case uploaded as the device convolution reads it.
     impl Case {
-        async fn upload<In: AxisName, Out: AxisName, Tap: AxisName, S: Window>(
+        async fn upload<In: AxisName, Out: AxisName, Tap: AxisName, S: Extent>(
             device: &mut Device,
             case: &Case,
             samples: usize,
@@ -632,7 +632,7 @@ pub(crate) mod tests {
 
         /// The device result against the definition with zeros outside the signal, on every
         /// `stride`-th output row and the last; padding rows must be zero.
-        fn check<In: AxisName, Out: AxisName, Tap: AxisName, const DILATION: usize, S: Window>(
+        fn check<In: AxisName, Out: AxisName, Tap: AxisName, const DILATION: usize, S: Extent>(
             case: &Case,
             actual: &[f32],
             samples: usize,
@@ -646,7 +646,7 @@ pub(crate) mod tests {
             Out: AxisName,
             Tap: AxisName,
             const DILATION: usize,
-            S: Window,
+            S: Extent,
         >(
             case: &Case,
             actual: &[f32],

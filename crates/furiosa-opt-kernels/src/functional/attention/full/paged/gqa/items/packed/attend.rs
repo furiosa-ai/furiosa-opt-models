@@ -6,13 +6,7 @@ use crate::tensor::cache::Block;
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     /// Attends each packed row of `items` over its history in `pool` into `attended`, 64 columns a wave
     /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
-    pub(crate) fn packed<
-        QRows: AxisName,
-        ORows: AxisName,
-        Chips: M + 'static,
-        Kv: attend::ItemKvScalar,
-        H,
-    >(
+    pub(crate) fn packed<QRows: AxisName, ORows: AxisName, Chips: M + 'static, Kv: Records, H>(
         &self,
         context: &mut Device,
         ((query, attended), (items, shape, pool), (boundary, guests)): (

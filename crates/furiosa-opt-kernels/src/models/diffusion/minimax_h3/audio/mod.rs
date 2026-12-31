@@ -196,7 +196,7 @@ pub mod input {
     //! the physical audio checkpoint scope.
 
     use crate::Module;
-    use crate::functional::convolution::frames::{Frames, Window, Zero};
+    use crate::functional::convolution::frames::{Extent, Frames, Zero};
     use crate::functional::convolution::{Bias, Coefficients, Produced};
     use crate::models::diffusion::minimax_h3::audio::latent::Lifted;
     use crate::modules::convolution::Convolution;
@@ -235,7 +235,7 @@ pub mod input {
     }
 
     /// Reuse the public dense convolution, including its FP32 accumulation and zero output pads.
-    impl<'x, D, S: Window, C: M, T, B> Module<&'x Frames<D, Lifted, S, C>> for Folded<C, T, B>
+    impl<'x, D, S: Extent, C: M, T, B> Module<&'x Frames<D, Lifted, S, C>> for Folded<C, T, B>
     where
         D: MaterializableScalar + FetchCast<bf16>,
         T: Borrow<HbmTensor<bf16, C, Layout>>,

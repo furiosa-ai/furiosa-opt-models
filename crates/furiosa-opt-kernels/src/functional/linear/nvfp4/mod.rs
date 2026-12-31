@@ -6,7 +6,7 @@ use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
 use crate::Module;
 use crate::functional::linear::Linear;
 use crate::functional::quantization::Quantize;
-use crate::functional::quantization::nvfp4::{Group, Quantization};
+use crate::functional::quantization::nvfp4::{Group, Layout};
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
 use crate::tensor::quantization::{GroupScales, InputScales, ScalePoint, Scaled, TensorScale};
@@ -21,7 +21,7 @@ pub mod tiled;
 pub(crate) type Vector<W> = HbmTensor<bf16, Chip, m![W]>;
 
 /// The NVFP4 quantization of a slice's input half.
-type Single<I> = Quantization<
+type Single<I> = Layout<
     m![{ Blocks<I> }],
     m![{ Blocks<I> }, Group],
     m![{ Blocks<I> }, Group / 8],

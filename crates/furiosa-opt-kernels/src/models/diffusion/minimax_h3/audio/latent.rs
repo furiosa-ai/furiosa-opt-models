@@ -7,7 +7,7 @@
 //!   this operation only prepares the lifted rows.
 use crate::Module;
 use crate::functional::convolution::frames;
-use crate::functional::convolution::frames::{Frames, Pads, Stereo, Window};
+use crate::functional::convolution::frames::{Extent, Frames, Pads, Stereo};
 use crate::primitives::contramap::{Columns, Fill};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
@@ -32,7 +32,7 @@ pub type Channels<S, X = Chip> = HbmTensor<f32, X, m![Stereo, Latent, { Symbol<S
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Lift;
 
-impl<'x, S: Window, X: M> Module<&'x Channels<S, X>> for Lift {
+impl<'x, S: Extent, X: M> Module<&'x Channels<S, X>> for Lift {
     type Output = Frames<f32, Lifted, S, X>;
 
     // The rows' chip mapping decides how many chips a decoder that starts here runs on.

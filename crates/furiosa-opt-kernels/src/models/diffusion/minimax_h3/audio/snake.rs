@@ -2,7 +2,7 @@
 //! the sine argument reduced to one period exactly in fixed point.
 use crate::Module;
 use crate::functional::convolution::frames::{
-    Blocked, Blocks, Doubled, Frames, Pads, Phase, Row, Scaled, Stereo, Upsampled, Window,
+    Blocked, Blocks, Doubled, Extent, Frames, Pads, Phase, Row, Scaled, Stereo, Upsampled,
 };
 use crate::functional::convolution::transpose::{INTEGER, UpBand};
 use crate::functional::convolution::{DownBand, frames};
@@ -38,7 +38,7 @@ pub struct Snake<
 
 /// `u + sin^2(alpha u) / (beta + 1e-9)` as `u + (1 - cos(2 pi frac(alpha u / pi))) / (2 beta)`,
 /// a shift pair dropping the fixed-point period count's integer bits.
-impl<'x, C: AxisName, S: Window, X: M, I, F> Module<&'x Upsampled<i32, C, S, X>>
+impl<'x, C: AxisName, S: Extent, X: M, I, F> Module<&'x Upsampled<i32, C, S, X>>
     for Snake<C, X, I, F>
 where
     I: Borrow<HbmTensor<i32, X, m![C]>>,
@@ -140,7 +140,7 @@ where
         // SAFETY: two phases of a block's rows are the doubled span's rows of that block.
         let activated: Blocked<bf16, C, S::Output, X> = unsafe { activated.reshape() };
         let mut upsampled = Frames::<bf16, C, S::Output, X>::new();
-        <S::Output as Window>::store(&mut *device, &activated, &mut upsampled);
+        <S::Output as Extent>::store(&mut *device, &activated, &mut upsampled);
         frames::Edge::fill(&mut *device, &mut upsampled, 2 * S::SAMPLES);
         let filtered = self
             .down

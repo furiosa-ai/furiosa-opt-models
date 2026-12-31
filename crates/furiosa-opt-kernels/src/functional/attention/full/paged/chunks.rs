@@ -132,9 +132,9 @@ impl Field {
 
 /// The largest shape word of a chunk over `W` windows: the bound the epoch reads it under.
 #[derive(Clone, Debug)]
-struct Shape<W>(PhantomData<W>);
+struct Axis<W>(PhantomData<W>);
 
-impl<W: AxisName> AxisName for Shape<W> {
+impl<W: AxisName> AxisName for Axis<W> {
     const NAME: Ident = Ident::new("Shape");
     const SIZE: usize = Field::largest(&Chunks::<W>::SHAPE, 0);
 }
@@ -190,7 +190,7 @@ pub struct Invocation<Sequences: AxisName, W: AxisName> {
     pub lanes: HbmTensor<i32, Chip, m![Sequences, Cache]>,
     pub start: HbmTensor<i32, Chip, m![Sequences]>,
     pub tables: HbmTensor<i32, Chip, m![Sequences, { Symbol<Chunks<W>> }, Cache / Block]>,
-    /// Each chunk's query records and the runs of its history, as [`Packing::reads`] lays them out.
+    /// Each chunk's query records and the runs of its history, as [`Plan::reads`] lays them out.
     pub work: HbmTensor<i32, Chip, m![{ Symbol<Words<Sequences, W>> }]>,
     pub slots: SlotTable<W>,
     pub causal: append::Causal,
@@ -199,7 +199,7 @@ pub struct Invocation<Sequences: AxisName, W: AxisName> {
 /// A launch's prompt chunks as the arrays the chunk body reads, at the capacities of `Sequences`
 /// chunks over `W` windows; the masks and the slot table are every launch's, placed once.
 #[derive(Clone, Debug)]
-pub struct Packing<W> {
+pub struct Plan<W> {
     /// Chunks of the launch.
     pub count: usize,
     /// Per chunk: its rows, the history before them and its first row.
@@ -213,7 +213,7 @@ pub struct Packing<W> {
     history: PhantomData<W>,
 }
 
-impl<W: AxisName> Packing<W> {
+impl<W: AxisName> Plan<W> {
     /// No chunk yet, at the capacities of `Sequences` chunks.
     pub fn new<Sequences: AxisName>() -> Self {
         Self {
@@ -386,7 +386,7 @@ impl<W: AxisName> Masks<W> {
 }
 
 impl<Sequences: AxisName, W: AxisName> Invocation<Sequences, W> {
-    /// The chunks whose arrays [`Packing::reads`] lists, as `next` names each in turn, with `masks`.
+    /// The chunks whose arrays [`Plan::reads`] lists, as `next` names each in turn, with `masks`.
     pub fn bind(next: impl FnMut() -> io::Result<HbmBuffer>, masks: &Masks<W>) -> io::Result<Self> {
         let mut next = Arrays(next);
         Ok(Self {
@@ -425,7 +425,7 @@ impl<'a, Sequences: AxisName, W: AxisName> Epoch<'a, Sequences, W> {
             _ => Self::word::<m![{ Symbol<Begins<W, 1>> }]>(work, row + 2),
         };
         let runs = Runs {
-            shape: Self::word::<m![{ Symbol<Shape<W>> }]>(work, row),
+            shape: Self::word::<m![{ Symbol<Axis<W>> }]>(work, row),
             begins: [first, second],
             history: PhantomData,
         };
@@ -707,7 +707,7 @@ mod tests {
 
     /// Each chunk's records in the order the domains' bodies attend them, and its history runs, as
     /// the bodies unpack them from `packing`'s work table.
-    fn decode<W: AxisName>(packing: &Packing<W>) -> Vec<(Vec<Decoded>, [[usize; 2]; 7])> {
+    fn decode<W: AxisName>(packing: &Plan<W>) -> Vec<(Vec<Decoded>, [[usize; 2]; 7])> {
         let [.., (work, words)] = packing.reads().unwrap();
         let row = Chunks::<W>::ROW;
         assert_eq!(
@@ -783,8 +783,8 @@ mod tests {
     }
 
     /// A launch of chunks of `(rows, history)` packed from row `start`.
-    fn launch<W: AxisName>(chunks: &[(usize, usize)], start: usize) -> Packing<W> {
-        let mut packing = Packing::new::<Rows<8>>();
+    fn launch<W: AxisName>(chunks: &[(usize, usize)], start: usize) -> Plan<W> {
+        let mut packing = Plan::new::<Rows<8>>();
         let mut row = start;
         for (index, &(q, h)) in chunks.iter().enumerate() {
             (packing.q[index], packing.h[index], packing.start[index]) =
@@ -837,7 +837,7 @@ mod tests {
     /// Every live row of every chunk of `packing` attends each key of its history and of its chunk's
     /// rows up to its own exactly once, through one record; a record reads no word its body
     /// skips, and the run counts and starts fit the bounds its body reads them with.
-    fn check_keys<W: AxisName>(packing: &Packing<W>) {
+    fn check_keys<W: AxisName>(packing: &Plan<W>) {
         let keys_of = |width: usize| Chunks::<W>::KEYS / width;
         for (chunk, (records, runs)) in decode(packing).into_iter().enumerate() {
             let (q, h) = (packing.q[chunk] as usize, packing.h[chunk] as usize);

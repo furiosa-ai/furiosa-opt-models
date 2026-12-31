@@ -139,7 +139,7 @@ impl<'l, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> C
 }
 
 /// The history rows attend, on chip a window at a time.
-pub(crate) trait Source<Rows: AxisName, KvHeads: AxisName, Head: AxisName> {
+pub(crate) trait Window<Rows: AxisName, KvHeads: AxisName, Head: AxisName> {
     /// Window `at` of every row.
     fn window(&self, device: &mut Device, at: usize) -> Chunk<Rows, KvHeads, Head>;
 
@@ -153,7 +153,7 @@ pub(crate) trait Source<Rows: AxisName, KvHeads: AxisName, Head: AxisName> {
 }
 
 impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
-    Source<Rows, KvHeads, Head> for Envelope<Rows, KvHeads, Head, Windows>
+    Window<Rows, KvHeads, Head> for Envelope<Rows, KvHeads, Head, Windows>
 {
     fn window(&self, device: &mut Device, at: usize) -> Chunk<Rows, KvHeads, Head> {
         let mut chunk = Chunk::<Rows, KvHeads, Head>::new();
@@ -180,7 +180,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
 }
 
 impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
-    Source<Rows, KvHeads, Head> for Paged<'_, Rows, KvHeads, Head, Windows>
+    Window<Rows, KvHeads, Head> for Paged<'_, Rows, KvHeads, Head, Windows>
 {
     /// A gather takes its index as a whole tensor, so one chunk's entries are copied out of the
     /// table before they address the pool.
@@ -331,7 +331,7 @@ impl<
         F32<SCALE>,
     )
 where
-    S: Source<Rows, KvHeads, Head>,
+    S: Window<Rows, KvHeads, Head>,
 {
     type Output = Attended<Rows, KvHeads, Groups, Head>;
 
@@ -430,7 +430,7 @@ impl<const N: usize> Pass<N> {
         ),
         attended: &mut Attended<Rows, KvHeads, Groups, Head>,
     ) where
-        S: Source<Rows, KvHeads, Head>,
+        S: Window<Rows, KvHeads, Head>,
     {
         let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>> = contramap::<
         DmTensor<_, _, _, _, _>,
@@ -647,7 +647,7 @@ mod tests {
             lengths,
         };
         for w in 0..Chunks::SIZE {
-            let window = super::Source::window(&history, &mut *device, w);
+            let window = super::Window::window(&history, &mut *device, w);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (

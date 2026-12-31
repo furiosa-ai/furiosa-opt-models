@@ -67,7 +67,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
 
 /// A count of outputs, or of weight passes, that the row tile fixes.
 #[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
-pub enum Choice {
+pub enum SliceDim {
     /// Outputs a slice computes in a pass.
     Slice,
     /// Outputs a pass computes.
@@ -78,29 +78,29 @@ pub enum Choice {
     Passes,
 }
 
-/// The [`Choice`] of the row tile of `I` to `O` over the rows `R`.
+/// The [`SliceDim`] of the row tile of `I` to `O` over the rows `R`.
 #[derive(Clone, Debug)]
-pub struct Tiled<I, O, R, const CHOICE: Choice>(PhantomData<(I, O, R)>);
+pub struct Tiled<I, O, R, const CHOICE: SliceDim>(PhantomData<(I, O, R)>);
 
-impl<I: AxisName, O: AxisName, R: AxisName, const CHOICE: Choice> AxisName
+impl<I: AxisName, O: AxisName, R: AxisName, const CHOICE: SliceDim> AxisName
     for Tiled<I, O, R, CHOICE>
 {
     const NAME: Ident = Ident::new("RowTiled");
     const SIZE: usize = {
         let tiling = RowConfig::new(I::SIZE, O::SIZE, R::SIZE);
         match CHOICE {
-            Choice::Slice => tiling.outputs(R::SIZE),
-            Choice::Pass => 256 / tiling.parts * tiling.outputs(R::SIZE),
-            Choice::Kept => tiling.kept,
-            Choice::Passes => tiling.passes,
+            SliceDim::Slice => tiling.outputs(R::SIZE),
+            SliceDim::Pass => 256 / tiling.parts * tiling.outputs(R::SIZE),
+            SliceDim::Kept => tiling.kept,
+            SliceDim::Passes => tiling.passes,
         }
     };
 }
 
-type SliceOutputs<I, O, R> = Tiled<I, O, R, { Choice::Slice }>;
-pub(crate) type PassOutputs<I, O, R> = Tiled<I, O, R, { Choice::Pass }>;
-pub(crate) type KeptOutputs<I, O, R> = Tiled<I, O, R, { Choice::Kept }>;
-pub(crate) type Passes<I, O, R> = Tiled<I, O, R, { Choice::Passes }>;
+type SliceOutputs<I, O, R> = Tiled<I, O, R, { SliceDim::Slice }>;
+pub(crate) type PassOutputs<I, O, R> = Tiled<I, O, R, { SliceDim::Pass }>;
+pub(crate) type KeptOutputs<I, O, R> = Tiled<I, O, R, { SliceDim::Kept }>;
+pub(crate) type Passes<I, O, R> = Tiled<I, O, R, { SliceDim::Passes }>;
 
 /// The rows of one block, both clusters'.
 #[derive(Clone, Debug)]

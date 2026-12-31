@@ -100,7 +100,7 @@ impl<
     W: AxisName,
 > Work<Sequences, KvHeads, G, Head, Waves, W>
 {
-    /// The work whose arrays [`Packing::reads`], then [`chunks::Packing::reads`], list, as `next` names
+    /// The work whose arrays [`Packing::reads`], then [`chunks::Plan::reads`], list, as `next` names
     /// each in turn, with the chunks' `masks`.
     pub fn bind(
         mut next: impl FnMut() -> io::Result<HbmBuffer>,
@@ -121,7 +121,7 @@ impl<
     ) -> io::Result<Vec<(Vec<i32>, usize)>> {
         let items = Packing::new::<KvHeads, G, Head, Waves, Sinked<R>>(segments, ids, tiling);
         let items = items.reads().map(|(read, words)| (read.to_vec(), words));
-        let chunks = chunks::Packing::<W>::new::<Sequences>().reads()?;
+        let chunks = chunks::Plan::<W>::new::<Sequences>().reads()?;
         Ok(items.chain(chunks).collect())
     }
 
@@ -474,9 +474,7 @@ mod tests {
         let queries: Queries<R, KvHeads, G> = queries.to_hbm(&mut device.pdma).await.unwrap();
         let rows = lengths.iter().copied().enumerate();
         let packing = items::pack::<KvHeads, G, WAVES, Sinked<R>>(rows, firsts, Tiling::Adaptive);
-        let chunks = chunks::Packing::<Windows>::new::<Sequences>()
-            .reads()
-            .unwrap();
+        let chunks = chunks::Plan::<Windows>::new::<Sequences>().reads().unwrap();
         let reads = packing
             .reads()
             .chain(chunks.iter().map(|(read, words)| (&read[..], *words)));
@@ -584,9 +582,7 @@ mod tests {
         let queries: Queries<R, KvHeads, G> = queries.to_hbm(&mut device.pdma).await.unwrap();
         let rows = lengths.iter().copied().enumerate();
         let packing = items::pack::<KvHeads, G, WAVES, Sinked<R>>(rows, firsts, Tiling::Adaptive);
-        let chunks = chunks::Packing::<Windows>::new::<Sequences>()
-            .reads()
-            .unwrap();
+        let chunks = chunks::Plan::<Windows>::new::<Sequences>().reads().unwrap();
         let reads = packing
             .reads()
             .chain(chunks.iter().map(|(read, words)| (&read[..], *words)));

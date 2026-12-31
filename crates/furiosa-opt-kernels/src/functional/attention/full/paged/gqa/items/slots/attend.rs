@@ -14,7 +14,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         Waves: AxisName,
         QRows: AxisName,
         ORows: AxisName,
-        D: ItemKvScalar,
+        D: Records,
         T: AxisName,
         J: AxisName,
         Chips: M + 'static,
@@ -341,7 +341,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     }
 
     /// A wave's scores, the keys each row sees, its values and each row's highest score a slice.
-    fn slots_scores<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+    fn slots_scores<D: Records, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
         &self,
         context: &mut Device,
         ((positions, limits, heads), _): Self::SlotsTables<'_, Chips, T, J, Waves>,
@@ -352,18 +352,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         Self::SlotsDecoded<Chips, T, J>,
         Self::SlotsLocal<Chips, J>,
     ) {
-        let lanes: TrfTensor<
-            bf16,
-            Chips,
-            m![Half],
-            ColumnSlices<m![Block]>,
-            m![Groups],
-            m![J, KvHeads, Head],
-        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-            context,
-            heads.view(),
-        );
-        let scores: Self::SlotsScores<Chips, T, J> = D::score_slot_keys::<
+        let scores: Self::SlotsScores<Chips, T, J> = D::score_slots::<
             KvHeads,
             Groups,
             Head,
@@ -377,7 +366,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             in_dm
                 .view()
                 .tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>(0),
-            &lanes,
+            heads.view(),
             self.scale,
         );
         let limit: Self::SlotsDm<Chips, i32, m![J, 1 # 8]> = contramap::<
@@ -500,7 +489,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         (weights, local)
     }
 
-    fn slots_body<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+    fn slots_body<D: Records, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
         &self,
         context: &mut Device,
         tables @ (_, slices): Self::SlotsTables<'_, Chips, T, J, Waves>,
@@ -608,7 +597,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         (weighted, factor)
     }
 
-    fn slots_first_body<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+    fn slots_first_body<D: Records, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
         &self,
         context: &mut Device,
         tables @ (_, slices): Self::SlotsTables<'_, Chips, T, J, Waves>,
@@ -652,7 +641,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     }
 
     fn slots_wave<
-        D: ItemKvScalar,
+        D: Records,
         T: AxisName,
         J: AxisName,
         Waves: AxisName,
@@ -720,7 +709,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
     }
 
     fn slots_last<
-        D: ItemKvScalar,
+        D: Records,
         T: AxisName,
         J: AxisName,
         Waves: AxisName,

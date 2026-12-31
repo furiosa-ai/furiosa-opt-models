@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::linear::affine::{Bias, Context, Inputs, Outputs, Weights};
 use crate::functional::linear::argmax::Candidates;
-use crate::functional::linear::kernel::{Result, Source, Stored};
+use crate::functional::linear::kernel::{Input, Result, Stored};
 use crate::functional::linear::projection::Vector;
 use crate::functional::linear::stream::Columns;
 use crate::functional::linear::{Matrix, affine, linear};
@@ -164,8 +164,8 @@ where
     In: AxisName,
     Out: AxisName,
     Rows: AxisName,
-    V: Source<Chips = m![1]>,
-    U: Source<Chips = m![1]>,
+    V: Input<Chips = m![1]>,
+    U: Input<Chips = m![1]>,
     W: Matrix<In = In, Out = Out>,
     Group: Fn(usize) -> U,
 {

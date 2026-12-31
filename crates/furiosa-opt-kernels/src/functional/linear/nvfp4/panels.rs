@@ -20,7 +20,7 @@ use super::Everywhere;
 use crate::functional::linear::Linear;
 use crate::functional::linear::kernel::Contraction;
 use crate::functional::linear::owners::{self, Copies, Halves};
-use crate::functional::quantization::nvfp4::{Group, Quantization};
+use crate::functional::quantization::nvfp4::{Group, Layout};
 use crate::functional::quantization::{Quantize, quantize};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, TRF, VRF};
@@ -135,7 +135,7 @@ type Flits<I, O, const WIDTH: usize> = Packets<
 /// packets of eight whatever the count of blocks.
 type Units<R, T, E> = m![{ E } / 16, R % T];
 /// The NVFP4 quantization of a tile's rows, each under its own block scales.
-type Tiled<R, T, E> = Quantization<
+type Tiled<R, T, E> = Layout<
     Units<R, T, E>,
     m![{ Units<R, T, E> }, Group],
     m![{ Units<R, T, E> }, Group / 8],

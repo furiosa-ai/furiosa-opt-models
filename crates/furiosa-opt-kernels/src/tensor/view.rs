@@ -37,7 +37,7 @@ pub trait Regroup<Dst>: Rename<Dst> {
 }
 
 /// A view that has a part of `LEN` positions of `Index`.
-pub trait Window<Index, const LEN: usize, Dst> {
+pub trait Tile<Index, const LEN: usize, Dst> {
     fn window(self, at: usize) -> Dst;
 }
 
@@ -170,7 +170,7 @@ dm!(DmTensor: false, DmTensorView<'l>: false, DmTensorViewMut<'l>: true);
 hbm!(HbmTensor: false, HbmTensorView<'l>: false, HbmTensorViewMut<'l>: true);
 
 impl<'l, Index, D, X, C, S, E, E2, const LEN: usize>
-    Window<Index, LEN, DmTensorView<'l, D, X, C, S, E2>> for DmTensorView<'l, D, X, C, S, E>
+    Tile<Index, LEN, DmTensorView<'l, D, X, C, S, E2>> for DmTensorView<'l, D, X, C, S, E>
 where
     Index: M,
     D: Scalar,
@@ -187,7 +187,7 @@ where
 }
 
 impl<'l, Index, D, X, C, S, E, E2, const LEN: usize>
-    Window<Index, LEN, DmTensorViewMut<'l, D, X, C, S, E2>> for DmTensorViewMut<'l, D, X, C, S, E>
+    Tile<Index, LEN, DmTensorViewMut<'l, D, X, C, S, E2>> for DmTensorViewMut<'l, D, X, C, S, E>
 where
     Index: M,
     D: Scalar,
@@ -204,7 +204,7 @@ where
 }
 
 impl<'l, Index: M, D: Scalar, X: M, E: M, E2: M, const LEN: usize>
-    Window<Index, LEN, HbmTensorView<'l, D, X, E2>> for HbmTensorView<'l, D, X, E>
+    Tile<Index, LEN, HbmTensorView<'l, D, X, E2>> for HbmTensorView<'l, D, X, E>
 {
     #[inline(always)]
     fn window(self, at: usize) -> HbmTensorView<'l, D, X, E2> {
@@ -213,7 +213,7 @@ impl<'l, Index: M, D: Scalar, X: M, E: M, E2: M, const LEN: usize>
 }
 
 impl<'l, Index: M, D: Scalar, X: M, E: M, E2: M, const LEN: usize>
-    Window<Index, LEN, HbmTensorViewMut<'l, D, X, E2>> for HbmTensorViewMut<'l, D, X, E>
+    Tile<Index, LEN, HbmTensorViewMut<'l, D, X, E2>> for HbmTensorViewMut<'l, D, X, E>
 {
     #[inline(always)]
     fn window(self, at: usize) -> HbmTensorViewMut<'l, D, X, E2> {
@@ -311,10 +311,7 @@ pub fn unflatten<D: Scalar, X: M, C: M, S: M, E: M + 'static>(
 ///
 /// `tile::<m![Row], 8, _, _>(rows.view(), at)`
 #[inline(always)]
-pub fn tile<Index, const LEN: usize, Dst, Src: Window<Index, LEN, Dst>>(
-    view: Src,
-    at: usize,
-) -> Dst {
+pub fn tile<Index, const LEN: usize, Dst, Src: Tile<Index, LEN, Dst>>(view: Src, at: usize) -> Dst {
     view.window(at)
 }
 

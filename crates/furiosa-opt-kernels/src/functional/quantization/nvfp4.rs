@@ -16,12 +16,12 @@ axes![Group = 16];
 
 /// An NVFP4 quantization's passes over BF16 values in DM: `Units` 16-input blocks of `Blocks`,
 /// values `Grouped` in `Eighths` split into `Fourths`, scales in `Octets` and `Quads` packets.
-pub(crate) struct Quantization<Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks>(
+pub(crate) struct Layout<Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks>(
     PhantomData<(Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks)>,
 );
 
 impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: M>
-    Quantization<Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks>
+    Layout<Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks>
 {
     /// Each element of the `input` view as its E2M1 value in FP32, and each block's E4M3 scale in
     /// the vector registers: `global` puts block scales in E4M3 units, `restore` returns them.

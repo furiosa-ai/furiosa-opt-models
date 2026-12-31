@@ -262,7 +262,7 @@ impl<
 }
 
 /// `(x + y) * scale` on every row of each block.
-impl<C: AxisName, S: frames::Window, X: M> Add
+impl<C: AxisName, S: frames::Extent, X: M> Add
     for (&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>, f32)
 {
     type Output = Blocked<f32, C, S, X>;

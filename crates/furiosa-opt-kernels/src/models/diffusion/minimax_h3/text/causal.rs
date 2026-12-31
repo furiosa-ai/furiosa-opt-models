@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::functional::attention::full::paged::chunks::Cache as Panel;
-use crate::functional::attention::gqa::causal::{DiagonalMask, KvRows, QueryRows, Shards};
+use crate::functional::attention::gqa::causal::{CausalShards, DiagonalMask, KvRows, QueryRows};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -90,7 +90,7 @@ impl<
         ),
     ) -> Self::Output {
         query.with(
-            Shards::<Placement, Query, LocalKv, Groups, Head, SCALE>::attend(
+            CausalShards::<Placement, Query, LocalKv, Groups, Head, SCALE>::attend(
                 device,
                 query.value().view(),
                 key.value(),
@@ -138,7 +138,7 @@ impl<
             .value()
             .view()
             .relabel::<Placement, m![Query, LocalKv, Groups, Head]>();
-        let attended = Shards::<Placement, Query, LocalKv, Groups, Head, SCALE>::attend(
+        let attended = CausalShards::<Placement, Query, LocalKv, Groups, Head, SCALE>::attend(
             device,
             grouped,
             key.value(),

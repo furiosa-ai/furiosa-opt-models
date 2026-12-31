@@ -544,7 +544,6 @@ fn functions_have_torch_names() {
                 "rms_norm",
                 "linear_joint",
                 "copy_tokens",
-                "diagonal_mask",
                 "scale",
                 "byte_offset",
                 "byte_offsets",

@@ -11,7 +11,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         QRows: AxisName,
         ORows: AxisName,
         Chips: M + 'static,
-        Kv: attend::ItemKvScalar,
+        Kv: Records,
         Time: AxisName,
         H,
     >(

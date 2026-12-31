@@ -1,6 +1,6 @@
 //! Weights multiplied as they are stored, by a launch's BF16 rows.
 //!
-//! - [`Stored`] is the form of a layer's weights: BF16 values, or E4M3 codes under one scale an
+//! - [`Weights`] is the form of a layer's weights: BF16 values, or E4M3 codes under one scale an
 //!   output that multiply the rows unrestored.
 //! - A tile's rows cost a contraction and the copies its registers take what the whole tile does. A
 //!   launch's code is one task's at most, which holds two straight layers beside the tiled one; more
@@ -45,7 +45,7 @@ axes![Rows8 = 8, Rows16 = 16, Term = 2];
 
 /// A share of a width that a group of slices, a slice or a weight tile holds.
 #[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
-pub(in crate::models::decoder) enum Part {
+pub(in crate::models::decoder) enum Stage {
     /// The outputs a group of slices puts out of the output, down and gate projections, and those
     /// of them that one weight tile holds.
     Output,
@@ -86,10 +86,10 @@ const PAGE: usize = 32 * 1024;
 /// The inputs of the output projection one slice multiplies.
 const ATTENDED: usize = 256;
 
-/// How much of a width, or how many slices, one [`Part`] is for a model of dimensions `C`.
-pub(in crate::models::decoder) struct PartSize<const C: Config, const PART: Part>;
+/// How much of a width, or how many slices, one [`Stage`] is for a model of dimensions `C`.
+pub(in crate::models::decoder) struct PartSize<const C: Config, const PART: Stage>;
 
-impl<const C: Config, const PART: Part> AxisName for PartSize<C, PART> {
+impl<const C: Config, const PART: Stage> AxisName for PartSize<C, PART> {
     const NAME: Ident = Ident::new("PartSize");
     const SIZE: usize = share(C, PART);
 }
@@ -103,56 +103,56 @@ impl<const C: Config> AxisName for Wide<C> {
     const SIZE: usize = 32;
 }
 
-type OPart<const C: Config> = PartSize<C, { Part::Output }>;
+type OPart<const C: Config> = PartSize<C, { Stage::Output }>;
 
-type DownPart<const C: Config> = PartSize<C, { Part::Down }>;
+type DownPart<const C: Config> = PartSize<C, { Stage::Down }>;
 
-type DownTile<const C: Config> = PartSize<C, { Part::DownTile }>;
+type DownTile<const C: Config> = PartSize<C, { Stage::DownTile }>;
 
-type InterPart<const C: Config> = PartSize<C, { Part::Inter }>;
+type InterPart<const C: Config> = PartSize<C, { Stage::Inter }>;
 
-type InterTile<const C: Config> = PartSize<C, { Part::InterTile }>;
+type InterTile<const C: Config> = PartSize<C, { Stage::InterTile }>;
 
-type RowsIn<const C: Config> = Symbol<PartSize<C, { Part::Rows }>>;
+type RowsIn<const C: Config> = Symbol<PartSize<C, { Stage::Rows }>>;
 
-type HeadsIn<const C: Config> = Symbol<PartSize<C, { Part::Heads }>>;
+type HeadsIn<const C: Config> = Symbol<PartSize<C, { Stage::Heads }>>;
 
-type KeysIn<const C: Config> = Symbol<PartSize<C, { Part::Keys }>>;
+type KeysIn<const C: Config> = Symbol<PartSize<C, { Stage::Keys }>>;
 
-type OutputIn<const C: Config> = Symbol<PartSize<C, { Part::Attended }>>;
+type OutputIn<const C: Config> = Symbol<PartSize<C, { Stage::Attended }>>;
 
-type MlpIn<const C: Config> = Symbol<PartSize<C, { Part::Mlp }>>;
+type MlpIn<const C: Config> = Symbol<PartSize<C, { Stage::Mlp }>>;
 
-type DownIn<const C: Config> = Symbol<PartSize<C, { Part::Gated }>>;
+type DownIn<const C: Config> = Symbol<PartSize<C, { Stage::Gated }>>;
 
-type RowsPad<const C: Config> = Symbol<PartSize<C, { Part::RowsCopies }>>;
+type RowsPad<const C: Config> = Symbol<PartSize<C, { Stage::RowsCopies }>>;
 
-type HeadsPad<const C: Config> = Symbol<PartSize<C, { Part::HeadsCopies }>>;
+type HeadsPad<const C: Config> = Symbol<PartSize<C, { Stage::HeadsCopies }>>;
 
-type KeysPad<const C: Config> = Symbol<PartSize<C, { Part::KeysCopies }>>;
+type KeysPad<const C: Config> = Symbol<PartSize<C, { Stage::KeysCopies }>>;
 
-type OutputPad<const C: Config> = Symbol<PartSize<C, { Part::OutputCopies }>>;
+type OutputPad<const C: Config> = Symbol<PartSize<C, { Stage::OutputCopies }>>;
 
-type GatePad<const C: Config> = Symbol<PartSize<C, { Part::GateCopies }>>;
+type GatePad<const C: Config> = Symbol<PartSize<C, { Stage::GateCopies }>>;
 
-type DownPad<const C: Config> = Symbol<PartSize<C, { Part::DownCopies }>>;
+type DownPad<const C: Config> = Symbol<PartSize<C, { Stage::DownCopies }>>;
 
 // # The slices that share a row's features, by what each multiplies or holds
 type RowParts<const C: Config> =
-    m![{ Symbol<Hidden<C>> } / ({ RowsIn<C> }) # ({ Symbol<PartSize<C, { Part::RowsParts }>> })];
+    m![{ Symbol<Hidden<C>> } / ({ RowsIn<C> }) # ({ Symbol<PartSize<C, { Stage::RowsParts }>> })];
 
 type KeyParts<const C: Config> =
-    m![{ Symbol<Hidden<C>> } / ({ KeysIn<C> }) # ({ Symbol<PartSize<C, { Part::KeysParts }>> })];
+    m![{ Symbol<Hidden<C>> } / ({ KeysIn<C> }) # ({ Symbol<PartSize<C, { Stage::KeysParts }>> })];
 
 type HeadParts<const C: Config> =
-    m![{ Symbol<Hidden<C>> } / ({ HeadsIn<C> }) # ({ Symbol<PartSize<C, { Part::HeadsParts }>> })];
+    m![{ Symbol<Hidden<C>> } / ({ HeadsIn<C> }) # ({ Symbol<PartSize<C, { Stage::HeadsParts }>> })];
 
 type MlpParts<const C: Config> =
-    m![{ Symbol<Hidden<C>> } / ({ MlpIn<C> }) # ({ Symbol<PartSize<C, { Part::MlpParts }>> })];
+    m![{ Symbol<Hidden<C>> } / ({ MlpIn<C> }) # ({ Symbol<PartSize<C, { Stage::MlpParts }>> })];
 
 type DownParts<const C: Config> = m![
     { Symbol<Intermediate<C>> } / ({ DownIn<C> })
-        # ({ Symbol<PartSize<C, { Part::GatedParts }>> })
+        # ({ Symbol<PartSize<C, { Stage::GatedParts }>> })
 ];
 
 type QuerySplit<const C: Config> = m![KvHeads % 4, { Symbol<Groups<C>> }];
@@ -228,7 +228,7 @@ type QProduct<const C: Config, R> = DmTensor<
     m![
         1 # ({ HeadsPad<C> }),
         { QuerySplit<C> },
-        R / 8 # ({ Symbol<PartSize<C, { Part::HeadsParts }>> })
+        R / 8 # ({ Symbol<PartSize<C, { Stage::HeadsParts }>> })
     ],
     m![R % 8, { QueryOut }],
 >;
@@ -237,13 +237,13 @@ type QStoreS<const C: Config, R> = m![
     1 # ({ HeadsPad<C> }),
     KvHeads % 4,
     { Symbol<Groups<C>> },
-    R / 8 # ({ Symbol<PartSize<C, { Part::HeadsParts }>> })
+    R / 8 # ({ Symbol<PartSize<C, { Stage::HeadsParts }>> })
 ];
 
 type KvStoreS<const C: Config, R> = m![
     1 # ({ KeysPad<C> }),
     KvHeads % 4,
-    R / 8 # ({ Symbol<PartSize<C, { Part::KeysParts }>> })
+    R / 8 # ({ Symbol<PartSize<C, { Stage::KeysParts }>> })
 ];
 
 type QStore<const C: Config, R> = DmTensor<bf16, Chip, ClQ, QStoreS<C, R>, m![R % 8, Head]>;
@@ -326,7 +326,7 @@ type MlpOut<const C: Config, R> = DmTensor<
     m![
         1 # ({ GatePad<C> }),
         { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 2) / ({ Symbol<InterPart<C>> }),
-        R / 8 # ({ Symbol<PartSize<C, { Part::MlpParts }>> })
+        R / 8 # ({ Symbol<PartSize<C, { Stage::MlpParts }>> })
     ],
     m![R % 8, { Symbol<Intermediate<C>> } % ({ Symbol<InterTile<C>> })],
 >;
@@ -334,7 +334,7 @@ type MlpOut<const C: Config, R> = DmTensor<
 type DownS<const C: Config, R> = m![
     1 # ({ DownPad<C> }),
     { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 2) / ({ Symbol<DownPart<C>> }),
-    R / 8 # ({ Symbol<PartSize<C, { Part::GatedParts }>> })
+    R / 8 # ({ Symbol<PartSize<C, { Stage::GatedParts }>> })
 ];
 
 /// The down projection's rows, `Tiles` of them, whole once each output tile wrote its share.
@@ -424,26 +424,26 @@ type QRowsHbm<const C: Config> =
 type KvRowsHbm = HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>;
 
 pub(in crate::models::decoder) type QueryWeight<const C: Config, W> =
-    <W as Stored<C>>::Tile<ClQ, QueryS<C>, QueryOut, HeadsInput<C>>;
+    <W as Weights<C>>::Tile<ClQ, QueryS<C>, QueryOut, HeadsInput<C>>;
 
 pub(in crate::models::decoder) type KeyWeight<const C: Config, W> =
-    <W as Stored<C>>::Tile<ClQ, KeyS<C>, m![Head], KeysInput<C>>;
+    <W as Weights<C>>::Tile<ClQ, KeyS<C>, m![Head], KeysInput<C>>;
 
-pub(in crate::models::decoder) type OutputWeight<const C: Config, W> = <W as Stored<C>>::Tile<
+pub(in crate::models::decoder) type OutputWeight<const C: Config, W> = <W as Weights<C>>::Tile<
     ClO<C>,
     OutputS<C>,
     m![{ Symbol<Hidden<C>> } % ({ Symbol<OPart<C>> })],
     OutputInput<C>,
 >;
 
-pub(in crate::models::decoder) type GateWeight<const C: Config, W> = <W as Stored<C>>::Tile<
+pub(in crate::models::decoder) type GateWeight<const C: Config, W> = <W as Weights<C>>::Tile<
     ClInter<C>,
     GateS<C>,
     m![{ Symbol<Intermediate<C>> } % ({ Symbol<InterTile<C>> })],
     GateInput<C>,
 >;
 
-pub(in crate::models::decoder) type DownWeight<const C: Config, W> = <W as Stored<C>>::Tile<
+pub(in crate::models::decoder) type DownWeight<const C: Config, W> = <W as Weights<C>>::Tile<
     ClO<C>,
     DownWS<C>,
     m![{ Symbol<Hidden<C>> } % ({ Symbol<DownTile<C>> })],
@@ -455,7 +455,7 @@ pub(in crate::models::decoder) type Gain<const C: Config> =
     HbmTensor<bf16, Chip, m![{ Symbol<Hidden<C>> }]>;
 
 /// A layer as its weights are stored: how a launch lands each of them, and multiplies rows by them.
-pub(in crate::models::decoder) trait Stored<const C: Config>:
+pub(in crate::models::decoder) trait Weights<const C: Config>:
     Transfer<In<Dram> = Self>
 {
     /// `Out` outputs of `In` inputs in each slice.
@@ -544,7 +544,7 @@ pub(in crate::models::decoder) type Coded<Cl, S, Out, In> = Scaled<
 >;
 
 /// How a size's projections divide over the slices of a cluster.
-const fn share(config: Config, part: Part) -> usize {
+const fn share(config: Config, part: Stage) -> usize {
     // Memory moves bursts of 256 bytes, and reads a slice the rest of one that it takes a part of:
     // the widest weights go in runs of whole bursts, or of two at least, in either form.
     let (output, down, down_tile, inter, inter_tile, rows, keys, heads, mlp, gated) =
@@ -559,28 +559,28 @@ const fn share(config: Config, part: Part) -> usize {
         };
     let (hidden, intermediate) = (config.hidden, config.intermediate);
     match part {
-        Part::Output => output,
-        Part::Down => down,
-        Part::DownTile => down_tile,
-        Part::Inter => inter,
-        Part::InterTile => inter_tile,
-        Part::Rows => rows,
-        Part::Keys => keys,
-        Part::Heads => heads,
-        Part::Attended => ATTENDED,
-        Part::Mlp => mlp,
-        Part::Gated => gated,
-        Part::RowsParts => (hidden / rows).next_power_of_two(),
-        Part::KeysParts => (hidden / keys).next_power_of_two(),
-        Part::HeadsParts => (hidden / heads).next_power_of_two(),
-        Part::MlpParts => (hidden / mlp).next_power_of_two(),
-        Part::GatedParts => (intermediate / gated).next_power_of_two(),
-        Part::RowsCopies => SLICES / share(config, Part::RowsParts),
-        Part::HeadsCopies => SLICES / (4 * config.groups * share(config, Part::HeadsParts)),
-        Part::KeysCopies => SLICES / (4 * share(config, Part::KeysParts)),
-        Part::OutputCopies => 2 * SLICES * output * ATTENDED / (hidden * config.query_width()),
-        Part::GateCopies => 2 * SLICES * inter / (intermediate * share(config, Part::MlpParts)),
-        Part::DownCopies => 2 * SLICES * down / (hidden * share(config, Part::GatedParts)),
+        Stage::Output => output,
+        Stage::Down => down,
+        Stage::DownTile => down_tile,
+        Stage::Inter => inter,
+        Stage::InterTile => inter_tile,
+        Stage::Rows => rows,
+        Stage::Keys => keys,
+        Stage::Heads => heads,
+        Stage::Attended => ATTENDED,
+        Stage::Mlp => mlp,
+        Stage::Gated => gated,
+        Stage::RowsParts => (hidden / rows).next_power_of_two(),
+        Stage::KeysParts => (hidden / keys).next_power_of_two(),
+        Stage::HeadsParts => (hidden / heads).next_power_of_two(),
+        Stage::MlpParts => (hidden / mlp).next_power_of_two(),
+        Stage::GatedParts => (intermediate / gated).next_power_of_two(),
+        Stage::RowsCopies => SLICES / share(config, Stage::RowsParts),
+        Stage::HeadsCopies => SLICES / (4 * config.groups * share(config, Stage::HeadsParts)),
+        Stage::KeysCopies => SLICES / (4 * share(config, Stage::KeysParts)),
+        Stage::OutputCopies => 2 * SLICES * output * ATTENDED / (hidden * config.query_width()),
+        Stage::GateCopies => 2 * SLICES * inter / (intermediate * share(config, Stage::MlpParts)),
+        Stage::DownCopies => 2 * SLICES * down / (hidden * share(config, Stage::GatedParts)),
     }
 }
 
@@ -589,7 +589,7 @@ const fn share(config: Config, part: Part) -> usize {
 #[inline]
 pub(in crate::models::decoder) fn forward<
     const C: Config,
-    W: Stored<C>,
+    W: Weights<C>,
     const DEPTH: usize,
     const EPSILON: usize,
 >(
@@ -1377,7 +1377,7 @@ const fn lands_early<const C: Config>() -> bool {
 
 /// The output projection's weights.
 #[inline]
-fn landed<const C: Config, W: Stored<C>>(device: &mut Device, layer: &W) -> OutputWeight<C, W> {
+fn landed<const C: Config, W: Weights<C>>(device: &mut Device, layer: &W) -> OutputWeight<C, W> {
     let mut place = W::unlanded();
     layer.land_output(device, &mut place);
     place
@@ -1386,7 +1386,7 @@ fn landed<const C: Config, W: Stored<C>>(device: &mut Device, layer: &W) -> Outp
 /// The attended rows, and the output projection's weights: they land once the last history read is
 /// in flight, as the scores that follow need no transfer, or behind scores that leave them no room.
 #[inline]
-fn attend<const C: Config, W: Stored<C>>(
+fn attend<const C: Config, W: Weights<C>>(
     device: &mut Device,
     layer: &W,
     (query, history, work): (

@@ -4,7 +4,7 @@ use crate::Module;
 use crate::functional::attention;
 use crate::functional::attention::Strategy;
 use crate::functional::attention::gqa::paged::{Pages, Query, Read};
-use crate::functional::attention::gqa::{Attended, History, Paged, Source};
+use crate::functional::attention::gqa::{Attended, History, Paged, Window};
 use crate::functional::attention::scaled_dot_product_attention;
 use crate::functional::elementwise::cast::CastTo;
 use crate::modules::attention::dot_product::Attention;
@@ -32,7 +32,7 @@ impl<
 > Module<History<'a, Rows, KvHeads, Groups, Head, Windows, S>>
     for Windowed<KvHeads, Groups, Head, SCALE>
 where
-    S: Source<Rows, KvHeads, Head>,
+    S: Window<Rows, KvHeads, Head>,
 {
     type Output = Attended<Rows, KvHeads, Groups, Head>;
 

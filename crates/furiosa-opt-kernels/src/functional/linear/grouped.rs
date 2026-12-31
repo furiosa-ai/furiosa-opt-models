@@ -2,7 +2,7 @@
 
 use super::Linear;
 use super::rows::Projection;
-use super::rows::grouped::{Output, Packed};
+use super::rows::grouped::{GroupedOut, Packed};
 use super::tiling::RowConfig;
 use crate::tensor::Parameter;
 use crate::tensor::live::Live;
@@ -73,7 +73,7 @@ where
     #[inline(always)]
     fn execute(self, device: &mut Device) {
         let (input, output, weight) = self;
-        Packed(weight.tensor()).project(device, input, &mut Output(output));
+        Packed(weight.tensor()).project(device, input, &mut GroupedOut(output));
     }
 }
 
@@ -103,7 +103,7 @@ where
                 device,
                 *input.value(),
                 input.with(()),
-                &mut Output(output),
+                &mut GroupedOut(output),
             );
         input.interval()
     }
