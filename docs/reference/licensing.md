@@ -57,6 +57,9 @@ report before deciding whether their terms apply to a release.
   to endorse or promote products without permission.
 - **CC0-1.0:** It imposes no attribution condition. Keep any separate terms in a combined
   expression; the release inventory should still identify the component and exact license text.
+- **Unlicense:** It dedicates the work to the public domain where possible and otherwise grants
+  broad permission, without an attribution condition. Meet any other conditions in a combined
+  license expression.
 - **CC-BY-3.0:** It is allowed by policy but is not listed in the checked-in Rust inventory or
   source-reviewed Python records. If the exact release report includes it, credit the creator, name
   the work, link the license, and indicate changes; do not imply endorsement.
@@ -110,6 +113,8 @@ separately for each release.
 `SPDX match` and `Source-reviewed` mean the license expression is identified and accepted by the
 repository policy. They do not mean an on-premises release is cleared. `Unresolved` means the
 expression or required license evidence is incomplete; resolve it before relying on that profile.
-For a known MPL, LGPL, or GCC-exception component, follow the component obligations above. Every
-CI report marks on-premises release clearance `Not evaluated` because it is not the exact customer
-bundle and does not verify that bundle's source, notices, or relinking materials.
+For MPL, LGPL, and GPL with the GCC exception, CI identifies the license and checks available
+license evidence; it does not verify the exact release's required source, relinking materials, or
+recipient instructions. Treat those duties as shipment prerequisites and check the exact component
+terms. Every CI report marks on-premises release clearance `Not evaluated` because it is not the
+customer bundle.

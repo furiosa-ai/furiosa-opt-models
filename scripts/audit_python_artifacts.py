@@ -260,6 +260,10 @@ def verify_license_artifacts(directory: Path, profile: str, expected_scope: str)
         manifest = json.loads(notices.read("manifest.json"))
         if manifest.get("profile") != profile or manifest.get("scope") != expected_scope:
             raise SystemExit("notices archive profile or scope does not match dependency report")
+        if report.get("embedded_components") != manifest.get("embedded_components"):
+            raise SystemExit(
+                "dependency report and notices archive embedded component inventories differ"
+            )
         report_packages = Counter(
             (package["name"], package["version"]) for package in report["packages"]
         )

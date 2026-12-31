@@ -260,7 +260,7 @@ jobs:
           EXPECTED_PROFILE: ${{ matrix.framework }}-${{ matrix.profile }}-cpython-${{ matrix.python }}-linux-x86_64
           EXPECTED_AUDIT_SCOPE: ${{ matrix.profile == 'test' && 'development' || 'product' }}
         run: |
-          python3 scripts/audit_python_artifacts.py \
+          uv run --locked --only-group build python scripts/audit_python_artifacts.py \
             --license-audit-dir "$AUDIT_DIR" \
             --license-profile "$EXPECTED_PROFILE" \
             --license-scope "$EXPECTED_AUDIT_SCOPE"

@@ -24,6 +24,7 @@ def write_artifacts(
     bundle_path: str = LICENSE_PATH,
     license_sha256: str | None = None,
     report_packages: list[dict] | None = None,
+    report_embedded_components: list[dict] | None = None,
     embedded_bundle_path: str | None = None,
     extra_member: bool = False,
 ) -> None:
@@ -37,26 +38,30 @@ def write_artifacts(
         "version": "1.0.0",
         "license_files": [license_file],
     }
-    manifest = {
-        "profile": PROFILE,
-        "scope": SCOPE,
-        "packages": [package],
-        "embedded_components": [],
-    }
+    embedded_components = []
     if embedded_bundle_path is not None:
         embedded_file = {
             "bundle_path": embedded_bundle_path,
             "size_bytes": len(LICENSE_TEXT),
             "sha256": hashlib.sha256(LICENSE_TEXT).hexdigest(),
         }
-        manifest["embedded_components"].append(
+        embedded_components.append(
             {
+                "kind": "python-bundled",
                 "name": "embedded-library",
                 "parent_distribution": "example-package",
                 "parent_version": "1.0.0",
+                "license_expression": "MIT",
+                "license_status": "SPDX match",
                 "license_files": [embedded_file],
             }
         )
+    manifest = {
+        "profile": PROFILE,
+        "scope": SCOPE,
+        "packages": [package],
+        "embedded_components": embedded_components,
+    }
     archive_path = directory / "THIRD-PARTY-NOTICES.zip"
     with zipfile.ZipFile(archive_path, "w") as archive:
         archive.writestr("manifest.json", json.dumps(manifest))
@@ -72,6 +77,11 @@ def write_artifacts(
         "python_version": "3.11",
         "platform": {"system": "Linux", "machine": "x86_64"},
         "packages": report_packages if report_packages is not None else [package],
+        "embedded_components": (
+            report_embedded_components
+            if report_embedded_components is not None
+            else embedded_components
+        ),
         "notices_archive": {
             "size_bytes": archive_path.stat().st_size,
             "sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
@@ -96,6 +106,17 @@ def test_report_and_manifest_package_inventories_must_match(tmp_path: Path) -> N
     )
 
     with pytest.raises(SystemExit, match="package inventory is incomplete"):
+        verify_license_artifacts(tmp_path, PROFILE, SCOPE)
+
+
+def test_report_and_manifest_embedded_component_inventories_must_match(tmp_path: Path) -> None:
+    write_artifacts(
+        tmp_path,
+        embedded_bundle_path="licenses/example-package/1.0.0/third_party/LICENSE",
+        report_embedded_components=[],
+    )
+
+    with pytest.raises(SystemExit, match="embedded component inventories differ"):
         verify_license_artifacts(tmp_path, PROFILE, SCOPE)
 
 
