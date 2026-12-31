@@ -1,8 +1,8 @@
 //! OpenAI routes translate wire requests into typed service calls.
 
 use super::*;
-use std::sync::Arc;
 use axum::Json;
+use std::sync::Arc;
 
 pub(crate) async fn chat_completions(
     axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
