@@ -671,23 +671,21 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                     .relabel::<Chip, m![All, KvHeads, Groups, Head]>()
                     .alias()
             };
-            append::attend(
+            append::Input {
+                attention: self,
+                query: &query,
+                key,
+                value,
+                start: start.extent::<m![All]>(),
+                causal: &invocation.causal,
+                table: &table,
+                history: &h,
+                slots: &invocation.slots,
+                lanes: &lanes,
+            }
+            .attend(
                 context,
-                (
-                    append::Input {
-                        attention: self,
-                        query: &query,
-                        key,
-                        value,
-                        start: start.extent::<m![All]>(),
-                        causal: &invocation.causal,
-                        table: &table,
-                        history: &h,
-                        slots: &invocation.slots,
-                        lanes: &lanes,
-                    },
-                    &Epoch::new(&invocation.work, sequence),
-                ),
+                &Epoch::new(&invocation.work, sequence),
                 pool,
                 &mut *attended,
                 (&mut *boundary, keeps),
