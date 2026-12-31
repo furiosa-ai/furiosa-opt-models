@@ -21,7 +21,7 @@ run_framework() {
     return 1
   fi
 
-  local venv=".venv-$fw" target packages=()
+  local venv="${PYTHON_SUITE_VENV:-$PWD/.venv-$fw}" target packages=()
   uv venv --python "$PYTHON_VERSION" "$venv"
 
   if [[ $fw == engine ]]; then
@@ -71,18 +71,26 @@ PY
         uv pip install --python "$venv/bin/python" --torch-backend cpu \
           "cmake>=3.26.1" ninja "packaging>=24.2" "setuptools>=77,<81" \
           "setuptools-scm>=8.0" "setuptools-rust>=1.9.0" "torch==2.13.0" wheel jinja2
-        local vllm_source="$RUNNER_TEMP/python-license-sources/vllm-py$PYTHON_VERSION-$LICENSE_PROFILE-$framework_version"
-        mkdir -p "$RUNNER_TEMP/python-license-sources"
-        git clone --quiet --depth 1 --branch "v$framework_version" \
-          https://github.com/vllm-project/vllm.git "$vllm_source"
+        local vllm_source
+        if [[ $SUITE == license ]]; then
+          vllm_source=${PYTHON_LICENSE_SOURCE_CHECKOUT:?missing pinned vLLM source worktree}
+        else
+          vllm_source="$RUNNER_TEMP/vllm-$framework_version"
+          git clone --quiet --depth 1 --branch "v$framework_version" \
+            https://github.com/vllm-project/vllm.git "$vllm_source"
+        fi
         VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE="$framework_version" \
           uv pip install --python "$venv/bin/python" --torch-backend cpu \
           --no-build-isolation "$vllm_source"
       else
-        local sglang_source="$RUNNER_TEMP/python-license-sources/sglang-py$PYTHON_VERSION-$LICENSE_PROFILE-$framework_version"
-        mkdir -p "$RUNNER_TEMP/python-license-sources"
-        git clone --quiet --depth 1 --branch "v$framework_version" \
-          https://github.com/sgl-project/sglang.git "$sglang_source"
+        local sglang_source
+        if [[ $SUITE == license ]]; then
+          sglang_source=${PYTHON_LICENSE_SOURCE_CHECKOUT:?missing pinned SGLang source worktree}
+        else
+          sglang_source="$RUNNER_TEMP/sglang-$framework_version"
+          git clone --quiet --depth 1 --branch "v$framework_version" \
+            https://github.com/sgl-project/sglang.git "$sglang_source"
+        fi
         cp "$sglang_source/python/pyproject_other.toml" "$sglang_source/python/pyproject.toml"
         RUSTUP_TOOLCHAIN=1.92.0 uv pip install --python "$venv/bin/python" --torch-backend cpu \
           -e "$sglang_source/python[srt_empty]"
@@ -98,9 +106,9 @@ PY
     packages=(furiosa_opt_models "furiosa_opt_${fw}")
   fi
 
-  export PATH="$PWD/$venv/bin:$PATH"
+  export PATH="$venv/bin:$PATH"
   if [[ $SUITE != license ]]; then
-    python - "$PWD/$venv" "${packages[@]}" <<'PY'
+    python - "$venv" "${packages[@]}" <<'PY'
 import importlib, pathlib, sys
 venv = pathlib.Path(sys.argv[1]).resolve()
 for name in sys.argv[2:]:
@@ -172,7 +180,7 @@ if [[ $SUITE == license ]]; then
   audit_dir="$RUNNER_TEMP/python-license-audit/$fw-py$PYTHON_VERSION-$LICENSE_PROFILE"
   mkdir -p "$audit_dir"
   audit_args=(
-    --environment "$PWD/.venv-$fw"
+    --environment "$venv"
     --label "$fw-$LICENSE_PROFILE-cpython-$PYTHON_VERSION-linux-x86_64"
     --scope "$audit_scope"
     --python-version "$PYTHON_VERSION"
@@ -180,15 +188,14 @@ if [[ $SUITE == license ]]; then
     --notices-output "$audit_dir/THIRD-PARTY-NOTICES.zip"
   )
   audit_status=0
-  uv run --project "$GITHUB_WORKSPACE" --locked --only-group dev \
-    python "$GITHUB_WORKSPACE/scripts/audit_python_environment.py" \
+  "$GITHUB_WORKSPACE/.venv/bin/python" "$GITHUB_WORKSPACE/scripts/audit_python_environment.py" \
     "${audit_args[@]}" || audit_status=$?
   profile_status=0
   if [[ $LICENSE_PROFILE == deployment || $LICENSE_PROFILE == test ]]; then
-    "$PWD/.venv-$fw/bin/python" scripts/audit_python_artifacts.py \
+    "$venv/bin/python" scripts/audit_python_artifacts.py \
       --environment "$fw" || profile_status=$?
   else
-    "$PWD/.venv-$fw/bin/python" scripts/audit_python_artifacts.py \
+    "$venv/bin/python" scripts/audit_python_artifacts.py \
       --product-environment "$fw" || profile_status=$?
   fi
   if (( audit_status != 0 || profile_status != 0 )); then

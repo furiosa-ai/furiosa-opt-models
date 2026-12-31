@@ -338,6 +338,7 @@ def test_license_matrix_has_each_exact_framework_python_profile_once(
     """The consolidated audit still covers all 29 resolved dependency profiles."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     from audit_python_license_matrix import matrix_rows
+    from run_python_license_matrix import source_profile_rows
 
     rows = matrix_rows(("vllm", "sglang"))
     keys = [(row["framework"], row["python"], row["profile"]) for row in rows]
@@ -345,6 +346,18 @@ def test_license_matrix_has_each_exact_framework_python_profile_once(
     assert len(keys) == 29
     assert len(keys) == len(set(keys))
     assert {row["framework"] for row in rows} == {"vllm", "sglang"}
+    assert {
+        (row["framework"], row["python"], row["profile"]) for row in source_profile_rows(rows)
+    } == {
+        ("vllm", "3.11", "test"),
+        ("vllm", "3.11", "deployment"),
+        ("vllm", "3.12", "deployment"),
+        ("vllm", "3.13", "deployment"),
+        ("sglang", "3.11", "test"),
+        ("sglang", "3.11", "deployment"),
+        ("sglang", "3.12", "deployment"),
+        ("sglang", "3.13", "deployment"),
+    }
 
 
 def test_embedded_python_component_license_is_written_to_archive(

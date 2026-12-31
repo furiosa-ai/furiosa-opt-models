@@ -283,33 +283,6 @@ jobs:
         uses: ./.github/actions/cache/sccache
         with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.write }}'}
 
-      - name: Install pinned cargo-binstall and cargo-about
-        run: |
-          cargo_root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
-          cargo_bin="$cargo_root/bin"
-          export PATH="$cargo_bin:$PATH"
-
-          if ! command -v cargo-binstall >/dev/null || [[ $(cargo-binstall -V) != 1.24.0 ]]; then
-            cargo install cargo-binstall --version 1.24.0 --locked
-          fi
-          cargo binstall cargo-about \
-            --version 0.9.3 \
-            --targets x86_64-unknown-linux-musl \
-            --no-confirm
-          cargo_about="$(command -v cargo-about)"
-          printf '%s  %s\n' \
-            'e902609296601f873c08ca912acea0c37b375128ea3940eb307a76080afb8211' \
-            "$cargo_about" | sha256sum --check --status
-          printf '%s\n' "$cargo_bin" >> "$GITHUB_PATH"
-
-      - name: Audit Rust dependency license inventory
-        run: python scripts/audit_rust_license_inventory.py --check
-
-      - name: Audit installed Python wheel-build profile
-        run: >-
-          uv run --locked --only-group build python scripts/audit_python_environment.py
-          --label python-wheel-build --scope development
-
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Build engine wheel
         timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 35 || 25 }}

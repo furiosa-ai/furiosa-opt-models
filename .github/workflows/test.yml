@@ -223,11 +223,56 @@ jobs:
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
 
-      - name: Install Rust for SGLang source profiles
-        if: inputs.run-sglang
+      - name: Install Rust for license audit and SGLang source profiles
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.92.0
+
+      - name: Install pinned cargo-binstall and cargo-about
+        env:
+          RUSTUP_TOOLCHAIN: 1.92.0
+        run: |
+          cargo_root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
+          cargo_bin="$cargo_root/bin"
+          export PATH="$cargo_bin:$PATH"
+
+          if ! command -v cargo-binstall >/dev/null || [[ $(cargo-binstall -V) != 1.24.0 ]]; then
+            cargo install cargo-binstall --version 1.24.0 --locked
+          fi
+          cargo binstall cargo-about \
+            --version 0.9.3 \
+            --targets x86_64-unknown-linux-musl \
+            --no-confirm
+          cargo_about="$(command -v cargo-about)"
+          printf '%s  %s\n' \
+            'e902609296601f873c08ca912acea0c37b375128ea3940eb307a76080afb8211' \
+            "$cargo_about" | sha256sum --check --status
+          printf '%s\n' "$cargo_bin" >> "$GITHUB_PATH"
+
+      - name: Audit Rust dependency license inventory
+        env:
+          RUSTUP_TOOLCHAIN: 1.92.0
+        run: python scripts/audit_rust_license_inventory.py --check
+
+      - name: Audit Python wheel-build profile
+        env:
+          AUDIT_DIR: ${{ runner.temp }}/python-license-audit/python-wheel-build-cpython-3.11-linux-x86_64
+          EXPECTED_PROFILE: python-wheel-build-cpython-3.11-linux-x86_64
+        run: |
+          mkdir -p "$AUDIT_DIR"
+          uv run --locked --only-group build python scripts/audit_python_environment.py \
+            --label "$EXPECTED_PROFILE" \
+            --scope development \
+            --python-version 3.11 \
+            --json-output "$AUDIT_DIR/dependencies.json" \
+            --notices-output "$AUDIT_DIR/THIRD-PARTY-NOTICES.zip"
+          uv run --locked --only-group build python scripts/audit_python_artifacts.py \
+            --license-audit-dir "$AUDIT_DIR" \
+            --license-profile "$EXPECTED_PROFILE" \
+            --license-scope development
+
+      - name: Prepare shared Python audit tooling
+        run: uv sync --locked --no-default-groups --group build --group dev
 
       - name: Audit every Python license profile
         if: ${{ steps.wheels.outcome == 'success' }}
