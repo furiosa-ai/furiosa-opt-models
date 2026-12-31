@@ -109,10 +109,7 @@ def verify_artifacts(directory: Path, profile: str, expected_scope: str) -> None
                     or ".." in parsed_path.parts
                     or not bundle_path.startswith("licenses/")
                     or parsed_path.as_posix() != bundle_path
-                    or (
-                        expected_prefix is not None
-                        and not bundle_path.startswith(expected_prefix)
-                    )
+                    or (expected_prefix is not None and not bundle_path.startswith(expected_prefix))
                 ):
                     raise SystemExit(f"unsafe embedded license path: {bundle_path}")
                 expected_members.add(bundle_path)
