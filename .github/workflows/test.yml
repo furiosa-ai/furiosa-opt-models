@@ -49,15 +49,6 @@ jobs:
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
 
-      - name: Run engine Python CPU tests
-        id: engine
-        if: >-
-          ${{ !cancelled() && steps.wheels.outcome == 'success' &&
-          hashFiles('crates/furiosa-opt-python/python/tests/**/*.py') != '' }}
-        timeout-minutes: 10
-        uses: ./.github/actions/setup/python-suite
-        with: {framework: engine, suite: cpu}
-
       - name: Run vLLM CPU tests
         id: vllm
         if: ${{ !cancelled() && inputs.run-vllm && steps.wheels.outcome == 'success' }}
@@ -76,7 +67,6 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           CHECKS: >-
-            engine:${{ hashFiles('crates/furiosa-opt-python/python/tests/**/*.py') != '' }}:${{ steps.engine.outcome }}:${{ steps.engine.outputs.completed }}
             vllm:${{ inputs.run-vllm }}:${{ steps.vllm.outcome }}:${{ steps.vllm.outputs.completed }}
             sglang:${{ inputs.run-sglang }}:${{ steps.sglang.outcome }}:${{ steps.sglang.outputs.completed }}
         run: |

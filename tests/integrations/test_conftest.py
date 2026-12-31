@@ -148,14 +148,21 @@ def test_local_source_waits_for_a_checkpoint(tmp_path: Path) -> None:
     assert "1 passed" in run("--checkpoint", str(selected))
 
 
+def test_checkpoint_mark_refuses_positional_arguments(request: pytest.FixtureRequest) -> None:
+    """`-m` selects a mark by its keywords alone."""
+    request.node.add_marker(pytest.mark.checkpoint("Qwen/Qwen3-0.6B"))
+    with pytest.raises(ValueError, match="keyword arguments"):
+        _ = conftest.Checkpoint.of(request.node)
+
+
 def test_every_environment_selects_marks_by_keyword() -> None:
-    """Keyword selection of marks needs pytest 8.3."""
+    """Keyword selection of marks needs pytest 8.3; 9.2 breaks `pytest-xdist` `loadgroup`."""
     projects = [
         "pyproject.toml",
         *(f"integrations/furiosa-opt-{name}/pyproject.toml" for name in BINDINGS),
     ]
     for project in projects:
-        assert '"pytest>=8.3' in (REPO_ROOT / project).read_text(), project
+        assert '"pytest>=8.3,<9.2"' in (REPO_ROOT / project).read_text(), project
 
 
 @pytest.mark.parametrize("framework", ["vllm", "sglang"])

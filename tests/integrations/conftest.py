@@ -76,7 +76,9 @@ class Checkpoint(NamedTuple):
         mark = node.get_closest_marker("checkpoint")
         if mark is None:
             return None
-        checkpoint = cls(*mark.args, **mark.kwargs)
+        if mark.args:
+            raise ValueError(f"checkpoint mark takes keyword arguments only, not {mark.args!r}")
+        checkpoint = cls(**mark.kwargs)
         _ = INVENTORY.entry(checkpoint.id)
         if checkpoint.source not in ("hub", "local"):
             raise ValueError(f"checkpoint mark `source` is hub or local, not {checkpoint.source!r}")

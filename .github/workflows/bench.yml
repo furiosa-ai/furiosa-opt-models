@@ -162,7 +162,7 @@ jobs:
       - name: Install serving dependencies
         run: |
           # The serving sweep writes its summary with pandas, which vLLM does not install.
-          uv pip install --torch-backend cpu products/furiosa_opt_{engine,vllm}-*.whl pandas
+          uv pip install --torch-backend cpu products/furiosa_opt_{models,vllm}-*.whl pandas
 
       - name: Sweep serving concurrency
         env:
