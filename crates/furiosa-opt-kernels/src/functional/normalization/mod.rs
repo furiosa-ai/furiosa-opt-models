@@ -1,6 +1,7 @@
 //! Per-row normalization with learned feature scales and FP32 statistics: the rows' operand
 //! types, beside one file per norm.
 
+use crate::primitives::hardware::engine::VRF;
 pub use adaptive::Shift;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -12,7 +13,6 @@ pub(crate) mod gain;
 pub(crate) mod layer_norm;
 pub mod panels;
 pub(crate) mod rms_norm;
-pub(crate) mod tiling;
 
 /// Rows, their gain and an epsilon, by where the rows lie: [`rms_norm`].
 pub trait RmsNorm {
@@ -27,6 +27,12 @@ pub trait LayerNorm {
 
     fn execute(self, device: &mut Device) -> Self::Output;
 }
+
+/// VRF bytes of one row's scalar: eight FP32 lanes.
+const ROW: usize = 8 * 4;
+
+/// VRF bytes a pass with register operands keeps for its register cache.
+const CACHE: usize = 1024;
 
 /// Feature slices retain every row in both clusters for the projections that consume them.
 pub type Cluster = m![2];
@@ -75,7 +81,15 @@ pub(crate) struct TileParts<W, const V: usize>(PhantomData<W>);
 
 impl<W: AxisName, const V: usize> AxisName for TileParts<W, V> {
     const NAME: Ident = Ident::new("TileParts");
-    const SIZE: usize = tiling::parts(W::SIZE, V);
+    const SIZE: usize = {
+        let mut parts = 4;
+        while !W::SIZE.is_multiple_of(16 * parts) || V * W::SIZE / parts * 4 + 2 * ROW + CACHE > VRF
+        {
+            parts *= 2;
+            assert!(parts <= 64, "no part of the row fits the vector registers");
+        }
+        parts
+    };
 }
 
 /// Rows of a tile: one a group of [`TileParts`] slices of either cluster.

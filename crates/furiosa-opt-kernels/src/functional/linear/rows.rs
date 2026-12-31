@@ -17,7 +17,8 @@ use std::marker::ConstParamTy;
 
 use super::kernel::Tiling;
 use super::panels::Count;
-use super::{Linear, linear, tiling};
+use super::tiling::RowConfig;
+use super::{Linear, linear};
 use crate::primitives;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve;
@@ -32,51 +33,13 @@ mod live;
 pub(crate) mod panels;
 mod swiglu;
 
-/// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
-const REGISTER: usize = 16_384;
-
-#[derive(Clone, Copy)]
-struct Config {
-    /// K groups: the slices whose partials one inter-slice reduction sums.
-    parts: usize,
-    /// Outputs one slice holds after the reduction, for each of its rows.
-    kept: usize,
-    passes: usize,
-}
-
-/// The row tile of `(input, output)` at a cluster's rows of `rows`, checked against the register,
-/// slab and slice geometry so a tile that cannot hold fails to compile.
-impl Config {
-    const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = tiling::row_tile(input, output, tiling::half(rows));
-        let tiling = Config {
-            parts,
-            kept,
-            passes,
-        };
-        let chunk = input / parts;
-        let outputs = tiling.outputs(rows);
-        assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));
-        assert!(tiling::half(rows) * chunk <= REGISTER);
-        assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= tiling::SLAB);
-        assert!(256 / parts * outputs * passes == output);
-        tiling
-    }
-
-    /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
-    /// slice.
-    const fn outputs(self, rows: usize) -> usize {
-        self.parts / (tiling::half(rows) / 8) * self.kept
-    }
-}
-
 /// Features of one K group.
 #[derive(Clone, Debug)]
 pub(crate) struct Chunked<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Chunked<I, O, R> {
     const NAME: Ident = Ident::new("RowChunk");
-    const SIZE: usize = I::SIZE / Config::new(I::SIZE, O::SIZE, R::SIZE).parts;
+    const SIZE: usize = I::SIZE / RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts;
 }
 
 /// Each slice keeps its output group's outputs over one K group; tile `at` is pass `at`.
@@ -124,7 +87,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, const CHOICE: Choice> AxisName
 {
     const NAME: Ident = Ident::new("RowTiled");
     const SIZE: usize = {
-        let tiling = Config::new(I::SIZE, O::SIZE, R::SIZE);
+        let tiling = RowConfig::new(I::SIZE, O::SIZE, R::SIZE);
         match CHOICE {
             Choice::Slice => tiling.outputs(R::SIZE),
             Choice::Pass => 256 / tiling.parts * tiling.outputs(R::SIZE),
@@ -145,7 +108,7 @@ pub(crate) struct RowBlock<R>(PhantomData<(R,)>);
 
 impl<R: AxisName> AxisName for RowBlock<R> {
     const NAME: Ident = Ident::new("RowBlock");
-    const SIZE: usize = 2 * tiling::half(R::SIZE);
+    const SIZE: usize = 2 * RowConfig::half(R::SIZE);
 }
 
 type Ks<I, O, R> = Symbol<Chunked<I, O, R>>;
@@ -335,7 +298,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips> for
         register: &Register<I, O, R, Chips>,
         kept: &mut Result<D, I, O, R, Chips, E>,
     ) {
-        contract(
+        Chunked::<I, O, R>::contract(
             device,
             (weight, register),
             |x| x.reduce_slices::<{ ReduceOp::Sum }, _, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>(),
@@ -366,7 +329,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
             device,
             Map::<VrfTensor<f32, _, _, _, _>, Packets<Group<I, O, R>, m![O % 8]>>::on(|x| {
                 x.narrow()
-                    .mul(const { 1.0 / Config::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 })
+                    .mul(const { 1.0 / RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 })
                     .widen()
             }),
             in_dm.view(),
@@ -379,7 +342,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
         register: &Register<I, O, R, Chips>,
         kept: &mut Result<D, I, O, R, Chips, E>,
     ) {
-        contract(
+        Chunked::<I, O, R>::contract(
             device,
             (weight, register),
             |x| {
@@ -629,77 +592,77 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
     }
 }
 
-/// A pass's weight against one block's register into `kept`: every output of each slice for the
-/// cluster's rows, eight outputs by four features a packet, the K groups met as `f` says.
-fn contract<
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    E: M,
-    F,
-    Reduced: M,
-    Stage: stage::Stage,
-    Stashed: StashState,
-    const ORDER: stage::VeOrder,
->(
-    device: &mut Device,
-    (weight, register): (&Weight<I, O, R, Chips>, &Register<I, O, R, Chips>),
-    f: F,
-    kept: &mut Result<D, I, O, R, Chips, E>,
-) where
-    F: for<'l> Fn(
-        ve::Fetched<
+impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
+    /// A pass's weight against one block's register into `kept`: every output of each slice for the
+    /// cluster's rows, eight outputs by four features a packet, the K groups met as `f` says.
+    #[inline(always)]
+    fn contract<
+        Chips: M,
+        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        E: M,
+        F,
+        Reduced: M,
+        Stage: stage::Stage,
+        Stashed: StashState,
+        const ORDER: stage::VeOrder,
+    >(
+        device: &mut Device,
+        (weight, register): (&Weight<I, O, R, Chips>, &Register<I, O, R, Chips>),
+        f: F,
+        kept: &mut Result<D, I, O, R, Chips, E>,
+    ) where
+        F: for<'l> Fn(
+            ve::Fetched<
+                'l,
+                { Tu::Main },
+                Chips,
+                Cluster<R>,
+                Slices<I, O, R>,
+                Folded<I, O, R>,
+                m![{ B<R> } % 8],
+            >,
+        ) -> ve::Past8<
             'l,
             { Tu::Main },
+            Stage,
             Chips,
             Cluster<R>,
-            Slices<I, O, R>,
-            Folded<I, O, R>,
+            Kept<I, O, R>,
+            Reduced,
             m![{ B<R> } % 8],
+            f32,
+            Stashed,
+            ORDER,
         >,
-    ) -> ve::Past8<
-        'l,
-        { Tu::Main },
-        Stage,
-        Chips,
-        Cluster<R>,
-        Kept<I, O, R>,
-        Reduced,
-        m![{ B<R> } % 8],
-        f32,
-        Stashed,
-        ORDER,
-    >,
-{
-    type Reads<I, O, R> = m![O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / 4];
-    type Groups<R> = m![{ B<R> } % ({ Hr<R> }) / 8];
-    primitives::contract(
-        device,
-        Contract::<
-            DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, m![1]>,
-            { Transport::Direct(Tu::Main) },
-            Nest<
-                Packets<
-                    m![{ Reads<I, O, R> }, O % 8 / 4],
-                    m![O % 4, I % 4],
-                    m![O % 4, I % 4],
-                    Reads<I, O, R>,
-                    m![O % 8, I % 4],
-                >,
-                Packets<m![{ Reads<I, O, R> }, { Groups<R> }], m![O % 8, I % 4]>,
-                Packets<m![O % ({ Ns<I, O, R> }) / 8, { Groups<R> }], m![O % 8]>,
-                Packets<
-                    Folded<I, O, R>,
-                    m![{ B<R> } % 8],
-                    Turned<
-                        m![O % ({ Nr<I, O, R> }) / ({ Packed<D> }), { B<R> } % 8],
-                        m![O % ({ Packed<D> })],
+    {
+        type Reads<I, O, R> = m![O % ({ Ns<I, O, R> }) / 8, I % ({ Ks<I, O, R> }) / 4];
+        type Groups<R> = m![{ B<R> } % ({ Hr<R> }) / 8];
+        primitives::contract(
+            device,
+            Contract::<
+                DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, m![1]>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Packets<
+                        m![{ Reads<I, O, R> }, O % 8 / 4],
+                        m![O % 4, I % 4],
+                        m![O % 4, I % 4],
+                        Reads<I, O, R>,
+                        m![O % 8, I % 4],
+                    >,
+                    Packets<m![{ Reads<I, O, R> }, { Groups<R> }], m![O % 8, I % 4]>,
+                    Packets<m![O % ({ Ns<I, O, R> }) / 8, { Groups<R> }], m![O % 8]>,
+                    Packets<
+                        Folded<I, O, R>,
+                        m![{ B<R> } % 8],
+                        Turned<
+                            m![O % ({ Nr<I, O, R> }) / ({ Packed<D> }), { B<R> } % 8],
+                            m![O % ({ Packed<D> })],
+                        >,
                     >,
                 >,
-            >,
-        >::then(LaneMode::Interleaved, f),
-        (weight.view(), register, kept.view_mut()),
-    );
+            >::then(LaneMode::Interleaved, f),
+            (weight.view(), register, kept.view_mut()),
+        );
+    }
 }

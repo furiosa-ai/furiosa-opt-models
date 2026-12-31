@@ -1,12 +1,11 @@
 use super::panels::Count;
-use super::tiling;
-use super::tiling::{BAND, Routing};
+use super::tiling::{BAND, Routing, Shape};
 use crate::functional::linear::{Groups, Matrix};
 use crate::functional::linear::{Linear, linear};
 use crate::functional::normalization;
 use crate::functional::normalization::Part;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::engine::SLICES;
+use crate::primitives::hardware::engine::{SLICES, TRF};
 use crate::primitives::hardware::ve::{self, Packets, Routed, Sink, Turned};
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
 use crate::tensor::layout;
@@ -34,17 +33,18 @@ struct Config {
 }
 
 impl Config {
-    /// The tiling of `(chunk, block, passes, routing)` for `output` features: the remaining
+    /// The tiling of `(chunk, block, passes, routing)` for `shape`: the remaining
     /// geometry follows from them, and a choice the slice layout cannot hold is refused.
     const fn new(
-        output: usize,
+        shape: Shape,
         (chunk, block, passes, routing): (usize, usize, usize, Routing),
     ) -> Self {
+        let output = shape.output;
         assert!(
             output.is_multiple_of(2 * passes * block),
             "the passes and blocks split the outputs over both clusters"
         );
-        let top = tiling::odd(output / (2 * passes * block));
+        let top = shape.top(block, passes);
         assert!(
             top == 1 || passes == 1,
             "the top digit and the slab index are one digit"
@@ -61,9 +61,14 @@ impl Config {
 }
 
 impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
+    const SHAPE: Shape = Shape {
+        input: In::SIZE,
+        output: Out::SIZE,
+    };
+
     /// The tiling of `(In, Out)` and the geometry it fixes.
     const fn config() -> Config {
-        Config::new(Out::SIZE, tiling::tiling(In::SIZE, Out::SIZE))
+        Config::new(Self::SHAPE, Self::SHAPE.tile())
     }
 }
 
@@ -109,7 +114,13 @@ impl<In: AxisName, Out: AxisName, const CHOICE: Choice> AxisName for Tiled<In, O
             Choice::Top => c.top,
             Choice::Padded => c.padded,
             Choice::Passes => c.passes,
-            Choice::Restored => tiling::restored(c.block),
+            Choice::Restored => {
+                let mut rows = 64;
+                while !c.block.is_multiple_of(rows) {
+                    rows /= 2;
+                }
+                rows
+            }
         }
     };
 }
@@ -166,11 +177,21 @@ pub(crate) struct Batch<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
 impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Batch<In, Out, Rows> {
     const NAME: Ident = Ident::new("Batch");
 
-    const SIZE: usize = tiling::batch(
-        Rows::SIZE,
-        <Chunked<In, Out> as M>::SIZE,
-        layout::Lanes::<Rows>::SIZE,
-    );
+    const SIZE: usize = {
+        let inputs = <Chunked<In, Out> as M>::SIZE;
+        let lanes = layout::Lanes::<Rows>::SIZE;
+        // Each pass fetches the whole weight slab once, so it carries the most rows that fit.
+        if Rows::SIZE <= 32 && Rows::SIZE * inputs * 2 <= TRF {
+            Rows::SIZE
+        } else {
+            let mut batch = 32 / lanes * lanes;
+            while batch > lanes && !(Rows::SIZE.is_multiple_of(batch) && batch * inputs * 2 <= TRF)
+            {
+                batch -= lanes;
+            }
+            batch
+        }
+    };
 }
 
 /// The rows of a band, which one staging writes beside a resident weight slab: the same axis in every
@@ -241,10 +262,15 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, const REACH: Reach> AxisName
     const NAME: Ident = Ident::new("Reached");
     const SIZE: usize = {
         let part = <Chunked<In, Out> as M>::SIZE;
-        match (REACH, transposes::<In, Out, Rows>()) {
+        let packet = <Packet<Rows> as M>::SIZE;
+        // A transposed route needs a part's lanes and whole packets to fill the slices.
+        let transposes =
+            <Parts<In, Out> as M>::SIZE * layout::Lanes::<Rows>::SIZE * part.div_ceil(packet)
+                == SLICES;
+        match (REACH, transposes) {
             (Reach::Inputs, true) => In::SIZE,
             (Reach::Part, true) => part,
-            (Reach::Packets, true) => part.next_multiple_of(<Packet<Rows> as M>::SIZE),
+            (Reach::Packets, true) => part.next_multiple_of(packet),
             (Reach::Inputs | Reach::Part, false) => 16,
             (Reach::Packets, false) => 16 * SLICES,
         }
@@ -663,11 +689,7 @@ impl<Rows: AxisName, In: AxisName> Stored
 impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     const TILED: () = {
         let c = Self::config();
-        assert!(tiling::legal(
-            In::SIZE,
-            Out::SIZE,
-            (c.chunk, c.block, c.passes)
-        ));
+        assert!(Self::SHAPE.legal((c.chunk, c.block, c.passes)));
     };
 }
 
@@ -838,7 +860,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
                 Result = Result<In, Out, Rows, V::Chips>,
             >,
     {
-        let rows = project::<In, Out, Rows, Batch<In, Out, Rows>, _>(device, input);
+        let rows = Staged::<In, Out, Rows, _>::whole::<Batch<In, Out, Rows>, _>(device, input);
         let mut pass = |device: &mut Device,
                         weight: &Resident<In, Out, V::Chips>,
                         result: &mut Result<In, Out, Rows, V::Chips>,
@@ -1214,7 +1236,7 @@ impl<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName> Linear<()>
         for at in 0..<Passes<In, Out> as M>::SIZE {
             let weight = weight.tile::<Contraction<In, Out>>(device, at);
             for band in 0..<Of<Rows> as M>::SIZE {
-                let rows = project::<In, Out, Line, Batch<In, Out, Line>, _>(
+                let rows = Staged::<In, Out, Line, _>::whole::<Batch<In, Out, Line>, _>(
                     device,
                     input.tile::<m![{ Of<Rows> }], 1, m![
                         { Of<Rows> } = 1 # ({ Of<Rows> }),
@@ -1323,41 +1345,36 @@ impl<Rows: AxisName, In: AxisName, Out: AxisName, Chips: M, S: M, E: M, X: M>
     }
 }
 
-fn project<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, V: Source>(
-    device: &mut Device,
-    input: V,
-) -> Staged<In, Out, Rows, V::Chips> {
-    match const { Staged::<In, Out, Rows, V::Chips>::route::<B>() } {
-        Routing::Replicated => {
-            let mut rows = DmTensor::new();
-            input.copy(device, rows.view_mut());
-            Staged::Replicated(rows)
-        }
+impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X> {
+    /// Every row of `input`, as batches of `B` read them.
+    #[inline(always)]
+    fn whole<B: AxisName, V: Source<Chips = X>>(device: &mut Device, input: V) -> Self {
+        match const { Self::route::<B>() } {
+            Routing::Replicated => {
+                let mut rows = DmTensor::new();
+                input.copy(device, rows.view_mut());
+                Self::Replicated(rows)
+            }
 
-        Routing::Transposed => {
-            let mut rows = DmTensor::new();
-            input.copy(device, rows.view_mut());
-            Staged::Transposed(rows)
-        }
+            Routing::Transposed => {
+                let mut rows = DmTensor::new();
+                input.copy(device, rows.view_mut());
+                Self::Transposed(rows)
+            }
 
-        Routing::Ring => {
-            let mut rows = DmTensor::new();
-            input.copy(device, rows.view_mut());
-            Staged::Ring(rows)
-        }
+            Routing::Ring => {
+                let mut rows = DmTensor::new();
+                input.copy(device, rows.view_mut());
+                Self::Ring(rows)
+            }
 
-        Routing::Chunk => {
-            let mut rows = DmTensor::new();
-            input.copy(device, rows.view_mut());
-            Staged::Chunk(rows)
+            Routing::Chunk => {
+                let mut rows = DmTensor::new();
+                input.copy(device, rows.view_mut());
+                Self::Chunk(rows)
+            }
         }
     }
-}
-
-/// Whether a part's lanes and whole packets fill the slices, as a transposed route needs.
-const fn transposes<In: AxisName, Out: AxisName, Rows: AxisName>() -> bool {
-    let (chunk, packet) = (<Chunked<In, Out> as M>::SIZE, <Packet<Rows> as M>::SIZE);
-    <Parts<In, Out> as M>::SIZE * layout::Lanes::<Rows>::SIZE * chunk.div_ceil(packet) == SLICES
 }
 
 #[cfg(test)]

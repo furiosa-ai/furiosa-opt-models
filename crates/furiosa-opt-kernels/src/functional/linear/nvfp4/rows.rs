@@ -10,17 +10,17 @@
 //! - A slice restores each weight tile once and contracts it with every live batch; the parts'
 //!   FP32 sums add before the output scale, once, as for one row.
 
+use super::broadcast;
 use crate::Module;
 use crate::functional::linear::Linear;
 use crate::functional::linear::decode::Coded;
 use crate::functional::linear::decode::Height;
 use crate::functional::linear::kernel::Contraction;
 use crate::functional::linear::owners::{Owned, Ring};
-use crate::functional::linear::tiling;
 use crate::functional::normalization::Spread;
 use crate::functional::quantization::Quantize;
 use crate::functional::quantization::nvfp4::{Group, Quantization};
-use crate::primitives::hardware::engine::VRF;
+use crate::primitives::hardware::engine::{TRF, VRF};
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
 use crate::tensor::layout::Tile;
@@ -43,7 +43,13 @@ pub(crate) struct Chunk<I>(PhantomData<I>);
 
 impl<I: AxisName> AxisName for Chunk<I> {
     const NAME: Ident = Ident::new("Chunk");
-    const SIZE: usize = I::SIZE / tiling::parts(I::SIZE);
+    const SIZE: usize = {
+        let mut parts = 2;
+        while 8 * 2 * (I::SIZE / parts) > TRF {
+            parts *= 2;
+        }
+        I::SIZE / parts
+    };
 }
 
 type Width<I> = Symbol<Chunk<I>>;
@@ -330,33 +336,6 @@ where
         let projected = weight.project(device, live, staged);
         contramap::<Rows<R, O>, { Transport::Tdma }, (), _>(device, &projected)
     }
-}
-
-/// `value` in every slice's vector registers: written in one slice a cluster, then copied by the
-/// switch ring, far cheaper than a DMA into each slice.
-#[inline]
-pub(super) fn broadcast(
-    device: &mut Device,
-    value: &TensorScale,
-) -> VrfTensor<f32, Chip, m![2], m![256], m![1 # 8]> {
-    let in_dm = contramap::<
-        DmTensor<f32, Chip, m![2], m![1 # 256], m![1 # 8]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, value);
-    contramap::<
-        VrfTensor<_, _, _, _, _>,
-        { Transport::Switch(Tu::Sub) },
-        Packets<m![1], m![1 # 8]>,
-        _,
-    >(
-        device,
-        (
-            in_dm.view(),
-            SwitchConfig::CustomBroadcast { ring_size: 256 },
-        ),
-    )
 }
 
 #[cfg(test)]

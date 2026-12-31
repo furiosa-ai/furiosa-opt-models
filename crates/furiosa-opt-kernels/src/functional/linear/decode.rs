@@ -3,7 +3,7 @@
 
 use super::kernel::Tiling;
 use super::sharded::Sharded;
-use super::tiling;
+use crate::primitives::hardware::engine::VRF;
 use crate::primitives::hardware::ve;
 use crate::primitives::order::{Looked, Packets};
 use crate::primitives::{Map, Transport, contramap, map};
@@ -201,7 +201,13 @@ pub(super) struct Height<Rows, Inputs>(PhantomData<fn() -> (Rows, Inputs)>);
 
 impl<Rows: M + 'static, Inputs: M + 'static> AxisName for Height<Rows, Inputs> {
     const NAME: Ident = Ident::new("Height");
-    const SIZE: usize = tiling::height(Rows::SIZE, Inputs::SIZE);
+    const SIZE: usize = {
+        let mut rows = 12;
+        while !Rows::SIZE.is_multiple_of(rows) || rows * Inputs::SIZE / 16 * 4 > VRF {
+            rows -= 1;
+        }
+        rows
+    };
 }
 
 /// A tile of E2M1 codes, `Rows` rows of `Inputs` inputs in each slice of partition `(C, S)`, and

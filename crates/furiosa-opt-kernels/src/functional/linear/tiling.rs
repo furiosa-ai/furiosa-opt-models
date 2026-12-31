@@ -2,7 +2,7 @@
 //! for any other the widest legal one; the contraction derives its geometry from them.
 
 use self::Routing::*;
-use crate::primitives::hardware::engine::{SLICES, TRF, VRF};
+use crate::primitives::hardware::engine::{SLICES, TRF};
 
 /// How a projection's input rows reach the slices that hold its contraction parts, and how the
 /// parts' partial sums meet.
@@ -33,7 +33,7 @@ const LANES: usize = 8;
 const SCALED: usize = 16 * 8;
 
 /// Rows of an HBM envelope one staging is written beside a resident weight slab: with the widest
-/// slab of [`tiling`] its staged copy still fits a slice's data memory.
+/// slab of [`Shape::tile`] its staged copy still fits a slice's data memory.
 pub(crate) const BAND: usize = 64;
 
 /// Data memory a slice gives a row tile's weight slab, in bytes.
@@ -582,7 +582,7 @@ struct RowTile {
     passes: usize,
 }
 
-/// The listed row tiles of served shapes; a shape they lack takes [`derived`]'s.
+/// The listed row tiles of served shapes; a shape they lack takes [`RowConfig::derived`]'s.
 ///
 /// TODO: replace them by a cost-model rule calibrated on measurements; none records these values.
 const ROW_TILES: [RowTile; 22] = [
@@ -764,237 +764,211 @@ const ROW_TILES: [RowTile; 22] = [
     },
 ];
 
+/// The widths of a projection.
+#[derive(Clone, Copy)]
+pub(crate) struct Shape {
+    pub(crate) input: usize,
+    pub(crate) output: usize,
+}
+
+impl Shape {
+    /// The `(chunk, block, passes, routing)` of `(input, output)`: a listed shape's entry, else the
+    /// widest legal replicated tiling of fewest passes, preferring parts of whole E2M1 scale blocks.
+    pub(crate) const fn tile(&self) -> (usize, usize, usize, Routing) {
+        let Self { input, output } = *self;
+
+        let mut at = 0;
+        while at < MEASURED.len() {
+            let entry = &MEASURED[at];
+            if entry.input == input && entry.output == output {
+                return (
+                    input / entry.parts,
+                    output / (2 * entry.passes * entry.blocks),
+                    entry.passes,
+                    entry.routing,
+                );
+            }
+            at += 1;
+        }
+        let mut unit = SCALED;
+        loop {
+            let mut passes = 1;
+            while passes <= output / 8 {
+                if let Some(choice) = self.widest(passes, unit) {
+                    return choice;
+                }
+                passes += 1;
+            }
+            assert!(
+                unit != 1,
+                "no contraction tiling fits these projection widths"
+            );
+            unit = 1;
+        }
+    }
+
+    /// The legal replicated tiling of `passes` slabs, parts a multiple of `unit` inputs, with the most
+    /// active slices, then cheap row staging, then fewest parts; none if no tiling is legal.
+    const fn widest(&self, passes: usize, unit: usize) -> Option<(usize, usize, usize, Routing)> {
+        let Self { input, output } = *self;
+
+        if !output.is_multiple_of(2 * passes) {
+            return None;
+        }
+        let half = output / (2 * passes);
+        let mut best = None;
+        let mut rank = (0, false);
+        let mut parts = 1;
+        while parts <= SLICES {
+            let mut blocks = 1;
+            while parts * blocks <= SLICES {
+                // A slab index shares its digit with the top, so several passes leave it one.
+                let mut top = 1;
+                while top <= if passes == 1 { SLICES - 1 } else { 1 } {
+                    if input.is_multiple_of(parts) && half.is_multiple_of(blocks * top) {
+                        let (chunk, block) = (input / parts, half / (blocks * top));
+                        let active = parts * blocks * top;
+                        // Whether a part's eight-lane fill ping-pongs in half the tensor registers and a
+                        // band of staged rows fits the data memory beside the slab.
+                        let cheap = 2 * LANES * chunk * 2 <= TRF
+                            && 2 * BAND * chunk + 3 * block * chunk <= 16 * PAGE;
+                        if (active > rank.0 || (active == rank.0 && cheap && !rank.1))
+                            && chunk.is_multiple_of(unit)
+                            && self.legal((chunk, block, passes))
+                        {
+                            rank = (active, cheap);
+                            best = Some((chunk, block, passes, Replicated));
+                        }
+                    }
+                    top += 2;
+                }
+                blocks *= 2;
+            }
+            parts *= 2;
+        }
+        best
+    }
+
+    /// Whether `(chunk, block, passes)` partitions the widths into the slice layout and fits a
+    /// slice's tensor registers and data memory.
+    pub(crate) const fn legal(&self, (chunk, block, passes): (usize, usize, usize)) -> bool {
+        let Self { input, output } = *self;
+
+        if chunk == 0
+            || block == 0
+            || !chunk.is_multiple_of(32)
+            || !input.is_multiple_of(chunk)
+            || !block.is_multiple_of(4)
+            || !output.is_multiple_of(2 * passes * block)
+        {
+            return false;
+        }
+        let top = self.top(block, passes);
+        let slices =
+            output / (2 * passes * block * top) * (input / chunk) * top.next_power_of_two();
+        (top == 1 || passes == 1)
+            && SLICES.is_multiple_of(slices)
+            && LANES * chunk * 2 <= TRF
+            && 3 * block * chunk <= RESIDENT
+    }
+
+    /// The odd factor of the blocks of a pass and cluster, which the top output digit carves.
+    pub(crate) const fn top(&self, block: usize, passes: usize) -> usize {
+        let blocks = self.output / (2 * passes * block);
+        blocks >> blocks.trailing_zeros()
+    }
+}
+
+/// How a slice holds a block of rows and the outputs it computes for them.
 #[derive(Clone, Copy)]
 pub(crate) struct RowConfig {
     /// K groups: the slices whose partials one inter-slice reduction sums.
     pub(crate) parts: usize,
     /// Outputs one slice holds after the reduction, for each of its rows.
     pub(crate) kept: usize,
+    pub(crate) passes: usize,
 }
 
-/// The row tile of `(input, output)` at a cluster's rows of `rows`, checked against the register,
-/// slab and slice geometry so a tile that cannot hold fails to compile.
 impl RowConfig {
+    /// The row tile of `(input, output)` at a cluster's rows of `rows`: a listed shape's entry, else
+    /// [`Self::derived`]'s. It is checked against the register, slab and slice geometry, so a tile
+    /// that cannot hold fails to compile.
     pub(crate) const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = row_tile(input, output, half(rows));
-        let tiling = RowConfig { parts, kept };
+        let half = Self::half(rows);
+        let mut at = 0;
+        let tiling = loop {
+            if at == ROW_TILES.len() {
+                break Self::derived(input, output, half);
+            }
+            let entry = &ROW_TILES[at];
+            if entry.input == input && entry.output == output && entry.half == half {
+                break Self {
+                    parts: entry.parts,
+                    kept: entry.kept,
+                    passes: entry.passes,
+                };
+            }
+            at += 1;
+        };
+        let Self {
+            parts,
+            kept,
+            passes,
+        } = tiling;
         let chunk = input / parts;
         let outputs = tiling.outputs(rows);
         assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));
-        assert!(half(rows) * chunk <= REGISTER);
+        assert!(half * chunk <= REGISTER);
         assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= SLAB);
         assert!(256 / parts * outputs * passes == output);
         tiling
     }
 
-    /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
-    /// slice.
-    pub(crate) const fn outputs(self, rows: usize) -> usize {
-        self.parts / (half(rows) / 8) * self.kept
-    }
-}
-
-/// The `(chunk, block, passes, routing)` of `(input, output)`: a listed shape's entry, else the
-/// widest legal replicated tiling of fewest passes, preferring parts of whole E2M1 scale blocks.
-pub(crate) const fn tiling(input: usize, output: usize) -> (usize, usize, usize, Routing) {
-    let mut at = 0;
-    while at < MEASURED.len() {
-        let entry = &MEASURED[at];
-        if entry.input == input && entry.output == output {
-            return (
-                input / entry.parts,
-                output / (2 * entry.passes * entry.blocks),
-                entry.passes,
-                entry.routing,
-            );
-        }
-        at += 1;
-    }
-    let mut unit = SCALED;
-    loop {
+    /// The row tile of the fewest weight passes, then the fewest K groups, whose slab fits
+    /// [`DERIVED_SLAB`]: a K group's rows of a block fill one of the two TRF banks, and each slice's
+    /// outputs are whole groups of eight kept outputs over the K groups the reduction spreads them on.
+    const fn derived(input: usize, output: usize, half: usize) -> Self {
         let mut passes = 1;
-        while passes <= output / 8 {
-            if let Some(choice) = widest(input, output, passes, unit) {
-                return choice;
+        while passes <= output {
+            let mut parts = half / 8;
+            while parts <= SLICES {
+                let chunk = input / parts;
+                let groups = parts / (half / 8);
+                if input.is_multiple_of(parts)
+                    && chunk.is_multiple_of(4)
+                    && half * chunk * BF16 <= TRF / 2
+                    && output.is_multiple_of(SLICES / parts * passes)
+                {
+                    let outputs = output / (SLICES / parts * passes);
+                    if outputs.is_multiple_of(8 * groups) && outputs * chunk * BF16 <= DERIVED_SLAB
+                    {
+                        return Self {
+                            parts,
+                            kept: outputs / groups,
+                            passes,
+                        };
+                    }
+                }
+                parts *= 2;
             }
             passes += 1;
         }
-        assert!(
-            unit != 1,
-            "no contraction tiling fits these projection widths"
-        );
-        unit = 1;
+        panic!("no row tile fits this projection")
     }
-}
 
-/// The legal replicated tiling of `passes` slabs, parts a multiple of `unit` inputs, with the most
-/// active slices, then cheap row staging, then fewest parts; none if no tiling is legal.
-const fn widest(
-    input: usize,
-    output: usize,
-    passes: usize,
-    unit: usize,
-) -> Option<(usize, usize, usize, Routing)> {
-    if !output.is_multiple_of(2 * passes) {
-        return None;
-    }
-    let half = output / (2 * passes);
-    let mut best = None;
-    let mut rank = (0, false);
-    let mut parts = 1;
-    while parts <= SLICES {
-        let mut blocks = 1;
-        while parts * blocks <= SLICES {
-            // A slab index shares its digit with the top, so several passes leave it one.
-            let mut top = 1;
-            while top <= if passes == 1 { SLICES - 1 } else { 1 } {
-                if input.is_multiple_of(parts) && half.is_multiple_of(blocks * top) {
-                    let (chunk, block) = (input / parts, half / (blocks * top));
-                    let active = parts * blocks * top;
-                    let cheap = cheap(chunk, block);
-                    if (active > rank.0 || (active == rank.0 && cheap && !rank.1))
-                        && chunk.is_multiple_of(unit)
-                        && legal(input, output, (chunk, block, passes))
-                    {
-                        rank = (active, cheap);
-                        best = Some((chunk, block, passes, Replicated));
-                    }
-                }
-                top += 2;
-            }
-            blocks *= 2;
+    /// Rows a cluster holds of a row tile's block: 128 when the rows come in blocks of 256, else 64.
+    pub(crate) const fn half(rows: usize) -> usize {
+        if rows.is_multiple_of(256) {
+            128
+        } else {
+            assert!(rows.is_multiple_of(128), "rows come in blocks of 128");
+            64
         }
-        parts *= 2;
     }
-    best
-}
 
-/// Whether a part's eight-lane fill ping-pongs in half the tensor registers and a band of staged
-/// rows fits the data memory beside the slab.
-const fn cheap(chunk: usize, block: usize) -> bool {
-    2 * LANES * chunk * 2 <= TRF && 2 * BAND * chunk + 3 * block * chunk <= 16 * PAGE
-}
-
-/// Whether `(chunk, block, passes)` partitions `input` by `output` into the slice layout and fits a
-/// slice's tensor registers and data memory.
-pub(crate) const fn legal(
-    input: usize,
-    output: usize,
-    (chunk, block, passes): (usize, usize, usize),
-) -> bool {
-    if chunk == 0
-        || block == 0
-        || !chunk.is_multiple_of(32)
-        || !input.is_multiple_of(chunk)
-        || !block.is_multiple_of(4)
-        || !output.is_multiple_of(2 * passes * block)
-    {
-        return false;
+    /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
+    /// slice.
+    pub(crate) const fn outputs(self, rows: usize) -> usize {
+        self.parts / (Self::half(rows) / 8) * self.kept
     }
-    let top = odd(output / (2 * passes * block));
-    let slices = output / (2 * passes * block * top) * (input / chunk) * top.next_power_of_two();
-    (top == 1 || passes == 1)
-        && SLICES.is_multiple_of(slices)
-        && LANES * chunk * 2 <= TRF
-        && 3 * block * chunk <= RESIDENT
-}
-
-/// The odd factor of `value`: the blocks of a pass and cluster the top output digit carves.
-pub(crate) const fn odd(value: usize) -> usize {
-    value >> value.trailing_zeros()
-}
-
-/// Rows of `rows`, each `inputs` BF16 inputs, one contraction pass carries: all while at most 32
-/// fit the tensor registers beside the weight, else the most whole lane groups of `lanes`, at most
-/// 32 rows, that divide them and fit, since each pass fetches the whole weight slab once.
-pub(crate) const fn batch(rows: usize, inputs: usize, lanes: usize) -> usize {
-    if rows <= 32 && rows * inputs * 2 <= TRF {
-        return rows;
-    }
-    let mut batch = 32 / lanes * lanes;
-    while batch > lanes && !(rows.is_multiple_of(batch) && batch * inputs * 2 <= TRF) {
-        batch -= lanes;
-    }
-    batch
-}
-
-/// Output rows of a block of `block` rows one restoration scales: a power of two dividing the
-/// block, at most 64, so their FP32 scales take at most 2 KiB of the VRF.
-pub(crate) const fn restored(block: usize) -> usize {
-    let mut rows = 64;
-    while !block.is_multiple_of(rows) {
-        rows /= 2;
-    }
-    rows
-}
-
-/// Input parts a block-scaled row splits into across slices: the fewest, at least two, whose
-/// eight rows' BF16 parts fill at most a slice's tensor registers.
-pub(crate) const fn parts(input: usize) -> usize {
-    let mut parts = 2;
-    while 8 * 2 * (input / parts) > TRF {
-        parts *= 2;
-    }
-    parts
-}
-
-/// Output rows a slice restores in one pass of a block-scaled projection: the most, up to twelve,
-/// dividing its `owned` rows whose block scales over a `part`-input part fill at most the VRF.
-pub(crate) const fn height(owned: usize, part: usize) -> usize {
-    let mut rows = 12;
-    while !owned.is_multiple_of(rows) || rows * part / 16 * 4 > VRF {
-        rows -= 1;
-    }
-    rows
-}
-
-/// Rows a cluster holds of a row tile's block: 128 when the rows come in blocks of 256, else 64.
-pub(crate) const fn half(rows: usize) -> usize {
-    if rows.is_multiple_of(256) {
-        128
-    } else {
-        assert!(rows.is_multiple_of(128), "rows come in blocks of 128");
-        64
-    }
-}
-
-/// The row tile `(parts, kept, passes)` of `(input, output)` at `half` rows a cluster: a listed
-/// shape's entry, else [`derived`]'s.
-pub(crate) const fn row_tile(input: usize, output: usize, half: usize) -> (usize, usize, usize) {
-    let mut at = 0;
-    while at < ROW_TILES.len() {
-        let entry = &ROW_TILES[at];
-        if entry.input == input && entry.output == output && entry.half == half {
-            return (entry.parts, entry.kept, entry.passes);
-        }
-        at += 1;
-    }
-    derived(input, output, half)
-}
-
-/// The row tile of the fewest weight passes, then the fewest K groups, whose slab fits
-/// [`DERIVED_SLAB`]: a K group's rows of a block fill one of the two TRF banks, and each slice's
-/// outputs are whole groups of eight kept outputs over the K groups the reduction spreads them on.
-const fn derived(input: usize, output: usize, half: usize) -> (usize, usize, usize) {
-    let mut passes = 1;
-    while passes <= output {
-        let mut parts = half / 8;
-        while parts <= SLICES {
-            let chunk = input / parts;
-            let groups = parts / (half / 8);
-            if input.is_multiple_of(parts)
-                && chunk.is_multiple_of(4)
-                && half * chunk * BF16 <= TRF / 2
-                && output.is_multiple_of(SLICES / parts * passes)
-            {
-                let outputs = output / (SLICES / parts * passes);
-                if outputs.is_multiple_of(8 * groups) && outputs * chunk * BF16 <= DERIVED_SLAB {
-                    return (parts, outputs / groups, passes);
-                }
-            }
-            parts *= 2;
-        }
-        passes += 1;
-    }
-    panic!("no row tile fits this projection")
 }

@@ -41,59 +41,64 @@ impl<R: AxisName, K: AxisName> AxisName for Selections<R, K> {
     const SIZE: usize = R::SIZE * K::SIZE;
 }
 
-/// Each selection's expert among `weights`, clamped into them for another chip's expert, and
-/// its mask: all ones for an expert of `weights`, zero for the others.
-fn locate<R: AxisName, K: AxisName, const N: usize, C: M>(
-    device: &mut Device,
-    indices: &Indices<R, K, C>,
-    first: &HbmTensor<i32, C, m![1 # 8]>,
-) -> (Slots<i32, R, K, C>, Slots<i32, R, K, C>) {
-    use BitReq::{Ignore, Zero};
-    type Each<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 2]>;
-    /// One value a packet, so no count of rows or selections has to fill one.
-    type Packets<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 8]>;
-    let first =
-        contramap::<DmTensor<i32, C, Cluster, m![1 # 256], m![1 # 8]>, { Transport::Tdma }, (), _>(
-            device, first,
-        );
-    let first =
-        contramap::<VrfTensor<i32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+impl<R: AxisName, K: AxisName> Selections<R, K> {
+    /// Each selection's expert among `weights`, clamped into them for another chip's expert, and
+    /// its mask: all ones for an expert of `weights`, zero for the others.
+    #[inline(always)]
+    fn locate<const N: usize, C: M>(
+        device: &mut Device,
+        indices: &Indices<R, K, C>,
+        first: &HbmTensor<i32, C, m![1 # 8]>,
+    ) -> (Slots<i32, R, K, C>, Slots<i32, R, K, C>) {
+        use BitReq::{Ignore, Zero};
+        type Each<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 2]>;
+        /// One value a packet, so no count of rows or selections has to fill one.
+        type Packets<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 8]>;
+        let first = contramap::<
+            DmTensor<i32, C, Cluster, m![1 # 256], m![1 # 8]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, first);
+        let first =
+            contramap::<VrfTensor<i32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                first.view(),
+            );
+        let indices = contramap::<Each<i32, R, K, C>, { Transport::Tdma }, (), _>(device, indices);
+        let local = zip_with(
             device,
-            first.view(),
+            ZipWith::<Packets<i32, R, K, C>>::words(|x, first| x.sub(first)),
+            (indices.view(), &first),
         );
-    let indices = contramap::<Each<i32, R, K, C>, { Transport::Tdma }, (), _>(device, indices);
-    let local = zip_with(
-        device,
-        ZipWith::<Packets<i32, R, K, C>>::words(|x, first| x.sub(first)),
-        (indices.view(), &first),
-    );
-    let index = map(
-        device,
-        Map::<Packets<i32, R, K, C>>::words(|x| x.max(0).min(N as i32 - 1)),
-        local.view(),
-    );
-    let mask = map(
-        device,
-        Map::<Packets<i32, R, K, C>>::tagged(
-            [
-                Cmp::Less(0),
-                Cmp::Greater(N as i32 - 1),
-                Cmp::False,
-                Cmp::False,
-            ],
-            |x| {
-                x.and(0).or(Branched::imm(
-                    TagGuard::matches([Zero, Zero, Ignore, Ignore]),
-                    -1,
-                ))
-            },
-        ),
-        local.view(),
-    );
-    (
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &index),
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &mask),
-    )
+        let index = map(
+            device,
+            Map::<Packets<i32, R, K, C>>::words(|x| x.max(0).min(N as i32 - 1)),
+            local.view(),
+        );
+        let mask = map(
+            device,
+            Map::<Packets<i32, R, K, C>>::tagged(
+                [
+                    Cmp::Less(0),
+                    Cmp::Greater(N as i32 - 1),
+                    Cmp::False,
+                    Cmp::False,
+                ],
+                |x| {
+                    x.and(0).or(Branched::imm(
+                        TagGuard::matches([Zero, Zero, Ignore, Ignore]),
+                        -1,
+                    ))
+                },
+            ),
+            local.view(),
+        );
+        (
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &index),
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &mask),
+        )
+    }
 }
 
 /// `output[r][k] = weights[indices[r][k] - first] @ row(r, k)`; -0 for an index outside
@@ -121,7 +126,7 @@ impl<
         let (indices, row, weights, first) = self;
         type Cs<W> = Symbol<Chunk<W>>;
         const { assert!(N > 0 && K::SIZE > 0) };
-        let (index, mask) = locate::<_, _, N, _>(device, indices, first);
+        let (index, mask) = Selections::locate::<N, _>(device, indices, first);
         let mut output = Rows::<R, K, Out, C>::new();
         let mut band: HbmTensor<bf16, C, m![Band, I]> = HbmTensor::new();
         for r in 0..R::SIZE {

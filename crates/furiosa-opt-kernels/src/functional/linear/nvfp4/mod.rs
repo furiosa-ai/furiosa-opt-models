@@ -176,6 +176,32 @@ where
     }
 }
 
+/// `value` in every slice's vector registers: written in one slice a cluster, then copied by the
+/// switch ring, far cheaper than a DMA into each slice.
+fn broadcast(
+    device: &mut Device,
+    value: &TensorScale,
+) -> VrfTensor<f32, Chip, m![2], m![256], m![1 # 8]> {
+    let in_dm = contramap::<
+        DmTensor<f32, Chip, m![2], m![1 # 256], m![1 # 8]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, value);
+    contramap::<
+        VrfTensor<_, _, _, _, _>,
+        { Transport::Switch(Tu::Sub) },
+        Packets<m![1], m![1 # 8]>,
+        _,
+    >(
+        device,
+        (
+            in_dm.view(),
+            SwitchConfig::CustomBroadcast { ring_size: 256 },
+        ),
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

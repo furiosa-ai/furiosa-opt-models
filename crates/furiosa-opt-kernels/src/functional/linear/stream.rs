@@ -53,7 +53,16 @@ impl<Hidden: AxisName, V: AxisName> AxisName for Pass<Hidden, V> {
     const SIZE: usize = {
         let fit = WEIGHTS / (2 * 2 * <Chunk<Hidden> as M>::SIZE);
         let most = if fit < ROWS { fit } else { ROWS };
-        pass(<Block<Hidden, V> as M>::SIZE, most, STEP)
+        let block = <Block<Hidden, V> as M>::SIZE;
+        let mut rows = most - most % STEP;
+        while rows > 0 && !block.is_multiple_of(rows) {
+            rows -= STEP;
+        }
+        assert!(
+            rows > 0,
+            "no pass of whole steps splits the vocabulary block"
+        );
+        rows
     };
 }
 
@@ -66,10 +75,24 @@ pub(crate) struct Contraction<Hidden>(PhantomData<Hidden>);
 impl<Hidden: AxisName> AxisName for Contraction<Hidden> {
     const NAME: Ident = Ident::new("Contraction");
 
-    const SIZE: usize = chunk(
-        Hidden::SIZE,
-        <normalization::Chunk<Hidden> as AxisName>::SIZE,
-    );
+    const SIZE: usize = {
+        let feature = <normalization::Chunk<Hidden> as AxisName>::SIZE;
+        let mut chunk = match 2 * ROWS * (Hidden::SIZE / 16) * 2 <= WEIGHTS {
+            true => Hidden::SIZE / 16,
+            false => Hidden::SIZE / 32,
+        };
+        loop {
+            // Slices share bursts evenly, or two bursts at least are a slice's own: of any other
+            // share, memory reads the rest of a burst for no slice.
+            let bytes = chunk * size_of::<bf16>();
+            let whole =
+                bytes.is_multiple_of(BURST) || BURST.is_multiple_of(bytes) || bytes > 2 * BURST;
+            if chunk.is_multiple_of(feature) && whole {
+                break chunk;
+            }
+            chunk *= 2;
+        }
+    };
 }
 
 type Chunk<Hidden> = Symbol<Contraction<Hidden>>;
@@ -187,9 +210,9 @@ where
     fn execute(self, device: &mut Device) {
         let (input, candidates, weight, bias) = self;
         let bias = bias.borrow();
-        let lanes = stage::<Hidden, V, Rows, Groups<Rows>, _, _>(device, input.view());
-        stream(device, weight.borrow(), |device, weight, pass| {
-            let bias = offsets(device, bias, pass);
+        let lanes = Pass::<Hidden, V>::lanes::<Rows, Groups<Rows>, _, _>(device, input.view());
+        Pass::<Hidden, V>::each(device, weight.borrow(), |device, weight, pass| {
+            let bias = Pass::<Hidden, V>::offsets(device, bias, pass);
             let logits: Logits<Hidden, V, Rows, Chips> =
                 kernel::Contraction::<Hidden, V>::contract_then::<
                     m![{ Layout<Rows>::Lanes } # 8],
@@ -249,18 +272,19 @@ where
     fn execute(self, device: &mut Device) {
         let (input, scores, weight, bias) = self;
         let bias = bias.borrow();
-        stream(device, weight.borrow(), |device, weight, pass| {
+        Pass::<Hidden, V>::each(device, weight.borrow(), |device, weight, pass| {
             for tile in 0..<m![Rows / ({ RowTile<Rows> })] as M>::SIZE {
                 let input = input.view().tile::<m![Rows / ({ RowTile<Rows> })], 1, m![
                     Rows / ({ RowTile<Rows> }) = 1 # (Rows / ({ RowTile<Rows> })),
                     Rows % ({ RowTile<Rows> }),
                     Hidden % ({ Feature<Hidden> })
                 ]>(tile);
-                let lanes = stage::<Hidden, V, Rows, m![Rows % ({ RowTile<Rows> }) / 8], _, _>(
-                    &mut *device,
-                    input,
-                );
-                let bias = offsets(&mut *device, bias, pass);
+                let lanes =
+                    Pass::<Hidden, V>::lanes::<Rows, m![Rows % ({ RowTile<Rows> }) / 8], _, _>(
+                        &mut *device,
+                        input,
+                    );
+                let bias = Pass::<Hidden, V>::offsets(&mut *device, bias, pass);
                 let logits: DmTensor<
                     f32,
                     Chips,
@@ -331,6 +355,16 @@ where
 }
 
 impl<Hidden: AxisName, V: AxisName> Pass<Hidden, V> {
+    /// The passes unrolled together: the most, at most [`RUN`], that split them evenly.
+    const TOGETHER: usize = {
+        let passes = <Passes<Hidden, V> as M>::SIZE;
+        let mut run = if passes < RUN { passes } else { RUN };
+        while !passes.is_multiple_of(run) {
+            run -= 1;
+        }
+        run
+    };
+
     /// Writes a per-vocabulary vector in DM as columns.
     #[inline(always)]
     pub(crate) fn land<D: MaterializableScalar, Chips: M + 'static>(
@@ -339,222 +373,180 @@ impl<Hidden: AxisName, V: AxisName> Pass<Hidden, V> {
     ) -> Columns<Hidden, V, D, Chips> {
         contramap::<Columns<Hidden, V, D, Chips>, { Transport::Tdma }, (), _>(device, vector.view())
     }
-}
 
-/// Runs `pass` on each pass's written weights, pass `p + 1`'s weights issued before pass `p` runs.
-pub(crate) fn stream<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, Chips, m![V, Hidden]>,
-    mut pass: impl FnMut(&mut Device, &Weights<Chips, Hidden, V>, usize),
-) {
-    let mut run = |device: &mut Device, start: usize| {
-        let mut current = contramap::<Weights<Chips, Hidden, V>, { Transport::Tdma }, (), _>(
-            device,
-            weight
-                .view()
-                .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
-                    V / ({ Block<Hidden, V> }),
-                    V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
-                ]>(start),
-        );
-        #[unroll]
-        for step in 0..const { together(<Passes<Hidden, V> as M>::SIZE) } {
-            let mut next: Weights<Chips, Hidden, V> = DmTensor::new();
-            if step + 1 < const { together(<Passes<Hidden, V> as M>::SIZE) } {
-                contramap::<_, { Transport::Tdma }, (), _>(device, (weight
+    /// Runs `pass` on each pass's written weights, pass `p + 1`'s weights issued before pass `p` runs.
+    #[inline(always)]
+    pub(crate) fn each<Chips: M + 'static>(
+        device: &mut Device,
+        weight: &HbmTensor<bf16, Chips, m![V, Hidden]>,
+        mut pass: impl FnMut(&mut Device, &Weights<Chips, Hidden, V>, usize),
+    ) {
+        let mut run = |device: &mut Device, start: usize| {
+            let mut current = contramap::<Weights<Chips, Hidden, V>, { Transport::Tdma }, (), _>(
+                device,
+                weight
+                    .view()
+                    .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
+                        V / ({ Block<Hidden, V> }),
+                        V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
+                    ]>(start),
+            );
+            #[unroll]
+            for step in 0..const { Self::TOGETHER } {
+                let mut next: Weights<Chips, Hidden, V> = DmTensor::new();
+                if step + 1 < const { Self::TOGETHER } {
+                    contramap::<_, { Transport::Tdma }, (), _>(device, (weight
                     .view()
                     .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
                         V / ({ Block<Hidden, V> }),
                         V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
                     ]>(start + step + 1), next.view_mut()));
+                }
+                pass(&mut *device, &current, start + step);
+                current = next;
             }
-            pass(&mut *device, &current, start + step);
-            current = next;
-        }
-    };
-    if const { <Passes<Hidden, V> as M>::SIZE <= RUN } {
-        run(device, 0);
-    } else {
-        for at in
-            0..const { <Passes<Hidden, V> as M>::SIZE / together(<Passes<Hidden, V> as M>::SIZE) }
-        {
-            run(
-                &mut *device,
-                at * const { together(<Passes<Hidden, V> as M>::SIZE) },
-            );
+        };
+        if const { <Passes<Hidden, V> as M>::SIZE <= RUN } {
+            run(device, 0);
+        } else {
+            for at in 0..const { <Passes<Hidden, V> as M>::SIZE / Self::TOGETHER } {
+                run(&mut *device, at * const { Self::TOGETHER });
+            }
         }
     }
-}
 
-/// The bias of pass `at`'s outputs.
-fn offsets<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
-    device: &mut Device,
-    bias: &Columns<Hidden, V, f32, Chips>,
-    at: usize,
-) -> VrfTensor<f32, Chips, Cluster<V>, Reduced<Hidden, V>, m![V % ({ PassRows<Hidden, V> })]> {
-    contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(device, bias.view()
+    /// The bias of pass `at`'s outputs.
+    #[inline(always)]
+    fn offsets<Chips: M + 'static>(
+        device: &mut Device,
+        bias: &Columns<Hidden, V, f32, Chips>,
+        at: usize,
+    ) -> VrfTensor<f32, Chips, Cluster<V>, Reduced<Hidden, V>, m![V % ({ PassRows<Hidden, V> })]>
+    {
+        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(device, bias.view()
                 .tile::<
                     m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })],
                     1,
                     Column<Hidden, V>,
                 >(at))
-}
+    }
 
-/// `Count` lane groups of the input rows as the tensor-register lanes of every slice, each slice
-/// the rows' features in its chunk.
-fn stage<
-    'i,
-    Hidden: AxisName,
-    V: AxisName,
-    Rows: AxisName,
-    Count: M,
-    Element: M,
-    Chips: M + 'static,
->(
-    device: &mut Device,
-    input: DmTensorView<'i, bf16, Chips, normalization::Cluster, FeatureSlices<Hidden>, Element>,
-) -> Lanes<Chips, Hidden, V, Rows, Count> {
-    type C<Hidden> = Chunk<Hidden>;
-    type Slices<Hidden, V> = Slice<Hidden, V>;
-    if const { Hidden::SIZE == 16 * 256 } {
-        // Every slice holds sixteen features in both clusters, preserving the source addresses.
-        let input: DmTensorView<_, _, Cluster<V>, m![Hidden / 16 # 256], Element> =
-            view::relabel(input);
-        contramap::<
-            TrfTensor<_, _, _, _, _, _>,
-            { Transport::Switch(Tu::Sub) },
-            Packets<
-                m![
-                    { Layout<Rows>::Lanes },
-                    { Count },
-                    Hidden % ({ C<Hidden> }) / 16
-                ],
-                m![Hidden % 16],
-                m![Hidden % 16],
-                m![{ Layout<Rows>::Lanes }, { Count }],
-                m![Hidden % 16],
-            >,
-            _,
-        >(
-            device,
-            (
-                input,
-                SwitchConfig::TransposedBroadcast1 {
-                    slice1: Hidden::SIZE / <C<Hidden> as M>::SIZE,
-                    slice0: <C<Hidden> as M>::SIZE / 16,
-                },
-            ),
-        )
-    } else if const { Hidden::SIZE > 16 * 256 } {
-        // A slice holds several switch packets, delivered with other slices' parts innermost, so
-        // the parts are written in DM before their lanes fill in feature order.
-        // SAFETY: both clusters hold every row, so only the cluster axis is renamed.
-        let input = unsafe { input.reshape::<Chips, Cluster<V>, FeatureSlices<Hidden>, Element>() };
-        let mut staged: DmTensor<
+    /// `Count` lane groups of the input rows as the tensor-register lanes of every slice, each slice
+    /// the rows' features in its chunk.
+    #[inline(always)]
+    fn lanes<'i, Rows: AxisName, Count: M, Element: M, Chips: M + 'static>(
+        device: &mut Device,
+        input: DmTensorView<
+            'i,
             bf16,
             Chips,
-            Cluster<V>,
-            Slices<Hidden, V>,
-            m![{ Count }, { Layout<Rows>::Lanes }, Hidden % ({ C<Hidden> })],
-        > = DmTensor::new();
-        contramap::<
-            DmTensor<_, _, _, Slices<Hidden, V>, m![1]>,
-            { Transport::Switch(Tu::Sub) },
-            Packets<
-                m![
-                    { Layout<Rows>::Lanes },
-                    { Count },
-                    Hidden % ({ Feature<Hidden> }) / 16,
-                    Hidden % ({ C<Hidden> }) / ({ Feature<Hidden> })
-                ],
-                m![Hidden % 16],
-                m![Hidden % 16],
-                m![
-                    { Layout<Rows>::Lanes },
-                    { Count },
-                    Hidden % ({ Feature<Hidden> }) / 16
-                ],
-                m![Hidden % 16],
-            >,
-            _,
-        >(
-            &mut *device,
-            (
-                input,
-                SwitchConfig::CustomBroadcast { ring_size: 256 },
-                staged.view_mut(),
-            ),
-        );
-        contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            staged.view(),
-        )
-    } else {
-        // Both physical clusters already hold every row; only the logical cluster axis changes.
-        // SAFETY: both clusters hold every row, so only the cluster axis is renamed.
-        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
-        contramap::<
-            TrfTensor<_, _, _, _, _, _>,
-            { Transport::Switch(Tu::Sub) },
-            Packets<
-                m![
-                    { Layout<Rows>::Lanes },
-                    { Count },
-                    Hidden % ({ C<Hidden> }) / 16
-                ],
-                m![Hidden % 16],
-                m![Hidden % 16],
-                m![{ Layout<Rows>::Lanes }, { Count }],
-                m![Hidden % 16],
-            >,
-            _,
-        >(
-            device,
-            (input, SwitchConfig::CustomBroadcast { ring_size: 256 }),
-        )
+            normalization::Cluster,
+            FeatureSlices<Hidden>,
+            Element,
+        >,
+    ) -> Lanes<Chips, Hidden, V, Rows, Count> {
+        type C<Hidden> = Chunk<Hidden>;
+        type Slices<Hidden, V> = Slice<Hidden, V>;
+        if const { Hidden::SIZE == 16 * 256 } {
+            // Every slice holds sixteen features in both clusters, preserving the source addresses.
+            let input: DmTensorView<_, _, Cluster<V>, m![Hidden / 16 # 256], Element> =
+                view::relabel(input);
+            contramap::<
+                TrfTensor<_, _, _, _, _, _>,
+                { Transport::Switch(Tu::Sub) },
+                Packets<
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { Count },
+                        Hidden % ({ C<Hidden> }) / 16
+                    ],
+                    m![Hidden % 16],
+                    m![Hidden % 16],
+                    m![{ Layout<Rows>::Lanes }, { Count }],
+                    m![Hidden % 16],
+                >,
+                _,
+            >(
+                device,
+                (
+                    input,
+                    SwitchConfig::TransposedBroadcast1 {
+                        slice1: Hidden::SIZE / <C<Hidden> as M>::SIZE,
+                        slice0: <C<Hidden> as M>::SIZE / 16,
+                    },
+                ),
+            )
+        } else if const { Hidden::SIZE > 16 * 256 } {
+            // A slice holds several switch packets, delivered with other slices' parts innermost, so
+            // the parts are written in DM before their lanes fill in feature order.
+            // SAFETY: both clusters hold every row, so only the cluster axis is renamed.
+            let input =
+                unsafe { input.reshape::<Chips, Cluster<V>, FeatureSlices<Hidden>, Element>() };
+            let mut staged: DmTensor<
+                bf16,
+                Chips,
+                Cluster<V>,
+                Slices<Hidden, V>,
+                m![{ Count }, { Layout<Rows>::Lanes }, Hidden % ({ C<Hidden> })],
+            > = DmTensor::new();
+            contramap::<
+                DmTensor<_, _, _, Slices<Hidden, V>, m![1]>,
+                { Transport::Switch(Tu::Sub) },
+                Packets<
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { Count },
+                        Hidden % ({ Feature<Hidden> }) / 16,
+                        Hidden % ({ C<Hidden> }) / ({ Feature<Hidden> })
+                    ],
+                    m![Hidden % 16],
+                    m![Hidden % 16],
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { Count },
+                        Hidden % ({ Feature<Hidden> }) / 16
+                    ],
+                    m![Hidden % 16],
+                >,
+                _,
+            >(
+                &mut *device,
+                (
+                    input,
+                    SwitchConfig::CustomBroadcast { ring_size: 256 },
+                    staged.view_mut(),
+                ),
+            );
+            contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                staged.view(),
+            )
+        } else {
+            // Both physical clusters already hold every row; only the logical cluster axis changes.
+            // SAFETY: both clusters hold every row, so only the cluster axis is renamed.
+            let input =
+                unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
+            contramap::<
+                TrfTensor<_, _, _, _, _, _>,
+                { Transport::Switch(Tu::Sub) },
+                Packets<
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { Count },
+                        Hidden % ({ C<Hidden> }) / 16
+                    ],
+                    m![Hidden % 16],
+                    m![Hidden % 16],
+                    m![{ Layout<Rows>::Lanes }, { Count }],
+                    m![Hidden % 16],
+                >,
+                _,
+            >(
+                device,
+                (input, SwitchConfig::CustomBroadcast { ring_size: 256 }),
+            )
+        }
     }
-}
-
-/// Whether slices share bursts evenly at `bytes` each, or two bursts at least are a slice's own: of any
-/// other share, memory reads the rest of a burst for no slice.
-const fn bursts(bytes: usize) -> bool {
-    bytes.is_multiple_of(BURST) || BURST.is_multiple_of(bytes) || bytes > 2 * BURST
-}
-
-/// Hidden features each slice contracts: whole runs of the `feature` ones a slice of the input
-/// rows holds, in shares of a weight row that take [`bursts`].
-const fn chunk(hidden: usize, feature: usize) -> usize {
-    let mut chunk = match 2 * ROWS * (hidden / 16) * 2 <= WEIGHTS {
-        true => hidden / 16,
-        false => hidden / 32,
-    };
-    while !chunk.is_multiple_of(feature) || !bursts(chunk * size_of::<bf16>()) {
-        chunk *= 2;
-    }
-    chunk
-}
-
-/// The passes unrolled together of `passes`: the most, at most [`RUN`], that split them evenly.
-const fn together(passes: usize) -> usize {
-    let mut run = if passes < RUN { passes } else { RUN };
-    while !passes.is_multiple_of(run) {
-        run -= 1;
-    }
-    run
-}
-
-/// The rows a pass holds: the most rows, at most `most` and a multiple of `step`, that split a
-/// slice's `block` of vocabulary rows into whole passes.
-const fn pass(block: usize, most: usize, step: usize) -> usize {
-    let mut rows = most - most % step;
-    while rows > 0 && !block.is_multiple_of(rows) {
-        rows -= step;
-    }
-    assert!(
-        rows > 0,
-        "no pass of whole steps splits the vocabulary block"
-    );
-    rows
 }
 
 #[cfg(test)]

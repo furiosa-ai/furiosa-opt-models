@@ -16,7 +16,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::rows::broadcast;
+use super::broadcast;
 use crate::functional::linear::Linear;
 use crate::functional::linear::kernel::Contraction;
 use crate::functional::linear::owners::{self, Copies, Halves};
@@ -39,7 +39,22 @@ pub(crate) struct Part<I>(PhantomData<I>);
 
 impl<I: AxisName> AxisName for Part<I> {
     const NAME: Ident = Ident::new("Part");
-    const SIZE: usize = part(I::SIZE);
+    const SIZE: usize = {
+        // Of the parts whose 32 rows fit one bank of the tensor registers, the widest that leaves
+        // the fewest slices empty.
+        let (mut best, mut fill, mut part) = (0, 0, PANEL);
+        while 32 * part * 2 <= TRF / 2 {
+            if I::SIZE.is_multiple_of(part) && I::SIZE / part <= SLICES {
+                let used = SLICES * (I::SIZE / part) / (I::SIZE / part).next_power_of_two();
+                if used >= fill {
+                    (best, fill) = (part, used);
+                }
+            }
+            part += PANEL;
+        }
+        assert!(best != 0, "a row is whole panels of 128 inputs");
+        best
+    };
 }
 
 /// The output rows of a tile: the most dividing the owner's, whole packets of four, whose block
@@ -519,21 +534,4 @@ impl<I: AxisName, O: AxisName, R: AxisName, const Q: quantization::Quantization>
         let projected = weight.project(&mut *device, live, landed, &staged);
         Height::<I, O>::store(device, live, &projected)
     }
-}
-
-/// Inputs of a row that one slice holds: of the parts whose 32 rows fit one bank of the tensor
-/// registers, the widest that leaves the fewest slices empty.
-const fn part(inputs: usize) -> usize {
-    let (mut best, mut fill, mut part) = (0, 0, PANEL);
-    while 32 * part * 2 <= TRF / 2 {
-        if inputs.is_multiple_of(part) && inputs / part <= SLICES {
-            let used = SLICES * (inputs / part) / (inputs / part).next_power_of_two();
-            if used >= fill {
-                (best, fill) = (part, used);
-            }
-        }
-        part += PANEL;
-    }
-    assert!(best != 0, "a row is whole panels of 128 inputs");
-    best
 }

@@ -237,7 +237,12 @@ where
     fn execute(self, device: &mut Device) -> FeaturePanels<O, H, R, T, C> {
         let (input, work, weight) = self;
         let mut output = FeaturePanels::<O, H, R, T, C>::new();
-        project(device, weight, input, work, &mut HeadOutput(&mut output));
+        Projection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
+            device,
+            input,
+            work.with(()),
+            &mut HeadOutput(&mut output),
+        );
         output
     }
 }
@@ -249,36 +254,12 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M, X: Load<I, O, T, 
     fn execute(self, device: &mut Device) -> PromptRows<R, O, C> {
         let (input, work, weight) = self;
         let mut output = PromptRows::<R, O, C>::new();
-        project(
+        Projection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
             device,
-            weight,
             input,
-            work,
+            work.with(()),
             &mut Output(&mut output, core::marker::PhantomData::<T>),
         );
         output
     }
-}
-
-fn project<I, O, R, T, C, X, Y>(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, C, m![O, I]>,
-    input: &X,
-    work: &Live<(), R, T>,
-    output: &mut Y,
-) where
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M,
-    X: Load<I, O, T, C, Envelope = R>,
-    Y: Store<bf16, I, O, T, C, Envelope = R>,
-{
-    Projection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
-        device,
-        input,
-        work.with(()),
-        output,
-    );
 }

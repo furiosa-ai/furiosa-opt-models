@@ -360,7 +360,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static> Argmax
             >::on(|maximum| maximum.narrow(), |maximum| maximum.widen()),
             candidates.maximum.view(),
         );
-        let rank = tied_rank::<V, Index<Hidden, V>, stream::Reduced<Hidden, V>, Rows, _>(
+        let rank = BatchSize::<Rows, Index<Hidden, V>>::rank::<V, stream::Reduced<Hidden, V>, _>(
             context,
             (&candidates.rank, &candidates.maximum, &local),
         );
@@ -398,7 +398,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static> Argmax
             Map::<Global<Chips, f32, V, Rows>, OfRows<Rows>>::on(|x| x.max(&other)),
             maximum.view(),
         );
-        let rank = tied_rank::<V, Blocks<Hidden, V>, m![1 # 256], Rows, _>(
+        let rank = BatchSize::<Rows, Blocks<Hidden, V>>::rank::<V, m![1 # 256], _>(
             context,
             (&ranks, &maxima, &maximum),
         );
@@ -429,98 +429,98 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static> Argmax
             }),
             rank.view(),
         );
-        chosen::<V, Rows, _>(context, token)
-    }
-}
-
-/// Each row's token as the head returns it: one row moves into its padded slot, more rows already
-/// sit in the cells the head returns.
-fn chosen<V: AxisName, Rows: AxisName, Chips: M + 'static>(
-    context: &mut Device,
-    token: Global<Chips, i32, V, Rows>,
-) -> Selected<Rows, Chips> {
-    if const { Rows::SIZE == 1 } {
-        // SAFETY: both clusters hold the same tokens after the symmetric swap.
-        let token: DmTensor<
-            i32,
-            Chips,
-            m![1 # 2],
-            m![1 # 256],
-            m![{ Groups<Rows> }, { Lanes<Rows> }],
-        > = unsafe { token.reshape() };
-        let mut output = Selected::<Rows, Chips>::new();
-        contramap::<_, { Transport::Tdma }, (), _>(context, (token.view(), output.view_mut()));
-        output
-    } else {
-        // SAFETY: both clusters hold the same tokens after the symmetric swap.
-        unsafe { token.reshape() }
-    }
-}
-
-/// Each row's largest rank among its `Count` summaries that tie its maximum, in every slice of
-/// `Slices`.
-fn tied_rank<V: AxisName, Count: M + 'static, Slices: M, Rows: AxisName, Chips: M + 'static>(
-    context: &mut Device,
-    (ranks, maxima, maximum): Tied<'_, Chips, V, Count, Slices, Rows>,
-) -> Summary<Chips, i32, V, Slices, Rows> {
-    let maximum = contramap::<
-        VrfTensor<f32, Chips, stream::Cluster<V>, Slices, m![{ Groups<Rows> }, { Lanes<Rows> }]>,
-        { Transport::Direct(Tu::Sub) },
-        OfRows<Rows>,
-        _,
-    >(&mut *context, maximum.view());
-    let shifted = map(
-        &mut *context,
-        Map::<
-            Summaries<Chips, f32, V, Count, Slices, Rows>,
-            Packets<m![{ Count }, { Groups<Rows> }], Lanes<Rows>>,
-        >::on(|x| x.narrow().sub(&maximum).widen()),
-        maxima.view(),
-    );
-    type Tile<Count, Rows> =
-        m![{ Count }, 1 # ({ Batches<Rows, Count> }), { Batch<Rows, Count> }, { Lanes<Rows> }];
-    type Place<Count, Rows> =
-        m![1 #{!} ({ Batches<Rows, Count> }), { Batch<Rows, Count> }, { Lanes<Rows> }];
-    let mut rank: Summary<Chips, i32, V, Slices, Rows> = DmTensor::new();
-    #[unroll]
-    for batch in 0..<Batches<Rows, Count> as M>::SIZE {
-        let ranks = contramap::<
-            VrfTensor<
+        if const { Rows::SIZE == 1 } {
+            // SAFETY: both clusters hold the same tokens after the symmetric swap.
+            let token: DmTensor<
                 i32,
+                Chips,
+                m![1 # 2],
+                m![1 # 256],
+                m![{ Groups<Rows> }, { Lanes<Rows> }],
+            > = unsafe { token.reshape() };
+            let mut output = Selected::<Rows, Chips>::new();
+            contramap::<_, { Transport::Tdma }, (), _>(context, (token.view(), output.view_mut()));
+            output
+        } else {
+            // SAFETY: both clusters hold the same tokens after the symmetric swap.
+            unsafe { token.reshape() }
+        }
+    }
+}
+
+impl<Count: M + 'static, Rows: AxisName> BatchSize<Rows, Count> {
+    /// Each row's largest rank among its `Count` summaries that tie its maximum, in every slice of
+    /// `Slices`.
+    #[inline(always)]
+    fn rank<V: AxisName, Slices: M, Chips: M + 'static>(
+        context: &mut Device,
+        (ranks, maxima, maximum): Tied<'_, Chips, V, Count, Slices, Rows>,
+    ) -> Summary<Chips, i32, V, Slices, Rows> {
+        let maximum = contramap::<
+            VrfTensor<
+                f32,
                 Chips,
                 stream::Cluster<V>,
                 Slices,
-                m![{ Batch<Rows, Count> }, { Count }, { Lanes<Rows> }],
+                m![{ Groups<Rows> }, { Lanes<Rows> }],
             >,
             { Transport::Direct(Tu::Sub) },
-            Packets<m![{ Batch<Rows, Count> }, { Count }], Lanes<Rows>>,
+            OfRows<Rows>,
             _,
-        >(
+        >(&mut *context, maximum.view());
+        let shifted = map(
             &mut *context,
-            ranks
-                .view()
-                .tile::<Batches<Rows, Count>, 1, Tile<Count, Rows>>(batch),
+            Map::<
+                Summaries<Chips, f32, V, Count, Slices, Rows>,
+                Packets<m![{ Count }, { Groups<Rows> }], Lanes<Rows>>,
+            >::on(|x| x.narrow().sub(&maximum).widen()),
+            maxima.view(),
         );
-        reduce(
-            &mut *context,
-            Reduce::<
-                { ReduceOp::Max },
-                DmTensor<i32, Chips, stream::Cluster<V>, Slices, Place<Count, Rows>>,
-                OverSummaries<V, Count, Batch<Rows, Count>, Rows>,
-            >::on(
-                |difference| difference.bits().add_sat(&ranks).narrow(),
-                |rank| rank.widen(),
-            ),
-            (
-                shifted
+        type Tile<Count, Rows> =
+            m![{ Count }, 1 # ({ Batches<Rows, Count> }), { Batch<Rows, Count> }, { Lanes<Rows> }];
+        type Place<Count, Rows> =
+            m![1 #{!} ({ Batches<Rows, Count> }), { Batch<Rows, Count> }, { Lanes<Rows> }];
+        let mut rank: Summary<Chips, i32, V, Slices, Rows> = DmTensor::new();
+        #[unroll]
+        for batch in 0..<Batches<Rows, Count> as M>::SIZE {
+            let ranks = contramap::<
+                VrfTensor<
+                    i32,
+                    Chips,
+                    stream::Cluster<V>,
+                    Slices,
+                    m![{ Batch<Rows, Count> }, { Count }, { Lanes<Rows> }],
+                >,
+                { Transport::Direct(Tu::Sub) },
+                Packets<m![{ Batch<Rows, Count> }, { Count }], Lanes<Rows>>,
+                _,
+            >(
+                &mut *context,
+                ranks
                     .view()
                     .tile::<Batches<Rows, Count>, 1, Tile<Count, Rows>>(batch),
-                rank.view_mut()
-                    .tile::<Batches<Rows, Count>, 1, Place<Count, Rows>>(batch),
-            ),
-        );
+            );
+            reduce(
+                &mut *context,
+                Reduce::<
+                    { ReduceOp::Max },
+                    DmTensor<i32, Chips, stream::Cluster<V>, Slices, Place<Count, Rows>>,
+                    OverSummaries<V, Count, Batch<Rows, Count>, Rows>,
+                >::on(
+                    |difference| difference.bits().add_sat(&ranks).narrow(),
+                    |rank| rank.widen(),
+                ),
+                (
+                    shifted
+                        .view()
+                        .tile::<Batches<Rows, Count>, 1, Tile<Count, Rows>>(batch),
+                    rank.view_mut()
+                        .tile::<Batches<Rows, Count>, 1, Place<Count, Rows>>(batch),
+                ),
+            );
+        }
+        rank
     }
-    rank
 }
 
 #[cfg(test)]
