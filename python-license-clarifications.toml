@@ -1133,3 +1133,11 @@ evidence-file = "retinaface_py-0.0.2.dist-info/LICENSE.MIT"
 evidence-sha256 = "41034e3430e3b7fd63031bcc6f9dd9740fa910328f3168208ca032807f026147"
 artifact-url = "https://files.pythonhosted.org/packages/4c/de/f90cc5c235b8ccc8d893b0616a5d7ec59c59fe19339fa3b7fa7867b9f1ff/retinaface_py-0.0.2-py3-none-any.whl"
 artifact-sha256 = "d8cc969841714e4275c35f2cbcec951b88e23a583608588c6c4ecd985a71d66d"
+
+[[clarification]]
+name = "trampoline"
+version = "0.1.2"
+expression = "MIT"
+scope = "environment"
+evidence-url = "https://gitlab.com/ferreum/trampoline/-/raw/1d98f39c3015594e2ac8ed48dccc2f393b4dd82b/LICENSE"
+evidence-sha256 = "bfdab78149bf5835ef75f40f2d418b1b251c1804d7c3e87f88e977730be8b290"
