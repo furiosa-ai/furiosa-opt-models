@@ -6,7 +6,7 @@ use crate::primitives::{Map, map};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
-/// `min(max(x, LOWER), UPPER)`, the bounds given as FP32 bits.
+/// `min(max(x, LOWER), UPPER)` of every element, the bounds given as FP32 bits.
 pub fn clamp<
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     S: M + 'static,
@@ -15,13 +15,13 @@ pub fn clamp<
     const UPPER: usize,
 >(
     device: &mut Device,
-    input: &HbmTensor<D, Chips, S>,
+    (input, lower, upper): (&HbmTensor<D, Chips, S>, F32<LOWER>, F32<UPPER>),
 ) -> HbmTensor<D, Chips, S> {
     Window::<S>::map(device, input, |device, input| {
         map(
             device,
             Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| {
-                x.max(f32::from(F32::<LOWER>)).min(f32::from(F32::<UPPER>))
+                x.max(f32::from(lower)).min(f32::from(upper))
             }),
             input.view(),
         )

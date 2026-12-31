@@ -1,6 +1,7 @@
 //! FP32 feature rows and channel-first images, the patch grid an image is cut into, and the
 //! permuting copies between an image and its patch rows.
 
+use crate::functional::shape::Reshape;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::layout::Single;
 use crate::tensor::memory::Rows;
@@ -41,63 +42,72 @@ pub struct ChannelFirst;
 
 /// One permuting copy: patch `(h, w)` of channel `c` at row `h * (W / PatchWidth) + w`, feature
 /// `(c * PatchHeight + ph) * PatchWidth + pw`.
-pub fn patchify_channels<
+impl<
     C: AxisName,
     H: AxisName,
     W: AxisName,
     Width: AxisName,
     PatchHeight: AxisName,
     PatchWidth: AxisName,
->(
-    device: &mut Device,
-    image: &Image<C, H, W>,
-) -> Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> {
-    const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-    let mut rows: Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> = HbmTensor::new();
-    contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            image.view(),
-            rows.view_mut().relabel::<m![1], m![
-                H / PatchHeight,
-                W / PatchWidth,
-                C,
-                H % PatchHeight,
-                W % PatchWidth
-            ]>(),
-        ),
-    );
-    rows
+> Reshape<Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>>
+    for (&Image<C, H, W>, ChannelFirst)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> {
+        let (image, _) = self;
+        const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
+        let mut rows: Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> = HbmTensor::new();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                image.view(),
+                rows.view_mut().relabel::<m![1], m![
+                    H / PatchHeight,
+                    W / PatchWidth,
+                    C,
+                    H % PatchHeight,
+                    W % PatchWidth
+                ]>(),
+            ),
+        );
+        rows
+    }
 }
 
-/// The inverse of [`patchify_channels`]'s permuting copy.
-pub fn unpatchify_channels<
+/// The inverse of that permuting copy.
+impl<
     Channels: AxisName,
     Height: AxisName,
     Width: AxisName,
     PatchHeight: AxisName,
     PatchWidth: AxisName,
     Packed: AxisName,
->(
-    device: &mut Device,
-    rows: &Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>,
-) -> Image<Channels, Height, Width> {
-    const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-    let mut image: Image<Channels, Height, Width> = HbmTensor::new();
-    contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            rows.view().relabel::<m![1], m![
-                Height / PatchHeight,
-                Width / PatchWidth,
-                Channels,
-                Height % PatchHeight,
-                Width % PatchWidth
-            ]>(),
-            image.view_mut(),
-        ),
-    );
-    image
+> Reshape<Image<Channels, Height, Width>>
+    for (
+        &Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>,
+        ChannelFirst,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Image<Channels, Height, Width> {
+        let (rows, _) = self;
+        const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
+        let mut image: Image<Channels, Height, Width> = HbmTensor::new();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                rows.view().relabel::<m![1], m![
+                    Height / PatchHeight,
+                    Width / PatchWidth,
+                    Channels,
+                    Height % PatchHeight,
+                    Width % PatchWidth
+                ]>(),
+                image.view_mut(),
+            ),
+        );
+        image
+    }
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use crate::functional::normalization::adaptive::Operand;
 use crate::functional::normalization::adaptive::{
     Banded, Feature, Half, Slices, Strip, Strips, Tile,
 };
-use crate::functional::normalization::{Chunk, FeatureSlices, adaptive};
+use crate::functional::normalization::{Chunk, FeatureSlices};
 use crate::functional::shape::packed::Rows;
 use crate::modules::linear::Linear;
 use crate::primitives::contract::Nest;
@@ -453,7 +453,7 @@ where
                 }),
                 (first.view(), (&second, &bias)),
             );
-            adaptive::store(&mut *device, &sum, &mut output, tile);
+            Strips::<R>::store(&mut *device, &sum, &mut output, tile);
         }
         output
     }
@@ -599,7 +599,7 @@ where
                 }),
                 (first.view(), (&second, &bias)),
             );
-            adaptive::store(&mut *device, &sum, &mut output, tile);
+            Strips::<R>::store(&mut *device, &sum, &mut output, tile);
         }
         output
     }

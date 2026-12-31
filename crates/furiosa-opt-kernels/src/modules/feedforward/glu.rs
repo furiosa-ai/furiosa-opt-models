@@ -2,8 +2,9 @@
 //! product.
 
 use crate::Module;
+use crate::functional::activation::swiglu;
 use crate::functional::linear::panels::FeaturePanels;
-use crate::functional::linear::rows::{KeptOutputs, panels};
+use crate::functional::linear::rows::KeptOutputs;
 use crate::functional::linear::sharded::Sharded;
 use crate::modules::activation::Silu;
 use crate::modules::elementwise::Multiply;
@@ -86,12 +87,14 @@ where
             multiply: Multiply,
             down_proj: down,
         } = self;
-        let gated = input.with(panels::swiglu::<I, O, R, T, C, _>(
+        let gated = input.with(swiglu(
             device,
-            gate.weight.tensor(),
-            up.weight.tensor(),
-            input.value(),
-            &input.with(()),
+            (
+                gate.weight.tensor(),
+                up.weight.tensor(),
+                input.value(),
+                &input.with(()),
+            ),
         ));
         down.forward(device, &gated)
     }

@@ -3,12 +3,11 @@
 use crate::Module;
 use crate::functional::attention::Rows;
 pub use crate::functional::attention::full::head::Replicated;
-use crate::functional::attention::full::heads;
-use crate::functional::attention::full::heads::tiles;
 use crate::functional::attention::full::heads::tiles::Major;
-use crate::functional::normalization;
+use crate::functional::normalization::{self, rms_norm};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
+use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -91,12 +90,7 @@ where
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![Count, Width]>,
     ) -> Self::Output {
-        heads::rms_norm::<Head, Width, Count, Chips, Parameter, Epsilon>(
-            device,
-            input,
-            &self.weight,
-            &self.epsilon,
-        )
+        rms_norm(device, (input, self.weight.borrow(), self.epsilon.borrow()))
     }
 }
 
@@ -123,12 +117,14 @@ where
         input: Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>,
     ) -> Self::Output {
         let mut output = HbmTensor::new();
-        heads::rms_norm_live(
+        rms_norm(
             device,
-            input.with(*input.value()),
-            &mut output,
-            self.weight.borrow(),
-            self.epsilon.borrow(),
+            (
+                input.with(*input.value()),
+                &mut output,
+                self.weight.borrow(),
+                self.epsilon.borrow(),
+            ),
         );
         input.with(output)
     }
@@ -156,7 +152,7 @@ where
         device: &mut Device,
         input: &Major<Count, Width, Head, Chips>,
     ) -> Self::Output {
-        tiles::rms_norm(device, input, &self.weight, &self.epsilon)
+        rms_norm(device, (input, self.weight.borrow(), self.epsilon.borrow()))
     }
 }
 
@@ -170,7 +166,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
         device: &mut Device,
         input: &Major<Count, Width, Head, Chips>,
     ) -> Self::Output {
-        tiles::rms_norm_unweighted::<Head, Width, Count, Chips, EPSILON>(device, input)
+        rms_norm(device, (input, F32::<EPSILON>))
     }
 }
 

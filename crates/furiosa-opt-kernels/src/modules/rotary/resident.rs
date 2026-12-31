@@ -2,10 +2,7 @@
 
 use super::Rotary;
 use crate::Module;
-use crate::functional::rotary;
-use crate::functional::rotary::{
-    CoefficientRows, HeadSlice, Rotation, RowAxis, rotate, rotate_intra,
-};
+use crate::functional::rotary::{CoefficientRows, HeadSlice, Rotation, RowAxis, rotate};
 use furiosa_opt_std::prelude::*;
 
 impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
@@ -27,7 +24,7 @@ impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisNa
         ),
     ) -> Self::Output {
         let tile = index % const { Cap::SIZE / RowElem::Tile::SIZE };
-        rotate_intra(device, input, &rotation.low, &rotation.high, tile)
+        rotate(device, (input, &rotation.low, &rotation.high, tile))
     }
 }
 
@@ -50,7 +47,7 @@ impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, Row
         ),
     ) -> Self::Output {
         let (input, low, high) = args;
-        rotate::<{ Tu::Main }, _, _, _, _, _, _, _>(device, input, low, high)
+        rotate(device, (input, low, high))
     }
 }
 
@@ -75,7 +72,7 @@ impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: Ax
         ),
     ) -> Self::Output {
         let tile = index % const { Cap::SIZE / RowElem::Tile::SIZE };
-        rotate_intra(device, input, low, high, tile)
+        rotate(device, (input, low, high, tile))
     }
 }
 
@@ -105,6 +102,6 @@ impl<
             &'b Rotation<Head, Chips, R>,
         ),
     ) -> Self::Output {
-        rotary::rotate_parts(device, input, rotation)
+        rotate(device, (input, rotation))
     }
 }

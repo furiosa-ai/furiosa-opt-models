@@ -1,7 +1,7 @@
 //! Projections of a time embedding into the final norm's shift and scale of one timestep, and the
 //! split of a conditioning payload into the shifts, scales and gates that modulate a block.
 
-use crate::functional::activation::silu_time;
+use crate::functional::activation::silu;
 use crate::functional::linear::kernel;
 use crate::functional::normalization::Shift;
 use crate::functional::shape::packed::{Modality, Timestep};
@@ -41,7 +41,7 @@ where
     T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<ShiftScale<W>> }, In]>>,
     B: Borrow<HbmTensor<f32, Chips, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>>,
 {
-    let activated = silu_time(&mut *device, time.view());
+    let activated = silu(&mut *device, time.view());
     let projected = kernel::add_bias::<Timestep, _, _, _, _, _, _>(
         device,
         (weight.borrow(), bias.borrow()),

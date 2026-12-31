@@ -4,10 +4,8 @@
 pub use adaptive::Shift;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-pub(crate) use gain::Gain;
 pub use gain::{Centered, Epsilon};
 pub use rms_norm::EPSILON;
-pub(crate) use rms_norm::{rms_norm, rms_norm_parts};
 
 pub(crate) mod adaptive;
 pub(crate) mod gain;
@@ -15,6 +13,20 @@ pub(crate) mod layer_norm;
 pub mod panels;
 pub(crate) mod rms_norm;
 pub(crate) mod tiling;
+
+/// Rows, their gain and an epsilon, by where the rows lie: [`rms_norm`].
+pub trait RmsNorm {
+    type Output;
+
+    fn execute(self, device: &mut Device) -> Self::Output;
+}
+
+/// Rows, their scale and shift and an epsilon, by where the rows lie: [`layer_norm`].
+pub trait LayerNorm {
+    type Output;
+
+    fn execute(self, device: &mut Device) -> Self::Output;
+}
 
 /// Feature slices retain every row in both clusters for the projections that consume them.
 pub type Cluster = m![2];
@@ -99,6 +111,18 @@ pub(crate) type Operand<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = Vr
     m![R % ({ Lines<W, V> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
     E,
 >;
+
+/// `x / sqrt(mean(x²) + epsilon) * gain` per row, FP32 inside and rounded once.
+#[inline(always)]
+pub fn rms_norm<A: RmsNorm>(device: &mut Device, args: A) -> A::Output {
+    args.execute(device)
+}
+
+/// `(x - mean(x)) / sqrt(var(x) + epsilon) * weight + bias` per row, FP32 inside and rounded once.
+#[inline(always)]
+pub fn layer_norm<A: LayerNorm>(device: &mut Device, args: A) -> A::Output {
+    args.execute(device)
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

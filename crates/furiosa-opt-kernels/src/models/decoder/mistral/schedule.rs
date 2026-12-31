@@ -10,12 +10,13 @@ use super::nemo::{
 };
 use super::paged::{self, CONFIG, Dense, MistralForCausalLM};
 use super::{Groups, Head, Hidden, Queries};
-use crate::functional::activation::swiglu::swiglu;
+use crate::functional::On;
+use crate::functional::activation::swiglu;
 use crate::functional::attention::full::Pieces;
 use crate::functional::attention::full::paged::{causal, read_items_shape};
-use crate::functional::elementwise::add::add_tile;
+use crate::functional::elementwise::add;
 use crate::functional::normalization::Spread;
-use crate::functional::rotary::turn::{Turns, turn};
+use crate::functional::rotary::{rotate, turn::Turns};
 use crate::functional::shape::Tiles;
 use crate::models::decoder::{self, dense, launch};
 use crate::modules::attention::items::PagedItems;
@@ -2451,7 +2452,7 @@ fn rms_norm_encode<T: AxisName>(
     );
     let peer_sq = contramap::<RedDmT<T>, { Transport::Tdma }, Permute<PEER>, _>(device, &local_sq);
     let inv_vrf = register::<RedScaleVrfT<T>, _>(device, &inv_dm);
-    let total_sq = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, local_sq.view(), peer_sq.view());
+    let total_sq = add(device, (local_sq.view(), peer_sq.view()));
     type Sums<T> = m![{ Symbol<Flat<m![{ RowElem<T> }, 1 # 8]>> }];
     // SAFETY: flattening keeps every sum in its slice and drops the padding between them.
     let sums = unsafe {
@@ -2562,7 +2563,7 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
     let high = turns(device, rot_high);
     let o_sc_dm = dma::<OScaleDm<T>, _>(device, &Depth::layer(&stack.o_scale, l));
     let o_w = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
-    let turned = turn(device, &qkv_dm, (&low, &high), 0);
+    let turned = rotate(device, (&qkv_dm, (&low, &high), 0));
     let heads = HeadRows::<MaxRows>::new().store::<T>(device, WORK, 0, (&turned, &qkv_dm));
     let cache = Scatter.forward(
         device,
@@ -2621,7 +2622,7 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
     );
     let o_hbm = dma::<OHbm<T>, _>(device, &o_dm);
     let o_res_dm = dma::<NormDmT<bf16, T>, _>(device, &o_hbm);
-    let res1 = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, res.view(), o_res_dm.view());
+    let res1 = add(device, (res.view(), o_res_dm.view()));
     let post_w = Depth::layer(&stack.post_norm, l);
     let mlp_inv = Depth::layer(&stack.mlp_inv, l);
     let mlp_coded = rms_norm_encode::<T>(device, &res1, &post_w, &mlp_inv);
@@ -2657,7 +2658,7 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
         (&mlp_trf, &up_w, &up_sc),
     );
     let down_w = dma::<DownWeightDm, _>(device, &down_hbm);
-    let sw = swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &g, &u);
+    let sw = swiglu(device, (&g, &u));
     let down_inv_vrf = register::<MlpScaleVrf<T>, _>(device, &down_inv_dm);
     let q: MlpProdDm<T> = encode_product::<{ Tu::Main }, T>(device, &sw, &down_inv_vrf);
     let down_spill = dma::<MlpDownSpillTile<T>, _>(device, &q);
@@ -3111,7 +3112,7 @@ fn run_prefill<'c, const L: usize>(
                 CachePool<'c>,
             )| {
                 let trf = register::<QkvTrf<Wide>, _>(device, next);
-                let turned = turn(device, y, turns, f - 1);
+                let turned = rotate(device, (y, turns, f - 1));
                 (
                     turned,
                     contract(
@@ -3135,7 +3136,7 @@ fn run_prefill<'c, const L: usize>(
                 (next, y, heads, cache)
             },
         );
-        let turned = turn(device, &y, turns, last);
+        let turned = rotate(device, (&y, turns, last));
         heads = heads.store::<Wide>(device, work, last, (&turned, &y));
         if work.cache_write {
             if whole == last {
@@ -3314,10 +3315,10 @@ fn activate<T: AxisName>(
     inv: &MlpScaleVrf<T>,
 ) -> MlpDownSpillFull {
     let coded: MlpProdDm<T> = if work.sub_activation {
-        let product = swiglu::<{ Tu::Sub }, _, _, _, _, _>(device, gate, up);
+        let product = swiglu(device, On::<{ Tu::Sub }, _>((gate, up)));
         encode_product::<{ Tu::Sub }, T>(device, &product, inv)
     } else {
-        let product = swiglu::<{ Tu::Main }, _, _, _, _, _>(device, gate, up);
+        let product = swiglu(device, (gate, up));
         encode_product::<{ Tu::Main }, T>(device, &product, inv)
     };
     dma::<MlpDownSpillFull, _>(device, (products, fill, &coded))

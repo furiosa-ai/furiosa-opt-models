@@ -1,4 +1,5 @@
 use crate::Module;
+use crate::functional::elementwise::cast::CastTo;
 use crate::functional::linear::fp8::{Scale, Vector, block};
 use crate::functional::linear::nvfp4::rows::{Rows, Staged};
 use crate::functional::linear::nvfp4::{Half, rows};
@@ -123,6 +124,7 @@ pub struct TensorScaled<
 impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M, W, S>
     Module<HbmTensorView<'_, bf16, Chips, m![I]>> for TensorScaled<I, Out, D, Chips, W, S>
 where
+    bf16: CastTo<D>,
     f32: CastEngineCast<D>,
     W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
     S: Borrow<Scale<Chips>>,
@@ -147,6 +149,7 @@ where
 impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M, W, S>
     Module<&Vector<I, bf16, Chips>> for TensorScaled<I, Out, D, Chips, W, S>
 where
+    bf16: CastTo<D>,
     f32: CastEngineCast<D>,
     W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
     S: Borrow<Scale<Chips>>,
@@ -169,6 +172,7 @@ impl<
     S,
 > Module<&HbmTensor<bf16, Chips, m![Heads, Head]>> for TensorScaled<I, Out, D, Chips, W, S>
 where
+    bf16: CastTo<D>,
     f32: CastEngineCast<D>,
     W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
     S: Borrow<Scale<Chips>>,

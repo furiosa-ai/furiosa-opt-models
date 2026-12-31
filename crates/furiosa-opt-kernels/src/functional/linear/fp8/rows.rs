@@ -13,6 +13,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::block::{FLOOR, GROUP, Group, RECIPROCAL};
+use crate::functional::activation::Swiglu;
 use crate::functional::linear::owners::{self, Copies, Halves};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, VRF};
@@ -290,6 +291,66 @@ pub(crate) struct Landed<I: AxisName, O: AxisName> {
     slab: Sliced<f8e4m3, I, O, m![{ Carried<I, O> }, { Inputs<I> }]>,
 }
 
+/// `silu(gate) * up` of the live rows, each factor and the product rounded: a slab of both weights
+/// meets a tile of rows at once, so only the product is ever held for every output. The first slabs
+/// have landed.
+impl<I: AxisName, O: AxisName, R: AxisName> Swiglu
+    for (
+        Live<(), R>,
+        (&Weight<I, O>, &Weight<I, O>),
+        (Landed<I, O>, Landed<I, O>),
+        &Quantized<I, R>,
+    )
+{
+    type Output = Projected<I, O, R>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (live, (gate, up), (first, second), rows) = self;
+        let mut output = DmTensor::new();
+        let scales = (first.scales, second.scales);
+        let mut next = (first.slab, second.slab);
+        let mut run = |device: &mut Device,
+                       weight: &(Sliced<_, _, _, _>, Sliced<_, _, _, _>),
+                       slab: usize| {
+            let held = (hold(device, &scales.0, slab), hold(device, &scales.1, slab));
+            for tile in 0..live.count::<Eight>() {
+                let (lanes, activation) = fill::<I, O, R>(device, rows, tile);
+                let (mut gated, mut raised) = (Part::<I, O, R>::new(), Part::<I, O, R>::new());
+                let lanes = (&lanes, &activation);
+                multiply(device, (&weight.0, &held.0), lanes, gated.view_mut());
+                multiply(device, (&weight.1, &held.1), lanes, raised.view_mut());
+                let gated = map(
+                    &mut *device,
+                    Map::<Part<I, O, R>>::on(|x| x.stash().sigmoid().mul(Stash)),
+                    gated.view(),
+                );
+                zip_with(
+                    &mut *device,
+                    ZipWith::<
+                        DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, Place<I, O, R>>,
+                        Interleave<m![R % 8], m![{ Carried<I, O> } / 8]>,
+                    >::on(|pair, ()| pair.zip_mul()),
+                    (
+                        gated.view(),
+                        raised.view(),
+                        (),
+                        place(&mut output, (tile, slab)),
+                    ),
+                );
+            }
+        };
+        #[unroll]
+        for slab in 1..<Slabs<I, O> as M>::SIZE {
+            let held = next;
+            next = (gate.land(device, slab), up.land(device, slab));
+            run(device, &held, slab - 1);
+        }
+        run(device, &next, const { <Slabs<I, O> as M>::SIZE - 1 });
+        output
+    }
+}
+
 /// Each live row projected as it would be alone.
 pub(crate) fn linear<I: AxisName, O: AxisName, R: AxisName>(
     device: &mut Device,
@@ -450,59 +511,6 @@ pub(crate) fn linear_staged<I: AxisName, O: AxisName, R: AxisName>(
     for slab in 1..<Slabs<I, O> as M>::SIZE {
         let held = next;
         next = weight.land(device, slab);
-        run(device, &held, slab - 1);
-    }
-    run(device, &next, const { <Slabs<I, O> as M>::SIZE - 1 });
-    output
-}
-
-/// `silu(gate) * up` of the live rows, each factor and the product rounded: a slab of both weights
-/// meets a tile of rows at once, so only the product is ever held for every output. The first slabs
-/// have landed.
-#[inline]
-pub(crate) fn swiglu<I: AxisName, O: AxisName, R: AxisName>(
-    device: &mut Device,
-    live: Live<(), R>,
-    (gate, up): (&Weight<I, O>, &Weight<I, O>),
-    (first, second): (Landed<I, O>, Landed<I, O>),
-    rows: &Quantized<I, R>,
-) -> Projected<I, O, R> {
-    let mut output = DmTensor::new();
-    let scales = (first.scales, second.scales);
-    let mut next = (first.slab, second.slab);
-    let mut run =
-        |device: &mut Device, weight: &(Sliced<_, _, _, _>, Sliced<_, _, _, _>), slab: usize| {
-            let held = (hold(device, &scales.0, slab), hold(device, &scales.1, slab));
-            for tile in 0..live.count::<Eight>() {
-                let (lanes, activation) = fill::<I, O, R>(device, rows, tile);
-                let (mut gated, mut raised) = (Part::<I, O, R>::new(), Part::<I, O, R>::new());
-                let lanes = (&lanes, &activation);
-                multiply(device, (&weight.0, &held.0), lanes, gated.view_mut());
-                multiply(device, (&weight.1, &held.1), lanes, raised.view_mut());
-                let gated = map(
-                    &mut *device,
-                    Map::<Part<I, O, R>>::on(|x| x.stash().sigmoid().mul(Stash)),
-                    gated.view(),
-                );
-                zip_with(
-                    &mut *device,
-                    ZipWith::<
-                        DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, Place<I, O, R>>,
-                        Interleave<m![R % 8], m![{ Carried<I, O> } / 8]>,
-                    >::on(|pair, ()| pair.zip_mul()),
-                    (
-                        gated.view(),
-                        raised.view(),
-                        (),
-                        place(&mut output, (tile, slab)),
-                    ),
-                );
-            }
-        };
-    #[unroll]
-    for slab in 1..<Slabs<I, O> as M>::SIZE {
-        let held = next;
-        next = (gate.land(device, slab), up.land(device, slab));
         run(device, &held, slab - 1);
     }
     run(device, &next, const { <Slabs<I, O> as M>::SIZE - 1 });

@@ -1,8 +1,8 @@
 //! Checked transfers from three source allocations into one row prefix.
 
 use crate::Error;
-use crate::functional::shape::Run;
 use crate::functional::shape::packed::Rows;
+use crate::functional::shape::{Cat, Run, cat};
 use crate::primitives::contramap::{Fill, upload};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
@@ -17,7 +17,7 @@ use std::ops::Range;
 ///
 /// The constructor checks the caller's declared initialized source intervals. Like [`Live`],
 /// this describes initialized storage, rather than inspecting its values. Intentional source
-/// padding inside a copied interval is preserved, including its exact BF16 bits. [`cat_into`] initializes
+/// padding inside a copied interval is preserved, including its exact BF16 bits. [`cat`] initializes
 /// every gap inside the work prefix to positive zero; rows past work remain untouched.
 ///
 /// This is transfer geometry only. A model derives it from its request packing; it carries no
@@ -113,7 +113,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowLayout<R, T, A, V> {
         })
     }
 
-    /// All initialized destination rows, including gaps cleared by [`cat_into`].
+    /// All initialized destination rows, including gaps cleared by [`cat`].
     pub fn work(&self) -> Live<(), R> {
         Live::all().subrange(0, self.work)
     }
@@ -260,52 +260,66 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
 }
 
 /// Packs three sources into `output` as `layout` places them, the gaps between them zero.
-pub fn cat_into<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>(
-    device: &mut Device,
-    (first, second, third): (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
-    output: &mut Rows<R, W, C>,
-    layout: &RowLayout<R, A, B, D>,
-) {
-    copy(
-        device,
-        first,
-        output,
-        layout.source[0],
-        layout.destination[0],
-        layout.rows[0],
-    );
-    copy(
-        device,
-        second,
-        output,
-        layout.source[1],
-        layout.destination[1],
-        layout.rows[1],
-    );
-    copy(
-        device,
-        third,
-        output,
-        layout.source[2],
-        layout.destination[2],
-        layout.rows[2],
-    );
-    let [a, b, c, d] = layout.gaps();
-    clear(device, output, a.start(), a.rows());
-    clear(device, output, b.start(), b.rows());
-    clear(device, output, c.start(), c.rows());
-    clear(device, output, d.start(), d.rows());
+impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
+    for (
+        (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
+        &mut Rows<R, W, C>,
+        &RowLayout<R, A, B, D>,
+    )
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) {
+        let ((first, second, third), output, layout) = self;
+        copy(
+            device,
+            first,
+            output,
+            layout.source[0],
+            layout.destination[0],
+            layout.rows[0],
+        );
+        copy(
+            device,
+            second,
+            output,
+            layout.source[1],
+            layout.destination[1],
+            layout.rows[1],
+        );
+        copy(
+            device,
+            third,
+            output,
+            layout.source[2],
+            layout.destination[2],
+            layout.rows[2],
+        );
+        let [a, b, c, d] = layout.gaps();
+        clear(device, output, a.start(), a.rows());
+        clear(device, output, b.start(), b.rows());
+        clear(device, output, c.start(), c.rows());
+        clear(device, output, d.start(), d.rows());
+    }
 }
 
-/// [`cat_into`] new rows, which are written up to the layout's work.
-pub fn cat_rows<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>(
-    device: &mut Device,
-    sources: (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
-    layout: &RowLayout<R, A, B, D>,
-) -> Live<Rows<R, W, C>, R> {
-    let mut output = HbmTensor::new();
-    cat_into(device, sources, &mut output, layout);
-    layout.work().with(output)
+/// The same into new rows, which are written up to the layout's work.
+impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
+    for (
+        (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
+        &RowLayout<R, A, B, D>,
+    )
+{
+    type Output = Live<Rows<R, W, C>, R>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (sources, layout) = self;
+        let mut output = HbmTensor::new();
+        cat(device, (sources, &mut output, layout));
+        layout.work().with(output)
+    }
 }
 
 fn bounded_copy(
@@ -403,7 +417,7 @@ fn piece<S: AxisName, R: AxisName, W: AxisName, C: M, const N: usize>(
 
 /// Overwrite exactly these rows without reading any old destination value, reusing one zero
 /// strip for whole strips and individual rows at exact, non-strip capacities and endpoints.
-pub(super) fn clear<R: AxisName, W: AxisName, C: M>(
+fn clear<R: AxisName, W: AxisName, C: M>(
     device: &mut Device,
     output: &mut Rows<R, W, C>,
     first: usize,

@@ -166,7 +166,7 @@ where
         };
         let mut tile: Rows<bf16, TileRows, W, Chips> = HbmTensor::new();
         for copy in 0..TileRows::SIZE / ROWS {
-            packed::write_span(device, query, &mut tile, copy * ROWS);
+            packed::Span::write(device, query, &mut tile, copy * ROWS);
         }
         // A row is its heads in order, two a pair.
         let tile: flash::Queries<TileRows, HeadPairs<W>, Chips> = tile.relabel();
@@ -184,7 +184,7 @@ where
         );
         // A row is its heads in order, two a pair.
         let output: Rows<bf16, TileRows, W, Chips> = output.relabel();
-        packed::read_span(device, &output, 0)
+        packed::Span::read(device, &output, 0)
     }
 }
 

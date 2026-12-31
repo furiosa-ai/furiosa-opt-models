@@ -1,8 +1,8 @@
 //! Rotary position embeddings: the layers that rotate query and key heads by their positions.
 
 pub use crate::functional::elementwise::multiply::Temperature;
-use crate::functional::rotary::ahead;
 pub use crate::functional::rotary::group::{InputHalf, OutputHalf};
+use crate::functional::rotary::rotate;
 pub use crate::functional::rotary::{PairFrequencies, Rotation, Row};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
@@ -51,7 +51,7 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
     /// interval are written; all other rows retain their bytes. The edge-padding contract
     /// is the same as the HBM Live `Module` implementation. Input tiles and their coefficient
     /// tables prefetch together.
-    pub fn write_live<Width: AxisName, R: AxisName>(
+    pub fn write<Width: AxisName, R: AxisName>(
         &self,
         device: &mut Device,
         (input, rotation): (
@@ -69,7 +69,7 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
             &mut HbmTensor<bf16, Chips, m![R, Width]>,
         ),
     ) -> Live<(), R> {
-        ahead::rotate_live(device, (input, rotation), output)
+        rotate(device, (input, rotation, output))
     }
 }
 

@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::attention::table;
 use crate::functional::attention::table::{Access, Offsets};
-use crate::functional::embedding::gather;
+use crate::functional::embedding::embedding;
 use crate::functional::embedding::gather::{Prefix, Read, RowStorage};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -23,7 +23,7 @@ impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
         device: &mut Device,
         (input, offsets): (&RowStorage<W, D, Chips>, &HbmTensor<i32, Chips, m![R]>),
     ) -> Self::Output {
-        gather::embedding_list(device, input, offsets)
+        embedding(device, (input, offsets))
     }
 }
 
@@ -57,7 +57,7 @@ impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static
             &HbmTensor<i32, Chips, m![C]>,
         ),
     ) -> Self::Output {
-        gather::embedding(device, input, offsets)
+        embedding(device, (input, offsets))
     }
 }
 
@@ -144,7 +144,7 @@ impl<
         device: &mut Device,
         input: Read<'_, Heads, Head, C, S, E, I, Chips, D>,
     ) -> Self::Output {
-        gather::embedding_heads(device, input)
+        embedding(device, input)
     }
 }
 
@@ -173,7 +173,7 @@ impl<
             &HbmTensor<i32, Chips, L>,
         >,
     ) -> Self::Output {
-        gather::embedding_prefix(device, input)
+        embedding(device, input)
     }
 }
 
@@ -210,6 +210,6 @@ impl<
             &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
         >,
     ) -> Self::Output {
-        gather::embedding_scratch(device, input)
+        embedding(device, input)
     }
 }

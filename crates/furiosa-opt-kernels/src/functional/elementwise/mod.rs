@@ -7,12 +7,40 @@ use crate::tensor::layout::Flat;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
+pub use clamp::clamp;
+pub use lerp::lerp;
+
 pub mod add;
 pub mod cast;
 pub mod clamp;
 pub mod lerp;
 pub mod multiply;
-pub mod rescale;
+
+/// The terms of a sum, by how they lie: [`add()`].
+pub trait Add {
+    type Output;
+
+    fn execute(self, device: &mut Device) -> Self::Output;
+}
+
+/// The terms of a scaled sum: [`addcmul`].
+pub trait AddCmul {
+    type Output;
+
+    fn execute(self, device: &mut Device) -> Self::Output;
+}
+
+/// The factors of a product: [`mul`].
+pub trait Mul {
+    type Output;
+
+    fn execute(self, device: &mut Device) -> Self::Output;
+}
+
+/// What converts to the tensor `Out`: [`cast()`].
+pub trait Cast<Out> {
+    fn execute(self, device: &mut Device) -> Out;
+}
 
 /// The flattened elements, a single one padded to a vector of eight.
 #[derive(Clone, Debug)]
@@ -41,7 +69,15 @@ pub struct Window<S>(PhantomData<S>);
 
 impl<S: M + 'static> AxisName for Window<S> {
     const NAME: Ident = Ident::new("Window");
-    const SIZE: usize = window(S::SIZE);
+    /// As many parts as divide the elements, at most one a slice.
+    const SIZE: usize = {
+        let parts = S::SIZE / part(S::SIZE);
+        let mut lanes = if parts < SLICES { parts } else { SLICES };
+        while !parts.is_multiple_of(lanes) {
+            lanes -= 1;
+        }
+        lanes * part(S::SIZE)
+    };
 }
 
 type Width<S> = Symbol<Vector<S>>;
@@ -55,7 +91,7 @@ type BatchMut<S> = m![
     { Width<S> } / ({ Extent<S> }) = 1 #{!} ({ Width<S> } / ({ Extent<S> })),
     { Width<S> } % ({ Extent<S> })
 ];
-type Slices<S> = m![{ Width<S> } % ({ Extent<S> }) / ({ Segment<S> }) # 256];
+pub(super) type Slices<S> = m![{ Width<S> } % ({ Extent<S> }) / ({ Segment<S> }) # 256];
 pub(super) type Elements<S> = m![{ Width<S> } % ({ Segment<S> })];
 pub(crate) type Rows<D, S, Chips = m![1]> = DmTensor<D, Chips, m![1 # 2], Slices<S>, Elements<S>>;
 pub(super) type Registers<S, Chips = m![1]> =
@@ -174,6 +210,30 @@ impl<S: M + 'static> Window<S> {
     }
 }
 
+/// `x + y` elementwise in FP32, rounded once to the scalar of the terms.
+#[inline(always)]
+pub fn add<A: Add>(device: &mut Device, args: A) -> A::Output {
+    args.execute(device)
+}
+
+/// `input + tensor1 * tensor2` elementwise in FP32.
+#[inline(always)]
+pub fn addcmul<A: AddCmul>(device: &mut Device, args: A) -> A::Output {
+    args.execute(device)
+}
+
+/// `x * y` elementwise in FP32, rounded once to the scalar of the factors.
+#[inline(always)]
+pub fn mul<A: Mul>(device: &mut Device, args: A) -> A::Output {
+    args.execute(device)
+}
+
+/// Every element converted to the scalar of `Out`, in the slices and the order of the input.
+#[inline(always)]
+pub fn cast<Out, A: Cast<Out>>(device: &mut Device, args: A) -> Out {
+    args.execute(device)
+}
+
 /// Elements per slice for `elements` inputs: the smallest multiple of eight that spreads them
 /// over the slices, at most [`PART`], lowered by eights until it divides them.
 const fn part(elements: usize) -> usize {
@@ -187,16 +247,6 @@ const fn part(elements: usize) -> usize {
         part -= 8;
     }
     part
-}
-
-/// Elements per window for `elements` inputs: as many parts as divide them, at most one a slice.
-const fn window(elements: usize) -> usize {
-    let parts = elements / part(elements);
-    let mut lanes = if parts < SLICES { parts } else { SLICES };
-    while !parts.is_multiple_of(lanes) {
-        lanes -= 1;
-    }
-    lanes * part(elements)
 }
 
 #[cfg(test)]

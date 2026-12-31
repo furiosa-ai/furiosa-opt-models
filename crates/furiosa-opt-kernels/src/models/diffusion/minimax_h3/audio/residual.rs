@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::functional::convolution::frames::{Blocked, Edge, Frames, LEAD, Pads, Window, Zero};
-use crate::functional::convolution::{frames, residual};
+use crate::functional::elementwise::add;
 use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -36,8 +36,8 @@ impl<C: AxisName, S: Window, X: M> Module<(&Frames<f32, C, S, X>, &Frames<f32, C
         device: &mut Device,
         (x, y, ()): (&Frames<f32, C, S, X>, &Frames<f32, C, S, X>, ()),
     ) -> Blocked<f32, C, S, X> {
-        let x = frames::rows::<_, _, S, _>(&mut *device, x, LEAD);
-        let y = frames::rows::<_, _, S, _>(&mut *device, y, LEAD);
+        let x = S::read(&mut *device, x, LEAD);
+        let y = S::read(&mut *device, y, LEAD);
         self.forward(device, ((&x, &y), 1.0))
     }
 }
@@ -52,7 +52,7 @@ impl<C: AxisName, S: Window, X: M> Module<((&Blocked<f32, C, S, X>, &Blocked<f32
         device: &mut Device,
         ((x, y), scale): ((&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>), f32),
     ) -> Self::Output {
-        residual::add_scaled(device, x, y, scale)
+        add(device, (x, y, scale))
     }
 }
 
@@ -68,7 +68,7 @@ impl<'x, 'y, C: AxisName, S: Window, X: M>
     ) -> Self::Output {
         let rows = self.forward(&mut *device, (x, y, ()));
         let mut output = Frames::<f32, C, S, X>::new();
-        frames::store::<_, _, S, _>(&mut *device, &rows, &mut output);
+        S::store(&mut *device, &rows, &mut output);
         Edge::fill(device, &mut output, S::SAMPLES);
         output
     }
@@ -100,11 +100,19 @@ impl<'x, C: AxisName, S: Window, P: Pads, X: M>
     fn forward(
         &self,
         device: &mut Device,
-        input: &'x (
+        (a, (b, c)): &'x (
             Frames<f32, C, S, X>,
             (Frames<f32, C, S, X>, Frames<f32, C, S, X>),
         ),
     ) -> Self::Output {
-        residual::mean::<C, S, P, X>(device, input)
+        let rows = {
+            let partial = Sum.forward(&mut *device, (a, b, ()));
+            let c = S::read(&mut *device, c, LEAD);
+            add(&mut *device, (&partial, &c, 1.0 / 3.0))
+        };
+        let mut output = Frames::<f32, C, S, X>::new();
+        S::store(&mut *device, &rows, &mut output);
+        P::fill(device, &mut output, S::SAMPLES);
+        output
     }
 }

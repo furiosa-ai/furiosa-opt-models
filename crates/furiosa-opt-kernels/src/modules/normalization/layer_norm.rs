@@ -67,7 +67,7 @@ where
     type Output = HbmTensor<bf16, Chips, m![R, W]>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, m![R, W]>) -> Self::Output {
-        layer_norm::layer_norm(device, input, self.weight, self.bias, self.epsilon)
+        layer_norm(device, (input, self.weight, self.bias, self.epsilon))
     }
 }
 

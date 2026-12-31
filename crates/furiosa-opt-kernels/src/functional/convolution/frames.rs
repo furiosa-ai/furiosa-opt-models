@@ -66,6 +66,29 @@ pub(crate) trait Window: AxisName + Sized {
     fn interior<D: MaterializableScalar, C: AxisName, X: M>(
         frames: &mut Frames<D, C, Self, X>,
     ) -> HbmTensorViewMut<'_, D, X, Written<C, Self>>;
+
+    /// The span of rows starting `offset` rows into the frame, one block a slice.
+    #[inline(always)]
+    fn read<D: MaterializableScalar, C: AxisName, X: M>(
+        device: &mut Device,
+        frames: &Frames<D, C, Self, X>,
+        offset: usize,
+    ) -> Blocked<D, C, Self, X> {
+        contramap::<Blocked<D, C, Self, X>, { Transport::Tdma }, (), _>(
+            device,
+            Self::window(frames, offset),
+        )
+    }
+
+    /// Writes a frame's span; its padding rows stay as they are.
+    #[inline(always)]
+    fn store<D: MaterializableScalar, C: AxisName, X: M>(
+        device: &mut Device,
+        rows: &Blocked<D, C, Self, X>,
+        frames: &mut Frames<D, C, Self, X>,
+    ) {
+        contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), Self::interior(frames)));
+    }
 }
 
 /// Transposed convolution stride factor from one span to another.
@@ -246,24 +269,6 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Window for Span<R
         // SAFETY: the window's live rows are the span after the leading padding.
         unsafe { window.reshape() }
     }
-}
-
-/// The span of rows starting `offset` rows into the frame, one block a slice.
-pub(crate) fn rows<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
-    device: &mut Device,
-    frames: &Frames<D, C, S, X>,
-    offset: usize,
-) -> Blocked<D, C, S, X> {
-    contramap::<Blocked<D, C, S, X>, { Transport::Tdma }, (), _>(device, S::window(frames, offset))
-}
-
-/// Writes a frame's span; its padding rows stay as they are.
-pub(crate) fn store<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
-    device: &mut Device,
-    rows: &Blocked<D, C, S, X>,
-    frames: &mut Frames<D, C, S, X>,
-) {
-    contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), S::interior(frames)));
 }
 
 /// Row `row` of each stereo channel.

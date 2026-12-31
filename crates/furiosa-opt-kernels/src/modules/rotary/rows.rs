@@ -4,7 +4,7 @@ use super::Rotary;
 use crate::Module;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::elementwise::cast::CastTo;
-use crate::functional::rotary::{Rotation, rotate_heads, rotate_pair, rotate_rows};
+use crate::functional::rotary::{Rotation, rotate};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
@@ -34,8 +34,8 @@ impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
         ),
     ) -> Self::Output {
         (
-            rotate_heads::<Width, R, Head, Chips, _, _>(device, query, rotation),
-            rotate_heads::<Width, R, Head, Chips, _, _>(device, key, rotation),
+            rotate(device, (query, rotation)),
+            rotate(device, (key, rotation)),
         )
     }
 }
@@ -66,8 +66,8 @@ impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
         ),
     ) -> Self::Output {
         (
-            rotate_heads::<Width, R, Head, Chips, _, _>(device, query, rotation),
-            rotate_heads::<Width, R, Head, Chips, _, _>(device, key, rotation),
+            rotate(device, (query, rotation)),
+            rotate(device, (key, rotation)),
         )
     }
 }
@@ -114,7 +114,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
         ),
     ) -> Self::Output {
         let (mut query, mut key) = (HbmTensor::new(), HbmTensor::new());
-        self.write_live(device, (input, rotation), (&mut query, &mut key))
+        self.write(device, (input, rotation), (&mut query, &mut key))
             .with((query, key))
     }
 }
@@ -144,7 +144,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
             &Rotation<Head, Chips, R>,
         ),
     ) -> Self::Output {
-        rotate_pair::<Width, R, Head, Chips, _, _>(device, *rows, rotation)
+        rotate(device, (*rows, rotation))
     }
 }
 
@@ -173,7 +173,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
             &Rotation<Head, Chips, R>,
         ),
     ) -> Self::Output {
-        rotate_pair::<Width, R, Head, Chips, _, _>(device, *rows, rotation)
+        rotate(device, (*rows, rotation))
     }
 }
 
@@ -212,8 +212,8 @@ where
         ),
     ) -> Self::Output {
         (
-            rotate_rows::<_, _, _, Q, bf16>(device, query, rotation),
-            rotate_rows::<_, _, _, K, D>(device, key, rotation),
+            rotate::<HbmTensor<bf16, Chip, m![{ Q }, Head]>, _>(device, (query, rotation)),
+            rotate(device, (key, rotation)),
         )
     }
 }

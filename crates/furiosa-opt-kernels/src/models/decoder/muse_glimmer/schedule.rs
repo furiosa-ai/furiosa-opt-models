@@ -15,12 +15,12 @@ use super::{
     Intermediate, KvHeads, KvWidth, Layer, Layers, Linear, NormalizedEmbedding, PERIOD, Queries,
     SLIDING, Scalar, ScaledQueryNorm, Tokens,
 };
+use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::functional::attention::gqa::tile::{self, History};
 use crate::functional::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
-use crate::functional::normalization::{self, Centered, Gain};
-use crate::functional::rotary::Rotation;
-use crate::functional::rotary::turn::turn_by_products;
+use crate::functional::normalization::{self, Centered, rms_norm};
+use crate::functional::rotary::{Rotation, rotate};
 use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
@@ -93,7 +93,7 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
         let embedded = Gather.forward(&mut *device, (&table.weight.tensor, &offsets));
         let embedded = spread(device, live, &embedded);
         let Rms { weight, epsilon } = first;
-        let mut hidden = weight.normalize(&mut *device, &embedded, epsilon);
+        let mut hidden = rms_norm(&mut *device, (&embedded, weight, epsilon));
         for period in 0..FULL {
             let first = period * RUN;
             let mut heads = land_heads(device, &sliding_layers[first]);
@@ -203,8 +203,8 @@ fn layer<Position, Windows: AxisName>(
     let queries = normalize(device, &queries, &norm.epsilon, Some(&scale.0));
     let (queries, keys) = match rotation {
         Some(rotation) => (
-            turn_by_products(device, &queries, rotation),
-            turn_by_products(device, &keys, rotation),
+            rotate(device, (&queries, rotation)),
+            rotate(device, (&keys, rotation)),
         ),
         None => (queries, keys),
     };
@@ -234,12 +234,12 @@ fn layer<Position, Windows: AxisName>(
     let branch = through(device, live, (output, landed), &rows);
     let branch = spread(device, live, &branch);
     let norm = &layer.post_attention_layernorm;
-    let branch = (norm.weight).normalize(&mut *device, &branch, &norm.epsilon);
+    let branch = rms_norm(&mut *device, (&branch, &norm.weight, &norm.epsilon));
     let hidden = add(device, &hidden, &branch);
 
     let rows = normed(device, live, &layer.pre_feedforward_layernorm, &hidden);
     let rows = Quantized::new(&mut *device, live, &rows);
-    let product = projection::swiglu(device, live, factors, slabs, &rows);
+    let product = swiglu(device, (live, factors, slabs, &rows));
     let product: Rows<Intermediate> = projection::store(device, live, &product);
     let down = &layer.mlp.down_proj;
     let landed = projection::land(device, &down.0);
@@ -260,7 +260,7 @@ fn close<Position>(
     let branch: Rows<Hidden> = projection::store(device, live, branch);
     let branch = spread(device, live, &branch);
     let norm = &layer.post_feedforward_layernorm;
-    let branch = (norm.weight).normalize(&mut *device, &branch, &norm.epsilon);
+    let branch = rms_norm(&mut *device, (&branch, &norm.weight, &norm.epsilon));
     add(device, &hidden, &branch)
 }
 
@@ -272,7 +272,7 @@ fn normed(
     norm: &BranchNorm,
     rows: &Spread<Hidden>,
 ) -> Rows<Hidden> {
-    let normed = (norm.weight).normalize(&mut *device, rows, &norm.epsilon);
+    let normed = rms_norm(&mut *device, (rows, &norm.weight, &norm.epsilon));
     Store.forward(device, (&normed, live))
 }
 

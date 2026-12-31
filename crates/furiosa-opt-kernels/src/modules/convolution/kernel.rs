@@ -1,7 +1,6 @@
 //! Convolutions over audio frames, sequences and images, and the reshapes around them.
 
 use crate::Module;
-use crate::functional::convolution;
 use crate::functional::convolution::frames::{
     Blocked, Doubled, Frames, LEAD, Pads, Scaled, Stereo, Window,
 };
@@ -9,7 +8,7 @@ use crate::functional::convolution::image::Image;
 use crate::functional::convolution::tiling::Strategy;
 use crate::functional::convolution::{
     Band, Bias, Coefficients, Double, DownBand, Half, Lag, Lane, Pixels, Produced, Spatial,
-    Temporal, Term, conv1d,
+    Temporal, Term, conv1d, interpolate,
 };
 use crate::tensor::memory;
 use crate::tensor::memory::Transfer;
@@ -54,10 +53,7 @@ where
         };
         let output = conv1d(
             &mut *device,
-            input,
-            DILATION,
-            self.weight.tensor(),
-            self.bias.borrow(),
+            (input, DILATION, self.weight.tensor(), self.bias.borrow()),
         );
         let mut output: Frames<f32, Out, S, X> = output.relabel();
         P::fill(device, &mut output, S::SAMPLES);
@@ -79,7 +75,7 @@ where
         device: &mut Device,
         (input, _): (&'x Frames<bf16, C, T, X>, PhantomData<S>),
     ) -> Self::Output {
-        convolution::interpolate_down(device, input, self.weight.borrow())
+        interpolate(device, (input, self.weight.borrow()))
     }
 }
 
@@ -91,7 +87,7 @@ where
     type Output = HbmTensor<f32, X, m![Stereo, { Symbol<S> }]>;
 
     fn forward(&self, device: &mut Device, input: &'x Frames<bf16, C, S, X>) -> Self::Output {
-        convolution::conv1d_banded(device, input, self.weight.tensor())
+        conv1d(device, (input, self.weight.tensor()))
     }
 }
 

@@ -39,7 +39,7 @@ impl<D: Scalar, S: M, O: M, Chips: M> Module<&HbmTensor<i32, Chips, m![1]>>
     type Output = HbmTensor<i32, Chips, O>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<i32, Chips, m![1]>) -> Self::Output {
-        table::byte_offset::<D, S, O, Chips>(device, input)
+        table::Pitch::<D, S>::of(device, input)
     }
 }
 
@@ -53,6 +53,6 @@ impl<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M> Module<&HbmTensor<i32, Chi
         device: &mut Device,
         ids: &HbmTensor<i32, Chips, Packets<Rows>>,
     ) -> Self::Output {
-        table::byte_offsets::<D, S, O, Rows, Chips>(device, ids)
+        table::Pitch::<D, S>::each(device, ids)
     }
 }

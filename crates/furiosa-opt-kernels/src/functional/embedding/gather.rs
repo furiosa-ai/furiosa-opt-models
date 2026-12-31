@@ -1,5 +1,6 @@
 //! Rows gathered by byte offset or by position.
 
+use crate::functional::embedding::{Embedding, embedding};
 use crate::functional::normalization::{Blocked, Offset, Spread};
 use crate::primitives::contramap::upload;
 use crate::primitives::{Entry, Keyed, Lengths, Transport, contramap, flat_map};
@@ -110,19 +111,21 @@ pub struct Prefix<Read, Sparse: M, Lengths> {
 pub(crate) type Span = live::Rows<512>;
 
 /// The rows of `input` at `offsets`, in the order of the offsets.
-pub fn embedding_list<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>(
-    device: &mut Device,
-    input: &RowStorage<W, D, Chips>,
-    offsets: &HbmTensor<i32, Chips, m![R]>,
-) -> HbmTensor<D, Chips, m![R, W]> {
-    if const { <Groups<R> as M>::SIZE == 1 } {
-        let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, offsets));
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
-    } else {
-        let mut output = HbmTensor::new();
-        for group in 0..<Groups<R> as M>::SIZE {
-            let mut index: Indices<Chips, R> = HbmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
+impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
+    Embedding<HbmTensor<D, Chips, m![R, W]>>
+    for (&RowStorage<W, D, Chips>, &HbmTensor<i32, Chips, m![R]>)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> HbmTensor<D, Chips, m![R, W]> {
+        let (input, offsets) = self;
+        if const { <Groups<R> as M>::SIZE == 1 } {
+            let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, offsets));
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
+        } else {
+            let mut output = HbmTensor::new();
+            for group in 0..<Groups<R> as M>::SIZE {
+                let mut index: Indices<Chips, R> = HbmTensor::new();
+                contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     offsets
@@ -133,34 +136,40 @@ pub fn embedding_list<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: 
                     index.view_mut(),
                 ),
             );
-            let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, &index));
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    selected.view(),
-                    output.view_mut().tile::<Groups<R>, 1, Write<W, R>>(group),
-                ),
-            );
+                let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, &index));
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        selected.view(),
+                        output.view_mut().tile::<Groups<R>, 1, Write<W, R>>(group),
+                    ),
+                );
+            }
+            output
         }
-        output
     }
 }
 
 /// Rows of a dense table, the table's rows any mapping before its features.
-pub fn embedding<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>(
-    device: &mut Device,
-    input: &HbmTensor<D, Chips, m![{ R }, W]>,
-    offsets: &HbmTensor<i32, Chips, m![C]>,
-) -> HbmTensor<D, Chips, m![C, W]> {
-    if const { <Groups<C> as M>::SIZE == 1 } {
-        let selected =
-            flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, offsets));
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
-    } else {
-        let mut output = HbmTensor::new();
-        for group in 0..<Groups<C> as M>::SIZE {
-            let mut index: Indices<Chips, C> = HbmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
+impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>
+    Embedding<HbmTensor<D, Chips, m![C, W]>>
+    for (
+        &HbmTensor<D, Chips, m![{ R }, W]>,
+        &HbmTensor<i32, Chips, m![C]>,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> HbmTensor<D, Chips, m![C, W]> {
+        let (input, offsets) = self;
+        if const { <Groups<C> as M>::SIZE == 1 } {
+            let selected =
+                flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, offsets));
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
+        } else {
+            let mut output = HbmTensor::new();
+            for group in 0..<Groups<C> as M>::SIZE {
+                let mut index: Indices<Chips, C> = HbmTensor::new();
+                contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     offsets
@@ -171,22 +180,25 @@ pub fn embedding<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips:
                     index.view_mut(),
                 ),
             );
-            let selected =
-                flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, &index));
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    selected.view(),
-                    output.view_mut().tile::<Groups<C>, 1, Write<W, C>>(group),
-                ),
-            );
+                let selected = flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(
+                    device,
+                    (input, &index),
+                );
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        selected.view(),
+                        output.view_mut().tile::<Groups<C>, 1, Write<W, C>>(group),
+                    ),
+                );
+            }
+            output
         }
-        output
     }
 }
 
 /// The blocks the read's indices name, laid out as its output.
-pub fn embedding_heads<
+impl<
     Heads: AxisName,
     Head: AxisName,
     C: M,
@@ -195,15 +207,17 @@ pub fn embedding_heads<
     I: M,
     Chips: M + 'static,
     D: MaterializableScalar,
->(
-    context: &mut Device,
-    Read { pool, indices, .. }: Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-) -> DmTensor<D, Chips, C, S, E> {
-    flat_map::<DmTensor<_, _, _, _, _>, (), _>(context, (Entry::from_layer(pool), indices))
+> Embedding<DmTensor<D, Chips, C, S, E>> for Read<'_, Heads, Head, C, S, E, I, Chips, D>
+{
+    #[inline(always)]
+    fn execute(self, context: &mut Device) -> DmTensor<D, Chips, C, S, E> {
+        let Read { pool, indices, .. } = self;
+        flat_map::<DmTensor<_, _, _, _, _>, (), _>(context, (Entry::from_layer(pool), indices))
+    }
 }
 
-/// As [`embedding_heads`], only up to each prefix length; what lies past it is unspecified.
-pub fn embedding_prefix<
+/// As [`Read`], only up to each prefix length; what lies past it is unspecified.
+impl<
     Heads: AxisName,
     Head: AxisName,
     C: M,
@@ -214,27 +228,30 @@ pub fn embedding_prefix<
     L: M,
     Chips: M + 'static,
     D: MaterializableScalar,
->(
-    context: &mut Device,
-    Prefix {
-        read: Read { pool, indices, .. },
-        lengths,
-        offset,
-        ..
-    }: Prefix<Read<'_, Heads, Head, C, S, E, I, Chips, D>, Sparse, &HbmTensor<i32, Chips, L>>,
-) -> DmTensor<D, Chips, C, S, E> {
-    flat_map::<DmTensor<_, _, _, _, _>, (), _>(
-        context,
-        (
-            Entry::from_layer(pool),
-            indices,
-            Lengths::<Sparse, _, true>::new(lengths, offset),
-        ),
-    )
+> Embedding<DmTensor<D, Chips, C, S, E>>
+    for Prefix<Read<'_, Heads, Head, C, S, E, I, Chips, D>, Sparse, &HbmTensor<i32, Chips, L>>
+{
+    #[inline(always)]
+    fn execute(self, context: &mut Device) -> DmTensor<D, Chips, C, S, E> {
+        let Prefix {
+            read: Read { pool, indices, .. },
+            lengths,
+            offset,
+            ..
+        } = self;
+        flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+            context,
+            (
+                Entry::from_layer(pool),
+                indices,
+                Lengths::<Sparse, _, true>::new(lengths, offset),
+            ),
+        )
+    }
 }
 
-/// As [`embedding_prefix`], the lengths read from scratchpad memory.
-pub fn embedding_scratch<
+/// As a [`Prefix`] of a read, the lengths read from scratchpad memory.
+impl<
     Heads: AxisName,
     Head: AxisName,
     C: M,
@@ -247,40 +264,47 @@ pub fn embedding_scratch<
     L: M,
     Chips: M + 'static,
     D: MaterializableScalar,
->(
-    context: &mut Device,
-    Prefix {
-        read: Read { pool, indices, .. },
-        lengths,
-        offset,
-        ..
-    }: Prefix<
+> Embedding<DmTensor<D, Chips, C, S, E>>
+    for Prefix<
         Read<'_, Heads, Head, C, S, E, I, Chips, D>,
         Sparse,
         &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
-    >,
-) -> DmTensor<D, Chips, C, S, E> {
-    flat_map::<DmTensor<_, _, _, _, _>, (), _>(
-        context,
-        (
-            Entry::from_layer(pool),
-            indices,
-            Lengths::<Sparse, _, true>::new(lengths, offset),
-        ),
-    )
+    >
+{
+    #[inline(always)]
+    fn execute(self, context: &mut Device) -> DmTensor<D, Chips, C, S, E> {
+        let Prefix {
+            read: Read { pool, indices, .. },
+            lengths,
+            offset,
+            ..
+        } = self;
+        flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+            context,
+            (
+                Entry::from_layer(pool),
+                indices,
+                Lengths::<Sparse, _, true>::new(lengths, offset),
+            ),
+        )
+    }
 }
 
 /// Tile `index` of `R` rows of the `rows` of `tile`, counted from its first row, among a launch's
 /// `hidden` rows, each at its blocked byte offset, in the feature slices a head reads.
-pub fn embedding_tile<Hidden: AxisName, Capacity: AxisName, R: AxisName>(
-    device: &mut Device,
-    hidden: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
-    rows: &HbmTensor<i32, Chip, m![Capacity]>,
-    tile: Live<(), Capacity>,
-    index: usize,
-) -> Spread<Hidden, R> {
-    let mut offsets = HbmTensor::<i32, Chip, m![R]>::new();
-    contramap::<_, { Transport::Tdma }, (), _>(
+impl<Hidden: AxisName, Capacity: AxisName, R: AxisName> Embedding<Spread<Hidden, R>>
+    for (
+        &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
+        &HbmTensor<i32, Chip, m![Capacity]>,
+        Live<(), Capacity>,
+        usize,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Spread<Hidden, R> {
+        let (hidden, rows, tile, index) = self;
+        let mut offsets = HbmTensor::<i32, Chip, m![R]>::new();
+        contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
             rows.view()
@@ -290,33 +314,43 @@ pub fn embedding_tile<Hidden: AxisName, Capacity: AxisName, R: AxisName>(
             offsets.view_mut(),
         ),
     );
-    flat_map::<Spread<Hidden, R>, Keyed<m![Capacity], m![Hidden]>, _>(device, (hidden, &offsets))
+        flat_map::<Spread<Hidden, R>, Keyed<m![Capacity], m![Hidden]>, _>(
+            device,
+            (hidden, &offsets),
+        )
+    }
 }
 
 /// The span `tile` of the same rows, gathered a wave of 128 at a time.
-pub fn embedding_span<Hidden: AxisName, Capacity: AxisName>(
-    device: &mut Device,
-    hidden: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
-    rows: &HbmTensor<i32, Chip, m![Capacity]>,
-    tile: Live<(), Capacity>,
-) -> Spread<Hidden, Span> {
-    type Wave = live::Rows<128>;
-    const { assert!(Capacity::SIZE.is_multiple_of(Span::SIZE)) };
-    let mut span: Spread<Hidden, Span> = DmTensor::new();
-    let (_, waves) = tile.groups::<Wave>();
-    for wave in 0..waves {
-        let gathered = embedding_tile::<_, _, Wave>(&mut *device, hidden, rows, tile, wave);
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                gathered.view(),
-                span.view_mut().tile::<m![Span / Wave], 1, m![
-                    Span / Wave = 1 #{!} (Span / Wave), Span % Wave, { Offset<Hidden> }
-                ]>(wave),
-            ),
-        );
+impl<Hidden: AxisName, Capacity: AxisName> Embedding<Spread<Hidden, Span>>
+    for (
+        &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
+        &HbmTensor<i32, Chip, m![Capacity]>,
+        Live<(), Capacity>,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Spread<Hidden, Span> {
+        let (hidden, rows, tile) = self;
+        type Wave = live::Rows<128>;
+        const { assert!(Capacity::SIZE.is_multiple_of(Span::SIZE)) };
+        let mut span: Spread<Hidden, Span> = DmTensor::new();
+        let (_, waves) = tile.groups::<Wave>();
+        for wave in 0..waves {
+            let gathered: Spread<Hidden, Wave> =
+                embedding(&mut *device, (hidden, rows, tile, wave));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    gathered.view(),
+                    span.view_mut().tile::<m![Span / Wave], 1, m![
+                        Span / Wave = 1 #{!} (Span / Wave), Span % Wave, { Offset<Hidden> }
+                    ]>(wave),
+                ),
+            );
+        }
+        span
     }
-    span
 }
 
 #[cfg(test)]

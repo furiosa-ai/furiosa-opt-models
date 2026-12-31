@@ -1,8 +1,8 @@
 //! Images as rows of patches, and back.
 
 use crate::Module;
-use crate::functional::convolution::image;
 use crate::functional::convolution::image::{ChannelFirst, ChannelLast, Grid, Image};
+use crate::functional::shape::reshape;
 use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -77,7 +77,7 @@ impl<
     type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
 
     fn forward(&self, device: &mut Device, image: &Image<C, H, W>) -> Self::Output {
-        image::patchify_channels::<C, H, W, Width, PatchHeight, PatchWidth>(device, image)
+        reshape(device, (image, ChannelFirst))
     }
 }
 
@@ -120,8 +120,6 @@ impl<
         device: &mut Device,
         rows: &Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>,
     ) -> Self::Output {
-        image::unpatchify_channels::<Channels, Height, Width, PatchHeight, PatchWidth, Packed>(
-            device, rows,
-        )
+        reshape(device, (rows, ChannelFirst))
     }
 }

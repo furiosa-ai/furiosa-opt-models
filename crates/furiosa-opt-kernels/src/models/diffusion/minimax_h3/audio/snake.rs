@@ -140,13 +140,13 @@ where
         // SAFETY: two phases of a block's rows are the doubled span's rows of that block.
         let activated: Blocked<bf16, C, S::Output, X> = unsafe { activated.reshape() };
         let mut upsampled = Frames::<bf16, C, S::Output, X>::new();
-        frames::store::<_, _, S::Output, _>(&mut *device, &activated, &mut upsampled);
+        <S::Output as Window>::store(&mut *device, &activated, &mut upsampled);
         frames::Edge::fill(&mut *device, &mut upsampled, 2 * S::SAMPLES);
         let filtered = self
             .down
             .forward(&mut *device, (&upsampled, PhantomData::<S>));
         let mut output = Frames::<bf16, C, S, X>::new();
-        frames::store::<_, _, S, _>(&mut *device, &filtered, &mut output);
+        S::store(&mut *device, &filtered, &mut output);
         frames::Zero::fill(&mut *device, &mut output, S::SAMPLES);
         output
     }

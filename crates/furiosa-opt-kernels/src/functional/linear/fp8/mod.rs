@@ -2,7 +2,8 @@
 
 use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Reduced, Slices};
-use crate::functional::elementwise::cast::cast_codes;
+use crate::functional::elementwise::cast;
+use crate::functional::elementwise::cast::CastTo;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 use crate::tensor::Chip;
@@ -42,6 +43,7 @@ pub fn linear<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCas
     input_scale: &Scale<Chips>,
 ) -> Vector<Out, D, Chips>
 where
+    bf16: CastTo<D>,
     f32: CastEngineCast<D>,
 {
     if const { D::BITS != 8 } {
@@ -57,7 +59,7 @@ where
             (),
             _,
         >(device, &output);
-        let output = cast_codes(device, wide);
+        let output = cast(device, wide);
         contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &output)
     }
 }
@@ -214,6 +216,7 @@ mod tests {
         input: &Vector<I>,
     ) -> Vector<O, D>
     where
+        bf16: CastTo<D>,
         f32: CastEngineCast<D>,
     {
         linear.forward(device, input)

@@ -2,7 +2,7 @@
 
 use super::greedy::{InDm, Tree};
 use crate::Module;
-use crate::functional::embedding::gather::{Span, embedding_span, embedding_tile};
+use crate::functional::embedding::{embedding, gather::Span};
 use crate::functional::linear::stream::Held;
 use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::indexing::Store;
@@ -29,7 +29,7 @@ impl<Capacity: AxisName> Selected<Capacity> {
         hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
         tile: Live<(), Capacity>,
     ) -> HbmTensor<bf16, Chip, m![Span, Width]> {
-        let rows = embedding_span(&mut *context, hidden, &self.rows, tile);
+        let rows: Spread<Width, Span> = embedding(&mut *context, (hidden, &self.rows, tile));
         Store.forward(&mut *context, &rows)
     }
 
@@ -117,7 +117,7 @@ impl<Width: AxisName, V: AxisName, Capacity: AxisName> Reader<'_, Width, V, Capa
         index: usize,
     ) {
         let rows: Spread<Width, R> =
-            embedding_tile(&mut *device, self.hidden, self.rows, self.tile, index);
+            embedding(&mut *device, (self.hidden, self.rows, self.tile, index));
         let selected = self.head.forward(&mut *device, &rows);
         Store.forward(
             device,

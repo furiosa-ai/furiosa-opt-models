@@ -1,8 +1,8 @@
 //! Rotations read from a table of every position's coefficients.
 
 use crate::Module;
-use crate::functional::rotary;
-use crate::functional::rotary::group::{Gather, Rotations, Tempered};
+use crate::functional::embedding::embedding;
+use crate::functional::rotary::group::{Gather, Table, Tempered};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
@@ -51,16 +51,23 @@ impl<Position: AxisName, R: AxisName> Module<&HbmTensor<i32, Chip, m![R]>> for T
         device: &mut Device,
         positions: &HbmTensor<i32, Chip, m![R]>,
     ) -> Self::Output {
-        rotary::group::temper::<Position, R>(device, positions)
+        Self::apply(device, positions)
     }
 }
 
-impl<Head: AxisName, Half: AxisName, All: AxisName, S: AxisName, F: Rotations<Half = Half>>
-    Module<Gather<'_, All, S, Half>> for SplitHalf<Head, F>
+impl<Head, Position, Half, All, S> Module<Gather<'_, All, S, Half>>
+    for SplitHalf<Head, &Table<Position, Half>>
+where
+    Head: AxisName,
+    Position: AxisName,
+    Half: AxisName,
+    All: AxisName,
+    S: AxisName,
 {
     type Output = ();
 
     fn forward(&self, device: &mut Device, input: Gather<'_, All, S, Half>) {
-        rotary::group::embedding::<Head, Half, All, S, F>(device, input, &self.frequency)
+        const { assert!(Head::SIZE == 2 * Half::SIZE) };
+        embedding(device, (input, self.frequency))
     }
 }

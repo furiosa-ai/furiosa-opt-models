@@ -6,7 +6,6 @@ use super::{self as text, Head};
 use crate::functional::attention::gqa::causal;
 pub use crate::functional::attention::gqa::causal::diagonal_mask;
 use crate::functional::embedding::Ids;
-use crate::functional::linear::panels;
 use crate::functional::linear::panels::Count;
 use crate::functional::rotary::Rotation;
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
@@ -80,7 +79,7 @@ impl Module<&Tokens> for text::Embedding<&Dram> {
             };
             let rows = self.forward(device, (&ids, Live::all()));
             let stored = Store.forward(device, &rows);
-            panels::write(device, &mut output, panel, &stored);
+            Count::write(device, &mut output, panel, &stored);
         }
         output
     }

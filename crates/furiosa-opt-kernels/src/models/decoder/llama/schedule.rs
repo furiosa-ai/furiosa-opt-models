@@ -14,11 +14,11 @@
 use super::{
     CONFIG, DEPTH, Dense, EPSILON, Groups, Hidden, Intermediate, LlamaForCausalLM, QWidth,
 };
-use crate::functional::activation::swiglu::swiglu;
+use crate::functional::activation::swiglu;
 use crate::functional::attention::full::paged;
 use crate::functional::linear::nvfp4::tiled::Weights;
 use crate::functional::linear::restore;
-use crate::functional::normalization::rms_norm_parts;
+use crate::functional::normalization::rms_norm;
 use crate::models::decoder::launch::{self, HiddenHbm, Launch, Norm, SCALE};
 use crate::models::decoder::{self, Capacity, Head, KvHeads, Reach, channel_scaled, dense};
 use crate::modules::activation::Silu;
@@ -549,8 +549,7 @@ fn forward(
                 device,
                 &this.input_layernorm.weight.tensor,
             );
-            let rows =
-                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+            let rows = rms_norm(device, (&x, &gain, F32::<EPSILON>));
             spread = contramap::<HiddenHbm<CONFIG>, { Transport::Tdma }, (), _>(
                 device,
                 (spread, t, &rows),
@@ -629,9 +628,7 @@ fn forward(
             };
 
             // # Gated feed-forward, an output tile at a time
-            let rows = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
-                device, &middle, &gain,
-            );
+            let rows = rms_norm(device, (&middle, &gain, F32::<EPSILON>));
             spread = contramap::<HiddenHbm<CONFIG>, { Transport::Tdma }, (), _>(
                 device,
                 (spread, t, &rows),
@@ -650,7 +647,7 @@ fn forward(
                         multiply(device, &rows, &w_gate, factor(&factors, entry(Kind::Gate)));
                     let up: MlpOut<R> =
                         multiply(device, &rows, &w_up, factor(&factors, entry(Kind::Up)));
-                    swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
+                    swiglu(device, (&gate, &up))
                 };
                 let place = inter
                     .view_mut()
@@ -666,7 +663,7 @@ fn forward(
                     multiply(device, &rows, &w_gate, factor(&factors, entry(Kind::Gate)));
                 let up: MlpOut<R> =
                     multiply(device, &rows, &w_up, factor(&factors, entry(Kind::Up)));
-                swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
+                swiglu(device, (&gate, &up))
             };
             let place = inter
                 .view_mut()
@@ -721,8 +718,7 @@ fn forward(
                 device,
                 &this.input_layernorm.weight.tensor,
             );
-            let rows =
-                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+            let rows = rms_norm(device, (&x, &gain, F32::<EPSILON>));
             spread = contramap::<HiddenHbm<CONFIG>, { Transport::Tdma }, (), _>(
                 device,
                 (spread, t, &rows),
@@ -819,9 +815,7 @@ fn forward(
             };
 
             // # Gated feed-forward, an output tile at a time
-            let rows = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
-                device, &middle, &gain,
-            );
+            let rows = rms_norm(device, (&middle, &gain, F32::<EPSILON>));
             spread = contramap::<HiddenHbm<CONFIG>, { Transport::Tdma }, (), _>(
                 device,
                 (spread, t, &rows),
@@ -849,7 +843,7 @@ fn forward(
                         Contract::<MlpOut<R>, { Transport::Direct(Tu::Main) }>::new(),
                         (&rows, &w_up),
                     );
-                    swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
+                    swiglu(device, (&gate, &up))
                 };
                 let place = inter
                     .view_mut()
@@ -874,7 +868,7 @@ fn forward(
                     Contract::<MlpOut<R>, { Transport::Direct(Tu::Main) }>::new(),
                     (&rows, &w_up),
                 );
-                swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
+                swiglu(device, (&gate, &up))
             };
             let place = inter
                 .view_mut()
@@ -926,8 +920,7 @@ fn forward(
             let x = contramap::<Act<Wide>, { Transport::Tdma }, (), _>(device, (&input, t));
             let x: Residual<Wide> = Convert::<f32>::new().forward(device, &x);
             x_hbm = contramap::<ResidualHbm, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
-            let x =
-                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &x, &gain);
+            let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
             spread =
                 contramap::<HiddenHbm<CONFIG>, { Transport::Tdma }, (), _>(device, (spread, t, &x));
         }
@@ -1055,9 +1048,7 @@ fn forward(
                 };
                 middle =
                     contramap::<ResidualHbm, { Transport::Tdma }, (), _>(device, (middle, t, &m));
-                let m = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
-                    device, &m, &gain,
-                );
+                let m = rms_norm(device, (&m, &gain, F32::<EPSILON>));
                 spread = contramap::<HiddenHbm<CONFIG>, { Transport::Tdma }, (), _>(
                     device,
                     (spread, t, &m),
@@ -1086,8 +1077,7 @@ fn forward(
                 device,
                 (middle, last_rows, &m),
             );
-            let m =
-                rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(device, &m, &gain);
+            let m = rms_norm(device, (&m, &gain, F32::<EPSILON>));
             spread = contramap::<HiddenHbm<CONFIG>, { Transport::Tdma }, (), _>(
                 device,
                 (spread, last_rows, &m),
@@ -1127,7 +1117,7 @@ fn forward(
                                 Contract::<MlpOut<Wide>, { Transport::Direct(Tu::Main) }>::new(),
                                 (&register, &w_up),
                             );
-                            swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
+                            swiglu(device, (&gate, &up))
                         };
                         let place = inter
                             .view_mut()
@@ -1149,7 +1139,7 @@ fn forward(
                             Contract::<MlpOut<Wide>, { Transport::Direct(Tu::Main) }>::new(),
                             (&register, &w_up),
                         );
-                        swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
+                        swiglu(device, (&gate, &up))
                     };
                     let place = inter
                         .view_mut()
@@ -1187,7 +1177,7 @@ fn forward(
                             Contract::<MlpOut<Wide>, { Transport::Direct(Tu::Main) }>::new(),
                             (&register, &w_up),
                         );
-                        swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
+                        swiglu(device, (&gate, &up))
                     };
                     let place = inter
                         .view_mut()
@@ -1209,7 +1199,7 @@ fn forward(
                         Contract::<MlpOut<Wide>, { Transport::Direct(Tu::Main) }>::new(),
                         (&register, &w_up),
                     );
-                    swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up)
+                    swiglu(device, (&gate, &up))
                 };
                 let place = inter
                     .view_mut()
@@ -1288,9 +1278,7 @@ fn forward(
                 register = contramap::<DownTrf<Wide>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &rows,
                 );
-                let normed = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
-                    device, &sum, &gain,
-                );
+                let normed = rms_norm(device, (&sum, &gain, F32::<EPSILON>));
                 x_hbm =
                     contramap::<ResidualHbm, { Transport::Tdma }, (), _>(device, (x_hbm, t, &sum));
                 spread = contramap::<HiddenHbm<CONFIG>, { Transport::Tdma }, (), _>(
@@ -1322,9 +1310,7 @@ fn forward(
                 );
                 dense::add(device, &residual, &added)
             };
-            let normed = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
-                device, &sum, &gain,
-            );
+            let normed = rms_norm(device, (&sum, &gain, F32::<EPSILON>));
             x_hbm = contramap::<ResidualHbm, { Transport::Tdma }, (), _>(
                 device,
                 (x_hbm, last_rows, &sum),

@@ -1,6 +1,7 @@
 //! RoPE for head panels already present in the norm's SRAM layout.
 
-use super::{CoefficientRows, Half, OutputHalf, Rotation, Row};
+use super::{CoefficientRows, Half, OutputHalf, Rotate, Rotation, Row};
+use crate::functional::normalization;
 use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Unzip;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
@@ -8,13 +9,15 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// Normalized heads remain in the norm's feature slices until rotary consumes them.
-pub(crate) type NormalizedHeads<N, R, H, Chips> = DmTensor<
-    bf16,
-    Chips,
-    crate::functional::normalization::Cluster,
-    crate::functional::normalization::FeatureSlices<H>,
-    m![N, R, H % ({ Symbol<crate::functional::normalization::Chunk<H>> })],
->;
+pub struct NormalizedHeads<N: AxisName, R: AxisName, H: AxisName, Chips: M>(
+    pub(crate)  DmTensor<
+        bf16,
+        Chips,
+        normalization::Cluster,
+        normalization::FeatureSlices<H>,
+        m![N, R, H % ({ Symbol<normalization::Chunk<H>> })],
+    >,
+);
 
 /// Keep at most four slices per token. Each slice rotates whole heads.
 #[derive(Clone, Debug)]
@@ -34,94 +37,101 @@ pub(crate) type Table<R, Head, Chips> = (
 );
 
 /// Rotate one panel of already normalized heads without round-tripping through HBM.
-pub(crate) fn rotate_normalized<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>(
-    device: &mut Device,
-    input: &NormalizedHeads<N, R, Head, Chips>,
-    rotation: &Rotation<Head, Chips, R>,
-) -> HbmTensor<bf16, Chips, m![R, N, Head]> {
-    type Groups<R> = m![R / (R / 2)];
-    type Lanes<R, N> = m![R % (R / 2), N / ({ Symbol<HeadsPerSlice<N>> }) # 4];
-    type Local<N> = m![N % ({ Symbol<HeadsPerSlice<N>> })];
-    type HalfWidth<H> = Symbol<Row<H>>;
-    const {
-        assert!(R::SIZE > 0 && R::SIZE.is_multiple_of(2) && R::SIZE / 2 * 4 <= 256);
-        assert!(
-            (Head::SIZE / 2).is_multiple_of(crate::functional::normalization::Chunk::<Head>::SIZE)
-        );
-    }
-    type Products<N, H> = m![{ Local<N> }, OutputHalf, Half, { HalfWidth<H> }];
-    type Factors<H> = m![OutputHalf, Half, { HalfWidth<H> }];
-    type FactorView<H> = m![OutputHalf, Half = 1 #{!} 2, { HalfWidth<H> }];
-    type Rotated<N, H> = m![{ Local<N> }, OutputHalf, { HalfWidth<H> }];
-    let mut values = DmTensor::<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>::new();
-    contramap::<_, { Transport::Tdma }, (), _>(
+impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>
+    Rotate<HbmTensor<bf16, Chips, m![R, N, Head]>>
+    for (
+        &NormalizedHeads<N, R, Head, Chips>,
+        &Rotation<Head, Chips, R>,
+    )
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> HbmTensor<bf16, Chips, m![R, N, Head]> {
+        let (input, rotation) = self;
+        type Groups<R> = m![R / (R / 2)];
+        type Lanes<R, N> = m![R % (R / 2), N / ({ Symbol<HeadsPerSlice<N>> }) # 4];
+        type Local<N> = m![N % ({ Symbol<HeadsPerSlice<N>> })];
+        type HalfWidth<H> = Symbol<Row<H>>;
+        const {
+            assert!(R::SIZE > 0 && R::SIZE.is_multiple_of(2) && R::SIZE / 2 * 4 <= 256);
+            assert!((Head::SIZE / 2).is_multiple_of(normalization::Chunk::<Head>::SIZE));
+        }
+        type Products<N, H> = m![{ Local<N> }, OutputHalf, Half, { HalfWidth<H> }];
+        type Factors<H> = m![OutputHalf, Half, { HalfWidth<H> }];
+        type FactorView<H> = m![OutputHalf, Half = 1 #{!} 2, { HalfWidth<H> }];
+        type Rotated<N, H> = m![{ Local<N> }, OutputHalf, { HalfWidth<H> }];
+        let mut values = DmTensor::<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>::new();
+        contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
-            input.view().relabel::<
+            input.0.view().relabel::<
                     Chips,
-                    crate::functional::normalization::Cluster,
-                    m![{ m![Half, { HalfWidth<Head> } / ({ Symbol<crate::functional::normalization::Chunk<Head>> })] } # 256],
-                    m![N, R, { HalfWidth<Head> } % ({ Symbol<crate::functional::normalization::Chunk<Head>> })],
+                    normalization::Cluster,
+                    m![{ m![Half, { HalfWidth<Head> } / ({ Symbol<normalization::Chunk<Head>> })] } # 256],
+                    m![N, R, { HalfWidth<Head> } % ({ Symbol<normalization::Chunk<Head>> })],
                 >(),
             values.view_mut(),
         ),
     );
-    let mut factors: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Factors<Head>> = DmTensor::new();
-    let mut land = |device: &mut Device, data: &CoefficientRows<R, Head, Chips>, half| {
-        let data = data
-            .view()
-            .relabel::<Chips, m![R, OutputHalf, { HalfWidth<Head> }]>();
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                data,
-                factors
-                    .view_mut()
-                    .tile::<m![Half], 1, FactorView<Head>>(half),
-            ),
+        let mut factors: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Factors<Head>> =
+            DmTensor::new();
+        let mut land = |device: &mut Device, data: &CoefficientRows<R, Head, Chips>, half| {
+            let data = data
+                .view()
+                .relabel::<Chips, m![R, OutputHalf, { HalfWidth<Head> }]>();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    data,
+                    factors
+                        .view_mut()
+                        .tile::<m![Half], 1, FactorView<Head>>(half),
+                ),
+            );
+        };
+        land(device, &rotation.low, 0);
+        land(device, &rotation.high, 1);
+        type Order<Outer, H> = Packets<
+            m![{ Outer }, Half, { HalfWidth<H> } / 8],
+            m![{ HalfWidth<H> } % 8],
+            m![{ HalfWidth<H> } % 8],
+            m![{ Outer }, Half, { HalfWidth<H> } / 16],
+            m![{ HalfWidth<H> } % 16],
+        >;
+        let factors = contramap::<
+            VrfTensor<f32, Chips, Groups<R>, Lanes<R, N>, Factors<Head>>,
+            { Transport::Direct(Tu::Sub) },
+            Order<m![OutputHalf], Head>,
+            _,
+        >(&mut *device, factors.view());
+        // Round each product to BF16 before summing to match the scalar rotary contract.
+        let products = map(
+            &mut *device,
+            Map::<
+                DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>,
+                Order<m![{ Local<N> }, OutputHalf], Head>,
+            >::on(|x| x.narrow().mul(&factors).widen()),
+            values.view(),
         );
-    };
-    land(device, &rotation.low, 0);
-    land(device, &rotation.high, 1);
-    type Order<Outer, H> = Packets<
-        m![{ Outer }, Half, { HalfWidth<H> } / 8],
-        m![{ HalfWidth<H> } % 8],
-        m![{ HalfWidth<H> } % 8],
-        m![{ Outer }, Half, { HalfWidth<H> } / 16],
-        m![{ HalfWidth<H> } % 16],
-    >;
-    let factors = contramap::<
-        VrfTensor<f32, Chips, Groups<R>, Lanes<R, N>, Factors<Head>>,
-        { Transport::Direct(Tu::Sub) },
-        Order<m![OutputHalf], Head>,
-        _,
-    >(&mut *device, factors.view());
-    // Round each product to BF16 before summing to match the scalar rotary contract.
-    let products = map(
-        &mut *device,
-        Map::<
-            DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>,
-            Order<m![{ Local<N> }, OutputHalf], Head>,
-        >::on(|x| x.narrow().mul(&factors).widen()),
-        values.view(),
-    );
-    let output = zip_with(
-        &mut *device,
-        ZipWith::<
-            DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>>,
-            Unzip<Half, m![{ Local<N> }, OutputHalf], m![{ HalfWidth<Head> } / 16], 16>,
-        >::eights(|halves, ()| halves.narrow().zip_add().widen()),
-        products.view(),
-    );
-    let output = output.relabel::<Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>();
-    contramap::<HbmTensor<bf16, Chips, m![R, N, Head]>, { Transport::Tdma }, (), _>(device, &output)
+        let output = zip_with(
+            &mut *device,
+            ZipWith::<
+                DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>>,
+                Unzip<Half, m![{ Local<N> }, OutputHalf], m![{ HalfWidth<Head> } / 16], 16>,
+            >::eights(|halves, ()| halves.narrow().zip_add().widen()),
+            products.view(),
+        );
+        let output = output.relabel::<Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>();
+        contramap::<HbmTensor<bf16, Chips, m![R, N, Head]>, { Transport::Tdma }, (), _>(
+            device, &output,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::functional::normalization::panels::apply_norm_heads;
+
     use crate::modules::normalization::UnitRmsNorm;
     use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
@@ -138,9 +148,13 @@ mod tests {
         norm: &Norm,
         rotation: &Rotation<Head, Chip, Panel>,
     ) -> HbmTensor<bf16, Chip, m![Panel, Heads, Head]> {
-        let normalized =
-            apply_norm_heads(device, |device, rows| norm.forward(device, rows), input, 0);
-        rotate_normalized(device, &normalized, rotation)
+        let normalized = NormalizedHeads::from_heads(
+            device,
+            |device, rows| norm.forward(device, rows),
+            input,
+            0,
+        );
+        super::super::rotate(device, (&normalized, rotation))
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -186,7 +200,7 @@ mod tests {
         // Each head has equal numbers of magnitudes 1 and 2, scaled by an integer in 1..=3.
         let normalized = |at| {
             let gain = (at / Head::SIZE % 3 + 1) as f32;
-            let epsilon = f32::from_bits(crate::functional::normalization::EPSILON as u32);
+            let epsilon = f32::from_bits(normalization::EPSILON as u32);
             bf16::from_f32(sign(at) * magnitude(at) * gain / (2.5 * gain * gain + epsilon).sqrt())
                 .to_f32()
         };

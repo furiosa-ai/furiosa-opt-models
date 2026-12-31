@@ -1,18 +1,92 @@
 //! Activation functions, each one function of one element, the gated MLP's SwiGLU, and the
 //! elementwise arithmetic they share.
 
-use crate::functional::elementwise::{Registers, Rows, Window};
+use crate::functional::elementwise::{Elements, Registers, Rows, Slices, Window};
 use crate::functional::normalization::Spread;
 use crate::functional::shape::packed::Timestep;
+use crate::primitives::hardware::engine::VRF;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::layout::Flat;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
+pub use softplus::softplus;
+
 pub mod softplus;
 pub mod swiglu;
 
-type FlatE<E> = m![{ Symbol<Flat<E>> }];
+/// The rows of an activation, by where they lie: [`silu`].
+pub trait Silu {
+    type Output;
+
+    fn execute(self, device: &mut Device) -> Self::Output;
+}
+
+/// The gate and the up projection of a gated MLP, by how they lie: [`swiglu()`].
+pub trait Swiglu {
+    type Output;
+
+    fn execute(self, device: &mut Device) -> Self::Output;
+}
+
+/// `x * sigmoid(x)`.
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M> Silu
+    for &HbmTensor<D, Chips, S>
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let input = self;
+        Window::<S>::map(device, input, |device, input| {
+            map(
+                device,
+                Map::<Rows<f32, S, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
+                input.view(),
+            )
+        })
+    }
+}
+
+/// `x * sigmoid(x)` of every row of one launch in feature slices, in FP32, rounded to BF16 once;
+/// the result keeps their live rows.
+impl<W: AxisName, R: AxisName, Chips: M + 'static> Silu for &Live<Spread<W, R, Chips>, R> {
+    type Output = Live<Spread<W, R, Chips>, R>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let input = self;
+        let value = map(
+            device,
+            Map::<Spread<W, R, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
+            input.value().view(),
+        );
+        input.with(value)
+    }
+}
+
+/// `bf16(silu(t))` of each timestep's time embedding, FP32 inside and rounded once.
+impl<In: AxisName, Chips: M> Silu for HbmTensorView<'_, f32, Chips, m![Timestep, In]> {
+    type Output = DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let time = self;
+        let in_dm = contramap::<
+            DmTensor<f32, Chips, m![2], m![1 # 256], m![Timestep, In]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, time);
+        map(
+            device,
+            Map::<DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>>::on(|x| {
+                x.stash().sigmoid().mul(Stash)
+            }),
+            in_dm.view(),
+        )
+    }
+}
 
 /// `x * sigmoid(1.702 * x)`.
 pub fn quick_gelu<
@@ -55,7 +129,8 @@ pub fn gelu<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips:
     })
 }
 
-/// The tanh approximation of GELU.
+/// `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))`, the tanh approximation of GELU, in FP32 over
+/// three passes.
 pub fn gelu_tanh<
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     S: M + 'static,
@@ -64,20 +139,51 @@ pub fn gelu_tanh<
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
-    Window::<S>::map(device, input, |device, input| new_gelu_rows(device, &input))
-}
-
-/// `x * sigmoid(x)`.
-pub fn silu<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
-    device: &mut Device,
-    input: &HbmTensor<D, Chips, S>,
-) -> HbmTensor<D, Chips, S> {
+    const {
+        assert!(
+            <Elements<S> as M>::SIZE.is_multiple_of(8)
+                && <Elements<S> as M>::SIZE * size_of::<f32>() <= VRF,
+            "the tanh GELU keeps a slice's inputs in one register"
+        );
+    }
+    type FlatE<S> = m![{ Symbol<Flat<Elements<S>>> }];
+    // `1 + 0.044715 x^2`, the tanh of it times `sqrt(2/pi) x`, then the product.
     Window::<S>::map(device, input, |device, input| {
-        map(
+        // SAFETY: flattening preserves slice ownership and contiguous element order.
+        let input = unsafe {
+            input
+                .view()
+                .reshape::<Chips, m![1 # 2], Slices<S>, FlatE<S>>()
+        };
+        let source = contramap::<
+            VrfTensor<f32, Chips, m![1 # 2], Slices<S>, FlatE<S>>,
+            { Transport::Direct(Tu::Sub) },
+            (),
+            _,
+        >(&mut *device, input.clone());
+        let square = zip_with(
+            &mut *device,
+            ZipWith::<DmTensor<f32, Chips, m![1 # 2], Slices<S>, FlatE<S>>>::on(|x, source| {
+                x.mul(source).mul1(0.044715_f32).add(1_f32)
+            }),
+            (input, &source),
+        );
+        let tanh = zip_with(
+            &mut *device,
+            ZipWith::<DmTensor<f32, Chips, m![1 # 2], Slices<S>, FlatE<S>>>::on(|x, source| {
+                x.mul(source).mul1(0.797_884_6_f32).tanh()
+            }),
+            (square.view(), &source),
+        );
+        let output = zip_with(
             device,
-            Map::<Rows<f32, S, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
-            input.view(),
-        )
+            ZipWith::<DmTensor<f32, Chips, m![1 # 2], Slices<S>, FlatE<S>>>::on(|x, source| {
+                x.add(1_f32).mul(source).mul1(0.5_f32)
+            }),
+            (tanh.view(), &source),
+        );
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     })
 }
 
@@ -109,82 +215,16 @@ pub fn tanh<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips:
     })
 }
 
-/// `x * sigmoid(x)` of every row of one launch in feature slices, in FP32, rounded to BF16 once;
-/// the result keeps their live rows.
-pub fn silu_rows<W: AxisName, R: AxisName, Chips: M + 'static>(
-    device: &mut Device,
-    input: &Live<Spread<W, R, Chips>, R>,
-) -> Live<Spread<W, R, Chips>, R> {
-    let value = map(
-        device,
-        Map::<Spread<W, R, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
-        input.value().view(),
-    );
-    input.with(value)
+/// `x * sigmoid(x)` in FP32, rounded once.
+#[inline(always)]
+pub fn silu<A: Silu>(device: &mut Device, args: A) -> A::Output {
+    args.execute(device)
 }
 
-/// `bf16(silu(t))` of each timestep's time embedding, FP32 inside and rounded once.
-pub fn silu_time<In: AxisName, Chips: M>(
-    device: &mut Device,
-    time: HbmTensorView<'_, f32, Chips, m![Timestep, In]>,
-) -> DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]> {
-    let in_dm = contramap::<
-        DmTensor<f32, Chips, m![2], m![1 # 256], m![Timestep, In]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, time);
-    map(
-        device,
-        Map::<DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>>::on(|x| {
-            x.stash().sigmoid().mul(Stash)
-        }),
-        in_dm.view(),
-    )
-}
-
-/// `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))` in FP32 over three DM round trips:
-/// `1 + 0.044715 x^2`, the tanh of it times `sqrt(2/pi) x`, the product.
-fn new_gelu_rows<D: CommitScalar<Lane = f32> + FetchCast<f32>, X: M, C: M, S: M, E: M + 'static>(
-    device: &mut Device,
-    input: &DmTensor<D, X, C, S, E>,
-) -> DmTensor<f32, X, C, S, E> {
-    const {
-        assert!(
-            E::SIZE.is_multiple_of(8)
-                && E::SIZE * size_of::<f32>() <= crate::primitives::hardware::engine::VRF,
-            "NewGelu keeps a slice's inputs in one register"
-        );
-    }
-    type Values<D, X, C, S, E> = DmTensor<D, X, C, S, FlatE<E>>;
-    // SAFETY: flattening preserves slice ownership and contiguous element order.
-    let input = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-    let source =
-        contramap::<VrfTensor<f32, X, C, S, FlatE<E>>, { Transport::Direct(Tu::Sub) }, (), _>(
-            &mut *device,
-            input.clone(),
-        );
-    let square = zip_with(
-        &mut *device,
-        ZipWith::<Values<f32, X, C, S, E>>::on(|x, source| {
-            x.mul(source).mul1(0.044715_f32).add(1_f32)
-        }),
-        (input, &source),
-    );
-    let tanh = zip_with(
-        &mut *device,
-        ZipWith::<Values<f32, X, C, S, E>>::on(|x, source| {
-            x.mul(source).mul1(0.797_884_6_f32).tanh()
-        }),
-        (square.view(), &source),
-    );
-    let output = zip_with(
-        device,
-        ZipWith::<Values<f32, X, C, S, E>>::on(|x, source| x.add(1_f32).mul(source).mul1(0.5_f32)),
-        (tanh.view(), &source),
-    );
-    // SAFETY: inverse of the local flattening above.
-    unsafe { output.reshape() }
+/// `silu(gate) * up`.
+#[inline(always)]
+pub fn swiglu<A: Swiglu>(device: &mut Device, args: A) -> A::Output {
+    args.execute(device)
 }
 
 #[cfg(test)]

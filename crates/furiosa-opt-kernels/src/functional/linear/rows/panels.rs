@@ -1,7 +1,8 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
 use super::{InDm, KeptOutputs, LiveProjection, Load, PassOutputs, Result, RowBlock, Rows, Store};
-use crate::functional::linear::panels::{Count, FeatureBlock, FeaturePanels, read};
+use crate::functional::activation::Swiglu;
+use crate::functional::linear::panels::{Count, FeatureBlock, FeaturePanels};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
@@ -51,7 +52,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Load<I, O, T, C>
     fn to_dm(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
         const { assert!(RowBlock::<T>::SIZE == T::SIZE) };
         <RowPanel<T, I, C> as Load<I, O, T, C>>::to_dm(
-            &read::<R, T, _, _, _>(self.0, panel),
+            &Count::<R, T>::read(self.0, panel),
             device,
             0,
             landed,
@@ -165,6 +166,32 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Stor
     }
 }
 
+impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M, X: Load<I, O, T, C, Envelope = R>>
+    Swiglu
+    for (
+        &HbmTensor<bf16, C, m![O, I]>,
+        &HbmTensor<bf16, C, m![O, I]>,
+        &X,
+        &Live<(), R, T>,
+    )
+{
+    type Output = FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (gate, up, input, work) = self;
+        let mut output = FeaturePanels::new();
+        LiveProjection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(
+            device,
+            up,
+            input,
+            work,
+            &mut output,
+        );
+        output
+    }
+}
+
 /// The live rows, each its heads in order, through `weight`.
 pub(crate) fn linear_heads<I, O, Heads, Head, R, T, C>(
     device: &mut Device,
@@ -257,29 +284,4 @@ fn project<I, O, R, T, C, X, Y>(
         work.with(()),
         output,
     );
-}
-
-pub(crate) fn swiglu<
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M,
-    X: Load<I, O, T, C, Envelope = R>,
->(
-    device: &mut Device,
-    gate: &HbmTensor<bf16, C, m![O, I]>,
-    up: &HbmTensor<bf16, C, m![O, I]>,
-    input: &X,
-    work: &Live<(), R, T>,
-) -> FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C> {
-    let mut output = FeaturePanels::new();
-    LiveProjection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(
-        device,
-        up,
-        input,
-        work,
-        &mut output,
-    );
-    output
 }

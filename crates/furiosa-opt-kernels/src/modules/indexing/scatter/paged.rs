@@ -16,7 +16,7 @@ impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + '
     type Output = ();
 
     fn forward(&self, device: &mut Device, rows: Rows<'_, Reach, Heads, Head, R, Chips>) {
-        scatter::scatter_rows(device, rows)
+        scatter(device, rows)
     }
 }
 
@@ -111,7 +111,7 @@ impl<
             (usize, Range<usize>),
         ),
     ) -> Self::Output {
-        scatter::scatter_codes(device, pool, slots, rows, at)
+        scatter(device, (pool, slots, rows, at))
     }
 }
 
@@ -150,6 +150,6 @@ impl<
             (usize, usize),
         ),
     ) -> Self::Output {
-        scatter::scatter_code_tile(device, pool, slots, rows, at)
+        scatter(device, (pool, slots, rows, at))
     }
 }

@@ -3,7 +3,8 @@
 use crate::Module;
 use crate::functional::attention::flash;
 use crate::functional::embedding::gather::RowStorage;
-use crate::functional::shape::packed::{RowInputs, Span, Timestep, cat_rows, trim};
+use crate::functional::shape::packed::{RowInputs, Span, Timestep};
+use crate::functional::shape::{cat, reshape};
 use crate::models::diffusion::minimax_h3::{
     denoiser,
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
@@ -11,7 +12,7 @@ use crate::models::diffusion::minimax_h3::{
 };
 use crate::modules::attention;
 use crate::modules::indexing::Gather;
-use crate::tensor::live::Rows;
+use crate::tensor::live::{Live, Rows};
 use crate::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 
@@ -94,10 +95,13 @@ impl<'i, 'e, R: AxisName, T: AxisName, A: AxisName, V: AxisName>
         ),
     ) -> Self::Output {
         let embedded = self.time_embedder.forward(device, times);
-        let time = trim(device, &embedded);
+        let time = reshape(
+            device,
+            Live::all().subrange(0, Timestep::SIZE).with(&embedded),
+        );
         let video = self.video_patch_proj.forward(device, video);
         let audio = self.audio_patch_proj.forward(device, audio);
-        let hidden = cat_rows(device, (text, &audio, &video), &rows.read()).into_value();
+        let hidden = cat(device, ((text, &audio, &video), &rows.read())).into_value();
         (hidden, time)
     }
 }

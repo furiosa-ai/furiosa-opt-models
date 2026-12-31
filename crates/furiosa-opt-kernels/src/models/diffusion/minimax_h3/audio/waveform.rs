@@ -4,7 +4,6 @@
 //! Each stereo channel retains its own contiguous span, including computed rows past the live
 //! samples. The caller supplies zeros in the input frame's padding rows.
 use crate::Module;
-use crate::functional::convolution::frames;
 use crate::functional::convolution::frames::{Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
 pub use crate::functional::convolution::{Band, Lag, Lane, Term};
 use crate::primitives::contract::Nest;
@@ -47,10 +46,8 @@ where
         type Rows<C, S, X> =
             DmTensor<bf16, X, m![Stereo], Blocks<S>, m![{ Symbol<Groups<S>> }, Lag, C]>;
         // SAFETY: a group's eight lags are the block's consecutive rows; only the axes are renamed.
-        let near: Rows<C, S, X> =
-            unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3).reshape() };
-        let far: Rows<C, S, X> =
-            unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3 + 8).reshape() };
+        let near: Rows<C, S, X> = unsafe { S::read(&mut *device, input, LEAD - 3).reshape() };
+        let far: Rows<C, S, X> = unsafe { S::read(&mut *device, input, LEAD - 3 + 8).reshape() };
         let band = contramap::<
             DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Lane, Term, Lag, C]>,
             { Transport::Tdma },

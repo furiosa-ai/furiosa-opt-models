@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::functional::convolution::image::Vector;
-use crate::functional::elementwise::add::addcmul;
+use crate::functional::elementwise::addcmul;
 use crate::tensor::layout::Single;
 use crate::tensor::memory::{Rows, Transfer};
 use furiosa_opt_std::prelude::*;
@@ -66,6 +66,6 @@ impl<W: AxisName, R: AxisName, Chips: M>
             &HbmTensor<f32, Chips, m![Single, W]>,
         ),
     ) -> Self::Output {
-        addcmul(device, input, branch, gate)
+        addcmul(device, (input, branch, gate))
     }
 }

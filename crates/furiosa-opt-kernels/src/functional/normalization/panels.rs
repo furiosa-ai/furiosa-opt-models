@@ -1,7 +1,7 @@
 //! Apply a row norm at the projection's panel or head layout.
 
 use super::{Blocked, Chunk, Element, Spread};
-use crate::functional::linear::panels::{Count, FeaturePanels, read, read_heads};
+use crate::functional::linear::panels::{Count, FeaturePanels};
 use crate::functional::rotary::NormalizedHeads;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
@@ -16,93 +16,105 @@ pub(crate) type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type N<R, T> = Symbol<Count<R, T>>;
 type NormPanel<W, T, C> = Spread<W, T, C>;
 
-/// Apply an existing norm on row panels and leave each result in contiguous feature blocks.
-pub(crate) fn apply_norm<R: AxisName, T: AxisName, C: M, W: AxisName>(
-    device: &mut Device,
-    mut norm: impl FnMut(&mut Device, &NormPanel<W, T, C>) -> NormPanel<W, T, C>,
-    input: &Rows<R, W, C>,
-    work: &Live<(), R, T>,
-) -> FeaturePanels<W, Chunk<W>, R, T, C> {
-    let mut output = FeaturePanels::new();
-    for panel in 0..work.blocks() {
-        let rows = read::<R, T, _, _, _>(input, panel);
-        let rows = contramap::<NormPanel<W, T, C>, { Transport::Tdma }, (), _>(device, &rows);
-        let normalized = norm(device, &rows);
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                normalized.view(),
-                output.view_mut().tile::<m![{ N<R, T> }], 1, m![
-                    { N<R, T> } = 1 #{!} ({ N<R, T> }), { Blocked<W, T> },
-                ]>(panel),
-            ),
-        );
+impl<R: AxisName, T: AxisName, C: M, W: AxisName> FeaturePanels<W, Chunk<W>, R, T, C> {
+    /// Apply an existing norm on row panels and leave each result in contiguous feature blocks.
+    #[inline(always)]
+    pub(crate) fn normalize(
+        device: &mut Device,
+        mut norm: impl FnMut(&mut Device, &NormPanel<W, T, C>) -> NormPanel<W, T, C>,
+        input: &Rows<R, W, C>,
+        work: &Live<(), R, T>,
+    ) -> Self {
+        let mut output = Self::new();
+        for panel in 0..work.blocks() {
+            let rows = Count::<R, T>::read(input, panel);
+            let rows = contramap::<NormPanel<W, T, C>, { Transport::Tdma }, (), _>(device, &rows);
+            let normalized = norm(device, &rows);
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    normalized.view(),
+                    output.view_mut().tile::<m![{ N<R, T> }], 1, m![
+                        { N<R, T> } = 1 #{!} ({ N<R, T> }), { Blocked<W, T> },
+                    ]>(panel),
+                ),
+            );
+        }
+        output
     }
-    output
 }
 
-/// Normalize a panel whose feature blocks already hold all rows for one head.
-pub(crate) fn apply_norm_blocked<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
-    device: &mut Device,
-    norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
-    input: &ProjectedHeads<R, Heads, H, T, C>,
-    panel: usize,
-) -> NormalizedHeads<Heads, T, H, C> {
-    let input = input
+impl<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>
+    ProjectedHeads<R, Heads, H, T, C>
+{
+    /// Normalize a panel whose feature blocks already hold all rows for one head.
+    #[inline(always)]
+    pub(crate) fn normalize(
+        &self,
+        device: &mut Device,
+        norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
+        panel: usize,
+    ) -> NormalizedHeads<Heads, T, H, C> {
+        let input = self
         .0
         .view()
         .tile::<m![{ N<R, T> }], 1, m![{ N<R, T> } = 1 # ({ N<R, T> }), Heads, { Blocked<H, T> }]>(
             panel,
         );
-    heads(device, norm, |device, head| {
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            input.clone().tile::<m![Heads], 1, m![
-                { N<R, T> } = 1 # ({ N<R, T> }), Heads = 1 # Heads, { Blocked<H, T> },
-            ]>(head),
-        )
-    })
-}
-
-/// Normalize a panel whose rows hold consecutive heads in head order.
-pub(crate) fn apply_norm_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
-    device: &mut Device,
-    norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
-    input: &HbmTensor<bf16, C, m![R, Heads, H]>,
-    panel: usize,
-) -> NormalizedHeads<Heads, T, H, C> {
-    let input = read_heads::<R, T, _, _, _>(input, panel);
-    heads(device, norm, |device, head| {
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            input
-                .view()
-                .tile::<m![Heads], 1, m![T, Heads = 1 # Heads, H]>(head),
-        )
-    })
-}
-
-/// A panel's heads as rows, each normalized alone by `norm`.
-pub(crate) fn heads<Heads: AxisName, H: AxisName, T: AxisName, C: M>(
-    device: &mut Device,
-    mut norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
-    mut read: impl FnMut(&mut Device, usize) -> NormPanel<H, T, C>,
-) -> NormalizedHeads<Heads, T, H, C> {
-    let mut output = NormalizedHeads::<Heads, T, H, C>::new();
-    for at in 0..Heads::SIZE {
-        let rows = read(device, at);
-        let normalized = norm(device, &rows);
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                normalized.view(),
-                output
-                    .view_mut()
-                    .tile::<m![Heads], 1, m![Heads = 1 #{!} Heads, { Element<H, T> }]>(at),
-            ),
-        );
+        NormalizedHeads::each(device, norm, |device, head| {
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                device,
+                input.clone().tile::<m![Heads], 1, m![
+                    { N<R, T> } = 1 # ({ N<R, T> }), Heads = 1 # Heads, { Blocked<H, T> },
+                ]>(head),
+            )
+        })
     }
-    output
+}
+
+impl<Heads: AxisName, H: AxisName, T: AxisName, C: M> NormalizedHeads<Heads, T, H, C> {
+    /// Normalize a panel whose rows hold consecutive heads in head order.
+    #[inline(always)]
+    pub(crate) fn from_heads<R: AxisName>(
+        device: &mut Device,
+        norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
+        input: &HbmTensor<bf16, C, m![R, Heads, H]>,
+        panel: usize,
+    ) -> Self {
+        let input = Count::<R, T>::heads(input, panel);
+        Self::each(device, norm, |device, head| {
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                device,
+                input
+                    .view()
+                    .tile::<m![Heads], 1, m![T, Heads = 1 # Heads, H]>(head),
+            )
+        })
+    }
+
+    /// A panel's heads as rows, each normalized alone by `norm`.
+    #[inline(always)]
+    fn each(
+        device: &mut Device,
+        mut norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
+        mut read: impl FnMut(&mut Device, usize) -> NormPanel<H, T, C>,
+    ) -> Self {
+        let mut output = DmTensor::new();
+        for at in 0..Heads::SIZE {
+            let rows = read(device, at);
+            let normalized = norm(device, &rows);
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    normalized.view(),
+                    output
+                        .view_mut()
+                        .tile::<m![Heads], 1, m![Heads = 1 #{!} Heads, { Element<H, T> }]>(at),
+                ),
+            );
+        }
+        Self(output)
+    }
 }
 
 #[cfg(test)]
@@ -150,9 +162,8 @@ mod tests {
             work.with(panels),
         )
         .into_value();
-        let normalized =
-            apply_norm_blocked(device, |device, rows| norm.forward(device, rows), &heads, 1);
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &normalized)
+        let normalized = heads.normalize(device, |device, rows| norm.forward(device, rows), 1);
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &normalized.0)
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -2,7 +2,7 @@
 //! reduction tree, every chip's part gathered onto every chip, or each chip's columns exchanged
 //! for another chip's rows.
 
-use crate::functional::elementwise::add::add_views;
+use crate::functional::elementwise::add;
 use crate::functional::linear::panels::Count;
 use crate::primitives::order::Packets;
 use crate::primitives::{Map, Transport, contramap, map};
@@ -279,7 +279,7 @@ pub(crate) fn round<const N: usize, Cluster: M, Slice: M, E: M + 'static>(
     round: usize,
 ) -> DmTensor<f32, ChipMap<N>, Cluster, Slice, E> {
     let (low, high) = exchange(device, input, round);
-    add_views(device, low.view(), high.view())
+    add(device, (low.view(), high.view()))
 }
 
 /// The pairwise sums of round `round`.

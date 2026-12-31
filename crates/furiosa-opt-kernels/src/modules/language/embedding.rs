@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::functional::embedding;
-use crate::functional::embedding::{Ids, Launch, Vectors, reorder};
+use crate::functional::embedding::{Ids, Launch, Vectors};
 use crate::functional::normalization::Spread;
 use crate::modules::indexing::ByteOffset;
 use crate::tensor::Parameter;
@@ -131,7 +131,7 @@ where
     type Output = HbmTensor<bf16, Chips, m![Hidden]>;
 
     fn forward(&self, device: &mut Device, offset: &Offset<Chips>) -> Self::Output {
-        embedding::embedding_at(device, offset, self.weight.borrow())
+        embedding::embedding(device, (offset, self.weight.borrow()))
     }
 }
 
@@ -161,7 +161,7 @@ where
         device: &mut Device,
         ids: &'x HbmTensor<i32, Chips, Packets<Rows>>,
     ) -> Self::Output {
-        embedding::embedding(device, ids, self.weight.borrow())
+        embedding::embedding(device, (ids, self.weight.borrow()))
     }
 }
 
@@ -179,7 +179,7 @@ where
         (ids, tiles): (&'x Ids<Rows, Chips>, Live<(), Rows>),
     ) -> Self::Output {
         let rows = tiles.with(Module::forward(&self, &mut *device, ids));
-        reorder(device, rows)
+        rows.reorder(device)
     }
 }
 
@@ -191,7 +191,7 @@ where
     type Output = ();
 
     fn forward(&self, device: &mut Device, input: Launch<'_, Hidden, Capacity, Chips>) {
-        embedding::embedding_live(device, input, self.weight.borrow())
+        embedding::embedding(device, (input, self.weight.borrow()))
     }
 }
 

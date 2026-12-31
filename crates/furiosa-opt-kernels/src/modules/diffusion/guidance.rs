@@ -2,7 +2,7 @@
 //! variance.
 
 use crate::Module;
-use crate::functional::elementwise::lerp::{Weight, lerp};
+use crate::functional::elementwise::{lerp, lerp::Weight};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -40,7 +40,7 @@ impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
         device: &mut Device,
         (predictions, scale): (&[Values<Prediction>; 2], G),
     ) -> Self::Output {
-        lerp(device, predictions, scale.borrow())
+        lerp(device, (predictions, scale.borrow()))
     }
 }
 

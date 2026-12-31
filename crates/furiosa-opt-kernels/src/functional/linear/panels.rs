@@ -51,35 +51,42 @@ impl<W: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> FeaturePanels<W, 
         self.0.view_mut()
     }
 
-    pub(crate) fn into_inner(
+    pub(crate) fn into_tensor(
         self,
     ) -> HbmTensor<bf16, C, m![{ N<R, T> }, { FeatureBlock<W, H, T> }]> {
         self.0
     }
 }
 
-pub(crate) fn read<R: AxisName, T: AxisName, C: M, D: MaterializableScalar, W: AxisName>(
-    input: &HbmTensor<D, C, m![R, W]>,
-    panel: usize,
-) -> HbmTensor<D, C, m![T, W]> {
-    // SAFETY: the panel contains a contiguous, aligned group of rows in the input.
-    unsafe {
-        input
-            .view()
-            .relabel::<C, m![{ N<R, T> }, T, W]>()
-            .tile::<m![{ N<R, T> }], 1, m![{ m![{ N<R, T> } = 1 # ({ N<R, T> }), T] }, W]>(panel)
-            .alias()
+impl<R: AxisName, T: AxisName> Count<R, T> {
+    /// Panel `panel` of the rows.
+    #[inline(always)]
+    pub(crate) fn read<C: M, D: MaterializableScalar, W: AxisName>(
+        input: &HbmTensor<D, C, m![R, W]>,
+        panel: usize,
+    ) -> HbmTensor<D, C, m![T, W]> {
+        // SAFETY: the panel contains a contiguous, aligned group of rows in the input.
+        unsafe {
+            input
+                .view()
+                .relabel::<C, m![{ N<R, T> }, T, W]>()
+                .tile::<m![{ N<R, T> }], 1, m![{ m![{ N<R, T> } = 1 # ({ N<R, T> }), T] }, W]>(
+                    panel,
+                )
+                .alias()
+        }
     }
-}
 
-pub(crate) fn write<R: AxisName, T: AxisName, C: M, W: AxisName>(
-    device: &mut Device,
-    output: &mut HbmTensor<bf16, C, m![R, W]>,
-    panel: usize,
-    rows: &HbmTensor<bf16, C, m![T, W]>,
-) {
-    let target = output.view_mut().relabel::<C, m![{ N<R, T> }, T, W]>();
-    contramap::<_, { Transport::Tdma }, (), _>(
+    /// `rows` as panel `panel` of `output`.
+    #[inline(always)]
+    pub(crate) fn write<C: M, W: AxisName>(
+        device: &mut Device,
+        output: &mut HbmTensor<bf16, C, m![R, W]>,
+        panel: usize,
+        rows: &HbmTensor<bf16, C, m![T, W]>,
+    ) {
+        let target = output.view_mut().relabel::<C, m![{ N<R, T> }, T, W]>();
+        contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
             rows.view(),
@@ -89,40 +96,45 @@ pub(crate) fn write<R: AxisName, T: AxisName, C: M, W: AxisName>(
                 ),
         ),
     );
-}
-
-pub(crate) fn read_heads<R: AxisName, T: AxisName, C: M, Heads: AxisName, Head: AxisName>(
-    input: &HbmTensor<bf16, C, m![R, Heads, Head]>,
-    panel: usize,
-) -> HbmTensor<bf16, C, m![T, Heads, Head]> {
-    // SAFETY: the panel contains a contiguous, aligned group of rows in head order.
-    unsafe {
-        input
-            .view()
-            .relabel::<C, m![{ N<R, T> }, T, Heads, Head]>()
-            .tile::<m![{ N<R, T> }], 1, m![
-                { N<R, T> } = 1 # ({ N<R, T> }), T, Heads, Head
-            ]>(panel)
-            .alias()
     }
-}
 
-pub(crate) fn write_heads<R: AxisName, T: AxisName, C: M, Heads: AxisName, Head: AxisName>(
-    device: &mut Device,
-    output: &mut HbmTensor<bf16, C, m![R, Heads, Head]>,
-    panel: usize,
-    rows: &HbmTensor<bf16, C, m![T, Heads, Head]>,
-) {
-    let target = output
-        .view_mut()
-        .relabel::<C, m![{ N<R, T> }, T, Heads, Head]>();
-    contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            rows.view(),
-            target.tile::<m![{ N<R, T> }], 1, m![
-                { N<R, T> } = 1 #{!} ({ N<R, T> }), T, Heads, Head
-            ]>(panel),
-        ),
-    );
+    /// Panel `panel` of rows of heads.
+    #[inline(always)]
+    pub(crate) fn heads<C: M, Heads: AxisName, Head: AxisName>(
+        input: &HbmTensor<bf16, C, m![R, Heads, Head]>,
+        panel: usize,
+    ) -> HbmTensor<bf16, C, m![T, Heads, Head]> {
+        // SAFETY: the panel contains a contiguous, aligned group of rows in head order.
+        unsafe {
+            input
+                .view()
+                .relabel::<C, m![{ N<R, T> }, T, Heads, Head]>()
+                .tile::<m![{ N<R, T> }], 1, m![
+                    { N<R, T> } = 1 # ({ N<R, T> }), T, Heads, Head
+                ]>(panel)
+                .alias()
+        }
+    }
+
+    /// `rows` of heads as panel `panel` of `output`.
+    #[inline(always)]
+    pub(crate) fn land<C: M, Heads: AxisName, Head: AxisName>(
+        device: &mut Device,
+        output: &mut HbmTensor<bf16, C, m![R, Heads, Head]>,
+        panel: usize,
+        rows: &HbmTensor<bf16, C, m![T, Heads, Head]>,
+    ) {
+        let target = output
+            .view_mut()
+            .relabel::<C, m![{ N<R, T> }, T, Heads, Head]>();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                rows.view(),
+                target.tile::<m![{ N<R, T> }], 1, m![
+                    { N<R, T> } = 1 #{!} ({ N<R, T> }), T, Heads, Head
+                ]>(panel),
+            ),
+        );
+    }
 }

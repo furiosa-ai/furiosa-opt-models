@@ -104,7 +104,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
 
 /// A count of outputs, or of weight passes, that the row tile fixes.
 #[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
-pub(crate) enum Choice {
+pub enum Choice {
     /// Outputs a slice computes in a pass.
     Slice,
     /// Outputs a pass computes.
@@ -117,7 +117,7 @@ pub(crate) enum Choice {
 
 /// The [`Choice`] of the row tile of `I` to `O` over the rows `R`.
 #[derive(Clone, Debug)]
-pub(crate) struct Tiled<I, O, R, const CHOICE: Choice>(PhantomData<(I, O, R)>);
+pub struct Tiled<I, O, R, const CHOICE: Choice>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName, const CHOICE: Choice> AxisName
     for Tiled<I, O, R, CHOICE>

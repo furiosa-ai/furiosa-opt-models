@@ -37,7 +37,7 @@ impl<
             &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![{ R }, KeyValue, Head]>,
         ),
     ) {
-        scatter::scatter_pairs(device, layer, slot, token)
+        scatter(device, (layer, slot, token))
     }
 }
 
@@ -128,7 +128,7 @@ impl<
             &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![R, KeyValue, Head]>,
         ),
     ) {
-        scatter::scatter_live_pairs(device, layer, slots, token)
+        scatter(device, (layer, slots, token))
     }
 }
 
@@ -246,7 +246,7 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
             ),
         ),
     ) {
-        scatter::scatter_tile(device, layer, slots, count, rows)
+        scatter(device, (layer, slots, count, rows))
     }
 }
 

@@ -75,7 +75,7 @@ where
     type Output = DmTensor<D, DX, DC, DS, DE>;
 
     fn forward(&self, device: &mut Device, input: DmTensor<D, SX, SC, SS, SE>) -> Self::Output {
-        shape::reshape_tile::<D, SX, SC, SS, SE, DX, DC, DS, DE>(device, input)
+        shape::reshape(device, input)
     }
 }
 
@@ -85,7 +85,7 @@ impl<D: Scalar, Chips: M, Input: M, Output: M> Module<HbmTensor<D, Chips, Input>
     type Output = HbmTensor<D, Chips, Output>;
 
     fn forward(&self, device: &mut Device, input: HbmTensor<D, Chips, Input>) -> Self::Output {
-        shape::reshape_owned::<D, Chips, Input, Output>(device, input)
+        shape::reshape(device, input)
     }
 }
 
@@ -111,7 +111,7 @@ impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D,
     type Output = HbmTensor<D, Chip, Output>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chip, Input>) -> Self::Output {
-        shape::reshape::<D, Chip, Input, Output>(device, input)
+        shape::reshape(device, input)
     }
 }
 
@@ -159,7 +159,7 @@ where
         let work = input.with(());
         // SAFETY: O == Heads * Head and each head holds whole norm feature chunks in stored order.
         work.with(ProjectedHeads(unsafe {
-            input.into_value().into_inner().reshape()
+            input.into_value().into_tensor().reshape()
         }))
     }
 }

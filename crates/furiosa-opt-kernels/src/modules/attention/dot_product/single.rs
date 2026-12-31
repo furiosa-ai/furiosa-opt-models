@@ -5,7 +5,7 @@ use crate::functional::attention::flash::{Duo, one};
 use crate::functional::attention::single::{
     Head, Major, Quad, Rotation, Rows, Tokens, TokensView, Trips, Visible,
 };
-use crate::functional::rotary::rotate_heads;
+use crate::functional::rotary::rotate;
 use crate::modules::attention::dot_product::Attention;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
@@ -67,8 +67,8 @@ impl<W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
                 "a chip attends its heads eight a trip"
             )
         };
-        let query = rotate_heads(&mut *device, query, rotation);
-        let key = rotate_heads(&mut *device, key, rotation);
+        let query = rotate(&mut *device, (query, rotation));
+        let key = rotate(&mut *device, (key, rotation));
         let output = self.forward(
             device,
             (

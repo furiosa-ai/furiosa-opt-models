@@ -39,13 +39,13 @@ pub struct Operands<
     pub slots: PhantomData<Slots>,
 }
 
-impl<'a, R, Reach, Sequences, Slots, Heads, Groups, Head, F, Waves, W>
+impl<'a, R, Reach, Sequences, Slots, Heads, Groups, Head, Position, Waves, W>
     Module<(
         Live<(), R>,
         &mut &'a Operands<R, Reach, Sequences, Slots, Heads, Groups, Head, Waves, W>,
-    )> for SplitHalf<Head, F>
+    )> for SplitHalf<Head, &group::Table<Position, rotary::Row<Head>>>
 where
-    F: group::Rotations<Half = rotary::Row<Head>>,
+    Position: AxisName,
     R: AxisName,
     Reach: AxisName,
     Sequences: AxisName,
@@ -100,7 +100,7 @@ where
         // The queries' own rotations follow every position's in the table, and the keys' in the
         // slots.
         if const { Slots::SIZE > R::SIZE.div_ceil(Tile::SIZE) } {
-            let positions = group::Tempered::<F::Position>(PhantomData)
+            let positions = group::Tempered::<Position>(PhantomData)
                 .forward(&mut *device, &operands.batch.positions);
             Module::forward(
                 self,

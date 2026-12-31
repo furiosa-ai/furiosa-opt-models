@@ -2,13 +2,11 @@
 
 use super::Rotary;
 use crate::Module;
-use crate::functional::linear::panels;
+use crate::functional::linear::panels::Count;
 use crate::functional::normalization::Spread;
-use crate::functional::normalization::panels::{
-    ProjectedHeads, apply_norm_blocked, apply_norm_heads,
-};
-use crate::functional::rotary::Rotation;
-use crate::functional::rotary::normalized_heads::{Table, rotate_normalized};
+use crate::functional::normalization::panels::ProjectedHeads;
+use crate::functional::rotary::normalized_heads::{NormalizedHeads, Table};
+use crate::functional::rotary::{Rotation, rotate};
 use crate::modules::normalization::head::DeferredHeadNorm;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
@@ -52,26 +50,25 @@ where
         let mut rotated_q = HbmTensor::<bf16, Chips, m![R, QueryHeads, Head]>::new();
         let mut rotated_k = HbmTensor::<bf16, Chips, m![R, KvHeads, Head]>::new();
         for panel in 0..work.blocks() {
-            let q = apply_norm_blocked(
+            let q = query.value().normalize(
                 device,
                 |device, rows| query.norm().forward(device, rows),
-                query.value(),
                 panel,
             );
-            let k = apply_norm_heads(
+            let k = NormalizedHeads::from_heads(
                 device,
                 |device, rows| key.norm().forward(device, rows),
                 key.value(),
                 panel,
             );
             let rotation = Rotation {
-                low: panels::read::<R, T, _, _, _>(&table.0, panel),
-                high: panels::read::<R, T, _, _, _>(&table.1, panel),
+                low: Count::<R, T>::read(&table.0, panel),
+                high: Count::<R, T>::read(&table.1, panel),
             };
-            let q = rotate_normalized(device, &q, &rotation);
-            let k = rotate_normalized(device, &k, &rotation);
-            panels::write_heads::<R, T, _, QueryHeads, Head>(device, &mut rotated_q, panel, &q);
-            panels::write_heads::<R, T, _, KvHeads, Head>(device, &mut rotated_k, panel, &k);
+            let q = rotate(device, (&q, &rotation));
+            let k = rotate(device, (&k, &rotation));
+            Count::<R, T>::land(device, &mut rotated_q, panel, &q);
+            Count::<R, T>::land(device, &mut rotated_k, panel, &k);
         }
         (work.with(rotated_q), work.with(rotated_k))
     }

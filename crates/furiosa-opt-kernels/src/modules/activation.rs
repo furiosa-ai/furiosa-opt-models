@@ -2,8 +2,7 @@
 
 use crate::Module;
 use crate::functional::activation;
-use crate::functional::activation::softplus;
-use crate::functional::activation::swiglu::{GateUp, rows, swiglu};
+use crate::functional::activation::{swiglu, swiglu::GateUp};
 use crate::functional::normalization::Spread;
 use crate::functional::shape::packed::Timestep;
 use crate::tensor::live::Live;
@@ -121,7 +120,7 @@ impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Module<&'x Live<Spread<W,
         device: &mut Device,
         input: &'x Live<Spread<W, R, Chips>, R>,
     ) -> Self::Output {
-        activation::silu_rows(device, input)
+        activation::silu(device, input)
     }
 }
 
@@ -133,7 +132,7 @@ impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, I
         device: &mut Device,
         time: HbmTensorView<'_, f32, Chips, m![Timestep, In]>,
     ) -> Self::Output {
-        activation::silu_time(device, time)
+        activation::silu(device, time)
     }
 }
 
@@ -147,7 +146,7 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        softplus::softplus(device, input)
+        activation::softplus(device, input)
     }
 }
 
@@ -193,7 +192,7 @@ impl<
             &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        swiglu::<{ Tu::Main }, _, _, _, _, _>(device, gate, up)
+        swiglu(device, (gate, up))
     }
 }
 
@@ -213,7 +212,7 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
             &'y mut HbmTensor<bf16, Chips, m![R, I]>,
         ),
     ) {
-        rows::swiglu(device, input, output)
+        swiglu(device, (input, output))
     }
 }
 
@@ -235,7 +234,7 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>
             Live<(), Capacity>,
         ),
     ) {
-        rows::swiglu_live(device, input, output, live)
+        swiglu(device, (input, output, live))
     }
 }
 
@@ -255,7 +254,7 @@ impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
             &'y mut HbmTensor<bf16, Chips, m![R, I]>,
         ),
     ) -> Self::Output {
-        rows::swiglu_prefix(device, input, output)
+        swiglu(device, (input, output))
     }
 }
 

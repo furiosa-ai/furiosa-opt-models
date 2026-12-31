@@ -2,18 +2,18 @@
 
 use crate::Module;
 use crate::functional::linear::panels::FeaturePanels;
-use crate::functional::normalization::gain::{Epsilon, Gain};
-use crate::functional::normalization::panels::{Rows, apply_norm};
-use crate::functional::normalization::rms_norm::kernel::rms_norm_rows;
-use crate::functional::normalization::rms_norm::rows::{Parts, Wholes, rms_norm};
-use crate::functional::normalization::rms_norm::{EPSILON, Learned, SliceReduce, spread};
-use crate::functional::normalization::{Chunk, Spread, gain};
+use crate::functional::normalization;
+use crate::functional::normalization::panels::Rows;
+use crate::functional::normalization::rms_norm::EPSILON;
+use crate::functional::normalization::rms_norm::kernel::{Parts, Wholes};
+use crate::functional::normalization::{Chunk, Epsilon, Spread, rms_norm};
 use crate::modules::normalization::head::DeferredHeadNorm;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Parameter;
 use crate::tensor::layout::Single;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
+use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -157,8 +157,14 @@ impl<X, R: AxisName, T: AxisName, Norm: Clone> Module<Live<X, R, T>> for PerRow<
     }
 }
 
-impl<Width: AxisName, Chips: M, Weight: Gain<Width, Chips>>
-    Module<&HbmTensor<bf16, Chips, m![Width]>> for Rms<Weight, Epsilon<Chips>>
+impl<Width: AxisName, Chips: M, Weight> Module<&HbmTensor<bf16, Chips, m![Width]>>
+    for Rms<Weight, Epsilon<Chips>>
+where
+    for<'r> (
+        &'r Spread<Width, Single, Chips>,
+        &'r Weight,
+        &'r Epsilon<Chips>,
+    ): normalization::RmsNorm<Output = Spread<Width, Single, Chips>>,
 {
     type Output = HbmTensor<bf16, Chips, m![Width]>;
 
@@ -169,13 +175,19 @@ impl<Width: AxisName, Chips: M, Weight: Gain<Width, Chips>>
     ) -> Self::Output {
         let input =
             contramap::<Spread<Width, Single, Chips>, { Transport::Tdma }, (), _>(device, input);
-        let normalized = self.weight.normalize(&mut *device, &input, &self.epsilon);
+        let normalized = rms_norm(&mut *device, (&input, &self.weight, &self.epsilon));
         contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &normalized)
     }
 }
 
-impl<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>
+impl<Width: AxisName, Rows: AxisName, Chips: M, Weight>
     Module<&HbmTensor<bf16, Chips, m![Rows, Width]>> for Rms<Weight, Epsilon<Chips>>
+where
+    for<'r> (
+        &'r HbmTensor<bf16, Chips, m![Rows, Width]>,
+        &'r Weight,
+        &'r Epsilon<Chips>,
+    ): normalization::RmsNorm<Output = HbmTensor<bf16, Chips, m![Rows, Width]>>,
 {
     type Output = HbmTensor<bf16, Chips, m![Rows, Width]>;
 
@@ -184,19 +196,20 @@ impl<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![Rows, Width]>,
     ) -> Self::Output {
-        gain::rms_norm(device, input, &self.weight, &self.epsilon)
+        rms_norm(device, (input, &self.weight, &self.epsilon))
     }
 }
 
 impl<W: AxisName, const EPSILON: usize, C: M, P, R: AxisName, T: AxisName>
     Module<&Live<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
 where
-    P: Learned<W, C>,
+    for<'r> (&'r Spread<W, T, C>, &'r P, F32<EPSILON>):
+        normalization::RmsNorm<Output = Spread<W, T, C>>,
 {
     type Output = Live<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
 
     fn forward(&self, device: &mut Device, input: &Live<Rows<R, W, C>, R, T>) -> Self::Output {
-        input.with(apply_norm(
+        input.with(FeaturePanels::normalize(
             device,
             |device, rows| self.forward(device, rows),
             input.value(),
@@ -212,11 +225,17 @@ impl<
     const EPSILON: usize,
     X: M,
     C: M,
-    S: SliceReduce<Width, Part>,
+    S: M,
     Rows: M + 'static,
     Part: Count + 'static,
-    Gain: Learned<Width, X, C, S, Part>,
+    Gain,
 > Module<&'a Parts<D, X, C, S, Rows, Width, Part>> for RmsNorm<Width, EPSILON, X, Gain>
+where
+    for<'r> (
+        &'r Parts<D, X, C, S, Rows, Width, Part>,
+        &'r Gain,
+        F32<EPSILON>,
+    ): normalization::RmsNorm<Output = Parts<bf16, X, C, S, Rows, Width, Part>>,
 {
     type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
 
@@ -225,7 +244,7 @@ impl<
         device: &mut Device,
         rows: &'a Parts<D, X, C, S, Rows, Width, Part>,
     ) -> Self::Output {
-        self.weight.normalize::<EPSILON, _, _>(device, rows)
+        rms_norm(device, (rows, &self.weight, F32::<EPSILON>))
     }
 }
 
@@ -243,7 +262,7 @@ impl<
     type Output = Wholes<X, C, S, Rows, Width>;
 
     fn forward(&self, device: &mut Device, rows: &'a Wholes<X, C, S, Rows, Width>) -> Self::Output {
-        rms_norm_rows::<{ Tu::Main }, EPSILON, _, _, _, _, _>(device, rows, self.weight.borrow())
+        rms_norm(device, (rows, self.weight.borrow(), F32::<EPSILON>))
     }
 }
 
@@ -263,14 +282,15 @@ impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'sta
             &'a DmTensor<bf16, X, C, S, m![Width]>,
         ),
     ) -> Self::Output {
-        rms_norm::<{ Tu::Main }, EPSILON, _, _, _, _, _>(device, rows, gain)
+        rms_norm(device, (rows, gain, F32::<EPSILON>))
     }
 }
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Table>
     Module<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Table>
 where
-    Table: Learned<Width, Chips>,
+    for<'r> (&'r Spread<Width, Single, Chips>, &'r Table, F32<EPSILON>):
+        normalization::RmsNorm<Output = Spread<Width, Single, Chips>>,
 {
     type Output = HbmTensor<bf16, Chips, m![Width]>;
 
@@ -306,6 +326,6 @@ where
         device: &mut Device,
         input: &HbmTensor<D, Chips, m![R, Width]>,
     ) -> Self::Output {
-        spread::rms_norm::<D, Width, R, EPSILON, Chips>(device, input, self.weight.tensor())
+        rms_norm(device, (input, self.weight.tensor(), F32::<EPSILON>))
     }
 }

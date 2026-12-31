@@ -1,6 +1,8 @@
 //! Elementwise sums, in FP32 and rounded once.
 
-use super::{Flat, Registers, Rows, Window};
+use super::{Add, AddCmul, Elements as Part, Flat, Registers, Rows, Window};
+use crate::functional::On;
+use crate::functional::convolution::frames::{self, Blocked};
 use crate::functional::normalization::{
     Cluster, Element, FeatureSlices, Operand, Spread, Tile, TileRows,
 };
@@ -8,6 +10,7 @@ use crate::primitives::order::Own;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::layout::Single;
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
 type Elements<E> = m![{ Symbol<Flat<E>> }];
@@ -15,205 +18,299 @@ type Elements<E> = m![{ Symbol<Flat<E>> }];
 /// The FP32 vectors of the features the add keeps in its registers: the gate and the residual.
 const VECTORS: usize = 2;
 
-/// FP32 partial sums in any common DM layout, streamed together without a VRF-sized
-/// operand or a BF16 rounding. Flattening changes only local axis names.
-pub fn add_views<Chips: M, Cluster: M, Slice: M, E: M + 'static>(
-    device: &mut Device,
-    left: DmTensorView<'_, f32, Chips, Cluster, Slice, E>,
-    right: DmTensorView<'_, f32, Chips, Cluster, Slice, E>,
-) -> DmTensor<f32, Chips, Cluster, Slice, E> {
-    add_tile::<{ Tu::Main }, _, _, _, _, _>(device, left, right)
-}
-
 /// One ordinary pointwise window from each operand, preserving the HBM mapper's rounding.
-pub(crate) fn add_window<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
-    device: &mut Device,
-    (left, right): &(Rows<D, S, Chips>, Rows<D, S, Chips>),
-) -> Rows<D, S, Chips> {
-    let right = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
-        &mut *device,
-        right.view(),
-    );
-    let sum = zip_with(
-        &mut *device,
-        ZipWith::<Rows<f32, S, Chips>>::on(|x, y| x.add(y)),
-        (left.view(), &right),
-    );
-    map(device, Map::<Rows<D, S, Chips>>::round(), sum)
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M> Add
+    for &(Rows<D, S, Chips>, Rows<D, S, Chips>)
+{
+    type Output = Rows<D, S, Chips>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (left, right) = self;
+        let right = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            right.view(),
+        );
+        let sum = zip_with(
+            &mut *device,
+            ZipWith::<Rows<f32, S, Chips>>::on(|x, y| x.add(y)),
+            (left.view(), &right),
+        );
+        map(device, Map::<Rows<D, S, Chips>>::round(), sum)
+    }
 }
 
 // --8<-- [start:add]
 /// HBM inputs and output retain their element type and physical layout.
-pub fn add<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
-    device: &mut Device,
-    left: &HbmTensor<D, Chips, S>,
-    right: &HbmTensor<D, Chips, S>,
-) -> HbmTensor<D, Chips, S> {
-    Window::<S>::combine::<_, false, Chips>(device, left, right)
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M> Add
+    for (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (left, right) = self;
+        Window::<S>::combine::<_, false, Chips>(device, left, right)
+    }
 }
 
 /// DM rows accumulate in f32 and round the result to bf16.
-pub fn add_rows<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
-    device: &mut Device,
-    lhs: &Spread<Hidden, Rows, Chips>,
-    rhs: &Spread<Hidden, Rows, Chips>,
-) -> Spread<Hidden, Rows, Chips> {
-    type Operand<Hidden, Rows, Chips> =
-        VrfTensor<f32, Chips, Cluster, FeatureSlices<Hidden>, Element<Hidden, Rows>>;
-    let rhs = contramap::<Operand<Hidden, Rows, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
-        &mut *device,
-        rhs.view(),
-    );
-    map(
-        device,
-        Map::<Spread<Hidden, Rows, Chips>, Own<Element<Hidden, Rows>>>::on(|x| x.plus(&rhs)),
-        lhs.view(),
-    )
+impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static> Add
+    for (&Spread<Hidden, Rows, Chips>, &Spread<Hidden, Rows, Chips>)
+{
+    type Output = Spread<Hidden, Rows, Chips>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (lhs, rhs) = self;
+        type Operand<Hidden, Rows, Chips> =
+            VrfTensor<f32, Chips, Cluster, FeatureSlices<Hidden>, Element<Hidden, Rows>>;
+        let rhs = contramap::<Operand<Hidden, Rows, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            rhs.view(),
+        );
+        map(
+            device,
+            Map::<Spread<Hidden, Rows, Chips>, Own<Element<Hidden, Rows>>>::on(|x| x.plus(&rhs)),
+            lhs.view(),
+        )
+    }
 }
 
 // --8<-- [end:add]
 
 /// `x + gate * branch` per row of an FP32 residual and a BF16 branch, FP32 inside and out, a tile
 /// at a time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
-pub fn addcmul<W: AxisName, R: AxisName, Chips: M>(
-    device: &mut Device,
-    input: &HbmTensor<f32, Chips, m![R, W]>,
-    branch: &HbmTensor<bf16, Chips, m![R, W]>,
-    gate: &HbmTensor<f32, Chips, m![Single, W]>,
-) -> HbmTensor<f32, Chips, m![R, W]> {
-    type T<W> = Symbol<TileRows<W, VECTORS>>;
-    let tiles = const {
-        assert!(
-            R::SIZE.is_multiple_of(TileRows::<W, VECTORS>::SIZE),
-            "rows come in whole tiles"
+impl<W: AxisName, R: AxisName, Chips: M> AddCmul
+    for (
+        &HbmTensor<f32, Chips, m![R, W]>,
+        &HbmTensor<bf16, Chips, m![R, W]>,
+        &HbmTensor<f32, Chips, m![Single, W]>,
+    )
+{
+    type Output = HbmTensor<f32, Chips, m![R, W]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, branch, gate) = self;
+        type T<W> = Symbol<TileRows<W, VECTORS>>;
+        let tiles = const {
+            assert!(
+                R::SIZE.is_multiple_of(TileRows::<W, VECTORS>::SIZE),
+                "rows come in whole tiles"
+            );
+            R::SIZE / TileRows::<W, VECTORS>::SIZE
+        };
+        let in_dm = contramap::<Tile<f32, R, W, VECTORS, Chips>, { Transport::Tdma }, (), _>(
+            device,
+            gate.view().relabel::<Chips, m![W]>(),
         );
-        R::SIZE / TileRows::<W, VECTORS>::SIZE
-    };
-    let in_dm = contramap::<Tile<f32, R, W, VECTORS, Chips>, { Transport::Tdma }, (), _>(
-        device,
-        gate.view().relabel::<Chips, m![W]>(),
-    );
-    type Held<R, W, Chips> = Operand<f32, R, W, VECTORS, Chips>;
-    let gate = contramap::<Held<R, W, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
-        &mut *device,
-        in_dm.view(),
-    );
-    let input_tile = |at| {
-        input
+        type Held<R, W, Chips> = Operand<f32, R, W, VECTORS, Chips>;
+        let gate = contramap::<Held<R, W, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            in_dm.view(),
+        );
+        let input_tile = |at| {
+            input
                 .view()
                 .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 # (R / ({ T<W> })), R % ({ T<W> }), W]>(at)
-    };
-    let input_to_dm =
-        |device: &mut Device, at: usize, tile: &mut Tile<f32, R, W, VECTORS, Chips>| {
+        };
+        let input_to_dm = |device: &mut Device,
+                           at: usize,
+                           tile: &mut Tile<f32, R, W, VECTORS, Chips>| {
             contramap::<_, { Transport::Tdma }, (), _>(device, (input_tile(at), tile.view_mut()));
         };
-    let branch_to_dm = |device: &mut Device,
-                        at: usize,
-                        tile: &mut Tile<bf16, R, W, VECTORS, Chips>| {
-        contramap::<_, { Transport::Tdma }, (), _>(device, (branch
+        let branch_to_dm =
+            |device: &mut Device, at: usize, tile: &mut Tile<bf16, R, W, VECTORS, Chips>| {
+                contramap::<_, { Transport::Tdma }, (), _>(device, (branch
                     .view()
                     .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 # (R / ({ T<W> })), R % ({ T<W> }), W]>(at), tile.view_mut()));
-    };
-    let mut output = HbmTensor::new();
-    let mut store = |device: &mut Device, tile: &Tile<f32, R, W, VECTORS, Chips>, at: usize| {
-        contramap::<_, { Transport::Tdma }, (), _>(device, (tile.view(), output
+            };
+        let mut output = HbmTensor::new();
+        let mut store = |device: &mut Device, tile: &Tile<f32, R, W, VECTORS, Chips>, at: usize| {
+            contramap::<_, { Transport::Tdma }, (), _>(device, (tile.view(), output
                     .view_mut()
                     .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 #{!} (R / ({ T<W> })), R % ({ T<W> }), W]>(at)));
-    };
-    let add = |device: &mut Device,
-               (rows, update): (
-        &Tile<f32, R, W, VECTORS, Chips>,
-        &Tile<bf16, R, W, VECTORS, Chips>,
-    ),
-               sum: &mut Tile<f32, R, W, VECTORS, Chips>| {
-        let held = contramap::<Held<R, W, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
-            &mut *device,
-            rows.view(),
-        );
-        zip_with(
-            device,
-            ZipWith::<Tile<f32, R, W, VECTORS, Chips>>::on(|x, (gate, held)| x.mul(gate).add(held)),
-            (update.view(), (&gate, &held), sum.view_mut()),
-        );
-    };
-    let mut first: Tile<f32, R, W, VECTORS, Chips> = DmTensor::new();
-    let (mut update, mut next): (
-        Tile<bf16, R, W, VECTORS, Chips>,
-        Tile<bf16, R, W, VECTORS, Chips>,
-    ) = (DmTensor::new(), DmTensor::new());
-    let (mut kept, mut held): (
-        Tile<f32, R, W, VECTORS, Chips>,
-        Tile<f32, R, W, VECTORS, Chips>,
-    ) = (DmTensor::new(), DmTensor::new());
-    input_to_dm(&mut *device, 0, &mut first);
-    branch_to_dm(&mut *device, 0, &mut update);
-    // The first DMA owns this slot so rolled layers can reuse its address on refill.
-    let mut second: Tile<f32, R, W, VECTORS, Chips> = if const {
-        R::SIZE / TileRows::<W, VECTORS>::SIZE > 1
-    } {
-        let loaded =
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, input_tile(1));
-        branch_to_dm(&mut *device, 1, &mut next);
-        loaded
-    } else {
-        DmTensor::new()
-    };
-    for pair in 0..tiles / 2 {
-        let at = 2 * pair;
-        add(&mut *device, (&first, &update), &mut kept);
-        input_to_dm(&mut *device, (at + 2).min(tiles - 1), &mut first);
-        branch_to_dm(&mut *device, (at + 2).min(tiles - 1), &mut update);
-        store(&mut *device, &kept, at);
-        add(&mut *device, (&second, &next), &mut held);
-        input_to_dm(&mut *device, (at + 3).min(tiles - 1), &mut second);
-        branch_to_dm(&mut *device, (at + 3).min(tiles - 1), &mut next);
-        store(&mut *device, &held, at + 1);
+        };
+        let add = |device: &mut Device,
+                   (rows, update): (
+            &Tile<f32, R, W, VECTORS, Chips>,
+            &Tile<bf16, R, W, VECTORS, Chips>,
+        ),
+                   sum: &mut Tile<f32, R, W, VECTORS, Chips>| {
+            let held = contramap::<Held<R, W, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+                &mut *device,
+                rows.view(),
+            );
+            zip_with(
+                device,
+                ZipWith::<Tile<f32, R, W, VECTORS, Chips>>::on(|x, (gate, held)| {
+                    x.mul(gate).add(held)
+                }),
+                (update.view(), (&gate, &held), sum.view_mut()),
+            );
+        };
+        let mut first: Tile<f32, R, W, VECTORS, Chips> = DmTensor::new();
+        let (mut update, mut next): (
+            Tile<bf16, R, W, VECTORS, Chips>,
+            Tile<bf16, R, W, VECTORS, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        let (mut kept, mut held): (
+            Tile<f32, R, W, VECTORS, Chips>,
+            Tile<f32, R, W, VECTORS, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        input_to_dm(&mut *device, 0, &mut first);
+        branch_to_dm(&mut *device, 0, &mut update);
+        // The first DMA owns this slot so rolled layers can reuse its address on refill.
+        let mut second: Tile<f32, R, W, VECTORS, Chips> =
+            if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
+                let loaded = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                    device,
+                    input_tile(1),
+                );
+                branch_to_dm(&mut *device, 1, &mut next);
+                loaded
+            } else {
+                DmTensor::new()
+            };
+        for pair in 0..tiles / 2 {
+            let at = 2 * pair;
+            add(&mut *device, (&first, &update), &mut kept);
+            input_to_dm(&mut *device, (at + 2).min(tiles - 1), &mut first);
+            branch_to_dm(&mut *device, (at + 2).min(tiles - 1), &mut update);
+            store(&mut *device, &kept, at);
+            add(&mut *device, (&second, &next), &mut held);
+            input_to_dm(&mut *device, (at + 3).min(tiles - 1), &mut second);
+            branch_to_dm(&mut *device, (at + 3).min(tiles - 1), &mut next);
+            store(&mut *device, &held, at + 1);
+        }
+        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE % 2 == 1 } {
+            add(&mut *device, (&first, &update), &mut kept);
+            store(&mut *device, &kept, tiles - 1);
+        }
+        output
     }
-    if const { R::SIZE / TileRows::<W, VECTORS>::SIZE % 2 == 1 } {
-        add(&mut *device, (&first, &update), &mut kept);
-        store(&mut *device, &kept, tiles - 1);
-    }
-    output
 }
 
 /// `left + right` on `UNIT` in any common layout: FP32 inside, rounded once, both terms streamed
 /// from data memory.
-pub(crate) fn add_tile<
+impl<
     const UNIT: Tu,
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,
     Cluster: M,
     Slice: M,
     Elem: M + 'static,
->(
-    device: &mut Device,
-    left: DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
-    right: DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
-) -> DmTensor<D, Chips, Cluster, Slice, Elem>
+> Add
+    for On<
+        UNIT,
+        (
+            DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
+            DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
+        ),
+    >
 where
     Device: AsMut<TuContext<UNIT>>,
 {
-    const {
-        assert!(
-            Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
-            "a sum takes a positive multiple of 8 elements a slice"
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let On((left, right)) = self;
+        const {
+            assert!(
+                Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+                "a sum takes a positive multiple of 8 elements a slice"
+            );
+        }
+        // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
+        let left = unsafe { left.reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
+        // SAFETY: as above.
+        let right = unsafe { right.reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
+        let output = zip_with(
+            device,
+            ZipWith::<
+                DmTensor<D, Chips, Cluster, Slice, Elements<Elem>>,
+                Interleave<m![{ Elements<Elem> } / 8]>,
+                UNIT,
+            >::eights(|pair, ()| pair.zip_add()),
+            (left, right, ()),
         );
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
-    // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
-    let left = unsafe { left.reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
-    // SAFETY: as above.
-    let right = unsafe { right.reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
-    let output = zip_with(
-        device,
-        ZipWith::<
-            DmTensor<D, Chips, Cluster, Slice, Elements<Elem>>,
-            Interleave<m![{ Elements<Elem> } / 8]>,
-            UNIT,
-        >::eights(|pair, ()| pair.zip_add()),
-        (left, right, ()),
-    );
-    // SAFETY: inverse of the local flattening above.
-    unsafe { output.reshape() }
+}
+
+impl<
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    Elem: M + 'static,
+> Add
+    for (
+        DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
+        DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
+    )
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        On::<{ Tu::Main }, _>(self).execute(device)
+    }
+}
+
+/// `(x + y) * scale` on every row of each block.
+impl<C: AxisName, S: frames::Window, X: M> Add
+    for (&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>, f32)
+{
+    type Output = Blocked<f32, C, S, X>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (x, y, scale) = self;
+        zip_with(
+            device,
+            ZipWith::<Blocked<f32, C, S, X>, Interleave<m![{ frames::Row<S> }, C / 8]>>::eights(
+                |pair, ()| pair.narrow().zip_add().mul(scale).widen(),
+            ),
+            (x.view(), y.view(), ()),
+        )
+    }
+}
+
+/// `input + factor * x`, one input and one factor for every element, held between two bounds: an
+/// image from `[-1, 1]` to unit range.
+impl<S, const INPUT: usize, const FACTOR: usize, const LOWER: usize, const UPPER: usize> AddCmul
+    for (
+        F32<INPUT>,
+        &HbmTensor<f32, m![1], S>,
+        F32<FACTOR>,
+        (F32<LOWER>, F32<UPPER>),
+    )
+where
+    S: M + 'static,
+{
+    type Output = HbmTensor<f32, m![1], S>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        Window::<S>::map(device, self.1, |device, x| {
+            map(
+                device,
+                Map::<Rows<f32, S>, Own<Part<S>>>::on(|x| {
+                    x.narrow()
+                        .mul(f32::from(F32::<FACTOR>))
+                        .add(f32::from(F32::<INPUT>))
+                        .widen()
+                        .max(f32::from(F32::<LOWER>))
+                        .min(f32::from(F32::<UPPER>))
+                }),
+                x.view(),
+            )
+        })
+    }
 }
 
 #[cfg(test)]

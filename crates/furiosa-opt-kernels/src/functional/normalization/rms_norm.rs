@@ -1,21 +1,18 @@
 //! `x * w / sqrt(mean(x²) + epsilon)` per row, with FP32 statistics and one rounding.
 
-pub(crate) use crate::primitives::reduce::SliceReduce;
-pub(crate) use gain::Learned;
-pub(crate) use rows::{rms_norm, rms_norm_parts};
-pub(super) use spread::{Features, rms_norm_spread};
+use crate::tensor::scalar::F32;
 
-mod gain;
 pub(crate) mod kernel;
-pub(crate) mod rows;
-pub(crate) mod spread;
+mod spread;
 
 /// FP32 bits of the epsilon an RMS norm adds when its type names none.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
-/// The epsilon of `EPSILON`'s FP32 bits, split over the `slices` whose mean squares then add up.
-pub(super) const fn share<const EPSILON: usize>(slices: usize) -> f32 {
-    f32::from_bits(EPSILON as u32) / slices as f32
+impl<const BITS: usize> F32<BITS> {
+    /// The value split over the `slices` whose mean squares then add up.
+    pub(super) const fn share(slices: usize) -> f32 {
+        f32::from_bits(BITS as u32) / slices as f32
+    }
 }
 
 #[cfg(test)]

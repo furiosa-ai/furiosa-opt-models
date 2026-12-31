@@ -1,6 +1,7 @@
 //! Patch embeddings and learned-query pooling shared by vision encoders.
 use crate::Module;
 use crate::functional::embedding::scatter;
+use crate::functional::embedding::scatter::At;
 pub use crate::functional::embedding::scatter::{RegisterShape, Run};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -152,6 +153,6 @@ where
         device: &mut Device,
         stream: HbmTensor<f32, Chips, m![R, W]>,
     ) -> Self::Output {
-        scatter::slice_scatter_rows::<W, R, AT, N, Chips>(device, stream, self.rows.borrow())
+        scatter(device, (stream, self.rows.borrow(), At::<AT>))
     }
 }

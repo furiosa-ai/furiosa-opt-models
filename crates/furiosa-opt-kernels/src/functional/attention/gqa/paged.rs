@@ -1,5 +1,6 @@
 use super::{Cache, partition, shard};
 use crate::functional::attention::table::{BlockCounts, BlockIndex};
+use crate::functional::elementwise::cast;
 use crate::functional::elementwise::cast::CastTo;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
@@ -127,7 +128,7 @@ pub(crate) fn scaled_dot_product_attention<
                     Lengths::<m![BlockIndex], _>::new(&lengths, 0),
                 ),
             );
-            let in_dm = D::convert_to(device, in_dm);
+            let in_dm: CacheTile<Heads, Head, bf16, Chip> = cast(device, in_dm);
             // Two consecutive blocks fill each shard's 32 token slots.
             let in_dm: DmTensor<
                 bf16,

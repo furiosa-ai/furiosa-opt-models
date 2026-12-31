@@ -1,11 +1,12 @@
 //! The norm before a diffusion head, its shift and scale projected from the time.
 
 use crate::Module;
-use crate::functional::normalization::adaptive;
 use crate::functional::normalization::adaptive::Shift;
+use crate::functional::normalization::rms_norm;
 use crate::functional::shape::packed::Rows;
 use crate::tensor::Parameter;
 use crate::tensor::memory::Transfer;
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 
@@ -33,6 +34,6 @@ where
         device: &mut Device,
         (input, shift): (&'x Rows<R, Width, X>, &'s Shift<Width, X>),
     ) -> Self::Output {
-        adaptive::rms_norm::<R, Width, EPSILON, X>(device, input, shift, self.weight.tensor())
+        rms_norm(device, (input, shift, self.weight.tensor(), F32::<EPSILON>))
     }
 }

@@ -20,7 +20,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Module<&Spread<Width, 
     type Output = HiddenRows<Chips, Width, Rows>;
 
     fn forward(&self, device: &mut Device, input: &Spread<Width, Rows, Chips>) -> Self::Output {
-        scatter::scatter_spread(device, input)
+        scatter(device, input)
     }
 }
 
@@ -40,7 +40,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
             &mut HiddenRows<Chips, Width, Rows>,
         ),
     ) {
-        scatter::scatter_live(device, rows, output)
+        scatter(device, (rows, output))
     }
 }
 
@@ -85,7 +85,7 @@ impl<D: MaterializableScalar, Chips: M, E: M>
         device: &mut Device,
         (input, output): (&HbmTensor<D, Chips, E>, &mut HbmTensor<D, Chips, E>),
     ) {
-        scatter::scatter(device, input, output)
+        scatter(device, (input, output))
     }
 }
 
@@ -105,7 +105,7 @@ impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>
             &mut HbmTensor<D, C, m![R, W]>,
         ),
     ) {
-        scatter::scatter_prefix(device, input, output)
+        scatter(device, (input, output))
     }
 }
 
@@ -125,7 +125,7 @@ impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, Chips: M
             (&mut HbmTensor<D, Chips, m![R, S]>, usize),
         ),
     ) {
-        scatter::slice_scatter(device, tile, target)
+        scatter(device, (tile, target))
     }
 }
 
@@ -133,7 +133,7 @@ impl<R: AxisName, Chips: M + 'static> Module<&Selected<R, Chips>> for Store {
     type Output = HbmTensor<i32, Chips, m![R]>;
 
     fn forward(&self, device: &mut Device, tokens: &Selected<R, Chips>) -> Self::Output {
-        scatter::scatter_chosen(device, tokens)
+        scatter(device, tokens)
     }
 }
 
@@ -153,7 +153,7 @@ impl<R: AxisName, Capacity: AxisName, Chips: M + 'static>
             (&mut HbmTensor<i32, Chips, m![Capacity]>, usize),
         ),
     ) {
-        scatter::slice_scatter_chosen(device, tokens, target)
+        scatter(device, (tokens, target))
     }
 }
 

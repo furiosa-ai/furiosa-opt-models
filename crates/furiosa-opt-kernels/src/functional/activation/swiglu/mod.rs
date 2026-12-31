@@ -6,6 +6,8 @@
 //!   projections, the SwiGLU, and the down projection, which takes its product in two steps
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
+use super::Swiglu;
+use crate::functional::On;
 use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
@@ -64,164 +66,179 @@ impl<E: M + 'static> AxisName for Run<E> {
     const SIZE: usize = if E::SIZE.is_multiple_of(64) { 64 } else { 8 };
 }
 
-pub(crate) fn silu_tile<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M>(
-    device: &mut Device,
-    gate: &DmTensor<bf16, Chips, Cluster, Slice, E>,
-) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
-    map(
-        device,
-        Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::on(|x| {
-            x.narrow().stash().sigmoid().mul(Stash).widen()
-        }),
-        gate.view(),
-    )
-}
+/// How a tile of `O` outputs goes eight at a time, over `Time`.
+pub(crate) struct Eights<O, Time>(PhantomData<(O, Time)>);
 
-pub(crate) fn swiglu_tile<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M>(
-    device: &mut Device,
-    (gate, up): (
-        &DmTensor<bf16, Chips, Cluster, Slice, E>,
-        &DmTensor<bf16, Chips, Cluster, Slice, E>,
-    ),
-    output: &mut DmTensor<bf16, Chips, Cluster, Slice, E>,
-) {
-    let active = silu_tile::<O, Chips, Cluster, Slice, E, Time>(device, gate);
-    let up = contramap::<
-        VrfTensor<f32, Chips, Cluster, Slice, E>,
-        { Transport::Direct(Tu::Sub) },
-        Packets<Time, m![O % 8]>,
-        _,
-    >(&mut *device, up.view());
-    map(
-        device,
-        Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::on(|x| {
-            x.narrow().mul(&up).widen()
-        }),
-        (active.view(), output.view_mut()),
-    );
+impl<O: AxisName, Time: M> Eights<O, Time> {
+    /// `silu(gate)`, rounded to BF16.
+    #[inline(always)]
+    fn silu<Chips: M, Cluster: M, Slice: M, E: M>(
+        device: &mut Device,
+        gate: &DmTensor<bf16, Chips, Cluster, Slice, E>,
+    ) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
+        map(
+            device,
+            Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::on(|x| {
+                x.narrow().stash().sigmoid().mul(Stash).widen()
+            }),
+            gate.view(),
+        )
+    }
+
+    /// `bf16(bf16(silu(gate)) * up)` into `output`.
+    #[inline(always)]
+    pub(crate) fn swiglu<Chips: M, Cluster: M, Slice: M, E: M>(
+        device: &mut Device,
+        (gate, up): (
+            &DmTensor<bf16, Chips, Cluster, Slice, E>,
+            &DmTensor<bf16, Chips, Cluster, Slice, E>,
+        ),
+        output: &mut DmTensor<bf16, Chips, Cluster, Slice, E>,
+    ) {
+        let active = Self::silu(device, gate);
+        let up = contramap::<
+            VrfTensor<f32, Chips, Cluster, Slice, E>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<Time, m![O % 8]>,
+            _,
+        >(&mut *device, up.view());
+        map(
+            device,
+            Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::on(|x| {
+                x.narrow().mul(&up).widen()
+            }),
+            (active.view(), output.view_mut()),
+        );
+    }
 }
 
 /// `silu(gate) * up` on `UNIT`, in FP32 and rounded once.
-pub(crate) fn swiglu<
+impl<
     const UNIT: Tu,
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,
     Cluster: M,
     Slice: M,
     Elem: M + 'static,
->(
-    device: &mut Device,
-    gate: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-    up: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-) -> DmTensor<D, Chips, Cluster, Slice, Elem>
+> Swiglu
+    for On<
+        UNIT,
+        (
+            &DmTensor<D, Chips, Cluster, Slice, Elem>,
+            &DmTensor<D, Chips, Cluster, Slice, Elem>,
+        ),
+    >
 where
     Device: AsMut<TuContext<UNIT>>,
 {
-    const {
-        assert!(
-            Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
-            "SwiGlu requires a positive multiple of 8 elements per slice"
-        );
-    }
-    type Step<E> = Symbol<SwiGluVrf<E>>;
-    type Chunks<E> = m![{ Symbol<Flat<E>> } / ({ Step<E> })];
-    type Chunk<E> = m![{ Symbol<Flat<E>> } % ({ Step<E> })];
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
-    if const {
-        SwiGluVrf::<Elem>::SIZE <= 1536
-            && Elem::SIZE.is_multiple_of(SwiGluVrf::<Elem>::SIZE)
-            && SwiGluVrf::<Elem>::SIZE.is_multiple_of(8)
-            && Elem::SIZE / SwiGluVrf::<Elem>::SIZE <= if matches!(UNIT, Tu::Sub) { 8 } else { 4 }
-    } {
-        type Chunked<'a, D, Chips, Cluster, Slice, Elem> =
-            DmTensorView<'a, D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>;
-        let gate: Chunked<_, _, _, _, Elem> = view::relabel(gate.view());
-        let up: Chunked<_, _, _, _, Elem> = view::relabel(up.view());
-        let mut out: DmTensor<D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]> =
-            DmTensor::new();
-        #[unroll]
-        for c in 0..const { Elem::SIZE / SwiGluVrf::<Elem>::SIZE } {
-            let up_c = up
-                .clone()
-                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }]>(c)
-                .unpad::<m![{ Chunk<Elem> }]>();
-            let gate_c = gate
-                .clone()
-                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }]>(c)
-                .unpad::<m![{ Chunk<Elem> }]>();
-            type Eights<E> = Packets<m![{ Chunk<E> } / 8], m![{ Chunk<E> } % 8]>;
-            let up = contramap::<
-                VrfTensor<f32, Chips, Cluster, Slice, m![{ Chunk<Elem> }]>,
-                { Transport::Direct(Tu::Sub) },
-                Eights<Elem>,
-                _,
-            >(&mut *device, up_c);
-            type Place<E> = m![{ Chunks<E> } = 1 #{!} ({ Chunks<E> }), { Chunk<E> }];
-            map(
-                &mut *device,
-                Map::<DmTensor<D, Chips, Cluster, Slice, Place<Elem>>, Eights<Elem>, UNIT>::on(
-                    |x| x.narrow().stash().sigmoid().mul(Stash).mul1(&up).widen(),
-                ),
-                (
-                    gate_c,
-                    out.view_mut().tile::<Chunks<Elem>, 1, Place<Elem>>(c),
-                ),
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let On((gate, up)) = self;
+        const {
+            assert!(
+                Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+                "SwiGlu requires a positive multiple of 8 elements per slice"
             );
         }
+        type Step<E> = Symbol<SwiGluVrf<E>>;
+        type Chunks<E> = m![{ Symbol<Flat<E>> } / ({ Step<E> })];
+        type Chunk<E> = m![{ Symbol<Flat<E>> } % ({ Step<E> })];
+
+        if const {
+            SwiGluVrf::<Elem>::SIZE <= 1536
+                && Elem::SIZE.is_multiple_of(SwiGluVrf::<Elem>::SIZE)
+                && SwiGluVrf::<Elem>::SIZE.is_multiple_of(8)
+                && Elem::SIZE / SwiGluVrf::<Elem>::SIZE
+                    <= if matches!(UNIT, Tu::Sub) { 8 } else { 4 }
+        } {
+            type Chunked<'a, D, Chips, Cluster, Slice, Elem> =
+                DmTensorView<'a, D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>;
+            let gate: Chunked<_, _, _, _, Elem> = view::relabel(gate.view());
+            let up: Chunked<_, _, _, _, Elem> = view::relabel(up.view());
+            let mut out: DmTensor<D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]> =
+                DmTensor::new();
+            #[unroll]
+            for c in 0..const { Elem::SIZE / SwiGluVrf::<Elem>::SIZE } {
+                let up_c = up
+                .clone()
+                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }]>(c)
+                .unpad::<m![{ Chunk<Elem> }]>();
+                let gate_c = gate
+                .clone()
+                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }]>(c)
+                .unpad::<m![{ Chunk<Elem> }]>();
+                type Eights<E> = Packets<m![{ Chunk<E> } / 8], m![{ Chunk<E> } % 8]>;
+                let up = contramap::<
+                    VrfTensor<f32, Chips, Cluster, Slice, m![{ Chunk<Elem> }]>,
+                    { Transport::Direct(Tu::Sub) },
+                    Eights<Elem>,
+                    _,
+                >(&mut *device, up_c);
+                type Place<E> = m![{ Chunks<E> } = 1 #{!} ({ Chunks<E> }), { Chunk<E> }];
+                map(
+                    &mut *device,
+                    Map::<DmTensor<D, Chips, Cluster, Slice, Place<Elem>>, Eights<Elem>, UNIT>::on(
+                        |x| x.narrow().stash().sigmoid().mul(Stash).mul1(&up).widen(),
+                    ),
+                    (
+                        gate_c,
+                        out.view_mut().tile::<Chunks<Elem>, 1, Place<Elem>>(c),
+                    ),
+                );
+            }
+            // SAFETY: inverse of the local flattening above.
+            return unsafe { out.reshape() };
+        }
+        type Elements<E> = m![{ Symbol<Flat<E>> }];
+        type Runs<E> = m![{ Elements<E> } / ({ Symbol<Run<E>> })];
+        let gate = gate
+            .view()
+            .relabel::<Chips, Cluster, Slice, Elements<Elem>>();
+        let up = up.view().relabel::<Chips, Cluster, Slice, Elements<Elem>>();
+        type Values<D, Chips, Cluster, Slice, E> = DmTensor<D, Chips, Cluster, Slice, Elements<E>>;
+        let activated = map(
+            &mut *device,
+            Map::<
+                Values<D, Chips, Cluster, Slice, Elem>,
+                Packets<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>,
+                UNIT,
+            >::on(|x| x.narrow().stash().sigmoid().mul(Stash).widen()),
+            gate,
+        );
+        let product = zip_with(
+            device,
+            ZipWith::<
+                Values<D, Chips, Cluster, Slice, Elem>,
+                Interleave<Runs<Elem>, m![{ Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8]>,
+                UNIT,
+            >::on(|pair, ()| pair.zip_mul()),
+            (activated.view(), up, ()),
+        );
         // SAFETY: inverse of the local flattening above.
-        return unsafe { out.reshape() };
+        unsafe { product.reshape() }
     }
-    swiglu_stream::<UNIT, D, _, _, _, _>(device, gate, up)
 }
 
-fn swiglu_stream<
-    const T: Tu,
+impl<
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,
     Cluster: M,
     Slice: M,
     Elem: M + 'static,
->(
-    device: &mut Device,
-    gate: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-    up: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-) -> DmTensor<D, Chips, Cluster, Slice, Elem>
-where
-    Device: AsMut<TuContext<T>>,
+> Swiglu
+    for (
+        &DmTensor<D, Chips, Cluster, Slice, Elem>,
+        &DmTensor<D, Chips, Cluster, Slice, Elem>,
+    )
 {
-    const {
-        assert!(
-            Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
-            "SwiGlu requires a positive multiple of 8 elements per slice"
-        );
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        On::<{ Tu::Main }, _>(self).execute(device)
     }
-    type Elements<E> = m![{ Symbol<Flat<E>> }];
-    type Runs<E> = m![{ Elements<E> } / ({ Symbol<Run<E>> })];
-    let gate = gate
-        .view()
-        .relabel::<Chips, Cluster, Slice, Elements<Elem>>();
-    let up = up.view().relabel::<Chips, Cluster, Slice, Elements<Elem>>();
-    type Values<D, Chips, Cluster, Slice, E> = DmTensor<D, Chips, Cluster, Slice, Elements<E>>;
-    let activated = map(
-        &mut *device,
-        Map::<
-            Values<D, Chips, Cluster, Slice, Elem>,
-            Packets<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>,
-            T,
-        >::on(|x| x.narrow().stash().sigmoid().mul(Stash).widen()),
-        gate,
-    );
-    let product = zip_with(
-        device,
-        ZipWith::<
-            Values<D, Chips, Cluster, Slice, Elem>,
-            Interleave<Runs<Elem>, m![{ Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8]>,
-            T,
-        >::on(|pair, ()| pair.zip_mul()),
-        (activated.view(), up, ()),
-    );
-    // SAFETY: inverse of the local flattening above.
-    unsafe { product.reshape() }
 }
 
 #[cfg(test)]

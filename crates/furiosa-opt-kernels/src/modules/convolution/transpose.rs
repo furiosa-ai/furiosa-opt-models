@@ -3,10 +3,8 @@
 use crate::Module;
 use crate::functional::convolution::frames::{Factor, Frames, Pads, Scaled, Window};
 use crate::functional::convolution::tiling::Strategy;
-use crate::functional::convolution::transpose::{
-    Bias, Coefficients, Phased, Three, UpBand, unfold,
-};
-use crate::functional::convolution::{conv1d, frames, transpose};
+use crate::functional::convolution::transpose::{Bias, Coefficients, Phased, Three, UpBand};
+use crate::functional::convolution::{conv1d, frames, interpolate, unfold};
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -49,13 +47,10 @@ where
         };
         let phased = conv1d(
             &mut *device,
-            input,
-            1,
-            self.weight.tensor(),
-            self.bias.borrow(),
+            (input, 1, self.weight.tensor(), self.bias.borrow()),
         );
         let mut output = Frames::<f32, Out, U, X>::new();
-        unfold(device, &phased, &mut output);
+        unfold(device, (&phased, &mut output));
         P::fill(device, &mut output, S::SAMPLES);
         output
     }
@@ -69,6 +64,6 @@ where
     type Output = frames::Upsampled<i32, C, S, X>;
 
     fn forward(&self, device: &mut Device, input: &'x Frames<D, C, S, X>) -> Self::Output {
-        transpose::interpolate_up(device, input, self.weight.borrow())
+        interpolate(device, (input, self.weight.borrow()))
     }
 }

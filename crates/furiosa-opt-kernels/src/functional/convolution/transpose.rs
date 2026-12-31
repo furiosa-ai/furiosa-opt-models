@@ -9,7 +9,7 @@
 //!   signal's fixed-point copy, which SnakeBeta reads.
 use super::frames::{Blocks, FrameAxis, Frames, Groups, LEAD, Phase, Stereo, Window};
 use super::tiling::{Narrow, Strategy};
-use super::{Chunks, Flit, Lag, Packet, Split, Term, frames};
+use super::{Chunks, Flit, Interpolate, Lag, Packet, Split, Term, frames};
 use crate::primitives::contract::Nest;
 use crate::primitives::order::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
@@ -64,86 +64,85 @@ pub type UpBand<X = Chip> = HbmTensor<bf16, X, m![Quad, Phase, Half, Split, Term
 
 /// `u[c, 2t + p] = sum_m w_p[m] x[c, clamp(t + m - 5)]`, then its Q10.21 fixed-point copy, for
 /// every row of each block; `input` repeats its edge samples over its padding rows.
-pub(crate) fn interpolate_up<
-    D: MaterializableScalar + FetchCast<bf16>,
-    C: AxisName,
-    S: Window,
-    X: M,
->(
-    device: &mut Device,
-    input: &Frames<D, C, S, X>,
-    weight: &UpBand<X>,
-) -> frames::Upsampled<i32, C, S, X> {
-    const {
-        assert!(matches!(
-            Strategy::of(C::SIZE, C::SIZE, Strategy::reach(2), 2),
-            Strategy::Depthwise
-        ))
-    };
-    let band: &UpBand<X> = weight;
-    type Rows<D, C, S, X> = DmTensor<D, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Lag, C]>;
-    // SAFETY: a group's eight lags are the block's consecutive rows; only the axes are renamed.
-    let near: Rows<D, C, S, X> =
-        unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5).reshape() };
-    let far: Rows<D, C, S, X> =
-        unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5 + 8).reshape() };
-    let band = contramap::<
-        DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Quad, Phase, Half, Split, Term, Lag]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, band);
-    let register: TrfTensor<
-        bf16,
-        X,
-        m![Stereo],
-        Blocks<S>,
-        m![Quad, Phase],
-        m![Half, Split, Term, Lag],
-    > = contramap::<
-        TrfTensor<_, _, _, _, _, _>,
-        { Transport::Direct(Tu::Sub) },
-        Packets<m![Quad, Phase, Half, Split], m![Term, Lag]>,
-        _,
-    >(device, band.view());
-    // Every window row streams once for each of the coefficients' two BF16 parts.
-    type Time<C, S> = m![{ Group<S> }, { Chunks<C> }, Half, Split, Term, Lag];
-    type Summed<C, S> = m![
-        { Group<S> },
-        { Chunks<C> },
-        Half,
-        Quad,
-        Phase,
-        C % ({ Symbol<Narrow<C>> }) / 8
-    ];
-    let fixed: DmTensor<i32, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Half, Quad, Phase, C]> =
-        contract(
-            device,
-            Contract::<
-                DmTensor<i32, _, _, _, _>,
-                { Transport::Direct(Tu::Main) },
-                Nest<
-                    Interleaved<
-                        Term,
-                        ReadAs<bf16, Packets<Time<C, S>, Flit<C>, Flit<C>, Time<C, S>, Packet<C>>>,
+impl<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Window, X: M>
+    Interpolate<frames::Upsampled<i32, C, S, X>> for (&Frames<D, C, S, X>, &UpBand<X>)
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> frames::Upsampled<i32, C, S, X> {
+        let (input, weight) = self;
+        const {
+            assert!(matches!(
+                Strategy::of(C::SIZE, C::SIZE, Strategy::reach(2), 2),
+                Strategy::Depthwise
+            ))
+        };
+        let band: &UpBand<X> = weight;
+        type Rows<D, C, S, X> = DmTensor<D, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Lag, C]>;
+        // SAFETY: a group's eight lags are the block's consecutive rows; only the axes are renamed.
+        let near: Rows<D, C, S, X> = unsafe { S::read(&mut *device, input, LEAD - 5).reshape() };
+        let far: Rows<D, C, S, X> = unsafe { S::read(&mut *device, input, LEAD - 5 + 8).reshape() };
+        let band = contramap::<
+            DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Quad, Phase, Half, Split, Term, Lag]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, band);
+        let register: TrfTensor<
+            bf16,
+            X,
+            m![Stereo],
+            Blocks<S>,
+            m![Quad, Phase],
+            m![Half, Split, Term, Lag],
+        > = contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![Quad, Phase, Half, Split], m![Term, Lag]>,
+            _,
+        >(device, band.view());
+        // Every window row streams once for each of the coefficients' two BF16 parts.
+        type Time<C, S> = m![{ Group<S> }, { Chunks<C> }, Half, Split, Term, Lag];
+        type Summed<C, S> = m![
+            { Group<S> },
+            { Chunks<C> },
+            Half,
+            Quad,
+            Phase,
+            C % ({ Symbol<Narrow<C>> }) / 8
+        ];
+        let fixed: DmTensor<i32, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Half, Quad, Phase, C]> =
+            contract(
+                device,
+                Contract::<
+                    DmTensor<i32, _, _, _, _>,
+                    { Transport::Direct(Tu::Main) },
+                    Nest<
+                        Interleaved<
+                            Term,
+                            ReadAs<
+                                bf16,
+                                Packets<Time<C, S>, Flit<C>, Flit<C>, Time<C, S>, Packet<C>>,
+                            >,
+                        >,
+                        Packets<Time<C, S>, Flit<C>>,
+                        Packets<m![{ Group<S> }, { Chunks<C> }, Half], Packet<C>>,
+                        Packets<Summed<C, S>, m![C % 8]>,
                     >,
-                    Packets<Time<C, S>, Flit<C>>,
-                    Packets<m![{ Group<S> }, { Chunks<C> }, Half], Packet<C>>,
-                    Packets<Summed<C, S>, m![C % 8]>,
-                >,
-            >::then(LaneMode::Sequential, |x| x.plain().to_fixed(INTEGER)),
-            ((near.view(), far.view()), &register, ()),
-        );
-    // SAFETY: a group's halves of quads are the block's consecutive rows; only the axes are renamed.
-    unsafe { fixed.reshape() }
+                >::then(LaneMode::Sequential, |x| x.plain().to_fixed(INTEGER)),
+                ((near.view(), far.view()), &register, ()),
+            );
+        // SAFETY: a group's halves of quads are the block's consecutive rows; only the axes are renamed.
+        unsafe { fixed.reshape() }
+    }
 }
 
-/// Writes each phase of a row as the row's consecutive samples.
 /// The phases of `phased` as consecutive rows of `output`.
 pub(crate) fn unfold<Out: AxisName, const STRIDE: usize, S: Window, U: Window, X: M>(
     device: &mut Device,
-    phased: &Frames<f32, Phased<Out, STRIDE>, S, X>,
-    output: &mut Frames<f32, Out, U, X>,
+    (phased, output): (
+        &Frames<f32, Phased<Out, STRIDE>, S, X>,
+        &mut Frames<f32, Out, U, X>,
+    ),
 ) {
     // SAFETY: the phased rows are consecutive output samples; only the row axis is renamed.
     let rows: HbmTensorView<'_, f32, X, m![Stereo, { Symbol<U> } # ({ Scaled<S, STRIDE> }), Out]> =
@@ -170,7 +169,7 @@ mod tests {
             phased: &Frames<f32, Phased<Out, STRIDE>, S>,
         ) -> Frames<f32, Out, U> {
             let mut output = Frames::<f32, Out, U>::new();
-            super::unfold(device, phased, &mut output);
+            super::unfold(device, (phased, &mut output));
             output
         }
 

@@ -1,14 +1,22 @@
 //! A norm of rows in data memory on either unit: a row whole in its slice, or in parts across slices.
 
-use super::gain::whole_lanes;
-use super::share;
+use crate::functional::On;
+use crate::functional::normalization::RmsNorm;
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
-use crate::primitives::{Map, Reduce, map, reduce};
+use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
+use crate::tensor::Parameter;
 use crate::tensor::layout::Flat;
+use crate::tensor::scalar::F32;
+use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+/// `Rows` rows, a `Part` of each in a slice, and `Rows` rows whole.
+pub(crate) type Parts<D, X, C, S, Rows, Width, Part> =
+    DmTensor<D, X, C, S, m![{ Rows }, Width % ({ Part })]>;
+pub(crate) type Wholes<X, C, S, Rows, Width> = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
 
 /// As many of a tile's rows as a register holds the factors of, beside a gain of `Part` features.
 #[derive(Clone, Debug)]
@@ -36,6 +44,180 @@ type Eights<Rows, E, const FETCHED: usize> = Packets<
 >;
 /// Each row's mean square.
 type RowSquares<X, C, S, Rows> = DmTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>;
+
+/// Each row over its root mean square, times `gain`, every row whole in a slice beside the whole gain.
+impl<const T: Tu, const EPSILON: usize, Width, X, C, S, Rows> RmsNorm
+    for On<
+        T,
+        (
+            &Wholes<X, C, S, Rows, Width>,
+            &DmTensor<bf16, X, C, S, m![Width]>,
+            F32<EPSILON>,
+        ),
+    >
+where
+    Device: AsMut<TuContext<T>>,
+    Width: AxisName,
+    X: M,
+    C: M,
+    S: M,
+    Rows: M + 'static,
+{
+    type Output = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let On((rows, gain, _)) = self;
+        let squares = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                RowSquares<X, C, S, Rows>,
+                Along<Width, Eights<Rows, m![Width], 16>, Rows>,
+                T,
+            >::on(
+                |x| x.narrow().square(),
+                |sum| {
+                    sum.div(const { Width::SIZE as f32 })
+                        .pad()
+                        .plus(const { F32::<EPSILON>::share(1) })
+                },
+            ),
+            rows.view(),
+        );
+        divide::<16, T, _, _, _, _, Rows, _>(device, rows, &squares, |device| {
+            type Eights<Width> = Packets<
+                m![Width / 8],
+                m![Width % 8],
+                m![Width % 8],
+                m![Width / 16],
+                m![Width % 16],
+            >;
+            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, Eights<Width>, _>(
+                device,
+                gain.view(),
+            )
+        })
+    }
+}
+
+impl<const EPSILON: usize, Width, X, C, S, Rows> RmsNorm
+    for (
+        &Wholes<X, C, S, Rows, Width>,
+        &DmTensor<bf16, X, C, S, m![Width]>,
+        F32<EPSILON>,
+    )
+where
+    Width: AxisName,
+    X: M,
+    C: M,
+    S: M,
+    Rows: M + 'static,
+{
+    type Output = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        On::<{ Tu::Main }, _>(self).execute(device)
+    }
+}
+
+/// Each row over its root mean square, times `gain`, on `UNIT`: a `Part` of every row lies in each
+/// slice, with that part of the gain in as many clusters.
+impl<const UNIT: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part, GC> RmsNorm
+    for On<
+        UNIT,
+        (
+            &Parts<D, X, C, S, Rows, Width, Part>,
+            &DmTensor<bf16, X, GC, S, m![Width % ({ Part })]>,
+            F32<EPSILON>,
+        ),
+    >
+where
+    Device: AsMut<TuContext<UNIT>>,
+    D: MaterializableScalar + FetchCast<f32>,
+    Width: AxisName,
+    X: M,
+    C: M,
+    S: SliceReduce<Width, Part>,
+    Rows: M + 'static,
+    Part: Count + 'static,
+    GC: M,
+{
+    type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let On((rows, gain, _)) = self;
+        const {
+            assert!(
+                C::SIZE == GC::SIZE,
+                "a norm's gain lies in as many clusters as its rows"
+            );
+        }
+        // SAFETY: as many clusters, each holding the gain its own rows take.
+        let gain = unsafe { gain.view().reshape::<X, C, S, m![Width % ({ Part })]>() };
+        by_part::<UNIT, EPSILON, _, _, _, _, _, _, _>(device, rows, |device| lanes(device, gain))
+    }
+}
+
+impl<const EPSILON: usize, D, Width, X, C, S, Rows, Part, GC> RmsNorm
+    for (
+        &Parts<D, X, C, S, Rows, Width, Part>,
+        &DmTensor<bf16, X, GC, S, m![Width % ({ Part })]>,
+        F32<EPSILON>,
+    )
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    Width: AxisName,
+    X: M,
+    C: M,
+    S: SliceReduce<Width, Part>,
+    Rows: M + 'static,
+    Part: Count + 'static,
+    GC: M,
+{
+    type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        On::<{ Tu::Main }, _>(self).execute(device)
+    }
+}
+
+/// The gain a model keeps in HBM is written in the slices each time a norm reads it.
+impl<const EPSILON: usize, D, Width, X, C, S, Rows, Part, T> RmsNorm
+    for (
+        &Parts<D, X, C, S, Rows, Width, Part>,
+        &Parameter<m![Width], X, T>,
+        F32<EPSILON>,
+    )
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    Width: AxisName,
+    X: M,
+    C: M,
+    S: SliceReduce<Width, Part>,
+    Rows: M + 'static,
+    Part: Count + 'static,
+    T: Borrow<HbmTensor<bf16, X, m![Width]>>,
+{
+    type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (rows, gain, _) = self;
+        by_part::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _>(device, rows, |device| {
+            let gain = contramap::<
+                DmTensor<bf16, X, C, S, m![Width % ({ Part })]>,
+                { Transport::Tdma },
+                (),
+                _,
+            >(&mut *device, gain.tensor());
+            lanes(device, gain.view())
+        })
+    }
+}
 
 /// `rows / sqrt(squares) * gain`, by as many rows at a time as a register holds the factors of.
 #[inline]
@@ -115,7 +297,7 @@ fn inverse<X: M, C: M, S: M, Rows: M>(
 
 /// Rows held in parts across slices, whose squares the slices sum, times a `gain` read after them.
 #[inline]
-pub(crate) fn by_part<const T: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part>(
+fn by_part<const T: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part>(
     device: &mut Device,
     rows: &DmTensor<D, X, C, S, m![{ Rows }, Width % ({ Part })]>,
     gain: impl FnOnce(&mut Device) -> VrfTensor<f32, X, C, S, m![Width % ({ Part })]>,
@@ -144,7 +326,7 @@ where
             |sum| {
                 sum.div(const { Width::SIZE as f32 })
                     .pad()
-                    .plus(const { share::<EPSILON>(<m![Width / ({ Part })] as M>::SIZE) })
+                    .plus(const { F32::<EPSILON>::share(<m![Width / ({ Part })] as M>::SIZE) })
             },
         ),
         rows.view(),
@@ -154,37 +336,10 @@ where
     divide::<8, T, _, _, _, _, Rows, _>(device, rows, &squares, gain)
 }
 
-/// Rows each whole in a slice.
-#[inline]
-pub(crate) fn rms_norm_rows<const T: Tu, const EPSILON: usize, Width, X, C, S, Rows>(
+/// Each slice's part of a gain, in the registers of a norm of rows held in the same parts.
+fn lanes<Width: AxisName, Chips: M, C: M, S: M, Part: Count>(
     device: &mut Device,
-    rows: &DmTensor<bf16, X, C, S, m![{ Rows }, Width]>,
-    gain: &DmTensor<bf16, X, C, S, m![Width]>,
-) -> DmTensor<bf16, X, C, S, m![{ Rows }, Width]>
-where
-    Device: AsMut<TuContext<T>>,
-    Width: AxisName,
-    X: M,
-    C: M,
-    S: M,
-    Rows: M + 'static,
-{
-    let squares = reduce(
-        device,
-        Reduce::<
-            { ReduceOp::Sum },
-            RowSquares<X, C, S, Rows>,
-            Along<Width, Eights<Rows, m![Width], 16>, Rows>,
-            T,
-        >::on(
-            |x| x.narrow().square(),
-            |sum| {
-                sum.div(const { Width::SIZE as f32 })
-                    .pad()
-                    .plus(const { share::<EPSILON>(1) })
-            },
-        ),
-        rows.view(),
-    );
-    divide::<16, T, _, _, _, _, Rows, _>(device, rows, &squares, |device| whole_lanes(device, gain))
+    gain: DmTensorView<'_, bf16, Chips, C, S, m![Width % ({ Part })]>,
+) -> VrfTensor<f32, Chips, C, S, m![Width % ({ Part })]> {
+    contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(device, gain)
 }

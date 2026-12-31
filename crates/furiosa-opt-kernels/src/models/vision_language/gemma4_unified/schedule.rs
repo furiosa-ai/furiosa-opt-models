@@ -11,9 +11,9 @@ use super::{
     Coordinates, EPSILON, Embed, Embedders, Encoder, LargeRows, Offsets, Patch, Patches, Positions,
     SmallRows, Table, Text,
 };
-use crate::functional::elementwise::add::add_tile;
-use crate::functional::normalization::layer_norm::standardize;
-use crate::functional::normalization::rms_norm_parts;
+use crate::functional::On;
+use crate::functional::elementwise::add;
+use crate::functional::normalization::{layer_norm, rms_norm};
 use crate::modules::multimodal::{self, Coordinate};
 use crate::modules::normalization::LayerNorm;
 use crate::primitives::contract::Nest;
@@ -22,6 +22,7 @@ use crate::primitives::reduce::SliceReduce;
 use crate::primitives::{Contract, Keyed, Map, Transport, contract, contramap, flat_map, map};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Rows};
+use crate::tensor::scalar::F32;
 use crate::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
 
@@ -124,11 +125,9 @@ impl<S: SliceReduce<W, Part> + 'static, W: AxisName, Part: Count + 'static> Stan
             _,
         >(device, self.epsilon.view());
         let mut normed = DmTensor::new();
-        standardize::<{ Tu::Sub }, _, W, _, _, _, Rows, Part>(
+        layer_norm(
             device,
-            rows.view(),
-            (&weight, &bias, &epsilon),
-            normed.view_mut(),
+            On::<{ Tu::Sub }, _>((rows.view(), (&weight, &bias, &epsilon), normed.view_mut())),
         );
         normed
     }
@@ -267,12 +266,10 @@ impl<'x, 's, R: AxisName>
         };
         let between = |device: &mut Device, rows: &EmbedRows, [x, y]: [&EmbedRows; 2]| {
             let rows = hidden.norm::<m![Tile % 16]>(device, rows);
-            let place = add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, x.view(), y.view());
-            let rows = add_tile::<{ Tu::Sub }, _, _, _, _, _>(device, rows.view(), place.view());
+            let place = add(device, On::<{ Tu::Sub }, _>((x.view(), y.view())));
+            let rows = add(device, On::<{ Tu::Sub }, _>((rows.view(), place.view())));
             let rows = placed.norm::<m![Tile % 16]>(device, &rows);
-            let rows = rms_norm_parts::<{ Tu::Sub }, EPSILON, _, _, _, _, _, _, _, _>(
-                device, &rows, &ones,
-            );
+            let rows = rms_norm(device, On::<{ Tu::Sub }, _>((&rows, &ones, F32::<EPSILON>)));
             // SAFETY: as for the patches.
             let rows = unsafe {
                 rows.view()

@@ -7,9 +7,11 @@
 //!   (video 0, text 1, audio 2). Text and video rows take the video timestep 0, audio rows the
 //!   audio timestep 1, so a span's table row is a constant.
 
+use crate::functional::shape::Reshape;
 use crate::primitives::{Transport, contramap};
+use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
-pub use rows::{RowInputs, RowLayout, cat_into, cat_rows};
+pub use rows::{RowInputs, RowLayout};
 
 mod rows;
 
@@ -34,63 +36,59 @@ pub type Rows<R, W, Chips = m![1]> = HbmTensor<bf16, Chips, m![R, W]>;
 
 type SpanRows<const LIVE: usize, const ROWS: usize> = Symbol<Span<LIVE, ROWS>>;
 
-/// Writes the rows of `span` as rows `at..` of `packed`.
-pub(crate) fn write_span<
-    const LIVE: usize,
-    const ROWS: usize,
-    R: AxisName,
-    W: AxisName,
-    Chips: M,
->(
-    device: &mut Device,
-    span: &Rows<Span<LIVE, ROWS>, W, Chips>,
-    packed: &mut Rows<R, W, Chips>,
-    at: usize,
-) {
-    let rows = packed
-        .view_mut()
-        .tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) #{!} R, W]>(at);
-    // The tile's rows are the span's in order; only the row axis is renamed.
-    let rows = rows.relabel::<Chips, m![{ SpanRows<LIVE, ROWS> } #{!} R, W]>();
-    contramap::<_, { Transport::Tdma }, (), _>(device, (span.view(), rows));
+impl<const LIVE: usize, const ROWS: usize> Span<LIVE, ROWS> {
+    /// Writes the rows of `span` as rows `at..` of `packed`.
+    #[inline(always)]
+    pub(crate) fn write<R: AxisName, W: AxisName, Chips: M>(
+        device: &mut Device,
+        span: &Rows<Span<LIVE, ROWS>, W, Chips>,
+        packed: &mut Rows<R, W, Chips>,
+        at: usize,
+    ) {
+        let rows = packed
+            .view_mut()
+            .tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) #{!} R, W]>(at);
+        // The tile's rows are the span's in order; only the row axis is renamed.
+        let rows = rows.relabel::<Chips, m![{ SpanRows<LIVE, ROWS> } #{!} R, W]>();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (span.view(), rows));
+    }
 }
 
-/// The span's rows from row `at` of `packed`.
-pub(crate) fn read_span<
-    const LIVE: usize,
-    const ROWS: usize,
-    R: AxisName,
-    W: AxisName,
-    Chips: M,
->(
-    device: &mut Device,
-    packed: &Rows<R, W, Chips>,
-    at: usize,
-) -> Rows<Span<LIVE, ROWS>, W, Chips> {
-    let rows = packed
-        .view()
-        .tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) # R, W]>(at);
-    // The tile's rows are the span's in order; only the row axis is renamed.
-    let rows = rows.relabel::<Chips, m![{ SpanRows<LIVE, ROWS> } # R, W]>();
-    let mut span = HbmTensor::new();
-    contramap::<_, { Transport::Tdma }, (), _>(device, (rows, span.view_mut()));
-    span
+impl<const LIVE: usize, const ROWS: usize> Span<LIVE, ROWS> {
+    /// The span's rows from row `at` of `packed`.
+    #[inline(always)]
+    pub(crate) fn read<R: AxisName, W: AxisName, Chips: M>(
+        device: &mut Device,
+        packed: &Rows<R, W, Chips>,
+        at: usize,
+    ) -> Rows<Span<LIVE, ROWS>, W, Chips> {
+        let rows = packed
+            .view()
+            .tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) # R, W]>(at);
+        // The tile's rows are the span's in order; only the row axis is renamed.
+        let rows = rows.relabel::<Chips, m![{ SpanRows<LIVE, ROWS> } # R, W]>();
+        let mut span = HbmTensor::new();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (rows, span.view_mut()));
+        span
+    }
 }
 
-/// The embeddings of a step's timesteps out of a time embedding over a whole strip of rows: the
-/// strip's leading `Timestep` rows.
-pub fn trim<R: AxisName, W: AxisName, Chips: M>(
-    device: &mut Device,
-    embedded: &HbmTensor<f32, Chips, m![R, W]>,
-) -> HbmTensor<f32, Chips, m![Timestep, W]> {
-    let mut time = HbmTensor::new();
-    let rows = embedded
-        .view()
-        .tile::<m![R], { Timestep::SIZE }, m![R = (Timestep) # R, W]>(0);
-    // The tile is the leading rows in order; only the row axis is renamed.
-    let rows = rows.relabel::<Chips, m![Timestep # R, W]>();
-    contramap::<_, { Transport::Tdma }, (), _>(device, (rows, time.view_mut()));
-    time
+/// The live rows alone: the timesteps of a step out of a time embedding over a whole strip of rows.
+impl<R: AxisName, W: AxisName, Chips: M> Reshape<HbmTensor<f32, Chips, m![Timestep, W]>>
+    for Live<&HbmTensor<f32, Chips, m![R, W]>, R>
+{
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> HbmTensor<f32, Chips, m![Timestep, W]> {
+        let mut kept = HbmTensor::new();
+        let rows = self
+            .value()
+            .view()
+            .tile::<m![R], { Timestep::SIZE }, m![R = (Timestep) # R, W]>(self.start());
+        // The tile's rows are the live ones in order; only the row axis is renamed.
+        let rows = rows.relabel::<Chips, m![Timestep # R, W]>();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (rows, kept.view_mut()));
+        kept
+    }
 }
 
 #[cfg(test)]
@@ -102,7 +100,8 @@ mod row_tests {
     //! their previous values. Head outputs initialize their aligned extensions.
 
     use crate::functional::collective::Shard;
-    use crate::functional::shape::packed::{RowInputs, RowLayout, Rows, cat_into, cat_rows};
+    use crate::functional::shape::cat;
+    use crate::functional::shape::packed::{RowInputs, RowLayout, Rows};
     use crate::tensor::live;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -129,7 +128,7 @@ mod row_tests {
         output: &mut Rows<R, Width, Chips>,
     ) {
         let layout = header.read();
-        cat_into(device, (text, &media.1, &media.0), output, &layout);
+        cat(device, ((text, &media.1, &media.0), output, &layout));
     }
 
     #[device(chip = 4)]
@@ -140,7 +139,7 @@ mod row_tests {
         header: &Header<R, T, A, V>,
     ) -> Rows<R, Width, Chips> {
         let layout = header.read();
-        cat_rows(device, (text, &media.1, &media.0), &layout).into_value()
+        cat(device, ((text, &media.1, &media.0), &layout)).into_value()
     }
 
     #[device(chip = 4)]

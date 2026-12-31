@@ -1,5 +1,8 @@
 use super::*;
-use crate::functional::embedding::gather::{Prefix, Read, embedding_heads, embedding_prefix};
+use crate::functional::embedding::{
+    embedding,
+    gather::{Prefix, Read},
+};
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::{Columns, Fill};
 use crate::primitives::order::{Packets, Turned};
@@ -156,7 +159,7 @@ pub(crate) fn last_panel<KvHeads: AxisName, Head: AxisName>(
         Cluster<KvHeads>,
         DmSlices<KvHeads>,
         m![Block, KeyValue, Head],
-    > = embedding_prefix(
+    > = embedding(
         &mut *context,
         Prefix {
             read: Read {
@@ -200,7 +203,7 @@ pub(crate) fn gathered<P: Panel, KvHeads: AxisName, Head: AxisName, W: AxisName>
     at: usize,
 ) -> InDm<KvHeads, Head, P> {
     // A whole block lies below h, so every gathered row is committed history.
-    embedding_heads(
+    embedding(
         context,
         Read {
             pool,
@@ -217,7 +220,7 @@ pub(crate) fn gathered_prefix<P: Panel, KvHeads: AxisName, Head: AxisName, W: Ax
     at: usize,
 ) -> InDm<KvHeads, Head, P> {
     // The prefix reads committed history only; the table stays readable past it.
-    embedding_prefix(
+    embedding(
         context,
         Prefix {
             read: Read {
