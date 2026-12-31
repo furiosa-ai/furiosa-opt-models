@@ -3,6 +3,7 @@
 //! register, `models` are trees of modules, and a schedule runs a whole model as one program.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter::repeat_n;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
@@ -159,9 +160,6 @@ const TREE: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Models whose published name holds a version.
-const PUBLISHED: &[&str] = &["deepseek_v2"];
-
 /// Every layer, below the ones that may name it.
 const LAYERS: &[&str] = &["tensor", "primitives", "functional", "modules", "models"];
 
@@ -213,16 +211,81 @@ const VISA: &[&str] = &[
     "HbmTensor::new",
 ];
 
-/// The views that nothing proves, or that `tensor::view` names. A buffer's `alias` takes its bytes.
-const RAW_VIEW: &[&str] = &[
-    ".reshape(",
-    ".reshape::<",
-    ".relabel(",
-    ".relabel::<",
-    ".alias()",
-    ".alias::<",
-    ".tile::<m![",
-    ".pad::<",
+/// The views that nothing proves, or that `tensor::view` names.
+const RAW_VIEW: &[&str] = &["alias", "pad", "relabel", "reshape", "tile"];
+
+/// Where `functional` still holds more than the stateless functions of torch, by the start of a path:
+/// how rows are scheduled, windowed, paged or split is a model's.
+const NOT_TORCH: &[&str] = &[
+    "attention/flash",
+    "attention/full/paged",
+    "attention/gqa",
+    "attention/latent",
+    "attention/single",
+    "linear/fp8/rows",
+    "linear/nvfp4/rows",
+    "linear/owners",
+    "linear/panels",
+    "linear/projection",
+    "linear/restore",
+    "linear/rows",
+    "linear/sharded",
+    "linear/stream",
+    "linear/tiling",
+    "rotary",
+];
+
+/// The models of each kind, by the `model_type` of Hugging Face or the class of Diffusers.
+const PUBLISHED: &[(&str, &[&str])] = &[
+    (
+        "decoder",
+        &[
+            "bamba",
+            "deepseek_v2",
+            "gemma4",
+            "llama",
+            "mamba",
+            "mamba2",
+            "mistral",
+            "mistral3",
+            "mixtral",
+            "muse_glimmer",
+            "olmoe",
+            "qwen3",
+            "qwen3_moe",
+        ],
+    ),
+    (
+        "diffusion",
+        &["autoencoder_kl", "dit", "flux", "minimax_h3"],
+    ),
+    ("encoder", &["bert", "clip", "siglip", "xlm_roberta"]),
+    ("encoder_decoder", &["mt5", "t5", "whisper"]),
+    ("vision_language", &["llava", "mllama"]),
+];
+
+/// What Hugging Face and Diffusers call the parts of a model that have a config of their own.
+const COMPONENTS: &[&str] = &[
+    "audio",
+    "audio_tower",
+    "decoder",
+    "encoder",
+    "image_encoder",
+    "language",
+    "language_model",
+    "multi_modal_projector",
+    "scheduler",
+    "text",
+    "text_encoder",
+    "text_encoder_2",
+    "text_model",
+    "transformer",
+    "unet",
+    "vae",
+    "vision",
+    "vision_model",
+    "vision_tower",
+    "vocoder",
 ];
 
 /// How a name says what holds a value or how it is computed, which its type or its module says.
@@ -313,52 +376,258 @@ fn sources(folder: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `text` without its line comments and white space, so a call broken over lines is still found.
+/// The length of the comment or the literal that `rest` starts with, and what stands for it. `before`
+/// tells the prefix of a raw string from the end of a name.
+fn opaque(before: &str, rest: &str) -> Option<(usize, &'static str)> {
+    let until = |from: usize, end: &str| {
+        (rest[from..].find(end)).map_or(rest.len(), |at| from + at + end.len())
+    };
+    if rest.starts_with("//") {
+        return Some((rest.find('\n').unwrap_or(rest.len()), ""));
+    }
+    if rest.starts_with("/*") {
+        let (mut at, mut depth) = (2, 1);
+        while depth > 0 && at < rest.len() {
+            let (step, change) = match &rest.as_bytes()[at..] {
+                [b'/', b'*', ..] => (2, 1),
+                [b'*', b'/', ..] => (2, -1),
+                _ => (1, 0),
+            };
+            (at, depth) = (at + step, depth + change);
+        }
+        return Some((at, " "));
+    }
+    if let Some(raw) = rest.strip_prefix('r') {
+        let prefix = before.trim_end_matches(['b', 'c']);
+        let named = prefix.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let hashes = raw.len() - raw.trim_start_matches('#').len();
+        if !named && raw[hashes..].starts_with('"') {
+            let end = format!("\"{}", "#".repeat(hashes));
+            return Some((until(hashes + 2, &end), "\"\""));
+        }
+    }
+    if let Some(held) = rest.strip_prefix('"') {
+        let mut escaped = false;
+        let end = held.find(|c| {
+            let ends = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            ends
+        });
+        return Some((end.map_or(rest.len(), |end| end + 2), "\"\""));
+    }
+    // A lifetime has no closing quote.
+    let quoted = rest.strip_prefix('\'')?;
+    let first = quoted.chars().next()?;
+    match first {
+        '\\' => Some((until(3, "'"), "''")),
+        _ => (quoted[first.len_utf8()..].starts_with('\'')).then_some((first.len_utf8() + 2, "''")),
+    }
+}
+
+/// `text` without its comments and without what its literals hold, so a bracket or a name is code.
+fn uncommented(text: &str) -> String {
+    let mut code = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let length = match opaque(&code, rest) {
+            Some((length, stands)) => {
+                code.push_str(stands);
+                length
+            }
+            None => {
+                code.push(c);
+                c.len_utf8()
+            }
+        };
+        rest = &rest[length..];
+    }
+    code
+}
+
+/// `text` without its comments and white space, so a call broken over lines is still found.
 fn code(text: &str) -> String {
-    text.lines()
-        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-        .flat_map(str::chars)
-        .filter(|c| !c.is_whitespace())
+    uncommented(text).split_whitespace().collect()
+}
+
+/// Every character of `text`, uncommented, with how many brackets are open after it. An angle bracket
+/// is one unless it compares, shifts or ends an arrow.
+fn nesting(text: &str) -> impl Iterator<Item = (usize, char, i32)> {
+    const OPERATORS: &[&str] = &["< ", "<= ", "<< ", "<<= "];
+    let (mut brackets, mut angles, mut last) = (0, 0, ' ');
+    text.char_indices().map(move |(at, c)| {
+        let operates = || OPERATORS.iter().any(|o| text[at..].starts_with(o));
+        match c {
+            '(' | '[' | '{' => brackets += 1,
+            ')' | ']' | '}' => brackets -= 1,
+            '<' if !operates() => angles += 1,
+            '>' if angles > 0 && !matches!(last, '-' | '=') => angles -= 1,
+            _ => {}
+        }
+        last = c;
+        (at, c, brackets + angles)
+    })
+}
+
+/// The length of the item, field or statement that `text`, uncommented, starts with.
+fn extent(text: &str) -> usize {
+    const DECLARES: &[&str] = &[
+        "async",
+        "enum",
+        "extern",
+        "fn",
+        "impl",
+        "macro_rules",
+        "mod",
+        "struct",
+        "trait",
+        "unsafe",
+    ];
+    const ASSIGNS: &[&str] = &["let", "static", "type", "use"];
+    let mut item = text.trim_start();
+    while item.starts_with("#[") {
+        item = item[1 + arguments(&item[1..]).1..].trim_start();
+    }
+    let attributes = text.len() - item.len();
+    let mut keywords = words(item).skip_while(|word| matches!(*word, "pub" | "crate" | "super"));
+    let first = keywords.next().unwrap_or("");
+    let constant = first == "const" && !keywords.next().is_some_and(|w| DECLARES.contains(&w));
+    // A comma ends a field or an argument, and separates the bounds of a declaration.
+    let assigns = ASSIGNS.contains(&first) || constant;
+    let declares = DECLARES.contains(&first) || assigns || first == "const";
+    for (at, c, depth) in nesting(item) {
+        let ends = match c {
+            _ if depth < 0 => return attributes + at,
+            ';' => depth == 0,
+            ',' => depth == 0 && !declares,
+            '}' => depth == 0 && !assigns,
+            _ => false,
+        };
+        if ends {
+            return attributes + at + 1;
+        }
+    }
+    text.len()
+}
+
+/// The arguments between the bracket that `text` starts with and the one that closes it, split at
+/// their own commas, and the length of it all.
+fn arguments(text: &str) -> (Vec<&str>, usize) {
+    let mut from = 1;
+    let mut found = Vec::new();
+    for (at, c, depth) in nesting(text) {
+        if depth == 0 || depth == 1 && c == ',' {
+            found.extend(Some(text[from..at].trim()).filter(|argument| !argument.is_empty()));
+            from = at + 1;
+        }
+        if depth == 0 {
+            return (found, at + 1);
+        }
+    }
+    (found, text.len())
+}
+
+/// `text` uncommented and without what only its tests compile, wherever it stands.
+fn shipped(text: &str) -> String {
+    const TESTED: &str = "#[cfg(test)]";
+    let mut text = uncommented(text);
+    while let Some(at) = text.find(TESTED) {
+        let item = at + TESTED.len();
+        text.replace_range(at..item + extent(&text[item..]), "");
+    }
+    text
+}
+
+/// The free functions at the margin of a module's `text`: whether each is public, and its name.
+fn free_functions(text: &str) -> Vec<(bool, &str)> {
+    (text.lines())
+        .filter(|line| !line.starts_with(' '))
+        .filter_map(|line| {
+            let (before, rest) = line.split_once("fn ")?;
+            let public = before.strip_prefix("pub");
+            let qualifiers = match public {
+                Some(scope) if scope.starts_with('(') => scope.split_once(')')?.1,
+                _ => public.unwrap_or(before),
+            };
+            let qualifies = |word| matches!(word, "const" | "unsafe" | "async" | "extern" | "\"\"");
+            let free = qualifiers.split_whitespace().all(qualifies);
+            free.then_some((public.is_some(), words(rest).next()?))
+        })
         .collect()
 }
 
-/// `text` before its inline tests.
-fn shipped(text: &str) -> &str {
-    let mut items = text.match_indices("#[cfg(test)]\n");
-    let tests = items.find(|(at, attribute)| {
-        let item = text[at + attribute.len()..].lines().next().unwrap();
-        item.contains("mod ") && item.ends_with("tests {")
-    });
-    tests.map_or(text, |(at, _)| &text[..at])
+/// The identifiers of `text`.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
 }
 
-/// The free functions of a file's shipped `text`: what comes before each `fn`, and its name.
-fn free_functions(text: &str) -> Vec<(&str, &str)> {
-    let mut previous = "";
-    (shipped(text).lines())
-        .filter(|line| {
-            let tested = std::mem::replace(&mut previous, line) == "#[cfg(test)]";
-            !tested && !line.starts_with([' ', '/'])
+/// `line`, once for every identifier `name` of `text`.
+fn mentions(text: &str, name: &str, line: String) -> impl Iterator<Item = String> {
+    repeat_n(line, words(text).filter(|word| *word == name).count())
+}
+
+/// Holds `found` to `tests/pending/<guard>.txt`, what the contract forbids and the crate still has:
+/// nothing is added, and what is gone leaves the ledger. A line found again ends with how often.
+/// Without a ledger nothing is pending.
+fn ratchet(guard: &str, found: Vec<String>) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for line in found {
+        *counts.entry(line).or_default() += 1;
+    }
+    let found: BTreeSet<_> = (counts.into_iter())
+        .map(|(line, count)| match count {
+            1 => line,
+            _ => format!("{line} x{count}"),
         })
-        .filter_map(|line| line.split_once("fn "))
-        .filter(|(before, _)| {
-            (before
-                .split(' ')
-                .map(|word| word.split('(').next().unwrap()))
-            .all(|word| matches!(word, "" | "pub" | "const" | "unsafe" | "async"))
-        })
-        .map(|(before, rest)| (before, paths(rest).next().unwrap()))
-        .collect()
+        .collect();
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let ledger = fs::read_to_string(root.join(format!("tests/pending/{guard}.txt")));
+    let ledger = ledger.unwrap_or_default();
+    let lines: Vec<_> = ledger.lines().collect();
+    let ordered = lines.is_sorted_by(|line, next| line < next);
+    assert!(ordered, "{guard}: sort the ledger, a line once");
+    let pending: BTreeSet<_> = lines.into_iter().map(str::to_owned).collect();
+    let new: Vec<_> = found.difference(&pending).collect();
+    let stale: Vec<_> = pending.difference(&found).collect();
+    assert!(
+        new.is_empty() && stale.is_empty(),
+        "{guard}: new violations to remove {new:#?}, stale lines to delete {stale:#?}"
+    );
 }
 
 /// The names that `text` declares with `keyword`.
 fn declared<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
     (text.lines())
-        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             words.find(|word| *word == keyword)?;
             paths(words.next()?).next()
+        })
+        .collect()
+}
+
+/// The traits that `text` implements, without their paths: each with the type that has it, and
+/// whether that is every type of a bound.
+fn implementations(text: &str) -> Vec<(String, String, bool)> {
+    let lines: String = (text.lines().map(str::trim))
+        .map(|line| line.strip_prefix("unsafe ").unwrap_or(line))
+        .flat_map(|line| ["\n", line])
+        .collect();
+    (lines.split("\nimpl").skip(1))
+        .filter_map(|item| {
+            // The bounds of an impl's parameters come before its trait.
+            let (parameters, length) = match item.starts_with('<') {
+                true => arguments(item),
+                false => (Vec::new(), 0),
+            };
+            let header = item[length..].split(" {").next()?.replace('\n', " ");
+            let (name, implementer) = header.split_once(" for ")?;
+            let name = paths(name).find(|path| *path != "const")?;
+            let implementer = implementer.split(" where").next()?.trim();
+            let blanket = (parameters.iter())
+                .any(|parameter| parameter.split(':').next().unwrap().trim() == implementer);
+            let name = name.rsplit("::").next()?;
+            Some((name.to_owned(), implementer.to_owned(), blanket))
         })
         .collect()
 }
@@ -417,12 +686,35 @@ fn modules() -> BTreeMap<String, String> {
     for (path, text) in sources("src") {
         let name = module(&path);
         let text: String = (shipped(&text).lines())
-            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
             .flat_map(|line| [line.trim_end(), "\n"])
             .collect();
         visit(&name, &text, &mut modules);
     }
     modules
+}
+
+/// The file of every module that has one.
+fn files() -> BTreeMap<String, String> {
+    (sources("src").into_iter())
+        .map(|(path, _)| (module(&path), path))
+        .collect()
+}
+
+/// The file that `module` is written in: its own, or that of the module around it.
+fn file<'a>(files: &'a BTreeMap<String, String>, mut module: &str) -> &'a str {
+    while !files.contains_key(module) {
+        module = module.rsplit_once("::").unwrap().0;
+    }
+    &files[module]
+}
+
+/// The file and the own text of every module in `folder`, inline ones too.
+fn parts(folder: &str) -> Vec<(String, String)> {
+    let files = files();
+    (modules().into_iter())
+        .map(|(name, text)| (file(&files, &name).to_owned(), text))
+        .filter(|(path, _)| path.starts_with(folder))
+        .collect()
 }
 
 /// Every name the `use` declarations of `text` bring in, with the path it stands for.
@@ -450,7 +742,7 @@ fn imports(text: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
-        let declared = (line.split_once("use "))
+        let declared = (line.trim_start().split_once("use "))
             .filter(|(visibility, _)| visibility.is_empty() || visibility.starts_with("pub"));
         let Some((_, tree)) = declared else { continue };
         let mut tree = tree.to_owned();
@@ -559,17 +851,10 @@ fn holds_register(modules: &BTreeMap<String, String>, module: &str, name: &str) 
 /// The modules beside the schedules that call functions: those of `modules`, and the trees of models
 /// that compose no pass themselves.
 fn callers(modules: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
-    let files: BTreeMap<_, _> = sources("src")
-        .into_iter()
-        .map(|(path, _)| (module(&path), path))
-        .collect();
+    let files = files();
     (modules.iter())
         .filter(|(name, _)| {
-            let mut name = name.as_str();
-            while !files.contains_key(name) {
-                name = name.rsplit_once("::").unwrap().0;
-            }
-            let path = files[name].as_str();
+            let path = file(&files, name);
             path.starts_with(MODULES)
                 || path.starts_with("src/models/")
                     && !schedules(path)
@@ -579,18 +864,63 @@ fn callers(modules: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
         .collect()
 }
 
+/// Every path that `text` names, imported or in place.
+fn named(text: &str) -> BTreeSet<String> {
+    let places = paths(text).filter(|path| path.contains("::"));
+    (imports(text).into_iter().map(|(_, path)| path))
+        .chain(places.map(str::to_owned))
+        .collect()
+}
+
+/// The layer that `path` leads to from `module`, through whatever renames or exports it again.
+fn layer(modules: &BTreeMap<String, String>, module: &str, path: &str) -> Option<usize> {
+    let (first, rest) = path.split_once("::").unwrap_or((path, ""));
+    let head = match first {
+        "crate" | "furiosa_opt_kernels" => "crate".to_owned(),
+        "self" => module.to_owned(),
+        "super" => module.rsplit_once("::")?.0.to_owned(),
+        _ => {
+            let (_, imported) = (imports(modules.get(module)?).into_iter())
+                .find(|(name, path)| name == first && path.split("::").next() != Some(first))?;
+            let path = format!("{imported}::{rest}");
+            return layer(modules, module, path.trim_end_matches(':'));
+        }
+    };
+    if rest == "super" || rest.starts_with("super::") {
+        return layer(modules, &head, rest);
+    }
+    let path = format!("{head}::{rest}");
+    let name = path.split("::").nth(1)?;
+    (LAYERS.iter().position(|layer| *layer == name)).or_else(|| {
+        let (module, _) = resolve(modules, "crate", path.strip_prefix("crate::")?)?;
+        (LAYERS.iter()).position(|layer| Some(*layer) == module.split("::").nth(1))
+    })
+}
+
+/// The free functions of `functional`, inline modules' too: the public ones that `CANONICAL` lists,
+/// and all others.
+fn functional_free_functions() -> (Vec<String>, Vec<String>) {
+    let (mut listed, mut other) = (Vec::new(), Vec::new());
+    for (path, text) in parts(FUNCTIONS) {
+        for (public, name) in free_functions(&text) {
+            let canonical = (CANONICAL.iter()).any(|(file, names)| {
+                public && path.strip_prefix(FUNCTIONS) == Some(*file) && names.contains(&name)
+            });
+            let side = if canonical { &mut listed } else { &mut other };
+            side.push(format!("{path}: fn {name}"));
+        }
+    }
+    listed.sort();
+    (listed, other)
+}
+
 /// What `text`, a part of `module`, names of `functional`: the declaring module and the name.
 fn functions(
     modules: &BTreeMap<String, String>,
     module: &str,
     text: &str,
 ) -> BTreeSet<(String, String)> {
-    let named = (imports(text).into_iter().map(|(_, path)| path)).chain(
-        paths(text)
-            .filter(|path| path.contains("::"))
-            .map(str::to_owned),
-    );
-    named
+    (named(text).into_iter())
         .filter_map(|path| resolve(modules, module, &path))
         .filter(|(declaring, _)| declaring.starts_with("crate::functional::"))
         .collect()
@@ -626,24 +956,21 @@ fn the_crate_holds_its_layers_and_the_kinds_of_model() {
 /// passes. Inline tests may build on any.
 #[test]
 fn layers_point_down() {
-    let inverted: Vec<_> = (LAYERS.iter().enumerate())
-        .flat_map(|(level, layer)| {
-            let above = &LAYERS[level + 1..];
-            sources(&format!("src/{layer}"))
-                .into_iter()
-                .flat_map(move |(path, text)| {
-                    let code = code(shipped(&text));
-                    (above.iter())
-                        .filter(move |above| code.contains(&format!("crate::{above}")))
-                        .map(move |above| format!("{path} names {above}"))
-                })
-        })
-        .collect();
+    let modules = modules();
+    let mut inverted = Vec::new();
+    for (name, text) in &modules {
+        let own = name.split("::").nth(1);
+        let Some(level) = LAYERS.iter().position(|layer| Some(*layer) == own) else {
+            continue;
+        };
+        let above = |path: &String| layer(&modules, name, path).is_some_and(|at| at > level);
+        inverted.extend((named(text).into_iter().filter(above)).map(|at| format!("{name}: {at}")));
+    }
     assert!(inverted.is_empty(), "{inverted:#?}");
 
     let passes: Vec<_> = sources("src/models")
         .into_iter()
-        .filter(|(path, text)| !schedules(path) && computes(&code(shipped(text))))
+        .filter(|(path, text)| !schedules(path) && computes(&code(&shipped(text))))
         .map(|(path, _)| path)
         .collect();
     assert_eq!(
@@ -671,132 +998,18 @@ fn modules_hold_no_register() {
     assert!(held.is_empty(), "leave it to a function: {held:#?}");
 }
 
-/// A function that a module or a model's tree calls has its `torch.nn.functional` name, where it is
-/// written: `functional` renames nothing.
-#[test]
-fn functions_have_torch_names() {
-    fn allowed(group: &str, name: &str) -> bool {
-        let prefixes: &[&str] = match group {
-            "activation" => &[
-                "gelu",
-                "quick_gelu",
-                "sigmoid",
-                "silu",
-                "tanh",
-                "softplus",
-                "swiglu",
-            ],
-            "attention" => &[
-                "scaled_dot_product_attention",
-                "rms_norm",
-                "linear_joint",
-                "copy_tokens",
-                "scale",
-                "byte_offset",
-                "byte_offsets",
-            ],
-            "collective" => &["all_reduce", "all_gather", "add_partial", "reduce_packed"],
-            "convolution" => &[
-                "conv1d",
-                "conv_transpose1d",
-                "interpolate",
-                "unfold",
-                "patchify_channels",
-                "unpatchify_channels",
-                "add_scaled",
-                "mean",
-                "rows",
-                "store",
-            ],
-            "elementwise" => &[
-                "add",
-                "addcmul",
-                "mul",
-                "cast",
-                "clamp",
-                "lerp",
-                "denormalize",
-                "full",
-            ],
-            "embedding" => &["embedding", "scatter", "slice_scatter", "reorder"],
-            "linear" => &[
-                "linear",
-                "argmax",
-                "swiglu",
-                "shift_scale",
-                "read",
-                "write",
-                "land_columns",
-                "quantize",
-            ],
-            "normalization" => &["rms_norm", "layer_norm", "apply_norm", "store"],
-            "quantization" => &["quantize"],
-            "rotary" => &["rotate", "embedding", "temper"],
-            "routing" => &["topk", "normalize"],
-            "shape" => &["reshape", "cat", "trim", "read_span", "write_span"],
-            _ => &[],
-        };
-        prefixes
-            .iter()
-            .any(|prefix| name == *prefix || name.starts_with(&format!("{prefix}_")))
-    }
-
-    let modules = modules();
-    let mut bad: Vec<_> = sources(FUNCTIONS)
-        .into_iter()
-        .flat_map(|(path, text)| {
-            (shipped(&text).lines().map(str::to_owned))
-                .filter(|line| line.starts_with("pub") && line.contains("use "))
-                .filter(|line| {
-                    let mut named = line.split(" as ").skip(1);
-                    named.any(|name| name.starts_with(|c: char| c.is_ascii_lowercase()))
-                })
-                .map(move |line| format!("{path} renames: {line}"))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    for (module, text) in callers(&modules) {
-        for (declaring, name) in functions(&modules, module, text) {
-            let group = declaring.split("::").nth(2).unwrap();
-            let is_fn = (item(&modules[&declaring], &name).unwrap().lines()).any(|line| {
-                let words: Vec<_> = paths(line).collect();
-                words.windows(2).any(|pair| pair == ["fn", name.as_str()])
-            });
-            if is_fn && !allowed(group, &name) {
-                bad.push(format!("{module} calls {declaring}::{name}"));
-            }
-        }
-    }
-    assert!(bad.is_empty(), "name it as torch does: {bad:#?}");
-}
-
 /// A file of `modules` serves several models, whether they name it or a module that does. What one
 /// model takes is a part of that model.
 #[test]
 fn a_module_serves_several_models() {
     let modules = modules();
-    let files: BTreeMap<_, _> = sources("src")
-        .into_iter()
-        .map(|(path, _)| (module(&path), path))
-        .collect();
-    // A module written in its parent's file belongs to that file.
-    let file = |module: &str| {
-        let mut module = module;
-        while !files.contains_key(module) {
-            module = module.rsplit_once("::").unwrap().0;
-        }
-        files[module].as_str()
-    };
+    let files = files();
     let mut callers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (name, text) in &modules {
-        let caller = file(name);
-        let named = (imports(text).into_iter().map(|(_, path)| path)).chain(
-            paths(text)
-                .filter(|path| path.contains("::"))
-                .map(str::to_owned),
-        );
-        for (declaring, _) in named.filter_map(|path| resolve(&modules, name, &path)) {
-            let declaring = file(&declaring);
+        let caller = file(&files, name);
+        for (declaring, _) in (named(text).iter()).filter_map(|path| resolve(&modules, name, path))
+        {
+            let declaring = file(&files, &declaring);
             // A folder names what it re-exports, which is no use of it.
             let folder = caller.strip_suffix("mod.rs");
             if declaring != caller && folder.is_none_or(|folder| !declaring.starts_with(folder)) {
@@ -889,7 +1102,8 @@ fn model_files_are_named_for_their_part() {
             path.split('/').any(|part| {
                 let name = part.trim_end_matches(".rs");
                 (name.contains("schedule") && name != "schedule")
-                    || (name.contains("_v2") && !PUBLISHED.contains(&name))
+                    || (name.contains("_v2")
+                        && !PUBLISHED.iter().any(|(_, names)| names.contains(&name)))
             })
         })
         .collect();
@@ -929,11 +1143,10 @@ fn a_schedule_names_no_other_model() {
         .filter(|(path, _)| schedules(path))
         .flat_map(|(path, text)| {
             (shipped(text).lines())
-                .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-                .flat_map(paths)
-                .flat_map(|names| names.split("::"))
+                .flat_map(words)
                 .filter(|name| models.contains(name) && model(path) != Some(name))
-                .map(move |name| format!("{path} names {name}"))
+                .map(|name| format!("{path} names {name}"))
+                .collect::<Vec<_>>()
         })
         .collect();
     assert!(
@@ -1047,14 +1260,14 @@ fn a_checkpoint_names_no_model_that_reads_it() {
         .filter(|(path, text)| {
             // A config is checked before any model exists, in its tests too.
             let text = match path.contains("/checkpoint/config/") {
-                true => text.as_str(),
+                true => uncommented(text),
                 false => shipped(text),
             };
-            imports(text).iter().any(|(_, path)| {
+            imports(&text).iter().any(|(_, path)| {
                 ["crate::models", "crate::registry"]
                     .iter()
                     .any(|up| path.starts_with(up))
-            }) || names(&code(text), &["crate::models::", "crate::registry::"])
+            }) || names(&code(&text), &["crate::models::", "crate::registry::"])
         })
         .map(|(path, _)| path)
         .collect();
@@ -1116,7 +1329,7 @@ fn only_primitives_run_a_pass() {
 fn modules_compute_only_through_functions() {
     let direct: Vec<_> = sources(MODULES)
         .into_iter()
-        .filter(|(_, text)| computes(&code(shipped(text))))
+        .filter(|(_, text)| computes(&code(&shipped(text))))
         .map(|(path, _)| path)
         .collect();
     assert!(
@@ -1129,81 +1342,150 @@ fn modules_compute_only_through_functions() {
 /// other layers hold its layout language alone, and no view that nothing proves.
 #[test]
 fn only_tensor_and_primitives_import_furiosa_opt_std() {
-    let mut named = Vec::new();
+    // A buffer's `alias` takes its bytes, a stream's `pad` nothing and a weight's `tile` fewer types.
+    let raw = |view: &str, call: &str| {
+        let views = call.starts_with("::<");
+        match view {
+            "alias" => views || call.starts_with("()"),
+            "pad" => views,
+            "tile" => views && arguments(&call[2..]).0.len() == 3,
+            _ => views || call.starts_with('('),
+        }
+    };
+    let (mut named, mut views) = (Vec::new(), Vec::new());
     for (path, text) in [FUNCTIONS, MODULES, "src/models"]
         .into_iter()
         .flat_map(sources)
     {
+        let shipped = shipped(&text);
+        let code = code(&shipped);
         // A type's arguments are no part of its name.
-        let code = code(shipped(&text)).replace("Tensor::<", "Tensor<");
-        let allocates = (code.split("Tensor<").skip(1)).any(|rest| {
-            let mut depth = 1;
-            let end = rest.find(|c| {
-                depth += i32::from(c == '<') - i32::from(c == '>');
-                depth == 0
-            });
-            end.is_some_and(|end| rest[end..].starts_with(">::new("))
-        });
-        // The entries of a pool are the host's to bound.
-        let safe = code.replace("unsafe{Entry::from_layer", "");
-        let views = !path.starts_with("src/models/") && names(&safe, RAW_VIEW);
-        let vouches = !path.starts_with("src/models/") && safe.contains("unsafe");
+        let allocates = (code.replace("Tensor::<", "Tensor<").split("Tensor").skip(1))
+            .filter(|rest| rest.starts_with('<'))
+            .any(|rest| rest[arguments(rest).1..].starts_with("::new("));
         named.extend(
             (VISA.iter().filter(|word| code.contains(**word)))
                 .copied()
                 .chain(allocates.then_some("Tensor::<..>::new"))
-                .chain(views.then_some("a raw view"))
-                .chain(vouches.then_some("unsafe"))
                 .map(|word| format!("{path} names {word}")),
         );
+        views.extend(mentions(&shipped, "unsafe", format!("{path}: unsafe")));
+        for view in RAW_VIEW {
+            let method = format!(".{view}");
+            let calls = (code.match_indices(&method))
+                .filter(|(at, _)| raw(view, &code[at + method.len()..]));
+            views.extend(calls.map(|_| format!("{path}: {method}")));
+        }
     }
     assert!(
         named.is_empty(),
         "take it from `tensor` or `primitives`: {named:#?}"
     );
+    ratchet("raw_views", views);
 }
 
-/// `functional` is the functions of torch: each once, in the module of its kind, and no other beside
-/// them. What they are made of is a method of the type it serves.
+/// `functional` has the functions of torch: each once, public, in the module of its kind.
 #[test]
 fn functional_exposes_only_canonical_ops() {
-    let files = sources(FUNCTIONS);
-    let mut exposed: Vec<_> = (files.iter())
-        .flat_map(|(path, text)| {
-            (free_functions(text).into_iter())
-                .filter(|(before, _)| before.starts_with("pub"))
-                .map(|(_, name)| (path.strip_prefix(FUNCTIONS).unwrap(), name))
+    let (canonical, _) = functional_free_functions();
+    let expected: Vec<_> = (CANONICAL.iter())
+        .flat_map(|(file, names)| {
+            names
+                .iter()
+                .map(move |name| format!("{FUNCTIONS}{file}: fn {name}"))
         })
         .collect();
-    exposed.sort_unstable();
-    let canonical: Vec<_> = (CANONICAL.iter())
-        .flat_map(|(file, names)| names.iter().map(move |name| (*file, *name)))
-        .collect();
-    assert_eq!(exposed, canonical, "make it a method, or private");
+    assert_eq!(canonical, expected, "make it a method, or private");
 
-    let renamed: Vec<_> = (files.iter())
+    let renamed: Vec<_> = (sources(FUNCTIONS).iter())
         .flat_map(|(path, text)| {
             (shipped(text).split(';').map(str::trim_start))
                 .filter(|item| item.starts_with("pub use ") && item.contains(" as "))
-                .map(move |item| format!("{path}: {item}"))
+                .map(|item| format!("{path}: {item}"))
+                .collect::<Vec<_>>()
         })
         .collect();
     assert!(renamed.is_empty(), "name it once: {renamed:#?}");
 }
 
+/// `functional` is the stateless functions of torch and nothing beside them. What they are made of
+/// is a method of the type it serves.
+#[test]
+fn functional_has_only_pytorch_ops() {
+    let (_, mut found) = functional_free_functions();
+    let other = |path: &String| {
+        let path = path.strip_prefix(FUNCTIONS).unwrap();
+        NOT_TORCH.iter().any(|start| path.starts_with(start))
+    };
+    found.extend(
+        (sources(FUNCTIONS).into_iter())
+            .map(|(path, _)| path)
+            .filter(other),
+    );
+    ratchet("functional_non_pytorch", found);
+}
+
+/// A function of torch takes tensors: the one trait beside it dispatches it, the one type names an
+/// axis, and no choice of how it runs is a type of its own.
+#[test]
+fn functional_has_no_strategy_traits_enums_or_ad_hoc_structs() {
+    let plain = |name: &str| name.replace('_', "").to_lowercase();
+    let dispatched: BTreeSet<_> = (CANONICAL.iter())
+        .flat_map(|(_, names)| names.iter().map(|name| plain(name)))
+        .collect();
+    let mut found = Vec::new();
+    for (path, text) in parts(FUNCTIONS) {
+        let axes: BTreeSet<_> = (implementations(&text).into_iter())
+            .filter(|(name, _, _)| name == "AxisName")
+            .filter_map(|(_, axis, _)| words(&axis).next().map(str::to_owned))
+            .collect();
+        for keyword in ["enum", "struct", "trait", "union"] {
+            let extra = |name: &&str| match keyword {
+                "struct" => !axes.contains(*name),
+                "trait" => !dispatched.contains(&plain(name)),
+                _ => true,
+            };
+            let declared = declared(&text, keyword).into_iter().filter(extra);
+            found.extend(declared.map(|name| format!("{path}: {keyword} {name}")));
+        }
+    }
+    ratchet("functional_ad_hoc", found);
+}
+
+/// A kernel starts from tensors: what packs a request or a weight on the host is the engine's.
+#[test]
+fn kernels_has_no_host_packing() {
+    let mut found = Vec::new();
+    for (path, text) in sources("src") {
+        let text = shipped(&text);
+        let grouped = (imports(&text).into_iter().map(|(_, path)| path))
+            .filter(|path| !text.contains(path.as_str()));
+        let results = (paths(&text).map(str::to_owned).chain(grouped))
+            .filter(|path| path.ends_with("io::Result"));
+        found.extend(results.map(|_| format!("{path}: io::Result")));
+        found.extend(mentions(&text, "Vec", format!("{path}: Vec")));
+        let literals = code(&text).matches("vec![").count();
+        found.extend(repeat_n(format!("{path}: vec!"), literals));
+        let packs = (declared(&text, "fn").into_iter())
+            .filter(|name| *name == "pack" || name.starts_with("pack_"));
+        found.extend(packs.map(|name| format!("{path}: fn {name}")));
+    }
+    ratchet("kernels_host_packing", found);
+}
+
 /// A private function has two callers. One caller's is its body, a closure in it, or a method.
 #[test]
 fn no_single_use_private_free_functions() {
+    let shipped: BTreeMap<_, _> = (sources("src").into_iter())
+        .map(|(path, text)| (path, shipped(&text)))
+        .collect();
     let mut single = Vec::new();
     for (path, text) in LAYERS
         .iter()
-        .flat_map(|layer| sources(&format!("src/{layer}")))
+        .flat_map(|layer| parts(&format!("src/{layer}/")))
     {
-        let code: String = (shipped(&text).lines())
-            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-            .flat_map(|line| [line, "\n"])
-            .collect();
-        for (before, name) in free_functions(&text) {
+        let code = &shipped[&path];
+        for (public, name) in free_functions(&text) {
             let calls = code.match_indices(name).filter(|(at, _)| {
                 let (head, tail) = (&code[..*at], &code[at + name.len()..]);
                 let whole = !head.ends_with(|c: char| c.is_alphanumeric() || "_.".contains(c));
@@ -1211,24 +1493,101 @@ fn no_single_use_private_free_functions() {
                     && !head.ends_with("fn ")
                     && (tail.starts_with('(') || tail.starts_with("::<"))
             });
-            if !before.starts_with("pub") && calls.count() < 2 {
+            if !public && calls.count() < 2 {
                 single.push(format!("{path}: {name}"));
             }
         }
     }
-    assert!(single.is_empty(), "fold it into its caller: {single:#?}");
+    ratchet("single_use_functions", single);
 }
 
-/// What a module does is its `forward`, or a method.
+/// A module owns weights and composes functions in its `forward`: it defines no interface, picks no
+/// strategy, calls back no schedule and drives no pipeline.
 #[test]
-fn no_free_functions_in_modules() {
-    let files = sources(MODULES);
-    let free: Vec<_> = (files.iter())
-        .flat_map(|(path, text)| {
-            (free_functions(text).into_iter()).map(move |(_, name)| format!("{path}: {name}"))
-        })
-        .collect();
-    assert!(free.is_empty(), "make it a method: {free:#?}");
+fn modules_has_no_traits_strategy_enums_or_callbacks() {
+    const CALLBACKS: &[&str] = &[
+        "AsyncFn",
+        "AsyncFnMut",
+        "AsyncFnOnce",
+        "Fn",
+        "FnMut",
+        "FnOnce",
+        "boundary",
+    ];
+    const DRIVERS: &[&str] = &["Guider", "Pipeline", "Sampler"];
+    let mut found = Vec::new();
+    for (path, text) in parts(MODULES) {
+        let functions = free_functions(&text).into_iter();
+        found.extend(functions.map(|(_, name)| format!("{path}: fn {name}")));
+    }
+    for (path, text) in sources(MODULES) {
+        let text = shipped(&text);
+        let traits = declared(&text, "trait").into_iter();
+        found.extend(traits.map(|name| format!("{path}: trait {name}")));
+        let drivers = (declared(&text, "struct").into_iter())
+            .filter(|name| DRIVERS.iter().any(|driver| name.ends_with(driver)));
+        found.extend(drivers.map(|name| format!("{path}: struct {name}")));
+        found.extend(
+            (CALLBACKS.iter()).flat_map(|name| mentions(&text, name, format!("{path}: {name}"))),
+        );
+        // A number sizes a module, and a `Quantization` is the format of its weight.
+        let code = code(&text);
+        let parameters = (code.split("<const").skip(1)).chain(code.split(",const").skip(1));
+        found.extend(parameters.filter_map(|parameter| {
+            let (name, rest) = parameter.split_once(':')?;
+            let kind = paths(rest).next()?.rsplit("::").next()?;
+            let chooses = kind.starts_with(|c: char| c.is_uppercase()) && kind != "Quantization";
+            chooses.then(|| format!("{path}: const {name}: {kind}"))
+        }));
+    }
+    ratchet("modules_ad_hoc", found);
+}
+
+/// A model is `<name>.rs`, or `<name>/mod.rs` and its `schedule.rs`. One of several components holds
+/// each beside its `mod.rs`, in either form. A kind of model holds nothing that is no model.
+#[test]
+fn models_follows_hf_layout_and_file_rule() {
+    let mut models: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut found = Vec::new();
+    for (path, _) in sources("src/models") {
+        let parts: Vec<_> = path.split('/').skip(2).collect();
+        let published = |kind: &str, name: &str| {
+            (PUBLISHED.iter()).any(|(k, names)| *k == kind && names.contains(&name))
+        };
+        match parts[..] {
+            ["mod.rs"] | [_, "mod.rs"] => {}
+            [kind, file] if published(kind, file.trim_end_matches(".rs")) => {}
+            [kind, name, ..] if published(kind, name) => {
+                let model = (kind.to_owned(), name.to_owned());
+                models
+                    .entry(model)
+                    .or_default()
+                    .insert(parts[2..].join("/"));
+            }
+            _ => found.push(path),
+        }
+    }
+    for ((kind, name), files) in models {
+        let component = |file: &str| match file.split_once('/') {
+            Some((name, "mod.rs" | "schedule.rs")) => {
+                let forms = ["mod.rs", "schedule.rs"].map(|form| format!("{name}/{form}"));
+                COMPONENTS.contains(&name) && forms.iter().all(|form| files.contains(form))
+            }
+            Some(_) => false,
+            None => COMPONENTS.contains(&file.trim_end_matches(".rs")),
+        };
+        let composed = files.iter().any(|file| component(file));
+        let misplaced = |file: &&String| match file.as_str() {
+            _ if !files.contains("mod.rs") => true,
+            // Alone it is `<name>.rs`.
+            "mod.rs" => files.len() == 1,
+            "schedule.rs" => composed,
+            file => !component(file),
+        };
+        let files = files.iter().filter(misplaced);
+        found.extend(files.map(|file| format!("src/models/{kind}/{name}/{file}")));
+    }
+    ratchet("models_layout", found);
 }
 
 /// Beside the names of torch, a function is a verb of one or two words: its type says what it holds,
@@ -1245,7 +1604,7 @@ fn internal_functions_obey_naming_grammar() {
             .filter(|part| *part != "mod")
             .take(2)
             .collect();
-        for name in declared(shipped(&text), "fn") {
+        for name in declared(&shipped(&text), "fn") {
             let long = name.matches('_').count() > 1;
             let suffixed = BANNED_SUFFIXES.iter().any(|suffix| name.ends_with(suffix));
             let prefixed = (modules.iter()).any(|module| {
@@ -1264,10 +1623,12 @@ fn internal_functions_obey_naming_grammar() {
 /// type. One for every type of a bound is many.
 #[test]
 fn no_duplicate_traits_or_single_impl_traits() {
-    let files = sources("src");
+    let files: Vec<_> = (sources("src").into_iter())
+        .map(|(path, text)| (path, shipped(&text)))
+        .collect();
     let mut places: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (path, text) in &files {
-        for name in declared(shipped(text), "trait") {
+        for name in declared(text, "trait") {
             places.entry(name).or_default().push(path);
         }
     }
@@ -1277,65 +1638,40 @@ fn no_duplicate_traits_or_single_impl_traits() {
         "name each for what it is: {repeated:#?}"
     );
 
-    let mut impls: BTreeMap<&str, usize> = BTreeMap::new();
-    let texts: Vec<_> = (files.iter())
-        .map(|(_, text)| {
-            (shipped(text).lines())
-                .map(|line| line.split_once("//").map_or(line, |(code, _)| code).trim())
-                .map(|line| line.strip_prefix("unsafe ").unwrap_or(line))
-                .flat_map(|line| [line, "\n"])
-                .collect::<String>()
-        })
-        .collect();
-    for item in texts.iter().flat_map(|text| text.split("\nimpl").skip(1)) {
-        // The bounds of an impl's parameters come before its trait.
-        let (mut depth, mut last) = (0, ' ');
-        let end = item.find(|c| {
-            depth += i32::from(c == '<') - i32::from(c == '>' && last != '-');
-            last = c;
-            depth == 0
-        });
-        let (parameters, header) = item.split_at(end.unwrap());
-        let header = header.split(" {").next().unwrap().replace('\n', " ");
-        let Some((name, implementer)) = header.split_once(" for ") else {
-            continue;
-        };
-        let name = paths(name).next().unwrap().rsplit("::").next().unwrap();
-        let Some((name, _)) = places.get_key_value(name) else {
-            continue;
-        };
-        let implementer = implementer.split(" where").next().unwrap().trim();
-        let blanket = (parameters.split(['<', ',']))
-            .any(|parameter| parameter.split(':').next().unwrap().trim() == implementer);
+    let mut impls: BTreeMap<String, usize> = BTreeMap::new();
+    for (name, _, blanket) in files.iter().flat_map(|(_, text)| implementations(text)) {
         *impls.entry(name).or_default() += if blanket { 2 } else { 1 };
     }
     let single: Vec<_> = (places.iter())
         .filter(|(name, _)| !BOUNDARIES.contains(name) && **name != EXTENT)
-        .filter(|(name, _)| impls.get(*name).is_none_or(|count| *count < 2))
+        .filter(|(name, _)| impls.get(**name).is_none_or(|count| *count < 2))
         .collect();
     assert!(single.is_empty(), "write its method instead: {single:#?}");
 }
 
-/// A function is no module, and takes none: its caller hands over what to apply. Inline tests too.
+/// A function is no module, in inline tests too, and shipped code takes none under any name: its
+/// caller hands over what to apply.
 #[test]
 fn functional_implements_no_module() {
-    let implementing: Vec<_> = sources(FUNCTIONS)
-        .into_iter()
-        .filter(|(_, text)| {
-            // A bound comes after `:` or `+`, once its own lifetimes are gone.
-            let mut code = code(text).replace("crate::", "");
-            while let Some(from) = code.find("for<'") {
-                let to = from + code[from..].find('>').unwrap();
-                code.replace_range(from..=to, "");
-            }
-            names(&code, &["implModule<", ">Module<"])
-        })
-        .map(|(path, _)| path)
-        .collect();
+    let (mut implementing, mut taking) = (Vec::new(), Vec::new());
+    for (path, text) in sources(FUNCTIONS) {
+        let implements = implementations(&uncommented(&text)).into_iter();
+        implementing.extend(
+            implements
+                .filter(|(name, _, _)| name == "Module")
+                .map(|(_, implementer, _)| format!("{path}: {implementer}")),
+        );
+        taking.extend(mentions(
+            &shipped(&text),
+            "Module",
+            format!("{path}: Module"),
+        ));
+    }
     assert!(
         implementing.is_empty(),
         "move to `modules`: {implementing:#?}"
     );
+    ratchet("functional_takes_module", taking);
 }
 
 /// A unit of the device runs a pass of a primitive. Shipped code hands the whole device over, under
@@ -1356,7 +1692,7 @@ fn only_primitives_use_a_raw_unit() {
         .into_iter()
         .flat_map(sources)
         .filter(|(_, text)| {
-            let code = code(shipped(text));
+            let code = code(&shipped(text));
             takes(&code) || names(&code, &[".memset(", ".round_to("])
         })
         .map(|(path, _)| path)
@@ -1391,7 +1727,7 @@ fn no_raw_transfers_outside_primitives() {
                 ".hbm_chip_shuffle::<",
             ],
         );
-        let copies = code(shipped(&text))
+        let copies = code(&shipped(&text))
             .split(';')
             .any(|statement| statement.contains("device.pdma") && !names(statement, HOST));
         if moves || copies {
@@ -1405,10 +1741,7 @@ fn no_raw_transfers_outside_primitives() {
 fn primitives_do_not_know_functions() {
     let inverted: Vec<_> = sources(PRIMITIVES)
         .into_iter()
-        .filter(|(_, text)| {
-            let shipped = text.split("#[cfg(test)]").next().unwrap();
-            code(shipped).contains("functional")
-        })
+        .filter(|(_, text)| shipped(text).contains("functional"))
         .map(|(path, _)| path)
         .collect();
     assert!(inverted.is_empty(), "{inverted:#?}");
@@ -1529,4 +1862,69 @@ fn scheduled_wraps_only_models() {
     }
     assert!(!models.is_empty(), "no model runs under `Scheduled`");
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Every guard sees shipped code whole: behind a test, inside an inline module, however it is
+/// imported, and whatever a comment or a literal holds.
+#[test]
+fn the_scanners_see_all_that_ships() {
+    let text = r##"
+#[cfg(test)]
+use crate::{Module, tensor};
+struct Held<'a> {
+    #[cfg(test)]
+    seen: Pair<usize, Hidden>,
+    kept: &'a str,
+}
+#[cfg(test)]
+mod tests {
+    const BRACES: (&str, char, &str) = ("}", '}', r#"}"}"#); // }
+    fn tested() {}
+}
+/* fn commented() {} /* nested */ */
+#[cfg(test)]
+#[derive(Debug)]
+const fn double<A, const N: usize = { 2 }>() -> usize where A: Fn() -> bool, B: Hidden { 1 << N }
+pub mod geometry {
+    pub(in crate::functional) const fn scale() -> usize { 1 }
+}
+async fn land() {}
+"##;
+    let shipped = shipped(text);
+    assert!(!names(
+        &shipped,
+        &["tests", "seen", "Hidden", "double", "commented", "Module"]
+    ));
+    assert!(names(&shipped, &["kept: &'a str"]));
+    assert_eq!(free_functions(&shipped), [(false, "land")]);
+
+    let module = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+    let modules = BTreeMap::from([
+        module("crate", "pub use modules::Mlp;\n"),
+        module("crate::modules", "pub struct Mlp;\n"),
+        module("crate::functional", ""),
+        module("crate::functional::linear", "use crate as root;\n"),
+    ]);
+    let modules_layer = LAYERS.iter().position(|layer| *layer == "modules");
+    for path in [
+        "crate::modules::Mlp",
+        "super::super::modules",
+        "crate::Mlp",
+        "root::modules::Mlp",
+        "furiosa_opt_kernels::modules::*",
+    ] {
+        let found = layer(&modules, "crate::functional::linear", path);
+        assert_eq!(found, modules_layer, "{path}");
+    }
+    assert_eq!(
+        imports("    use crate::{functional::add, modules::{self, Mlp as M}};\n")
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect::<Vec<_>>(),
+        [
+            "crate::functional::add",
+            "crate::modules",
+            "crate::modules::Mlp"
+        ],
+    );
 }
