@@ -319,7 +319,7 @@ jobs:
 
           uv build crates/furiosa-opt-python --wheel --out-dir products
 
-      - name: Build and verify framework wheels
+      - name: Build and verify plugin wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
@@ -332,7 +332,7 @@ jobs:
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
           uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy
-          uv pip install --no-deps products/furiosa_opt_models-*.whl
+          uv pip install --no-deps products/*.whl
 
           python -m mypy.stubtest furiosa_opt_models
 
