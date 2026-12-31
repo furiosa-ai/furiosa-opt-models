@@ -2,21 +2,20 @@
 
 use super::adapters::{Adapter, SLOTS};
 use super::metadata::Metadata;
+use super::paged_pack::{Bind, Masks};
 use super::{AdapterLimits, Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::packed::ArrayPack;
-use crate::models::{Constants, parameters, submit, typed};
-use crate::tensor::{Dtype, Tensor, alias, block_on, host};
+use crate::models::{parameters, submit, typed};
+use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
+use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, RANK, Rank};
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::Selected;
 use furiosa_opt_kernels::tensor::cache::Blocks;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
-use std::io;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -238,7 +237,7 @@ fn run<O: Kept, const C: Config>(
     let blocks =
         cache.blocks_mut(|layers| unsafe { Blocks::<KvHeads, Head>::from_buffers(layers) })?;
     metadata.run::<O::Element, O::Row>(device, ids, |device, tokens, adapters, mut views| {
-        let live = alias(&ArrayPack::next_view(&mut views)?, ..)?;
+        let live = Bind::bind(&mut views)?;
         let operands = operands::<C>(&mut views, masks)?;
         let mut input = decoder::Input {
             tokens: alias(tokens, ..)?,
@@ -275,31 +274,20 @@ where
 /// A decoder on a device beside the attention masks of its launches over dimensions `C`.
 type Placed<D, const C: Config> = (D, Arc<Masks<decoder::Windows<C>>>);
 
-/// Waits on this thread for the copy of the masks.
-impl<W: AxisName> Constants for Masks<W>
-where
-    Self: Send + Sync + 'static,
-{
-    fn place(device: &mut Device) -> Result<Self, Error> {
-        Ok(block_on(Self::new(device))?)
-    }
-}
-
 /// The launch operands that the first of `views` hold, in the order `Packed::finish` packs them.
 fn operands<const C: Config>(
     views: &mut impl Iterator<Item = HbmBuffer>,
     masks: &Masks<decoder::Windows<C>>,
 ) -> Result<decoder::Operands<C>, Error> {
-    let mut next = || ArrayPack::next_view(views).map_err(io::Error::other);
     Ok(key_value::Operands {
         batch: key_value::Batch {
-            positions: alias(&next()?, ..)?,
-            slot: alias(&next()?, ..)?,
+            positions: Bind::bind(views)?,
+            slot: Bind::bind(views)?,
         },
-        work: decoder::Work::<C>::bind(&mut next, masks)?,
+        work: masks.bind(views)?,
         selected: Selected {
-            live: alias(&next()?, ..)?,
-            rows: alias(&next()?, ..)?,
+            live: Bind::bind(views)?,
+            rows: Bind::bind(views)?,
         },
         slots: PhantomData,
     })

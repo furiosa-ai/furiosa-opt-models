@@ -2,26 +2,27 @@
 //! history: Mistral-NeMo, on two chips.
 
 use super::metadata::{Launch, Metadata, Packed, Request};
+use super::paged_pack::{Bind, Packing, Tiling};
 use super::{Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::packed::{Array, ArrayPack};
+use crate::models::packed::Array;
 use crate::models::{parameters, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::models::decoder::mistral::Head;
+use furiosa_opt_kernels::models::decoder::Input;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
-    AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, DecodeItems, MaxRows, Operands, THETA,
-    Tokens, Wide, pack,
+    AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, LocalKvHeads, MaxRows, Operands, THETA,
+    Tokens, Wide,
 };
-use furiosa_opt_kernels::models::decoder::{Input, ItemPacking, Tiling};
+use furiosa_opt_kernels::models::decoder::mistral::{Groups, Head};
+use furiosa_opt_kernels::models::decoder::paged::{ReachRows, Waves, WideTime128};
 use furiosa_opt_kernels::modules::rotary::Rotation;
 use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::any::Any;
-use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -141,10 +142,7 @@ impl Work {
 }
 
 /// The work items of `rows`, each a launch row's cached positions and its request's blocks.
-fn items<'a>(
-    rows: impl IntoIterator<Item = (usize, &'a [u32])>,
-    tiling: Tiling,
-) -> ItemPacking<f8e4m3> {
+fn items<'a>(rows: impl IntoIterator<Item = (usize, &'a [u32])>, tiling: Tiling) -> Packing {
     let (mut segments, mut ids) = (Vec::new(), Vec::<i32>::new());
     for (row, (cached, blocks)) in rows.into_iter().enumerate() {
         let blocks = &blocks[..(cached + 1).div_ceil(Block::SIZE)];
@@ -152,7 +150,9 @@ fn items<'a>(
         ids.extend(blocks.iter().map(|&id| id as i32));
         ids.resize(ids.len().next_multiple_of(RUN), 0);
     }
-    pack(&segments, &ids, tiling)
+    Packing::new::<LocalKvHeads, Groups, Head, Waves<64>, ReachRows<Wide>, WideTime128, f8e4m3>(
+        &segments, &ids, tiling,
+    )
 }
 
 impl Entry {
@@ -228,21 +228,21 @@ where
     let blocks = cache.blocks_mut(|layers| unsafe { AttnBlocks::from_buffers(layers) })?;
     metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
         // A launch's operands, in the order `Work::stage` lists them.
-        let mut next = || ArrayPack::next_view(&mut views).map_err(io::Error::other);
+        let views = &mut views;
         let input = Input {
             tokens: alias(tokens, ..)?,
-            live: alias(&next()?, ..)?,
+            live: Bind::bind(views)?,
             attention: Operands {
-                selected: (alias(&next()?, ..)?, alias(&next()?, ..)?),
-                rotation: (alias(&next()?, ..)?, alias(&next()?, ..)?),
-                slots: alias(&next()?, ..)?,
+                selected: (Bind::bind(views)?, Bind::bind(views)?),
+                rotation: (Bind::bind(views)?, Bind::bind(views)?),
+                slots: Bind::bind(views)?,
                 pages: AttnPages {
-                    rows: alias(&next()?, ..)?,
-                    history: alias(&next()?, ..)?,
-                    blocks: alias(&next()?, ..)?,
-                    positions: alias(&next()?, ..)?,
+                    rows: Bind::bind(views)?,
+                    history: Bind::bind(views)?,
+                    blocks: Bind::bind(views)?,
+                    positions: Bind::bind(views)?,
                 },
-                items: DecodeItems::bind(next)?,
+                items: Bind::bind(views)?,
             },
         };
         let mut chosen: Tokens = DeviceOutput::alloc(device)?;

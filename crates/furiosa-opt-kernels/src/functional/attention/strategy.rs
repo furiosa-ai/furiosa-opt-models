@@ -25,11 +25,6 @@ pub enum Strategy {
 /// Waves of each domain of a decode launch's items.
 pub(crate) const WAVES: usize = 128;
 
-/// Wide waves of a launch whose 64 rows may each attend the whole 40,960-key history: three wide
-/// items of one wave a row.
-#[cfg(test)]
-pub(crate) const HISTORY_WAVES: usize = 192;
-
 /// Wide item slots, each an item's f32 output and log-sum-exp a merge reads.
 pub(crate) const SLOTS: usize = 2048;
 

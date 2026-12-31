@@ -13,19 +13,24 @@
 //! - A launch uploads its tables' rows of its waves rounded up to a pair, the key positions only
 //!   with waves, and no other word.
 
-use super::super::packing::Tiling;
-use super::*;
-use crate::functional::attention::table::{CACHED, FIELDS, LEN, START, TABLE};
-use crate::tensor::cache::{Block, Blocks};
+use super::{Bind, CACHED, LEN, START, TABLE, Tiling};
+use crate::Error;
+use furiosa_opt_kernels::models::decoder::FIELDS;
+use furiosa_opt_kernels::models::decoder::paged::packed::{
+    Column, Depth, Pack, Packed, Round, SINKS, Shape, Slot, Tables, Waves,
+};
+use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
-/// The arrays of a launch's packed rows, which [`Packed::bind`] takes in turn.
-pub(in super::super) const ARRAYS: usize = 9;
+/// The arrays of a launch's packed rows, which a [`Packed`] binds in turn.
+pub(super) const ARRAYS: usize = 9;
 /// The columns of a flit's eight cells, one value each.
 const FLIT: usize = 8;
 /// Tokens of a block on each token slice of its column.
 const QUAD: usize = 4;
 /// Keys one column holds: its every block round.
-pub(in super::super) const COLUMN: usize = Round::SIZE * Block::SIZE;
+pub(super) const COLUMN: usize = Round::SIZE * Block::SIZE;
 /// Keys a packed row holds at most: every block round of every column of a cluster.
 const SEGMENT: usize = Column::SIZE * COLUMN;
 /// The key position of a slot its lane never reads: above every limit.
@@ -33,7 +38,7 @@ const UNSEEN: i32 = i32::MAX / 2;
 
 /// A launch's packed rows as the arrays the packed body reads, each the leading words the launch
 /// uses of its compiled capacity.
-pub(in super::super) struct Packing {
+pub(super) struct Packing {
     images: [Vec<i32>; ARRAYS],
     words: [usize; ARRAYS],
 }
@@ -71,7 +76,7 @@ impl Placement {
                 lanes,
                 half,
                 rounds,
-                waves: Self::waves(blocks.len(), columns, lanes),
+                waves: Shape::waves(blocks.len(), columns, lanes),
             })
         };
         if tiling == Tiling::Fixed {
@@ -94,11 +99,6 @@ impl Placement {
             .expect("a row of at most 16384 keys fits every column")
     }
 
-    /// The waves `rows` rows take in groups of `columns` columns holding `lanes` rows each.
-    const fn waves(rows: usize, columns: usize, lanes: usize) -> usize {
-        rows.div_ceil(lanes).div_ceil(Column::SIZE / columns)
-    }
-
     /// The eight-slot units a slice scores, four slots a round.
     fn units(&self) -> usize {
         (self.rounds * QUAD).div_ceil(8)
@@ -108,7 +108,7 @@ impl Placement {
 impl Packing {
     /// The items of packed rows `segments`, whose block IDs are `ids`, tiled as `tiling` says;
     /// `Reach` holds the attended rows, its last [`SINKS`] the column lanes' sinks.
-    pub(in super::super) fn new<
+    pub(super) fn new<
         KvHeads: AxisName,
         G: AxisName,
         Head: AxisName,
@@ -193,7 +193,7 @@ impl Packing {
                 false => UNSEEN,
             }
         };
-        // The words of each array, in [`Packed::bind`] order.
+        // The words of each array, in [`Packed`] order.
         let words = {
             let capacity = Waves::SIZE * Column::SIZE * Pack::SIZE;
             [
@@ -225,7 +225,7 @@ impl Packing {
     }
 
     /// The waves packed rows `segments` fill.
-    pub(in super::super) fn waves(segments: &[&[i32; FIELDS]]) -> usize {
+    pub(super) fn waves(segments: &[&[i32; FIELDS]]) -> usize {
         let blocks: Vec<usize> = Self::keys(segments)
             .iter()
             .map(|keys| keys.div_ceil(Block::SIZE))
@@ -233,14 +233,8 @@ impl Packing {
         Placement::of(&blocks, Tiling::Adaptive).waves
     }
 
-    /// Whether `rows` packed rows fit the compiled waves, tiled fixed: one column and one lane a
-    /// row.
-    pub(in super::super) const fn fixes(rows: usize) -> bool {
-        Placement::waves(rows, 1, 1) <= Waves::SIZE
-    }
-
-    /// Each array in [`Packed::bind`] order: the leading words the launch uses, and all its words.
-    pub(in super::super) fn reads(&self) -> impl Iterator<Item = (&[i32], usize)> {
+    /// Each array in [`Packed`] order: the leading words the launch uses, and all its words.
+    pub(super) fn reads(&self) -> impl Iterator<Item = (&[i32], usize)> {
         self.images
             .iter()
             .zip(self.words)
@@ -256,11 +250,30 @@ impl Packing {
     }
 }
 
+impl<KvHeads: AxisName, Head: AxisName, Chips: M> Bind for Packed<KvHeads, Head, Chips> {
+    fn bind(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<Self, Error> {
+        Ok(Self {
+            waves: Bind::bind(views)?,
+            depth: Bind::bind(views)?,
+            units: Bind::bind(views)?,
+            tables: Tables {
+                entries: Bind::bind(views)?,
+                lengths: Bind::bind(views)?,
+                queries: Bind::bind(views)?,
+                outputs: Bind::bind(views)?,
+            },
+            limits: Bind::bind(views)?,
+            keys: Bind::bind(views)?,
+            geometry: PhantomData,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::super::tests::{Heads as KvHeads, QueryGroups as Groups, Width as Head};
+    use super::super::tests::{Groups, Head, KvHeads};
     use super::*;
-    use crate::tensor::live::Rows;
+    use furiosa_opt_kernels::tensor::live::Rows;
     use std::collections::HashSet;
 
     type Reach = Rows<1280>;

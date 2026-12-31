@@ -1,27 +1,8 @@
-src/functional/attention/full/paged/causal.rs: io::Result x4
-src/functional/attention/full/paged/chunks.rs: Vec x11
-src/functional/attention/full/paged/chunks.rs: io::Result x4
-src/functional/attention/full/paged/chunks.rs: vec! x8
-src/functional/attention/full/paged/gqa/items/mod.rs: io::Result x2
-src/functional/attention/full/paged/gqa/items/packed/mod.rs: io::Result x2
-src/functional/attention/full/paged/gqa/items/packed/packing.rs: Vec x4
-src/functional/attention/full/paged/gqa/items/packed/packing.rs: vec! x7
-src/functional/attention/full/paged/gqa/items/packing.rs: Vec x13
-src/functional/attention/full/paged/gqa/items/slots/mod.rs: fn pack x3
-src/functional/attention/full/paged/gqa/items/slots/mod.rs: io::Result x8
-src/functional/attention/full/paged/gqa/items/slots/packing.rs: Vec x2
-src/functional/attention/full/paged/gqa/items/slots/packing.rs: vec! x8
-src/functional/attention/full/paged/gqa/items/wide/mod.rs: io::Result x2
-src/functional/attention/full/paged/gqa/items/wide/packing.rs: Vec x9
-src/functional/attention/full/paged/gqa/items/wide/packing.rs: vec! x9
-src/functional/attention/full/paged/mod.rs: Vec x2
-src/functional/attention/full/paged/mod.rs: io::Result x5
 src/functional/embedding/gather.rs: io::Result
 src/functional/rotary/mod.rs: Vec x6
 src/functional/rotary/mod.rs: io::Result x2
 src/functional/shape/packed/rows.rs: Vec
 src/models/decoder/mistral/mod.rs: Vec
-src/models/decoder/mistral/mod.rs: fn pack
 src/models/decoder/mistral/mod.rs: fn pack_slab
 src/models/decoder/mistral/mod.rs: vec!
 src/models/diffusion/minimax_h3/text_encoder.rs: Vec x3

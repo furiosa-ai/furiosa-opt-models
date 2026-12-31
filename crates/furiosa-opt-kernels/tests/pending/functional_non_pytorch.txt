@@ -10,21 +10,16 @@ src/functional/attention/full/paged/append/panel.rs
 src/functional/attention/full/paged/append/state.rs
 src/functional/attention/full/paged/append/wide_causal.rs
 src/functional/attention/full/paged/causal.rs
-src/functional/attention/full/paged/causal.rs: fn land
 src/functional/attention/full/paged/chunks.rs
 src/functional/attention/full/paged/gqa/items/attend.rs
 src/functional/attention/full/paged/gqa/items/mod.rs
 src/functional/attention/full/paged/gqa/items/packed/attend.rs
 src/functional/attention/full/paged/gqa/items/packed/mod.rs
-src/functional/attention/full/paged/gqa/items/packed/packing.rs
-src/functional/attention/full/paged/gqa/items/packing.rs
 src/functional/attention/full/paged/gqa/items/slots/attend.rs
 src/functional/attention/full/paged/gqa/items/slots/mod.rs
-src/functional/attention/full/paged/gqa/items/slots/packing.rs
 src/functional/attention/full/paged/gqa/items/wide/attend.rs
 src/functional/attention/full/paged/gqa/items/wide/merge.rs
 src/functional/attention/full/paged/gqa/items/wide/mod.rs
-src/functional/attention/full/paged/gqa/items/wide/packing.rs
 src/functional/attention/full/paged/mod.rs
 src/functional/attention/gqa/causal.rs
 src/functional/attention/gqa/mod.rs

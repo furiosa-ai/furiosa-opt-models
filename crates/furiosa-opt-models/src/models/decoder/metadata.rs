@@ -16,13 +16,13 @@
 
 use super::adapters::{Adapter, SLOTS};
 use super::cache::{Spec, Table};
+use super::paged_pack::{Packing, Plan, Tiling};
 use super::{Cache, Input, Keep, Limits, Mask, Position, Sequence};
 use crate::Error;
 use crate::models::packed::{Array, ArrayPack, Place, ToDevice};
 use crate::tensor::{Dtype, Memory, Rows, Running, Tensor, block_on, copy_buffers, device, host};
-use furiosa_opt_kernels::models::decoder::{
-    self, ChunkPacking, Config, FIELDS, Head, ItemPacking, KvHeads, Rank, Tiling,
-};
+use furiosa_opt_kernels::models::decoder::paged::WideTime64;
+use furiosa_opt_kernels::models::decoder::{self, Config, FIELDS, Head, KvHeads, Rank};
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::{self, *};
 use furiosa_opt_std::runtime::Prepared;
@@ -597,7 +597,9 @@ impl<'a> Packed<'a> {
             true => Tiling::Fixed,
             false => Tiling::Adaptive,
         };
-        let items = ItemPacking::new::<KvHeads, G, Head, Waves, Reach>(&segments, &history, tiling);
+        let items = Packing::new::<KvHeads, G, Head, Waves, Reach, WideTime64, bf16>(
+            &segments, &history, tiling,
+        );
         let items = (items.reads()).map(|(values, words)| (values.to_vec(), words));
         let mut selected = self.selected()?;
         let count = Self::word(selected.len())?;
@@ -671,9 +673,9 @@ impl<'a> Packed<'a> {
         &self,
         cache: usize,
         batch_invariant: bool,
-    ) -> Result<ChunkPacking<W>, Error> {
+    ) -> Result<Plan<W>, Error> {
         let stride = Blocks::<KvHeads, Head>::BLOCK_BYTES;
-        let mut plan = ChunkPacking::new::<Sequences>();
+        let mut plan = Plan::new::<Sequences>();
         let (tile, entries) = (
             plan.lanes.len() / Sequences::SIZE,
             plan.tables.len() / Sequences::SIZE,

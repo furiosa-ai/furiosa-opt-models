@@ -29,6 +29,7 @@ mod chunked;
 mod dense;
 mod metadata;
 mod model;
+mod paged_pack;
 mod windowed;
 
 pub use adapters::Adapter;

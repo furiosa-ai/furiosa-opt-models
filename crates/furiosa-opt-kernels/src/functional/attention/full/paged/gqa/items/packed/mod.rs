@@ -15,11 +15,8 @@
 
 use super::*;
 use crate::functional::attention::WAVES;
-use crate::tensor::Buffer;
-use std::io;
 
 mod attend;
-pub(super) mod packing;
 
 axes![Column = 64, Round = 16, Slot = 64, Pack = 2, Depth = 6];
 
@@ -27,32 +24,32 @@ axes![Column = 64, Round = 16, Slot = 64, Pack = 2, Depth = 6];
 const LEAST: usize = 2;
 /// Rows past the attended rows' last 256 take no writes; each column lane of each wave of a pair
 /// owns one of them.
-pub(super) const SINKS: usize = 2 * Column::SIZE * Pack::SIZE;
+pub const SINKS: usize = 2 * Column::SIZE * Pack::SIZE;
 
-/// A launch's packed rows as items, laid out on the host: the launch counts as loop extents and
-/// the tables the packed body reads. [`packing::Packing`] makes the arrays.
+/// A launch's packed rows as items: the launch counts as loop extents and the tables the packed body
+/// reads.
 #[derive(DeviceSend)]
-pub(super) struct Packed<KvHeads: AxisName, Head: AxisName, Chips: M = Chip> {
-    waves: Index<Chips>,
-    depth: Index<Chips>,
-    units: Index<Chips>,
-    tables: Tables<Waves, Chips>,
+pub struct Packed<KvHeads: AxisName, Head: AxisName, Chips: M = Chip> {
+    pub waves: Index<Chips>,
+    pub depth: Index<Chips>,
+    pub units: Index<Chips>,
+    pub tables: Tables<Waves, Chips>,
     /// Each lane's key position of every slot of each token slice, which each layer writes for its
     /// waves: a lane sees a slot whose position is below its column's limit.
-    keys: HbmTensor<i32, Chips, m![Pack, Block / 4, Slot]>,
+    pub keys: HbmTensor<i32, Chips, m![Pack, Block / 4, Slot]>,
     /// Every wave's limit of each column lane, a flit each, which a pair of waves writes together.
-    limits: Limits<Waves, Chips>,
-    geometry: PhantomData<(KvHeads, Head)>,
+    pub limits: Limits<Waves, Chips>,
+    pub geometry: PhantomData<(KvHeads, Head)>,
 }
 
 /// The waves of every launch's packed domain.
-type Waves = super::Waves<WAVES>;
+pub type Waves = super::Waves<WAVES>;
 
 type Limits<Waves, Chips = Chip> = HbmTensor<i32, Chips, m![Waves, Column, Pack, 1 # 8]>;
 
 /// The counts of a [`Packed`], which a launch reads once, at its start.
 #[derive(Clone, Copy)]
-pub(crate) struct Shape {
+pub struct Shape {
     pub waves: usize,
     /// `log2` of a group's slices.
     pub depth: usize,
@@ -60,10 +57,22 @@ pub(crate) struct Shape {
     pub units: usize,
 }
 
+impl Shape {
+    /// The waves `rows` rows take in groups of `columns` columns holding `lanes` rows each.
+    pub const fn waves(rows: usize, columns: usize, lanes: usize) -> usize {
+        rows.div_ceil(lanes).div_ceil(Column::SIZE / columns)
+    }
+
+    /// Whether `rows` rows fit the compiled waves, one column and one lane a row.
+    pub const fn fixes(rows: usize) -> bool {
+        Self::waves(rows, 1, 1) <= Waves::SIZE
+    }
+}
+
 /// Each wave's columns: the pool byte offset of every block round they fill and the rounds they
 /// fill, and for each lane the byte offsets of its query and output rows.
 #[derive(DeviceSend)]
-pub(crate) struct Tables<Waves: AxisName, Chips: M = Chip> {
+pub struct Tables<Waves: AxisName, Chips: M = Chip> {
     pub entries: HbmTensor<i32, Chips, m![Waves, Column, Round]>,
     pub lengths: HbmTensor<i32, Chips, m![Waves, Column]>,
     pub queries: HbmTensor<i32, Chips, m![Waves, Column, Pack]>,
@@ -71,25 +80,6 @@ pub(crate) struct Tables<Waves: AxisName, Chips: M = Chip> {
 }
 
 impl<KvHeads: AxisName, Head: AxisName, Chips: M> Packed<KvHeads, Head, Chips> {
-    /// The items whose arrays [`packing::Packing::reads`] lists, as `next` names each in turn.
-    pub(super) fn bind(next: &mut impl FnMut() -> io::Result<Buffer>) -> io::Result<Self> {
-        let mut next = Arrays(next);
-        Ok(Self {
-            waves: next.tensor()?,
-            depth: next.tensor()?,
-            units: next.tensor()?,
-            tables: Tables {
-                entries: next.tensor()?,
-                lengths: next.tensor()?,
-                queries: next.tensor()?,
-                outputs: next.tensor()?,
-            },
-            limits: next.tensor()?,
-            keys: next.tensor()?,
-            geometry: PhantomData,
-        })
-    }
-
     /// The launch's counts.
     pub(super) fn shape(&self) -> Shape {
         Shape {

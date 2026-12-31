@@ -513,34 +513,8 @@ where
 /// attends the whole context `C` is compiled for, so its call's work holds whatever it admits.
 pub(crate) const fn tiles<const C: Config>() -> usize {
     assert!(C.kv_heads == KvHeads::SIZE && C.head_dim == Head::SIZE && C.rotated == C.head_dim);
-    paged::Packing::waves::<Groups<C>>(decoder::rows::<Windows<C>>(), decoder::Positions::<C>::SIZE)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::functional::attention::table::FIELDS;
-    use crate::tensor::live;
-
-    /// A call of a model's rows, each attending its whole compiled context, plans within the tiles
-    /// the model's launch work is compiled for, under either tiling.
-    #[test]
-    fn plans_every_row_over_the_whole_context() {
-        fn rows<const C: Config>() -> Vec<[i32; FIELDS]> {
-            let keys = decoder::Positions::<C>::SIZE;
-            let row = |at: usize| [at, 1, keys - 1, 0, keys.div_ceil(16)].map(|f| f as i32);
-            (0..decoder::rows::<Windows<C>>()).map(row).collect()
-        }
-        let ids = vec![1; 1 << 18];
-        let small = rows::<QWEN3_0_6B>();
-        let grouped = rows::<QWEN3_4B>();
-        let large = rows::<QWEN3_8B>();
-        for tiling in [paged::Tiling::Adaptive, paged::Tiling::Fixed] {
-            decoder::Work::<QWEN3_0_6B>::sequential::<live::Rows<16>>(&small, &ids, tiling)
-                .unwrap();
-            decoder::Work::<QWEN3_4B>::sequential::<live::Rows<16>>(&grouped, &ids, tiling)
-                .unwrap();
-            decoder::Work::<QWEN3_8B>::sequential::<live::Rows<64>>(&large, &ids, tiling).unwrap();
-        }
-    }
+    paged::ItemsShape::waves::<Groups<C>>(
+        decoder::rows::<Windows<C>>(),
+        decoder::Positions::<C>::SIZE,
+    )
 }

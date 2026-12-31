@@ -13,14 +13,10 @@
 
 use super::*;
 use crate::functional::attention::{DECODES, INPUTS, SLOTS};
-use crate::tensor::{Buffer, live::Rows};
-use std::io;
-
-use packing::Packing;
+use crate::tensor::live::Rows;
 
 mod attend;
 mod merge;
-pub(super) mod packing;
 
 axes![
     Column = 16,
@@ -37,13 +33,13 @@ axes![
 pub(super) type ColumnSlices<Inner> = m![Column / 4, Column % 2, Column % 4 / 2, { Inner }];
 
 /// Wide item slots: every launch's.
-type Columns = Rows<SLOTS>;
+pub type Columns = Rows<SLOTS>;
 /// Wide rows: every launch's.
-type Decodes = Rows<DECODES>;
+pub type Decodes = Rows<DECODES>;
 
 /// Items a merge combines into one row.
 #[derive(Clone, Debug)]
-pub(super) struct Input;
+pub struct Input;
 
 impl AxisName for Input {
     const NAME: Ident = Ident::new("Input");
@@ -53,37 +49,37 @@ impl AxisName for Input {
 /// The smallest group: one column.
 const LEAST: usize = 4;
 /// Rows past the attended rows' last 16 take no writes; each column of a wave owns one of them.
-pub(super) const SINKS: usize = Column::SIZE;
+pub const SINKS: usize = Column::SIZE;
 
-/// A launch's wide rows as items, packed on the host: the launch counts as loop extents and the
-/// tables the wide body reads, its waves `Waves`. [`packing::Packing`] makes the arrays.
+/// A launch's wide rows as items: the launch counts as loop extents and the tables the wide body
+/// reads, its waves `Waves`.
 #[derive(DeviceSend)]
-pub(super) struct Wide<
+pub struct Wide<
     KvHeads: AxisName,
     Head: AxisName,
     Waves: AxisName,
     Chips: M = Chip,
     Time: AxisName = WideTime64,
 > {
-    waves: Index<Chips>,
-    depth: Index<Chips>,
-    units: Index<Chips>,
-    merges: Index<Chips>,
-    tables: Tables<Waves, Chips, Time>,
-    jobs: Jobs<Decodes, Input, Chips>,
+    pub waves: Index<Chips>,
+    pub depth: Index<Chips>,
+    pub units: Index<Chips>,
+    pub merges: Index<Chips>,
+    pub tables: Tables<Waves, Chips, Time>,
+    pub jobs: Jobs<Decodes, Input, Chips>,
     /// Each token slice's key positions, which each layer writes for its waves.
-    keys: HbmTensor<i32, Chips, m![Block, Time]>,
+    pub keys: HbmTensor<i32, Chips, m![Block, Time]>,
     /// Every wave's column limits, a flit a column and each column's waves contiguous, which each
     /// layer writes at once; a launch writes and its chains read only its pairs of waves.
-    limits: Limits<Waves, Chips>,
-    geometry: PhantomData<(KvHeads, Head, Waves, Time)>,
+    pub limits: Limits<Waves, Chips>,
+    pub geometry: PhantomData<(KvHeads, Head, Waves, Time)>,
 }
 
 type Limits<Waves, Chips = Chip> = HbmTensor<i32, Chips, m![Column, Waves, 1 # 8]>;
 
 /// The counts of a [`Wide`], which a launch reads once, at its start.
 #[derive(Clone, Copy)]
-pub(crate) struct Shape {
+pub struct Shape {
     pub waves: usize,
     pub depth: usize,
     /// The eight-slot units a slice scores: its item's longest column, rounded up.
@@ -92,10 +88,67 @@ pub(crate) struct Shape {
     pub merges: usize,
 }
 
+impl Shape {
+    /// `log2` of the columns an item takes when its row alone decides: four, 4,096 keys. Of the
+    /// constant depths, its slowest call is the least slower than the best depth for the call.
+    pub const FIXED: i32 = 2;
+    /// The waves whose queries and rows the item body moves in one transfer.
+    pub const PAIR: usize = 2;
+
+    /// The blocks of a row of `keys` keys.
+    pub const fn blocks(keys: i32) -> i32 {
+        let shift = Block::SIZE.ilog2();
+        (keys + (1 << shift) - 1) >> shift
+    }
+
+    /// The items a row of `blocks` blocks takes at `depth`: `Time << depth` blocks an item.
+    pub const fn items<Time: AxisName>(blocks: i32, depth: i32) -> i32 {
+        let shift = (Time::SIZE * Column::SIZE).ilog2();
+        let groups = Column::SIZE as i32 >> depth;
+        (blocks * groups + (1 << shift) - 1) >> shift
+    }
+
+    /// The waves `items` items of `1 << depth` columns fill.
+    pub const fn waves(items: i32, depth: i32) -> i32 {
+        ((items << depth) + Column::SIZE as i32 - 1) / Column::SIZE as i32
+    }
+
+    /// Whether `capacity` waves, used in pairs, and the item slots hold `waves` waves of `items`
+    /// items.
+    pub const fn fits(waves: i32, items: i32, capacity: usize) -> bool {
+        (waves as usize).next_multiple_of(Self::PAIR) <= capacity && items as usize <= Columns::SIZE
+    }
+
+    /// The most waves a launch of at most `rows` rows of at most `keys` keys uses: a wave's 16
+    /// columns hold `Time` blocks of a row each at any column count, and a launch uses whole pairs.
+    pub const fn most(rows: usize, keys: usize) -> usize {
+        let wave = Column::SIZE * WideTime64::SIZE * Block::SIZE;
+        (rows * keys.div_ceil(wave)).next_multiple_of(Self::PAIR)
+    }
+
+    /// Whether `rows` rows of at most `keys` keys each fit `waves` waves and the item slots at the
+    /// [`FIXED`](Self::FIXED) depth.
+    pub const fn fixes(rows: usize, keys: usize, waves: usize) -> bool {
+        let items = Self::items::<WideTime64>(Self::blocks(keys as i32), Self::FIXED);
+        let items = rows as i32 * items;
+        rows <= Decodes::SIZE && Self::fits(Self::waves(items, Self::FIXED), items, waves)
+    }
+
+    /// Byte stride of an item's slot of f32 outputs.
+    pub const fn partial_stride<KvHeads: AxisName, G: AxisName, Head: AxisName>() -> i32 {
+        (<m![KvHeads, G, Head]>::SIZE * size_of::<f32>()) as i32
+    }
+
+    /// Byte stride of an item's slot of log-sum-exps.
+    pub const fn scale_stride<KvHeads: AxisName, G: AxisName>() -> i32 {
+        (<m![KvHeads, G, Lane]>::SIZE * size_of::<f32>()) as i32
+    }
+}
+
 /// Each wave's columns: their blocks' pool offsets, filled slots, keys past their own offset, query
 /// and output row offsets, and their item's f32 output and log-sum-exp offsets for a merge.
 #[derive(DeviceSend)]
-pub(crate) struct Tables<Waves: AxisName, Chips: M = Chip, Time: AxisName = WideTime64> {
+pub struct Tables<Waves: AxisName, Chips: M = Chip, Time: AxisName = WideTime64> {
     pub entries: HbmTensor<i32, Chips, m![Waves, Time, Column]>,
     pub lengths: HbmTensor<i32, Chips, m![Waves, Column]>,
     pub queries: HbmTensor<i32, Chips, m![Waves, Column]>,
@@ -107,7 +160,7 @@ pub(crate) struct Tables<Waves: AxisName, Chips: M = Chip, Time: AxisName = Wide
 /// What a merge reads of each row, a row a flit: its first item, its items, and its index; and
 /// each input's ordinal `q` within its job, for the eight jobs of a tile.
 #[derive(DeviceSend)]
-pub(crate) struct Jobs<Decodes: AxisName, Input: AxisName, Chips: M = Chip> {
+pub struct Jobs<Decodes: AxisName, Input: AxisName, Chips: M = Chip> {
     pub firsts: HbmTensor<i32, Chips, m![Decodes, 1 # 8]>,
     pub counts: HbmTensor<i32, Chips, m![Decodes, 1 # 8]>,
     pub rows: HbmTensor<i32, Chips, m![Decodes, 1 # 8]>,
@@ -117,34 +170,6 @@ pub(crate) struct Jobs<Decodes: AxisName, Input: AxisName, Chips: M = Chip> {
 impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M, Time: AxisName>
     Wide<KvHeads, Head, Waves, Chips, Time>
 {
-    /// The items whose arrays [`packing::Packing::reads`] lists, as `next` names each in turn.
-    pub(super) fn bind(next: &mut impl FnMut() -> io::Result<Buffer>) -> io::Result<Self> {
-        let mut next = Arrays(next);
-        Ok(Self {
-            waves: next.tensor()?,
-            depth: next.tensor()?,
-            units: next.tensor()?,
-            merges: next.tensor()?,
-            tables: Tables {
-                entries: next.tensor()?,
-                lengths: next.tensor()?,
-                queries: next.tensor()?,
-                outputs: next.tensor()?,
-                partials: next.tensor()?,
-                scales: next.tensor()?,
-            },
-            limits: next.tensor()?,
-            keys: next.tensor()?,
-            jobs: Jobs {
-                firsts: next.tensor()?,
-                counts: next.tensor()?,
-                rows: next.tensor()?,
-                inputs: next.tensor()?,
-            },
-            geometry: PhantomData,
-        })
-    }
-
     /// Bytes of each HBM allocation a layer's items of `G` groups a KV head make: every item's
     /// f32 output, and its log-sum-exp.
     pub(crate) const fn scratch<G: AxisName>() -> [usize; 2] {

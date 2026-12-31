@@ -9,19 +9,17 @@
 //! - Over records that take slots ([`Records`]), the host routes a launch to slots when its blocks
 //!   fill at least half the runs of its waves.
 
-pub(super) use super::wide::{Column, ColumnSlices};
+pub use super::wide::Column;
+pub(super) use super::wide::ColumnSlices;
 use super::*;
-use crate::functional::attention::table::FIELDS;
 use crate::primitives::Prefix;
 use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::order::{Looked, Packets, Turned};
 use crate::primitives::tag;
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
-use crate::tensor::{Buffer, cache::Block, dm, scalar::Readable};
-use std::{io, iter};
+use crate::tensor::{cache::Block, dm, scalar::Readable};
 
 mod attend;
-pub(super) mod packing;
 
 axes![Lane = 8, Half = 2, SlotGroups = 4];
 axes![Span = 4];
@@ -31,7 +29,7 @@ const RECORDS: usize = 64 * 1024 / (KeyValue::SIZE * 128);
 
 /// Slots per column of a cluster: two when two runs of 16 blocks fit 64 KiB/slice, else one.
 #[derive(Clone, Debug)]
-pub(crate) struct Slot<KvHeads, D>(PhantomData<(KvHeads, D)>);
+pub struct Slot<KvHeads, D>(PhantomData<(KvHeads, D)>);
 
 impl<KvHeads: AxisName, D: Scalar> AxisName for Slot<KvHeads, D> {
     const NAME: Ident = Ident::new("Slot");
@@ -44,16 +42,16 @@ impl<KvHeads: AxisName, D: Scalar> AxisName for Slot<KvHeads, D> {
 
 /// Cache blocks of a row gathered into one slot per wave, filling 64 KiB/slice across all slots.
 #[derive(Clone, Debug)]
-pub(crate) struct Run<KvHeads, D>(PhantomData<(KvHeads, D)>);
+pub struct Run<KvHeads, D>(PhantomData<(KvHeads, D)>);
 
 impl<KvHeads: AxisName, D: Scalar> AxisName for Run<KvHeads, D> {
     const NAME: Ident = Ident::new("Run");
     const SIZE: usize = RECORDS / (Slot::<KvHeads, D>::SIZE * KvHeads::SIZE * D::BITS / 8);
 }
 
-/// Host-packed slot tables for `Waves` waves of `T`-block runs and `J` slots per column.
+/// Slot tables for `Waves` waves of `T`-block runs and `J` slots per column.
 #[derive(DeviceSend)]
-pub(crate) struct Slots<
+pub struct Slots<
     KvHeads: AxisName,
     Head: AxisName,
     Waves: AxisName,
@@ -61,23 +59,23 @@ pub(crate) struct Slots<
     J: AxisName,
     Chips: M + 'static = Chip,
 > {
-    groups: Index<Chips>,
-    waves: Index<Chips>,
-    depth: Index<Chips>,
-    entries: HbmTensor<i32, Chips, m![Waves, T, Half, J, Column]>,
-    lengths: HbmTensor<i32, Chips, m![Waves, Half, J, Column]>,
-    queries: HbmTensor<i32, Chips, m![SlotGroups, Half, Column, J]>,
-    outputs: HbmTensor<i32, Chips, m![SlotGroups, Half, Column, J]>,
-    limits: Limits<Chips, Waves, J>,
-    positions: HbmTensor<i32, Chips, m![Block, T]>,
-    geometry: PhantomData<(KvHeads, Head, Waves, T, J)>,
+    pub groups: Index<Chips>,
+    pub waves: Index<Chips>,
+    pub depth: Index<Chips>,
+    pub entries: HbmTensor<i32, Chips, m![Waves, T, Half, J, Column]>,
+    pub lengths: HbmTensor<i32, Chips, m![Waves, Half, J, Column]>,
+    pub queries: HbmTensor<i32, Chips, m![SlotGroups, Half, Column, J]>,
+    pub outputs: HbmTensor<i32, Chips, m![SlotGroups, Half, Column, J]>,
+    pub limits: Limits<Chips, Waves, J>,
+    pub positions: HbmTensor<i32, Chips, m![Block, T]>,
+    pub geometry: PhantomData<(KvHeads, Head, Waves, T, J)>,
 }
 
 type Limits<Chips, Waves, J> = HbmTensor<i32, Chips, m![Half, Column, Waves, J, 1 # 8]>;
 
 /// Runtime loop counts of a [`Slots`], read once per launch.
 #[derive(Clone, Copy)]
-pub(crate) struct Shape {
+pub struct Shape {
     pub groups: usize,
     pub waves: usize,
     pub slices: usize,
@@ -92,22 +90,6 @@ impl<
     Chips: M + 'static,
 > Slots<KvHeads, Head, Waves, T, J, Chips>
 {
-    pub(super) fn bind(next: &mut impl FnMut() -> io::Result<Buffer>) -> io::Result<Self> {
-        let mut next = Arrays(next);
-        Ok(Self {
-            groups: next.tensor()?,
-            waves: next.tensor()?,
-            depth: next.tensor()?,
-            entries: next.tensor()?,
-            lengths: next.tensor()?,
-            queries: next.tensor()?,
-            outputs: next.tensor()?,
-            limits: next.tensor()?,
-            positions: next.tensor()?,
-            geometry: PhantomData,
-        })
-    }
-
     pub(super) fn shape(&self) -> Shape {
         Shape {
             groups: self.groups.extent::<m![SlotGroups]>(),
@@ -176,8 +158,7 @@ pub(crate) type Input<'a, KvHeads, Groups, Head, Waves, QRows, ORows, D, H, Chip
 
 /// Cache record scalar selecting whether launches may use the slot domain (8-bit records) or
 /// stay purely packed/wide (BF16 records), and the schedule that fits its fetch rate.
-pub(crate) trait Records: Readable {
-    type Packing;
+pub trait Records: Readable {
     type Slots<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>: DeviceSend;
     type Shape: Copy;
     /// The factors of slots `T` outside and inside a head's 32-channel chunk of prepared values.
@@ -186,19 +167,6 @@ pub(crate) trait Records: Readable {
     /// Whether waves no row merges run a loop of their own, which keeps nothing for a merge and
     /// repeats the commands of the loop that does.
     const SPLIT_LOOP: bool;
-
-    fn holds<KvHeads: AxisName, Waves: AxisName>(keys: &[i32], tiling: Tiling) -> bool;
-
-    fn pack<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
-        segments: &[&[i32; FIELDS]],
-        ids: &[i32],
-    ) -> Self::Packing;
-
-    fn reads(packing: &Self::Packing) -> impl Iterator<Item = (&[i32], usize)>;
-
-    fn bind<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
-        next: &mut impl FnMut() -> io::Result<Buffer>,
-    ) -> io::Result<Self::Slots<KvHeads, Head, Waves, Chips>>;
 
     fn shape<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
         slots: &Self::Slots<KvHeads, Head, Waves, Chips>,
@@ -289,32 +257,11 @@ pub(crate) trait Records: Readable {
 }
 
 impl Records for bf16 {
-    type Packing = ();
     type Slots<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static> = ();
     type Shape = ();
     type Outer<T: AxisName> = m![1];
     type Inner<T: AxisName> = m![T];
     const SPLIT_LOOP: bool = false;
-
-    fn holds<KvHeads: AxisName, Waves: AxisName>(_: &[i32], _: Tiling) -> bool {
-        false
-    }
-
-    fn pack<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
-        _: &[&[i32; FIELDS]],
-        _: &[i32],
-    ) {
-    }
-
-    fn reads((): &()) -> impl Iterator<Item = (&[i32], usize)> {
-        iter::empty()
-    }
-
-    fn bind<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
-        _: &mut impl FnMut() -> io::Result<Buffer>,
-    ) -> io::Result<()> {
-        Ok(())
-    }
 
     fn shape<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(_: &()) {}
 
@@ -476,44 +423,12 @@ impl Records for bf16 {
 }
 
 impl Records for f8e4m3 {
-    type Packing = packing::Packing;
     type Slots<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static> =
         Slots<KvHeads, Head, Waves, Run<KvHeads, Self>, Slot<KvHeads, Self>, Chips>;
     type Shape = Shape;
     type Outer<T: AxisName> = m![T / 8];
     type Inner<T: AxisName> = m![T % 8];
     const SPLIT_LOOP: bool = true;
-
-    fn holds<KvHeads: AxisName, Waves: AxisName>(keys: &[i32], tiling: Tiling) -> bool {
-        tiling == Tiling::Adaptive
-            && packing::Packing::holds::<Run<KvHeads, Self>, Slot<KvHeads, Self>, Waves>(keys)
-    }
-
-    fn pack<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
-        segments: &[&[i32; FIELDS]],
-        ids: &[i32],
-    ) -> packing::Packing {
-        packing::Packing::new::<
-            KvHeads,
-            G,
-            Head,
-            Waves,
-            Reach,
-            Self,
-            Run<KvHeads, Self>,
-            Slot<KvHeads, Self>,
-        >(segments, ids)
-    }
-
-    fn reads(packing: &packing::Packing) -> impl Iterator<Item = (&[i32], usize)> {
-        packing.reads()
-    }
-
-    fn bind<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
-        next: &mut impl FnMut() -> io::Result<Buffer>,
-    ) -> io::Result<Self::Slots<KvHeads, Head, Waves, Chips>> {
-        Slots::bind(next)
-    }
 
     fn shape<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
         slots: &Self::Slots<KvHeads, Head, Waves, Chips>,

@@ -4,8 +4,6 @@ use crate::functional::linear;
 use crate::tensor::layout::{RowGroups as Layout, Tile};
 use crate::tensor::{Chip, cache::KeyValue, prelude::*};
 use std::marker::PhantomData;
-#[cfg(test)]
-pub(crate) use strategy::HISTORY_WAVES;
 pub(crate) use strategy::{DECODES, INPUTS, SLOTS, WAVES};
 pub use strategy::{Flash, Strategy};
 
@@ -169,7 +167,8 @@ impl<Rows: AxisName, const N: usize> AxisName for TileGroups<Rows, N> {
     const SIZE: usize = <linear::Groups<Tile<Rows, N>> as M>::SIZE;
 }
 
-pub(crate) type Heads<Rows, KvHeads, Group, Head> =
+/// The query heads of each of `Rows` rows as attention reads them.
+pub type Heads<Rows, KvHeads, Group, Head> =
     DmTensor<bf16, Chip, m![1 # 2], HeadSlice<Rows, KvHeads>, m![{ RowGroups<Rows, Group> }, Head]>;
 
 /// `softmax(scale * q kᵀ) v` over the keys that each query sees.

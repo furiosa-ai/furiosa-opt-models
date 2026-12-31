@@ -102,8 +102,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             );
             contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(context, &bytes)
         };
-        let pieces = bytes(context, Packing::partial_stride::<KvHeads, Groups, Head>());
-        let parts = bytes(context, Packing::scale_stride::<KvHeads, Groups>());
+        let pieces = bytes(context, Shape::partial_stride::<KvHeads, Groups, Head>());
+        let parts = bytes(context, Shape::scale_stride::<KvHeads, Groups>());
         let inputs = contramap::<HbmTensor<i32, Chips, m![Eight]>, { Transport::Tdma }, (), _>(
             context, &inputs,
         );

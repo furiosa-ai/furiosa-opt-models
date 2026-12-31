@@ -63,12 +63,7 @@ pub type BlockCounts<Rows, Windows, Chips = Chip> = HbmTensor<i32, Chips, m![Win
 /// Kernels compare a staged bias with zero, so it masks as the device's own `-inf` masks do.
 pub const PADDING_BIAS: f32 = -1e30;
 
-/// The segment words: first row, rows, cached tokens, first block ID and block IDs.
-pub(crate) const START: usize = 0;
-pub(crate) const LEN: usize = 1;
-pub(crate) const CACHED: usize = 2;
-pub(crate) const TABLE: usize = 3;
-/// The words of a segment.
+/// The words of a segment: first row, rows, cached tokens, first block ID and block IDs.
 pub const FIELDS: usize = 5;
 
 axes![Fields = 5];

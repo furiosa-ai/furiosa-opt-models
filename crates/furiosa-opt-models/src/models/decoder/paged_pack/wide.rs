@@ -4,37 +4,36 @@
 //!   consecutive items; `C` columns serve an item, `16 / C` items a wave.
 //! - Adaptively, `C` is the least that holds the longest row in four blocks a slice, widened while
 //!   the rows leave slices idle, at most half the launch's columns over the rows: the columns of
-//!   all items then fill at most the launch's waves. A fixed tiling takes [`FIXED`] columns.
+//!   all items then fill at most the launch's waves. A fixed tiling takes [`Shape::FIXED`].
 //! - A column's tables name the pool byte offset of every block it fills, how many keys it sees,
 //!   and where its row's query and output rows and its item's partials lie.
 //! - A launch uses its tables' rows of its waves rounded up to a pair, its jobs' rows of its merge
 //!   tiles, the key positions only with waves and the merge inputs only with merges, and no other
 //!   word; the columns of a wave past the last are columns of no item.
 
-use super::super::packing::Tiling;
-use super::*;
-use crate::functional::attention::table::{CACHED, FIELDS, LEN, START, TABLE};
-use crate::tensor::cache::{Block, Blocks};
+use super::{Bind, CACHED, LEN, START, TABLE, Tiling};
+use crate::Error;
+use furiosa_opt_kernels::models::decoder::FIELDS;
+use furiosa_opt_kernels::models::decoder::paged::wide::{
+    Column, Decodes, Eight, Input, Jobs, Quad, SINKS, Shape, Tables, Wide,
+};
+use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 use std::mem;
 
-/// `log2` of a fixed tiling's columns an item: four, 4,096 keys. Of the constant depths, its
-/// slowest call is the least slower than the adaptive tiling's.
-const FIXED: i32 = 2;
-
-/// The arrays of a launch's wide rows, which [`Wide::bind`] takes in turn.
-pub(in super::super) const ARRAYS: usize = 16;
+/// The arrays of a launch's wide rows, which a [`Wide`] binds in turn.
+pub(super) const ARRAYS: usize = 16;
 
 const BLOCK_SHIFT: i32 = Block::SIZE.ilog2() as i32;
 /// Byte stride of a quad of block IDs.
 const QUAD_STRIDE: i32 = (Quad::SIZE * size_of::<i32>()) as i32;
 /// The columns of a flit's eight cells, one value each.
 const FLIT: usize = 8;
-/// The waves whose queries and rows the item body moves in one transfer.
-const PAIR: usize = 2;
 
 /// A launch's wide rows as the arrays the wide body reads, each the leading words the launch uses
 /// of its compiled capacity.
-pub(in super::super) struct Packing {
+pub(super) struct Packing {
     images: [Vec<i32>; ARRAYS],
     words: [usize; ARRAYS],
 }
@@ -56,7 +55,7 @@ impl Layout {
     /// says.
     fn new<Waves: AxisName, Time: AxisName>(keys: &[i32], tiling: Tiling) -> Self {
         let item_shift = Time::SIZE.ilog2() as i32;
-        let blocks: Vec<i32> = keys.iter().map(|&keys| Self::blocks(keys)).collect();
+        let blocks: Vec<i32> = keys.iter().map(|&keys| Shape::blocks(keys)).collect();
         let ceil_log2 = |x: i32| (0..16).filter(|bit| (1 << bit) < x).count() as i32;
         let longest = blocks.iter().copied().max().unwrap_or(0);
         let (reach, spread) = (ceil_log2(longest), ceil_log2(keys.len() as i32));
@@ -66,15 +65,15 @@ impl Layout {
             .min(half.ilog2() as i32);
         let depth = match tiling {
             Tiling::Adaptive => (widened - spread).min(4),
-            Tiling::Fixed => FIXED,
+            Tiling::Fixed => Shape::FIXED,
         };
         let (width, groups) = (1 << depth, Column::SIZE as i32 >> depth);
         let counts: Vec<i32> = blocks
             .iter()
-            .map(|&blocks| Self::items::<Time>(blocks, depth))
+            .map(|&blocks| Shape::items::<Time>(blocks, depth))
             .collect();
         let items: i32 = counts.iter().sum();
-        let waves = Self::waves(items, depth);
+        let waves = Shape::waves(items, depth);
         Self {
             blocks,
             longest,
@@ -85,65 +84,18 @@ impl Layout {
             waves,
         }
     }
-
-    /// The blocks of a row of `keys` keys.
-    const fn blocks(keys: i32) -> i32 {
-        (keys + (1 << BLOCK_SHIFT) - 1) >> BLOCK_SHIFT
-    }
-
-    /// The items a row of `blocks` blocks takes at `depth`: `Time << depth` blocks an item.
-    const fn items<Time: AxisName>(blocks: i32, depth: i32) -> i32 {
-        let item_shift = Time::SIZE.ilog2() as i32;
-        let groups = Column::SIZE as i32 >> depth;
-        (blocks * groups + (1 << (item_shift + 4)) - 1) >> (item_shift + 4)
-    }
-
-    /// The waves `items` items of `1 << depth` columns fill.
-    const fn waves(items: i32, depth: i32) -> i32 {
-        ((items << depth) + Column::SIZE as i32 - 1) / Column::SIZE as i32
-    }
-
-    /// Whether `capacity` waves, used in pairs, and the item slots hold `waves` waves of `items`
-    /// items.
-    const fn fits(waves: i32, items: i32, capacity: usize) -> bool {
-        (waves as usize).next_multiple_of(PAIR) <= capacity && items as usize <= Columns::SIZE
-    }
 }
 
 impl Packing {
-    /// Byte stride of an item's slot of f32 outputs, and of log-sum-exps.
-    pub(crate) const fn partial_stride<KvHeads: AxisName, G: AxisName, Head: AxisName>() -> i32 {
-        (<m![KvHeads, G, Head]>::SIZE * size_of::<f32>()) as i32
-    }
-
-    pub(crate) const fn scale_stride<KvHeads: AxisName, G: AxisName>() -> i32 {
-        (<m![KvHeads, G, Lane]>::SIZE * size_of::<f32>()) as i32
-    }
-
-    /// The most waves a launch of at most `rows` rows of at most `keys` keys uses: a wave's 16
-    /// columns hold `Time` blocks of a row each at any column count, and a launch uses whole pairs.
-    pub(in super::super) const fn most(rows: usize, keys: usize) -> usize {
-        (rows * keys.div_ceil(Column::SIZE * WideTime64::SIZE * Block::SIZE)).next_multiple_of(PAIR)
-    }
-
-    /// Whether `rows` wide rows of at most `keys` keys each fit `waves` waves and the item slots,
-    /// tiled fixed.
-    pub(in super::super) const fn fixes(rows: usize, keys: usize, waves: usize) -> bool {
-        let items = rows as i32 * Layout::items::<WideTime64>(Layout::blocks(keys as i32), FIXED);
-        rows <= Decodes::SIZE && Layout::fits(Layout::waves(items, FIXED), items, waves)
-    }
-
     /// The waves of `Waves` wide rows `segments` fill, tiled adaptively.
-    pub(in super::super) fn waves<Waves: AxisName, Time: AxisName>(
-        segments: &[&[i32; FIELDS]],
-    ) -> usize {
+    pub(super) fn waves<Waves: AxisName, Time: AxisName>(segments: &[&[i32; FIELDS]]) -> usize {
         let keys: Vec<i32> = segments.iter().map(|row| row[LEN] + row[CACHED]).collect();
         Layout::new::<Waves, Time>(&keys, Tiling::Adaptive).waves as usize
     }
 
     /// The items of wide rows `segments` with block IDs `ids`, each row padded to whole runs, tiled
     /// as `tiling` says over `Waves` waves; `Reach` holds the attended rows, the last 16 the sinks.
-    pub(in super::super) fn new<
+    pub(super) fn new<
         KvHeads: AxisName,
         G: AxisName,
         Head: AxisName,
@@ -175,11 +127,11 @@ impl Packing {
             .collect();
         let items: i32 = counts.iter().sum();
         let peak = counts.iter().copied().max().unwrap_or(0);
-        let paired = (waves as usize).next_multiple_of(PAIR);
+        let paired = (waves as usize).next_multiple_of(Shape::PAIR);
         let units = (((longest * groups + 63) >> 6) + 1) >> 1;
         let merges = if peak > 1 { (rows as i32 + 7) >> 3 } else { 0 };
         assert!(
-            Layout::fits(waves, items, Waves::SIZE),
+            Shape::fits(waves, items, Waves::SIZE),
             "items exceed the envelope"
         );
         let wave = |cells: usize| paired * cells;
@@ -198,7 +150,7 @@ impl Packing {
         let last = (ids.len() as i32 - Quad::SIZE as i32) * size_of::<i32>() as i32;
         for physical in 0..paired * Column::SIZE {
             // Items take consecutive slices; the slices of column `ordinal` are those of `physical`
-            // with the two low bits swapped ([`ColumnSlices`]).
+            // with the two low bits swapped.
             let ordinal = (physical & !3) | ((physical & 1) << 1) | ((physical >> 1) & 1);
             let k = physical as i32;
             let item = (k * groups) >> Column::SIZE.ilog2();
@@ -221,8 +173,8 @@ impl Packing {
             limits[(at * Waves::SIZE + wave) * FLIT] = (keys[row] - skipped) * present;
             queries[ordinal] = query;
             outputs[ordinal] = (query - sink) * writes + sink;
-            partials[ordinal] = item * Self::partial_stride::<KvHeads, G, Head>();
-            scales[ordinal] = item * Self::scale_stride::<KvHeads, G>();
+            partials[ordinal] = item * Shape::partial_stride::<KvHeads, G, Head>();
+            scales[ordinal] = item * Shape::scale_stride::<KvHeads, G>();
             // A quad of the item's blocks a slot of four, clamped into the row's padded table.
             let origin = (column << QUAD_STRIDE.ilog2()) + (first << 2);
             let bound = ((((used + Block::SIZE as i32 - 1) >> BLOCK_SHIFT)
@@ -273,7 +225,7 @@ impl Packing {
                 jobs(&|row| segments[row][START]),
                 inputs,
             ],
-            // The words of each array of `Waves` waves, in [`Wide::bind`] order.
+            // The words of each array of `Waves` waves, in [`Wide`] order.
             words: {
                 let capacity = Waves::SIZE * Column::SIZE;
                 let decodes = Decodes::SIZE * FLIT;
@@ -299,8 +251,38 @@ impl Packing {
         }
     }
 
-    /// Each array in [`Wide::bind`] order: the leading words the launch uses, and all its words.
-    pub(in super::super) fn reads(&self) -> impl Iterator<Item = (&[i32], usize)> {
+    /// Each array in [`Wide`] order: the leading words the launch uses, and all its words.
+    pub(super) fn reads(&self) -> impl Iterator<Item = (&[i32], usize)> {
         (self.images.iter().zip(self.words)).map(|(image, words)| (&image[..], words))
+    }
+}
+
+impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M, Time: AxisName> Bind
+    for Wide<KvHeads, Head, Waves, Chips, Time>
+{
+    fn bind(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<Self, Error> {
+        Ok(Self {
+            waves: Bind::bind(views)?,
+            depth: Bind::bind(views)?,
+            units: Bind::bind(views)?,
+            merges: Bind::bind(views)?,
+            tables: Tables {
+                entries: Bind::bind(views)?,
+                lengths: Bind::bind(views)?,
+                queries: Bind::bind(views)?,
+                outputs: Bind::bind(views)?,
+                partials: Bind::bind(views)?,
+                scales: Bind::bind(views)?,
+            },
+            limits: Bind::bind(views)?,
+            keys: Bind::bind(views)?,
+            jobs: Jobs {
+                firsts: Bind::bind(views)?,
+                counts: Bind::bind(views)?,
+                rows: Bind::bind(views)?,
+                inputs: Bind::bind(views)?,
+            },
+            geometry: PhantomData,
+        })
     }
 }
