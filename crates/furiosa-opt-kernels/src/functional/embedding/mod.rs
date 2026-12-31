@@ -97,7 +97,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
         let (ids, weight) = self;
         let offsets =
             table::Pitch::<bf16, m![Hidden]>::each::<m![Rows], Rows, _>(&mut *device, ids);
-        tiles(device, &offsets, weight)
+        Table(weight).gather(device, &offsets)
     }
 }
 
@@ -204,7 +204,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
             let offset = unsafe { offset.alias::<Chips, m![Capacity % Block]>() };
             // SAFETY: packet groups reinterpret the same indices without changing their order.
             let offset = unsafe { offset.reshape::<Chips, Packets<Block>>() };
-            let embedded = tiles::<Vocabulary, _, _, Block, _>(&mut *device, &offset, weight);
+            let embedded = Table(weight).gather::<Block, _>(&mut *device, &offset);
             let mut rows: DmTensor<
                 bf16,
                 Chips,
@@ -239,7 +239,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
             let offset = unsafe { offset.alias::<Chips, m![Capacity % Rest]>() };
             // SAFETY: one packet group reinterprets the same indices in order.
             let offset = unsafe { offset.reshape::<Chips, Packets<Rest>>() };
-            let embedded = tiles::<Vocabulary, _, _, Rest, _>(&mut *device, &offset, weight);
+            let embedded = Table(weight).gather::<Rest, _>(&mut *device, &offset);
             let mut rows: DmTensor<
                 bf16,
                 Chips,
@@ -310,50 +310,59 @@ impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
     }
 }
 
-/// The rows at byte `offsets`, a gather a feature tile: each gather reads its tile's view of
-/// the table at the rows' own offsets.
-fn tiles<Vocabulary: AxisName, Hidden: AxisName, Chips: M + 'static, Rows: AxisName, O: M>(
-    device: &mut Device,
-    offsets: &HbmTensor<i32, Chips, O>,
-    weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
-) -> Vectors<Hidden, Rows, Chips> {
-    let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
-    let mut output = DmTensor::new();
-    for tile in 0..(Hidden::SIZE / FEATURES) {
-        let gathered = flat_map::<
-            DmTensor<
-                bf16,
-                Chips,
-                m![{ Layout<Rows>::Spatial } # 2],
-                m![{ Layout<Rows>::Lanes } # 8, Hidden % { FEATURES } / 16],
-                m![{ Layout<Rows>::Serial }, Hidden % 16],
-            >,
-            Keyed<
-                m![Vocabulary],
-                m![ Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }), Hidden % { FEATURES } ],
-            >,
-            _,
-        >(
-            device,
-            (
-                weight.view().tile::<m![Hidden / { FEATURES }], 1, m![
-                    Vocabulary, Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }),
-                    Hidden % { FEATURES }
-                ]>(tile),
-                offsets,
-            ),
-        );
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                gathered.view(),
-                output.view_mut().tile::<m![Hidden / { FEATURES }], 1, m![
-                    1 #{!} (Hidden / { FEATURES }), { Layout<Rows>::Serial }, Hidden % 16
-                ]>(tile),
-            ),
-        );
+/// A table's rows, their features in tiles.
+struct Table<'a, Vocabulary: AxisName, Hidden: AxisName, Chips: M>(
+    &'a HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
+);
+
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M + 'static>
+    Table<'_, Vocabulary, Hidden, Chips>
+{
+    /// The rows at byte `offsets`, a gather a feature tile: each gather reads its tile's view of
+    /// the table at the rows' own offsets.
+    #[inline(always)]
+    fn gather<Rows: AxisName, O: M>(
+        self,
+        device: &mut Device,
+        offsets: &HbmTensor<i32, Chips, O>,
+    ) -> Vectors<Hidden, Rows, Chips> {
+        let mut output = DmTensor::new();
+        for tile in 0..(Hidden::SIZE / FEATURES) {
+            let gathered = flat_map::<
+                DmTensor<
+                    bf16,
+                    Chips,
+                    m![{ Layout<Rows>::Spatial } # 2],
+                    m![{ Layout<Rows>::Lanes } # 8, Hidden % { FEATURES } / 16],
+                    m![{ Layout<Rows>::Serial }, Hidden % 16],
+                >,
+                Keyed<
+                    m![Vocabulary],
+                    m![ Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }), Hidden % { FEATURES } ],
+                >,
+                _,
+            >(
+                device,
+                (
+                    self.0.view().tile::<m![Hidden / { FEATURES }], 1, m![
+                        Vocabulary, Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }),
+                        Hidden % { FEATURES }
+                    ]>(tile),
+                    offsets,
+                ),
+            );
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    gathered.view(),
+                    output.view_mut().tile::<m![Hidden / { FEATURES }], 1, m![
+                        1 #{!} (Hidden / { FEATURES }), { Layout<Rows>::Serial }, Hidden % 16
+                    ]>(tile),
+                ),
+            );
+        }
+        output
     }
-    output
 }
 
 /// The rows of a table that indices name.

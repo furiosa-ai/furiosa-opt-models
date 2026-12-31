@@ -197,6 +197,26 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
         (keys, values)
     }
 
+    /// The table's entries of block `at` of width `P`.
+    #[inline(always)]
+    fn entries<P: Panel, W: AxisName>(
+        table: &Table<W>,
+        at: usize,
+    ) -> HbmTensor<i32, Chip, m![{ Keys<P> } / Block]> {
+        // Read in place, so no device copy makes the processor wait before it checks the entries.
+        // SAFETY: nothing writes the table.
+        unsafe {
+            table
+                .view().relabel::<Chip, m![{ PanelCount<P, W> }, { Keys<P> } / Block]>()
+                .tile::<
+                    PanelCount<P, W>,
+                    1,
+                    m![{ PanelCount<P, W> } = 1 # ({ PanelCount<P, W> }), { Keys<P> } / Block],
+                >(at)
+                .alias()
+        }
+    }
+
     /// Whole history block `at` of width `P`, every row of it committed history: read whole, so no
     /// length is staged for it.
     #[inline(always)]
@@ -210,7 +230,7 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
             context,
             Read {
                 pool,
-                indices: &block_entries::<P, W>(table, at),
+                indices: &Self::entries::<P, W>(table, at),
                 output: PhantomData,
             },
         )
@@ -229,7 +249,7 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
             Prefix {
                 read: Read {
                     pool,
-                    indices: &block_entries::<P, W>(table, at),
+                    indices: &Self::entries::<P, W>(table, at),
                     output: PhantomData,
                 },
                 lengths: length,
@@ -901,24 +921,5 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
         let mut output = HbmTensor::new();
         contramap::<_, { Transport::Tdma }, (), _>(context, (zeroed.view(), output.view_mut()));
         output
-    }
-}
-
-/// The table's entries of block `at` of width `P`.
-fn block_entries<P: Panel, W: AxisName>(
-    table: &Table<W>,
-    at: usize,
-) -> HbmTensor<i32, Chip, m![{ Keys<P> } / Block]> {
-    // Read in place, so no device copy makes the processor wait before it checks the entries.
-    // SAFETY: nothing writes the table.
-    unsafe {
-        table
-                .view().relabel::<Chip, m![{ PanelCount<P, W> }, { Keys<P> } / Block]>()
-                .tile::<
-                    PanelCount<P, W>,
-                    1,
-                    m![{ PanelCount<P, W> } = 1 # ({ PanelCount<P, W> }), { Keys<P> } / Block],
-                >(at)
-                .alias()
     }
 }

@@ -34,13 +34,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         // on each of its token slices.
         let history = |context: &mut Device, wave: usize| -> Self::PackedInDm<Kv, Chips> {
             let tables = &items.tables;
-            let indices = &row(&tables.entries, wave);
+            let indices = &Table(&tables.entries).row(wave);
             let read = Read {
                 pool,
                 indices,
                 output: PhantomData,
             };
-            let lengths = &row(&tables.lengths, wave);
+            let lengths = &Table(&tables.lengths).row(wave);
             let prefix = Prefix {
                 read,
                 lengths,
@@ -59,7 +59,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         let to_dm =
             |context: &mut Device,
              ((queries, limits), pair): (&mut Self::PackedLanes<Waves, Chips>, usize)| {
-                let rows = row_pair(&items.tables.queries, pair);
+                let rows = Table(&items.tables.queries).pair(pair);
                 flat_map::<DmTensor<_, _, _, _, _>, Keyed<m![QRows], m![KvHeads, Groups, Head]>, _>(context, (query, &rows, queries
                             .view_mut()
                             .tile::<
@@ -72,7 +72,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 contramap::<_, { Transport::Tdma }, (), _>(
                     context,
                     (
-                        row_pair(&items.limits, pair).view(),
+                        Table(&items.limits).pair(pair).view(),
                         limits
                             .view_mut()
                             .tile::<m![Waves % 4 / 2], 1, m![1 #{!} 2, Waves % 2, Pack, 1 # 8]>(
@@ -101,7 +101,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 m![Column, 1 # 4],
                 m![Waves % 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
             > = unsafe { rounded.view().reshape() };
-            let outputs = row_pair(&items.tables.outputs, pair);
+            let outputs = Table(&items.tables.outputs).pair(pair);
             flat_map::<HbmTensor<_, _, _>, Keyed<m![ORows], m![KvHeads, Groups, Head]>, _>(
                 context,
                 (attended, &outputs, leads),
@@ -133,7 +133,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                         1,
                         m![1 # 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
                     >(wave % 2);
-            let outputs = row(&items.tables.outputs, wave);
+            let outputs = Table(&items.tables.outputs).row(wave);
             flat_map::<HbmTensor<_, _, _>, Keyed<m![ORows], m![KvHeads, Groups, Head]>, _>(
                 context,
                 (attended, &outputs, lead),

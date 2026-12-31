@@ -152,8 +152,8 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowLayout<R, T, A, V> {
     // to physical source/destination allocations; a valid encoding is preserved exactly.
     fn bounded(source: [usize; 3], rows: [usize; 3], destination: [usize; 3], work: usize) -> Self {
         let work = work.min(R::SIZE);
-        let first = bounded_copy(source[0], rows[0], destination[0], T::SIZE, work, 0);
-        let second = bounded_copy(
+        let first = Self::clip(source[0], rows[0], destination[0], T::SIZE, work, 0);
+        let second = Self::clip(
             source[1],
             rows[1],
             destination[1],
@@ -161,7 +161,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowLayout<R, T, A, V> {
             work,
             first.1 + first.2,
         );
-        let third = bounded_copy(
+        let third = Self::clip(
             source[2],
             rows[2],
             destination[2],
@@ -253,9 +253,9 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
         }
         let at = self.source[SLOT];
         let count = self.rows[SLOT];
-        copy(device, packed, output, self.destination[SLOT], at, count);
-        clear(device, output, 0, at);
-        clear(device, output, at + count, O::SIZE - (at + count));
+        Self::copy(device, packed, output, self.destination[SLOT], at, count);
+        Self::clear(device, output, 0, at);
+        Self::clear(device, output, at + count, O::SIZE - (at + count));
     }
 }
 
@@ -272,7 +272,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
     #[inline(always)]
     fn execute(self, device: &mut Device) {
         let ((first, second, third), output, layout) = self;
-        copy(
+        RowLayout::<R, A, B, D>::copy(
             device,
             first,
             output,
@@ -280,7 +280,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
             layout.destination[0],
             layout.rows[0],
         );
-        copy(
+        RowLayout::<R, A, B, D>::copy(
             device,
             second,
             output,
@@ -288,7 +288,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
             layout.destination[1],
             layout.rows[1],
         );
-        copy(
+        RowLayout::<R, A, B, D>::copy(
             device,
             third,
             output,
@@ -297,10 +297,10 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
             layout.rows[2],
         );
         let [a, b, c, d] = layout.gaps();
-        clear(device, output, a.start(), a.rows());
-        clear(device, output, b.start(), b.rows());
-        clear(device, output, c.start(), c.rows());
-        clear(device, output, d.start(), d.rows());
+        RowLayout::<R, A, B, D>::clear(device, output, a.start(), a.rows());
+        RowLayout::<R, A, B, D>::clear(device, output, b.start(), b.rows());
+        RowLayout::<R, A, B, D>::clear(device, output, c.start(), c.rows());
+        RowLayout::<R, A, B, D>::clear(device, output, d.start(), d.rows());
     }
 }
 
@@ -322,119 +322,129 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
     }
 }
 
-fn bounded_copy(
-    source: usize,
-    rows: usize,
-    destination: usize,
-    capacity: usize,
-    work: usize,
-    previous: usize,
-) -> (usize, usize, usize) {
-    let source = source.min(capacity);
-    let destination = destination.min(work).max(previous);
-    let rows = rows.min(capacity - source).min(work - destination);
-    (source, destination, rows)
-}
-
-/// Fixed-size strips avoid dependent const arguments while retaining the span-copy layouts.
-/// Long copies issue long strips first; no strip reaches outside the checked interval.
-fn copy<S: AxisName, R: AxisName, W: AxisName, C: M>(
-    device: &mut Device,
-    source: &Rows<S, W, C>,
-    output: &mut Rows<R, W, C>,
-    from: usize,
-    at: usize,
-    count: usize,
-) {
-    if const { S::SIZE >= 8192 && R::SIZE >= 8192 } {
-        for index in 0..count / 8192 {
-            piece::<S, R, W, C, 8192>(
-                device,
-                source,
-                output,
-                from + index * 8192,
-                at + index * 8192,
-            );
-        }
+impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
+    /// The interval `(source, destination, rows)` within `capacity`, `work` and the rows before it.
+    #[inline(always)]
+    fn clip(
+        source: usize,
+        rows: usize,
+        destination: usize,
+        capacity: usize,
+        work: usize,
+        previous: usize,
+    ) -> (usize, usize, usize) {
+        let source = source.min(capacity);
+        let destination = destination.min(work).max(previous);
+        let rows = rows.min(capacity - source).min(work - destination);
+        (source, destination, rows)
     }
-    // Each smaller strip divides the preceding one. Derive offsets directly from count,
-    // rather than feeding an accumulated runtime cursor into every later address expression.
-    macro_rules! strips {
-        ($rows:literal, $preceding:literal) => {
-            if const { S::SIZE >= $rows && R::SIZE >= $rows } {
-                let first = count / $preceding * $preceding;
-                let pieces = count % $preceding / $rows;
-                for index in 0..pieces {
-                    piece::<S, R, W, C, $rows>(
-                        device,
-                        source,
-                        output,
-                        from + first + index * $rows,
-                        at + first + index * $rows,
-                    );
-                }
+
+    /// Copies `count` rows of `source` from row `from` to row `at` of `output`, long strips first, in
+    /// fixed-size strips that retain the span-copy layouts; none reaches outside the checked interval.
+    #[inline(always)]
+    fn copy<S: AxisName, O: AxisName, W: AxisName, C: M>(
+        device: &mut Device,
+        source: &Rows<S, W, C>,
+        output: &mut Rows<O, W, C>,
+        from: usize,
+        at: usize,
+        count: usize,
+    ) {
+        if const { S::SIZE >= 8192 && O::SIZE >= 8192 } {
+            for index in 0..count / 8192 {
+                Self::piece::<S, O, W, C, 8192>(
+                    device,
+                    source,
+                    output,
+                    from + index * 8192,
+                    at + index * 8192,
+                );
             }
-        };
-    }
-    strips!(1024, 8192);
-    strips!(256, 1024);
-    strips!(64, 256);
-    strips!(16, 64);
-    if const { S::SIZE > 0 && R::SIZE > 0 } {
-        let first = count / 16 * 16;
-        for index in 0..count % 16 {
-            piece::<S, R, W, C, 1>(
-                device,
-                source,
-                output,
-                from + first + index,
-                at + first + index,
-            );
+        }
+        // Each smaller strip divides the preceding one. Derive offsets directly from count,
+        // rather than feeding an accumulated runtime cursor into every later address expression.
+        macro_rules! strips {
+            ($rows:literal, $preceding:literal) => {
+                if const { S::SIZE >= $rows && O::SIZE >= $rows } {
+                    let first = count / $preceding * $preceding;
+                    let pieces = count % $preceding / $rows;
+                    for index in 0..pieces {
+                        Self::piece::<S, O, W, C, $rows>(
+                            device,
+                            source,
+                            output,
+                            from + first + index * $rows,
+                            at + first + index * $rows,
+                        );
+                    }
+                }
+            };
+        }
+        strips!(1024, 8192);
+        strips!(256, 1024);
+        strips!(64, 256);
+        strips!(16, 64);
+        if const { S::SIZE > 0 && O::SIZE > 0 } {
+            let first = count / 16 * 16;
+            for index in 0..count % 16 {
+                Self::piece::<S, O, W, C, 1>(
+                    device,
+                    source,
+                    output,
+                    from + first + index,
+                    at + first + index,
+                );
+            }
         }
     }
-}
 
-fn piece<S: AxisName, R: AxisName, W: AxisName, C: M, const N: usize>(
-    device: &mut Device,
-    source: &Rows<S, W, C>,
-    output: &mut Rows<R, W, C>,
-    from: usize,
-    at: usize,
-) {
-    type Strip<const N: usize> = Symbol<Run<N>>;
-    let source = source
-        .view()
-        .tile::<m![S], N, m![S = ({ Strip<N> }) # S, W]>(from);
-    let target = output
-        .view_mut()
-        .tile::<m![R], N, m![R = ({ Strip<N> }) #{!} R, W]>(at);
-    // SAFETY: both checked intervals contain N rows; only their row axes are renamed.
-    let source = unsafe { source.reshape::<C, m![{ Strip<N> } # S, W]>() };
-    // SAFETY: as above; the destination retains its original allocation stride.
-    let target = unsafe { target.reshape::<C, m![{ Strip<N> } #{!} R, W]>() };
-    contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
-}
+    /// Copies the strip of `N` rows from row `from` to row `at`.
+    #[inline(always)]
+    fn piece<S: AxisName, O: AxisName, W: AxisName, C: M, const N: usize>(
+        device: &mut Device,
+        source: &Rows<S, W, C>,
+        output: &mut Rows<O, W, C>,
+        from: usize,
+        at: usize,
+    ) {
+        type Strip<const N: usize> = Symbol<Run<N>>;
+        let source = source
+            .view()
+            .tile::<m![S], N, m![S = ({ Strip<N> }) # S, W]>(from);
+        let target = output
+            .view_mut()
+            .tile::<m![O], N, m![O = ({ Strip<N> }) #{!} O, W]>(at);
+        // SAFETY: both checked intervals contain N rows; only their row axes are renamed.
+        let source = unsafe { source.reshape::<C, m![{ Strip<N> } # S, W]>() };
+        // SAFETY: as above; the destination retains its original allocation stride.
+        let target = unsafe { target.reshape::<C, m![{ Strip<N> } #{!} O, W]>() };
+        contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
+    }
 
-/// Overwrite exactly these rows without reading any old destination value, reusing one zero
-/// strip for whole strips and individual rows at exact, non-strip capacities and endpoints.
-fn clear<R: AxisName, W: AxisName, C: M>(
-    device: &mut Device,
-    output: &mut Rows<R, W, C>,
-    first: usize,
-    count: usize,
-) {
-    if count > 0 {
-        type Row<W, C> = DmTensor<bf16, C, m![1 # 2], m![1 # 256], m![{ Symbol<Run<1>> }, W]>;
-        let zero =
-            contramap::<Row<W, C>, { Transport::Direct(Tu::Sub) }, (), _>(&mut *device, Fill::<0>);
-        for row in 0..count {
-            let target = output
-                .view_mut()
-                .tile::<m![R], 1, m![R = 1 #{!} R, W]>(first + row);
-            // Retain the single row and its allocation padding as a row axis.
-            // Flattening that padding into W would change the requested feature view.
-            let target = target.relabel::<C, m![{ Symbol<Run<1>> } #{!} R, W]>();
-            contramap::<_, { Transport::Tdma }, (), _>(device, (zero.view(), target));
+    /// Overwrite exactly these rows without reading any old destination value, reusing one zero
+    /// strip for whole strips and individual rows at exact, non-strip capacities and endpoints.
+    #[inline(always)]
+    fn clear<O: AxisName, W: AxisName, C: M>(
+        device: &mut Device,
+        output: &mut Rows<O, W, C>,
+        first: usize,
+        count: usize,
+    ) {
+        if count > 0 {
+            type Row<W, C> = DmTensor<bf16, C, m![1 # 2], m![1 # 256], m![{ Symbol<Run<1>> }, W]>;
+            let zero = contramap::<Row<W, C>, { Transport::Direct(Tu::Sub) }, (), _>(
+                &mut *device,
+                Fill::<0>,
+            );
+            for row in 0..count {
+                let target = output
+                    .view_mut()
+                    .tile::<m![O], 1, m![O = 1 #{!} O, W]>(first + row);
+                // Retain the single row and its allocation padding as a row axis.
+                // Flattening that padding into W would change the requested feature view.
+                let target = target.relabel::<C, m![{ Symbol<Run<1>> } #{!} O, W]>();
+                contramap::<_, { Transport::Tdma }, (), _>(device, (zero.view(), target));
+            }
         }
     }
 }

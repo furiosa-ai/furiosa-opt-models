@@ -100,8 +100,8 @@ impl<Lead: M + 'static, W: AxisName, const N: usize> Sum<Lead, W, N> {
             _,
         >(&mut *device, input.view());
         #[unroll]
-        for round in 0..const { rounds(N) } {
-            let (low, high) = exchange(device, sum, round);
+        for round in 0..Shard::<N>::ROUNDS {
+            let (low, high) = Shard::<N>::exchange(device, sum, round);
             let high = contramap::<
                 VrfTensor<
                     f32,
@@ -207,6 +207,102 @@ macro_rules! sums {
 
 sums!(f32 => |device, sum| sum, bf16 => |device, sum| Sum::round(device, sum));
 
+impl<const N: usize> Shard<N> {
+    /// Rounds of an all-reduce over the chips, a power of two.
+    const ROUNDS: usize = {
+        assert!(
+            N.is_power_of_two(),
+            "a pairwise all-reduce pairs the chips bit by bit"
+        );
+        N.ilog2() as usize
+    };
+
+    /// Each chip's partner in each round: round `r` pairs the chips whose indices differ in bit
+    /// `r`. The first [`Self::ROUNDS`] of the `N` rows are the rounds.
+    const fn partners() -> [[usize; N]; N] {
+        let mut partners = [[0; N]; N];
+        let (mut round, mut mask) = (0, 1);
+        while mask < N {
+            let mut chip = 0;
+            while chip < N {
+                partners[round][chip] = chip ^ mask;
+                chip += 1;
+            }
+            (round, mask) = (round + 1, mask * 2);
+        }
+        partners
+    }
+
+    /// Where each chip finds, in each round, the partial of the pair's chip whose round bit is
+    /// `high`: its own (0) or its partner's (1).
+    const fn selections(high: bool) -> [[usize; N]; N] {
+        let mut selections = [[0; N]; N];
+        let (mut round, mut mask) = (0, 1);
+        while mask < N {
+            let mut chip = 0;
+            while chip < N {
+                selections[round][chip] = if (chip & mask != 0) == high { 0 } else { 1 };
+                chip += 1;
+            }
+            (round, mask) = (round + 1, mask * 2);
+        }
+        selections
+    }
+
+    /// Both partials of each chip's pair in round `round`, the lower chip's first.
+    #[inline(always)]
+    fn exchange<Cluster: M, Slice: M, E: M>(
+        device: &mut Device,
+        input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+        round: usize,
+    ) -> (
+        DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+        DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+    ) {
+        let peer = contramap::<DmTensor<_, _, _, _, E>, { Transport::Tdma }, (), _>(
+            device,
+            (&input, const { Self::partners() }[round]),
+        );
+        let mut pair = DmTensor::<f32, ChipMap<N>, Cluster, Slice, m![Two, { E }]>::new();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                input.view(),
+                pair.view_mut()
+                    .tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }]>(0),
+            ),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                peer.view(),
+                pair.view_mut()
+                    .tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }]>(1),
+            ),
+        );
+        let low = contramap::<DmTensor<_, _, _, _, E>, { Transport::Tdma }, (), _>(
+            device,
+            pair.chip_slice::<m![Two], E>(const { Self::selections(false) }[round]),
+        );
+        let high = contramap::<DmTensor<_, _, _, _, E>, { Transport::Tdma }, (), _>(
+            device,
+            pair.chip_slice::<m![Two], E>(const { Self::selections(true) }[round]),
+        );
+        (low, high)
+    }
+
+    /// One butterfly exchange and canonical `low + high` FP32 sum in any vector-aligned layout.
+    #[inline(always)]
+    fn round<Cluster: M, Slice: M, E: M + 'static>(
+        device: &mut Device,
+        input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+        round: usize,
+    ) -> DmTensor<f32, ChipMap<N>, Cluster, Slice, E> {
+        let (low, high) = Self::exchange(device, input, round);
+        add(device, (low.view(), high.view()))
+    }
+}
+
 /// The sum over the chips in a fixed order of FP32 pairs, rounded once, on every chip.
 #[inline(always)]
 pub fn all_reduce<A: AllReduce>(device: &mut Device, args: A) -> A::Output {
@@ -217,98 +313,6 @@ pub fn all_reduce<A: AllReduce>(device: &mut Device, args: A) -> A::Output {
 #[inline(always)]
 pub fn all_gather<Out, A: AllGather<Out>>(device: &mut Device, args: A) -> Out {
     args.execute(device)
-}
-
-/// Each chip's partner in each round: round `r` pairs the chips whose indices differ in bit
-/// `r`. The first `rounds(N)` of the `N` rows are the rounds.
-const fn partners<const N: usize>() -> [[usize; N]; N] {
-    let mut partners = [[0; N]; N];
-    let (mut round, mut mask) = (0, 1);
-    while mask < N {
-        let mut chip = 0;
-        while chip < N {
-            partners[round][chip] = chip ^ mask;
-            chip += 1;
-        }
-        (round, mask) = (round + 1, mask * 2);
-    }
-    partners
-}
-
-/// Where each chip finds, in each round, the partial of the pair's chip whose round bit is
-/// `high`: its own (0) or its partner's (1).
-const fn selections<const N: usize>(high: bool) -> [[usize; N]; N] {
-    let mut selections = [[0; N]; N];
-    let (mut round, mut mask) = (0, 1);
-    while mask < N {
-        let mut chip = 0;
-        while chip < N {
-            selections[round][chip] = if (chip & mask != 0) == high { 0 } else { 1 };
-            chip += 1;
-        }
-        (round, mask) = (round + 1, mask * 2);
-    }
-    selections
-}
-
-/// Both partials of each chip's pair in round `round`, the lower chip's first.
-fn exchange<const N: usize, Cluster: M, Slice: M, E: M>(
-    device: &mut Device,
-    input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
-    round: usize,
-) -> (
-    DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
-    DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
-) {
-    let peer = contramap::<DmTensor<_, _, _, _, E>, { Transport::Tdma }, (), _>(
-        device,
-        (&input, const { partners::<N>() }[round]),
-    );
-    let mut pair = DmTensor::<f32, ChipMap<N>, Cluster, Slice, m![Two, { E }]>::new();
-    contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            input.view(),
-            pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }]>(0),
-        ),
-    );
-    contramap::<_, { Transport::Tdma }, (), _>(
-        device,
-        (
-            peer.view(),
-            pair.view_mut()
-                .tile::<m![Two], 1, m![Two = 1 #{!} 2, { E }]>(1),
-        ),
-    );
-    let low = contramap::<DmTensor<_, _, _, _, E>, { Transport::Tdma }, (), _>(
-        device,
-        pair.chip_slice::<m![Two], E>(const { selections::<N>(false) }[round]),
-    );
-    let high = contramap::<DmTensor<_, _, _, _, E>, { Transport::Tdma }, (), _>(
-        device,
-        pair.chip_slice::<m![Two], E>(const { selections::<N>(true) }[round]),
-    );
-    (low, high)
-}
-
-/// One butterfly exchange and canonical `low + high` FP32 sum in any vector-aligned layout.
-fn round<const N: usize, Cluster: M, Slice: M, E: M + 'static>(
-    device: &mut Device,
-    input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
-    round: usize,
-) -> DmTensor<f32, ChipMap<N>, Cluster, Slice, E> {
-    let (low, high) = exchange(device, input, round);
-    add(device, (low.view(), high.view()))
-}
-
-/// Rounds of an all-reduce over `chips` chips, a power of two.
-const fn rounds(chips: usize) -> usize {
-    assert!(
-        chips.is_power_of_two(),
-        "a pairwise all-reduce pairs the chips bit by bit"
-    );
-    chips.ilog2() as usize
 }
 
 #[cfg(test)]

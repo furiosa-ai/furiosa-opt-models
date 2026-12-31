@@ -51,8 +51,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
         };
         let history_into =
             |context: &mut Device, wave: usize, dst: &mut Self::SlotsInDm<Chips, D, T, J>| {
-                let indices = row(&items.entries, wave);
-                let lengths = row(&items.lengths, wave);
+                let indices = Table(&items.entries).row(wave);
+                let lengths = Table(&items.lengths).row(wave);
                 flat_map::<DmTensor<_, _, _, _, _>, (), _>(
                     context,
                     (
@@ -66,7 +66,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             };
         let gather_q =
             |context: &mut Device, grp: usize, dst: &mut Self::SlotsQueries<Chips, J>| {
-                let grp_queries = row(&items.queries, grp);
+                let grp_queries = Table(&items.queries).row(grp);
                 flat_map::<DmTensor<_, _, _, _, _>, Keyed<m![QRows], m![KvHeads, Groups, Head]>, _>(
                     context,
                     (query, &grp_queries, dst.view_mut()),
@@ -142,7 +142,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             if rest == 0 {
                 for grp in 0..shape.groups {
                     let base = grp * shape.waves;
-                    let grp_outputs = row(&items.outputs, grp);
+                    let grp_outputs = Table(&items.outputs).row(grp);
                     let has_next = (shape.groups - 1 - grp).min(1);
                     let is_last_grp = (1 - has_next) * guests;
                     let heads = broadcast_q(context, &staged);
@@ -181,7 +181,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             } else if rest % 2 == 1 {
                 for grp in 0..shape.groups {
                     let base = grp * shape.waves;
-                    let grp_outputs = row(&items.outputs, grp);
+                    let grp_outputs = Table(&items.outputs).row(grp);
                     let has_next = (shape.groups - 1 - grp).min(1);
                     let is_last_grp = (1 - has_next) * guests;
                     let heads = broadcast_q(context, &staged);
@@ -232,7 +232,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 for gpair in 0..shape.groups / 2 {
                     let grp = 2 * gpair;
                     let base = grp * shape.waves;
-                    let grp_outputs = row(&items.outputs, grp);
+                    let grp_outputs = Table(&items.outputs).row(grp);
                     let heads = broadcast_q(context, &staged);
                     let tables = ((&positions, &limits, &heads), shape.slices);
                     pairs(
@@ -257,7 +257,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
 
                     let grp = 2 * gpair + 1;
                     let base = grp * shape.waves;
-                    let grp_outputs = row(&items.outputs, grp);
+                    let grp_outputs = Table(&items.outputs).row(grp);
                     let has_next = (shape.groups - 1 - grp).min(1);
                     let is_last_grp = (1 - has_next) * guests;
                     let heads = broadcast_q(context, &staged);
@@ -290,7 +290,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 for _ in 0..shape.groups % 2 {
                     let grp = shape.groups - 1;
                     let base = grp * shape.waves;
-                    let grp_outputs = row(&items.outputs, grp);
+                    let grp_outputs = Table(&items.outputs).row(grp);
                     let heads = broadcast_q(context, &staged);
                     let tables = ((&positions, &limits, &heads), shape.slices);
                     pairs(

@@ -1,7 +1,7 @@
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-use crate::functional::attention::softmax::merge::merge;
+use crate::functional::attention::softmax::merge::LogSumExp;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Transposed;
 use crate::primitives::order::Packets;
@@ -133,20 +133,7 @@ pub(crate) trait Partition: Sized {
         (carry, running): (Partial<Self>, Local<Self>),
     ) -> Attended<Self> {
         // Each of a head's shard slices adds its part of the epsilon, so it is added once.
-        merge::<
-            Self::Key,
-            m![1],
-            m![{ Self::Rows }, { Self::Groups }],
-            Self::Head,
-            Self::Agreed,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(
+        LogSumExp::<Self::Key, m![1], m![{ Self::Rows }, { Self::Groups }], Self::Head, Self::Agreed>::merge(
             device,
             (carry.view(), running.view()),
             const { 1e-6f32 / Self::SHARDS as f32 },

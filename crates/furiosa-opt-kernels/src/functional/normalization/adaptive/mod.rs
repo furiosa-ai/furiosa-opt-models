@@ -66,9 +66,18 @@ impl<R: AxisName, Width: AxisName, const EPSILON: usize, X: M> RmsNorm
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, (shift, scale), weight, _) = self;
-        let weight =
-            contramap::<Feature<bf16, Width, X>, { Transport::Tdma }, (), _>(device, weight.view());
-        let weight = widened(&mut *device, &weight);
+        let widened =
+            |device: &mut Device, vector: &HbmTensor<bf16, X, m![Width]>| -> Operand<Width, X> {
+                let vector = contramap::<Feature<bf16, Width, X>, { Transport::Tdma }, (), _>(
+                    &mut *device,
+                    vector.view(),
+                );
+                contramap::<Operand<Width, X>, { Transport::Direct(Tu::Sub) }, (), _>(
+                    device,
+                    vector.view(),
+                )
+            };
+        let weight = widened(device, weight);
         let scale =
             contramap::<Feature<bf16, Width, X>, { Transport::Tdma }, (), _>(device, scale.view());
         type Features<W> = Packets<m![W % 128 / 8], m![W % 8]>;
@@ -77,9 +86,7 @@ impl<R: AxisName, Width: AxisName, const EPSILON: usize, X: M> RmsNorm
             Map::<Operand<Width, X>, Features<Width>>::on(|x| x.narrow().add(1.0_f32).widen()),
             scale.view(),
         );
-        let shift =
-            contramap::<Feature<bf16, Width, X>, { Transport::Tdma }, (), _>(device, shift.view());
-        let shift = widened(&mut *device, &shift);
+        let shift = widened(device, shift);
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
             let rows: Tile<bf16, Width, X> = {
@@ -139,12 +146,4 @@ impl<R: AxisName, Width: AxisName, const EPSILON: usize, X: M> RmsNorm
         }
         output
     }
-}
-
-/// A written per-feature vector, widened.
-fn widened<Width: AxisName, X: M>(
-    device: &mut Device,
-    in_dm: &Feature<bf16, Width, X>,
-) -> Operand<Width, X> {
-    contramap::<Operand<Width, X>, { Transport::Direct(Tu::Sub) }, (), _>(device, in_dm.view())
 }

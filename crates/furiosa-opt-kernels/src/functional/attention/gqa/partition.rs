@@ -1,4 +1,5 @@
 use super::shard::Partition;
+use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -58,16 +59,5 @@ impl<
     type Key = Key;
 
     const SHARDS: usize = SHARDS;
-    const DIVISOR: f32 = divisor(SCALE);
-}
-
-/// The divisor whose reciprocal is exactly the FP32 of bits `scale`.
-pub(super) const fn divisor(scale: usize) -> f32 {
-    let scale = f32::from_bits(scale as u32);
-    let divisor = 1.0 / scale;
-    assert!(
-        scale.is_finite() && scale > 0.0 && (1.0 / divisor).to_bits() == scale.to_bits(),
-        "the score scale must be a positive f32 whose reciprocal divisor inverts back to it"
-    );
-    divisor
+    const DIVISOR: f32 = F32::<SCALE>::DIVISOR;
 }

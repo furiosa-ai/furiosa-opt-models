@@ -17,7 +17,7 @@ use super::{
 use crate::functional::activation::swiglu;
 use crate::functional::attention::full::paged;
 use crate::functional::linear::nvfp4::tiled::Weights;
-use crate::functional::linear::restore;
+use crate::functional::linear::restore::Operands;
 use crate::functional::normalization::rms_norm;
 use crate::models::decoder::launch::{self, HiddenHbm, Launch, Norm, SCALE};
 use crate::models::decoder::{self, Capacity, Head, KvHeads, Reach, channel_scaled, dense};
@@ -1536,7 +1536,11 @@ fn restore<C: M, S: M, E: M + 'static, B: M>(
         OfValue,
         _,
     >(&mut *device, factor::<C, S>(factors, entry));
-    restore::restore(device, (weight.codes.view(), weight.scales.view()), &factor)
+    Operands {
+        codes: weight.codes.view(),
+        scales: weight.scales.view(),
+    }
+    .restore(device, &factor)
 }
 
 /// Queues weight tile `tile` of `weights`, whose slices `S` names as the contraction does.

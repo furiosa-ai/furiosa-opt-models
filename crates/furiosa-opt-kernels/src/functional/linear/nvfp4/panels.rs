@@ -16,7 +16,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::broadcast;
+use super::Everywhere;
 use crate::functional::linear::Linear;
 use crate::functional::linear::kernel::Contraction;
 use crate::functional::linear::owners::{self, Copies, Halves};
@@ -208,7 +208,7 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Weight<I,
                 .reshape::<Chip, Clusters<O>, Slices<I, O>, m![R, { Inputs<I> }]>()
         };
         // SAFETY: every slice holds the same broadcast value, so any partition names it.
-        let factor: Factor<I, O> = unsafe { broadcast(device, &self.extra.0).reshape() };
+        let factor: Factor<I, O> = unsafe { Everywhere(&self.extra.0).load(device).reshape() };
         let mut output = Projected::<I, O, R>::new();
         let mut next = landed;
         // A launch of eight rows has no wave of 32 to compile.
@@ -307,8 +307,8 @@ impl<T: AxisName, C: M, S: M, R: AxisName, E: M> Quantize<DmTensor<bf16, Chip, C
             VrfTensor<f32, Chip, C, S, m![1 # 8]>,
             VrfTensor<f32, Chip, C, S, m![1 # 8]>,
         ) = (
-            unsafe { broadcast(device, &scales.global).reshape() },
-            unsafe { broadcast(device, &scales.restore).reshape() },
+            unsafe { Everywhere(&scales.global).load(device).reshape() },
+            unsafe { Everywhere(&scales.restore).load(device).reshape() },
         );
         // SAFETY: a slice's inputs are its 16-input blocks in order.
         let rows = unsafe {

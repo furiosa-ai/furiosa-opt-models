@@ -10,7 +10,7 @@
 //! - A slice restores each weight tile once and contracts it with every live batch; the parts'
 //!   FP32 sums add before the output scale, once, as for one row.
 
-use super::broadcast;
+use super::Everywhere;
 use crate::Module;
 use crate::functional::linear::Linear;
 use crate::functional::linear::decode::Coded;
@@ -234,7 +234,7 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
         }
         // SAFETY: every slice holds the same broadcast value, so any partition names it.
         let scale: VrfTensor<f32, Chip, Clusters<O>, Reduced<I, O>, m![1 # 8]> =
-            unsafe { broadcast(device, &self.extra.0).reshape() };
+            unsafe { Everywhere(&self.extra.0).load(device).reshape() };
         reduce(
             &mut *device,
             Reduce::<
@@ -284,8 +284,8 @@ impl<I: AxisName, O: AxisName, R: AxisName> Quantize<Staged<I, O, R>>
             },
         ) = self;
         let (global, restore): (Scalar<I, O>, Scalar<I, O>) = (
-            broadcast(device, global).relabel(),
-            broadcast(device, restore).relabel(),
+            Everywhere(global).load(device).relabel(),
+            Everywhere(restore).load(device).relabel(),
         );
         let mut quantize = |device: &mut Device, batch: usize| {
             let (codes, scale) = Batched::<I, R>::codes(

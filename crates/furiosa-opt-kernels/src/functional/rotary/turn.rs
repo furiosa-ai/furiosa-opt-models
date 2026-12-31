@@ -38,10 +38,33 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
         };
         let mut out: DmTensor<bf16, Chips, C, S, m![T % 8, { H }, Turned, Head % 64]> =
             DmTensor::new();
+        let operand = |device: &mut Device,
+                       turns: &Turns<Chips, C, S, Symbol<F>, T, Head>,
+                       part: usize|
+         -> VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]> {
+            let turns = turns
+        .view()
+        .relabel::<Chips, C, S, m![F, T % 8, Turned, Head % 64]>()
+        .tile::<m![F], 1, m![F = 1 # F, T % 8, Turned, Head % 64]>(tile)
+        .tile::<m![T % 8 / 4], 1, m![F = 1 # F, T % 8 / 4 = 1 # 2, T % 4, Turned, Head % 64]>(part);
+            type Order<T, Head> = Packets<
+                m![T % 4, Turned, Head % 64 / 8],
+                m![Head % 8],
+                m![Head % 8],
+                m![T % 4, Turned, Head % 64 / 16],
+                m![Head % 16],
+            >;
+            contramap::<
+                VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]>,
+                { Transport::Direct(Tu::Sub) },
+                Order<T, Head>,
+                _,
+            >(device, turns)
+        };
         #[unroll]
         for part in 0..2 {
-            let low = operand(device, low, (tile, part));
-            let high = operand(device, high, (tile, part));
+            let low = operand(device, low, part);
+            let high = operand(device, high, part);
             let rows = x
                 .view()
                 .relabel::<Chips, C, S, m![T % 8, { H }, Half, Head % 64]>()
@@ -165,29 +188,4 @@ impl<Chips: M, C: M, S: M, R: AxisName, H: M, Head: AxisName> Rotate<Heads<Chips
         // SAFETY: inverse of the naming above.
         unsafe { out.reshape() }
     }
-}
-
-fn operand<Chips: M, C: M, S: M, F: AxisName, T: AxisName, Head: AxisName>(
-    device: &mut Device,
-    turns: &Turns<Chips, C, S, Symbol<F>, T, Head>,
-    (tile, part): (usize, usize),
-) -> VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]> {
-    let turns = turns
-        .view()
-        .relabel::<Chips, C, S, m![F, T % 8, Turned, Head % 64]>()
-        .tile::<m![F], 1, m![F = 1 # F, T % 8, Turned, Head % 64]>(tile)
-        .tile::<m![T % 8 / 4], 1, m![F = 1 # F, T % 8 / 4 = 1 # 2, T % 4, Turned, Head % 64]>(part);
-    type Order<T, Head> = Packets<
-        m![T % 4, Turned, Head % 64 / 8],
-        m![Head % 8],
-        m![Head % 8],
-        m![T % 4, Turned, Head % 64 / 16],
-        m![Head % 16],
-    >;
-    contramap::<
-        VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]>,
-        { Transport::Direct(Tu::Sub) },
-        Order<T, Head>,
-        _,
-    >(device, turns)
 }

@@ -28,6 +28,17 @@ impl<const BITS: usize> From<F32<BITS>> for f32 {
 }
 
 impl<const BITS: usize> F32<BITS> {
+    /// The divisor whose reciprocal is exactly this value.
+    pub(crate) const DIVISOR: f32 = {
+        let scale = f32::from_bits(BITS as u32);
+        let divisor = 1.0 / scale;
+        assert!(
+            scale.is_finite() && scale > 0.0 && (1.0 / divisor).to_bits() == scale.to_bits(),
+            "the score scale must be a positive f32 whose reciprocal divisor inverts back to it"
+        );
+        divisor
+    };
+
     /// The value in every element on every chip of `C`, for a leaf a load places, as no
     /// checkpoint stores it.
     pub fn host<C: M + 'static, S: M + 'static>() -> HostTensor<f32, m![{ C }, { S }]> {

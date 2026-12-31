@@ -1,6 +1,6 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
-use crate::functional::collective::{AllReduce, ChipMap, rounds};
+use crate::functional::collective::{AllReduce, ChipMap, Shard};
 use crate::functional::elementwise::{Add, cast};
 use crate::functional::linear::panels::Count;
 use crate::primitives::order::Packets;
@@ -75,8 +75,8 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Add
                 _,
             >(&mut *device, tile.view());
             #[unroll]
-            for round in 0..const { rounds(N) } {
-                sum = super::round::<N, _, _, _>(device, sum, round);
+            for round in 0..Shard::<N>::ROUNDS {
+                sum = Shard::<N>::round(device, sum, round);
             }
             let rounded: Packed<bf16, W, N> = cast(device, sum);
             let residual = contramap::<Packed<bf16, W, N>, { Transport::Tdma }, (), _>(

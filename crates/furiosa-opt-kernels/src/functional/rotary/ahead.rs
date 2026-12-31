@@ -1,8 +1,6 @@
 //! Prefetch rotary coefficient rows alongside the Q/K tiles that consume them.
 
-use super::{
-    CoefficientRows, Lines, OutputHalf, Rotate, Rotation, Row, TileCoefficients, apply, tiles,
-};
+use super::{CoefficientRows, Lines, OutputHalf, Rotate, Rotation, Row, TileCoefficients, tiles};
 use crate::primitives::order::Packets;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
@@ -82,8 +80,18 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Rotate<Live<(), R>>
              landing: &Landing<Width, Head, Chips>,
              outputs: &mut (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>)| {
                 let coefficients = (operand(device, &landing.1.0), operand(device, &landing.1.1));
-                apply(device, &landing.0.0, &coefficients, &mut outputs.0);
-                apply(device, &landing.0.1, &coefficients, &mut outputs.1);
+                Rotation::<Head, Chips, R>::apply(
+                    device,
+                    &landing.0.0,
+                    &coefficients,
+                    &mut outputs.0,
+                );
+                Rotation::<Head, Chips, R>::apply(
+                    device,
+                    &landing.0.1,
+                    &coefficients,
+                    &mut outputs.1,
+                );
             };
         let (rotated_query, rotated_key) = output;
         let mut store = |device: &mut Device,

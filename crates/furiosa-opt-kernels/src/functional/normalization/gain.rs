@@ -46,7 +46,11 @@ impl<Width: AxisName, Rows: AxisName, Chips: M> RmsNorm
             Map::<Features<Width, Chips>, (), { Tu::Sub }>::on(|x| x.add(1.0_f32)),
             offset.view(),
         );
-        normalize(device, input, epsilon, &gain)
+        Input {
+            rows: input,
+            epsilon,
+        }
+        .normalize(device, &gain)
     }
 }
 
@@ -59,7 +63,11 @@ impl<Width: AxisName, Rows: AxisName, Chips: M> RmsNorm
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (input, (), epsilon) = self;
-        normalize(device, input, epsilon, 1.0_f32)
+        Input {
+            rows: input,
+            epsilon,
+        }
+        .normalize(device, 1.0_f32)
     }
 }
 
@@ -137,62 +145,70 @@ where
     }
 }
 
-/// `input * gain / sqrt(mean(input²) + epsilon)` per row with FP32 statistics and one BF16
-/// rounding; epsilon joins the whole row's mean square once, as a device operand.
-fn normalize<Width: AxisName, Rows: AxisName, Chips: M, Gain>(
-    device: &mut Device,
-    input: &Spread<Width, Rows, Chips>,
-    epsilon: &HbmTensor<f32, Chips, m![1 # 8]>,
-    gain: Gain,
-) -> Spread<Width, Rows, Chips>
-where
-    Gain: IntoBranchedOperand<f32, Normalized<Width, Rows, Chips>>
-        + StashTransition<Fresh, f32, { Way4 }, Next = Fresh>
-        + Copy,
-{
-    let epsilon = contramap::<
-        DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, epsilon);
-    let epsilon =
-        contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            epsilon.view(),
+/// Rows and the epsilon that joins each one's mean square.
+struct Input<'a, Width: AxisName, Rows: AxisName, Chips: M> {
+    rows: &'a Spread<Width, Rows, Chips>,
+    epsilon: &'a Epsilon<Chips>,
+}
+
+impl<Width: AxisName, Rows: AxisName, Chips: M> Input<'_, Width, Rows, Chips> {
+    /// `rows * gain / sqrt(mean(rows²) + epsilon)` per row with FP32 statistics and one BF16
+    /// rounding; epsilon joins the whole row's mean square once, as a device operand.
+    #[inline(always)]
+    fn normalize<Gain>(self, device: &mut Device, gain: Gain) -> Spread<Width, Rows, Chips>
+    where
+        Gain: IntoBranchedOperand<f32, Normalized<Width, Rows, Chips>>
+            + StashTransition<Fresh, f32, { Way4 }, Next = Fresh>
+            + Copy,
+    {
+        let Self {
+            rows: input,
+            epsilon,
+        } = self;
+        let epsilon = contramap::<
+            DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, epsilon);
+        let epsilon =
+            contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                epsilon.view(),
+            );
+        let variance = reduce(
+            &mut *device,
+            Reduce::<
+                { ReduceOp::Sum },
+                DmTensor<f32, Chips, Cluster, Reduced, m![Rows, 1 # 8]>,
+                Along<Width, RowEights<Width, Rows>, m![Rows], m![1 # 8], Everywhere>,
+            >::on(
+                |x| x.narrow().square(),
+                |sum| sum.div(const { Width::SIZE as f32 }).pad(),
+            ),
+            input.view(),
         );
-    let variance = reduce(
-        &mut *device,
-        Reduce::<
-            { ReduceOp::Sum },
-            DmTensor<f32, Chips, Cluster, Reduced, m![Rows, 1 # 8]>,
-            Along<Width, RowEights<Width, Rows>, m![Rows], m![1 # 8], Everywhere>,
-        >::on(
-            |x| x.narrow().square(),
-            |sum| sum.div(const { Width::SIZE as f32 }).pad(),
-        ),
-        input.view(),
-    );
-    // Every slice holds the same row scalar; each row keeps its original address.
-    let variance: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]> =
+        // Every slice holds the same row scalar; each row keeps its original address.
+        let variance: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]> =
         // SAFETY: every slice the reduction joined holds the same row scalar.
         unsafe { variance.reshape() };
-    let inverse = map(
-        &mut *device,
-        Map::<
-            VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]>,
-            Packets<m![Rows], m![1 # 8]>,
-            { Tu::Sub },
-        >::on(|square| square.first().add(&epsilon).rsqrt().pad()),
-        variance.view(),
-    );
-    map(
-        device,
-        Map::<Spread<Width, Rows, Chips>, RowEights<Width, Rows>>::on(|x| {
-            x.narrow().mul(&inverse).mul1(gain).widen()
-        }),
-        input.view(),
-    )
+        let inverse = map(
+            &mut *device,
+            Map::<
+                VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]>,
+                Packets<m![Rows], m![1 # 8]>,
+                { Tu::Sub },
+            >::on(|square| square.first().add(&epsilon).rsqrt().pad()),
+            variance.view(),
+        );
+        map(
+            device,
+            Map::<Spread<Width, Rows, Chips>, RowEights<Width, Rows>>::on(|x| {
+                x.narrow().mul(&inverse).mul1(gain).widen()
+            }),
+            input.view(),
+        )
+    }
 }
 
 #[cfg(test)]

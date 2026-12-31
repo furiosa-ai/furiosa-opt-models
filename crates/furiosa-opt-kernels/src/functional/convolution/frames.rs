@@ -89,6 +89,32 @@ pub(crate) trait Window: AxisName + Sized {
     ) {
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), Self::interior(frames)));
     }
+
+    /// Row `row` of each stereo channel.
+    #[inline(always)]
+    fn edge<D: MaterializableScalar, C: AxisName, X: M>(
+        frames: &Frames<D, C, Self, X>,
+        row: usize,
+    ) -> HbmTensorView<'_, D, X, m![Stereo, 1 # ({ FrameRows<Self> }), C]> {
+        frames
+            .view()
+            .tile::<m![{ FrameRows<Self> }], 1, m![Stereo, 1 # ({ FrameRows<Self> }), C]>(row)
+    }
+
+    /// The `LEAD` rows of each stereo channel from row `start` on.
+    #[inline(always)]
+    fn padding<D: MaterializableScalar, C: AxisName, X: M>(
+        frames: &mut Frames<D, C, Self, X>,
+        start: usize,
+    ) -> HbmTensorViewMut<'_, D, X, m![Stereo, PadAxis #{!} ({ FrameRows<Self> }), C]> {
+        let rows = frames.view_mut().tile::<m![{ FrameRows<Self> }], LEAD, m![
+            Stereo,
+            { FrameRows<Self> } = { LEAD } #{!} ({ FrameRows<Self> }),
+            C
+        ]>(start);
+        // SAFETY: the window's live rows are the `LEAD` rows from `start`, under another axis name.
+        unsafe { rows.reshape() }
+    }
 }
 
 /// Transposed convolution stride factor from one span to another.
@@ -199,10 +225,10 @@ impl Pads for Zero {
             &mut *device,
             Fill::<0>,
         );
-        contramap::<_, { Transport::Tdma }, (), _>(device, (zeros.view(), padding(frames, 0)));
+        contramap::<_, { Transport::Tdma }, (), _>(device, (zeros.view(), S::padding(frames, 0)));
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
-            (zeros.view(), padding(frames, LEAD + samples)),
+            (zeros.view(), S::padding(frames, LEAD + samples)),
         );
     }
 }
@@ -222,21 +248,21 @@ impl Pads for Edge {
             { Transport::Tdma },
             (),
             _,
-        >(device, edge(frames, LEAD));
+        >(device, S::edge(frames, LEAD));
         let last = contramap::<
             DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, C]>,
             { Transport::Tdma },
             (),
             _,
-        >(device, edge(frames, LEAD + samples - 1));
+        >(device, S::edge(frames, LEAD + samples - 1));
         let mut head: PadRows<D, C, X> = DmTensor::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (first.view(), head.view_mut()));
         let mut tail: PadRows<D, C, X> = DmTensor::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (last.view(), tail.view_mut()));
-        contramap::<_, { Transport::Tdma }, (), _>(device, (head.view(), padding(frames, 0)));
+        contramap::<_, { Transport::Tdma }, (), _>(device, (head.view(), S::padding(frames, 0)));
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
-            (tail.view(), padding(frames, LEAD + samples)),
+            (tail.view(), S::padding(frames, LEAD + samples)),
         );
     }
 }
@@ -269,28 +295,4 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Window for Span<R
         // SAFETY: the window's live rows are the span after the leading padding.
         unsafe { window.reshape() }
     }
-}
-
-/// Row `row` of each stereo channel.
-fn edge<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
-    frames: &Frames<D, C, S, X>,
-    row: usize,
-) -> HbmTensorView<'_, D, X, m![Stereo, 1 # ({ FrameRows<S> }), C]> {
-    frames
-        .view()
-        .tile::<m![{ FrameRows<S> }], 1, m![Stereo, 1 # ({ FrameRows<S> }), C]>(row)
-}
-
-/// The `LEAD` rows of each stereo channel from row `start` on.
-fn padding<D: MaterializableScalar, C: AxisName, S: Window, X: M>(
-    frames: &mut Frames<D, C, S, X>,
-    start: usize,
-) -> HbmTensorViewMut<'_, D, X, m![Stereo, PadAxis #{!} ({ FrameRows<S> }), C]> {
-    let rows = frames.view_mut().tile::<m![{ FrameRows<S> }], LEAD, m![
-        Stereo,
-        { FrameRows<S> } = { LEAD } #{!} ({ FrameRows<S> }),
-        C
-    ]>(start);
-    // SAFETY: the window's live rows are the `LEAD` rows from `start`, under another axis name.
-    unsafe { rows.reshape() }
 }

@@ -60,7 +60,20 @@ pub struct Part<S>(PhantomData<S>);
 
 impl<S: M + 'static> AxisName for Part<S> {
     const NAME: Ident = Ident::new("Part");
-    const SIZE: usize = part(S::SIZE);
+    /// The smallest multiple of eight that spreads the elements over the slices, at most `PART`,
+    /// lowered by eights until it divides them.
+    const SIZE: usize = {
+        assert!(
+            S::SIZE > 0 && S::SIZE.is_multiple_of(8),
+            "pointwise tensors require complete eight-element vectors"
+        );
+        let minimum = S::SIZE.div_ceil(SLICES).next_multiple_of(8);
+        let mut part = if minimum < PART { minimum } else { PART };
+        while !S::SIZE.is_multiple_of(part) {
+            part -= 8;
+        }
+        part
+    };
 }
 
 /// One transfer window covering equal slices and dividing the flattened input.
@@ -71,12 +84,12 @@ impl<S: M + 'static> AxisName for Window<S> {
     const NAME: Ident = Ident::new("Window");
     /// As many parts as divide the elements, at most one a slice.
     const SIZE: usize = {
-        let parts = S::SIZE / part(S::SIZE);
+        let parts = S::SIZE / <Part<S> as AxisName>::SIZE;
         let mut lanes = if parts < SLICES { parts } else { SLICES };
         while !parts.is_multiple_of(lanes) {
             lanes -= 1;
         }
-        lanes * part(S::SIZE)
+        lanes * <Part<S> as AxisName>::SIZE
     };
 }
 
@@ -232,21 +245,6 @@ pub fn mul<A: Mul>(device: &mut Device, args: A) -> A::Output {
 #[inline(always)]
 pub fn cast<Out, A: Cast<Out>>(device: &mut Device, args: A) -> Out {
     args.execute(device)
-}
-
-/// Elements per slice for `elements` inputs: the smallest multiple of eight that spreads them
-/// over the slices, at most [`PART`], lowered by eights until it divides them.
-const fn part(elements: usize) -> usize {
-    assert!(
-        elements > 0 && elements.is_multiple_of(8),
-        "pointwise tensors require complete eight-element vectors"
-    );
-    let minimum = elements.div_ceil(SLICES).next_multiple_of(8);
-    let mut part = if minimum < PART { minimum } else { PART };
-    while !elements.is_multiple_of(part) {
-        part -= 8;
-    }
-    part
 }
 
 #[cfg(test)]

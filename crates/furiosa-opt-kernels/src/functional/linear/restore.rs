@@ -42,67 +42,75 @@ type Window<E> = Symbol<Span<E>>;
 /// The codes one pass restores.
 type Values<E> = m![{ Codes<E> } % ({ Window<E> })];
 
-/// Codes, then their block scales, of a slice of `C` clusters by `S` slices.
-type Operands<'c, 's, X, C, S, E, B> = (
-    DmTensorView<'c, f4e2m1, X, C, S, E>,
-    DmTensorView<'s, f8e4m3, X, C, S, B>,
-);
+/// Codes and their block scales, of a slice of `C` clusters by `S` slices.
+pub struct Operands<'c, 's, X: M, C: M, S: M, E: M, B: M> {
+    pub codes: DmTensorView<'c, f4e2m1, X, C, S, E>,
+    pub scales: DmTensorView<'s, f8e4m3, X, C, S, B>,
+}
 
-/// `code * block scale * factor` of E2M1 codes, the E4M3 scales of their 16-feature blocks and one
-/// tensor scale, in FP32 and rounded once. Each slice holds whole blocks, whose scales pass through
-/// a register.
-pub fn restore<X: M, C: M, S: M, E: M + 'static, B: M>(
-    device: &mut Device,
-    (codes, scales): Operands<'_, '_, X, C, S, E, B>,
-    factor: &VrfTensor<f32, X, C, S, m![1 # 8]>,
-) -> DmTensor<bf16, X, C, S, E> {
-    const {
-        assert!(
-            E::SIZE == B::SIZE * BLOCK,
-            "restore takes one scale for each 16 codes of a slice"
-        );
-    }
-    type Tile<E> = m![{ Codes<E> } / ({ Window<E> })];
-    type Scales<E> = m![{ Values<E> } / 16];
-    let codes = codes.relabel::<X, C, S, m![{ Tile<E> }, { Values<E> }]>();
-    let scales = scales.relabel::<X, C, S, m![{ Tile<E> }, { Scales<E> }]>();
-    let mut restored: DmTensor<bf16, X, C, S, m![{ Tile<E> }, { Values<E> }]> = DmTensor::new();
-    #[unroll]
-    for tile in 0..<Tile<E> as M>::SIZE {
-        let scales: VrfTensor<f32, X, C, S, Scales<E>> =
-            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device,
-                scales
-                    .clone()
-                    .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Scales<E> }]>(tile),
+impl<X: M, C: M, S: M, E: M + 'static, B: M> Operands<'_, '_, X, C, S, E, B> {
+    /// `code * block scale * factor` of E2M1 codes, the E4M3 scales of their 16-feature blocks and one
+    /// tensor scale, in FP32 and rounded once. Each slice holds whole blocks, whose scales pass through
+    /// a register.
+    #[inline(always)]
+    pub fn restore(
+        self,
+        device: &mut Device,
+        factor: &VrfTensor<f32, X, C, S, m![1 # 8]>,
+    ) -> DmTensor<bf16, X, C, S, E> {
+        let Self { codes, scales } = self;
+        const {
+            assert!(
+                E::SIZE == B::SIZE * BLOCK,
+                "restore takes one scale for each 16 codes of a slice"
             );
-        map(
-            &mut *device,
-            Map::<
-                DmTensor<bf16, _, _, _, m![1]>,
-                Looked<
-                    f8e4m3,
-                    Packets<
-                        m![{ Values<E> } / 8],
-                        m![{ Values<E> } % 8],
-                        m![{ Values<E> } % 8],
-                        m![{ Values<E> } / 32],
-                        m![{ Values<E> } % 32],
+        }
+        type Tile<E> = m![{ Codes<E> } / ({ Window<E> })];
+        type Scales<E> = m![{ Values<E> } / 16];
+        let codes = codes.relabel::<X, C, S, m![{ Tile<E> }, { Values<E> }]>();
+        let scales = scales.relabel::<X, C, S, m![{ Tile<E> }, { Scales<E> }]>();
+        let mut restored: DmTensor<bf16, X, C, S, m![{ Tile<E> }, { Values<E> }]> = DmTensor::new();
+        #[unroll]
+        for tile in 0..<Tile<E> as M>::SIZE {
+            let scales: VrfTensor<f32, X, C, S, Scales<E>> =
+                contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                    device,
+                    scales
+                        .clone()
+                        .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Scales<E> }]>(
+                            tile,
+                        ),
+                );
+            map(
+                &mut *device,
+                Map::<
+                    DmTensor<bf16, _, _, _, m![1]>,
+                    Looked<
+                        f8e4m3,
+                        Packets<
+                            m![{ Values<E> } / 8],
+                            m![{ Values<E> } % 8],
+                            m![{ Values<E> } % 8],
+                            m![{ Values<E> } / 32],
+                            m![{ Values<E> } % 32],
+                        >,
                     >,
-                >,
-            >::looked(|x| x.narrow().mul(&scales).mul1(factor).widen()),
-            (
-                codes
-                    .clone()
-                    .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Values<E> }]>(tile),
-                restored
-                    .view_mut()
-                    .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 #{!} ({ Tile<E> }), { Values<E> }]>(
-                        tile,
-                    ),
-            ),
-        );
+                >::looked(|x| x.narrow().mul(&scales).mul1(factor).widen()),
+                (
+                    codes
+                        .clone()
+                        .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Values<E> }]>(
+                            tile,
+                        ),
+                    restored
+                        .view_mut()
+                        .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 #{!} ({ Tile<E> }), { Values<E> }]>(
+                            tile,
+                        ),
+                ),
+            );
+        }
+        // SAFETY: inverse of the flattening above.
+        unsafe { restored.reshape() }
     }
-    // SAFETY: inverse of the flattening above.
-    unsafe { restored.reshape() }
 }

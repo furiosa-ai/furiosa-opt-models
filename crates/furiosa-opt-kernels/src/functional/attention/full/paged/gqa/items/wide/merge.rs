@@ -7,7 +7,7 @@
 //! - A row of one item has no inputs and writes the spare row: its wave wrote its row.
 
 use super::*;
-use crate::functional::attention::softmax::merge::merge;
+use crate::functional::attention::softmax::merge::LogSumExp;
 use crate::primitives::{
     Keyed, Lengths, Map, Transport, ZipWith, contramap, flat_map, map, zip_with,
 };
@@ -187,20 +187,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             Self::ItemCluster,
             m![Eight, 1 # 32],
             m![KvHeads % ({ Local<KvHeads> }), Groups, Head],
-        > = merge::<
+        > = LogSumExp::<
             Input,
             m![Input % 2],
             m![KvHeads % ({ Local<KvHeads> }), Groups],
             m![Head],
             m![Eight, 32],
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(context, (pieces.view(), terms.view()), 1e-6f32 / 32.0);
+        >::merge(context, (pieces.view(), terms.view()), 1e-6f32 / 32.0);
         // A tile's jobs write distinct rows, or the spare row with any bytes.
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Rows], m![KvHeads, Groups, Head]>, _>(
             context,

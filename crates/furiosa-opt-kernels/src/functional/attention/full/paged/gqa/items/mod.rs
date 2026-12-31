@@ -172,9 +172,7 @@ type Local<KvHeads> = Symbol<LocalHeads<KvHeads>>;
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     /// The cluster of each KV head, the first one only for a single head.
     type ItemCluster = m![KvHeads / ({ Local<KvHeads> }) # 2];
-}
 
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Groups, Head> {
     /// Attends each decode row of `items` over its history in `pool` into `attended`, a group tile `Q`
     /// a query row; `boundary` runs once the last history is in flight.
     pub(crate) fn items<
@@ -317,31 +315,36 @@ impl<
     }
 }
 
-/// Row `at` of a table nothing writes once derived.
-fn row<Index: AxisName, Cells: M, Chips: M>(
-    table: &HbmTensor<i32, Chips, m![Index, { Cells }]>,
-    at: usize,
-) -> HbmTensor<i32, Chips, Cells> {
-    // SAFETY: nothing writes the table once derived.
-    unsafe {
-        table
-            .view()
-            .tile::<m![Index], 1, m![Index = 1 # Index, { Cells }]>(at)
-            .alias()
-    }
-}
+/// A table nothing writes once derived.
+struct Table<'a, Index: AxisName, Cells: M, Chips: M>(
+    &'a HbmTensor<i32, Chips, m![Index, { Cells }]>,
+);
 
-/// Rows `2 pair` and `2 pair + 1` of a table nothing writes once derived.
-fn row_pair<Index: AxisName, Cells: M, Chips: M>(
-    table: &HbmTensor<i32, Chips, m![Index, { Cells }]>,
-    pair: usize,
-) -> HbmTensor<i32, Chips, m![Index % 2, { Cells }]> {
-    // SAFETY: nothing writes the table once derived.
-    unsafe {
-        table
-            .view()
-            .tile::<m![Index / 2], 1, m![Index / 2 = 1 # (Index / 2), Index % 2, { Cells }]>(pair)
-            .alias()
+impl<Index: AxisName, Cells: M, Chips: M> Table<'_, Index, Cells, Chips> {
+    /// Row `at`.
+    #[inline(always)]
+    fn row(&self, at: usize) -> HbmTensor<i32, Chips, Cells> {
+        // SAFETY: nothing writes the self once derived.
+        unsafe {
+            self.0
+                .view()
+                .tile::<m![Index], 1, m![Index = 1 # Index, { Cells }]>(at)
+                .alias()
+        }
+    }
+
+    /// Rows `2 pair` and `2 pair + 1`.
+    #[inline(always)]
+    fn pair(&self, pair: usize) -> HbmTensor<i32, Chips, m![Index % 2, { Cells }]> {
+        // SAFETY: nothing writes the self once derived.
+        unsafe {
+            self.0
+                .view()
+                .tile::<m![Index / 2], 1, m![Index / 2 = 1 # (Index / 2), Index % 2, { Cells }]>(
+                    pair,
+                )
+                .alias()
+        }
     }
 }
 

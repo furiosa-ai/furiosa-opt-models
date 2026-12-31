@@ -98,7 +98,7 @@ impl<
     type Key = Cache;
 
     const SHARDS: usize = Parts::<P, KvHeads>::SIZE;
-    const DIVISOR: f32 = super::partition::divisor(SCALE);
+    const DIVISOR: f32 = F32::<SCALE>::DIVISOR;
 }
 
 /// The queries of a pass, a copy for each shard.
