@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from collections import defaultdict
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import NotRequired, Required, TypedDict, cast
@@ -170,22 +171,24 @@ def _pypi_json(endpoint: str) -> dict:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            with sqlite3.connect(cache_path, timeout=30) as database:
-                database.execute(
-                    "CREATE TABLE IF NOT EXISTS pypi_json "
-                    "(endpoint TEXT PRIMARY KEY, response TEXT NOT NULL)"
-                )
-                row = database.execute(
-                    "SELECT response FROM pypi_json WHERE endpoint = ?", (endpoint,)
-                ).fetchone()
-                if row is not None:
-                    return json.loads(row[0])
+            with closing(sqlite3.connect(cache_path, timeout=30)) as database:
+                with database:
+                    database.execute(
+                        "CREATE TABLE IF NOT EXISTS pypi_json "
+                        "(endpoint TEXT PRIMARY KEY, response TEXT NOT NULL)"
+                    )
+                    row = database.execute(
+                        "SELECT response FROM pypi_json WHERE endpoint = ?", (endpoint,)
+                    ).fetchone()
+            if row is not None:
+                return json.loads(row[0])
             encoded = _download_pypi_json(endpoint)
-            with sqlite3.connect(cache_path, timeout=30) as database:
-                database.execute(
-                    "INSERT OR IGNORE INTO pypi_json(endpoint, response) VALUES (?, ?)",
-                    (endpoint, encoded),
-                )
+            with closing(sqlite3.connect(cache_path, timeout=30)) as database:
+                with database:
+                    database.execute(
+                        "INSERT OR IGNORE INTO pypi_json(endpoint, response) VALUES (?, ?)",
+                        (endpoint, encoded),
+                    )
             return json.loads(encoded)
     except (OSError, sqlite3.Error):
         # Cache availability must not replace the authoritative PyPI request.
