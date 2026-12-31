@@ -7,61 +7,16 @@ use super::Contract;
 use super::packets::Nest;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{Prefix, Transport};
-use crate::primitives::hardware::ve::{Interleaved, Lays, Order, Packets, Sink};
+use crate::primitives::hardware::ve::{Interleaved, Lays, Order, Sink};
 
 /// The streamed operand, the registers, and where the sums go: `()` for a tensor of their own.
 impl<
     'a,
     'b,
-    In,
+    In: MaterializableScalar,
     D,
     K,
     R,
-    Out,
-    X,
-    C,
-    S,
-    To,
-    Source,
-    Lane,
-    Register,
-    Elem,
-    O,
-    Step,
-    StepPacket,
-    Added,
-    AddedPacket,
-    Sum,
-    SumPacket,
-    Kept,
-    Wide,
-    Fetch,
-    F,
-    Depth,
-    P,
-    Rows,
->
-    Command<(
-        DmTensorView<'a, In, X, C, S, Source>,
-        &'b TrfTensor<D, X, C, S, Lane, Register>,
-        K,
-    )>
-    for Contract<
-        DmTensor<Out, X, C, To, Elem>,
-        { Transport::Direct(Tu::Main) },
-        Nest<
-            O,
-            Packets<Step, StepPacket>,
-            Packets<Added, AddedPacket>,
-            Packets<Sum, SumPacket, Kept, Wide, Fetch>,
-        >,
-        (F, LaneMode, Option<Prefix<Depth>>),
-    >
-where
-    In: MaterializableScalar,
-    D: Scalar + ContractionWeight<O::Element> + Cast<f32>,
-    O: Order<In, Element: ContractionCast<Output = f32> + Cast<f32>>,
-    K: Sink<Out, X, C, To, Elem, Output = R>,
     Out: CommitScalar,
     X: M,
     C: M,
@@ -71,19 +26,35 @@ where
     Lane: M,
     Register: M,
     Elem: M,
-    Step: M,
-    StepPacket: M,
-    Added: M,
-    AddedPacket: M,
-    Sum: M,
-    SumPacket: M,
-    Kept: Lays<Out, SumPacket>,
-    F: for<'l> Fn(
-        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sum, SumPacket>,
-    ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
+    O,
+    Steps: Order<f32>,
+    Added: Order<f32>,
+    Sums,
+    F,
     Depth: M,
-    P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
+    P,
     Rows: M,
+>
+    Command<(
+        DmTensorView<'a, In, X, C, S, Source>,
+        &'b TrfTensor<D, X, C, S, Lane, Register>,
+        K,
+    )>
+    for Contract<
+        DmTensor<Out, X, C, To, Elem>,
+        { Transport::Direct(Tu::Main) },
+        Nest<O, Steps, Added, Sums>,
+        (F, LaneMode, Option<Prefix<Depth>>),
+    >
+where
+    D: Scalar + ContractionWeight<O::Element> + Cast<f32>,
+    O: Order<In, Element: ContractionCast<Output = f32> + Cast<f32>>,
+    K: Sink<Out, X, C, To, Elem, Output = R>,
+    Sums: Order<f32, Kept: Lays<Out, <Sums as Order<f32>>::Packet>>,
+    F: for<'l> Fn(
+        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sums::Time, Sums::Packet>,
+    ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, Sums::Packet>,
+    P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
 {
     type Output = R;
 
@@ -105,34 +76,28 @@ where
 impl<
     'a,
     'b,
-    In,
+    In: MaterializableScalar,
     D,
     K,
     R,
-    Out,
-    X,
-    C,
-    S,
-    To,
-    Source,
-    Lane,
-    Register,
-    Elem,
+    Out: CommitScalar,
+    X: M,
+    C: M,
+    S: M,
+    To: M,
+    Source: M,
+    Lane: M,
+    Register: M,
+    Elem: M,
     O,
-    Step,
-    StepPacket,
-    Added,
-    AddedPacket,
-    Sum,
-    SumPacket,
-    Kept,
-    Wide,
-    Fetch,
+    Steps: Order<f32>,
+    Added: Order<f32>,
+    Sums,
     F,
-    Depth,
+    Depth: M,
     P,
-    Rows,
-    Axis,
+    Rows: M,
+    Axis: AxisName,
 >
     Command<(
         (
@@ -145,42 +110,18 @@ impl<
     for Contract<
         DmTensor<Out, X, C, To, Elem>,
         { Transport::Direct(Tu::Main) },
-        Nest<
-            Interleaved<Axis, O>,
-            Packets<Step, StepPacket>,
-            Packets<Added, AddedPacket>,
-            Packets<Sum, SumPacket, Kept, Wide, Fetch>,
-        >,
+        Nest<Interleaved<Axis, O>, Steps, Added, Sums>,
         (F, LaneMode, Option<Prefix<Depth>>),
     >
 where
-    In: MaterializableScalar,
     D: Scalar + ContractionWeight<O::Element> + Cast<f32>,
     O: Order<In, Element: ContractionCast<Output = f32> + Cast<f32>>,
     K: Sink<Out, X, C, To, Elem, Output = R>,
-    Out: CommitScalar,
-    X: M,
-    C: M,
-    S: M,
-    To: M,
-    Source: M,
-    Lane: M,
-    Register: M,
-    Elem: M,
-    Step: M,
-    StepPacket: M,
-    Added: M,
-    AddedPacket: M,
-    Sum: M,
-    SumPacket: M,
-    Kept: Lays<Out, SumPacket>,
+    Sums: Order<f32, Kept: Lays<Out, <Sums as Order<f32>>::Packet>>,
     F: for<'l> Fn(
-        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sum, SumPacket>,
-    ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
-    Depth: M,
+        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sums::Time, Sums::Packet>,
+    ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, Sums::Packet>,
     P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-    Rows: M,
-    Axis: AxisName,
 {
     type Output = R;
 
@@ -208,56 +149,10 @@ where
 impl<
     'a,
     'b,
-    In,
+    In: MaterializableScalar,
     D,
     K,
     R,
-    Out,
-    X,
-    C,
-    S,
-    To,
-    Source,
-    Lane,
-    Register,
-    Elem,
-    O,
-    Step,
-    StepPacket,
-    Added,
-    AddedPacket,
-    Sum,
-    SumPacket,
-    Kept,
-    Wide,
-    Fetch,
-    F,
-    Depth,
-    P,
-    Rows,
-    From,
->
-    Command<(
-        (DmTensorView<'a, In, X, C, From, Source>, SwitchConfig),
-        &'b TrfTensor<D, X, C, S, Lane, Register>,
-        K,
-    )>
-    for Contract<
-        DmTensor<Out, X, C, To, Elem>,
-        { Transport::Switch(Tu::Main) },
-        Nest<
-            O,
-            Packets<Step, StepPacket>,
-            Packets<Added, AddedPacket>,
-            Packets<Sum, SumPacket, Kept, Wide, Fetch>,
-        >,
-        (F, LaneMode, Option<Prefix<Depth>>),
-    >
-where
-    In: MaterializableScalar,
-    D: Scalar + ContractionWeight<O::Element> + Cast<f32>,
-    O: Order<In, Element: ContractionCast<Output = f32> + Cast<f32>>,
-    K: Sink<Out, X, C, To, Elem, Output = R>,
     Out: CommitScalar,
     X: M,
     C: M,
@@ -267,20 +162,36 @@ where
     Lane: M,
     Register: M,
     Elem: M,
-    Step: M,
-    StepPacket: M,
-    Added: M,
-    AddedPacket: M,
-    Sum: M,
-    SumPacket: M,
-    Kept: Lays<Out, SumPacket>,
-    F: for<'l> Fn(
-        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sum, SumPacket>,
-    ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
+    O,
+    Steps: Order<f32>,
+    Added: Order<f32>,
+    Sums,
+    F,
     Depth: M,
-    P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
+    P,
     Rows: M,
     From: M,
+>
+    Command<(
+        (DmTensorView<'a, In, X, C, From, Source>, SwitchConfig),
+        &'b TrfTensor<D, X, C, S, Lane, Register>,
+        K,
+    )>
+    for Contract<
+        DmTensor<Out, X, C, To, Elem>,
+        { Transport::Switch(Tu::Main) },
+        Nest<O, Steps, Added, Sums>,
+        (F, LaneMode, Option<Prefix<Depth>>),
+    >
+where
+    D: Scalar + ContractionWeight<O::Element> + Cast<f32>,
+    O: Order<In, Element: ContractionCast<Output = f32> + Cast<f32>>,
+    K: Sink<Out, X, C, To, Elem, Output = R>,
+    Sums: Order<f32, Kept: Lays<Out, <Sums as Order<f32>>::Packet>>,
+    F: for<'l> Fn(
+        ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sums::Time, Sums::Packet>,
+    ) -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, Sums::Packet>,
+    P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
 {
     type Output = R;
 

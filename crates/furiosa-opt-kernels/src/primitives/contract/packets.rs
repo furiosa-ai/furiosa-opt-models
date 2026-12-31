@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::{stage, *};
 
 use super::Contract;
 use crate::primitives::hardware::engine::{Prefix, Transport};
-use crate::primitives::hardware::ve::{self, Lays, Packets, Sink};
+use crate::primitives::hardware::ve::{self, Lays, Order, Packets, Sink};
 
 /// The packets of a [`Contract`], each an order of its packets in time and of one packet's values:
 ///
@@ -112,33 +112,8 @@ impl<Dst, const BY: Transport, Nest, F, All>
     }
 }
 
-impl<
-    Dst,
-    const BY: Transport,
-    Stream,
-    Step: M,
-    StepPacket: M,
-    Added: M,
-    AddedPacket: M,
-    Sum: M,
-    SumPacket: M,
-    Kept,
-    Wide,
-    Fetch,
-    F,
-    Depth: M,
->
-    Contract<
-        Dst,
-        BY,
-        Nest<
-            Stream,
-            Packets<Step, StepPacket>,
-            Packets<Added, AddedPacket>,
-            Packets<Sum, SumPacket, Kept, Wide, Fetch>,
-        >,
-        (F, LaneMode, Option<Prefix<Depth>>),
-    >
+impl<Dst, const BY: Transport, Stream, Steps, Added, Sums, F, Depth: M>
+    Contract<Dst, BY, Nest<Stream, Steps, Added, Sums>, (F, LaneMode, Option<Prefix<Depth>>)>
 {
     /// The products of `stream` and the registers `held`, added and laid in `sink`.
     pub(super) fn finish<
@@ -178,23 +153,25 @@ impl<
         Packet: M,
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
         Rows: M,
-        Kept: Lays<Out, SumPacket>,
+        Steps: Order<f32>,
+        Added: Order<f32>,
+        Sums: Order<f32, Kept: Lays<Out, <Sums as Order<f32>>::Packet>>,
         F: for<'l> Fn(
-            ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sum, SumPacket>,
+            ContractTensor<'l, { Tu::Main }, f32, X, C, S, Sums::Time, Sums::Packet>,
         )
-            -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, SumPacket>,
+            -> TuTensor<'l, { Tu::Main }, P, Out::Lane, X, C, To, Rows, Sums::Packet>,
         K: Sink<Out, X, C, To, Elem>,
     {
         let (f, lanes, steps) = self.0;
         let packets = stream
-            .contract_outer::<Step, StepPacket, _, _, _>(held)
-            .contract_packet::<AddedPacket>();
+            .contract_outer::<Steps::Time, Steps::Packet, _, _, _>(held)
+            .contract_packet::<Added::Packet>();
         let added = match steps {
-            Some(steps) => packets.contract_time_prefix::<Added, Depth>(steps.0),
-            None => packets.contract_time::<Added>(),
+            Some(steps) => packets.contract_time_prefix::<Added::Time, Depth>(steps.0),
+            None => packets.contract_time::<Added::Time>(),
         };
-        let ended = f(added.contract_lane::<Sum, SumPacket>(lanes));
-        Kept::lay::<_, _, _, _, _, _, Elem, _>(ended, sink)
+        let ended = f(added.contract_lane::<Sums::Time, Sums::Packet>(lanes));
+        Sums::Kept::lay::<_, _, _, _, _, _, Elem, _>(ended, sink)
     }
 }
 

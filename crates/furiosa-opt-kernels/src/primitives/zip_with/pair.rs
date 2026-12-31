@@ -8,194 +8,56 @@ use crate::primitives::Command;
 use crate::primitives::hardware::ve::{Function, Interleaved, Sink, Stages};
 
 /// Two tensors alone make one of their own, as they do with operands beside them.
-impl<
-    'a,
-    'b,
-    By,
-    const T: Tu,
-    R,
-    In,
-    Out,
-    X,
-    C,
-    S,
-    Source,
-    Elem,
-    Axis,
-    Outer,
-    Inner,
-    const WIDTH: usize,
-    F,
-    Opening,
->
-    Command<(
-        DmTensorView<'a, In, X, C, S, Source>,
-        DmTensorView<'b, In, X, C, S, Source>,
-    )>
+impl<By, const T: Tu, R, Dst, Axis, Outer, Inner, const WIDTH: usize, F, Opening, A, B>
+    Command<(A, B)>
     for ZipWith<
-        DmTensor<Out, X, C, S, Elem>,
+        Dst,
         Interleave<Outer, Inner, WIDTH, Axis, Interleaved<By>>,
         T,
         Function<F, (Axis, ()), Opening>,
     >
 where
-    Self: Command<
-            (
-                DmTensorView<'a, In, X, C, S, Source>,
-                DmTensorView<'b, In, X, C, S, Source>,
-                (),
-                (),
-            ),
-            Output = R,
-        >,
-    In: MaterializableScalar,
-    Out: Scalar,
-    X: M,
-    C: M,
-    S: M,
-    Source: M,
-    Elem: M,
+    Self: Command<(A, B, (), ()), Output = R>,
 {
     type Output = R;
 
-    fn execute(
-        self,
-        device: &mut Device,
-        (first, second): (
-            DmTensorView<'a, In, X, C, S, Source>,
-            DmTensorView<'b, In, X, C, S, Source>,
-        ),
-    ) -> R {
+    fn execute(self, device: &mut Device, (first, second): (A, B)) -> R {
         self.execute(device, (first, second, (), ()))
     }
 }
 
-impl<
-    'a,
-    'b,
-    By,
-    const T: Tu,
-    R,
-    In,
-    Out,
-    X,
-    C,
-    S,
-    Source,
-    Elem,
-    Axis,
-    Outer,
-    Inner,
-    const WIDTH: usize,
-    F,
-    Opening,
-    K,
->
-    Command<(
-        DmTensorView<'a, In, X, C, S, Source>,
-        DmTensorView<'b, In, X, C, S, Source>,
-        K,
-    )>
+impl<By, const T: Tu, R, Dst, Axis, Outer, Inner, const WIDTH: usize, F, Opening, A, B, K>
+    Command<(A, B, K)>
     for ZipWith<
-        DmTensor<Out, X, C, S, Elem>,
+        Dst,
         Interleave<Outer, Inner, WIDTH, Axis, Interleaved<By>>,
         T,
         Function<F, (Axis, ()), Opening>,
     >
 where
-    Self: Command<
-            (
-                DmTensorView<'a, In, X, C, S, Source>,
-                DmTensorView<'b, In, X, C, S, Source>,
-                (),
-                K,
-            ),
-            Output = R,
-        >,
-    In: MaterializableScalar,
-    Out: Scalar,
-    X: M,
-    C: M,
-    S: M,
-    Source: M,
-    Elem: M,
+    Self: Command<(A, B, (), K), Output = R>,
 {
     type Output = R;
 
-    fn execute(
-        self,
-        device: &mut Device,
-        (first, second, sink): (
-            DmTensorView<'a, In, X, C, S, Source>,
-            DmTensorView<'b, In, X, C, S, Source>,
-            K,
-        ),
-    ) -> R {
+    fn execute(self, device: &mut Device, (first, second, sink): (A, B, K)) -> R {
         self.execute(device, (first, second, (), sink))
     }
 }
 
-impl<
-    'a,
-    'b,
-    By,
-    const T: Tu,
-    R,
-    In,
-    Out,
-    X,
-    C,
-    S,
-    Source,
-    Elem,
-    Axis,
-    Outer,
-    Inner,
-    const WIDTH: usize,
-    F,
-    Opening,
-    Held,
->
-    Command<(
-        DmTensorView<'a, In, X, C, S, Source>,
-        DmTensorView<'b, In, X, C, S, Source>,
-        Held,
-    )>
+impl<By, const T: Tu, R, Dst, Axis, Outer, Inner, const WIDTH: usize, F, Opening, A, B, Held>
+    Command<(A, B, Held)>
     for ZipWith<
-        DmTensor<Out, X, C, S, Elem>,
+        Dst,
         Interleave<Outer, Inner, WIDTH, Axis, Interleaved<By>>,
         T,
         Function<F, (Axis, ((),)), Opening>,
     >
 where
-    Self: Command<
-            (
-                DmTensorView<'a, In, X, C, S, Source>,
-                DmTensorView<'b, In, X, C, S, Source>,
-                Held,
-                (),
-            ),
-            Output = R,
-        >,
-    In: MaterializableScalar,
-    Out: Scalar,
-    X: M,
-    C: M,
-    S: M,
-    Source: M,
-    Elem: M,
+    Self: Command<(A, B, Held, ()), Output = R>,
 {
     type Output = R;
 
-    fn execute(
-        self,
-        device: &mut Device,
-        (first, second, held): (
-            DmTensorView<'a, In, X, C, S, Source>,
-            DmTensorView<'b, In, X, C, S, Source>,
-            Held,
-        ),
-    ) -> R {
+    fn execute(self, device: &mut Device, (first, second, held): (A, B, Held)) -> R {
         self.execute(device, (first, second, held, ()))
     }
 }
@@ -209,15 +71,15 @@ impl<
     K,
     R,
     In,
-    Out,
-    X,
-    C,
-    S,
-    Source,
-    Elem,
-    Axis,
-    Outer,
-    Inner,
+    Out: CommitScalar,
+    X: M,
+    C: M,
+    S: M,
+    Source: M,
+    Elem: M,
+    Axis: AxisName,
+    Outer: M,
+    Inner: M,
     F,
     const WIDTH: usize,
 >
@@ -237,15 +99,6 @@ where
     Device: AsMut<TuContext<T>>,
     K: Sink<Out, X, C, S, Elem, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
-    Out: CommitScalar,
-    X: M,
-    C: M,
-    S: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Outer: M,
-    Inner: M,
     F: Stages<
             T,
             X,

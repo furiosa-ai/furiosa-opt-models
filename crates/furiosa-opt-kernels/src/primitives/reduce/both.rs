@@ -4,12 +4,12 @@
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::stage::VeOrder::InterFirst;
-use furiosa_opt_std::prelude::stage::{CanTransitionTo, IntraSliceReduce, Standalone, Tag};
+use furiosa_opt_std::prelude::stage::{CanTransitionTo, IntraSliceReduce, Tag};
 use furiosa_opt_std::prelude::*;
 
 use super::Reduce;
 use super::intra::Within;
-use super::slices::Slices;
+use super::slices::{Slices, Whole};
 use crate::primitives::Command;
 use crate::primitives::hardware::ve::{Eight, Four, Lays, Order, Packets, Sink, Stages};
 
@@ -46,7 +46,7 @@ impl<
     >
     where
         F: for<'l> Fn(
-            Eight<'l, T, Tag, X, C, S, Time, Lanes, f32, Fresh, Standalone, { InterFirst }>,
+            Whole<'l, T, Tag, X, C, S, Time, Lanes>,
         )
             -> Four<'l, T, First, X, C, S, Part, Few, f32, Stashed, { InterFirst }>,
         G: for<'l> Fn(
@@ -63,20 +63,7 @@ impl<
                 Stashed,
                 { InterFirst },
             >,
-        ) -> Eight<
-            'l,
-            T,
-            Last,
-            X,
-            C,
-            S,
-            Rows,
-            Packet,
-            f32,
-            Stashed,
-            Standalone,
-            { InterFirst },
-        >,
+        ) -> Whole<'l, T, Last, X, C, S, Rows, Packet, Stashed>,
         First: stage::Stage,
         Last: stage::Stage,
         Part: M,
@@ -122,7 +109,7 @@ impl<
 where
     Axis: AxisName,
     F: for<'l> Fn(
-        Eight<'l, T, Tag, X, C, To, Time, Lanes, f32, Fresh, Standalone, { InterFirst }>,
+        Whole<'l, T, Tag, X, C, To, Time, Lanes>,
     ) -> Four<'l, T, First, X, C, To, Part, Few, f32, Stashed, { InterFirst }>,
     G: for<'l> Fn(
         Four<
@@ -138,20 +125,7 @@ where
             Stashed,
             { InterFirst },
         >,
-    ) -> Eight<
-        'l,
-        T,
-        Last,
-        X,
-        C,
-        To,
-        Rows,
-        Packet,
-        f32,
-        Stashed,
-        Standalone,
-        { InterFirst },
-    >,
+    ) -> Whole<'l, T, Last, X, C, To, Rows, Packet, Stashed>,
     First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
     Last: stage::Stage,
     Part: M,

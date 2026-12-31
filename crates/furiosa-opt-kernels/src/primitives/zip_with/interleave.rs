@@ -2,12 +2,13 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::stage::Way::{Way4, Way8};
-use furiosa_opt_std::prelude::stage::{Commitable, Narrow, Tag, Zipped};
+use furiosa_opt_std::prelude::stage::{Commitable, Narrow, Zipped};
 use furiosa_opt_std::prelude::*;
 
 use super::ZipWith;
-use crate::primitives::hardware::ve::{Eight, Function, Interleaved, Packets, Quarter};
+use crate::primitives::hardware::ve::{
+    Eight, EightPair, Function, Interleaved, Packets, Quarter, QuarterPair,
+};
 
 /// How two streams share a pass: `Inner` packets of the one, then as many of the other, `Outer`
 /// times. Each change of stream costs the engine a wait, so longer runs are faster while a run of
@@ -82,18 +83,7 @@ impl<
     >
     where
         F: for<'l> Fn(
-            VectorTensorPair<
-                'l,
-                T,
-                f32,
-                Narrow,
-                X,
-                C,
-                S,
-                m![{ Rounds<Outer, Inner, Elem, WIDTH> }, { Elem } % 8 / 4],
-                m![{ Elem } % 8 % 4],
-                { Way4 },
-            >,
+            QuarterPair<'l, T, X, C, S, Rounds<Outer, Inner, Elem, WIDTH>, m![{ Elem } % 8]>,
         ) -> Quarter<
             'l,
             T,
@@ -122,18 +112,7 @@ impl<
     >
     where
         F: for<'l> Fn(
-            VectorTensorPair<
-                'l,
-                T,
-                f32,
-                Narrow,
-                X,
-                C,
-                S,
-                m![{ Rounds<Outer, Inner, Elem, WIDTH> }, { Elem } % 8 / 4],
-                m![{ Elem } % 8 % 4],
-                { Way4 },
-            >,
+            QuarterPair<'l, T, X, C, S, Rounds<Outer, Inner, Elem, WIDTH>, m![{ Elem } % 8]>,
             Held,
         ) -> Quarter<
             'l,
@@ -163,18 +142,7 @@ impl<
     >
     where
         F: for<'l> Fn(
-            VectorTensorPair<
-                'l,
-                T,
-                f32,
-                Tag,
-                X,
-                C,
-                S,
-                Rounds<Outer, Inner, Elem, WIDTH>,
-                m![{ Elem } % 8],
-                { Way8 },
-            >,
+            EightPair<'l, T, f32, X, C, S, Rounds<Outer, Inner, Elem, WIDTH>, m![{ Elem } % 8]>,
         ) -> Eight<
             'l,
             T,
@@ -206,18 +174,7 @@ impl<
     >
     where
         F: for<'l> Fn(
-            VectorTensorPair<
-                'l,
-                T,
-                i32,
-                Tag,
-                X,
-                C,
-                S,
-                Rounds<Outer, Inner, Elem, WIDTH>,
-                m![{ Elem } % 8],
-                { Way8 },
-            >,
+            EightPair<'l, T, i32, X, C, S, Rounds<Outer, Inner, Elem, WIDTH>, m![{ Elem } % 8]>,
         ) -> Eight<
             'l,
             T,

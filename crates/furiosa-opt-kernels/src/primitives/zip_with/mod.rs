@@ -7,7 +7,9 @@ use furiosa_opt_std::prelude::stage::{Narrow, Tag};
 use furiosa_opt_std::prelude::*;
 
 use super::Command;
-use super::hardware::ve::{Eight, Function, Lays, Order, Own, Packets, Quarter, Sink, Stages};
+use super::hardware::ve::{
+    Function, Lays, Order, Own, OwnEight, OwnQuarter, Packets, Sink, Stages,
+};
 pub use interleave::{Interleave, Term, Unzip};
 
 mod halves;
@@ -29,19 +31,9 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
     ) -> ZipWith<DmTensor<Out, X, C, S, Elem>, Own<Elem>, T, Function<F, ((),), PhantomData<Narrow>>>
     where
         F: for<'l> Fn(
-            Quarter<'l, T, Narrow, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
+            OwnQuarter<'l, T, Narrow, X, C, S, Elem>,
             Held,
-        ) -> Quarter<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            Stashed,
-        >,
+        ) -> OwnQuarter<'l, T, Stage, X, C, S, Elem, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
@@ -61,18 +53,7 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
         F: for<'l> Fn(
             VectorInitTensor<'l, T, f32, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
             Held,
-        ) -> Eight<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            f32,
-            Stashed,
-        >,
+        ) -> OwnEight<'l, T, Stage, X, C, S, Elem, f32, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
@@ -90,20 +71,9 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
     >
     where
         F: for<'l> Fn(
-            Eight<'l, T, Tag, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8], i32>,
+            OwnEight<'l, T, Tag, X, C, S, Elem, i32>,
             Held,
-        ) -> Eight<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            D,
-            Stashed,
-        >,
+        ) -> OwnEight<'l, T, Stage, X, C, S, Elem, D, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {

@@ -23,30 +23,6 @@ impl<
     const BY: ReduceOp,
     const T: Tu,
     Dst,
-    X,
-    C,
-    S,
-    Time,
-    Lanes,
-    As,
-    Axis,
-    O,
-    Mid,
-    Rows,
-    Packet,
-    Kept,
-    D,
-    Out,
-    F,
-    G,
-    First,
-    Last,
-    Part,
-    Few,
-    Stashed,
-> Stages<T, X, C, S, Time, Lanes, S, Rows, Packet, Out, ()>
-    for Reduce<BY, Dst, Within<Axis, O, Mid, Rows, Packet, Kept, false>, T, (TagMode<As>, F, G)>
-where
     X: M,
     C: M,
     S: M,
@@ -54,11 +30,23 @@ where
     Lanes: M,
     As: VeScalar,
     Axis: AxisName,
+    O,
     Mid: M,
     Rows: M,
     Packet: M,
+    Kept,
     D: VeScalar,
     Out: VeScalar,
+    F,
+    G,
+    First,
+    Last,
+    Part: M,
+    Few: M,
+    Stashed: StashState,
+> Stages<T, X, C, S, Time, Lanes, S, Rows, Packet, Out, ()>
+    for Reduce<BY, Dst, Within<Axis, O, Mid, Rows, Packet, Kept, false>, T, (TagMode<As>, F, G)>
+where
     F: for<'l> Fn(
         Eight<'l, T, Tag, X, C, S, Time, Lanes, As>,
     ) -> Four<'l, T, First, X, C, S, Part, Few, D, Stashed>,
@@ -67,9 +55,6 @@ where
     ) -> Eight<'l, T, Last, X, C, S, Rows, Packet, Out, Stashed>,
     First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
     Last: stage::Stage,
-    Part: M,
-    Few: M,
-    Stashed: StashState,
 {
     type As = As;
 
@@ -88,31 +73,6 @@ impl<
     const BY: ReduceOp,
     const T: Tu,
     Dst,
-    X,
-    C,
-    S,
-    To,
-    Time,
-    Lanes,
-    As,
-    Axis,
-    O,
-    Mid,
-    Rows,
-    Packet,
-    Kept,
-    D,
-    Out,
-    F,
-    G,
-    First,
-    Last,
-    Part,
-    Few,
-    Stashed,
-> Stages<T, X, C, S, Time, Lanes, To, Rows, Packet, Out, ()>
-    for Reduce<BY, Dst, Within<Axis, O, Mid, Rows, Packet, Kept, true>, T, (TagMode<As>, F, G)>
-where
     X: M,
     C: M,
     S: M,
@@ -121,11 +81,23 @@ where
     Lanes: M,
     As: VeScalar,
     Axis: AxisName,
+    O,
     Mid: M,
     Rows: M,
     Packet: M,
+    Kept,
     D: VeScalar,
     Out: VeScalar,
+    F,
+    G,
+    First,
+    Last,
+    Part: M,
+    Few: M,
+    Stashed: StashState,
+> Stages<T, X, C, S, Time, Lanes, To, Rows, Packet, Out, ()>
+    for Reduce<BY, Dst, Within<Axis, O, Mid, Rows, Packet, Kept, true>, T, (TagMode<As>, F, G)>
+where
     F: for<'l> Fn(
         Eight<'l, T, Tag, X, C, S, Time, Lanes, As>,
     ) -> Four<'l, T, First, X, C, S, Part, Few, D, Stashed>,
@@ -134,9 +106,6 @@ where
     ) -> Eight<'l, T, Last, X, C, S, Rows, Packet, Out, Stashed>,
     First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
     Last: IntraSliceStage + CanTransitionTo<InterSliceReduce>,
-    Part: M,
-    Few: M,
-    Stashed: StashState,
 {
     type As = As;
 
@@ -155,40 +124,29 @@ impl<
     const BY: ReduceOp,
     const T: Tu,
     Dst,
-    X,
-    C,
-    S,
-    Time,
-    Lanes,
-    Axis,
-    O,
-    Mid,
-    Rows,
-    Packet,
-    Kept,
-    D,
-    Out,
-    F,
-    G,
-    First,
-    Last,
-    Part,
-    Few,
-    Stashed,
-> Stages<T, X, C, S, Time, Lanes, S, Rows, Packet, Out, ()>
-    for Reduce<BY, Dst, Within<Axis, O, Mid, Rows, Packet, Kept, false>, T, ((), F, G)>
-where
     X: M,
     C: M,
     S: M,
     Time: M,
     Lanes: M,
     Axis: AxisName,
+    O,
     Mid: M,
     Rows: M,
     Packet: M,
+    Kept,
     D: VeScalar,
     Out: VeScalar,
+    F,
+    G,
+    First,
+    Last,
+    Part: M,
+    Few: M,
+    Stashed: StashState,
+> Stages<T, X, C, S, Time, Lanes, S, Rows, Packet, Out, ()>
+    for Reduce<BY, Dst, Within<Axis, O, Mid, Rows, Packet, Kept, false>, T, ((), F, G)>
+where
     F: for<'l> Fn(
         VectorInitTensor<'l, T, f32, X, C, S, Time, Lanes>,
     ) -> Four<'l, T, First, X, C, S, Part, Few, D, Stashed>,
@@ -197,9 +155,6 @@ where
     ) -> Eight<'l, T, Last, X, C, S, Rows, Packet, Out, Stashed>,
     First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
     Last: stage::Stage,
-    Part: M,
-    Few: M,
-    Stashed: StashState,
 {
     type As = f32;
 

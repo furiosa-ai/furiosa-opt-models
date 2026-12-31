@@ -16,7 +16,7 @@ use crate::primitives::Prefix;
 use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::order::{Looked, Packets, Turned};
 use crate::primitives::tag;
-use crate::primitives::{Contract, Map, Transport, ZipWith, contract, contramap, map, zip_with};
+use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
 use crate::tensor::{Buffer, cache::Block, dm, scalar::Readable};
 use std::{io, iter};
 
@@ -419,9 +419,9 @@ impl Records for bf16 {
         S,
         m![1, KvHeads % ({ Local<KvHeads> }), Head / 32, T, Head % 32],
     > {
-        zip_with(
+        map(
             context,
-            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, ()| {
+            Map::<DmTensor<bf16, _, _, _, _>>::eights(|x| {
                 x.compared([
                     Cmp::Less(f32::INFINITY),
                     Cmp::Greater(f32::NEG_INFINITY),
@@ -430,7 +430,7 @@ impl Records for bf16 {
                 ])
                 .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
             }),
-            (vals, ()),
+            vals,
         )
     }
 

@@ -254,12 +254,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             .first(Prefix::<m![T / 8]>::new(units)),
             (values.view(), &weights, ()),
         );
-        zip_with(
+        map(
             context,
-            ZipWith::<DmTensor<bf16, _, _, _, m![{ R }, Head]>>::eights(|x, ()| x.plain()),
+            Map::<DmTensor<bf16, _, _, _, m![{ R }, Head]>>::eights(|x| x.plain()),
             (
                 output.view(),
-                (),
                 view::tile::<m![Waves % 2], 1, m![1 #{!} 2, { R }, Head], _>(
                     rounded.view_mut(),
                     wave % 2,

@@ -403,9 +403,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             ]),
             distance.view(),
         );
-        let values: Self::SlotsDecoded<Chips, T, J> = zip_with(
+        let values: Self::SlotsDecoded<Chips, T, J> = map(
             context,
-            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, ()| {
+            Map::<DmTensor<bf16, _, _, _, _>>::eights(|x| {
                 x.compared([
                     Cmp::Less(f32::INFINITY),
                     Cmp::Greater(f32::NEG_INFINITY),
@@ -414,12 +414,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 ])
                 .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
             }),
-            (
-                view::tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head], _>(
-                    in_dm.view(),
-                    1,
-                ),
-                (),
+            view::tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head], _>(
+                in_dm.view(),
+                1,
             ),
         );
         let local: Self::SlotsLocal<Chips, J> = reduce(

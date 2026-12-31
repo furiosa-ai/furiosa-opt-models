@@ -10,9 +10,11 @@ pub use fetch::{Interleaved, Packets};
 pub(crate) use fetch::{Looked, Own, ReadAs, Routed};
 pub use layout::{Dense, Turned};
 pub(crate) use layout::{Lays, Narrowed, Sink};
-pub(in crate::primitives) use stages::{Function, Quarter, Stages};
-pub(in crate::primitives) use stream::Four;
+pub(in crate::primitives) use stages::{
+    EightPair, Function, OwnQuarter, Quarter, QuarterPair, Stages,
+};
 pub(crate) use stream::{Argument, Eight, Lanes, Stream, cos_first};
+pub(in crate::primitives) use stream::{Four, OwnEight};
 
 mod fetch;
 mod layout;

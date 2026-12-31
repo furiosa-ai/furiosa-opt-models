@@ -119,6 +119,28 @@ pub(crate) type Quarter<
     Context,
 >;
 
+/// [`Quarter`] of the elements `Elem` in their own order.
+pub(crate) type OwnQuarter<'l, const T: Tu, Stage, X, C, S, Elem, Stashed = Fresh> =
+    Quarter<'l, T, Stage, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8], Stashed>;
+
+/// Two streams of `As` in packets of eight.
+pub(crate) type EightPair<'l, const T: Tu, As, X, C, S, Rows, Packet> =
+    VectorTensorPair<'l, T, As, Tag, X, C, S, Rows, Packet, { Way8 }>;
+
+/// Two streams, each in packets of eight in halves, one after the other.
+pub(crate) type QuarterPair<'l, const T: Tu, X, C, S, Rows, Packet> = VectorTensorPair<
+    'l,
+    T,
+    f32,
+    Narrow,
+    X,
+    C,
+    S,
+    m![{ Rows }, { Packet } / 4],
+    m![{ Packet } % 4],
+    { Way4 },
+>;
+
 impl<const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, F, Stage, Stashed>
     Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, ()>
     for Function<F, (), PhantomData<Narrow>>
@@ -180,18 +202,7 @@ where
     Rows: M,
     Axis: AxisName,
     F: for<'l> Fn(
-        VectorTensorPair<
-            'l,
-            T,
-            f32,
-            Narrow,
-            X,
-            C,
-            S,
-            m![{ Rows }, { Packet } / 4],
-            m![{ Packet } % 4],
-            { Way4 },
-        >,
+        QuarterPair<'l, T, X, C, S, Rows, Packet>,
     ) -> Quarter<'l, T, Stage, X, C, S, Rows, Packet, Fresh, Zipped>,
     Stage: stage::Stage + CanTransitionTo<Widen>,
 {
@@ -221,18 +232,7 @@ where
     Rows: M,
     Axis: AxisName,
     F: for<'l> Fn(
-        VectorTensorPair<
-            'l,
-            T,
-            f32,
-            Narrow,
-            X,
-            C,
-            S,
-            m![{ Rows }, { Packet } / 4],
-            m![{ Packet } % 4],
-            { Way4 },
-        >,
+        QuarterPair<'l, T, X, C, S, Rows, Packet>,
         Held,
     ) -> Quarter<'l, T, Stage, X, C, S, Rows, Packet, Fresh, Zipped>,
     Stage: stage::Stage + CanTransitionTo<Widen>,
@@ -265,7 +265,7 @@ where
     D: VeScalar,
     As: VeScalar,
     F: for<'l> Fn(
-        VectorTensorPair<'l, T, As, Tag, X, C, S, Rows, Packet, { Way8 }>,
+        EightPair<'l, T, As, X, C, S, Rows, Packet>,
     ) -> Eight<'l, T, Stage, X, C, S, Rows, Packet, D, Stashed, Context>,
     Stage: stage::Stage,
     Stashed: StashState,
@@ -345,5 +345,25 @@ where
         held: Held,
     ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
         (self.f)(stream, held).vector_final()
+    }
+}
+
+impl<const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, F, Stage, Stashed>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, ()> for Function<F, (), ()>
+where
+    F: for<'l> Fn(
+        VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
+    ) -> Eight<'l, T, Stage, X, C, S, Time, Packet, f32, Stashed>,
+    Stage: stage::Stage,
+    Stashed: StashState,
+{
+    type As = f32;
+
+    fn apply<'l>(
+        self,
+        stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
+        (): (),
+    ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
+        (self.f)(stream).vector_final()
     }
 }

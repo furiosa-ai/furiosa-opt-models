@@ -4,7 +4,9 @@ use furiosa_opt_std::prelude::stage::{Narrow, Tag};
 use furiosa_opt_std::prelude::*;
 
 use super::Command;
-use super::hardware::ve::{Eight, Function, Lays, Order, Own, Packets, Quarter, Sink, Stages};
+use super::hardware::ve::{
+    Eight, Function, Lays, Order, Own, OwnEight, OwnQuarter, Packets, Quarter, Sink, Stages,
+};
 
 mod convert;
 mod register;
@@ -29,22 +31,31 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
     ) -> Map<DmTensor<Out, X, C, S, Elem>, Own<Elem>, T, Function<F, (), PhantomData<Narrow>>>
     where
         F: for<'l> Fn(
-            Quarter<'l, T, Narrow, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
-        ) -> Quarter<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            Stashed,
-        >,
+            OwnQuarter<'l, T, Narrow, X, C, S, Elem>,
+        ) -> OwnQuarter<'l, T, Stage, X, C, S, Elem, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
         Map(Function::new(PhantomData, f), PhantomData)
+    }
+
+    /// As [`on`](Self::on), over packets of eight, which the stage function tags first.
+    pub const fn eights<F, Stage, Stashed>(
+        f: F,
+    ) -> Map<
+        DmTensor<Out, X, C, S, Elem>,
+        Packets<m![{ Elem } / 8], m![{ Elem } % 8]>,
+        T,
+        Function<F, (), ()>,
+    >
+    where
+        F: for<'l> Fn(
+            VectorInitTensor<'l, T, f32, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
+        ) -> OwnEight<'l, T, Stage, X, C, S, Elem, f32, Stashed>,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Map(Function::new((), f), PhantomData)
     }
 
     /// `f` of an I32 source.
@@ -58,19 +69,8 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
     >
     where
         F: for<'l> Fn(
-            Eight<'l, T, Tag, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8], i32>,
-        ) -> Eight<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            D,
-            Stashed,
-        >,
+            OwnEight<'l, T, Tag, X, C, S, Elem, i32>,
+        ) -> OwnEight<'l, T, Stage, X, C, S, Elem, D, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
@@ -90,19 +90,8 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
     >
     where
         F: for<'l> Fn(
-            Eight<'l, T, Tag, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8], i32>,
-        ) -> Eight<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            D,
-            Stashed,
-        >,
+            OwnEight<'l, T, Tag, X, C, S, Elem, i32>,
+        ) -> OwnEight<'l, T, Stage, X, C, S, Elem, D, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
@@ -125,18 +114,8 @@ impl<const T: Tu, X: M, C: M, S: M, Elem: M> Map<VrfTensor<f32, X, C, S, Elem>, 
     ) -> Map<VrfTensor<f32, X, C, S, Elem>, Own<Elem>, T, Function<F, (), PhantomData<Narrow>>>
     where
         F: for<'l> Fn(
-            Quarter<'l, T, Narrow, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
-        ) -> Quarter<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            Stashed,
-        >,
+            OwnQuarter<'l, T, Narrow, X, C, S, Elem>,
+        ) -> OwnQuarter<'l, T, Stage, X, C, S, Elem, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
@@ -151,19 +130,8 @@ impl<const T: Tu, Dst, Elem: M> Map<Dst, Own<Elem>, T> {
     ) -> Map<Dst, Own<Elem>, T, Function<F, (), TagMode<f32>>>
     where
         F: for<'l> Fn(
-            Eight<'l, T, Tag, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8], f32>,
-        ) -> Eight<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            m![{ Elem } / 8],
-            m![{ Elem } % 8],
-            D,
-            Stashed,
-        >,
+            OwnEight<'l, T, Tag, X, C, S, Elem, f32>,
+        ) -> OwnEight<'l, T, Stage, X, C, S, Elem, D, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {

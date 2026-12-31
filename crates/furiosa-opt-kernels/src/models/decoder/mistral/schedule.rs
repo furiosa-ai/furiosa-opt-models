@@ -1692,20 +1692,18 @@ mod resident {
                 Columns<f8e4m3, m![KvHeads % 2], m![Head], m![Keys % 64]>,
                 _,
             >(device, tokens(landed, 1));
-            zip_with(
+            map(
                 device,
-                ZipWith::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Keys % 64, Head]>>::eights(
-                    |x, ()| {
-                        x.compared([
-                            Cmp::Less(f32::INFINITY),
-                            Cmp::Greater(f32::NEG_INFINITY),
-                            Cmp::False,
-                            Cmp::False,
-                        ])
-                        .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
-                    },
-                ),
-                (tokens(landed, 0), (), self.keys.view_mut()),
+                Map::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Keys % 64, Head]>>::eights(|x| {
+                    x.compared([
+                        Cmp::Less(f32::INFINITY),
+                        Cmp::Greater(f32::NEG_INFINITY),
+                        Cmp::False,
+                        Cmp::False,
+                    ])
+                    .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
+                }),
+                (tokens(landed, 0), self.keys.view_mut()),
             );
             // SAFETY: a head's channels precede the ones.
             let channels = unsafe {
@@ -1715,20 +1713,18 @@ mod resident {
                     Keys % 64
                 ]>()
             };
-            zip_with(
+            map(
                 device,
-                ZipWith::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Head, Keys % 64]>>::eights(
-                    |x, ()| {
-                        x.compared([
-                            Cmp::Less(f32::INFINITY),
-                            Cmp::Greater(f32::NEG_INFINITY),
-                            Cmp::False,
-                            Cmp::False,
-                        ])
-                        .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
-                    },
-                ),
-                (turned.view(), (), channels),
+                Map::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Head, Keys % 64]>>::eights(|x| {
+                    x.compared([
+                        Cmp::Less(f32::INFINITY),
+                        Cmp::Greater(f32::NEG_INFINITY),
+                        Cmp::False,
+                        Cmp::False,
+                    ])
+                    .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
+                }),
+                (turned.view(), channels),
             );
         }
 
@@ -2159,10 +2155,10 @@ mod resident {
         moved: &mut DmTensor<i32, Chips, Cluster, Slices, E>,
     ) {
         if odd {
-            zip_with(
+            map(
                 device,
-                ZipWith::<DmTensor<i32, _, _, _, E>>::words(|x, ()| x.add(1)),
-                (positions.view(), (), moved.view_mut()),
+                Map::<DmTensor<i32, _, _, _, E>>::words(|x| x.add(1)),
+                (positions.view(), moved.view_mut()),
             );
         } else {
             contramap::<DmTensor<_, _, _, _, E>, { Transport::Direct(Tu::Main) }, (), _>(

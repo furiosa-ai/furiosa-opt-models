@@ -475,14 +475,13 @@ impl<KvHeads: AxisName, Groups: AxisName> Queried<KvHeads, Groups> {
         t: usize,
         p: usize,
     ) {
-        zip_with(
+        map(
             device,
-            ZipWith::<DmTensor<f32, _, _, _, m![Row % 8, Cache]>>::eights(|x, ()| {
+            Map::<DmTensor<f32, _, _, _, m![Row % 8, Cache]>>::eights(|x| {
                 x.plain().min(f32::NEG_INFINITY)
             }),
             (
                 diag_dm.view(),
-                (),
                 view::tile::<
                     m![Panels4],
                     1,
@@ -1090,10 +1089,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             _,
         >(device, (stat_half(&lse0, 0), stat_mut(&mut running, 0)));
 
-        let denom: Stat<TileGroup, KvHeads, Groups> = zip_with(
+        let denom: Stat<TileGroup, KvHeads, Groups> = map(
             device,
-            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, ()| x.plain().plus(1.0f32)),
-            (dl1.view(), ()),
+            Map::<DmTensor<f32, _, _, _, _>>::eights(|x| x.plain().plus(1.0f32)),
+            dl1.view(),
         );
         drop(dl1);
         let lse0_h1_vrf: StatVrf<TileGroup, KvHeads, Groups> =

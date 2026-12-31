@@ -87,19 +87,9 @@ impl<const T: Tu, In: MaterializableScalar, Dst, Time: M, Packet: M, Kept, Fetch
     type Element = In;
     type Position = PositionFetch;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
-        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
-    ) -> TuTensor<
-        'l,
-        T,
-        Self::Position,
-        Self::Element,
-        Chip,
-        Cluster,
-        Slice,
-        Self::FetchTime,
-        Self::Fetch,
-    > {
+    fn fetch<'l, X: M, C: M, S: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, X, C, S, Begun, Source>,
+    ) -> TuTensor<'l, T, Self::Position, Self::Element, X, C, S, Self::FetchTime, Self::Fetch> {
         begun.fetch()
     }
 }
@@ -116,19 +106,9 @@ impl<const T: Tu, In: MaterializableScalar, Dst, Elem: M + 'static> Order<In, Ds
     type Element = In;
     type Position = PositionFetch;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
-        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
-    ) -> TuTensor<
-        'l,
-        T,
-        Self::Position,
-        Self::Element,
-        Chip,
-        Cluster,
-        Slice,
-        Self::FetchTime,
-        Self::Fetch,
-    > {
+    fn fetch<'l, X: M, C: M, S: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, X, C, S, Begun, Source>,
+    ) -> TuTensor<'l, T, Self::Position, Self::Element, X, C, S, Self::FetchTime, Self::Fetch> {
         begun.fetch()
     }
 }
@@ -149,16 +129,16 @@ where
     type Element = Code;
     type Position = PositionFetchTableLookup;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
-        begun: BeginTensor<'l, { Tu::Main }, In, Chip, Cluster, Slice, Begun, Source>,
+    fn fetch<'l, X: M, C: M, S: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, { Tu::Main }, In, X, C, S, Begun, Source>,
     ) -> TuTensor<
         'l,
         { Tu::Main },
         Self::Position,
         Self::Element,
-        Chip,
-        Cluster,
-        Slice,
+        X,
+        C,
+        S,
         Self::FetchTime,
         Self::Fetch,
     > {
@@ -181,19 +161,9 @@ where
     type Element = As;
     type Position = PositionFetchCast;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
-        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
-    ) -> TuTensor<
-        'l,
-        T,
-        Self::Position,
-        Self::Element,
-        Chip,
-        Cluster,
-        Slice,
-        Self::FetchTime,
-        Self::Fetch,
-    > {
+    fn fetch<'l, X: M, C: M, S: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, X, C, S, Begun, Source>,
+    ) -> TuTensor<'l, T, Self::Position, Self::Element, X, C, S, Self::FetchTime, Self::Fetch> {
         begun.fetch().fetch_cast::<As>()
     }
 }
@@ -210,25 +180,15 @@ impl<const T: Tu, In: MaterializableScalar, Dst, Time: M, O: Order<In, Dst, T>> 
     type Element = <O as Order<In, Dst, T>>::Element;
     type Position = <O as Order<In, Dst, T>>::Position;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
-        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
-    ) -> TuTensor<
-        'l,
-        T,
-        Self::Position,
-        Self::Element,
-        Chip,
-        Cluster,
-        Slice,
-        Self::FetchTime,
-        Self::Fetch,
-    > {
+    fn fetch<'l, X: M, C: M, S: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, X, C, S, Begun, Source>,
+    ) -> TuTensor<'l, T, Self::Position, Self::Element, X, C, S, Self::FetchTime, Self::Fetch> {
         <O as Order<In, Dst, T>>::fetch(begun)
     }
 }
 
-impl<const T: Tu, D: MaterializableScalar, X: M, C: M, S: M, E: M>
-    Order<D, DmTensor<D, X, C, S, E>, T> for ()
+impl<const T: Tu, D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, E: M>
+    Order<D, DmTensor<D, Chip, Cluster, Slice, E>, T> for ()
 {
     type Time = m![{ E } / ({ Symbol<Flit<D>> })];
     type Packet = m![{ E } % ({ Symbol<Flit<D>> })];
@@ -239,25 +199,15 @@ impl<const T: Tu, D: MaterializableScalar, X: M, C: M, S: M, E: M>
     type Element = D;
     type Position = PositionFetch;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
-        begun: BeginTensor<'l, T, D, Chip, Cluster, Slice, Begun, Source>,
-    ) -> TuTensor<
-        'l,
-        T,
-        Self::Position,
-        Self::Element,
-        Chip,
-        Cluster,
-        Slice,
-        Self::FetchTime,
-        Self::Fetch,
-    > {
+    fn fetch<'l, X: M, C: M, S: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, D, X, C, S, Begun, Source>,
+    ) -> TuTensor<'l, T, Self::Position, Self::Element, X, C, S, Self::FetchTime, Self::Fetch> {
         begun.fetch()
     }
 }
 
-impl<const T: Tu, In: MaterializableScalar, D: VeScalar, X: M, C: M, S: M, E: M>
-    Order<In, VrfTensor<D, X, C, S, E>, T> for ()
+impl<const T: Tu, In: MaterializableScalar, D: VeScalar, Chip: M, Cluster: M, Slice: M, E: M>
+    Order<In, VrfTensor<D, Chip, Cluster, Slice, E>, T> for ()
 {
     type Time = m![{ E } / ({ Symbol<Flit<D>> })];
     type Packet = m![{ E } % ({ Symbol<Flit<D>> })];
@@ -268,26 +218,16 @@ impl<const T: Tu, In: MaterializableScalar, D: VeScalar, X: M, C: M, S: M, E: M>
     type Element = In;
     type Position = PositionFetch;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
-        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
-    ) -> TuTensor<
-        'l,
-        T,
-        Self::Position,
-        Self::Element,
-        Chip,
-        Cluster,
-        Slice,
-        Self::FetchTime,
-        Self::Fetch,
-    > {
+    fn fetch<'l, X: M, C: M, S: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, X, C, S, Begun, Source>,
+    ) -> TuTensor<'l, T, Self::Position, Self::Element, X, C, S, Self::FetchTime, Self::Fetch> {
         begun.fetch()
     }
 }
 
 /// `Lane` by `Lane`.
-impl<const T: Tu, D: MaterializableScalar, X: M, C: M, S: M, Lane: M, E: M>
-    Order<D, TrfTensor<D, X, C, S, Lane, E>, T> for ()
+impl<const T: Tu, D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Lane: M, E: M>
+    Order<D, TrfTensor<D, Chip, Cluster, Slice, Lane, E>, T> for ()
 {
     type Time = m![{ Lane }, { E } / ({ Symbol<Flit<D>> })];
     type Packet = m![{ E } % ({ Symbol<Flit<D>> })];
@@ -298,19 +238,9 @@ impl<const T: Tu, D: MaterializableScalar, X: M, C: M, S: M, Lane: M, E: M>
     type Element = D;
     type Position = PositionFetch;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
-        begun: BeginTensor<'l, T, D, Chip, Cluster, Slice, Begun, Source>,
-    ) -> TuTensor<
-        'l,
-        T,
-        Self::Position,
-        Self::Element,
-        Chip,
-        Cluster,
-        Slice,
-        Self::FetchTime,
-        Self::Fetch,
-    > {
+    fn fetch<'l, X: M, C: M, S: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, D, X, C, S, Begun, Source>,
+    ) -> TuTensor<'l, T, Self::Position, Self::Element, X, C, S, Self::FetchTime, Self::Fetch> {
         begun.fetch()
     }
 }

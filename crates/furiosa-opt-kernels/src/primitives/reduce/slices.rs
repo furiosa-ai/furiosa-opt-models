@@ -22,6 +22,10 @@ use crate::primitives::hardware::ve::{Eight, Lays, Order, Packets, Sink, Stages}
 ///   would hold the others up in its float stage.
 pub struct Slices<Order, Rows = ()>(PhantomData<fn() -> (Order, Rows)>);
 
+/// A stream past the reduction over its slices.
+pub(super) type Whole<'l, const T: Tu, Stage, X, C, S, Time, Packet, Stashed = Fresh> =
+    Eight<'l, T, Stage, X, C, S, Time, Packet, f32, Stashed, Standalone, { InterFirst }>;
+
 impl<const BY: ReduceOp, const T: Tu, Dst, Time: M, Packet: M, Kept, Wide, Fetch, Rows>
     Reduce<BY, Dst, Slices<Packets<Time, Packet, Kept, Wide, Fetch>, Rows>, T>
 {
@@ -52,21 +56,8 @@ impl<const BY: ReduceOp, const T: Tu, Dst, Time: M, Packet: M, Kept, Wide, Fetch
     ) -> Reduce<BY, Dst, Slices<Packets<Time, Packet, Kept, Wide, Fetch>, Rows>, T, ((), G, ())>
     where
         G: for<'l> Fn(
-            Eight<'l, T, Tag, X, C, S, Time, Packet, f32, Fresh, Standalone, { InterFirst }>,
-        ) -> Eight<
-            'l,
-            T,
-            Stage,
-            X,
-            C,
-            S,
-            Time,
-            Packet,
-            f32,
-            Stashed,
-            Standalone,
-            { InterFirst },
-        >,
+            Whole<'l, T, Tag, X, C, S, Time, Packet>,
+        ) -> Whole<'l, T, Stage, X, C, S, Time, Packet, Stashed>,
         Stage: stage::Stage,
         Stashed: StashState,
     {
@@ -128,21 +119,8 @@ impl<
     for Reduce<BY, Dst, Slices<O, Over>, T, ((), G, ())>
 where
     G: for<'l> Fn(
-        Eight<'l, T, Tag, X, C, To, Time, Packet, f32, Fresh, Standalone, { InterFirst }>,
-    ) -> Eight<
-        'l,
-        T,
-        Stage,
-        X,
-        C,
-        To,
-        Time,
-        Packet,
-        f32,
-        Stashed,
-        Standalone,
-        { InterFirst },
-    >,
+        Whole<'l, T, Tag, X, C, To, Time, Packet>,
+    ) -> Whole<'l, T, Stage, X, C, To, Time, Packet, Stashed>,
     Stage: stage::Stage,
     Stashed: StashState,
 {
@@ -192,21 +170,8 @@ impl<
     for Reduce<BY, Dst, Slices<O, Over>, T, ((), G, usize)>
 where
     G: for<'l> Fn(
-        Eight<'l, T, Tag, X, C, S, Time, Packet, f32, Fresh, Standalone, { InterFirst }>,
-    ) -> Eight<
-        'l,
-        T,
-        Stage,
-        X,
-        C,
-        S,
-        Time,
-        Packet,
-        f32,
-        Stashed,
-        Standalone,
-        { InterFirst },
-    >,
+        Whole<'l, T, Tag, X, C, S, Time, Packet>,
+    ) -> Whole<'l, T, Stage, X, C, S, Time, Packet, Stashed>,
     Stage: stage::Stage,
     Stashed: StashState,
 {

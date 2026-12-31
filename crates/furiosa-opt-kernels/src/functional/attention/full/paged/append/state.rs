@@ -288,10 +288,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             context,
             running.view(),
         );
-        let mass: Running<KvHeads, Groups, T> = zip_with(
+        let mass: Running<KvHeads, Groups, T> = map(
             context,
-            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, ()| x.plain().plus(1.0f32)),
-            (total.view(), ()),
+            Map::<DmTensor<f32, _, _, _, _>>::eights(|x| x.plain().plus(1.0f32)),
+            total.view(),
         );
         zip_with(
             context,
@@ -300,12 +300,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             ),
             (mass.view(), &held, running.view_mut()),
         );
-        let kept: Running<KvHeads, Groups, T> = zip_with(
+        let kept: Running<KvHeads, Groups, T> = map(
             context,
-            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, ()| {
-                x.plain().first().ln().neg_exp().pad()
-            }),
-            (mass.view(), ()),
+            Map::<DmTensor<f32, _, _, _, _>>::eights(|x| x.plain().first().ln().neg_exp().pad()),
+            mass.view(),
         );
         #[unroll]
         for t in 0..T::SIZE {

@@ -41,6 +41,10 @@ pub(crate) type Eight<
     const ORDER: VeOrder = { IntraFirst },
 > = Stream<'l, T, Stage, X, C, S, Time, Packet, D, Stashed, Context, ORDER, { Way8 }>;
 
+/// [`Eight`] of the elements `Elem` in their own order.
+pub(crate) type OwnEight<'l, const T: Tu, Stage, X, C, S, Elem, D = f32, Stashed = Fresh> =
+    Eight<'l, T, Stage, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8], D, Stashed>;
+
 /// A stream four lanes wide.
 pub(crate) type Four<
     'l,
