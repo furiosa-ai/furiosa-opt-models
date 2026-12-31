@@ -19,20 +19,19 @@ from furiosa_opt_vllm.decoder.config import options, root
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-    from furiosa_opt_vllm.checkpoint import Location
     from furiosa_opt_vllm.decoder.config import Options, Root
 
 
 @dataclass(frozen=True, slots=True)
 class Decoder:
-    """An engine root on its checkpoint's files, the options and checkpoint it opens from, the
+    """An engine root on its checkpoint's files, the options and source it opens from, the
     device it runs on, the vocabulary its token IDs index, and its weights off the files."""
 
     model: Root[engine.host.Storage]
     # Whether a load keeps the weights in host memory too, as sleep mode wakes from there.
     stages: bool
     options: Options
-    checkpoint: Location
+    source: Source
     device: engine.Device
     vocabulary: int
     # The weights last loaded, in host memory, whatever later happens to the files.
@@ -46,8 +45,8 @@ class Decoder:
         the decoder's window."""
         settings = config.model_config
         loads = options(config)
-        location = Source.of(settings, config.load_config.download_dir).fetch()
-        model = root(location.open(), loads)
+        source = Source.of(settings, config.load_config.download_dir).fetch()
+        model = root(source.open(), loads)
         window = model.spec.window
         if settings.max_model_len > window:
             raise Refused("max_model_len", f"requires max_model_len at most {window}")
@@ -57,7 +56,7 @@ class Decoder:
             model,
             settings.enable_sleep_mode,
             loads,
-            location,
+            source,
             engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT))),
             settings.get_vocab_size(),
         ).reload(model)
@@ -85,7 +84,7 @@ class Decoder:
 
     def reopen(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
-        return type(self.model)(self.checkpoint.open(), **self.options)
+        return type(self.model)(self.source.open(), **self.options)
 
     def reload(self, source: Root[engine.host.Storage]) -> Decoder:
         """This decoder awake with the weights of `source`. The device must have room for them, so

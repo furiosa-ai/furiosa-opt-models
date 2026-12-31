@@ -101,7 +101,7 @@ def load(
         )
     inputs.check(model_config.hf_config.architectures or ())
     source = Source.of(model_config, load_config.download_dir)
-    vision, audio = stored(source.fetch().open())
+    vision, audio = stored(source.open())
     device = engine.Device(
         engine.Placement.visible([int(device_config.gpu_id)], range(engine.Placement.PE_COUNT))
     )

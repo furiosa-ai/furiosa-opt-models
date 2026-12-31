@@ -11,7 +11,7 @@ import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder.cache import RELEASED
 
 if TYPE_CHECKING:
-    from furiosa_opt_sglang.checkpoint import Location
+    from furiosa_opt_sglang.checkpoint import Source
     from furiosa_opt_sglang.decoder.config import Options
 
     M = TypeVar("M")
@@ -21,13 +21,13 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class Decoder:
-    """The engine root on a checkpoint's files, the options and checkpoint it opens from, the
+    """The engine root on a checkpoint's files, the options and source it opens from, the
     device it runs on, the vocabulary its token IDs index, the spec of its one paged cache, and its
     weights off the files."""
 
     model: Root[engine.host.Storage]
     options: Options
-    checkpoint: Location
+    source: Source
     device: engine.Device
     vocabulary: int
     cache: engine.decoder.cache.Spec.Paged
@@ -39,14 +39,14 @@ class Decoder:
     def load(
         cls,
         model: Root[engine.host.Storage],
-        checkpoint: Location,
+        source: Source,
         device: engine.Device,
         vocabulary: int,
         *,
         options: Options,
         staged: bool = False,
     ) -> Decoder:
-        """`checkpoint` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
+        """`source` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
         by way of host memory that keeps the weights if `staged`. `options` are those `model` was
         opened with, which waking and a reload open it again with. Refuses caches other than one
         paged full-history one."""
@@ -55,14 +55,14 @@ class Decoder:
                 engine.decoder.cache.Spec.Paged(window=engine.decoder.cache.Window.Full()) as cache
             ]:
                 host = model.to_host() if staged else None
-                decoder = cls(model, options, checkpoint, device, vocabulary, cache, host)
+                decoder = cls(model, options, source, device, vocabulary, cache, host)
                 return decoder.wake() if staged else decoder.reload(model)
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention cache")
 
     def reopen(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
-        return type(self.model)(self.checkpoint.open(), **self.options)
+        return type(self.model)(self.source.open(), **self.options)
 
     def sleep(self) -> Decoder:
         """This decoder without weights on the device; those host memory keeps stay."""

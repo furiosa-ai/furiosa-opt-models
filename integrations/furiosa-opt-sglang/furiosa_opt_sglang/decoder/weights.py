@@ -165,7 +165,7 @@ class Updater(WeightUpdater):
         module: Module = self.get_model()
         path, configured = Path(model_path), get_model().model_path
         if path.is_dir():
-            served = path.resolve() == Path(module.decoder.checkpoint.directory)
+            served = path.resolve() == Path(module.decoder.source.model)
         else:
             served = model_path == configured and not Path(configured).is_dir()
         if not served:

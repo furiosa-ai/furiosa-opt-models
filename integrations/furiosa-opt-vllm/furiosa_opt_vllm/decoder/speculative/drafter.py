@@ -76,12 +76,12 @@ class Drafter:
             raise refused(
                 "speculative_config.model requires matching target and draft token-to-ID mappings"
             )
-        location = Source.of(draft.model, draft.download_dir).fetch()
+        source = Source.of(draft.model, draft.download_dir).fetch()
         options = draft.options
         # The config alone selects the stored model, so a draft model whose cache cannot follow the
         # target's is refused before a device opens or a weight is read.
         with refusing("speculative_config.model"):
-            model = engine.CausalLM(location.open(), **options)
+            model = engine.CausalLM(source.open(), **options)
             validate_draft_decoder(target.model.spec, model.spec, draft.max_model_len)
         requested = None if draft.placement is None else draft.placement.engine()
         device = target.device
@@ -91,7 +91,7 @@ class Drafter:
                 device = engine.Device(placement)
         # The draft model sleeps as the target does and takes its token IDs.
         decoder = replace(
-            target, model=model, options=options, checkpoint=location, device=device
+            target, model=model, options=options, source=source, device=device
         ).reload(model)
         return cls(decoder, target.device, draft)
 

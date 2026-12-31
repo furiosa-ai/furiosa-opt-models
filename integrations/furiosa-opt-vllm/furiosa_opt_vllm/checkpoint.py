@@ -1,8 +1,8 @@
-"""A framework model's checkpoint: its `Source`, and the `Location` of its files once fetched."""
+"""A framework model's checkpoint, opened from the `Source` that the framework names."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Self, TypeVar
 
@@ -48,8 +48,10 @@ class Source:
             )
         return engine.Checkpoint({"config.json": self._config(path)}, {})
 
-    def fetch(self) -> Location:
-        """Where the checkpoint's files are, downloading its safetensors, else binary weights."""
+    def fetch(self) -> Self:
+        """This checkpoint as the directory of its files, downloading its safetensors, else binary
+        weights. Every open of it keeps the config fields it has now, as vLLM keeps the config it
+        resolved at startup."""
 
         def download(suffix: str) -> str:
             return huggingface_hub.snapshot_download(
@@ -64,30 +66,23 @@ class Source:
             directory = download("safetensors")
             if not any(Path(directory).glob("*.safetensors")):
                 directory = download("bin")
-        return Location(directory, self._config(Path(directory) / "config.json"))
+        config = self._config(Path(directory) / "config.json")
+        return replace(self, model=directory, revision=None, overrides=config)
+
+    def open(self) -> engine.Checkpoint:
+        """The checkpoint's tensors, mapped from its files as they are now, fetching them first."""
+        source = self.fetch()
+        checkpoint = engine.Checkpoint.open(source.model)
+        checkpoint.configs["config.json"] = dict(source.overrides)
+        return checkpoint
 
     def verify(self, option: str, build: Callable[[engine.Checkpoint], Stored]) -> Stored:
         """What `build` constructs from the checkpoint, refused under `option` if it cannot. The
         config alone decides first, so a refused checkpoint downloads no weight."""
         with refusing(option):
             _ = build(self.stored())
-            return build(self.fetch().open())
+            return build(self.open())
 
     def _config(self, path: Path) -> dict[str, JsonValue]:
         own = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
         return own | dict(self.overrides)
-
-
-@dataclass(frozen=True, slots=True)
-class Location:
-    """A checkpoint's local directory and the `config.json` it loads under, which every map of it
-    keeps, as vLLM keeps the config it resolved at startup."""
-
-    directory: str
-    config: dict[str, JsonValue]
-
-    def open(self) -> engine.Checkpoint:
-        """The checkpoint's tensors, mapped from its files as they are now."""
-        checkpoint = engine.Checkpoint.open(self.directory)
-        checkpoint.configs["config.json"] = self.config
-        return checkpoint

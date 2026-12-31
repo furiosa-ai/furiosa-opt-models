@@ -72,9 +72,8 @@ class Drafter:
                 "speculative_draft_model_path",
                 "speculative_draft_model_path requires the target's token-to-id mapping",
             )
-        location = Source(path, revision, {}, model.download_dir).fetch()
-        config = location.config
-        vocabulary = config.get("vocab_size")
+        source = Source(path, revision, {}, model.download_dir).fetch()
+        vocabulary = source.overrides.get("vocab_size")
         chips = target.model.spec.chips
         loads: Options = {
             "chips": chips,
@@ -90,8 +89,8 @@ class Drafter:
             if not isinstance(vocabulary, int):
                 raise ValueError("requires a draft config that names its vocab_size")
             validate_draft_vocabulary(target.vocabulary, vocabulary)
-            mask = resolve_mask_token(config, vocabulary)
-            stored = engine.CausalLM(location.open(), **loads)
+            mask = resolve_mask_token(source.overrides, vocabulary)
+            stored = engine.CausalLM(source.open(), **loads)
             validate_draft_decoder(target.model.spec, stored.spec, context)
         requested = DraftPlacement.requested()
         with refusing(DRAFT_PLACEMENT_ENV):
@@ -101,7 +100,7 @@ class Drafter:
         colocated = placement == target.device.placement
         device = target.device if colocated else engine.Device(placement)
         with refusing("speculative_draft_model_path"):
-            return cls(Decoder.load(stored, location, device, vocabulary, options=loads), mask)
+            return cls(Decoder.load(stored, source, device, vocabulary, options=loads), mask)
 
     def capacity(self, target: Decoder, target_memory: int, utilization: float) -> int:
         """Target blocks that fit this draft cache under colocated or disjoint placement."""

@@ -86,7 +86,7 @@ class Runner(ModelRunner):
             raise Refused("SGLANG_EMBEDDINGS_SPARSE_HEAD", "serves no sparse embedding head")
         # The operator's options keep the tensor degree the platform resolved to one scheduler.
         tensor = get_parallel().tp_size
-        location = Source.of(config, settings.download_dir).fetch()
+        source = Source.of(config, settings.download_dir).fetch()
         loads = options(
             config,
             tensor,
@@ -97,7 +97,7 @@ class Runner(ModelRunner):
             quantization=settings.quantization,
         )
         with refusing("model_path"):
-            model = root(config)(location.open(), **loads)
+            model = root(config)(source.open(), **loads)
         window = model.spec.window
         if config.context_len > window:
             raise Refused("context_length", f"requires context_length at most {window}")
@@ -113,7 +113,7 @@ class Runner(ModelRunner):
         staged = features.enable_memory_saver and features.enable_weights_cpu_backup
         with refusing("model_path"):
             return Decoder.load(
-                model, location, device, config.vocab_size, options=loads, staged=staged
+                model, source, device, config.vocab_size, options=loads, staged=staged
             )
 
     def load_proposer(self, target: Decoder) -> Corpus | Drafter | None:

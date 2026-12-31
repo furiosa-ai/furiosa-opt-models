@@ -34,11 +34,11 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
     from furiosa_opt_sglang.decoder.model import Decoder
 
-    location = Source(checkpoint, revision, {}).fetch()
+    origin = Source(checkpoint, revision, {}).fetch()
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
-    model = engine.CausalLM(location.open())
-    decoder = Decoder.load(model, location, device, config.vocab_size, options={})
+    model = engine.CausalLM(origin.open())
+    decoder = Decoder.load(model, origin, device, config.vocab_size, options={})
     heads, head = config.num_key_value_heads, config.head_dim
     block, layers = decoder.cache.block_size, len(decoder.cache.layers)
     pages = Pages.parse(decoder, heads, head)
@@ -67,13 +67,13 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
     from furiosa_opt_sglang.decoder.model import Decoder
 
-    location = Source(checkpoint, revision, {}).fetch()
+    origin = Source(checkpoint, revision, {}).fetch()
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
-    model = engine.Decoder(location.open(), architecture="Qwen3Model")
+    model = engine.Decoder(origin.open(), architecture="Qwen3Model")
     decoder = Decoder.load(
-        model, location, device, config.vocab_size, options={"architecture": "Qwen3Model"}
+        model, origin, device, config.vocab_size, options={"architecture": "Qwen3Model"}
     )
     block, loaded = decoder.cache.block_size, decoder.active
     pages = Pages.parse(decoder, config.num_key_value_heads, config.head_dim)

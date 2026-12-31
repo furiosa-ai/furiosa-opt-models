@@ -7,10 +7,12 @@ from pathlib import Path
 
 import huggingface_hub
 import pytest
+import torch
+from safetensors.torch import save_file
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.checkpoint import Location, Source
+from furiosa_opt_vllm.checkpoint import Source
 
 
 @pytest.fixture
@@ -22,7 +24,21 @@ def directory(tmp_path: Path) -> Path:
 def test_reads_a_directory_under_its_overrides(directory: Path) -> None:
     source = Source(str(directory), None, {"size": 2})
     assert source.stored().configs["config.json"] == {"model_type": "own", "size": 2}
-    assert source.fetch() == Location(str(directory), {"model_type": "own", "size": 2})
+    assert source.fetch() == Source(str(directory), None, {"model_type": "own", "size": 2})
+    assert source.open().configs["config.json"] == {"model_type": "own", "size": 2}
+
+
+def test_reopens_files_under_the_config_it_fetched(directory: Path) -> None:
+    """A decoder that wakes maps its files as they are now, and keeps what their config said."""
+    tensor = directory / "model.safetensors"
+    save_file({"first": torch.zeros(1)}, tensor)
+    source = Source(str(directory), None, {}).fetch()
+    assert list(source.open().tensors) == ["first"]
+    save_file({"second": torch.zeros(1)}, tensor)
+    _ = (directory / "config.json").write_text(json.dumps({"model_type": "other", "size": 3}))
+    reopened = source.open()
+    assert list(reopened.tensors) == ["second"]
+    assert reopened.configs["config.json"] == {"model_type": "own", "size": 1}
 
 
 def test_downloads_a_repository_at_its_revision(
@@ -48,7 +64,7 @@ def test_downloads_a_repository_at_its_revision(
     assert source.stored().configs["config.json"] == {"model_type": "own", "size": 1}
     assert requested == [("org/model", "config.json", "main", "/cache")]
     requested.clear()
-    assert source.fetch().directory == str(directory)
+    assert source.fetch().model == str(directory)
     assert requested == [
         ("org/model", "main", "/cache", "*.safetensors*"),
         ("org/model", "main", "/cache", "*.bin*"),
@@ -58,7 +74,7 @@ def test_downloads_a_repository_at_its_revision(
 def test_verifies_the_config_before_a_fetch(
     directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fetch(_: Source) -> Location:
+    def fetch(_: Source) -> Source:
         raise AssertionError("a refused checkpoint is fetched")
 
     def build(stored: engine.Checkpoint) -> None:

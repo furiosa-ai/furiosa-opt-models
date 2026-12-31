@@ -81,7 +81,7 @@ class Encoder:
         model = self.vllm_config.model_config
         check(model.architectures)
         source = Source.of(model, self.vllm_config.load_config.download_dir)
-        vision, audio = stored(source.fetch().open())
+        vision, audio = stored(source.open())
         # Rank 0's chip holds the encoder.
         chips = [current_platform.device_id_to_physical_device_id(0)]
         device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))

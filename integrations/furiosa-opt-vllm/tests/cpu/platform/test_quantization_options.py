@@ -13,7 +13,7 @@ from vllm.model_executor.layers.quantization import QuantizationMethods
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.checkpoint import Location, Source
+from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.decoder.config.online import quantization
 
 
@@ -90,7 +90,7 @@ def test_refuses_an_unquantizable_checkpoint_before_its_download(
     """A Hub checkpoint whose size the engine does not quantize is refused from its config alone,
     before the plugin downloads any weight."""
 
-    def fetch(source: Source) -> Location:
+    def fetch(source: Source) -> Source:
         raise AssertionError(f"{source.model} downloaded for a refused quantization")
 
     monkeypatch.setattr(Source, "fetch", fetch)
