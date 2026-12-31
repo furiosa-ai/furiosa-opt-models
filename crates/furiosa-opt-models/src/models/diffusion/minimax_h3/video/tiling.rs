@@ -1,38 +1,35 @@
 //! Fixed-profile tile geometry and latent packing for H3's video decoder.
 
-use std::io;
-
-use super::super::host::filled;
-use super::{Parts, Patch, Rows, TOKENS};
-use crate::models::diffusion::minimax_h3::embeddings::Chips;
+use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
+use crate::Error;
+use crate::tensor::{Dtype, Tensor, host};
 use furiosa_opt_std::prelude::*;
+use video::{Parts, TOKENS};
 
 /// The fixed request's owned latent values in channel, time, row, column order.
-pub struct Latents {
+pub(crate) struct Latents {
     values: Vec<f32>,
 }
 
 impl Latents {
-    /// Check the exact element count of contiguous FP32 `[1,24,37,48,84]` storage.
-    pub fn new(values: Vec<f32>) -> io::Result<Self> {
-        if values.len() != LATENT_VALUES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "video latents require {LATENT_SHAPE:?} ({LATENT_VALUES} FP32 values), got {} values",
-                    values.len()
-                ),
+    /// Parses contiguous FP32 `[1,24,37,48,84]` latents.
+    pub(crate) fn new(latents: &Tensor<host::Dram>) -> Result<Self, Error> {
+        if latents.dtype() != Dtype::F32 || latents.shape() != LATENT_SHAPE {
+            return Err(Error::InvalidInput(
+                "video decoding requires float32 [1,24,37,48,84] latents".into(),
             ));
         }
-        Ok(Self { values })
+        Ok(Self {
+            values: bytemuck::pod_collect_to_vec(latents.bytes()?),
+        })
     }
 
     /// Pack four spatial tiles of a clip, retaining the decoder's chip and row strides.
     /// Each live row is `[z_hi | z_lo | z_hi | 0]`; unused lanes and all rows after
     /// token 1,791 are finite positive zero, including register and class-token input rows.
     /// Values are packed directly, without latent mean or standard-deviation transforms.
-    pub fn pack(&self, group: GroupIndex) -> io::Result<Packed> {
-        let mut values = filled(Chips::SIZE * Rows::SIZE * Parts::SIZE, bf16::from_f32(0.0))?;
+    pub(super) fn pack(&self, group: GroupIndex) -> Packed {
+        let mut values = vec![bf16::from_f32(0.0); Chips::SIZE * Rows::SIZE * Parts::SIZE];
         for chip in 0..Chips::SIZE {
             let tile = group.spatial() * Chips::SIZE + chip;
             let top = LATENT_TOPS[tile / LATENT_LEFTS.len()];
@@ -48,7 +45,8 @@ impl Latents {
                             + left
                             + token % 16;
                     let value = self.values[index];
-                    let [high, low] = super::parameters::split(value);
+                    let high = bf16::from_f32(value);
+                    let low = bf16::from_f32(value - high.to_f32());
                     for (part, value) in [high, low, high].into_iter().enumerate() {
                         let at =
                             (chip * Rows::SIZE + token) * Parts::SIZE + part * CHANNELS + channel;
@@ -57,75 +55,74 @@ impl Latents {
                 }
             }
         }
-        Ok(HostTensor::from_vec(values))
+        HostTensor::from_vec(values)
     }
 }
 
 /// One of 49 calls: seven spatial groups for each of seven clips, in that order.
 /// Construction checks `0..GROUPS`; the private representation cannot name another profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GroupIndex(usize);
+pub(super) struct GroupIndex(usize);
 
 impl GroupIndex {
     /// The call index in `0..49`.
-    pub const fn index(self) -> usize {
+    pub(super) const fn index(self) -> usize {
         self.0
     }
 
     /// The temporal clip in `0..7`, starting at latent frame `5 * clip`.
-    pub const fn clip(self) -> usize {
+    pub(super) const fn clip(self) -> usize {
         self.0 / SPATIAL_GROUPS
     }
 
     /// The spatial group in `0..7`, four consecutive row-major tiles per group.
-    pub const fn spatial(self) -> usize {
+    pub(super) const fn spatial(self) -> usize {
         self.0 % SPATIAL_GROUPS
     }
 }
 
 impl TryFrom<usize> for GroupIndex {
-    type Error = io::Error;
+    type Error = Error;
 
-    fn try_from(index: usize) -> io::Result<Self> {
+    fn try_from(index: usize) -> Result<Self, Error> {
         if index >= GROUPS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("video group index must be in 0..{GROUPS}, got {index}"),
-            ));
+            return Err(Error::InvalidInput(format!(
+                "video group index must be in 0..{GROUPS}, got {index}"
+            )));
         }
         Ok(Self(index))
     }
 }
 
 /// Packed input retains the ordinary decoder's four-chip, 2,048-row, 128-part mapping.
-pub type Packed = HostTensor<bf16, m![{ Chips }, { m![Rows, Parts] }]>;
+type Packed = HostTensor<bf16, m![{ Chips }, { m![Rows, Parts] }]>;
 
-pub const LATENT_SHAPE: [usize; 5] = [1, CHANNELS, LATENT_TIME, LATENT_HEIGHT, LATENT_WIDTH];
-pub const OUTPUT_SHAPE: [usize; 5] = [
+pub(crate) const LATENT_SHAPE: [usize; 5] = [1, CHANNELS, LATENT_TIME, LATENT_HEIGHT, LATENT_WIDTH];
+pub(crate) const OUTPUT_SHAPE: [usize; 5] = [
     1,
     3,
     CLIPS * CLIP_FRAMES + FADE_FRAMES.end - FADE_FRAMES.start,
     HEIGHT,
     WIDTH,
 ];
-pub const GROUPS: usize = CLIPS * SPATIAL_GROUPS;
+pub(super) const GROUPS: usize = CLIPS * SPATIAL_GROUPS;
 /// Contiguous decoded FP32 values, including each chip's padding rows.
-pub const DECODED_VALUES: usize = Chips::SIZE * Rows::SIZE * Patch::SIZE;
-pub const TILE_SHAPE: [usize; 4] = [
+pub(super) const DECODED_VALUES: usize = Chips::SIZE * Rows::SIZE * Patch::SIZE;
+pub(super) const TILE_SHAPE: [usize; 4] = [
     3,
     TOKENS / (TILE_LATENTS * TILE_LATENTS) * TEMPORAL_RATIO,
     TILE_SIZE,
     TILE_SIZE,
 ];
-pub const CLIP_FRAMES: usize = 17;
-pub const TILE_SIZE: usize = 256;
-pub const MIN_OVERLAP: usize = 64;
-pub const SPATIAL_RATIO: usize = 16;
-pub const TEMPORAL_RATIO: usize = 4;
+pub(crate) const CLIP_FRAMES: usize = 17;
+pub(crate) const TILE_SIZE: usize = 256;
+pub(crate) const MIN_OVERLAP: usize = 64;
+pub(crate) const SPATIAL_RATIO: usize = 16;
+pub(crate) const TEMPORAL_RATIO: usize = 4;
 
-pub const CLIPS: usize = (LATENT_TIME - TILE_SHAPE[1] / TEMPORAL_RATIO) / CLIP_STRIDE + 1;
-pub const KEPT_FRAMES: std::ops::Range<usize> = PRE_PADDING..CLIP_STRIDE * TEMPORAL_RATIO;
-pub const FADE_FRAMES: std::ops::Range<usize> =
+pub(super) const CLIPS: usize = (LATENT_TIME - TILE_SHAPE[1] / TEMPORAL_RATIO) / CLIP_STRIDE + 1;
+pub(super) const KEPT_FRAMES: std::ops::Range<usize> = PRE_PADDING..CLIP_STRIDE * TEMPORAL_RATIO;
+pub(super) const FADE_FRAMES: std::ops::Range<usize> =
     CLIP_STRIDE * TEMPORAL_RATIO + PRE_PADDING..TILE_SHAPE[1];
 
 const CHANNELS: usize = 24;
@@ -134,17 +131,16 @@ const LATENT_HEIGHT: usize = 48;
 const LATENT_WIDTH: usize = 84;
 const HEIGHT: usize = LATENT_HEIGHT * SPATIAL_RATIO;
 const WIDTH: usize = LATENT_WIDTH * SPATIAL_RATIO;
-const LATENT_VALUES: usize = CHANNELS * LATENT_TIME * LATENT_HEIGHT * LATENT_WIDTH;
 const CLIP_STRIDE: usize = CLIP_FRAMES.div_ceil(TEMPORAL_RATIO);
 const PRE_PADDING: usize = CLIP_STRIDE * TEMPORAL_RATIO - CLIP_FRAMES;
 const TILE_LATENTS: usize = TILE_SIZE / SPATIAL_RATIO;
 const MAX_STRIDE: usize = (TILE_SIZE - MIN_OVERLAP) / SPATIAL_RATIO;
 const LATENT_TOPS: [usize; tile_count(LATENT_HEIGHT)] = tile_origins(LATENT_HEIGHT);
 const LATENT_LEFTS: [usize; tile_count(LATENT_WIDTH)] = tile_origins(LATENT_WIDTH);
-pub const SPATIAL_GROUPS: usize = TILES / Chips::SIZE;
-pub const TILES: usize = LATENT_TOPS.len() * LATENT_LEFTS.len();
-pub const PIXEL_TOPS: [usize; LATENT_TOPS.len()] = pixel_origins(LATENT_TOPS);
-pub const PIXEL_LEFTS: [usize; LATENT_LEFTS.len()] = pixel_origins(LATENT_LEFTS);
+pub(super) const SPATIAL_GROUPS: usize = TILES / Chips::SIZE;
+pub(super) const TILES: usize = LATENT_TOPS.len() * LATENT_LEFTS.len();
+pub(super) const PIXEL_TOPS: [usize; LATENT_TOPS.len()] = pixel_origins(LATENT_TOPS);
+pub(super) const PIXEL_LEFTS: [usize; LATENT_LEFTS.len()] = pixel_origins(LATENT_LEFTS);
 
 const fn tile_count(extent: usize) -> usize {
     (extent - TILE_LATENTS).div_ceil(MAX_STRIDE) + 1
@@ -185,10 +181,28 @@ const _: () = {
 mod tests {
     use super::*;
 
-    /// Pins latent channel order, low parts, four-chip tile order and finite input padding.
+    fn latents(values: &[f32], shape: [usize; 5]) -> Result<Latents, Error> {
+        let bytes = f32::to_buf(values);
+        let latents = Tensor::<host::Dram>::from_bytes(&bytes, shape.to_vec(), Dtype::F32)?;
+        Latents::new(&latents)
+    }
+
+    /// Another shape of as many values, and another dtype of the same shape, are refused.
+    #[test]
+    fn refuses_other_latent_layouts() -> Result<(), Error> {
+        let values = vec![0.0; 24 * 37 * 48 * 84];
+        assert!(latents(&values, [1, 24, 37, 48, 84]).is_ok());
+        let transposed = latents(&values, [1, 24, 37, 84, 48]);
+        let narrow = Tensor::<host::Dram>::empty(LATENT_SHAPE.to_vec(), Dtype::Bf16)?;
+        for refused in [transposed, Latents::new(&narrow)] {
+            assert!(matches!(refused, Err(Error::InvalidInput(_))));
+        }
+        Ok(())
+    }
+
+    /// The decoder reads latents in this channel, tile and chip order, zeros between.
     #[test]
     fn preserves_video_latents() {
-        assert!(Latents::new(vec![0.0; 24 * 37 * 48 * 84 - 1]).is_err());
         assert!(GroupIndex::try_from(GROUPS).is_err());
         // Chip, channel, local [time, y, x], and exact binary high/residual values.
         // Each marker lies outside the other three tiles, so all other lanes stay zero.
@@ -218,10 +232,9 @@ mod tests {
                 expected[destination + 24] = bf16::from_f32(residual);
                 expected[destination + 48] = bf16::from_f32(high);
             }
-            let rows = Latents::new(latent)
+            let rows = latents(&latent, LATENT_SHAPE)
                 .unwrap()
                 .pack(GroupIndex::try_from(group).unwrap())
-                .unwrap()
                 .into_vec();
             assert_eq!(rows.len(), expected.len());
             for (index, (got, want)) in rows.iter().zip(&expected).enumerate() {

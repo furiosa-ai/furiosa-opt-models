@@ -1,7 +1,9 @@
 """SGLang's cache hooks copy the token rows it selects to and from the engine cache."""
 
+import json
 import subprocess
 import sys
+from pathlib import Path
 
 
 def run_isolated(mode: str, checkpoint: str, timeout: int) -> None:
@@ -32,19 +34,22 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     import torch
     from transformers import AutoConfig
 
-    import furiosa_opt_engine as engine
-    from furiosa_opt_sglang.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder import PES, Decoder, Location
+    import furiosa_opt_models as engine
+    from furiosa_opt_sglang.checkpoint import Location
+    from furiosa_opt_sglang.decoder.cache import Cache, Pages
+    from furiosa_opt_sglang.decoder.runner import Decoder
 
     download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
     directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
-    device = engine.Device(engine.Placement.visible([0], PES))
-    location = Location(directory, None)
-    decoder = Decoder.load(engine.Decoder(location.mapped()), location, device, config.vocab_size)
+    device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
+    location = Location(directory, json.loads((Path(directory) / "config.json").read_bytes()))
+    model = engine.CausalLM(location.open())
+    decoder = Decoder.load(model, location, device, config.vocab_size, options={})
     heads, head = config.num_key_value_heads, config.head_dim
-    block, layers = decoder.pool.block, len(decoder.layers)
-    cache = Cache(decoder.model.cache, device, Pages.parse(decoder, heads, head), 4 * block)
+    block, layers = decoder.cache.block_size, len(decoder.cache.layers)
+    pages = Pages.parse(decoder, heads, head)
+    cache = Cache(device, pages, 4 * block)
     source = torch.tensor([block + 1, block + 3])
     target = torch.tensor([2 * block + 2, 2 * block + 5])
     expected = [
@@ -68,22 +73,24 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     import torch
     from transformers import AutoConfig, AutoTokenizer
 
-    import furiosa_opt_engine as engine
-    from furiosa_opt_sglang.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder import PES, Decoder, Location
+    import furiosa_opt_models as engine
+    from furiosa_opt_sglang.checkpoint import Location
+    from furiosa_opt_sglang.decoder.cache import Cache, Pages
+    from furiosa_opt_sglang.decoder.runner import Decoder
 
     download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
     directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
     tokenizer = AutoTokenizer.from_pretrained(directory)
-    device = engine.Device(engine.Placement.visible([0], PES))
-    location = Location(directory, None)
-    model = engine.Decoder(location.mapped(), architecture="Qwen3Model")
-    decoder = Decoder.load(model, location, device, config.vocab_size)
-    block, weights = decoder.pool.block, decoder.weights
-    assert weights is not None
+    device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
+    location = Location(directory, json.loads((Path(directory) / "config.json").read_bytes()))
+    model = engine.Decoder(location.open(), architecture="Qwen3Model")
+    decoder = Decoder.load(
+        model, location, device, config.vocab_size, options={"architecture": "Qwen3Model"}
+    )
+    block, loaded = decoder.cache.block_size, decoder.active
     pages = Pages.parse(decoder, config.num_key_value_heads, config.head_dim)
-    cache = Cache(model.cache, device, pages, 9 * block)
+    cache = Cache(device, pages, 9 * block)
     storage = cache.storage
     assert storage is not None
     text = "The capital of France is Paris. The capital of Japan is Tokyo. The capital of Italy is"
@@ -93,19 +100,23 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     source, target = [1, 2, 3, 4], [5, 6, 7, 8]
 
     def call(
-        blocks: list[int], cached: int, ids: list[int], keep: engine.decoder.Keep
+        blocks: list[int], past: int, ids: list[int], keep: engine.decoder.Keep
     ) -> torch.Tensor:
-        tokens = engine.HostTensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_hbm(device)
-        request = engine.decoder.Request([blocks], cached, tokens, keep)
-        return torch.as_tensor(model.forward(weights, storage, [request]).to_host().numpy())
+        tokens = engine.Tensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_device(device)
+        table = engine.decoder.cache.Table.Paged(blocks)
+        sequence = engine.decoder.Sequence(len(ids), past, [table], keep=keep)
+        metadata = loaded.metadata([sequence], [storage]).to_device(device)
+        output = loaded.forward(device, engine.decoder.Input.ids(tokens), metadata, [storage])
+        return torch.as_tensor(output.to_host(device).numpy())
 
     def prefill(blocks: list[int], ids: list[int]) -> None:
         for start in range(0, len(ids), decoder.rows):
-            _ = call(blocks, start, ids[start : start + decoder.rows], engine.decoder.Keep.NONE)
+            rows = ids[start : start + decoder.rows]
+            _ = call(blocks, start, rows, engine.decoder.Keep.Nothing())
 
     def extend(blocks: list[int]) -> torch.Tensor:
         positions = enumerate(other[:8], start=len(prompt))
-        return torch.cat([call(blocks, p, [t], engine.decoder.Keep.LAST) for p, t in positions])
+        return torch.cat([call(blocks, p, [t], engine.decoder.Keep.Last()) for p, t in positions])
 
     def slots(blocks: list[int]) -> torch.Tensor:
         return torch.tensor([blocks[p // block] * block + p % block for p in range(len(prompt))])

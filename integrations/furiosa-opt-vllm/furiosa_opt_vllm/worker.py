@@ -1,8 +1,8 @@
-"""vLLM worker that forwards each worker call to the plugin model runner."""
+"""vLLM worker that forwards each worker call to the runner of the model's kind."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, assert_never, final
+from typing import TYPE_CHECKING, final
 
 from typing_extensions import override
 from vllm.distributed import (
@@ -27,12 +27,11 @@ from vllm.platforms.interface import set_assigned_physical_gpu_ids
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from furiosa_opt_vllm import cache, residency
-from furiosa_opt_vllm.admission import Refused
-from furiosa_opt_vllm.decoder import Decoder
-from furiosa_opt_vllm.encoder import Encoder
-from furiosa_opt_vllm.model_runner import FuriosaModelRunner
-from furiosa_opt_vllm.selection import Sampling, Speculation
+from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.decoder.cache import LAYOUTS
+from furiosa_opt_vllm.decoder.runner import Causal, Pooling
+from furiosa_opt_vllm.decoder.speculative import Speculation
+from furiosa_opt_vllm.encoder.runner import Encoder
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -43,12 +42,12 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
     from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 
-    from furiosa_opt_vllm.lora import Adapters
+    from furiosa_opt_vllm.decoder.lora import Adapters
 
 
 @final
 class FuriosaWorker(WorkerBase):
-    """vLLM worker whose calls go to the model runner it creates in `init_device`."""
+    """vLLM worker whose calls go to the runner it creates in `init_device`."""
 
     def __init__(
         self,
@@ -65,7 +64,7 @@ class FuriosaWorker(WorkerBase):
             distributed_init_method,
             is_driver_worker=is_driver_worker,
         )
-        self.runner: FuriosaModelRunner | None = None
+        self.runner: Causal | Pooling | Encoder | None = None
         self.failure: Exception | None = None
 
     @override
@@ -80,7 +79,11 @@ class FuriosaWorker(WorkerBase):
             # of 1, holding every chip's cache.
             init_distributed_environment(1, 0, self.distributed_init_method, 0, backend="gloo")
             ensure_model_parallel_initialized(1, 1)
-        self.runner = FuriosaModelRunner(self.vllm_config)
+        if self.vllm_config.is_mm_encoder_only:
+            runner = Encoder
+        else:
+            runner = Pooling if self.model_config.runner_type == "pooling" else Causal
+        self.runner = runner(self.vllm_config)
         # The worker half of an encoder cache connector, when the config names one.
         ensure_ec_transfer_initialized(self.vllm_config)
 
@@ -112,10 +115,9 @@ class FuriosaWorker(WorkerBase):
             get_ec_transfer().start_worker_services()
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
-        runner = self._runner()
-        if runner.pooler is not None:
+        runner, config = self._runner(), self.model_config
+        if isinstance(runner, Pooling):
             return tuple(sorted(runner.pooler.get_supported_tasks()))
-        config = runner.vllm_config.model_config
         if ModelRegistry.is_transcription_only_model(config.architectures, config):
             return ("transcription",)
         return ("generate",)
@@ -127,20 +129,15 @@ class FuriosaWorker(WorkerBase):
     @override
     def get_supported_kv_cache_layouts(self) -> list[str]:
         # The runner has no torch attention layers for vLLM to ask.
-        return list(cache.LAYOUTS)
+        return list(LAYOUTS)
 
     def determine_available_memory(self) -> int:
         return self._runner().available_memory()
 
     def reset_encoder_cache(self) -> None:
-        model = self._runner().model
-        match model:
-            case Encoder():
-                model.transfers.clear()
-            case None | Decoder():
-                pass
-            case _:
-                assert_never(model)
+        runner = self._runner()
+        if isinstance(runner, Encoder) and runner.model is not None:
+            runner.model.transfers.clear()
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Take the context length vLLM fits to cache memory for `--max-model-len -1`, before the
@@ -154,13 +151,13 @@ class FuriosaWorker(WorkerBase):
         self._runner().initialize_kv_cache(kv_cache_config)
 
     def sleep(self, level: int = 1) -> None:
-        residency.sleep(self._runner(), level)
+        self._decoding().sleep(level)
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        residency.wake_up(self._runner(), tags)
+        self._decoding().wake_up(tags)
 
     def discard(self, tags: tuple[str, ...]) -> None:
-        residency.release(self._runner(), tags)
+        self._decoding().release(tags)
 
     def reload_weights(
         self,
@@ -177,7 +174,7 @@ class FuriosaWorker(WorkerBase):
         ):
             if value != default:
                 raise Refused(name, f"reload_weights reads only the served checkpoint; omit {name}")
-        residency.reload(self._runner())
+        self._decoding().reload()
 
     @override
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -210,15 +207,14 @@ class FuriosaWorker(WorkerBase):
         return sum(spec.page_size_bytes for spec in self.get_kv_cache_spec().values())
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
-        selection = self._runner().selection
-        match selection:
-            case Sampling():
-                return None
-            case Speculation():
-                drafts, selection.drafts = selection.drafts, None
-                return drafts
-            case _:
-                assert_never(selection)
+        runner = self._runner()
+        if not isinstance(runner, Causal):
+            return None
+        selection = runner.loaded.selection
+        if not isinstance(selection, Speculation):
+            return None
+        drafts, selection.drafts = selection.drafts, None
+        return drafts
 
     @override
     def add_lora(self, lora_request: LoRARequest) -> bool:
@@ -236,13 +232,20 @@ class FuriosaWorker(WorkerBase):
     def list_loras(self) -> set[int]:
         return self._adapters().ids()
 
-    def _runner(self) -> FuriosaModelRunner:
+    def _runner(self) -> Causal | Pooling | Encoder:
         if self.runner is None:
             raise RuntimeError("init_device must run before any other worker call")
         return self.runner
 
+    def _decoding(self) -> Causal | Pooling:
+        """The runner of a decoder, whose weights and caches sleep mode moves."""
+        runner = self._runner()
+        if isinstance(runner, Encoder):
+            raise NotImplementedError("sleep mode moves the memory of a decoder only")
+        return runner
+
     def _adapters(self) -> Adapters:
-        adapters = self._runner().adapters
-        if adapters is None:
+        runner = self._runner()
+        if isinstance(runner, Encoder) or (adapters := runner.loaded.adapters) is None:
             raise RuntimeError("LoRA is not enabled; start the server with --enable-lora")
         return adapters

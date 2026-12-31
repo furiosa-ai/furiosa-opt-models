@@ -1,0 +1,202 @@
+//! DiT: class-conditioned latent prediction assembled into one device entry.
+use crate::Module;
+use crate::modules::diffusion::AdaptiveNorm;
+use crate::modules::vision::Patch;
+use crate::modules::{attention, diffusion, feedforward, language};
+use crate::ops::image::{Grid, Image, SinCos, Unpatch};
+use crate::ops::modulation::{SplitGates, SplitModulation};
+use crate::ops::{
+    self,
+    embedding::Lookup,
+    linear::Coefficients,
+    pointwise::{
+        activation::{NewGelu, Silu},
+        add::Add,
+        gated,
+    },
+};
+use crate::tensor::scalar::Scalar;
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
+
+pub use crate::ops::lanes::Single;
+
+pub mod pipeline;
+
+/// Class-conditioned latent predictor with separate noise and variance channels.
+#[derive(DeviceSend)]
+pub struct Transformer2DModel {
+    /// Patch projection plus spatial position embedding.
+    pub embedding: Embedding,
+    /// Adaptive-normalization transformer layers.
+    pub layers: [Layer; LAYERS],
+    /// Conditioning-modulated projection to patch predictions.
+    pub head: Head,
+    /// Restores channel, row, column order from patch predictions.
+    pub unpatch: Unpatch<
+        Channels<OUT_CHANNELS>,
+        Height<SAMPLE_SIZE>,
+        Columns<SAMPLE_SIZE>,
+        Height<PATCH_SIZE>,
+        Columns<PATCH_SIZE>,
+    >,
+}
+
+type Embedding = language::ConditionedEmbedding<
+    Patch<Channels<IN_CHANNELS>, Hidden, Height<PATCH_SIZE>, Columns<PATCH_SIZE>>,
+    SinCos<Hidden, Height<PATCH_SIZE>, Columns<PATCH_SIZE>>,
+    Add,
+>;
+
+pub type Layer = diffusion::Adaptive<
+    Modulation<Width<6912>, SplitGates<Hidden>>,
+    Attention,
+    Mlp<Hidden, Width<4608>, Hidden, NewGelu>,
+    AdaptiveNorm,
+    gated::Add,
+>;
+
+/// Conditioning, activation, linear projection and split into adaptive modulation parameters.
+#[derive(DeviceSend)]
+pub struct Modulation<Packed: AxisName, Split> {
+    pub conditioning: Conditioning,
+    pub activation: Silu,
+    pub projection: Linear<Hidden, Packed>,
+    pub split: Split,
+}
+
+impl<I, C, A, P, O, Packed: AxisName, Split> Module<I> for Modulation<Packed, Split>
+where
+    Conditioning: Module<I, Output = C>,
+    Silu: for<'c> Module<&'c C, Output = A>,
+    Linear<Hidden, Packed>: for<'a> Module<&'a A, Output = P>,
+    Split: for<'p> Module<&'p P, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let embedded = self.conditioning.forward(&mut *device, input);
+        let activated = self.activation.forward(&mut *device, &embedded);
+        let projected = self.projection.forward(&mut *device, &activated);
+        self.split.forward(device, &projected)
+    }
+}
+
+/// Sinusoidal timestep embedding followed by its hidden-width feed-forward projection.
+#[derive(DeviceSend)]
+pub struct TimeEmbedding {
+    pub time: diffusion::Time<Width<256>>,
+    pub mlp: Mlp<Width<256>, Hidden, Hidden, Silu>,
+}
+
+pub type Conditioning = language::ConditionedEmbedding<
+    TimeEmbedding,
+    Lookup<HbmTensor<f32, m![1], m![Classes, {Symbol<Hidden>}]>>,
+    Add,
+>;
+
+type Mlp<In, Intermediate, Out, A> =
+    feedforward::Mlp<Linear<In, Intermediate>, A, Linear<Intermediate, Out>>;
+
+pub type Linear<In, Out> = Coefficients<f32, In, Out, 1>;
+
+type Attention = attention::Full<
+    attention::Projection<Linear<Hidden, Hidden>>,
+    ops::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
+    Linear<Hidden, Hidden>,
+>;
+
+type Head = diffusion::Head<
+    Modulation<Width<2304>, SplitModulation<Hidden>>,
+    AdaptiveNorm,
+    Linear<Hidden, Width<32>>,
+>;
+
+/// Four-channel latent image in channel, row, column order.
+pub type Sample = Image<Channels<IN_CHANNELS>, Height<SAMPLE_SIZE>, Columns<SAMPLE_SIZE>>;
+
+/// Noise and variance predictions, each occupying four channels.
+pub type Prediction = Image<Channels<OUT_CHANNELS>, Height<SAMPLE_SIZE>, Columns<SAMPLE_SIZE>>;
+
+/// Grid of 2×2 patches in a 32×32 latent image.
+pub type Patches =
+    Grid<Height<SAMPLE_SIZE>, Columns<SAMPLE_SIZE>, Height<PATCH_SIZE>, Columns<PATCH_SIZE>>;
+
+/// Class index, including the unconditional embedding-table entry.
+pub type Label = HbmTensor<i32, m![1], m![Single]>;
+
+type Condition = (Scalar<f32>, Label);
+
+/// Latent image and its timestep/class conditioning.
+#[derive(DeviceSend)]
+pub struct Context {
+    /// Current noisy latent image.
+    pub sample: Sample,
+    /// Training timestep followed by class index.
+    pub condition: Condition,
+}
+
+impl From<(Sample, Scalar<f32>, Label)> for Context {
+    fn from((sample, time, label): (Sample, Scalar<f32>, Label)) -> Self {
+        Self {
+            sample,
+            condition: (time, label),
+        }
+    }
+}
+
+/// Feature width of a token or conditioning vector.
+#[derive(Clone, Debug)]
+pub struct Width<const N: usize>;
+
+impl<const N: usize> AxisName for Width<N> {
+    const NAME: Ident = Ident::new("Width");
+    const SIZE: usize = N;
+}
+
+/// Spatial row count of a latent image.
+#[derive(Clone, Debug)]
+pub struct Height<const N: usize>;
+
+impl<const N: usize> AxisName for Height<N> {
+    const NAME: Ident = Ident::new("Height");
+    const SIZE: usize = N;
+}
+
+/// Spatial column count of a latent image.
+#[derive(Clone, Debug)]
+pub struct Columns<const N: usize>;
+
+impl<const N: usize> AxisName for Columns<N> {
+    const NAME: Ident = Ident::new("Columns");
+    const SIZE: usize = N;
+}
+
+/// Channel count of a latent image or predicted noise and variance.
+#[derive(Clone, Debug)]
+pub struct Channels<const N: usize>;
+
+impl<const N: usize> AxisName for Channels<N> {
+    const NAME: Ident = Ident::new("Channels");
+    const SIZE: usize = N;
+}
+
+axes![Classes = 1001, Heads = 16];
+
+/// Features of a row, its heads together: `num_attention_heads * attention_head_dim`.
+type Hidden = Width<1152>;
+
+/// Transformer layers: `num_layers`.
+const LAYERS: usize = 28;
+
+/// Channels of a latent sample: `in_channels`.
+const IN_CHANNELS: usize = 4;
+
+/// Channels of a prediction, its noise then its variance: `out_channels`.
+const OUT_CHANNELS: usize = 8;
+
+/// Rows and columns of a latent sample: `sample_size`.
+const SAMPLE_SIZE: usize = 32;
+
+/// Rows and columns of a patch: `patch_size`.
+const PATCH_SIZE: usize = 2;

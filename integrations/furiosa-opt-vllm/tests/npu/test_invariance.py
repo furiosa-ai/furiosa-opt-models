@@ -7,8 +7,8 @@ from array import array
 from typing import TYPE_CHECKING, Any, Final
 
 import pytest
-from conftest import leased_llm
 from integrations.conftest import INVENTORY, Row, Session
+from integrations.vllm_test_support import leased_llm
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 

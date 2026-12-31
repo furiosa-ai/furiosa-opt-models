@@ -1,6 +1,6 @@
 """The transfer connector's worker side: the engine cache as the target of a producer's writes.
 
-- `Receiver` exports the cache's storage from the chip once, a dma-buf for each run of layers
+- `Receiver` exports the caches' storage from the chip once, a dma-buf for each run of layers
   that lie back to back, so that a producer reaches cache bytes only; and keeps one session a
   producer: its side channel and the queue pair the producer writes through.
 - A load names a request's blocks to its producer and waits for the producer's answer on a thread
@@ -22,11 +22,12 @@ from typing import TYPE_CHECKING, Any, final
 
 from vllm.logger import init_logger
 
+import furiosa_opt_models as engine
 from furiosa_opt_kvlink import npu, verbs, wire
 from furiosa_opt_kvlink.layout import Geometry, extents
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    from collections.abc import Sequence
 
 # vLLM writes the records of its own loggers, so a failed load is reported through one.
 logger = init_logger("vllm.furiosa_opt_vllm.kvlink")
@@ -75,7 +76,7 @@ class Part:
 
 @dataclass(frozen=True)
 class Group:
-    """One engine cache group as producers fill it."""
+    """One engine cache as producers fill it."""
 
     geometry: Geometry
     layers: list[int]
@@ -102,20 +103,15 @@ class Group:
         }
 
 
-def storage(cache: engine.decoder.Cache, group: int) -> list[engine.HbmBuffer]:
-    """The storage of each layer of `cache`'s `group`-th group, in the group's layer order.
-
-    `cache.layers` lists every group's layers back to back in the order of the spec's groups.
-    The group's layers are found as the engine's `Cache::layer(group, id)` finds them, after the
-    layers of the groups before it, and only in a cache that lists exactly its groups' layers:
-    another listing would map a group to another's storage without a sign.
-    """
-    groups = cache.spec.groups
-    layers = cache.layers
-    if len(layers) != sum(len(entry.layers) for entry in groups):
-        raise NotImplementedError("the cache lists other layers than its groups name")
-    base = sum(len(prior.layers) for prior in groups[:group])
-    return layers[base : base + len(groups[group].layers)]
+def window(reach: engine.decoder.cache.Window) -> int | None:
+    """The positions a row of a cache reads back to under `reach`, if not its whole history."""
+    match reach:
+        case engine.decoder.cache.Window.Full():
+            return None
+        case engine.decoder.cache.Window.Sliding(width):
+            return width
+        case other:
+            raise NotImplementedError(f"a transfer fills no cache whose rows read {other!r}")
 
 
 @final
@@ -209,28 +205,33 @@ class Session:
 
 @final
 class Receiver:
-    """The cache `cache` on `chip`, whose blocks hold `block` positions, as producers fill it."""
+    """The paged caches `caches` of a decoder on `chip`, one for each of vLLM's cache groups, as
+    producers fill them."""
 
     def __init__(
         self,
-        cache: engine.decoder.Cache,
+        caches: Sequence[engine.decoder.Cache],
         chip: int,
-        block: int,
         device: str | None,
         timeout: float,
     ) -> None:
-        spec = cache.spec
         self.groups: list[Group] = []
         # Every dma-buf of the cache, which `shutdown` closes.
         self._exports: list[npu.Exported] = []
         try:
-            for index, group in enumerate(spec.groups):
-                layers = storage(cache, index)
-                page = spec.pools[group.pool].bytes
-                size = len(layers[0])
-                if any(len(layer) != size for layer in layers) or size != page * cache.blocks:
+            for cache in caches:
+                match cache.spec:
+                    case engine.decoder.cache.Spec.Paged(layers, block, page, reach):
+                        pass
+                    case other:
+                        raise NotImplementedError(f"a transfer fills paged caches, not {other!r}")
+                # Each layer's storage by the model layer it caches, as the cache itself names it.
+                found = [cache.layer(layer) for layer in layers]
+                held = [tensor for tensor in found if tensor is not None]
+                size = page * cache.count
+                if len(held) != len(layers) or any(tensor.nbytes != size for tensor in held):
                     raise NotImplementedError("a transfer fills cache layers of whole pages")
-                addresses = [layer.addr for layer in layers]
+                addresses = [tensor.addr for tensor in held]
                 # A region is writable by its peer: none spans what lies between two layers.
                 spans, owners = extents(addresses, size)
                 exports: list[npu.Exported] = []
@@ -243,7 +244,7 @@ class Receiver:
                 ]
                 geometry = Geometry(len(layers), size, page, block)
                 self.groups.append(
-                    Group(geometry, list(group.layers), starts, exports, owners, group.window)
+                    Group(geometry, list(layers), starts, exports, owners, window(reach))
                 )
         except BaseException:
             self._close()

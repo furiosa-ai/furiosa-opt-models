@@ -31,7 +31,7 @@ A change lands only on the merge queue's promise.
 - **A tree is checked once.**
   A pull request that is up to date with main and first in the queue lands the tree its own run passed, so its merge group runs `lint / source` alone.
 - **A pull request skips only what its diff cannot reach.**
-  A documentation-only diff runs `lint / source` alone; a Python-only diff skips Rust tests; a diff in `furiosa-opt-engine` or `furiosa-opt-python` skips upstream `furiosa-opt-models` device tests; and a diff inside one plugin runs that plugin's tests.
+  A documentation-only diff runs `lint / source` alone; a Python-only diff skips Rust tests; a diff in `furiosa-opt-models` or `furiosa-opt-python` skips upstream `furiosa-opt-kernels` device tests; and a diff inside one plugin runs that plugin's tests.
   Every unlisted path fails closed and runs the full suite, so a new directory is never skipped by omission.
 - **Measurements do not gate.**
   The merge queue does not measure, and the `bench` label only decides whether a pull request is measured.
@@ -112,7 +112,7 @@ A step's data sits beside its action: the dashboard definitions in `metrics/dash
 │   ├── lint.yml        # formatting, lints, docs and links
 │   ├── build.yml       # compiler, Rust test archive, wheels
 │   ├── test.yml        # CPU and NPU suites
-│   ├── bench.yml       # engine and serving measurements
+│   ├── bench.yml       # furiosa-opt-models and serving measurements
 │   ├── record.yml      # metrics and dashboards
 │   └── release.yml     # docs site or wheels
 └── actions/

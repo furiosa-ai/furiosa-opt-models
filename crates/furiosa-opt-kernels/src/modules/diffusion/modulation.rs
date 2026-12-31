@@ -1,0 +1,142 @@
+//! A gated residual whose norm the condition modulates, which each modulated block is built from,
+//! and the norm and the splits of the condition it reads.
+
+use crate::Module;
+use crate::ops::image::Vector;
+use furiosa_opt_std::prelude::*;
+
+/// A gated residual: normalizes with the modulation, runs the branch and gates its output in.
+#[derive(DeviceSend)]
+pub struct Modulated<Norm, Branch, Gate>(pub Norm, pub Branch, pub Gate);
+
+impl<'m, 'g, X, Y, Z, O, M, G, Norm, Branch, Gate> Module<(&X, (&'m M, &'g G))>
+    for Modulated<Norm, Branch, Gate>
+where
+    Norm: for<'x> Module<(&'x X, &'m M), Output = Y>,
+    Branch: for<'y> Module<&'y Y, Output = Z>,
+    Gate: for<'x, 'z> Module<(&'x X, &'z Z, &'g G), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (hidden, (modulation, gate)): (&X, (&'m M, &'g G)),
+    ) -> O {
+        let normalized = self.0.forward(&mut *device, (hidden, modulation));
+        let branch = self.1.forward(&mut *device, &normalized);
+        self.2.forward(device, (hidden, &branch, gate))
+    }
+}
+
+impl<'m, 'g, X, Y, Z, O, M, G, Norm, Branch, Gate, Env> Module<((&X, (&'m M, &'g G)), Env)>
+    for Modulated<Norm, Branch, Gate>
+where
+    Norm: for<'x> Module<(&'x X, &'m M), Output = Y>,
+    Branch: for<'y> Module<(&'y Y, Env), Output = Z>,
+    Gate: for<'x, 'z> Module<(&'x X, &'z Z, &'g G), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((hidden, (modulation, gate)), env): ((&X, (&'m M, &'g G)), Env),
+    ) -> O {
+        let normalized = self.0.forward(&mut *device, (hidden, modulation));
+        let branch = self.1.forward(&mut *device, (&normalized, env));
+        self.2.forward(device, (hidden, &branch, gate))
+    }
+}
+
+/// The branch's slot is the state; the norm reads the modulation, the gate its gate.
+impl<'m, 'g, X, Y, Z, O, M, G, S, Norm, Branch, Gate, Env> Module<((&X, (&'m M, &'g G)), Env, S)>
+    for Modulated<Norm, Branch, Gate>
+where
+    Norm: for<'x> Module<(&'x X, &'m M), Output = Y>,
+    Branch: for<'y> Module<(&'y Y, Env, S), Output = Z>,
+    Gate: for<'x, 'z> Module<(&'x X, &'z Z, &'g G), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((hidden, (modulation, gate)), env, state): ((&X, (&'m M, &'g G)), Env, S),
+    ) -> O {
+        let normalized = self.0.forward(&mut *device, (hidden, modulation));
+        let branch = self.1.forward(&mut *device, (&normalized, env, state));
+        self.2.forward(device, (hidden, &branch, gate))
+    }
+}
+
+/// Adaptive normalization shift followed by scale.
+pub type Modulation<Width> = (Vector<Width>, Vector<Width>);
+
+/// Attention and feed-forward modulation, each paired with its residual gate.
+pub type Gates<Width> = (
+    (Modulation<Width>, Vector<Width>),
+    (Modulation<Width>, Vector<Width>),
+);
+
+/// Apply affine-free layer norm, then multiply by `1 + scale` and add shift.
+#[derive(DeviceSend)]
+pub struct AdaptiveNorm {
+    /// Stabilizer added to the normalization variance.
+    pub epsilon: HbmTensor<f32, m![1], m![1]>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::Topology;
+    use std::cell::RefCell;
+
+    struct Norm<'t>(&'t RefCell<Vec<&'static str>>);
+
+    impl Module<(&i32, &i32)> for Norm<'_> {
+        type Output = i32;
+
+        fn forward(&self, _: &mut Device, (hidden, modulation): (&i32, &i32)) -> i32 {
+            self.0.borrow_mut().push("norm");
+            hidden + modulation
+        }
+    }
+
+    struct Branch<'t>(&'t RefCell<Vec<&'static str>>);
+
+    impl Module<(&i32, (), &mut i32)> for Branch<'_> {
+        type Output = i32;
+
+        fn forward(&self, _: &mut Device, (hidden, (), state): (&i32, (), &mut i32)) -> i32 {
+            self.0.borrow_mut().push("branch");
+            *state += hidden;
+            *state
+        }
+    }
+
+    struct Gate<'t>(&'t RefCell<Vec<&'static str>>);
+
+    impl Module<(&i32, &i32, &i32)> for Gate<'_> {
+        type Output = i32;
+
+        fn forward(&self, _: &mut Device, (hidden, branch, gate): (&i32, &i32, &i32)) -> i32 {
+            self.0.borrow_mut().push("gate");
+            hidden + branch * gate
+        }
+    }
+
+    /// Modulation affects the branch input; gating adds that branch to the original hidden value.
+    #[test]
+    fn gates_conditioned_branch() {
+        let _lease = DEVICE.blocking_lock();
+        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
+        let trace = &RefCell::new(Vec::new());
+        let mut state = 11;
+        let output = Modulated(Norm(trace), Branch(trace), Gate(trace))
+            .forward(device, ((&2, (&3, &7)), (), &mut state));
+        assert_eq!((output, state), (114, 16));
+        assert_eq!(*trace.borrow(), ["norm", "branch", "gate"]);
+    }
+}

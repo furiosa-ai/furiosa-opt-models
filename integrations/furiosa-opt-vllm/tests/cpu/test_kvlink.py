@@ -1,14 +1,15 @@
-"""How the transfer connector's worker side maps the engine cache to memory regions, against a
-cache of made-up addresses and a chip that exports descriptors of `/dev/null`."""
+"""How the transfer connector's worker side maps the engine caches to memory regions, against
+caches of made-up addresses and a chip that exports descriptors of `/dev/null`."""
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, cast
 
 import pytest
 
+import furiosa_opt_models as engine
 from furiosa_opt_kvlink import npu
 from furiosa_opt_vllm.kvlink import receive
 
@@ -25,39 +26,27 @@ SIZE = BLOCKS * PAGE
 @dataclass
 class Buffer:
     addr: int
-    size: int = SIZE
-
-    def __len__(self) -> int:
-        return self.size
-
-
-@dataclass
-class Pool:
-    bytes: int = PAGE
-
-
-@dataclass
-class Entry:
-    layers: range
-    pool: int = 0
-    window: int | None = None
-
-
-@dataclass
-class Spec:
-    groups: list[Entry]
-    pools: list[Pool] = field(default_factory=lambda: [Pool()])
+    nbytes: int = SIZE
 
 
 @dataclass
 class Cache:
-    spec: Spec
-    layers: list[Buffer]
-    blocks: int = BLOCKS
+    """A cache of one spec whose layers lie at made-up addresses."""
+
+    spec: engine.decoder.cache.Spec
+    held: dict[int, Buffer]
+    count: int = BLOCKS
+
+    def layer(self, layer_id: int) -> Buffer | None:
+        return self.held.get(layer_id)
 
 
-def cache(groups: list[Entry], addresses: list[int]) -> Any:
-    return Cache(Spec(groups), [Buffer(address) for address in addresses])
+def cache(layers: range, addresses: list[int], reach: int | None = None) -> Any:
+    window = engine.decoder.cache.Window
+    spec = engine.decoder.cache.Spec.Paged(
+        list(layers), 16, PAGE, window.Full() if reach is None else window.Sliding(reach)
+    )
+    return Cache(spec, {layer: Buffer(at) for layer, at in zip(layers, addresses, strict=True)})
 
 
 @pytest.fixture
@@ -86,17 +75,21 @@ def is_open(descriptor: int) -> bool:
     return True
 
 
-def test_storage_finds_a_group_after_the_groups_before_it() -> None:
-    groups = [Entry(range(0, 2)), Entry(range(2, 5)), Entry(range(5, 6))]
-    held = cache(groups, [100, 200, 300, 400, 500, 600])
-    found = [[layer.addr for layer in receive.storage(held, index)] for index in range(3)]
-    assert found == [[100, 200], [300, 400, 500], [600]]
+def test_receiver_refuses_a_cache_that_holds_no_storage_of_a_layer(
+    exported: list[tuple[int, int, int]],
+) -> None:
+    held = cache(range(0, 2), [1 << 20, (1 << 20) + SIZE])
+    del held.held[1]
+    with pytest.raises(NotImplementedError, match="whole pages"):
+        _ = receive.Receiver([held], 0, "fake0", 1.0)
+    assert exported == []
 
 
-def test_storage_refuses_a_cache_that_lists_other_layers_than_its_groups() -> None:
-    held = cache([Entry(range(0, 2)), Entry(range(2, 4))], [100, 200, 300])
-    with pytest.raises(NotImplementedError, match="other layers"):
-        _ = receive.storage(held, 1)
+def test_receiver_refuses_a_cache_of_recurrent_state(exported: list[tuple[int, int, int]]) -> None:
+    spec = engine.decoder.cache.Spec.Recurrent([0], 64)
+    with pytest.raises(NotImplementedError, match="paged caches"):
+        _ = receive.Receiver([cast("Any", Cache(spec, {0: Buffer(0)}))], 0, "fake0", 1.0)
+    assert exported == []
 
 
 def test_receiver_exports_each_group_from_its_own_layers(
@@ -104,9 +97,9 @@ def test_receiver_exports_each_group_from_its_own_layers(
 ) -> None:
     base = 1 << 20
     # Two groups whose layers interleave in device memory, with a gap before the last layer.
-    groups = [Entry(range(0, 2)), Entry(range(2, 4), window=1024)]
     addresses = [base, base + 2 * SIZE, base + SIZE, base + 16 * SIZE]
-    receiver = receive.Receiver(cache(groups, addresses), 0, 16, "fake0", 1.0)
+    caches = [cache(range(0, 2), addresses[:2]), cache(range(2, 4), addresses[2:], reach=1024)]
+    receiver = receive.Receiver(caches, 0, "fake0", 1.0)
     try:
         first, second = receiver.groups
         assert (first.layers, second.layers) == ([0, 1], [2, 3])
@@ -135,7 +128,7 @@ def test_receiver_joins_consecutive_layers_in_one_export(
 ) -> None:
     base = (1 << 20) + 128
     receiver = receive.Receiver(
-        cache([Entry(range(0, 3))], [base + SIZE, base, base + 2 * SIZE]), 0, 16, "fake0", 1.0
+        [cache(range(0, 3), [base + SIZE, base, base + 2 * SIZE])], 0, "fake0", 1.0
     )
     try:
         (group,) = receiver.groups
@@ -149,9 +142,9 @@ def test_receiver_joins_consecutive_layers_in_one_export(
 def test_receiver_that_fails_to_export_closes_what_it_exported(
     exported: list[tuple[int, int, int]],
 ) -> None:
-    held = cache([Entry(range(0, 1)), Entry(range(1, 2))], [1 << 20, -SIZE])
+    caches = [cache(range(0, 1), [1 << 20]), cache(range(1, 2), [-SIZE])]
     with pytest.raises(OSError, match="refuses"):
-        _ = receive.Receiver(held, 0, 16, "fake0", 1.0)
+        _ = receive.Receiver(caches, 0, "fake0", 1.0)
     assert len(exported) == 1
     assert not is_open(exported[0][2])
 
@@ -169,7 +162,7 @@ def test_group_describes_each_layer_by_the_region_of_its_export(
 
     base = 1 << 20
     receiver = receive.Receiver(
-        cache([Entry(range(0, 3))], [base + 8 * SIZE, base, base + SIZE]), 0, 16, "fake0", 1.0
+        [cache(range(0, 3), [base + 8 * SIZE, base, base + SIZE])], 0, "fake0", 1.0
     )
     try:
         link = Link()

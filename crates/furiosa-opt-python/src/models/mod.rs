@@ -1,0 +1,491 @@
+//! Model roots: `Decoder`, `CausalLM`, `Classifier`, `Diffusion`, `Vision` and `Audio`, and the
+//! LoRA `Adapter` a decoder root opens.
+//!
+//! - A framework validates a model root from a `Checkpoint` in `host.Storage` without a device, then
+//!   stages its weights in `host.Dram` or loads them into `device.Dram` to run calls.
+//! - A Python class holds its root in a [`ModelMemory`], which moves it between those memories and
+//!   updates its weights.
+
+use crate::Error;
+use crate::checkpoint::named_tensors;
+use crate::tensor::{Device, Submitted};
+use furiosa_opt_models as models;
+use furiosa_opt_std::prelude;
+use pyo3::exceptions::PyTypeError;
+use pyo3::prelude::*;
+use pyo3_stub_gen::{PyStubType, TypeInfo};
+use std::collections::BTreeMap;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
+
+/// Evaluates `$use` with the value of `$held`, an [`InMemory`], bound to `$model` whichever memory
+/// holds it; the second form also binds `$memory` to that memory's variant.
+macro_rules! match_memory {
+    ($held:expr, $model:ident => $use:expr) => {
+        match $held {
+            $crate::models::InMemory::Storage($model) => $use,
+            $crate::models::InMemory::Host($model) => $use,
+            $crate::models::InMemory::Device($model) => $use,
+        }
+    };
+    ($held:expr, $memory:ident($model:ident) => $use:expr) => {
+        match $held {
+            $crate::models::InMemory::Storage($model) => {
+                use $crate::models::InMemory::Storage as $memory;
+                $use
+            }
+            $crate::models::InMemory::Host($model) => {
+                use $crate::models::InMemory::Host as $memory;
+                $use
+            }
+            $crate::models::InMemory::Device($model) => {
+                use $crate::models::InMemory::Device as $memory;
+                $use
+            }
+        }
+    };
+}
+
+pub(crate) mod decoder;
+pub(crate) mod diffusion;
+pub(crate) mod encoder;
+
+pub(crate) use decoder::{Adapter, CausalLM, Classifier, Decoder, Quantization};
+pub(crate) use diffusion::Diffusion;
+pub(crate) use encoder::{Audio, Vision};
+
+/// The tensors of a `replace` or `overwrite` by their checkpoint names: stored ones as they are, and
+/// a snapshot of each in `host.Dram`.
+struct Updates(BTreeMap<String, models::Tensor<models::host::Storage>>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Updates {
+    type Error = PyErr;
+
+    fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        named_tensors(&object, |tensor| Ok(tensor.snapshot(object.py())?)).map(Self)
+    }
+}
+
+/// `dict` is invariant, so one of mixed memories is a type of its own.
+impl PyStubType for Updates {
+    fn type_output() -> TypeInfo {
+        TypeInfo::unqualified(
+            "dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]] \
+             | dict[str, Tensor[host.Storage] | Tensor[host.Dram]]",
+        )
+    }
+}
+
+/// A value in the memory it lies in: stored, on the host, or on a device.
+enum InMemory<S, H, D> {
+    Storage(S),
+    Host(H),
+    Device(D),
+}
+
+impl<S, H, D> InMemory<S, H, D> {
+    /// The value, refused unless it lies in host memory.
+    fn staged(&self, kind: &str) -> PyResult<&H> {
+        match self {
+            Self::Host(value) => Ok(value),
+            Self::Storage(_) => Err(PyTypeError::new_err(format!(
+                "{kind} is in host.Storage; call to_host() first"
+            ))),
+            Self::Device(_) => Err(already(kind, "device.Dram")),
+        }
+    }
+
+    /// The value, refused unless it lies on a device.
+    fn placed(&self, kind: &str) -> PyResult<&D> {
+        match self {
+            Self::Device(value) => Ok(value),
+            Self::Storage(_) | Self::Host(_) => Err(PyTypeError::new_err(format!(
+                "{kind} is not in device.Dram; call to_device(device) first"
+            ))),
+        }
+    }
+}
+
+/// A root or an adapter in any memory, which another thread may overwrite outside `host.Storage`.
+struct ModelMemory<S, H, D> {
+    /// What messages call the model.
+    kind: &'static str,
+    held: InMemory<S, RwLock<H>, RwLock<D>>,
+}
+
+impl<S: Sync, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
+    fn stored(kind: &'static str, model: S) -> Self {
+        let held = InMemory::Storage(model);
+        Self { kind, held }
+    }
+
+    /// The model, refused unless it lies on a device.
+    fn placed(&self) -> PyResult<&RwLock<D>> {
+        self.held.placed(self.kind)
+    }
+
+    /// The model in host memory, as `stage` reads it from its checkpoint or `download` from the
+    /// device that holds it.
+    fn move_to_host(
+        &self,
+        py: Python<'_>,
+        device: Option<&Device>,
+        stage: impl FnOnce(&S) -> Result<H, models::Error> + Send,
+        download: impl FnOnce(&D, &mut prelude::Device) -> Result<H, models::Error> + Send,
+    ) -> Result<Self, Error> {
+        let host = match &self.held {
+            InMemory::Storage(model) => {
+                Device::refuse(device, self.kind)?;
+                py.detach(|| stage(model))?
+            }
+            InMemory::Host(_) => return Err(already(self.kind, "host.Dram").into()),
+            InMemory::Device(model) => Device::require(device, self.kind)?
+                .run(py, |context| download(&shared(model), &mut context.device))?,
+        };
+        Ok(Self {
+            kind: self.kind,
+            held: InMemory::Host(RwLock::new(host)),
+        })
+    }
+
+    /// The model on `device`, as `load` reads it from its checkpoint or `upload` from host memory.
+    fn move_to_device(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        load: impl FnOnce(&S, &mut prelude::Device) -> Result<D, models::Error> + Send,
+        upload: impl FnOnce(&H, &mut prelude::Device) -> Result<D, models::Error> + Send,
+    ) -> Result<Self, Error> {
+        let placed = match &self.held {
+            InMemory::Storage(model) => {
+                device.run(py, |context| load(model, &mut context.device))?
+            }
+            InMemory::Host(model) => {
+                device.run(py, |context| upload(&shared(model), &mut context.device))?
+            }
+            InMemory::Device(_) => return Err(already(self.kind, "device.Dram").into()),
+        };
+        Ok(Self {
+            kind: self.kind,
+            held: InMemory::Device(RwLock::new(placed)),
+        })
+    }
+
+    /// The model, for a thread that holds the GIL: while another thread overwrites it, this one
+    /// waits for it without the GIL.
+    fn read(&self, py: Python<'_>) -> InMemory<&S, RwLockReadGuard<'_, H>, RwLockReadGuard<'_, D>> {
+        fn read<'a, M: Send + Sync>(
+            model: &'a RwLock<M>,
+            py: Python<'_>,
+        ) -> RwLockReadGuard<'a, M> {
+            loop {
+                match model.try_read() {
+                    Ok(model) => return model,
+                    Err(TryLockError::Poisoned(model)) => return model.into_inner(),
+                    Err(TryLockError::WouldBlock) => py.detach(|| drop(model.read())),
+                }
+            }
+        }
+        match &self.held {
+            InMemory::Storage(model) => InMemory::Storage(model),
+            InMemory::Host(model) => InMemory::Host(read(model, py)),
+            InMemory::Device(model) => InMemory::Device(read(model, py)),
+        }
+    }
+}
+
+impl<K: Send + Sync>
+    ModelMemory<
+        models::Model<K, models::host::Storage>,
+        models::Model<K, models::host::Dram>,
+        models::Model<K, models::device::Dram>,
+    >
+{
+    fn to_host(&self, py: Python<'_>, device: Option<&Device>) -> Result<Self, Error> {
+        self.move_to_host(
+            py,
+            device,
+            |model| model.to_host(),
+            |model, device| model.to_host(device),
+        )
+    }
+
+    fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        self.move_to_device(
+            py,
+            device,
+            |model, device| model.to_device(device),
+            |model, device| model.to_device(device),
+        )
+    }
+
+    fn replace(
+        &self,
+        py: Python<'_>,
+        updates: &Updates,
+        device: Option<&Device>,
+    ) -> Result<Self, Error> {
+        let held = match &self.held {
+            InMemory::Storage(_) => return Err(unloaded(self.kind)),
+            InMemory::Host(model) => {
+                Device::refuse(device, self.kind)?;
+                let next = py.detach(|| shared(model).replace(&updates.0))?;
+                InMemory::Host(RwLock::new(next))
+            }
+            InMemory::Device(model) => {
+                let device = Device::require(device, self.kind)?;
+                let next = device.run(py, |context| {
+                    shared(model).replace(&mut context.device, &updates.0)
+                })?;
+                InMemory::Device(RwLock::new(next))
+            }
+        };
+        Ok(Self {
+            kind: self.kind,
+            held,
+        })
+    }
+
+    fn overwrite(
+        &self,
+        py: Python<'_>,
+        updates: &Updates,
+        device: Option<&Device>,
+    ) -> Result<(), Error> {
+        match &self.held {
+            InMemory::Storage(_) => return Err(unloaded(self.kind)),
+            InMemory::Host(model) => {
+                Device::refuse(device, self.kind)?;
+                py.detach(|| {
+                    let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
+                    model.overwrite(&updates.0)
+                })?;
+            }
+            InMemory::Device(model) => {
+                Device::require(device, self.kind)?.run(py, |context| {
+                    let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
+                    model.overwrite(&mut context.device, &updates.0)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The model in `model`, for a thread without the GIL.
+fn shared<M>(model: &RwLock<M>) -> RwLockReadGuard<'_, M> {
+    model.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Submits the copy of the `packed` metadata of a call to `device` and returns the placed one,
+/// which the device fills before a call reads it.
+fn place<L: Send + Sync + 'static>(
+    py: Python<'_>,
+    packed: &models::Metadata<L, models::host::Dram>,
+    device: &Device,
+) -> Result<models::Metadata<L>, Error> {
+    let (placed, copy) = device.transfer(py, async |device| {
+        let mut placed = models::Metadata::<L>::empty(device, packed)?;
+        let copy = packed.to_device(device).output(&mut placed).submit();
+        Ok::<_, Error>((placed, copy))
+    })?;
+    // A copy that already failed raises here; a later failure raises where a result is read.
+    Submitted::new(py, copy)?;
+    Ok(placed)
+}
+
+/// The refusal to move a `kind` into `memory`, where it already lies.
+fn already(kind: &str, memory: &str) -> PyErr {
+    PyTypeError::new_err(format!("{kind} is already in {memory}"))
+}
+
+/// The refusal to update the weights of a `kind` that has loaded none.
+fn unloaded(kind: &str) -> Error {
+    PyTypeError::new_err(format!(
+        "{kind} is in host.Storage; load it with to_host() or to_device(device) first"
+    ))
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint;
+    use crate::tensor::memory::{device, host};
+
+    /// Updates are a `dict` of host or stored tensors by name; anything else raises `TypeError`.
+    #[test]
+    fn reads_updates_from_named_tensors() {
+        Python::initialize();
+        Python::attach(|py| {
+            let scope = checkpoint::tests::scope(py);
+            let read = |code: &std::ffi::CStr| {
+                (py.eval(code, Some(&scope), None).unwrap()).extract::<Updates>()
+            };
+            let stored = c"{'w': Tensor.from_bytes('uint8', [2], b'ab')}";
+            let Updates(updates) = read(stored).unwrap();
+            let tensor = &updates["w"];
+            assert_eq!((tensor.shape(), tensor.bytes()), (&[2][..], &b"ab"[..]));
+            for code in [
+                c"{'w': Tensor([97, 98], dtype='uint8')}",
+                c"{'w': Tensor([97, 98], dtype='uint8'), 'v': Tensor.from_bytes('uint8', [1], b'a')}",
+            ] {
+                let Updates(updates) = read(code).unwrap();
+                let tensor = &updates["w"];
+                assert_eq!(tensor.shape(), [2]);
+                assert_eq!(tensor.bytes(), b"ab");
+            }
+            for refused in [
+                c"None",
+                c"1",
+                c"{'w': 1}",
+                c"{1: Tensor([1])}",
+                c"Checkpoint({}, {'w': Tensor([1])})",
+            ] {
+                let error = read(refused).err().unwrap();
+                assert!(error.is_instance_of::<PyTypeError>(py), "{refused:?}");
+            }
+        });
+    }
+
+    /// A value that is not in host memory is refused by the memory it lies in.
+    #[test]
+    fn names_the_memory_of_a_value_not_staged() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (held, reason) in [
+                (
+                    InMemory::Storage(()),
+                    "metadata is in host.Storage; call to_host() first",
+                ),
+                (InMemory::Device(()), "metadata is already in device.Dram"),
+            ] {
+                let held: InMemory<(), (), ()> = held;
+                let error = held.staged("metadata").unwrap_err();
+                assert_eq!(error.value(py).to_string(), reason);
+            }
+        });
+    }
+
+    /// A root opens its own checkpoints, and in `host.Storage` refuses calls that need weights.
+    #[test]
+    fn opens_each_root_in_storage() {
+        Python::initialize();
+        Python::attach(|py| {
+            let scope = checkpoint::tests::scope(py);
+            let classes = [
+                ("Stored", py.get_type::<host::Storage>()),
+                ("Staged", py.get_type::<host::Dram>()),
+                ("Placed", py.get_type::<device::Dram>()),
+                ("Decoder", py.get_type::<Decoder>()),
+                ("CausalLM", py.get_type::<CausalLM>()),
+                ("Classifier", py.get_type::<Classifier>()),
+                ("Adapter", py.get_type::<Adapter>()),
+                ("Diffusion", py.get_type::<Diffusion>()),
+                ("Vision", py.get_type::<Vision>()),
+                ("Audio", py.get_type::<Audio>()),
+            ];
+            for (name, class) in classes {
+                scope.set_item(name, class).unwrap();
+            }
+            let code = c"
+for root in (Decoder, CausalLM, Classifier, Adapter, Diffusion, Vision, Audio, Tensor):
+    for memory in (Stored, Staged, Placed):
+        assert root[memory].__origin__ is root
+qwen3 = {
+    'hidden_size': 1024,
+    'intermediate_size': 3072,
+    'num_hidden_layers': 28,
+    'num_attention_heads': 16,
+    'num_key_value_heads': 8,
+    'head_dim': 128,
+    'vocab_size': 151936,
+    'rms_norm_eps': 1e-6,
+    'max_position_embeddings': 40960,
+    'rope_scaling': None,
+    'rope_theta': 1000000,
+    'tie_word_embeddings': True,
+    'use_sliding_window': False,
+    'attention_bias': False,
+}
+def refuses(call, error, reason=None):
+    try:
+        call()
+    except error as raised:
+        assert reason is None or str(raised) == reason, raised
+    else:
+        raise AssertionError(reason or error)
+def checkpoint(architecture):
+    return Checkpoint({'config.json': {**qwen3, 'architectures': [architecture]}})
+roots = {
+    Decoder: (checkpoint('Qwen3Model'), 'decoder'),
+    CausalLM: (checkpoint('Qwen3ForCausalLM'), 'causal language model'),
+    Classifier: (checkpoint('Qwen3ForSequenceClassification'), 'sequence classifier'),
+}
+unloaded = '{} is in host.Storage; load it with to_host() or to_device(device) first'
+opened = {}
+for root, (source, kind) in roots.items():
+    opened[root] = model = root(source)
+    assert model.spec.architecture == source.configs['config.json']['architectures'][0]
+    refuses(lambda: model.replace({}), TypeError, unloaded.format(kind))
+    refuses(lambda: model.overwrite({}), TypeError, unloaded.format(kind))
+    refuses(lambda: model(None, None, None, None), TypeError)
+    refuses(lambda: model.metadata([], []), TypeError)
+    for other, (source, _) in roots.items():
+        if other is not root:
+            refuses(lambda: root(source), NotImplementedError)
+labelled = opened[Classifier].spec
+assert labelled.num_labels == 2 and labelled == Classifier(roots[Classifier][0]).spec
+assert repr(labelled).startswith(\"Spec(architecture='Qwen3ForSequenceClassification', \")
+assert repr(labelled).endswith(', num_labels=2)'), labelled
+spec = opened[CausalLM].spec
+assert spec == CausalLM(roots[CausalLM][0]).spec != opened[Decoder].spec
+(cache,) = spec.cache
+assert cache.layers == list(range(28))
+assert repr(cache).startswith('Spec.Paged([0, 1, '), cache
+assert repr(spec).startswith(\"Spec(architecture='Qwen3ForCausalLM', \"), spec
+assert repr(cache) in repr(spec) and spec.rows > 0 and spec.window > 0, spec
+assert cache.fit(0) == 0 and 0 < cache.fit(2**30) <= cache.capacity
+assert spec.adapters.slots > 0 and spec.adapters.rank > 0
+assert repr(spec.adapters) in repr(spec), spec
+assert spec.num_labels is None and labelled.adapters is None
+adapter = opened[CausalLM].adapter(Checkpoint({'adapter_config.json': {'peft_type': 'LORA', 'r': 8}}))
+assert type(adapter) is Adapter
+for refused in ({'adapter_config.json': {'peft_type': 'LOHA'}}, {'config.json': {'r': 8}}):
+    refuses(lambda: opened[CausalLM].adapter(Checkpoint(refused)), ValueError)
+media = Checkpoint({'config.json': {
+    'model_type': 'gemma4_unified',
+    'text_config': {'hidden_size': 3840},
+    'vision_config': {
+        'mm_embed_dim': 3840,
+        'mm_posemb_size': 1120,
+        'patch_size': 16,
+        'pooling_kernel_size': 3,
+        'rms_norm_eps': 1e-6,
+    },
+    'audio_config': {'audio_embed_dim': 640, 'rms_norm_eps': 1e-6},
+    'architectures': ['Gemma4UnifiedForConditionalGeneration'],
+}})
+for root, width in ((Vision, 6912), (Audio, 640)):
+    model = root(media)
+    assert repr(model.spec) == (
+        \"Spec(architecture='Gemma4UnifiedForConditionalGeneration', size='12B', \"
+        f\"precision='bfloat16', chips=1, input={width}, output=3840)\"
+    ), model.spec
+    assert model.spec == root(media).spec
+    refuses(lambda: model(None, []), TypeError)
+    refuses(lambda: model.replace({}), TypeError)
+    refuses(lambda: model.overwrite({}), TypeError)
+pipeline = Checkpoint({'model_index.json': {'_class_name': 'MiniMaxH3Pipeline'}})
+refuses(lambda: Diffusion(pipeline, chips=0), ValueError)
+refuses(lambda: Diffusion(pipeline, chips=1), NotImplementedError)
+refuses(lambda: Diffusion(pipeline, architecture='Unknown'), NotImplementedError)
+refuses(
+    lambda: Diffusion(pipeline, chips=4, architecture='MiniMaxH3Pipeline'),
+    ValueError,
+    'missing from the checkpoint: model_index.json:transformer',
+)
+";
+            py.run(code, Some(&scope), None).unwrap();
+        });
+    }
+}

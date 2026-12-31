@@ -36,7 +36,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 
 from furiosa_opt_kvlink.layout import layer_index
 from furiosa_opt_vllm.kvlink.receive import Load, Part, Receiver, Release
@@ -45,6 +44,8 @@ from furiosa_opt_vllm.kvlink.send import Held, Sender
 logger = init_logger("vllm.furiosa_opt_vllm.kvlink")
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import torch
     from vllm.config import VllmConfig
     from vllm.forward_context import ForwardContext
@@ -54,7 +55,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 @dataclass
@@ -177,19 +178,22 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
         self._finished: list[Held] = []
         self._sender: Sender | None = None
         self._model = str(vllm_config.model_config.model)
-        self.kind = "bfloat16"
-        """The dtype the engine cache stores keys and values in, which the runner sets."""
 
-    def register(self, cache: engine.decoder.Cache, chips: int) -> None:
-        """Receive into the blocks of `cache`, whose layers lie on one chip, from now on: vLLM
-        registers caches as torch tensors, which the engine's cache layers are not."""
-        if chips != 1:
+    def register(
+        self, caches: Sequence[engine.decoder.Cache], device: engine.Device, kind: str
+    ) -> None:
+        """Receive into the blocks of `caches`, one for each of vLLM's cache groups, from now on.
+        They lie on `device`, of one chip, and store keys and values as `kind`: vLLM registers
+        caches as torch tensors, which the engine's cache layers are not."""
+        chips = device.placement.chips
+        if len(chips) != 1:
             raise NotImplementedError("a prompt is transferred into the cache of one chip")
-        chip = current_platform.device_id_to_physical_device_id(0)
-        device = None if self._device is None else str(self._device)
-        self._receiver = Receiver(cache, chip, self._block, device, self._timeout)
-        # Either side of a transfer learns what the cache's rows hold.
-        element, scales = rows(self.kind, self._model, self._receiver)
+        name = None if self._device is None else str(self._device)
+        self._receiver = Receiver(caches, chips[0], name, self._timeout)
+        if any(group.geometry.block != self._block for group in self._receiver.groups):
+            raise NotImplementedError("a transfer fills caches paged in vLLM's block size")
+        # Either side of a transfer learns what the caches' rows hold.
+        element, scales = rows(kind, self._model, self._receiver)
         self._receiver.element, self._receiver.scales = element, scales
         if self._producing:
             self._sender = Sender(

@@ -1,5 +1,4 @@
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Final, Literal, TypedDict, get_args
 
 import pytest
@@ -35,10 +34,11 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
-import furiosa_opt_engine as engine
-from furiosa_opt_vllm import kvlink, offload
-from furiosa_opt_vllm.additional import Placement, Section
-from furiosa_opt_vllm.admission import Draft, Method, Refused, encoder_options, quantization
+import furiosa_opt_models as engine
+from furiosa_opt_vllm import Refused, checkpoint, kvlink
+from furiosa_opt_vllm.decoder.cache import offload
+from furiosa_opt_vllm.decoder.config import Placement, Section, quantization
+from furiosa_opt_vllm.decoder.speculative import Draft, Method
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
 # Every speculative method vLLM names.
@@ -53,6 +53,9 @@ UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
         {"chips": [1, 1], "pes": [0, 8]},
         {"chips": [True], "pes": [0, 8]},
         {"chips": [1], "pes": [4, 2]},
+        {"chips": [256], "pes": [0, 8]},
+        {"chips": [1], "pes": [0, 256]},
+        {"chips": [1], "pes": [0, 9]},
     ],
 )
 def test_refuses_bad_placement(placement: dict[str, list[int]]) -> None:
@@ -65,11 +68,12 @@ def test_refuses_bad_placement(placement: dict[str, list[int]]) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-def test_keeps_given_placement() -> None:
+def test_keeps_given_placement(served: Path) -> None:
     """The plugin's section keeps a draft placement's chips in rank order and its PE range."""
-    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
-    config.additional_config = {"furiosa": {"draft_placement": {"chips": [3, 1], "pes": [2, 6]}}}
-    assert Section.parse(config).draft_placement == Placement(chips=(3, 1), pes=(2, 6))
+    arguments = drafting(served, Overrides())
+    arguments.additional_config = {"furiosa": {"draft_placement": {"chips": [3, 1], "pes": [2, 6]}}}
+    placement = Section.parse(arguments.create_engine_config()).draft_placement
+    assert placement == Placement(chips=(3, 1), pes=(2, 6))
 
 
 def test_opens_visible_chips(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -104,12 +108,28 @@ def test_refuses_unserved_requests(
     assert error.value.option == option
 
 
-def test_refuses_tensor_parallel_encoder_only() -> None:
-    """The encoder-only loader uses rank 0's chip and refuses tensor parallelism it cannot honor."""
-    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2))
-    with pytest.raises(Refused) as error:
-        encoder_options(config)
-    assert error.value.option == "tensor_parallel_size"
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("option", "value"), [("tensor_parallel_size", 2), ("quantization", "fp8_per_tensor")]
+)
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+def test_refuses_encoder_only_load_options(tmp_path: Path, option: str, value: object) -> None:
+    """An encoder-only instance loads a BF16 checkpoint's own weights on rank 0's chip alone."""
+    config = AutoConfig.from_pretrained(
+        "unsloth/gemma-4-12b-it-NVFP4",
+        revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
+    )
+    del config.quantization_config
+    config.save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector", ec_role="ec_producer"
+        ),
+    )
+    setattr(arguments, option, value)
+    assert refusal(arguments) == option
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -135,9 +155,7 @@ def test_refuses_encoder_only_without_a_registered_adapter(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize("name", sorted(UPSTREAM - set(Method)))
-@pytest.mark.feature(
-    "Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models)", when="unsupported"
-)
+@pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
 def test_refuses_unbuilt_methods(name: str) -> None:
     """Admission refuses every speculative method vLLM names but ngram, suffix and a draft model."""
     with pytest.raises(Refused) as error:
@@ -242,6 +260,8 @@ def drafting(checkpoint: Path, settings: Overrides) -> EngineArgs:
         ),
         (Overrides(use_heterogeneous_vocab=True), "speculative_config.use_heterogeneous_vocab"),
         (Overrides(kv_cache_dtype="fp8_e5m2"), "speculative_config.kv_cache_dtype"),
+        # vLLM accepts this alias, but the engine rejects FP8 KV for its BF16-only decoder.
+        (Overrides(kv_cache_dtype="fp8"), "speculative_config.model"),
         (
             Overrides(draft_load_config=LoadConfig(load_format="safetensors")),
             "speculative_config.draft_load_config",
@@ -274,7 +294,7 @@ def test_inherits_settings(
     """A draft model takes its own cache dtype and download directory, else the target's."""
     config = drafting(served, settings).create_engine_config()
     assert config.speculative_config is not None
-    draft = Draft.parse(config, config.speculative_config, Section.parse(config))
+    draft = Draft.parse(config, config.speculative_config)
     assert (draft.cache_dtype, draft.download_dir) == (dtype, directory)
 
 
@@ -333,7 +353,7 @@ def test_refuses_hits(hybrid: Path) -> None:
 
 
 def test_refuses_recurrent_models(hybrid: Path) -> None:
-    """Draft rejection cannot undo a recurrent state's updates."""
+    """The speculative path has no rollback path for recurrent-state updates."""
     arguments = EngineArgs(
         model=str(hybrid),
         dtype="bfloat16",
@@ -722,7 +742,7 @@ def test_quantizes_online(settings: Online, served: Path) -> None:
     arguments = EngineArgs(
         model=str(served), dtype="bfloat16", skip_tokenizer_init=True, **settings
     )
-    assert quantization(arguments.create_model_config()) == "fp8_per_tensor"
+    assert quantization(arguments.create_model_config()) == engine.Quantization.FP8_PER_TENSOR
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -774,7 +794,6 @@ def test_refuses_an_unquantizable_checkpoint_before_its_download(
 ) -> None:
     """A Hub checkpoint whose size the engine does not quantize is refused from its config alone,
     before the plugin downloads any weight."""
-    from furiosa_opt_vllm import checkpoint
 
     def download(model: str, *_: object) -> str:
         raise AssertionError(f"{model} downloaded for a refused quantization")
@@ -792,7 +811,7 @@ def test_refuses_an_unquantizable_checkpoint_before_its_download(
     refused = error.value.errors()[0].get("ctx", {}).get("error")
     assert isinstance(refused, Refused)
     assert refused.option == "model"
-    assert "a load quantizes the checkpoint" in refused.requirement
+    assert "the load quantizes the checkpoint" in refused.requirement
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -853,6 +872,76 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         assert arguments.create_engine_config().model_config.quantization == "compressed-tensors"
 
 
+# The pinned NVFP4 checkpoint declares W4A4; the operator names the W4A16 the engine runs.
+W4A16 = {
+    "quantization_config": {
+        "quant_method": "modelopt",
+        "quant_algo": "W4A16_NVFP4",
+        "ignore": ["lm_head"],
+        "config_groups": {
+            "group_0": {
+                "targets": ["Linear"],
+                "weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16},
+                "input_activations": None,
+            }
+        },
+        "kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"},
+    }
+}
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize("named", [None, "modelopt_fp4"], ids=["detected", "native-option"])
+def test_admits_nvfp4(named: str | None, tmp_path: Path) -> None:
+    """The pinned ModelOpt NVFP4 config, named W4A16, loads by default or with vLLM's option."""
+    AutoConfig.from_pretrained(
+        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+        revision=INVENTORY.revisions["nvidia/Llama-3.1-8B-Instruct-NVFP4"],
+    ).save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        kv_cache_dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enable_prefix_caching=False,
+        quantization=named,
+        hf_overrides=W4A16,
+    )
+    config = arguments.create_engine_config()
+    assert config.model_config.quantization == "modelopt_fp4"
+    assert config.cache_config.cache_dtype == "bfloat16"
+    assert config.cache_config.enable_prefix_caching is False
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_refuses_mismatch(served: Path) -> None:
+    """vLLM rejects its native ModelOpt method before it can leave a BF16 checkpoint unchanged."""
+    arguments = EngineArgs(
+        model=str(served),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        quantization="modelopt_fp4",
+    )
+    with pytest.raises(ValidationError):
+        _ = arguments.create_engine_config()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_refuses_fp8_cache(tmp_path: Path) -> None:
+    """vLLM's ModelOpt-derived FP8 default is refused for a model compiled with BF16 cache."""
+    AutoConfig.from_pretrained(
+        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+        revision=INVENTORY.revisions["nvidia/Llama-3.1-8B-Instruct-NVFP4"],
+    ).save_pretrained(tmp_path)
+    refusal = refused(
+        EngineArgs(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, hf_overrides=W4A16
+        )
+    )
+    assert refusal.option == "model"
+    assert "every implementation caches keys and values in BF16" in refusal.requirement
+
+
 @pytest.mark.usefixtures("platform_env")
 def test_refuses_kernels(served: Path) -> None:
     """Startup reports a model refusal when its architecture has no compiled kernels."""
@@ -860,9 +949,9 @@ def test_refuses_kernels(served: Path) -> None:
     def unbuilt(architecture: str) -> bool:
         # Given only the name, the engine refuses an architecture without kernels as unimplemented
         # and asks one with a checkpoint loader for its fields.
-        checkpoint = engine.Checkpoint(served, config={"architectures": [architecture]})
+        checkpoint = engine.Checkpoint({"config.json": {"architectures": [architecture]}}, {})
         try:
-            _ = engine.Decoder(checkpoint)
+            _ = engine.CausalLM(checkpoint)
         except NotImplementedError:
             return True
         except ValueError:
@@ -907,7 +996,7 @@ def test_refuses_families(config: PretrainedConfig, tmp_path: Path) -> None:
     (architecture,) = config.architectures
     assert (refused.option, refused.requirement) == (
         "model",
-        f"{architecture}: unsupported, no model type is implemented",
+        f"{architecture}: unsupported, no model of this kind is implemented",
     )
 
 

@@ -1,47 +1,46 @@
 from array import array
 
+import pytest
 import torch
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-from furiosa_opt_sglang.generation import Schedule
+from furiosa_opt_sglang.decoder.inputs import Inputs
 
 
-def test_copies_scheduled_generation() -> None:
-    """Scheduler mutation cannot change a parsed generation step's inputs or score targets."""
-    request = Req("request", "", array("q", [3, 4, 5, 6]), SamplingParams())
-    request.full_untruncated_fill_ids = array("q", [3, 4, 5, 6])
+@pytest.mark.parametrize(
+    ("mode", "lengths", "cached"),
+    [(ForwardMode.EXTEND, [2], 1), (ForwardMode.DECODE, None, 2)],
+    ids=["prompt", "decode"],
+)
+def test_reads_the_appended_tokens(
+    mode: ForwardMode, lengths: list[int] | None, cached: int
+) -> None:
+    """A prompt step appends each request's scheduled tokens, a decode step one, after the cached
+    ones."""
     batch = ScheduleBatch(
-        reqs=[request],
-        forward_mode=ForwardMode.EXTEND,
-        input_ids=torch.tensor([4, 5]),
+        reqs=[Req("request", "", array("q", [3, 4, 5]), SamplingParams())],
+        forward_mode=mode,
+        input_ids=torch.tensor([4, 5][-(lengths or [1])[0] :]),
         seq_lens=torch.tensor([3]),
-        extend_lens=[2],
-        extend_logprob_start_lens=[1],
-        top_logprobs_nums=[2],
-        token_ids_logprobs=[[6]],
-        return_logprob=True,
+        extend_lens=lengths,
     )
 
-    schedule = Schedule.parse(batch)
-    _ = batch.input_ids.fill_(0)
-    _ = batch.seq_lens.fill_(0)
-    batch.extend_lens[0] = 1
-    batch.extend_logprob_start_lens[0] = 0
-    assert batch.top_logprobs_nums is not None
-    batch.top_logprobs_nums[0] = 0
-    assert batch.token_ids_logprobs is not None
-    batch.token_ids_logprobs[0][0] = 0
-    request.full_untruncated_fill_ids[2] = 0
+    assert Inputs.scheduled(batch) == Inputs(((4, 5)[-(lengths or [1])[0] :],), (cached,))
 
-    assert schedule.inputs.tokens == ((4, 5),)
-    assert schedule.inputs.cached == (1,)
-    assert schedule.lengths == (2,)
-    assert schedule.starts == (1,)
-    assert schedule.top == (2,)
-    assert schedule.ids == ((6,),)
-    assert schedule.targets == ((5, 6),)
+
+@pytest.mark.parametrize(
+    ("lengths", "totals"),
+    [([1], [1]), ([2, 0], [2, 1]), ([2], [1]), ([1, 1], [2])],
+    ids=["tokens-left", "empty", "past-the-sequence", "unpaired"],
+)
+def test_refuses_counts_that_do_not_partition_the_tokens(
+    lengths: list[int], totals: list[int]
+) -> None:
+    """Scheduled lengths split the flat token buffer exactly, each within its sequence."""
+    with pytest.raises(ValueError, match="partition 2 tokens"):
+        _ = Inputs.parse([4, 5], lengths, totals)
 
 
 def test_sampling_state_is_classified_for_device_selection() -> None:

@@ -1,138 +1,194 @@
-//! H3's text-only Qwen3-VL encoder, read after layer 50 and before the final norm.
-//!
-//! The language subtree loads relative to `text_encoder.model.language_model`.
-//! The pipeline accounts for the unused vision tower, later layers, final norm and head.
-//! Every chip holds the embedding, norms and residual rows; projections partition attention
-//! heads and MLP features, and row-parallel outputs sum those parts. Independent layer owners
-//! support the pipeline's shared weight residency without changing the numerical composition.
-//! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
+//! Four-chip text encoding with an HBM-resident layer prefix and streamed tail layers.
 
-use super::config::TextEncoder;
-use crate::load::Named;
-use crate::models::decoder::{self, attention::Geometry, form::ShardedAffine};
-use crate::models::vision_language::qwen3_vl;
-use crate::modules::{attention, language::Backbone, transformer};
-use crate::ops::{
-    attention::gqa::causal::Causal,
-    embedding,
-    linear::Blocked,
-    normalization::{Chunk as NormChunk, PerRow, RmsNorm},
-    pointwise::{activation::Silu, add::Add},
+use super::{occupied, replicate};
+use crate::Error;
+use crate::checkpoint::Host;
+use crate::checkpoint::config::minimax_h3::TextEncoder;
+use crate::checkpoint::transfer::{
+    borrow, download, load_device, overwrite, overwrite_host, replace, replace_host, share_host,
+    upload,
 };
-use crate::tensor::{
-    form::Weight,
-    mapping::Reshape,
-    memory::{Hbm, Memory},
-    parallel::{Parallel, Parallelism},
+use crate::models::forward;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{
+    embeddings::Chips, packing::DEFAULT_MAX_TEXT, text,
 };
-use crate::{Layers, Rolled, Sequential};
+use furiosa_opt_kernels::modules::language::Backbone;
+use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
+use furiosa_opt_kernels::tensor::memory::Dram;
+use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
+use std::sync::Arc;
 
-pub mod launch;
-pub mod request;
+pub(crate) use parameters::{Delta, Parameters};
+use text::request::Prepared as HostPrompt;
+use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
 
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/encoder.py
-/// The upstream encoder contract reads the first 50 language layers, before final normalization.
-/// The encoder's language body, without final normalization or a vocabulary readout.
-/// Arrays retain independently loadable layers; `N` also permits a one-layer launch.
-pub type Body<P = Parallel<4>, X = Hbm, const N: usize = LAYERS> =
-    Backbone<Named<"embed_tokens", Embedding<P, X>>, Layers<[Layer<P, X>; N], Rolled>>;
+mod budget;
+mod parameters;
 
-/// The complete token table, replicated on the four chips.
-pub type Embedding<P = Parallel<4>, X = Hbm> = embedding::Embedding<
-    Vocabulary,
-    Hidden,
-    Chips<P>,
-    Weight<
-        m![Vocabulary, Hidden],
-        Chips<P>,
-        <X as Memory>::Tensor<bf16, Chips<P>, m![Vocabulary, Hidden]>,
-    >,
->;
+type P = Parallel<4>;
 
-/// One pre-norm Qwen3 encoder layer over a full prompt.
-pub type Layer<P = Parallel<4>, X = Hbm> =
-    transformer::PreNorm<Attention<P, X>, Mlp<P, X>, Norm<Hidden, P, X>, Add>;
+/// Text encoder owning an HBM prefix of layers and host copies of the remaining streamed layers.
+pub(crate) struct Encoder {
+    embedding: text::Embedding<P, Dram>,
+    rotation: Arc<RotationTable>,
+    mask: Arc<DiagonalMask>,
+    resident: Vec<text::Layer<P, Dram>>,
+    streamed: Vec<text::Layer<P, Host>>,
+}
 
-/// Separate Q/K/V projections, per-head Q/K gains, rotary positions, and causal self-attention.
-pub type Attention<P = Parallel<4>, X = Hbm> = attention::Full<
-    attention::Positioned<
-        attention::NormalizedQkv<
-            attention::Projection<
-                Named<"q_proj", BlockedHeads<QueryWidth, Queries, P, X>>,
-                Named<"k_proj", Heads<KvWidth, KvHeads, P, X>>,
-                Named<"v_proj", Heads<KvWidth, KvHeads, P, X>>,
-            >,
-            Named<"q_norm", PerRow<Norm<Head, P, X>>>,
-            Named<"k_norm", PerRow<Norm<Head, P, X>>>,
-        >,
-        decoder::Position<Group, bf16, Chips<P>>,
-    >,
-    Causal<Chips<P>, launch::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
-    Named<"o_proj", decoder::Output<Projections, Hidden, Group, P, X>>,
->;
+impl Encoder {
+    /// Primes encoder entries and uploads the layer prefix that fits beside a request of `request`
+    /// bytes a chip and the larger of an encoding and another component's `stage` bytes.
+    pub(crate) fn place(
+        weights: Parameters,
+        device: &mut Device,
+        request: usize,
+        stage: usize,
+    ) -> Result<Self, Error> {
+        Loadable::<(&mut Device, &text::Embedding<P, &Dram>, &Tokens)>::load(forward, device)?;
+        Loadable::<(
+            &mut Device,
+            &text::Layer<P, &Dram>,
+            (HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask)),
+        )>::load(forward, device)?;
+        let mask = replicate(diagonal_mask::<ChunkRows>());
+        let mask: DiagonalMask = load_device(&mask, device)?;
+        let [low, high] = ChunkRows::rotation(TextEncoder::ROPE_THETA);
+        let rotation: RotationTable = (
+            load_device(&replicate(low), device)?,
+            load_device(&replicate(high), device)?,
+        );
+        let host = weights.0;
+        let embedding = upload::<text::Embedding<P>>(&host.embedding, device)?;
+        drop(host.embedding);
+        let mut layers = Vec::from(host.body);
+        let layer = budget::footprint::<text::Layer<P>>(&layers[0], device);
+        let prompt = [
+            HostPrompt::IMAGE_BYTES * Chips::SIZE,
+            HiddenChunk::size(),
+            HiddenChunk::size(),
+        ];
+        let encoding = budget::SLOTS * layer + occupied(device, prompt);
+        let resident = budget::resident(
+            device.memory().usage().available,
+            request + encoding.max(stage),
+            layer,
+            layers.len(),
+        )?;
+        let streamed = layers.split_off(resident);
+        let resident = layers
+            .iter()
+            .map(|layer| upload::<text::Layer<P>>(layer, device))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            embedding,
+            rotation: Arc::new(rotation),
+            mask: Arc::new(mask),
+            resident,
+            streamed,
+        })
+    }
 
-/// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.
-pub type Mlp<P = Parallel<4>, X = Hbm> =
-    decoder::FeedForward<Projections, Hidden, Intermediate, Silu, P, X>;
+    /// Runs the embedding and all encoder layers over formatted prompt tokens, prefetching each
+    /// streamed layer into HBM, and returns the contiguous `[tokens, width]` device buffer.
+    pub(crate) async fn encode(
+        &self,
+        device: &mut Device,
+        tokens: &[i32],
+    ) -> Result<HbmBuffer, Error> {
+        let prompt = upload_prompt(device, tokens).await?;
+        let embedding = borrow::<text::Embedding<P>>(&self.embedding);
+        let work = launch(forward, (&mut *device, &embedding, &prompt)).submit();
+        let mut next = match self.resident.is_empty() {
+            true => Some(self.upload_streamed(device, 0)?),
+            false => None,
+        };
+        let mut rows: HiddenChunk = work.await?;
+        for at in 0..text::LAYERS {
+            let streamed = next.take();
+            let layer = (self.resident.get(at).or(streamed.as_ref()))
+                .expect("a streamed layer is uploaded before its launch");
+            let layer = borrow::<text::Layer<P>>(layer);
+            let args = (rows, &prompt, (&*self.rotation, &*self.mask));
+            let work = launch(forward, (&mut *device, &layer, args)).submit();
+            if (self.resident.len()..text::LAYERS).contains(&(at + 1)) {
+                next = Some(self.upload_streamed(device, at + 1)?);
+            }
+            rows = work.await?;
+        }
+        let bytes = tokens.len() * text::Hidden::SIZE * size_of::<bf16>();
+        Ok(rows.into_buffer().alias(..bytes)?)
+    }
 
-type Projections = decoder::Projections<
-    ShardedAffine<Hidden, QueryWidth>,
-    ShardedAffine<Hidden, KvWidth>,
-    ShardedAffine<Hidden, KvWidth>,
-    ShardedAffine<QueryWidth, Hidden>,
-    ShardedAffine<Hidden, Intermediate>,
-    ShardedAffine<Hidden, Intermediate>,
-    ShardedAffine<Intermediate, Hidden>,
->;
+    pub(crate) fn replace(&self, delta: &Delta, device: &mut Device) -> Result<Self, Error> {
+        let embedding = replace::<text::Embedding<P>>(&self.embedding, &delta.embedding, device)?;
+        let resident = self
+            .resident
+            .iter()
+            .enumerate()
+            .map(|(at, layer)| replace::<text::Layer<P>>(layer, &delta.body[at], device))
+            .collect::<Result<Vec<_>, _>>()?;
+        let streamed = self
+            .streamed
+            .iter()
+            .enumerate()
+            .map(|(offset, layer)| {
+                replace_host::<text::Layer<P>>(layer, &delta.body[self.resident.len() + offset])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            embedding,
+            rotation: Arc::clone(&self.rotation),
+            mask: Arc::clone(&self.mask),
+            resident,
+            streamed,
+        })
+    }
 
-type Chips<P> = <P as Parallelism>::Chip;
-type Local<P, W> = <P as Parallelism>::Local<W>;
-type Norm<W, P, X> = RmsNorm<
-    W,
-    EPSILON,
-    Chips<P>,
-    Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
->;
-type BlockedHeads<Width, Count, P, X> = Sequential<
-    Blocked<
-        decoder::Projection<
-            ShardedAffine<Hidden, Width>,
-            Hidden,
-            Local<P, Width>,
-            bf16,
-            Chips<P>,
-            X,
-        >,
-        NormChunk<Head>,
-    >,
-    Reshape<decoder::HeadView<Local<P, Count>, Head>>,
->;
-type Heads<Width, Count, P, X> = decoder::Heads<
-    ShardedAffine<Hidden, Width>,
-    Hidden,
-    Width,
-    decoder::HeadView<Local<P, Count>, Head>,
-    bf16,
-    P,
-    X,
->;
+    pub(crate) fn overwrite(&mut self, delta: &Delta, device: &mut Device) -> Result<(), Error> {
+        overwrite::<text::Embedding<P>>(&mut self.embedding, &delta.embedding, device)?;
+        for (at, layer) in self.resident.iter_mut().enumerate() {
+            overwrite::<text::Layer<P>>(layer, &delta.body[at], device)?;
+        }
+        let resident = self.resident.len();
+        for (offset, layer) in self.streamed.iter_mut().enumerate() {
+            overwrite_host::<text::Layer<P>>(layer, &delta.body[resident + offset])?;
+        }
+        Ok(())
+    }
 
-/// Full-head rotation and grouped-query attention geometry.
-pub type Group =
-    decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::attention::Chunks>;
-type Language = qwen3_vl::Size<"32B">;
-pub type Hidden = <Language as Geometry>::Hidden;
-pub type Intermediate = <Language as Geometry>::Intermediate;
-pub type Groups = <Language as Geometry>::Groups;
-pub type QueryWidth = <Language as Geometry>::Queries;
-pub(crate) type Head = <Language as Geometry>::Head;
-pub(crate) type KvHeads = <Language as Geometry>::KvHeads;
+    /// Downloads the resident layers and shares the streamed ones, which host memory still holds.
+    pub(crate) fn to_host(&self, device: &mut Device) -> Result<Parameters, Error> {
+        let embedding = download::<text::Embedding<P>>(&self.embedding, device)?;
+        let mut layers = Vec::with_capacity(text::LAYERS);
+        for layer in &self.resident {
+            layers.push(download::<text::Layer<P>>(layer, device)?);
+        }
+        layers.extend(self.streamed.iter().map(share_host::<text::Layer<P>>));
+        Ok(Parameters(Backbone {
+            embedding,
+            body: layers
+                .try_into()
+                .ok()
+                .expect("resident and streamed layers make up the encoder"),
+        }))
+    }
 
-pub type Queries = decoder::attention::qwen3::QueryHeads<Language>;
-pub type KvWidth = crate::ops::attention::geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
+    fn upload_streamed(
+        &self,
+        device: &mut Device,
+        at: usize,
+    ) -> Result<text::Layer<P, Dram>, Error> {
+        upload::<text::Layer<P>>(&self.streamed[at - self.resident.len()], device)
+    }
+}
 
-axes![Vocabulary = 151936];
-pub const LAYERS: usize = TextEncoder::READ_LAYERS;
-const EPSILON: usize = <Language as Geometry>::EPSILON;
-const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
+/// Uploads a prompt's checked IDs and panel count to every chip.
+async fn upload_prompt(device: &mut Device, tokens: &[i32]) -> Result<Tokens, Error> {
+    let prompt = HostPrompt::new(tokens, DEFAULT_MAX_TEXT)?;
+    let image = HostBuffer::from_vec(prompt.image().repeat(Chips::SIZE));
+    let storage = image.to_hbm(&mut device.pdma).await?;
+    let (_, tokens) = prompt.bind(&storage)?;
+    Ok(tokens)
+}

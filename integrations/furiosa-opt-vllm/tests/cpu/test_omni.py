@@ -4,10 +4,13 @@ from pathlib import Path
 from shutil import copyfile
 
 import pytest
+from integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-from furiosa_opt_vllm.omni.components import construct
-from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
+from furiosa_opt_vllm.diffusion.config import directory, fetch
+from furiosa_opt_vllm.diffusion.runner import build
+
+REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
 
 @pytest.fixture
@@ -21,9 +24,10 @@ def remote_checkpoint(
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", False)
 
     repository = tmp_path / "repository"
-    snapshot = tmp_path / "hub" / "snapshots" / "test-revision"
+    snapshot = tmp_path / "hub" / "snapshots" / REVISION
     files = {
-        "model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
+        "model_index.json": json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}),
+        "modular_model_index.json": json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}),
         "FL2VA/model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
         "Ref2VA/model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
         "FL2VA/transformer/model.safetensors.index.json": json.dumps(
@@ -46,7 +50,7 @@ def remote_checkpoint(
         **_: object,
     ) -> str:
         assert repo_id == "test-org/checkpoint"
-        assert revision == "test-revision"
+        assert revision == REVISION
         allowed = [allow_patterns] if isinstance(allow_patterns, str) else allow_patterns
         ignored = [ignore_patterns] if isinstance(ignore_patterns, str) else ignore_patterns or []
         snapshot.mkdir(parents=True, exist_ok=True)
@@ -106,7 +110,7 @@ def test_refuses_remote_options_before_weights(
         **{
             "model": "test-org/checkpoint",
             "model_class_name": "MiniMaxH3Pipeline",
-            "revision": "test-revision",
+            "revision": REVISION,
             "enforce_eager": True,
             **overrides,
         }
@@ -115,7 +119,7 @@ def test_refuses_remote_options_before_weights(
         build(od_config=config)
     assert str(refused.value) == reason
     _, _, transferred = remote_checkpoint
-    assert transferred  # Resolution may fetch metadata, but must never fetch weights.
+    assert not transferred  # Startup refusals must precede even metadata downloads.
 
 
 @pytest.mark.parametrize("model_class", ["FluxPipeline", "MiniMaxH3Pipeline"])
@@ -135,12 +139,12 @@ def test_preserves_remote_architecture_refusal(
     config = OmniDiffusionConfig(
         model="test-org/checkpoint",
         model_class_name=model_class,
-        revision="test-revision",
+        revision=REVISION,
         enforce_eager=True,
     )
     with pytest.raises(NotImplementedError) as refused:
         build(od_config=config)
-    assert str(refused.value) == "FluxPipeline: unsupported, no model type is implemented"
+    assert str(refused.value) == "FluxPipeline: unsupported, no model of this kind is implemented"
     assert transferred
 
 
@@ -151,7 +155,7 @@ def test_refuses_pipelines(tmp_path: Path) -> None:
     config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="FluxPipeline")
     with pytest.raises(NotImplementedError) as refused:
         build(od_config=config)
-    assert str(refused.value) == "FluxPipeline: unsupported, no model type is implemented"
+    assert str(refused.value) == "FluxPipeline: unsupported, no model of this kind is implemented"
 
 
 @pytest.fixture
@@ -165,10 +169,12 @@ def moving_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
     snapshots = {commit: tmp_path / "snapshots" / commit for commit in ("a" * 40, "b" * 40)}
     for snapshot in snapshots.values():
         (snapshot / "FL2VA").mkdir(parents=True)
-        for path in (snapshot, snapshot / "FL2VA"):
-            _ = (path / "model_index.json").write_text(
-                json.dumps({"_class_name": "MiniMaxH3Pipeline"})
-            )
+        for name, pipeline in {
+            "model_index.json": "MiniMaxH3ModularPipeline",
+            "modular_model_index.json": "MiniMaxH3ModularPipeline",
+            "FL2VA/model_index.json": "MiniMaxH3Pipeline",
+        }.items():
+            _ = (snapshot / name).write_text(json.dumps({"_class_name": pipeline}))
     head = "a" * 40
 
     def download(
@@ -190,6 +196,17 @@ def moving_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
     return snapshots["a" * 40], snapshots["b" * 40]
 
 
+@pytest.mark.parametrize("selected", ["", "FL2VA"], ids=["repository", "partition"])
+def test_selects_the_partition_of_a_local_snapshot(
+    moving_checkpoint: tuple[Path, Path], selected: str
+) -> None:
+    snapshot, _ = moving_checkpoint
+    config = OmniDiffusionConfig(
+        model=str(snapshot / selected), model_class_name="MiniMaxH3Pipeline", task_type="t2va"
+    )
+    assert directory(config) == snapshot / "FL2VA"
+
+
 @pytest.mark.parametrize("revision", [None, "main", "release", "a" * 40])
 def test_downloads_weights_from_the_preflight_snapshot(
     moving_checkpoint: tuple[Path, Path], revision: str | None
@@ -208,123 +225,31 @@ def test_downloads_weights_from_the_preflight_snapshot(
     assert config.model == "test-org/checkpoint" and config.revision == revision
 
 
-@pytest.mark.parametrize("revision", [None, "main", "release", "a" * 40])
-def test_framework_uses_the_preflight_snapshot(
-    moving_checkpoint: tuple[Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
-    revision: str | None,
-) -> None:
+def test_text_encoder_refuses_media() -> None:
+    """The engine's text encoder takes token IDs alone, so images are never dropped."""
+    import torch
     from torch import nn
-    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
-        resolve_minimax_h3_diffusion_model_path,
-    )
 
-    from furiosa_opt_vllm.omni import components
+    from furiosa_opt_vllm.diffusion.runner import TextEncoder
 
-    config = OmniDiffusionConfig(
-        model="test-org/checkpoint",
-        model_class_name="MiniMaxH3Pipeline",
-        revision=revision,
-        enforce_eager=True,
-    )
-    loaded: list[Path] = []
-
-    def initialize(resolved: OmniDiffusionConfig) -> nn.Module:
-        assert resolved.model is not None
-        loaded.append(
-            Path(
-                resolve_minimax_h3_diffusion_model_path(
-                    resolved.model, resolved.revision, resolved.task_type
-                )
-            )
-        )
-        return nn.Identity()
-
-    monkeypatch.setattr(components, "initialize_model", initialize)
-    _ = construct(config, directory(config), [])
-    first, _ = moving_checkpoint
-    assert loaded == [first / "FL2VA"]
-    assert config.model == "test-org/checkpoint" and config.revision == revision
+    # The refusal precedes any use of the component or its device.
+    encoder = TextEncoder(nn.Identity(), nn.Identity(), None)
+    with pytest.raises(NotImplementedError, match="image and video inputs are not served"):
+        _ = encoder.encode_ids(torch.tensor([3, 4]), pixel_values=torch.zeros(1))
 
 
-@pytest.fixture
-def transformer_kwargs() -> dict[str, object]:
-    """A small Omni-shaped call that needs no checkpoint or device."""
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32", "int32"])
+def test_torch_shares_engine_memory(dtype: str) -> None:
+    """PyTorch reads and writes a host tensor's own memory, in the engine's dtype."""
     import torch
 
-    def rows(values: list[int]) -> dict[str, torch.Tensor]:
-        return {"position_ids": torch.tensor(values, dtype=torch.int64)}
+    import furiosa_opt_models as engine
 
-    return {
-        "x": torch.zeros(1, 4, 96, dtype=torch.float32),
-        "audio_x": torch.zeros(1, 4, 32, dtype=torch.float32),
-        "img_position_ids": torch.arange(12, dtype=torch.float64).view(1, 3, 4).transpose(1, 2),
-        "prompt_embeds": torch.ones(1, 5120, dtype=torch.bfloat16),
-        "unique_timesteps": torch.tensor([0.25, 0.75], dtype=torch.float32),
-        "inverse_indices": torch.tensor([1, 0, 0, 1], dtype=torch.int64),
-        "token_tags": torch.tensor([0, 2, 1, 0], dtype=torch.int64),
-        "update_mask": torch.tensor([False], dtype=torch.bool),
-        "img_pos_info": rows([0]),
-        "audio_pos_info": rows([1]),
-        "text_pos_info": rows([2]),
-        "img_pos_for_infer_output_info": rows([0]),
-        "packed_seq_params": {
-            "num_requests": 1,
-            "cu_seqlens_q": torch.tensor([0, 3, 4], dtype=torch.int32),
-            "max_seqlen_q": 3,
-        },
-        "refiner_packed_seq_params": {
-            "cu_seqlens_q": torch.tensor([0, 1, 1], dtype=torch.int32),
-            "max_seqlen_q": 1,
-        },
-        "video_token_layout": {"video_spans": [], "latent_grid": (37, 24, 42), "prefix_len": 0},
-    }
-
-
-def test_transformer_converts_omni_metadata_to_typed_operands(
-    transformer_kwargs: dict[str, object],
-) -> None:
-    import torch
-
-    from furiosa_opt_vllm.omni.transformer import transformer_inputs
-
-    inputs = transformer_inputs(**transformer_kwargs)
-    assert inputs["times"] == (0.75, 0.25)
-    assert inputs["bounds"] == [0, 3, 4]
-    assert (inputs["video_rows"], inputs["audio_rows"], inputs["text_rows"]) == ([0], [1], [2])
-    assert inputs["selected_video"] == [0]
-    assert inputs["video_mask"] == [False]
-    assert inputs["audio_mask"] == [True]
-    assert inputs["prompt"].dtype == "bfloat16"
-    assert inputs["video"].shape == [4, 96]
-    assert inputs["audio"].shape == [4, 32]
-    assert inputs["positions"].numpy().tolist() == [
-        [0.0, 4.0, 8.0],
-        [1.0, 5.0, 9.0],
-        [2.0, 6.0, 10.0],
-        [3.0, 7.0, 11.0],
-    ]
-    transformer_kwargs["update_audio_mask"] = torch.tensor([False], dtype=torch.bool)
-    assert transformer_inputs(**transformer_kwargs)["audio_mask"] == [False]
-    transformer_kwargs["skip_mask_out_condition"] = True
-    overridden = transformer_inputs(**transformer_kwargs)
-    assert (overridden["video_mask"], overridden["audio_mask"]) == ([True], [True])
-
-
-def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str, object]) -> None:
-    import torch
-
-    from furiosa_opt_vllm.omni.transformer import transformer_inputs
-
-    for change, message in [
-        ({"inverse_indices": torch.tensor([2, 0, 0, 1])}, "inverse_indices must select finite"),
-        ({"token_tags": torch.tensor([2, 2, 1, 0])}, "requires video/audio tags"),
-        ({"update_mask": torch.zeros(2, dtype=torch.bool)}, "update mask must cover selected rows"),
-        ({"rope_table": object()}, "prepared rope_table is unsupported"),
-        (
-            {"video_token_layout": {"video_spans": [{}, {}]}},
-            "reference video spans are unsupported",
-        ),
-    ]:
-        with pytest.raises(ValueError, match=message):
-            _ = transformer_inputs(**(transformer_kwargs | change))
+    values = torch.tensor([[1, -2], [3, 4]], dtype=getattr(torch, dtype))
+    host = engine.Tensor.from_dlpack(values)
+    shared = torch.from_dlpack(host)
+    assert shared.dtype == values.dtype and torch.equal(shared, values)
+    _ = shared.neg_()
+    assert host.numpy().tolist() == [[-1, 2], [-3, -4]]
+    memoryview(host).cast("B")[:] = bytes(values.nbytes)
+    assert not shared.any()

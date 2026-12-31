@@ -6,7 +6,9 @@ from contextlib import suppress
 from pathlib import Path
 
 import pytest
-from conftest import (
+from integrations.conftest import INVENTORY, Row
+from integrations.features import Collector
+from integrations.vllm_test_support import (
     chips_for_flags,
     chips_for_options,
     parse_flags,
@@ -14,8 +16,6 @@ from conftest import (
     prefix_caching_enabled,
     stop,
 )
-from integrations.conftest import INVENTORY, Row
-from integrations.features import Collector
 from pydantic import ValidationError
 
 

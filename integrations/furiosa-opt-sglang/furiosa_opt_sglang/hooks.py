@@ -2,20 +2,58 @@
 inference takes, its response encoder, its host-pool strategy, and each SGLang function it replaces
 or precedes, beside the reason."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, assert_never
+
+if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.protocol import RerankContent
+
+
+def render(
+    chat_template: str,
+    *,
+    query: RerankContent,
+    document: RerankContent,
+    instruct: str | None,
+) -> str:
+    """Render a rerank query and document through the checkpoint's chat template.
+
+    The checkpoint templates read `query` and `document` roles and an optional system instruction,
+    unlike SGLang's generic renderer, so the plugin replaces it."""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    def text(content: RerankContent) -> str:
+        match content:
+            case str():
+                return content
+            case list():
+                return "".join(part.text for part in content if part.type == "text")
+            case _:
+                assert_never(content)
+
+    messages = [
+        {"role": role, "content": text(content)}
+        for role, content in [("query", query), ("document", document)]
+    ]
+    if instruct:
+        messages.insert(0, {"role": "system", "content": instruct})
+    return (
+        ImmutableSandboxedEnvironment()
+        .from_string(chat_template)
+        .render(messages=messages, **({"instruct": instruct} if instruct else {}))
+    )
+
 
 def register() -> None:
-    """Register extensions before SGLang starts its workers."""
+    """Install the plugin before SGLang starts its workers."""
     from collections.abc import Callable
-    from typing import cast
 
     import torch
     from fastapi.encoders import ENCODERS_BY_TYPE
     from sglang.srt.configs.linear_attn_model_registry import (
         LinearAttnModelSpec,
         register_linear_attn_model,
-    )
-    from sglang.srt.managers.scheduler_components.weight_updater import (
-        SchedulerWeightUpdaterManager,
     )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import register_stack_strategy
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
@@ -27,23 +65,18 @@ def register() -> None:
     from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
     from transformers import AutoConfig
 
-    from furiosa_opt_sglang import speculative
-    from furiosa_opt_sglang.encoder import (
-        allow_encoder_disaggregation,
-        load_encoder_model,
-        preprocess_media,
-    )
-    from furiosa_opt_sglang.generation import Sampled
-    from furiosa_opt_sglang.offload import Strategy
-    from furiosa_opt_sglang.paging import assign
-    from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
-    from furiosa_opt_sglang.request import render, validate_request
-    from furiosa_opt_sglang.residency import Adapter
-    from furiosa_opt_sglang.weights import Controls
+    from furiosa_opt_sglang.decoder import speculative
+    from furiosa_opt_sglang.decoder.cache import BambaConfig, Mamba2Config, MambaConfig, assign
+    from furiosa_opt_sglang.decoder.cache.offload import Strategy
+    from furiosa_opt_sglang.decoder.config import validate_request
+    from furiosa_opt_sglang.decoder.inputs import Sampled
+    from furiosa_opt_sglang.decoder.runner import Controls, Saver
+    from furiosa_opt_sglang.encoder import config as encoder
+    from furiosa_opt_sglang.encoder import runner
     from furiosa_opt_sglang.worker import Worker
 
-    def unbound(*, device: str) -> None:
-        _ = device
+    def unbound(**_: object) -> None:
+        pass
 
     def watermark(check: Callable[[object], None], arguments: ServerArgs) -> None:
         # SGLang requires CUDA for its Triton selector; the plugin samples with its torch one.
@@ -67,28 +100,23 @@ def register() -> None:
     def saver(
         create: Callable[[bool], TorchMemorySaverAdapter], enable: bool
     ) -> TorchMemorySaverAdapter:
-        return Adapter() if enable else create(False)
+        return Saver() if enable else create(False)
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
-    ENCODERS_BY_TYPE[torch.Tensor] = cast(
-        "Callable[[torch.Tensor], list[float]]", torch.Tensor.tolist
-    )
-    # Transformers and SGLang leave their registries' entry parameters untyped.
-    configure = cast("Callable[..., None]", AutoConfig.register)
-    install = cast("Callable[..., None]", HookRegistry.register)
+    ENCODERS_BY_TYPE[torch.Tensor] = torch.Tensor.tolist
 
     # SGLang schedules a recurrent model's cache only for configurations it knows as linear
     # attention.
     for config, architecture in (
-        (Config, "MambaForCausalLM"),
+        (MambaConfig, "MambaForCausalLM"),
         (Mamba2Config, "Mamba2ForCausalLM"),
         (BambaConfig, "BambaForCausalLM"),
     ):
-        configure(config.model_type, config, exist_ok=True)
+        AutoConfig.register(config.model_type, config, exist_ok=True)
         register_linear_attn_model(
             LinearAttnModelSpec(
                 config_class=config,
-                backend_class_name="furiosa_opt_sglang.runner.Attention",
+                backend_class_name="furiosa_opt_sglang.decoder.cache.Attention",
                 arch_names=[architecture],
                 support_mamba_cache_extra_buffer=False,
             )
@@ -105,7 +133,6 @@ def register() -> None:
     # SGLang's hierarchical cache builds the host tier of the engine's token pool by this strategy.
     register_stack_strategy(Strategy())
 
-    manager = f"{SchedulerWeightUpdaterManager.__module__}.{SchedulerWeightUpdaterManager.__name__}"
     for target, kind, function in (
         # The engine executes the scheduled batches.
         ("sglang.srt.managers.tp_worker.TpModelWorker", HookType.REPLACE, Worker),
@@ -114,20 +141,20 @@ def register() -> None:
         (
             "sglang.srt.disaggregation.encoder.server.load_model",
             HookType.AROUND,
-            load_encoder_model,
+            runner.load,
         ),
         # SGLang's EPD allowlist can lag the architectures exposed through engine adapters.
         (
             "sglang.srt.arg_groups.pd_disaggregation_hook.handle_encoder_disaggregation",
             HookType.AROUND,
-            allow_encoder_disaggregation,
+            encoder.allow,
         ),
         # A model adapter can replace SGLang's generic media preprocessing when its processor
         # defines a different input or output-row contract.
         (
             "sglang.srt.disaggregation.encoder.preprocessor.EncoderPreprocessor.process_mm_items",
             HookType.AROUND,
-            preprocess_media,
+            runner.preprocess,
         ),
         # SGLang's speculative workers run torch draft models; the engine drafts and verifies.
         (
@@ -161,7 +188,18 @@ def register() -> None:
             HookType.AROUND,
             saver,
         ),
-        (manager, HookType.REPLACE, Controls),
+        # The scheduler answers the weight updates that never reach a runner.
+        (
+            "sglang.srt.managers.scheduler_components.weight_updater.SchedulerWeightUpdaterManager",
+            HookType.REPLACE,
+            Controls,
+        ),
+        # SGLang reads a draft's config without the draft's revision to resolve its algorithm.
+        (
+            "sglang.srt.arg_groups.speculative_hook.handle_speculative_decoding",
+            HookType.AROUND,
+            speculative.pinned,
+        ),
         # Watermarking keeps every other check SGLang makes of its options.
         (
             "sglang.srt.arg_groups.validation_hook.check_watermark_server_args",
@@ -169,4 +207,4 @@ def register() -> None:
             watermark,
         ),
     ):
-        install(target, function, kind)
+        HookRegistry.register(target, function, kind)

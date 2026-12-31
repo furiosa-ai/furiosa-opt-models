@@ -1,0 +1,175 @@
+//! The published checkpoints the engine's tests read.
+//!
+//! - A published checkpoint is a Hugging Face hub repository at a pinned commit, its config and its
+//!   safetensors headers, fetched once into the hub's cache.
+//! - The cache is `$HF_HOME`, else `~/.cache/huggingface`, as the hub's own tools find it; a
+//!   repository's files sit under `assets/furiosa-opt-models/<org>--<name>/<revision>`, each
+//!   safetensors file cut to its header, so no tensor value is fetched or kept.
+//! - A later run reads the cache and opens no connection; a gated repository is read with the token
+//!   the hub's login stores in the cache.
+
+use std::io::Write;
+use std::ops::Range;
+use std::path::PathBuf;
+
+use furiosa_opt_models::{Checkpoint, Dtype, Tensor, checkpoint, host};
+use safetensors::tensor::Metadata;
+use serde_json::Value;
+
+/// The weights of a model stored whole, and the index of weights stored in shards, as
+/// Transformers names them.
+const WEIGHTS: &str = "model.safetensors";
+const INDEX: &str = "model.safetensors.index.json";
+
+/// A hub repository at a commit.
+#[derive(Debug)]
+pub struct Published {
+    repo: &'static str,
+    revision: &'static str,
+}
+
+impl Published {
+    /// `repo` at the commit `revision`.
+    pub const fn new(repo: &'static str, revision: &'static str) -> Self {
+        Self { repo, revision }
+    }
+
+    /// The repository's checkpoint of its config alone, holding no tensor: what a choice of model reads.
+    pub fn checkpoint(&self) -> Checkpoint {
+        let path = self.cached("config.json", || self.get("config.json", None));
+        Checkpoint {
+            configs: checkpoint::configs(path.parent().unwrap()).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    /// The repository's checkpoint with zeros for values: its config, and the name, dtype and shape of
+    /// every tensor of the files its index names, else of its `model.safetensors`, read from the
+    /// headers. A choice of model reads no value, so the zeros' pages stay untouched.
+    pub fn declared(&self) -> Checkpoint {
+        let mut checkpoint = self.checkpoint();
+        let cached = |file| self.directory().join(file).exists();
+        if !cached(INDEX) && !cached(WEIGHTS) {
+            match self.get(INDEX, None) {
+                // The index is stored last: a cached one means every file it names is cached.
+                Some(index) => {
+                    let document: Value = serde_json::from_slice(&index).unwrap();
+                    let files = document["weight_map"].as_object().unwrap().values();
+                    let mut files: Vec<&str> = files.map(|file| file.as_str().unwrap()).collect();
+                    files.sort_unstable();
+                    files.dedup();
+                    for file in files {
+                        self.cached(file, || self.header(file));
+                    }
+                    self.store(INDEX, &index);
+                }
+                None => {
+                    self.cached(WEIGHTS, || self.header(WEIGHTS));
+                }
+            }
+        }
+        for entry in std::fs::read_dir(self.directory()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|kind| kind != "safetensors") {
+                continue;
+            }
+            let file = std::fs::read(path).unwrap();
+            let (length, json) = file.split_first_chunk::<8>().unwrap();
+            let length = u64::from_le_bytes(*length) as usize;
+            let header: Metadata = serde_json::from_slice(&json[..length]).unwrap();
+            for (name, info) in header.tensors() {
+                let dtype = match info.dtype {
+                    safetensors::Dtype::BF16 => Dtype::Bf16,
+                    safetensors::Dtype::F16 => Dtype::F16,
+                    safetensors::Dtype::F32 => Dtype::F32,
+                    safetensors::Dtype::I64 => Dtype::I64,
+                    other => panic!("{name} is stored as {other:?}"),
+                };
+                let bytes = vec![0; dtype.size() * info.shape.iter().product::<usize>()];
+                let zeros =
+                    Tensor::<host::Storage>::from_bytes(bytes, info.shape.clone(), dtype).unwrap();
+                checkpoint.tensors.insert(name, zeros);
+            }
+        }
+        checkpoint
+    }
+
+    /// The hub's cache.
+    fn home() -> PathBuf {
+        let home = std::env::var_os("HF_HOME").map(PathBuf::from);
+        home.unwrap_or_else(|| std::env::home_dir().unwrap().join(".cache/huggingface"))
+    }
+
+    /// The repository's directory in the cache.
+    fn directory(&self) -> PathBuf {
+        let repo = self.repo.replace('/', "--");
+        Self::home()
+            .join("assets/furiosa-opt-models")
+            .join(repo)
+            .join(self.revision)
+    }
+
+    /// The cached `file` of the repository, stored from `fetch` when the cache lacks it.
+    fn cached(&self, file: &str, fetch: impl FnOnce() -> Option<Vec<u8>>) -> PathBuf {
+        let path = self.directory().join(file);
+        if !path.exists() {
+            let bytes = fetch().unwrap_or_else(|| panic!("{} holds no {file}", self.repo));
+            self.store(file, &bytes);
+        }
+        path
+    }
+
+    /// `bytes` stored as the repository's `file`, whole or not at all, so a reader never sees a part.
+    fn store(&self, file: &str, bytes: &[u8]) {
+        let path = self.directory().join(file);
+        let folder = path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        let mut written = tempfile::NamedTempFile::new_in(folder).unwrap();
+        written.write_all(bytes).unwrap();
+        written.persist(&path).unwrap();
+    }
+
+    /// The safetensors header of the repository's `file`: its length, then the JSON it measures.
+    fn header(&self, file: &str) -> Option<Vec<u8>> {
+        let length = self.get(file, Some(0..8))?;
+        let size = u64::from_le_bytes(length.as_slice().try_into().unwrap());
+        let json = self.get(file, Some(8..8 + size))?;
+        Some([length, json].concat())
+    }
+
+    /// The bytes `range` of the repository's `file` on the hub, or all of them; `None` when the
+    /// commit holds no such file.
+    fn get(&self, file: &str, range: Option<Range<u64>>) -> Option<Vec<u8>> {
+        let url = format!(
+            "https://huggingface.co/{}/resolve/{}/{file}",
+            self.repo, self.revision
+        );
+        let config = ureq::Agent::config_builder()
+            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
+            .build();
+        let mut request = ureq::Agent::new_with_config(config).get(&url);
+        if let Ok(token) = std::fs::read_to_string(Self::home().join("token")) {
+            request = request.header("Authorization", format!("Bearer {}", token.trim()));
+        }
+        let limit = match &range {
+            Some(range) => {
+                let bytes = format!("bytes={}-{}", range.start, range.end - 1);
+                request = request.header("Range", bytes);
+                // The reader refuses to read on once it took the limit, even at the body's end.
+                range.end - range.start + 1
+            }
+            None => u64::MAX,
+        };
+        match request.call() {
+            Ok(mut response) => {
+                let body = response.body_mut().with_config().limit(limit);
+                Some(
+                    body.read_to_vec()
+                        .unwrap_or_else(|error| panic!("{url}: {error}")),
+                )
+            }
+            Err(ureq::Error::StatusCode(404)) => None,
+            Err(error) => panic!("{url}: {error}"),
+        }
+    }
+}

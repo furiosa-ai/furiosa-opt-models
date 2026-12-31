@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from conftest import leased_llm
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import leased_llm
 from test_sleep import BLOCKS, CHECKPOINT, answers
 
 

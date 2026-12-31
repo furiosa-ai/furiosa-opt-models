@@ -9,15 +9,16 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import leased_llm
 from huggingface_hub import snapshot_download
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import leased_llm
 from pydantic import JsonValue, TypeAdapter
 from safetensors.torch import load, save
 from typing_extensions import TypedDict
 from vllm import LLM, SamplingParams
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
+from furiosa_opt_vllm.decoder.runner import Causal
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -78,8 +79,8 @@ def available(llm: LLM) -> int:
 
     def read(worker: FuriosaWorker) -> int:
         runner = worker.runner
-        assert runner is not None and runner.model is not None
-        return runner.model.device.available
+        assert isinstance(runner, Causal)
+        return runner.loaded.decoder.device.available
 
     [free] = llm.collective_rpc(read)
     return free
@@ -132,10 +133,12 @@ def hold(llm: LLM, name: str, size: int) -> None:
 
     def allocate(worker: FuriosaWorker) -> None:
         runner = worker.runner
-        assert runner is not None and runner.model is not None
+        assert isinstance(runner, Causal)
         sizes = [GIB] * (size // GIB) + [size % GIB]
-        device = runner.model.device
-        vars(worker)[name] = [engine.HbmBuffer(device, part) for part in sizes if part]
+        device = runner.loaded.decoder.device
+        vars(worker)[name] = [
+            engine.Tensor.empty([part], "uint8", device=device) for part in sizes if part
+        ]
 
     _ = llm.collective_rpc(allocate)
 

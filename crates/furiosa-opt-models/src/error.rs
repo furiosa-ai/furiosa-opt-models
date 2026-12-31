@@ -1,0 +1,156 @@
+//! The one error of the crate: a bad checkpoint or input, an unserved request, a device failure,
+//! exhausted memory, a broken engine invariant, or a failed operating system call.
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::fmt;
+use std::io;
+
+/// Why a load, a transfer or a call fails. Checkpoint variants name checkpoint entries
+/// (`config.json:key` for a config value).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Every name the tree reads that the checkpoint lacks.
+    Missing(Vec<String>),
+    /// Every name the checkpoint holds that no rule read and no `ignore` prefix covers.
+    Unexpected(Vec<String>),
+    InvalidData {
+        name: String,
+        reason: String,
+    },
+    Unsupported {
+        name: String,
+        reason: String,
+    },
+    /// The device refused or failed an allocation, a transfer or a launch.
+    Device(furiosa_opt_std::Error),
+    /// The caller passed an invalid shape, index, range, or option.
+    InvalidInput(String),
+    /// Host memory ran out, or a request exceeds its allocation budget.
+    OutOfMemory(String),
+    /// The engine broke an invariant of its own, such as an output count or its accounting.
+    Internal(String),
+    /// The operating system failed a file or another call.
+    Io(io::Error),
+}
+
+/// Unwraps a device failure that an `io::Error` carries, reports exhausted memory as `OutOfMemory`,
+/// and keeps every other failure as `Io`.
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        match error.downcast() {
+            Ok(source) => Self::Device(source),
+            Err(error) => match error.kind() {
+                io::ErrorKind::OutOfMemory => Self::OutOfMemory(error.to_string()),
+                _ => Self::Io(error),
+            },
+        }
+    }
+}
+
+/// The refusal of a conversion that never fails, such as host bytes into themselves.
+impl From<Infallible> for Error {
+    fn from(refused: Infallible) -> Self {
+        match refused {}
+    }
+}
+
+impl From<furiosa_opt_std::Error> for Error {
+    fn from(source: furiosa_opt_std::Error) -> Self {
+        Self::Device(source)
+    }
+}
+
+/// Keeps each cause's class: invalid input, an unserved request, exhausted memory, or a device
+/// failure.
+impl From<furiosa_opt_kernels::Error> for Error {
+    fn from(error: furiosa_opt_kernels::Error) -> Self {
+        match error {
+            furiosa_opt_kernels::Error::Invalid(reason) => Self::InvalidInput(reason.to_string()),
+            furiosa_opt_kernels::Error::Unsupported(reason) => Self::Unsupported {
+                name: "kernel".into(),
+                reason,
+            },
+            furiosa_opt_kernels::Error::Device(source) => Self::Device(source),
+            furiosa_opt_kernels::Error::OutOfMemory(source) => {
+                Self::OutOfMemory(source.to_string())
+            }
+            error => Self::Internal(error.to_string()),
+        }
+    }
+}
+
+impl Error {
+    /// `Missing` of `names`, each once, in the order they were first missed.
+    pub(crate) fn missing(names: impl IntoIterator<Item = String>) -> Self {
+        let mut seen = BTreeSet::new();
+        Self::Missing(
+            names
+                .into_iter()
+                .filter(|name| seen.insert(name.clone()))
+                .collect(),
+        )
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(names) => write!(
+                formatter,
+                "missing from the checkpoint: {}",
+                names.join(", ")
+            ),
+            Self::Unexpected(names) => write!(formatter, "read by no rule: {}", names.join(", ")),
+            Self::InvalidData { name, reason } => write!(formatter, "{name}: {reason}"),
+            Self::Unsupported { name, reason } => {
+                write!(formatter, "{name}: unsupported, {reason}")
+            }
+            Self::Device(source) => write!(formatter, "device: {source}"),
+            Self::InvalidInput(reason) | Self::OutOfMemory(reason) | Self::Internal(reason) => {
+                formatter.write_str(reason)
+            }
+            Self::Io(source) => fmt::Display::fmt(source, formatter),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Device(source) => Some(source),
+            Self::Io(source) => Some(source),
+            Self::Missing(_)
+            | Self::Unexpected(_)
+            | Self::InvalidData { .. }
+            | Self::Unsupported { .. }
+            | Self::InvalidInput(_)
+            | Self::OutOfMemory(_)
+            | Self::Internal(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use std::io;
+
+    /// `?` on an `io::Error` reports a carried device failure and exhausted memory as their own
+    /// variants, and keeps every other failure, of whatever kind.
+    #[test]
+    fn classifies_io_errors_by_cause() {
+        let carried = io::Error::other(furiosa_opt_std::Error::Poisoned);
+        assert!(matches!(
+            Error::from(carried),
+            Error::Device(furiosa_opt_std::Error::Poisoned)
+        ));
+        let exhausted = Error::from(io::Error::from(io::ErrorKind::OutOfMemory));
+        assert!(matches!(exhausted, Error::OutOfMemory(_)));
+        for kind in [io::ErrorKind::Other, io::ErrorKind::NotFound] {
+            let kept = Error::from(io::Error::from(kind));
+            assert!(matches!(kept, Error::Io(error) if error.kind() == kind));
+        }
+    }
+}

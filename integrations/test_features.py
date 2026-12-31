@@ -38,7 +38,9 @@ ROOTS: Final[dict[str, Path]] = {
 class WitnessScanner:
     """AST scanner for static/dynamic feature-mark declarations in integration test files."""
 
-    SKIP_MARKS: Final = frozenset({"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.h3"})
+    SKIP_MARKS: Final = frozenset(
+        {"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.local_checkpoint"}
+    )
 
     @classmethod
     def scan(
@@ -366,7 +368,11 @@ def test_covers_every_feature(framework: str) -> None:
     param_marks: set[str] = set()
     function_level_quantized: list[str] = []
 
-    for path in sorted(directory.rglob("*.py")):
+    paths = list(directory.rglob("*.py"))
+    if framework == "vLLM":
+        # The suite imports its per-row quantized marker provider from shared test support.
+        paths.append(Path(__file__).with_name("vllm_test_support.py"))
+    for path in sorted(paths):
         tree = ast.parse(path.read_text(), filename=str(path))
         file_marks, file_static, file_dynamic, file_quant, file_params = WitnessScanner.scan(
             tree, path, table

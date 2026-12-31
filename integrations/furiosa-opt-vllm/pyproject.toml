@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"
 dependencies = [
-    "furiosa-opt-engine",
+    "furiosa-opt-models",
     "furiosa-opt-kvlink",
     "huggingface-hub>=0.34",
     "typing-extensions>=4.12",
@@ -36,12 +36,12 @@ test = ["furiosa-opt-vllm[omni,suffix]", "pytest>=8,<9.2", "pytest-timeout>=2", 
 furiosa = "furiosa_opt_vllm:register"
 
 [project.entry-points."vllm_omni.platform_plugins"]
-furiosa = "furiosa_opt_vllm:register_omni"
+furiosa = "furiosa_opt_vllm.diffusion:register"
 # --8<-- [end:entry-points]
 
 [tool.uv.build-backend]
 module-root = ""
 
 [tool.uv.sources]
-furiosa-opt-engine = { path = "../../crates/furiosa-opt-engine" }
+furiosa-opt-models = { path = "../../crates/furiosa-opt-python" }
 furiosa-opt-kvlink = { path = "../furiosa-opt-kvlink" }

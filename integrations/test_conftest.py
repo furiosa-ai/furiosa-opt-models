@@ -12,10 +12,37 @@ from textwrap import dedent
 from typing import NamedTuple, cast
 
 import pytest
-from integrations import conftest
+from integrations import checkpoints, conftest
 from integrations.conftest import INVENTORY, REPO_ROOT, Device, GroupOrder, Session
 
 pytestmark = pytest.mark.cpu
+
+
+def test_checkpoint_option_preserves_local_paths(tmp_path: Path) -> None:
+    """Explicit local inputs preserve the caller's cache-overlay namespace."""
+    alias = tmp_path / "checkpoint-link"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    for selected in (tmp_path, alias):
+        config = pytest.Config.fromdictargs(
+            {}, [str(tmp_path), "-p", "integrations.checkpoints", "--checkpoint", str(selected)]
+        )
+        assert config.getoption("--checkpoint") == selected
+        assert checkpoints.checkpoint_path(config) == selected.absolute()
+    missing = pytest.Config.fromdictargs({}, [str(tmp_path), "-p", "integrations.checkpoints"])
+    with pytest.raises(pytest.fail.Exception, match="--checkpoint PATH"):
+        checkpoints.checkpoint_path(missing)
+
+
+def test_h3_checkpoint_selects_release_profile(tmp_path: Path) -> None:
+    from integrations.h3 import checkpoint
+
+    root = tmp_path / "MiniMax-H3"
+    profile = root / "FL2VA"
+    profile.mkdir(parents=True)
+    (root / "model_index.json").write_text(json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}))
+    (profile / "model_index.json").write_text(json.dumps({"_minimax_h3": {"partition": "fl2va"}}))
+    assert checkpoint(root) == profile
+    assert checkpoint(profile) == profile
 
 
 class SampleTuple(NamedTuple):
@@ -335,7 +362,7 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
     """Default collection selects one row per signature; `--all-models` selects every row."""
     text_rows = INVENTORY.task("text")
     embed_rows = INVENTORY.task("embedding")
-    assert len(Session().select(text_rows)) == 6
+    assert len(Session().select(text_rows)) == 5
     assert len(Session().select(embed_rows)) == 1
     assert len(Session(all_models=True).select(text_rows)) == len(text_rows)
     assert INVENTORY.row("Qwen/Qwen3-0.6B")["revision"] == INVENTORY.revisions["Qwen/Qwen3-0.6B"]

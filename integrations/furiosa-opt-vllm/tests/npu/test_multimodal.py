@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
-from conftest import leased_llm
 from integrations.conftest import INVENTORY, Device
+from integrations.vllm_test_support import leased_llm
 
 if TYPE_CHECKING:
     import torch
@@ -115,7 +115,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
     from huggingface_hub import snapshot_download
     from transformers import AutoProcessor
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     directory = snapshot_download(
         model, revision=revision, allow_patterns=["*.json", "*.safetensors"]
@@ -128,34 +128,31 @@ def test_encoder_embeds_each_item_as_transformers_does(
         of `clips` from another, read before the device objects drop."""
 
         def run() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-            checkpoint = engine.Checkpoint(directory)
-            encoder = engine.Encoder(checkpoint)
+            checkpoint = engine.Checkpoint.open(directory)
+            vision_storage = engine.Vision(checkpoint)
+            audio_storage = engine.Audio(checkpoint)
             device = engine.Device(engine.Placement.visible([0], range(8)))
-            weights = encoder.load(checkpoint, device)
+            vision_encoder = vision_storage.to_device(device)
+            audio_encoder = audio_storage.to_device(device)
 
-            def host(call: list[engine.HbmTensor]) -> list[torch.Tensor]:
-                return [torch.from_numpy(rows.to_host().numpy()) for rows in call]
+            def to_host(call: list[engine.Tensor[engine.device.Dram]]) -> list[torch.Tensor]:
+                return [torch.from_numpy(rows.to_host(device).numpy()) for rows in call]
 
-            vision = encoder.vision(
-                weights,
-                [
-                    engine.encoder.Image(
-                        engine.HostTensor.from_dlpack(p.to(torch.bfloat16)).to_hbm(device),
-                        xy.tolist(),
-                    )
-                    for p, xy in images
-                ],
-            )
-            audio = encoder.audio(
-                weights,
-                [
-                    engine.encoder.Audio(
-                        engine.HostTensor.from_dlpack(frames.to(torch.bfloat16)).to_hbm(device)
-                    )
-                    for frames in clips
-                ],
-            )
-            return host(vision), host(audio)
+            patches = [
+                engine.encoder.Image(
+                    engine.Tensor.from_dlpack(p.to(torch.bfloat16)).to_device(device), xy.tolist()
+                )
+                for p, xy in images
+            ]
+            metadata = vision_encoder.metadata(patches).to_device(device)
+            vision = vision_encoder.forward(device, patches, metadata)
+            samples = [
+                engine.encoder.Clip(
+                    engine.Tensor.from_dlpack(frames.to(torch.bfloat16)).to_device(device)
+                )
+                for frames in clips
+            ]
+            return to_host(vision), to_host(audio_encoder.forward(device, samples))
 
         with Device.open(1) as device, device.bind():
             try:

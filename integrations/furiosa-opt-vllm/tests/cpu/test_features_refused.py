@@ -4,14 +4,14 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from conftest import refusal
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import refusal
 from pydantic import ValidationError
 from transformers import AutoConfig
 from vllm.engine.arg_utils import EngineArgs
 
-import furiosa_opt_engine as engine
-from furiosa_opt_vllm.admission import Refused
+import furiosa_opt_models as engine
+from furiosa_opt_vllm import Refused
 
 MODEL: Final = "Qwen/Qwen3-0.6B"
 NO_ADAPTER: Final = "adapters: unsupported, the Qwen3ForCausalLM {} implementation takes no adapter"
@@ -40,10 +40,11 @@ def test_refuses_multimodal(tmp_path: Path) -> None:
         "unsloth/gemma-4-12b-it-NVFP4",
         revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
     ).save_pretrained(tmp_path)
-    checkpoint = engine.Checkpoint(tmp_path)
-    with pytest.raises(NotImplementedError, match="a media encoder loads alone"):
-        _ = engine.Decoder(checkpoint)
-    _ = engine.Encoder(checkpoint)
+    checkpoint = engine.Checkpoint.open(tmp_path)
+    with pytest.raises(NotImplementedError, match="no model of this kind is implemented"):
+        _ = engine.CausalLM(checkpoint)
+    _ = engine.Vision(checkpoint)
+    _ = engine.Audio(checkpoint)
 
 
 @pytest.mark.usefixtures("platform_env")

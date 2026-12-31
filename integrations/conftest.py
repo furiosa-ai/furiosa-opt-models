@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+import traceback
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
@@ -25,7 +27,7 @@ class Device:
 
     DEVICES: ClassVar[Path] = Path("/dev/rngd")
     POOL: ClassVar[Path] = Path("/tmp/furiosa-rngd-pool")
-    GATE: ClassVar[Path] = Path("/tmp/furiosa-rngd-gate.lock")
+    GATE: ClassVar[Path] = Path("/tmp/furiosa-device.lock")
     POLL: ClassVar[float] = 0.05
     NODE: ClassVar[re.Pattern[str]] = re.compile(r"^npu([0-9]+)mgmt$")
 
@@ -101,7 +103,13 @@ class Device:
                 fcntl.flock(gate_file.fileno(), fcntl.LOCK_EX)
                 held, locks = acquire(time.monotonic() + timeout)
                 _ = lease.enter_context(locks)
-            yield cls(held)
+            try:
+                yield cls(held)
+            except BaseException as error:
+                # Drop frames holding engine devices before releasing the chip lock.
+                traceback.clear_frames(error.__traceback__)
+                _ = gc.collect()
+                raise
 
     @property
     def visible(self) -> str:
@@ -250,7 +258,6 @@ class Session:
     PRECISION_WITNESSES: ClassVar[tuple[str, ...]] = (
         "Qwen/Qwen3-0.6B",
         "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
-        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
     )
 
     all_models: bool = False
@@ -278,7 +285,7 @@ class Session:
         return list(first.values())
 
     def precision_witnesses(self) -> list[Row]:
-        """All precision witnesses (BF16, FP8, NVFP4) under `--all-models`, else BF16 alone."""
+        """All precision witnesses (BF16, FP8) under `--all-models`, else BF16 alone."""
         ids = self.PRECISION_WITNESSES if self.all_models else self.PRECISION_WITNESSES[:1]
         return [INVENTORY.row(checkpoint) for checkpoint in ids]
 
@@ -415,3 +422,16 @@ def pytest_configure(config: pytest.Config) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     GroupOrder.assign(items)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[object]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    """Release traceback frames after formatting so failed tests do not keep NPU devices open."""
+    _ = item
+    report = yield
+    if call.excinfo is not None:
+        traceback.clear_frames(call.excinfo.tb)
+        _ = gc.collect()
+    return report

@@ -1,29 +1,45 @@
-//! MiniMax H3 FL2VA configuration, component weight trees and request metadata.
-//!
-//! Checked inputs describe the supported geometry. Input projections and final heads compose
-//! public numerical leaves; packing and positions describe runtime work. The engine sequences
-//! the component calls on one four-chip pipeline with separately owned request state. Latent
-//! statistics are retained without changing the normalization boundary or folding them into
-//! decoder parameters.
+//! H3 execution on the pipeline's original four-chip device context.
 
-use crate::tensor::parallel::Parallel;
+pub(crate) use crate::checkpoint::config::minimax_h3::Inputs;
 
-pub use config::{Config, Shifts, Statistics};
-pub use inputs::{Component, Inputs, Layout};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{
+    embeddings::Chips, packing::DEFAULT_GATHER_ROWS,
+};
+use furiosa_opt_kernels::tensor::live::Rows;
+use furiosa_opt_std::prelude::*;
 
-pub mod audio;
-pub mod config;
-pub mod denoiser;
-pub mod embeddings;
-pub mod host;
-mod inputs;
-pub mod joint;
-pub mod packing;
-pub mod positions;
-pub mod request;
-pub mod text;
-pub mod transformer;
-pub mod video;
+mod audio;
+mod components;
+mod condition;
+mod denoiser;
+mod layout;
+pub(crate) mod model;
+mod parameters;
+mod request;
+mod text;
+pub(crate) mod video;
 
-/// Placement of the served H3 pipeline.
-pub type Placement = Parallel<4>;
+pub(crate) use model::Model;
+pub(crate) use parameters::HostParameters;
+pub(crate) use request::{Prompt, Request};
+
+/// Joined text, audio and video rows of one chip.
+type JointRows = Rows<{ DEFAULT_GATHER_ROWS }>;
+type KeySpans = Rows<20>;
+type TextRows = Rows<512>;
+type AudioRows = Rows<128>;
+type VideoRows = Rows<9344>;
+
+/// Bytes a chip of `device` gives up for one allocation of each of `sizes`, which count every chip.
+fn occupied(device: &Device, sizes: impl IntoIterator<Item = usize>) -> usize {
+    let alignment = device.memory().alignment();
+    let chip = |size: usize| (size / Chips::SIZE).next_multiple_of(alignment);
+    sizes.into_iter().map(chip).sum()
+}
+
+/// `host` once for each chip.
+fn replicate<D: MaterializableScalar, E: M>(
+    host: HostTensor<D, E>,
+) -> HostTensor<D, m![{ Chips }, { E }]> {
+    HostTensor::from_vec(host.into_vec().repeat(Chips::SIZE))
+}

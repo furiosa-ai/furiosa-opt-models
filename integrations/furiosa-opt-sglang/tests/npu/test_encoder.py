@@ -13,9 +13,8 @@ import torch
 from integrations.conftest import INVENTORY, Device
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
-from furiosa_opt_sglang.decoder import PES
-from furiosa_opt_sglang.encoder import EncoderModel
-from furiosa_opt_sglang.encoder_adapter import require_adapter
+from furiosa_opt_sglang.encoder.inputs import adapter_for
+from furiosa_opt_sglang.encoder.runner import Media
 
 MODEL: Final = "unsloth/gemma-4-12b-it-NVFP4"
 
@@ -25,7 +24,7 @@ def test_encoder_matches_transformers() -> None:
     """The adapter filters padding and returns live BF16 rows matching Transformers' embedders."""
     from transformers import AutoConfig
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     directory = INVENTORY.snapshot(MODEL)
     config = AutoConfig.from_pretrained(directory)
@@ -36,20 +35,18 @@ def test_encoder_matches_transformers() -> None:
         list[tuple[torch.Tensor, torch.Tensor]],
         tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ]:
-        checkpoint = engine.Checkpoint(directory)
-        encoder = engine.Encoder(checkpoint)
-        assert isinstance(encoder, engine.Encoder)
-        assert encoder.vision_input_width is not None
-        assert encoder.audio_input_width is not None
-        device = engine.Device(engine.Placement.visible([0], PES))
-        weights = encoder.load(checkpoint, device)
-        assert isinstance(weights, engine.Weights)
-        adapter = require_adapter(config.architectures or ())
-        model = EncoderModel(encoder, weights, device, adapter)
+        checkpoint = engine.Checkpoint.open(directory)
+        vision_storage = engine.Vision(checkpoint)
+        audio_storage = engine.Audio(checkpoint)
+        device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
+        vision = vision_storage.to_device(device)
+        audio = audio_storage.to_device(device)
+        adapter = adapter_for(config.architectures or ())
+        model = Media(vision, audio, device, adapter)
 
         generator = torch.Generator().manual_seed(0)
-        vision_width = encoder.vision_input_width
-        audio_width = encoder.audio_input_width
+        vision_width = vision.spec.input
+        audio_width = audio.spec.input
 
         image_inputs = [
             (

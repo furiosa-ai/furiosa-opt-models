@@ -4,11 +4,11 @@ overrides set, as Transformers computes the same configuration."""
 from typing import TYPE_CHECKING
 
 import pytest
-from conftest import leased_llm
 from integrations.conftest import INVENTORY, Session
 from integrations.reference import GreedyCache
+from integrations.vllm_test_support import leased_llm
 
-from furiosa_opt_vllm.admission import Refused
+from furiosa_opt_vllm import Refused
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase

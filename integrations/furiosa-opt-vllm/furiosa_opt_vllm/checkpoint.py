@@ -1,19 +1,23 @@
-"""Resolve a framework model's checkpoint and map it for the engine."""
+"""Resolve a framework model's checkpoint, map it for the engine and refuse one it cannot load."""
 
 from __future__ import annotations
 
 import json
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 import huggingface_hub
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
+from furiosa_opt_vllm import Refused, refusing
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+    from collections.abc import Callable
+
+    from vllm.config import LoadConfig, ModelConfig
+
+Stored = TypeVar("Stored")
 
 
 def checkout(model: str, revision: str | None, download_dir: str | None) -> str:
@@ -36,18 +40,20 @@ def checkout(model: str, revision: str | None, download_dir: str | None) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Location:
-    """A checkpoint's local directory and the config it loads under, which every map of it
+    """A checkpoint's local directory and the `config.json` it loads under, which every map of it
     keeps, as vLLM keeps the config it resolved at startup."""
 
     directory: str
     config: dict[str, object]
 
-    def mapped(self) -> engine.Checkpoint:
+    def open(self) -> engine.Checkpoint:
         """The checkpoint's tensors, mapped from its files as they are now."""
-        return engine.Checkpoint(self.directory, config=self.config)
+        checkpoint = engine.Checkpoint.open(self.directory)
+        checkpoint.configs["config.json"] = self.config
+        return checkpoint
 
 
-def configured(model: ModelConfig, download_dir: str | None) -> engine.Checkpoint:
+def read_config(model: ModelConfig, download_dir: str | None) -> engine.Checkpoint:
     """The checkpoint of `model` as its config alone, from its directory or the Hub, with the
     user's Hugging Face overrides: no weight is mapped or downloaded."""
     path = Path(model.model) / "config.json"
@@ -58,11 +64,10 @@ def configured(model: ModelConfig, download_dir: str | None) -> engine.Checkpoin
             )
         )
     config = json.loads(path.read_bytes()) | overrides(model)
-    with tempfile.TemporaryDirectory() as empty:
-        return engine.Checkpoint(empty, config=config)
+    return engine.Checkpoint({"config.json": config}, {})
 
 
-def located(model: ModelConfig, download_dir: str | None) -> Location:
+def locate(model: ModelConfig, download_dir: str | None) -> Location:
     """Where the checkpoint of `model` is, in its directory or downloaded into `download_dir`,
     under its own config with the user's Hugging Face overrides."""
     directory = checkout(model.model, model.revision, download_dir)
@@ -71,8 +76,34 @@ def located(model: ModelConfig, download_dir: str | None) -> Location:
 
 
 def overrides(model: ModelConfig) -> dict[str, object]:
-    """The user's Hugging Face overrides of `model`'s checkpoint config."""
-    # The engine reads the checkpoint's format; vLLM's resolved config is Transformers' form of it,
-    # with fields renamed and set for vLLM's loader.
-    # A callable override rewrites a config for vLLM's own model classes, such as a draft's MTP.
+    """The user's Hugging Face overrides of `model`'s own config, which vLLM's resolved config
+    renames; a callable override rewrites it for vLLM's model classes alone."""
     return {} if callable(model.hf_overrides) else model.hf_overrides
+
+
+def online_quantization(model: ModelConfig, scope: str = "") -> str | None:
+    """The method vLLM's options ask a load to quantize the checkpoint of `model` by, or none; a
+    quantized checkpoint refuses one, naming the option within `scope`."""
+    if model.model_arch_config.quantization_config is None:
+        return model.quantization
+    # vLLM itself refuses a --quantization other than the checkpoint's own method.
+    if model.quantization_config is not None:
+        raise Refused(
+            f"{scope}quantization_config",
+            "quantizes no layer a quantized checkpoint leaves unquantized",
+        )
+    return None
+
+
+def verify(
+    model: ModelConfig,
+    load: LoadConfig,
+    option: str,
+    build: Callable[[engine.Checkpoint], Stored],
+) -> Stored:
+    """The stored engine model `build` constructs from the checkpoint of `model`, where `load`
+    finds it, refused under `option` if it cannot. The config alone decides first, so a refused
+    checkpoint downloads no weight."""
+    with refusing(option):
+        _ = build(read_config(model, load.download_dir))
+        return build(locate(model, load.download_dir).open())

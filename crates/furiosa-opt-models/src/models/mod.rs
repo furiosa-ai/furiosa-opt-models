@@ -1,73 +1,141 @@
-//! Sized model compositions of upstream architectures; the engine's registry lists their names.
+//! Serve loaded trees: decoders, media encoders and pipelines, each launching its modules through
+//! one compiled entry.
 //!
-//! - Sized families own their compositions and configuration parsing. The engine loads their
-//!   weights.
-//! - Catalog membership follows the pinned upstream registries and implementations below.
-//! - An item's `Source:` names a file of its project at the revision linked below.
-//!
-//! - [vLLM registry](https://github.com/vllm-project/vllm/blob/153242a314153637999eb6ebe8dd830e63433bb6/vllm/model_executor/models/registry.py)
-//! - [SGLang registry](https://github.com/sgl-project/sglang/blob/81cb895b85c1ac3361bfd9a241f362b48b75301f/python/sglang/srt/models/registry.py)
-//! - [SGLang generation components](https://github.com/sgl-project/sglang/blob/81cb895b85c1ac3361bfd9a241f362b48b75301f/python/sglang/multimodal_gen/runtime/models/registry.py)
-//! - [vLLM-Omni models](https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/registry.py)
-//! - [vLLM-Omni diffusion](https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/registry.py)
-//!
-//! - Registered Transformers architectures use their concrete implementation at
-//!   [this revision](https://github.com/huggingface/transformers/tree/f324707307757d9c0b8dac1c4462eceff911fa2f/src/transformers/models).
-//! - Diffusion wiring follows
-//!   [Diffusers](https://github.com/huggingface/diffusers/tree/e0118ade2f60234c41bacf40330a7e2f61108849/src/diffusers/models).
+//! - `launch(forward, (device, &module, args))` runs any module on the chips and processing
+//!   elements its `Module::TOPOLOGY` declares.
+//! - A call returns once the runtime accepted its launch. A refusal at submission is the call's
+//!   error; a failure after that surfaces where a result is read, which waits for the launch.
+//! - Nothing loads an entry before a call, so loading a tree compiles and binds none; a binary that
+//!   opens roots through the registry contains the kernels of every listed model.
+//! - A [`Model`] is a root of any kind: it moves between memories and takes updates of its weights,
+//!   and each kind adds `new` and the calls it serves.
+//! - [`Parameters`] are a root's, wherever they lie; they move between memories and refuse writes
+//!   to shared or torn ones. [`Options`] is what every root takes when it opens.
+//! - [`Metadata`] is what a call reads beside its input: a root packs it on the host without the
+//!   device, so a framework prepares a call while the one before it runs.
 
-#![allow(non_camel_case_types)]
-#![deny(clippy::arbitrary_source_item_ordering)]
-
-use serde::de::DeserializeOwned;
-
-use crate::load::{Checkpoint, LoadError};
-use furiosa_opt_std::prelude::{Broadcast, HbmTensor, Symbol, m};
-use std::io;
-
-// Declarations and configuration parsing.
-pub mod config;
 pub mod decoder;
-
-// Sized model families.
 pub mod diffusion;
 pub mod encoder;
-pub mod encoder_decoder;
-pub mod vision_language;
+mod metadata;
+mod model;
+mod parameters;
 
-/// One FP32 value: a norm's epsilon, an attention scale or a learned gate.
-pub type Scalar = HbmTensor<f32, m![1], m![1]>;
+pub use metadata::Metadata;
+pub(crate) use metadata::viewed;
+pub use model::Model;
+pub(crate) use parameters::Parameters;
 
-/// One signed token, position or segment index per row of `Count`.
-pub type Ids<Count> = HbmTensor<i32, m![1], m![Count]>;
+use furiosa_opt_kernels::Module;
+use furiosa_opt_std::prelude::{Device, DeviceSend, device};
+use furiosa_opt_std::runtime::DeviceOutput;
+use model::Moves;
+use parameters::SHARED;
 
-/// Checkpoints that one composition serves, told apart only by their configuration.
-pub trait Family: Sized {
-    /// The checkpoint configuration's schema, which `try_into` narrows to this family.
-    type Hf: DeserializeOwned + TryInto<Self, Error = io::Error>;
+// --8<-- [start:entry]
+/// Runs a module on the topology it declares, on the arguments its launch passes.
+#[device(
+    chip = <M as Module<Args>>::TOPOLOGY.chips as usize,
+    pe = <M as Module<Args>>::TOPOLOGY.pes as usize,
+)]
+pub(crate) fn forward<M, Args, O>(device: &mut Device, module: &M, args: Args) -> O
+where
+    M: DeviceSend + Module<Args, Output = O>,
+    Args: DeviceSend,
+    O: DeviceOutput,
+{
+    module.forward(device, args)
+}
+// --8<-- [end:entry]
 
-    /// Parse a checkpoint configuration, refusing values the compiled composition cannot hold.
-    fn parse(document: &serde_json::Value) -> io::Result<Self> {
-        config::parse::<Self::Hf>(document)?.try_into()
+/// Choices for opening a root, which every kind of model takes; a choice the registry refuses is
+/// reported before any weight is read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub(crate) chips: Option<usize>,
+    pub(crate) architecture: Option<String>,
+}
+
+impl Options {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Run onto `chips` chips instead of the one count the selected model allows; opening refuses
+    /// zero.
+    pub fn chips(self, chips: usize) -> Self {
+        Self {
+            chips: Some(chips),
+            ..self
+        }
+    }
+
+    /// Select the architecture `name` instead of the one the checkpoint names; opening refuses a
+    /// name the registry does not list.
+    pub fn architecture(self, name: impl Into<String>) -> Self {
+        Self {
+            architecture: Some(name.into()),
+            ..self
+        }
     }
 }
 
-/// The class of a type that implements an architecture: its family's module and its name there,
-/// such as `qwen3` and `ForCausalLM`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Class {
-    pub family: &'static str,
-    pub name: &'static str,
+impl AsRef<Self> for Options {
+    fn as_ref(&self) -> &Self {
+        self
+    }
 }
 
-/// A type that implements an upstream architecture at one size.
-pub trait Implements {
-    /// The size, as the hub spells it.
-    const SIZE: &'static str;
+#[cfg(test)]
+mod tests {
+    use super::forward;
+    use furiosa_opt_kernels::Module;
+    use furiosa_opt_std::prelude::*;
 
-    /// The type's class, which every size of the type shares within a family.
-    const CLASS: Class;
+    type Scalar = HbmTensor<f32, m![1], m![1]>;
 
-    /// The scope a checkpoint is read at, or why the type does not serve it.
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError>;
+    /// Returns a copy of its input; its call also reads an env and borrows a state.
+    #[derive(DeviceSend)]
+    struct Echo;
+
+    impl<'a> Module<(&'a Scalar, &'a Scalar, &'a mut Scalar)> for Echo {
+        type Output = Scalar;
+
+        fn forward(
+            &self,
+            device: &mut Device,
+            (input, _, _): (&'a Scalar, &'a Scalar, &'a mut Scalar),
+        ) -> Scalar {
+            input.to_hbm(&mut device.tdma)
+        }
+    }
+
+    /// A module that declares a four-chip launch.
+    #[derive(DeviceSend)]
+    struct Sharded;
+
+    impl Module<()> for Sharded {
+        type Output = ();
+
+        const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
+
+        fn forward(&self, _: &mut Device, (): ()) {}
+    }
+
+    /// A launch runs on the topology its module declares, also behind a reference.
+    #[test]
+    fn topology_follows_module() {
+        fn topology<F: DeviceFn<A>, A: DeviceSend>(_: F) -> Topology {
+            F::TOPOLOGY
+        }
+
+        let one = Topology { chips: 1, pes: 8 };
+        let four = Topology { chips: 4, pes: 8 };
+        assert_eq!(
+            topology::<_, (&mut Device, &Echo, (&Scalar, &Scalar, &mut Scalar))>(forward),
+            one
+        );
+        assert_eq!(topology::<_, (&mut Device, &Sharded, ())>(forward), four);
+        assert_eq!(topology::<_, (&mut Device, &&Sharded, ())>(forward), four);
+    }
 }
