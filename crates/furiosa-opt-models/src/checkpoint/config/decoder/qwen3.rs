@@ -3,6 +3,7 @@
 use super::dense::{Config, Spectrum, Window};
 use crate::Error;
 use crate::checkpoint::View;
+use crate::checkpoint::config::PREFIX;
 use crate::checkpoint::config::common::projections::Projections;
 use furiosa_opt_kernels::models::decoder;
 use furiosa_opt_kernels::models::decoder::qwen3::{EPSILON, QWEN3_8B};
@@ -21,4 +22,29 @@ pub(crate) fn check<const C: decoder::Config>(
         rotary: Spectrum::Configured,
     };
     config.check::<C>(source, projections, &[])
+}
+
+/// Refuses `source` unless it holds a base model of dimensions `C` under `scope` and none elsewhere.
+pub(crate) fn base<const C: decoder::Config>(source: View<'_>, scope: &str) -> Result<(), Error> {
+    check::<C>(source, Projections::Dense)?;
+    let invalid = |name: &str, reason: String| Error::InvalidData {
+        name: name.into(),
+        reason,
+    };
+    let (root, nested) = ("embed_tokens.weight", "model.embed_tokens.weight");
+    match (source.contains(root), source.contains(nested), scope) {
+        (true, true, _) => Err(invalid(
+            root,
+            format!("the checkpoint holds a base model at its root and under {PREFIX}"),
+        )),
+        (false, true, "") => Err(invalid(
+            nested,
+            format!("the checkpoint holds the base model under {PREFIX}"),
+        )),
+        (_, false, PREFIX) => Err(invalid(
+            nested,
+            format!("the checkpoint holds no base model under {PREFIX}"),
+        )),
+        _ => Ok(()),
+    }
 }

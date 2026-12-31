@@ -1,25 +1,27 @@
 //! Decoders whose launches each attend one prompt chunk, or rows that each attend alone over their
 //! history: Mistral-NeMo, on two chips.
 
-use super::{Call, Launches, run};
+use super::{Call, Calls};
 use crate::Error;
-use crate::models::decoder::metadata::{Array, Metadata, Packed, Plan, Request, words};
-use crate::models::decoder::{Limits, cache};
-use crate::models::{submit, viewed};
-use crate::tensor::{Dtype, Tensor, alias, host};
-use furiosa_opt_kernels::Module;
+use crate::models::decoder::metadata::{Metadata, Packed, Plan, Request};
+use crate::models::decoder::{Kind, Limits, cache};
+use crate::models::{Parameters, Scoped, submit, viewed};
+use crate::registry::erased::Model;
+use crate::tensor::{Dtype, Tensor, alias};
 use furiosa_opt_kernels::models::decoder::mistral::Head;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
     AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, DecodeItems, ForCausalLM, Input, MaxRows,
-    THETA, Tokens, Wide, pack,
+    THETA, Wide, pack,
 };
 use furiosa_opt_kernels::models::decoder::{ItemPacking, Tiling};
 use furiosa_opt_kernels::modules::rotary::Rotation;
 use furiosa_opt_kernels::tensor::cache::Block;
+use furiosa_opt_kernels::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::io;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Positions a prompt chunk reaches at most.
 const REACH: usize = AttnWindows::SIZE * 512;
@@ -75,6 +77,69 @@ impl Work {
     fn most(keys: usize) -> usize {
         Wide::SIZE * REACH / keys.next_power_of_two().max(REACH)
     }
+
+    /// The launch.
+    fn stage(self, packed: &Packed<'_>, tiling: Tiling) -> Plan {
+        let requests = packed.requests(0);
+        let (rows, chunk) = match self {
+            Self::Chunk(at) => (vec![(at, 0..requests[at].rows.len())], Some(&requests[at])),
+            Self::Alone(rows) => (rows, None),
+        };
+        let each = || {
+            (rows.iter()).flat_map(|(at, range)| {
+                let request: &Request<'_> = &requests[*at];
+                range.clone().map(move |row| (request, row))
+            })
+        };
+        let slots = each().map(|(request, row)| {
+            let position = request.cached + row;
+            let block = request.blocks[position / Block::SIZE] as usize;
+            (block * AttnBlocks::BLOCK_BYTES + position % Block::SIZE * AttnBlocks::ROW_BYTES)
+                as i32
+        });
+        let (low, high): (Vec<_>, Vec<_>) = each()
+            .map(|(request, row)| Rotation::<Head>::coefficients(request.cached + row, THETA))
+            .unzip();
+        let kept = packed.kept(each().map(|(request, row)| request.rows.start + row));
+        // A launch reads one valid work item even when its rows are a chunk.
+        let items = match chunk {
+            Some(_) => items([(0, &[0][..])], tiling),
+            None => items(
+                each().map(|(request, row)| (request.cached + row, request.blocks)),
+                tiling,
+            ),
+        };
+        let blocks = (chunk.iter())
+            .flat_map(|request| request.blocks)
+            .map(|&id| (id as usize * AttnBlocks::BLOCK_BYTES) as i32);
+        let (causal, history) = chunk.map_or((0, 0), |c| (c.rows.len(), c.cached));
+        let turns = MaxRows::SIZE * Head::SIZE / 2;
+        let mut picked: Vec<_> = kept.iter().map(|&(at, _)| at as i32).collect();
+        picked.resize(MaxRows::SIZE, 0);
+        let arrays = [
+            (vec![each().count() as i32], 1),
+            (vec![kept.len() as i32], 1),
+            (picked, MaxRows::SIZE),
+            (Metadata::bf16_words(&low.concat()), turns),
+            (Metadata::bf16_words(&high.concat()), turns),
+            (slots.collect(), MaxRows::SIZE),
+            (vec![causal as i32], 1),
+            (vec![history as i32], 1),
+            (blocks.collect(), REACH / Block::SIZE),
+            ((0..REACH as i32).collect(), REACH),
+        ]
+        .into_iter()
+        .chain((items.reads()).map(|(values, capacity)| (values.to_vec(), capacity)))
+        .collect();
+        // The launch writes the selected rows' tokens one after another.
+        let kept = kept.iter().map(|&(_, index)| index).enumerate().collect();
+        Plan {
+            rows,
+            capacity: MaxRows::SIZE,
+            arrays,
+            kept,
+        }
+    }
 }
 
 /// The work items of `rows`, each a launch row's cached positions and its request's blocks.
@@ -92,129 +157,77 @@ fn items<'a>(
     pack(&segments, &ids, tiling)
 }
 
-/// The launch of `work`.
-fn stage(work: Work, packed: &Packed<'_>, tiling: Tiling) -> Plan {
-    let requests = packed.requests(0);
-    let (rows, chunk) = match work {
-        Work::Chunk(at) => (vec![(at, 0..requests[at].rows.len())], Some(&requests[at])),
-        Work::Alone(rows) => (rows, None),
-    };
-    let each = || {
-        (rows.iter()).flat_map(|(at, range)| {
-            let request: &Request<'_> = &requests[*at];
-            range.clone().map(move |row| (request, row))
-        })
-    };
-    let slots = each().map(|(request, row)| {
-        let position = request.cached + row;
-        let block = request.blocks[position / Block::SIZE] as usize;
-        (block * AttnBlocks::BLOCK_BYTES + position % Block::SIZE * AttnBlocks::ROW_BYTES) as i32
-    });
-    let (low, high): (Vec<_>, Vec<_>) = each()
-        .map(|(request, row)| Rotation::<Head>::coefficients(request.cached + row, THETA))
-        .unzip();
-    let kept = packed.kept(each().map(|(request, row)| request.rows.start + row));
-    // A launch reads one valid work item even when its rows are a chunk.
-    let items = match chunk {
-        Some(_) => items([(0, &[0][..])], tiling),
-        None => items(
-            each().map(|(request, row)| (request.cached + row, request.blocks)),
-            tiling,
-        ),
-    };
-    let blocks = (chunk.iter())
-        .flat_map(|request| request.blocks)
-        .map(|&id| (id as usize * AttnBlocks::BLOCK_BYTES) as i32);
-    let (causal, history) = chunk.map_or((0, 0), |c| (c.rows.len(), c.cached));
-    let turns = MaxRows::SIZE * Head::SIZE / 2;
-    let mut picked: Vec<_> = kept.iter().map(|&(at, _)| at as i32).collect();
-    picked.resize(MaxRows::SIZE, 0);
-    let arrays: Vec<Array> = [
-        (vec![each().count() as i32], 1),
-        (vec![kept.len() as i32], 1),
-        (picked, MaxRows::SIZE),
-        (words(&low.concat()), turns),
-        (words(&high.concat()), turns),
-        (slots.collect(), MaxRows::SIZE),
-        (vec![causal as i32], 1),
-        (vec![history as i32], 1),
-        (blocks.collect(), REACH / Block::SIZE),
-        ((0..REACH as i32).collect(), REACH),
-    ]
-    .into_iter()
-    .chain((items.reads()).map(|(values, capacity)| (values.to_vec(), capacity)))
-    .collect();
-    // The launch writes the selected rows' tokens one after another.
-    let kept = kept.iter().map(|&(_, index)| index).enumerate().collect();
-    Plan {
-        rows,
-        capacity: MaxRows::SIZE,
-        arrays,
-        kept,
-    }
-}
-
-/// A launch's operands over its token IDs, in the order [`stage`] lists them.
-fn bind(tokens: &HbmBuffer, views: &mut dyn Iterator<Item = HbmBuffer>) -> Result<Input, Error> {
-    let mut views = views;
-    let mut next = || viewed(&mut views).map_err(io::Error::other);
-    Ok(Input {
-        tokens: alias(tokens, ..)?,
-        live: alias(&next()?, ..)?,
-        selected: (alias(&next()?, ..)?, alias(&next()?, ..)?),
-        rotation: (alias(&next()?, ..)?, alias(&next()?, ..)?),
-        slots: alias(&next()?, ..)?,
-        pages: AttnPages {
-            rows: alias(&next()?, ..)?,
-            history: alias(&next()?, ..)?,
-            blocks: alias(&next()?, ..)?,
-            positions: alias(&next()?, ..)?,
-        },
-        items: DecodeItems::bind(next)?,
-    })
-}
-
-impl<Kernel> Launches<Kernel> for ForCausalLM
-where
-    Kernel: DeviceSend + for<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
-{
-    const CHIPS: usize = <Kernel as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize;
-    const KV_CACHE: Dtype = Dtype::F8E4M3;
-
-    fn limits(_: bool) -> Limits {
-        Limits {
-            window: WINDOW,
-            rows: MaxRows::SIZE,
-            prompt_slots: None,
-            cache: vec![cache::Spec::paged(
-                (0..DEPTH).collect(),
-                AttnBlocks::BLOCK_BYTES,
-                cache::Window::Full,
-            )],
-            adapters: None,
+impl Calls {
+    /// The calls of Mistral-NeMo.
+    pub(crate) const fn chunked() -> Self {
+        Self {
+            kind: Kind::Tokens,
+            chips: <Scheduled<ForCausalLM> as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips
+                as usize,
+            kv_cache: Dtype::F8E4M3,
+            limits: |_| Limits {
+                window: WINDOW,
+                rows: MaxRows::SIZE,
+                prompt_slots: None,
+                cache: vec![cache::Spec::paged(
+                    (0..DEPTH).collect(),
+                    AttnBlocks::BLOCK_BYTES,
+                    cache::Window::Full,
+                )],
+                adapters: None,
+            },
+            adapter: None,
+            pack: |packed, batch_invariant| {
+                let tiling = match batch_invariant {
+                    true => Tiling::Fixed,
+                    false => Tiling::Adaptive,
+                };
+                let requests = (packed.requests(0).iter()).map(|own| (own.rows.len(), own.cached));
+                let works = Work::split(requests, tiling).into_iter();
+                packed.launches(works.map(|work| work.stage(packed, tiling)).collect())
+            },
+            constants: |_| Ok(Arc::new(())),
+            open: |checkpoint, scope, quantization| {
+                Box::new(Model {
+                    parameters: Parameters::<Scheduled<ForCausalLM>>::new(
+                        checkpoint,
+                        Scoped::new(scope, quantization),
+                    ),
+                    forward,
+                })
+            },
         }
     }
+}
 
-    fn pack(packed: &Packed<'_>, batch_invariant: bool) -> Result<Metadata<host::Dram>, Error> {
-        let tiling = match batch_invariant {
-            true => Tiling::Fixed,
-            false => Tiling::Adaptive,
+fn forward(
+    kernel: &Scheduled<ForCausalLM>,
+    device: &mut Device,
+    mut call: Call<'_>,
+) -> Result<Tensor, Error> {
+    let [cache] = call.caches();
+    let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
+    call.run(device, |device, tokens, mut views| {
+        // A launch's operands, in the order `Work::stage` lists them.
+        let mut next = || viewed(&mut views).map_err(io::Error::other);
+        let input = Input {
+            tokens: alias(tokens, ..)?,
+            live: alias(&next()?, ..)?,
+            selected: (alias(&next()?, ..)?, alias(&next()?, ..)?),
+            rotation: (alias(&next()?, ..)?, alias(&next()?, ..)?),
+            slots: alias(&next()?, ..)?,
+            pages: AttnPages {
+                rows: alias(&next()?, ..)?,
+                history: alias(&next()?, ..)?,
+                blocks: alias(&next()?, ..)?,
+                positions: alias(&next()?, ..)?,
+            },
+            items: DecodeItems::bind(next)?,
         };
-        let requests = (packed.requests(0).iter()).map(|own| (own.rows.len(), own.cached));
-        let works = Work::split(requests, tiling).into_iter();
-        packed.launches(works.map(|work| stage(work, packed, tiling)).collect())
-    }
-
-    fn forward(kernel: &Kernel, device: &mut Device, mut call: Call<'_>) -> Result<Tensor, Error> {
-        let [cache] = call.caches();
-        let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
-        run(device, &call, |device, tokens, views| {
-            let input = bind(tokens, views)?;
-            let mut chosen: HbmTensor<i32, Chips, m![MaxRows]> = DeviceOutput::alloc(device)?;
-            submit(device, kernel, (&input, &mut *blocks), &mut chosen)?;
-            Ok(chosen.into_buffer())
-        })
-    }
+        let mut chosen: HbmTensor<i32, Chips, m![MaxRows]> = DeviceOutput::alloc(device)?;
+        submit(device, kernel, (&input, &mut *blocks), &mut chosen)?;
+        Ok(chosen.into_buffer())
+    })
 }
 
 #[cfg(test)]

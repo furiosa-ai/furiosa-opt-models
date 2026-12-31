@@ -1,7 +1,8 @@
 //! The media encoders, one per size and modality, and the checkpoints each serves. Images run as
 //! [`Scheduled`]; audio, which no schedule covers, as the walk of its tree.
 
-use super::{Candidate, PREFIX};
+use super::Candidate;
+use crate::checkpoint::config::PREFIX;
 use crate::checkpoint::config::encoder::gemma4_unified as config;
 use crate::models::encoder::{Calls, Clip, Image, Media, Options};
 use furiosa_opt_kernels::Scheduled;

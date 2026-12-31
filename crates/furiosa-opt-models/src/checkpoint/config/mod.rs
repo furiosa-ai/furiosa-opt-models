@@ -18,6 +18,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::fmt::Debug;
 
+/// The prefix of the base model in a checkpoint of a class with a head: Hugging Face's
+/// `base_model_prefix`.
+pub(crate) const PREFIX: &str = "model";
+
 /// Why a document is refused, with the field it names first.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Refusal {

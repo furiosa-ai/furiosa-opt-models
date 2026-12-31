@@ -1,7 +1,7 @@
 //! The decoder root: a model of one [`Kind`] in one memory.
 
 use super::launches::{Call, Calls, Constants, Root};
-use super::metadata::{self, Metadata};
+use super::metadata::{self, Metadata, Packed};
 use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
 use crate::checkpoint::config::common::{classifier::Tokens, language, quantization};
@@ -34,7 +34,13 @@ impl<const K: Kind, X> Model<K, X> {
     /// Validate `checkpoint`, a PEFT LoRA checkpoint, as an adapter this model's calls run with; a
     /// model whose spec holds no adapter refuses it as unsupported.
     pub fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        (self.kind.listed.calls.adapter)(checkpoint)
+        match self.kind.listed.calls.adapter {
+            Some(stored) => stored(checkpoint),
+            None => Err(Error::Unsupported {
+                name: "adapters".into(),
+                reason: "the decoder's projections take no adapter".into(),
+            }),
+        }
     }
 }
 
@@ -107,7 +113,14 @@ impl<const K: Kind> Model<K, device::Dram> {
         caches: &[impl Borrow<Cache>],
     ) -> Result<Metadata<host::Dram>, Error> {
         let caches: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
-        (self.kind.listed.calls.pack)(sequences, &caches, self.kind.batch_invariant)
+        let Decoding {
+            listed,
+            batch_invariant,
+            ..
+        } = self.kind;
+        let limits = (listed.calls.limits)(batch_invariant);
+        let packed = Packed::new(sequences, &limits, &caches)?;
+        (listed.calls.pack)(&packed, batch_invariant)
     }
 
     /// Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and

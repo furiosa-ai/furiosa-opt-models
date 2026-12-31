@@ -54,17 +54,14 @@ pub(super) struct Launch {
     pub(super) kept: Vec<(usize, usize)>,
 }
 
-/// An array's values, and the words its launch may read.
-pub(super) type Array = (Vec<i32>, usize);
-
 /// What the host makes of one launch of several.
 pub(crate) struct Plan {
     /// The rows it runs, as requests of the call and ranges of each one's rows.
     pub(super) rows: Vec<(usize, Range<usize>)>,
     /// Rows of its token array.
     pub(super) capacity: usize,
-    /// The arrays it reads after its token IDs.
-    pub(super) arrays: Vec<Array>,
+    /// The arrays it reads after its token IDs, each its values and the words the launch may read.
+    pub(super) arrays: Vec<(Vec<i32>, usize)>,
     /// [`Launch::kept`].
     pub(super) kept: Vec<(usize, usize)>,
 }
@@ -103,6 +100,13 @@ impl Metadata {
             copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
         }
         Ok(tokens)
+    }
+
+    /// BF16 values as the words that hold them, two a word.
+    pub(super) fn bf16_words(values: &[bf16]) -> Vec<i32> {
+        (values.as_chunks::<2>().0.iter())
+            .map(|[low, high]| (u32::from(low.to_bits()) | u32::from(high.to_bits()) << 16) as i32)
+            .collect()
     }
 }
 
@@ -565,13 +569,6 @@ impl<'a> Packed<'a> {
 /// `value` as the I32 word a launch reads.
 fn int(value: usize) -> Result<i32, Error> {
     i32::try_from(value).map_err(|_| Error::invalid("an operand exceeds I32"))
-}
-
-/// BF16 values as the words that hold them, two a word.
-pub(super) fn words(values: &[bf16]) -> Vec<i32> {
-    (values.as_chunks::<2>().0.iter())
-        .map(|[low, high]| (u32::from(low.to_bits()) | u32::from(high.to_bits()) << 16) as i32)
-        .collect()
 }
 
 /// The call rows of requests of `lens` appended rows: the one-row requests' from row 0, then the

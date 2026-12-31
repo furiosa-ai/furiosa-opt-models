@@ -21,13 +21,6 @@ use crate::checkpoint::{View, pipeline};
 use crate::models::Options;
 use serde_json::Value;
 
-/// The prefix of the base model in a checkpoint of a class with a head: Hugging Face's
-/// `base_model_prefix`.
-const PREFIX: &str = "model";
-
-/// Refuses a checkpoint that a candidate does not serve as the options ask.
-type Check<Options> = fn(View<'_>, &Options) -> Result<(), Error>;
-
 /// One implementation of an architecture, opened by `Options` and run by its `Calls`.
 #[derive(Debug)]
 pub(crate) struct Candidate<Options, Calls> {
@@ -37,7 +30,8 @@ pub(crate) struct Candidate<Options, Calls> {
     pub(crate) chips: usize,
     /// The prefix a checkpoint it serves stores its tensors under.
     pub(crate) scope: &'static str,
-    check: Check<Options>,
+    /// Refuses a checkpoint that the candidate does not serve as the options ask.
+    check: fn(View<'_>, &Options) -> Result<(), Error>,
     pub(crate) calls: Calls,
 }
 

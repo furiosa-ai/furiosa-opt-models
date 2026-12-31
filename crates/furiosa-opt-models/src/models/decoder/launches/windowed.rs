@@ -2,22 +2,23 @@
 //!
 //! Each row brings its own cache slot and history: the blocks of the positions it attends.
 
-use super::{Call, Launches, run};
+use super::{Call, Calls};
 use crate::Error;
-use crate::models::decoder::metadata::{Array, Metadata, Packed, Plan, words};
-use crate::models::decoder::{Limits, cache};
-use crate::models::{submit, viewed};
-use crate::tensor::{Tensor, alias, host};
-use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::models::decoder::gemma4::{self, Gemma4ForCausalLM, Layers};
+use crate::models::decoder::metadata::{Metadata, Packed, Plan};
+use crate::models::decoder::{Kind, Limits, cache};
+use crate::models::{Parameters, Scoped, submit, viewed};
+use crate::registry::erased::Model;
+use crate::tensor::{Dtype, Tensor, alias};
+use furiosa_opt_kernels::models::decoder::gemma4::{self, Layers};
 use furiosa_opt_kernels::models::decoder::rows::{self, KEYS, Reads};
 use furiosa_opt_kernels::models::decoder::{BlockIndex, PADDING_BIAS, muse_glimmer};
 use furiosa_opt_kernels::modules::rotary::{PairFrequencies, Rotation};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
+use furiosa_opt_kernels::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
-use std::ops::Range;
+use std::sync::Arc;
 
 /// Rows of a call. A row's mask of its whole context takes up to a MiB of the call's metadata, so
 /// the rows and not the context bound what a call packs.
@@ -37,7 +38,7 @@ fn held<R: AxisName>(rows: usize) -> usize {
 fn reads<K: AxisName, H: AxisName, W: AxisName, R: AxisName>(
     rows: &[(usize, &[u32])],
     window: usize,
-) -> [Array; 5] {
+) -> [(Vec<i32>, usize); 5] {
     let (blocks, keys) = (W::SIZE * BlockIndex::SIZE, W::SIZE * KEYS);
     let block = |id: u32| (id as usize * Blocks::<K, H>::BLOCK_BYTES) as i32;
     let count = held::<R>(rows.len());
@@ -115,96 +116,32 @@ fn rotation<Rotated: AxisName, R: AxisName>(
     })
 }
 
-/// One attention group: its cached heads, its windows and the positions its rows attend.
-trait Group {
-    type Heads: AxisName;
-    type Head: AxisName;
-    type Windows: AxisName;
-    const WINDOW: cache::Window;
-
-    /// Its layers at `positions` as one cache.
-    fn spec(positions: &[usize]) -> cache::Spec {
-        let block_bytes = Blocks::<Self::Heads, Self::Head>::BLOCK_BYTES;
-        cache::Spec::paged(positions.to_vec(), block_bytes, Self::WINDOW)
-    }
-
-    /// The arrays of its [`Reads`] for `runs` of the requests on cache `cache`.
-    fn arrays<R: AxisName>(
-        packed: &Packed<'_>,
-        cache: usize,
-        runs: &[(usize, Range<usize>)],
-    ) -> [Array; 5] {
-        let rows: Vec<_> = (runs.iter())
-            .map(|(at, range)| {
-                let request = &packed.requests(cache)[*at];
-                (request.cached + range.start, request.blocks)
-            })
-            .collect();
-        let window = match Self::WINDOW {
-            cache::Window::Sliding(window) => window,
-            _ => usize::MAX,
-        };
-        reads::<Self::Heads, Self::Head, Self::Windows, R>(&rows, window)
-    }
-}
-
-macro_rules! group {
-    ($Name:ident, $heads:ty, $head:ty, $windows:ty, $window:expr) => {
-        struct $Name;
-
-        impl Group for $Name {
-            type Heads = $heads;
-            type Head = $head;
-            type Windows = $windows;
-            const WINDOW: cache::Window = $window;
-        }
-    };
-}
-
-group!(
-    MuseSliding,
-    muse_glimmer::KvHeads,
-    muse_glimmer::Head,
-    muse_glimmer::SlidingWindows,
-    cache::Window::Sliding(muse_glimmer::WINDOW)
-);
-group!(
-    MuseFull,
-    muse_glimmer::KvHeads,
-    muse_glimmer::Head,
-    muse_glimmer::FullWindows,
-    cache::Window::Full
-);
-group!(
-    GemmaSliding,
-    gemma4::sliding::Heads,
-    gemma4::sliding::Head,
-    gemma4::sliding::Windows,
-    cache::Window::Sliding(gemma4::WINDOW)
-);
-group!(
-    GemmaFull,
-    gemma4::full::Heads,
-    gemma4::full::Head,
-    gemma4::full::Windows,
-    cache::Window::Full
-);
-
-fn limits<Sliding: Group, Full: Group, const S: usize, const F: usize>() -> Limits {
+/// What a call of a sliding group of `S` layers and a full one of `F` holds, whose blocks are of
+/// `block_bytes` each and whose rows attend `window` positions and `FullWindows` windows.
+fn limits<FullWindows: AxisName, const S: usize, const F: usize>(
+    window: usize,
+    block_bytes: [usize; 2],
+) -> Limits {
     let (sliding, full) = Layers::<[(); S], [(); F]>::POSITIONS;
+    let [own, global] = block_bytes;
     Limits {
-        window: Full::Windows::SIZE * KEYS,
+        window: FullWindows::SIZE * KEYS,
         rows: ROWS,
         prompt_slots: None,
-        cache: vec![Sliding::spec(&sliding), Full::spec(&full)],
+        cache: vec![
+            cache::Spec::paged(sliding.to_vec(), own, cache::Window::Sliding(window)),
+            cache::Spec::paged(full.to_vec(), global, cache::Window::Full),
+        ],
         adapters: None,
     }
 }
 
-/// The launches of a call whose rows rotate by each of `frequencies` in turn.
-fn stage<Sliding: Group, Full: Group, R: AxisName>(
+/// The launches of a call whose rows rotate by each of `frequencies` in turn and read the arrays that
+/// `reads` makes of a launch's rows, one for each group.
+fn stage<R: AxisName>(
     packed: &Packed<'_>,
     frequencies: &[&[f32]],
+    reads: [fn(&[(usize, &[u32])]) -> [(Vec<i32>, usize); 5]; 2],
 ) -> Vec<Plan> {
     let requests = packed.requests(0);
     let rows: Vec<_> = (requests.iter().enumerate())
@@ -221,14 +158,22 @@ fn stage<Sliding: Group, Full: Group, R: AxisName>(
                     let mut values: Vec<bf16> =
                         rows.iter().flat_map(|row| row[half].clone()).collect();
                     values.resize(held::<R>(rows.len()) * 2 * pairs.len(), bf16::from_f32(0.0));
-                    (words(&values), R::SIZE * pairs.len())
+                    (Metadata::bf16_words(&values), R::SIZE * pairs.len())
                 })
+            });
+            let reads = reads.iter().enumerate().flat_map(|(cache, reads)| {
+                let rows: Vec<_> = (runs.iter())
+                    .map(|(at, range)| {
+                        let request = &packed.requests(cache)[*at];
+                        (request.cached + range.start, request.blocks)
+                    })
+                    .collect();
+                reads(&rows)
             });
             let arrays = [(vec![runs.len() as i32], 1)]
                 .into_iter()
                 .chain(rotations)
-                .chain(Sliding::arrays::<R>(packed, 0, runs))
-                .chain(Full::arrays::<R>(packed, 1, runs))
+                .chain(reads)
                 .collect();
             let call = (runs.iter()).map(|(at, range)| requests[*at].rows.start + range.start);
             Plan {
@@ -241,46 +186,42 @@ fn stage<Sliding: Group, Full: Group, R: AxisName>(
         .collect()
 }
 
-/// The rows of a launch of `R` whose rotations are `Rotations`.
-type Rows<Rotations, Sliding, Full, R> =
-    rows::Input<Rotations, <Sliding as Group>::Windows, <Full as Group>::Windows, R>;
-
 /// Runs `call` by launches of `kernel`, which bind their rotations by `rotations` and make their
 /// input of the bound rows and the views left by `input`.
-fn serve<'k, 'c, Kernel, I, Rotations, R, Sliding, Full, const S: usize, const F: usize>(
-    kernel: &'k Kernel,
+fn serve<Kernel, I, Rotations, R, SH, SD, SW, FH, FD, FW, const S: usize, const F: usize>(
+    kernel: &Kernel,
     device: &mut Device,
-    mut call: Call<'c>,
+    mut call: Call<'_>,
     rotations: fn(&mut dyn Iterator<Item = HbmBuffer>) -> Result<Rotations, Error>,
     input: fn(
-        Rows<Rotations, Sliding, Full, R>,
+        rows::Input<Rotations, SW, FW, R>,
         &mut dyn Iterator<Item = HbmBuffer>,
     ) -> Result<I, Error>,
 ) -> Result<Tensor, Error>
 where
-    Kernel: DeviceSend,
-    I: DeviceSend,
-    R: AxisName,
-    Sliding: Group,
-    Full: Group,
-    [Blocks<Sliding::Heads, Sliding::Head>; S]: Send + Sync + 'static,
-    [Blocks<Full::Heads, Full::Head>; F]: Send + Sync + 'static,
-    for<'i, 's> Kernel: Module<
+    Kernel: DeviceSend
+        + for<'i, 's> Module<
             (
                 &'i I,
-                (
-                    &'s mut [Blocks<Sliding::Heads, Sliding::Head>; S],
-                    &'s mut [Blocks<Full::Heads, Full::Head>; F],
-                ),
+                (&'s mut [Blocks<SH, SD>; S], &'s mut [Blocks<FH, FD>; F]),
             ),
             Output = HbmTensor<i32, Chip, m![R]>,
         >,
+    I: DeviceSend,
+    R: AxisName,
+    SH: AxisName,
+    SD: AxisName,
+    SW: AxisName,
+    FH: AxisName,
+    FD: AxisName,
+    FW: AxisName,
+    [Blocks<SH, SD>; S]: Send + Sync + 'static,
+    [Blocks<FH, FD>; F]: Send + Sync + 'static,
 {
     let [sliding, full] = call.caches();
-    let sliding = sliding.blocks_mut(layers::<Sliding::Heads, Sliding::Head, S>)?;
-    let full = full.blocks_mut(layers::<Full::Heads, Full::Head, F>)?;
-    run(device, &call, |device, tokens, views| {
-        let mut views = views;
+    let sliding = sliding.blocks_mut(layers::<SH, SD, S>)?;
+    let full = full.blocks_mut(layers::<FH, FD, F>)?;
+    call.run(device, |device, tokens, mut views| {
         let rows = rows::Input {
             tokens: alias(tokens, ..)?,
             live: alias(&viewed(&mut views)?, ..)?,
@@ -296,138 +237,151 @@ where
     })
 }
 
-/// The most windows after its first that a row of each pass attends, of `rest`, each row's own: a
-/// launch of `R` rows in passes of `P`.
-fn longest<R: AxisName, P: AxisName>(rest: &[i32]) -> Array {
-    const { assert!(PASS.is_multiple_of(P::SIZE)) };
-    let mut longest: Vec<_> = (rest.chunks(P::SIZE))
-        .map(|pass| pass.iter().copied().max().unwrap_or(0))
-        .collect();
-    let passes = R::SIZE / P::SIZE;
-    longest.resize(passes, 0);
-    (longest, passes)
-}
-
-/// [`longest`] of both groups of a launch, whose passes are of `Own` rows and of `Global`.
-fn passes<R: AxisName, Own: AxisName, Global: AxisName>(launch: &Plan) -> [Array; 2] {
+/// The most windows after its first that a row of each pass attends, of both groups of a launch of `R`
+/// rows, whose passes are of `Own` rows and of `Global`.
+fn passes<R: AxisName, Own: AxisName, Global: AxisName>(launch: &Plan) -> [(Vec<i32>, usize); 2] {
+    const { assert!(PASS.is_multiple_of(Own::SIZE) && PASS.is_multiple_of(Global::SIZE)) };
     let [.., (own, _), _, _, _, _, (global, _)] = &launch.arrays[..] else {
         unreachable!("a launch reads the arrays of both groups");
     };
-    [longest::<R, Own>(own), longest::<R, Global>(global)]
+    [(own, Own::SIZE), (global, Global::SIZE)].map(|(rest, rows)| {
+        let mut longest: Vec<_> = (rest.chunks(rows))
+            .map(|pass| pass.iter().copied().max().unwrap_or(0))
+            .collect();
+        let passes = R::SIZE / rows;
+        longest.resize(passes, 0);
+        (longest, passes)
+    })
 }
 
-/// Muse Glimmer rotates its sliding layers alone.
-impl<Kernel> Launches<Kernel> for muse_glimmer::ForCausalLM
-where
-    Kernel: DeviceSend
-        + for<'i, 'c> Module<
-            (&'i muse_glimmer::Input, muse_glimmer::Caches<'c>),
-            Output = muse_glimmer::Tokens,
-        >,
-{
-    fn limits(_: bool) -> Limits {
-        limits::<MuseSliding, MuseFull, { muse_glimmer::SLIDING }, { muse_glimmer::FULL }>()
-    }
-
-    fn pack(packed: &Packed<'_>, _: bool) -> Result<Metadata<host::Dram>, Error> {
-        type Head = muse_glimmer::Head;
-        let pairs = PairFrequencies::<Head>::unscaled::<Head>(muse_glimmer::THETA)?;
-        let mut launches =
-            stage::<MuseSliding, MuseFull, muse_glimmer::Batch>(packed, &[pairs.pairs()]);
-        for launch in &mut launches {
-            launch.arrays.extend(passes::<
-                muse_glimmer::Batch,
-                muse_glimmer::Pass,
-                muse_glimmer::Pass,
-            >(launch));
-        }
-        packed.launches(launches)
-    }
-
-    fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
-        serve::<
-            _,
-            _,
-            _,
-            muse_glimmer::Batch,
-            MuseSliding,
-            MuseFull,
-            { muse_glimmer::SLIDING },
-            { muse_glimmer::FULL },
-        >(
-            kernel,
-            device,
-            call,
-            |views| rotation(views),
-            |rows, views| {
-                let mut views = views;
-                Ok(muse_glimmer::Input {
-                    rows,
-                    longest: [
-                        alias(&viewed(&mut views)?, ..)?,
-                        alias(&viewed(&mut views)?, ..)?,
-                    ],
-                })
+impl Calls {
+    /// The calls of Muse Glimmer, which rotates its sliding layers alone.
+    pub(crate) const fn windowed_muse() -> Self {
+        use muse_glimmer::{
+            Batch, FULL, ForCausalLM, FullWindows, Head, Input, KvHeads, Pass, SLIDING,
+            SlidingWindows, THETA, WINDOW,
+        };
+        Self {
+            kind: Kind::Tokens,
+            chips: Chip::SIZE,
+            kv_cache: Dtype::Bf16,
+            adapter: None,
+            constants: |_| Ok(Arc::new(())),
+            limits: |_| {
+                let bytes = Blocks::<KvHeads, Head>::BLOCK_BYTES;
+                limits::<FullWindows, SLIDING, FULL>(WINDOW, [bytes; 2])
             },
-        )
-    }
-}
-
-/// Gemma 4 rotates each group by its own base.
-impl<Kernel> Launches<Kernel> for Gemma4ForCausalLM
-where
-    Kernel: DeviceSend
-        + for<'i, 'c> Module<(&'i gemma4::Input, gemma4::Caches<'c>), Output = gemma4::Tokens>,
-{
-    fn limits(_: bool) -> Limits {
-        limits::<GemmaSliding, GemmaFull, { gemma4::SLIDING }, { gemma4::FULL }>()
-    }
-
-    fn pack(packed: &Packed<'_>, _: bool) -> Result<Metadata<host::Dram>, Error> {
-        use gemma4::{full, sliding};
-        let [own, global] = gemma4::THETA;
-        let own = PairFrequencies::<sliding::Head>::unscaled::<sliding::Head>(own)?;
-        let global = PairFrequencies::<full::Rotated>::unscaled::<full::Head>(global)?;
-        let frequencies = [own.pairs(), global.pairs()];
-        let mut launches = stage::<GemmaSliding, GemmaFull, gemma4::Batch>(packed, &frequencies);
-        for launch in &mut launches {
-            let longest = passes::<gemma4::Batch, gemma4::SlidingPass, gemma4::FullPass>(launch);
-            launch.arrays.extend(longest);
-        }
-        packed.launches(launches)
-    }
-
-    fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
-        serve::<
-            _,
-            _,
-            _,
-            gemma4::Batch,
-            GemmaSliding,
-            GemmaFull,
-            { gemma4::SLIDING },
-            { gemma4::FULL },
-        >(
-            kernel,
-            device,
-            call,
-            |views| {
-                Ok(gemma4::Rotations {
-                    sliding: rotation(views)?,
-                    full: rotation(views)?,
-                })
+            pack: |packed, _| {
+                let pairs = PairFrequencies::<Head>::unscaled::<Head>(THETA)?;
+                let reads = [
+                    |rows: &[(usize, &[u32])]| {
+                        reads::<KvHeads, Head, SlidingWindows, Batch>(rows, WINDOW)
+                    },
+                    |rows: &[(usize, &[u32])]| {
+                        reads::<KvHeads, Head, FullWindows, Batch>(rows, usize::MAX)
+                    },
+                ];
+                let mut launches = stage::<Batch>(packed, &[pairs.pairs()], reads);
+                for launch in &mut launches {
+                    launch.arrays.extend(passes::<Batch, Pass, Pass>(launch));
+                }
+                packed.launches(launches)
             },
-            |rows, views| {
-                let mut views = views;
-                Ok(gemma4::Input {
-                    rows,
-                    longest: (
-                        alias(&viewed(&mut views)?, ..)?,
-                        alias(&viewed(&mut views)?, ..)?,
+            open: |checkpoint, scope, quantization| {
+                Box::new(Model {
+                    parameters: Parameters::<Scheduled<ForCausalLM>>::new(
+                        checkpoint,
+                        Scoped::new(scope, quantization),
                     ),
+                    forward: |kernel: &Scheduled<ForCausalLM>, device: &mut _, call: Call<'_>| {
+                        serve(kernel, device, call, rotation, |rows, mut views| {
+                            let mut longest =
+                                || alias(&viewed(&mut views)?, ..).map_err(Error::from);
+                            Ok(Input {
+                                rows,
+                                longest: [longest()?, longest()?],
+                            })
+                        })
+                    },
                 })
             },
-        )
+        }
+    }
+
+    /// The calls of Gemma 4, which rotates each group by its own base.
+    pub(crate) const fn windowed_gemma() -> Self {
+        use gemma4::{
+            Batch, FULL, FullPass, Gemma4ForCausalLM, Input, Rotations, SLIDING, SlidingPass,
+            THETA, WINDOW, full, sliding,
+        };
+        Self {
+            kind: Kind::Tokens,
+            chips: Chip::SIZE,
+            kv_cache: Dtype::Bf16,
+            adapter: None,
+            constants: |_| Ok(Arc::new(())),
+            limits: |_| {
+                let bytes = [
+                    Blocks::<sliding::Heads, sliding::Head>::BLOCK_BYTES,
+                    Blocks::<full::Heads, full::Head>::BLOCK_BYTES,
+                ];
+                limits::<full::Windows, SLIDING, FULL>(WINDOW, bytes)
+            },
+            pack: |packed, _| {
+                let [own, global] = THETA;
+                let own = PairFrequencies::<sliding::Head>::unscaled::<sliding::Head>(own)?;
+                let global = PairFrequencies::<full::Rotated>::unscaled::<full::Head>(global)?;
+                let reads = [
+                    |rows: &[(usize, &[u32])]| {
+                        reads::<sliding::Heads, sliding::Head, sliding::Windows, Batch>(
+                            rows, WINDOW,
+                        )
+                    },
+                    |rows: &[(usize, &[u32])]| {
+                        reads::<full::Heads, full::Head, full::Windows, Batch>(rows, usize::MAX)
+                    },
+                ];
+                let mut launches = stage::<Batch>(packed, &[own.pairs(), global.pairs()], reads);
+                for launch in &mut launches {
+                    launch
+                        .arrays
+                        .extend(passes::<Batch, SlidingPass, FullPass>(launch));
+                }
+                packed.launches(launches)
+            },
+            open: |checkpoint, scope, quantization| {
+                Box::new(Model {
+                    parameters: Parameters::<Scheduled<Gemma4ForCausalLM>>::new(
+                        checkpoint,
+                        Scoped::new(scope, quantization),
+                    ),
+                    forward: |kernel: &Scheduled<Gemma4ForCausalLM>,
+                              device: &mut _,
+                              call: Call<'_>| {
+                        serve(
+                            kernel,
+                            device,
+                            call,
+                            |views| {
+                                Ok(Rotations {
+                                    sliding: rotation(views)?,
+                                    full: rotation(views)?,
+                                })
+                            },
+                            |rows, mut views| {
+                                Ok(Input {
+                                    rows,
+                                    longest: (
+                                        alias(&viewed(&mut views)?, ..)?,
+                                        alias(&viewed(&mut views)?, ..)?,
+                                    ),
+                                })
+                            },
+                        )
+                    },
+                })
+            },
+        }
     }
 }
 
@@ -483,12 +437,18 @@ mod tests {
             for (values, words) in &arrays {
                 assert_eq!(values.len() * Batch::SIZE, words * count);
             }
+            let launch = Plan {
+                rows: Vec::new(),
+                capacity: Batch::SIZE,
+                arrays: [arrays.clone(), arrays].concat(),
+                kept: Vec::new(),
+            };
             let mut expected = vec![0; Batch::SIZE / PASS];
             expected[last] = (WINDOW / KEYS) as i32 - 1;
-            assert_eq!(
-                longest::<Batch, muse_glimmer::Pass>(&arrays[4].0).0,
-                expected
-            );
+            type Pass = muse_glimmer::Pass;
+            for (longest, _) in passes::<Batch, Pass, Pass>(&launch) {
+                assert_eq!(longest, expected);
+            }
         }
     }
 
