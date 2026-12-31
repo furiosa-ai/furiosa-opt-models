@@ -202,7 +202,7 @@ impl Entry {
                 };
                 let requests = (packed.requests(0).iter()).map(|own| (own.rows.len(), own.cached));
                 let works = Work::split(requests, tiling).into_iter();
-                packed.launches(works.map(|work| work.stage(packed, tiling)).collect())
+                Ok(works.map(|work| work.stage(packed, tiling)).collect())
             },
             ops: const { &WeightOps::tree::<K, ()>() },
             forward: forward::<K>,
@@ -218,7 +218,7 @@ where
     let (kernel, _) = typed::<(K, Arc<()>)>(weights);
     let [cache] = call.caches();
     let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
-    call.run(device, |device, tokens, mut views| {
+    call.run::<i32, m![1]>(device, |device, tokens, _, mut views| {
         // A launch's operands, in the order `Work::stage` lists them.
         let mut next = || Metadata::next_view(&mut views).map_err(io::Error::other);
         let input = Input {

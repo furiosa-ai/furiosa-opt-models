@@ -307,6 +307,96 @@ continues! {
     qwen3_8b_continues_the_prompt: QWEN3_8B;
 }
 
+/// An empty-output prefill finishes its cache writes and retires its backing before cached decode.
+#[test]
+fn empty_prefill_finishes_before_cached_decode() {
+    let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
+    let mut device = device();
+    let model = causal(&checkpoint, &mut device);
+    runtime().block_on(async {
+        let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let last = QWEN.len() - 1;
+        let prefix = batch(
+            &mut device,
+            &[(&BLOCKS[..], (0, &QWEN[..last]), Keep::None)],
+        )
+        .await;
+        let empty = run!(&model, &mut device, &mut cache, &prefix);
+        assert_eq!(empty.shape(), [0]);
+        let tail = batch(
+            &mut device,
+            &[(&BLOCKS[..], (last, &QWEN[last..]), Keep::Last)],
+        )
+        .await;
+        let first = run!(&model, &mut device, &mut cache, &tail);
+        let sequence = Sequence {
+            len: 1.try_into().unwrap(),
+            past: QWEN.len(),
+            cache: vec![cache::Table::Paged(BLOCKS.to_vec())],
+            position: Position::Sequential,
+            mask: Mask::Causal,
+            keep: Keep::Last,
+            adapter: None,
+        };
+        let metadata = model
+            .metadata(&[sequence], &[&cache])
+            .unwrap()
+            .to_device(&mut device)
+            .await
+            .unwrap();
+        let next = model
+            .forward(
+                &mut device,
+                &Input::Ids(first.clone()),
+                &metadata,
+                &mut [&mut cache],
+            )
+            .unwrap();
+        assert_eq!(token(&mut device, first).await, QWEN3_0_6B.continuation[0]);
+        assert_eq!(token(&mut device, next).await, QWEN3_0_6B.continuation[1]);
+        assert_eq!(empty.shape(), [0]);
+    });
+}
+
+/// One step with a fresh shared-prefix conflict partitions into sequential launches and assembles
+/// kept outputs from both launches in step order.
+#[test]
+fn multi_launch_step_assembles_kept_rows_across_cache_conflict() {
+    let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
+    let mut device = device();
+    let model = causal(&checkpoint, &mut device);
+    runtime().block_on(async {
+        let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let split = 16;
+        let step = batch(
+            &mut device,
+            &[
+                (&[0], (0, &QWEN[..split]), Keep::Last),
+                (&[0, 1], (split, &QWEN[split..]), Keep::Last),
+            ],
+        )
+        .await;
+        let joined = run!(&model, &mut device, &mut cache, &step);
+        assert_eq!(joined.shape(), [2]);
+        let host = joined.to_host(&mut device).await.unwrap();
+        let tokens: Vec<i32> = host
+            .bytes()
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| i32::from_le_bytes(w))
+            .collect();
+        assert_eq!(tokens[1], QWEN3_0_6B.continuation[0]);
+
+        let mut single = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let first = batch(&mut device, &[(&[0], (0, &QWEN[..split]), Keep::Last)]).await;
+        let first_out = run!(&model, &mut device, &mut single, &first);
+        let expected_first = token(&mut device, first_out).await;
+        assert_eq!(tokens[0], expected_first);
+    });
+}
+
 /// A call of two requests, each appending rows after a history of its own, returns the body rows
 /// each request gives fed one row a call, and writes the cache as those calls do: each request's
 /// next row agrees too.

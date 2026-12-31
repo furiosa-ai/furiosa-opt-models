@@ -1,4 +1,4 @@
-//! Decoders that run a call as one launch over one view of every layer's cache blocks.
+//! Decoders that run each part of a call as one launch over one view of every layer's cache blocks.
 
 use super::{Call, Check, Entry};
 use crate::Error;
@@ -8,7 +8,7 @@ use crate::models::decoder::metadata::Metadata;
 use crate::models::decoder::{AdapterLimits, Kind, Limits, cache};
 use crate::models::{Constants, WeightOps, submit, typed};
 use crate::registry::Candidate;
-use crate::tensor::{Dtype, Rows, Tensor, alias, block_on, host};
+use crate::tensor::{Dtype, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
 use furiosa_opt_kernels::modules::attention::key_value;
@@ -27,10 +27,10 @@ type Args<'i, 'a, 's, 'b, const C: Config, L, O> = (
     decoder::State<'s, C, decoder::Stack<'b, L>, O>,
 );
 
-/// What each layer's projections of dimensions `C` run with in a call of adapters.
+/// What each layer's projections of dimensions `C` run with in a launch of adapters.
 type Held<'t, const C: Config> = decoder::Adapted<'t, C, SLOTS>;
 
-/// A decoder whose weights another kernel launches for the calls that run adapters, as the registry
+/// A decoder whose weights another kernel launches for the parts that run adapters, as the registry
 /// chooses it.
 pub(crate) trait Adapting {
     type Adapted;
@@ -42,39 +42,50 @@ pub(crate) trait Adapting {
 pub(crate) trait Kept: DeviceOutput {
     const KIND: Kind;
 
-    /// The leading `count` rows.
-    fn rows(self, count: usize) -> Result<Tensor, Error>;
+    /// A row holds these values.
+    type Element: Scalar;
+    /// In this order.
+    type Row: M;
+
+    fn into_buffer(self) -> HbmBuffer;
 }
 
 impl Kept for decoder::Tokens {
     const KIND: Kind = Kind::Tokens;
 
-    fn rows(self, count: usize) -> Result<Tensor, Error> {
-        Rows::<i32, m![1]>::new(&self.into_buffer(), 0..count)?.into_tensor::<m![1]>()
+    type Element = i32;
+    type Row = m![1];
+
+    fn into_buffer(self) -> HbmBuffer {
+        self.into_buffer()
     }
 }
 
 impl<const C: Config> Kept for decoder::Values<C> {
     const KIND: Kind = Kind::Hidden;
 
-    fn rows(self, count: usize) -> Result<Tensor, Error> {
-        type Row<const C: Config> = m![{ Symbol<decoder::Hidden<C>> }];
-        Rows::<bf16, Row<C>>::new(&self.into_buffer(), 0..count)?.into_tensor::<m![1]>()
+    type Element = bf16;
+    type Row = m![{ Symbol<decoder::Hidden<C>> }];
+
+    fn into_buffer(self) -> HbmBuffer {
+        self.into_buffer()
     }
 }
 
 impl Kept for decoder::Scores {
     const KIND: Kind = Kind::Scores;
 
-    fn rows(self, count: usize) -> Result<Tensor, Error> {
-        type Row = m![{ Symbol<decoder::Columns> }];
-        Rows::<f32, Row>::new(&self.into_buffer(), 0..count)?.into_tensor::<m![1]>()
+    type Element = f32;
+    type Row = m![{ Symbol<decoder::Columns> }];
+
+    fn into_buffer(self) -> HbmBuffer {
+        self.into_buffer()
     }
 }
 
 impl Entry {
-    /// A decoder of dimensions `C` and `N` layers: the kernel `D` runs a call as a launch that writes
-    /// `O`.
+    /// A decoder of dimensions `C` and `N` layers: the kernel `D` runs a part of a call as a launch that
+    /// writes `O`.
     pub(crate) const fn dense<D, O, const C: Config, const N: usize>(
         architecture: &'static str,
         size: &'static str,
@@ -102,11 +113,13 @@ impl Entry {
             kv_cache: Dtype::Bf16,
             limits: limits::<C, N, 0>,
             adapter: None,
-            pack: |packed, batch_invariant| packed.finish::<C>(batch_invariant),
+            pack: |packed, batch_invariant| Ok(vec![packed.finish::<C>(batch_invariant)?]),
             ops: const { &WeightOps::tree::<D, Masks<decoder::Windows<C>>>() },
             forward: |weights, device, call| {
                 let (decoder, masks) = typed::<Placed<D, C>>(weights);
-                run::<D, O, _, C, N>(decoder, masks, device, call, |_| Default::default())
+                run::<O, C>(masks, device, call, |device, input, blocks, _, _| {
+                    start::<D, O, _, C, N>(decoder, device, input, blocks, |_| Default::default())
+                })
             },
         }
     }
@@ -143,63 +156,91 @@ impl Entry {
                 for adapter in packed.adapters() {
                     adapter.of::<decoder::Adapter<C, N, Dram>>()?;
                 }
-                packed.finish::<C>(batch_invariant)
+                Ok(vec![packed.finish::<C>(batch_invariant)?])
             },
             forward: |weights, device, call| {
                 let (decoder, masks) = typed::<Placed<D, C>>(weights);
-                let bound = &call.metadata.layout().adapters;
-                let Some(held) = Adapter::held::<decoder::Adapter<C, N, Dram>>(bound)? else {
-                    return run::<D, O, _, C, N>(decoder, masks, device, call, |_| {
-                        Default::default()
-                    });
-                };
-                // The slots' selections, one for each rank width, follow every other array.
-                let views = call.metadata.views()?;
-                let others = views.len() - 2 * SLOTS;
-                let mut views = views.into_iter().skip(others);
-                let selections = (
-                    Adapter::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
-                    Adapter::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
-                );
-                let slot = |at| -> decoder::Layer<Held<'_, C>> {
-                    let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
-                    (Default::default(), states)
-                };
-                run::<D::Adapted, O, _, C, N>(decoder.adapting(), masks, device, call, slot)
+                run::<O, C>(
+                    masks,
+                    device,
+                    call,
+                    |device, input, blocks, adapters, mut views| {
+                        let Some(held) = Adapter::held::<decoder::Adapter<C, N, Dram>>(adapters)?
+                        else {
+                            return start::<D, O, _, C, N>(decoder, device, input, blocks, |_| {
+                                Default::default()
+                            });
+                        };
+                        // The slots' selections, one for each rank width, follow every other array.
+                        let selections = (
+                            Adapter::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
+                            Adapter::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
+                        );
+                        let slot = |at| -> decoder::Layer<Held<'_, C>> {
+                            let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
+                            (Default::default(), states)
+                        };
+                        start::<D::Adapted, O, _, C, N>(
+                            decoder.adapting(),
+                            device,
+                            input,
+                            blocks,
+                            slot,
+                        )
+                    },
+                )
             },
             ..Self::dense::<D, O, C, N>(architecture, size, check)
         }
     }
 }
 
-/// Runs `call` as one launch of `decoder`, whose layers' slots `slot` makes, and returns its kept rows
-/// once the device accepted the launch.
-fn run<D, O, L, const C: Config, const N: usize>(
-    decoder: &D,
+/// Runs each launch of `call` by `launch`, over its input, the cache's blocks, its adapters and the
+/// views of its arrays past the input's, and returns the kept rows once the device accepted them all.
+fn run<O: Kept, const C: Config>(
     masks: &Masks<decoder::Windows<C>>,
     device: &mut Device,
     mut call: Call<'_>,
+    mut launch: impl FnMut(
+        &mut Device,
+        &mut decoder::Input<'_, C>,
+        &mut Blocks<KvHeads, Head>,
+        &[Adapter],
+        &mut dyn Iterator<Item = HbmBuffer>,
+    ) -> Result<O, Error>,
+) -> Result<Tensor, Error> {
+    let [cache] = call.caches();
+    let blocks = cache.blocks_mut(Blocks::<KvHeads, Head>::from_buffers)?;
+    call.run::<O::Element, O::Row>(device, |device, tokens, adapters, mut views| {
+        let count = alias(&Metadata::next_view(&mut views)?, ..)?;
+        let operands = operands::<C>(&mut views, masks)?;
+        let mut input: decoder::Input<'_, C> =
+            LanguageInput::new(alias(tokens, ..)?, count, &operands);
+        Ok(launch(device, &mut input, blocks, adapters, views)?.into_buffer())
+    })
+}
+
+/// Launches `decoder` over `input` and the cache's `blocks`, its layers' slots made by `slot`, and
+/// returns what it writes of the rows it selects.
+fn start<D, O, L, const C: Config, const N: usize>(
+    decoder: &D,
+    device: &mut Device,
+    input: &mut decoder::Input<'_, C>,
+    blocks: &mut Blocks<KvHeads, Head>,
     slot: impl FnMut(usize) -> L,
-) -> Result<Tensor, Error>
+) -> Result<O, Error>
 where
     D: DeviceSend,
     O: Kept,
     [L; N]: DeviceSend,
     for<'i, 'a, 's, 'b> D: Module<Args<'i, 'a, 's, 'b, C, [L; N], O>, Output = ()>,
 {
-    let mut views = call.metadata.views()?.into_iter().skip(1);
-    let count = alias(&Metadata::next_view(&mut views)?, ..)?;
-    let operands = operands::<C>(&mut views, masks)?;
-    let mut input: decoder::Input<'_, C> =
-        LanguageInput::new(alias(&call.tokens[0], ..)?, count, &operands);
-    let [cache] = call.caches();
-    let blocks = cache.blocks_mut(Blocks::<KvHeads, Head>::from_buffers)?;
     let slots: [L; N] = std::array::from_fn(slot);
     let (hidden, kept) = (DeviceOutput::alloc(device)?, DeviceOutput::alloc(device)?);
     let mut places = (((hidden, (blocks, slots)), ()), kept);
     let state: decoder::State<'_, C, _, O> = &mut places;
-    submit(device, decoder, (&mut input, state), &mut ())?;
-    places.1.rows(call.metadata.layout().kept)
+    submit(device, decoder, (input, state), &mut ())?;
+    Ok(places.1)
 }
 
 /// A decoder on a device beside the attention masks of its launches over dimensions `C`.

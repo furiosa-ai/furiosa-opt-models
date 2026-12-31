@@ -111,7 +111,8 @@ class Causal(Runner):
             for req_id in step.scheduler.num_scheduled_tokens
         )
         sampled: dict[str, list[Token]] = {}
-        for rows in step.calls():
+        rows = step.rows()
+        if rows.ids:
             complete = step.completes(rows)
             if any(state.scores_prompt(state.requests[req_id]) for req_id in rows.ids) or (
                 any(complete) and not unmodified

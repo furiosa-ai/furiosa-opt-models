@@ -74,7 +74,8 @@ class Pooling(Runner):
         # The columns of a call's rows: a classifier's labels, or every hidden value.
         width = decoder.model.spec.num_labels
         features: dict[str, list[torch.Tensor]] = {}
-        for rows in step.calls():
+        rows = step.rows()
+        if rows.ids:
             output = step.run(rows, [True] * len(rows.ids))
             values = torch.as_tensor(output.to_host(decoder.device).numpy())[:, :width]
             for req_id, row in zip(rows.ids, values, strict=True):

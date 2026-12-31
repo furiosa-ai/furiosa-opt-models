@@ -105,7 +105,8 @@ impl<const K: Kind> Model<K, host::Storage> {
 impl<const K: Kind> Model<K, device::Dram> {
     /// Pack the call of `sequences` on `caches`, one for each cache of the root's `spec` in order,
     /// on the host alone; refuses sequences that break a rule of the call or that the decoder does
-    /// not serve.
+    /// not serve. They may hold more rows, prompts and adapters than one launch, and read what the
+    /// ones before them write: the call then runs as several launches in their order.
     pub fn metadata(
         &self,
         sequences: &[Sequence],
@@ -118,13 +119,15 @@ impl<const K: Kind> Model<K, device::Dram> {
             ..
         } = self.kind;
         let limits = (listed.limits)(batch_invariant);
-        let packed = Packed::new(sequences, &limits, &caches)?;
-        (listed.pack)(&packed, batch_invariant)
+        Packed::metadata(sequences, &limits, &caches, |part| {
+            (listed.pack)(part, batch_invariant)
+        })
     }
 
     /// Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
     /// on the caches it was packed on. It returns what the root's [`Kind`] names of the kept rows
-    /// once the device accepted the launch, and waits for no transfer.
+    /// once the device accepted the launches. It waits for no transfer, but for the last launch when
+    /// that returns no row, as nothing else tells the caller when its cache writes end.
     pub fn forward(
         &self,
         device: &mut Device,
@@ -145,7 +148,7 @@ impl<const K: Kind> Model<K, device::Dram> {
                 "the metadata was packed on caches of other sizes".into(),
             ));
         }
-        if spec.adapters.is_none() && !layout.adapters.is_empty() {
+        if spec.adapters.is_none() && layout.launches.iter().any(|own| !own.adapters.is_empty()) {
             return Err(Error::Unsupported {
                 name: "metadata".into(),
                 reason: "adapters are not served".into(),

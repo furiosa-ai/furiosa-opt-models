@@ -223,7 +223,7 @@ where
     let [sliding, full] = call.caches();
     let sliding = sliding.blocks_mut(layers::<SH, SD, S>)?;
     let full = full.blocks_mut(layers::<FH, FD, F>)?;
-    call.run(device, |device, tokens, mut views| {
+    call.run::<i32, m![1]>(device, |device, tokens, _, mut views| {
         let rows = rows::Input {
             tokens: alias(tokens, ..)?,
             live: alias(&Metadata::next_view(&mut views)?, ..)?,
@@ -305,7 +305,7 @@ impl Entry {
                 for launch in &mut launches {
                     launch.arrays.extend(passes::<Batch, Pass, Pass>(launch));
                 }
-                packed.launches(launches)
+                Ok(launches)
             },
             ops: const { &WeightOps::tree::<K, ()>() },
             forward: |weights, device, call| {
@@ -376,7 +376,7 @@ impl Entry {
                         .arrays
                         .extend(passes::<Batch, SlidingPass, FullPass>(launch));
                 }
-                packed.launches(launches)
+                Ok(launches)
             },
             ops: const { &WeightOps::tree::<K, ()>() },
             forward: |weights, device, call| {

@@ -9,7 +9,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from furiosa_opt_vllm.decoder.causal import draw
-from furiosa_opt_vllm.decoder.inputs import Rows, State, Step
+from furiosa_opt_vllm.decoder.inputs import State
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
 
@@ -276,45 +276,3 @@ def test_restores_pending(state: State) -> None:
     assert state.draws == {}
     _ = state.update(replace(SchedulerOutput.make_empty(), finished_req_ids={"a"}))
     assert state.requests == {} and state.draws == {}
-
-
-@pytest.mark.parametrize(
-    ("scheduled", "slots", "calls"),
-    [
-        ({}, None, []),
-        # A prompt longer than a call goes on where the call before it ended.
-        (
-            {"a": range(2, 7), "b": range(9, 10)},
-            None,
-            [
-                Rows(["a"] * 4, [2, 3, 4, 5]),
-                Rows(["a", "b"], [6, 9]),
-            ],
-        ),
-        # The second prompt waits for the next call, which has the one prompt slot free again.
-        (
-            {"a": range(2), "b": range(2)},
-            1,
-            [Rows(["a", "a"], [0, 1]), Rows(["b", "b"], [0, 1])],
-        ),
-    ],
-    ids=["idle", "rows", "prompt-slots"],
-)
-def test_splits_a_step_into_calls(
-    scheduled: dict[str, range], slots: int | None, calls: list[Rows]
-) -> None:
-    """Calls run every scheduled position once and in order, within a call's rows and prompts."""
-    assert list(Step.plan(scheduled, 4, slots)) == calls
-
-
-def test_calls_fit_the_prompt_slots() -> None:
-    """A one-row request takes no prompt slot, and a call ends before the prompt past its last."""
-    prompts = {str(at): range(16) for at in range(16)}
-
-    def sizes(scheduled: dict[str, range], slots: int | None) -> list[int]:
-        return [len(call.ids) for call in Step.plan(scheduled, 256, slots)]
-
-    assert sizes({req_id: range(1) for req_id in prompts}, 8) == [16]
-    assert sizes(prompts, 8) == [128, 128]
-    assert sizes({"decode": range(1)} | prompts, 8) == [129, 128]
-    assert sizes({"decode": range(1)} | prompts, None) == [256, 1]
