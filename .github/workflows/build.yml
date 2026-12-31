@@ -285,10 +285,12 @@ jobs:
 
       - name: Install pinned cargo-binstall and cargo-about
         run: |
-          cargo install cargo-binstall --version 1.24.0 --locked
+          if ! command -v cargo-binstall >/dev/null || [[ $(cargo-binstall -V) != 1.24.0 ]]; then
+            cargo install cargo-binstall --version 1.24.0 --locked
+          fi
           cargo binstall cargo-about \
             --version 0.9.3 \
-            --target x86_64-unknown-linux-musl \
+            --targets x86_64-unknown-linux-musl \
             --no-confirm
           cargo_about="$(command -v cargo-about)"
           printf '%s  %s\n' \
