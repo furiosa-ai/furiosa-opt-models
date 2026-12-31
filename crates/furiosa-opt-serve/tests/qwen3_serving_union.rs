@@ -14,7 +14,10 @@ const PROMPT: [u32; 25] = [
     11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
 ];
 
-async fn generate(engine: &furiosa_opt_serve::ServingEngine, prompt: Vec<u32>) -> (Vec<u32>, usize) {
+async fn generate(
+    engine: &furiosa_opt_serve::ServingEngine,
+    prompt: Vec<u32>,
+) -> (Vec<u32>, usize) {
     let mut sampling = SamplingConfig::default();
     sampling.ignore_eos = true;
     let input = GenerateInput::new(Prompt::TokenIds(prompt), 4, sampling).unwrap();

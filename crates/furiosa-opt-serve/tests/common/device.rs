@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use furiosa_opt_serve::{ModelExecution, ServeConfig, ServingEngine, ServeError};
+use furiosa_opt_serve::{ModelExecution, ServeConfig, ServeError, ServingEngine};
 use furiosa_opt_std::prelude::Topology;
 
 /// Lease the required topology from available chips and configure its actual placement.
