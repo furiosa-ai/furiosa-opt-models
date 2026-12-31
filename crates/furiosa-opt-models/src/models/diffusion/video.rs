@@ -4,7 +4,7 @@
 //! group before downloading and stitching its predecessor.
 
 mod stitch;
-pub(crate) mod tiling;
+pub(super) mod tiling;
 
 use super::{occupied, replicate};
 use crate::checkpoint::tree::{borrow, download, overwrite, replace};
@@ -144,7 +144,7 @@ impl Decoder {
             .output(&mut *host)
             .await?;
         let values = bytemuck::try_cast_slice::<u8, f32>(host)
-            .map_err(|error| Error::Internal(format!("pinned H3 video pixels: {error:?}")))?;
+            .map_err(|error| Error::Internal(format!("pinned video pixels: {error:?}")))?;
         stitch.accept(group, values)
     }
 

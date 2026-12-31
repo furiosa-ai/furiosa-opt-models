@@ -1,4 +1,4 @@
-//! Canonical H3 media packing and unpacking between contiguous modality tensors and chip parts.
+//! Canonical media packing and unpacking between contiguous modality tensors and chip parts.
 
 use super::{AUDIO_TOKENS, Modality, PARTS, Packing, VIDEO_TOKENS, multiply};
 use crate::Error;
@@ -118,7 +118,7 @@ impl Packing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::diffusion::minimax_h3::packing::Capacity;
+    use crate::models::diffusion::packing::Capacity;
     use furiosa_opt_kernels::tensor::live::Rows;
 
     /// Splitting media into chip parts and gathering them back preserves every value.

@@ -118,7 +118,7 @@ impl Positions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::diffusion::minimax_h3::packing::{Capacity, GATHER_BODY, GATHER_HEAD};
+    use crate::models::diffusion::packing::{Capacity, GATHER_BODY, GATHER_HEAD};
 
     fn input(packing: Packing) -> Vec<[f64; AXES]> {
         vec![[0.0; AXES]; packing.key_count()]

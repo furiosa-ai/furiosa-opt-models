@@ -13,8 +13,15 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::RowLayout;
 pub(super) use furiosa_opt_kernels::models::diffusion::minimax_h3::geometry::{
     AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS, VIDEO_ROWS,
 };
+use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::AxisName;
 use std::ops::Range;
+
+/// Joined text, audio and video rows of one chip.
+pub(super) type JointRows = Rows<{ DEFAULT_GATHER_ROWS }>;
+pub(super) type TextRows = Rows<512>;
+pub(super) type AudioRows = Rows<128>;
+pub(super) type VideoRows = Rows<9344>;
 
 const TEXT_STRIP: usize = 16;
 const ROW_BLOCK: usize = 256;

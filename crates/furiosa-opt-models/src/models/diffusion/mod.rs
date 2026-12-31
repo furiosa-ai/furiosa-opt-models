@@ -12,23 +12,35 @@
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::diffusion::minimax_h3 as config;
-use crate::models::{Model, Parameters, parameters};
+use crate::models::parameters::Ops;
+use crate::models::{Model, Parameters};
 use crate::registry;
 use crate::{Memory, Tensor, device, host};
-use furiosa_opt_std::prelude::Device;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
+use furiosa_opt_std::prelude::*;
+use request::{Prompt, Request};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-pub(crate) mod minimax_h3;
+mod audio;
+mod components;
+mod condition;
+mod denoiser;
+mod packing;
+mod parameters;
+mod pipeline;
+mod request;
+mod text;
+mod video;
 
-pub(crate) use minimax_h3::Placed;
+pub(crate) use pipeline::Placed;
 
 pub use super::Options;
 
 /// How the parameters of a pipeline the registry lists move; its component views run it.
-pub(crate) type Program = &'static parameters::Ops;
+pub(crate) type Program = &'static Ops;
 
 /// Diffusion pipeline root in memory `X`.
 pub type Diffusion<X = device::Dram> = Model<Pipeline, X>;
@@ -185,7 +197,7 @@ impl Metadata<host::Dram> {
 
 impl Metadata<device::Dram> {
     /// The placed request, refused unless `pipeline` packed it.
-    fn request(&self, pipeline: &Arc<Parameters>) -> Result<&minimax_h3::Request, Error> {
+    fn request(&self, pipeline: &Arc<Parameters>) -> Result<&Request, Error> {
         if !Arc::ptr_eq(&self.pipeline, pipeline) {
             return Err(Error::InvalidInput(
                 "the metadata was packed by another pipeline".into(),
@@ -375,15 +387,28 @@ pub struct Pipeline {
 /// The metadata of a request in the memory it is in.
 #[derive(Clone)]
 enum Conditioning {
-    Host(Arc<minimax_h3::Prompt>),
-    Dram(Arc<minimax_h3::Request>),
+    Host(Arc<Prompt>),
+    Dram(Arc<Request>),
+}
+
+/// Bytes a chip of `device` gives up for one allocation of each of `sizes`, which count every chip.
+fn occupied(device: &Device, sizes: impl IntoIterator<Item = usize>) -> usize {
+    let alignment = device.memory().alignment();
+    let chip = |size: usize| (size / Chips::SIZE).next_multiple_of(alignment);
+    sizes.into_iter().map(chip).sum()
+}
+
+/// `host` once for each chip.
+fn replicate<D: MaterializableScalar, E: M>(
+    host: HostTensor<D, E>,
+) -> HostTensor<D, m![{ Chips }, { E }]> {
+    HostTensor::from_vec(host.into_vec().repeat(Chips::SIZE))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::checkpoint::config::diffusion::minimax_h3::tests::documents;
-    use furiosa_opt_std::prelude::Topology;
 
     /// A pipeline refuses another placement before it reads a parameter, names the parameters its
     /// checkpoint lacks, and takes no overwrite while a view of it lives.

@@ -1,4 +1,4 @@
-//! Fixed-profile tile geometry and latent packing for H3's video decoder.
+//! Fixed-profile tile geometry and latent packing for the video decoder.
 
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
 use crate::Error;

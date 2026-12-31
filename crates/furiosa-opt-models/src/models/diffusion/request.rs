@@ -1,8 +1,11 @@
 //! What the denoising steps of one prompt share: a [`Prompt`] packs it on the host alone, and a
 //! [`Request`] holds it on the chips.
 
-use super::packing::{Capacity, DEFAULT_MAX_TEXT, Packing, positions::Positions};
-use super::{AudioRows, JointRows, TextRows, VideoRows, condition, occupied};
+use super::packing::{
+    AudioRows, Capacity, DEFAULT_MAX_TEXT, JointRows, Packing, TextRows, VideoRows,
+    positions::Positions,
+};
+use super::{condition, occupied};
 use crate::{Error, Tensor};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     RowInputs, RowLayout,

@@ -1,7 +1,8 @@
 //! Denoising stages, launched together for a full step or one at a time.
 
 use super::{
-    AudioRows, JointRows, VideoRows, occupied,
+    occupied,
+    packing::{AudioRows, JointRows, VideoRows},
     request::{Request, Rows, Text},
 };
 use crate::Error;

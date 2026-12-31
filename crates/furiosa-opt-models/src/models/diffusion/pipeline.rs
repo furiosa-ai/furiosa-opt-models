@@ -3,13 +3,13 @@
 
 use super::components::Components;
 use super::packing::{
-    AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS,
+    AUDIO_TOKENS, AudioRows, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS,
+    VideoRows,
 };
 use super::parameters::Trees;
 use super::request::{Prompt, Request};
-use super::{AudioRows, VideoRows, audio, denoiser, video};
+use super::{Input, Latent, Output, Program, Step, audio, denoiser, video};
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
-use crate::models::diffusion::{Input, Latent, Output, Program, Step};
 use crate::models::{Erased, Parameters, parameters, typed};
 use crate::tensor::alias;
 use crate::{Dtype, Error, Memory, Tensor, device, host};
@@ -103,7 +103,7 @@ impl Placed {
             true => Ok(()),
             false => Err(Error::Unsupported {
                 name: "placement".into(),
-                reason: "H3 requires four chips with all eight PEs per chip".into(),
+                reason: "the pipeline requires four chips with all eight PEs of each".into(),
             }),
         }
     }
@@ -350,7 +350,7 @@ impl State {
         let Latent::AudioVideo { video, audio } = latent else {
             return Err(Error::Unsupported {
                 name: "latent".into(),
-                reason: "H3 denoiser requires AudioVideo latents".into(),
+                reason: "the denoiser requires AudioVideo latents".into(),
             });
         };
         for (tensor, name, count, width) in [

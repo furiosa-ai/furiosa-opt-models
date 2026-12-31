@@ -1,8 +1,8 @@
 //! Request-level conditioning with separate projection, refiner-layer and final-norm launches.
 //! Runtime prompt padding and distribution supply chip-local text rows for denoising.
 
-use super::packing::{DEFAULT_MAX_TEXT, Modality, PARTS, Packing};
-use super::{TextRows, occupied, request::Text};
+use super::packing::{DEFAULT_MAX_TEXT, Modality, PARTS, Packing, TextRows};
+use super::{occupied, request::Text};
 use crate::checkpoint::tree::borrow;
 use crate::models::forward;
 use crate::tensor::alias;

@@ -1,4 +1,4 @@
-//! The parameter trees of H3's text encoder, denoiser and media decoders.
+//! The parameter trees of a pipeline's text encoder, denoiser and media decoders.
 
 use crate::checkpoint::config::diffusion::minimax_h3::{Inputs, Layout};
 use crate::checkpoint::pipeline::Component;
