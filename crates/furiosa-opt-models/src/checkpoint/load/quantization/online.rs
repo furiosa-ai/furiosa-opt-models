@@ -6,6 +6,7 @@ use std::sync::Arc;
 use furiosa_opt_kernels::tensor::quantization::Quantization;
 use furiosa_opt_std::prelude::*;
 
+use super::fp8::stored;
 use crate::Error;
 use crate::checkpoint::{Children, Loader, Reader};
 
@@ -93,17 +94,11 @@ impl Loader<'_> {
     ) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
         let Some(quantization) = self.source().quantization() else {
             let mut children = Children::default();
-            let codes = children.ask(self.field("weight", "weight", |l| {
-                l.host::<f8e4m3, m![Out, In], m![Out, In]>()
-            }))?;
-            let scales = children.ask(self.field("weight_scale", "weight_scale", |l| {
-                l.host::<f32, m![Out], m![Out]>()
-            }))?;
-            let (codes, scales) = children.node(codes.zip(scales))?;
-            return Ok((
-                codes.map(HostTensor::into_vec),
-                scales.map(HostTensor::into_vec),
-            ));
+            let codes = self.field("weight", "weight", stored::codes::<m![In], m![Out]>);
+            let codes = children.ask(codes)?;
+            let scales = self.field("weight_scale", "weight_scale", stored::scales::<m![Out]>);
+            let scales = children.ask(scales)?;
+            return children.node(codes.zip(scales));
         };
         let weight = self.field("weight", "weight", |l| l.unquantized::<In, Out>())?;
         let fused: Arc<[Reader<f32>]> = match quantization {

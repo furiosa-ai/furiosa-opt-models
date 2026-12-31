@@ -6,20 +6,20 @@ use super::tiling::{
 };
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
 use crate::Error;
-use furiosa_opt_std::prelude::{AxisName, M};
+use furiosa_opt_std::prelude::{AxisName, HostBuffer, M};
 use std::ops::Range;
 use video::TOKENS;
 
 /// Bounded host state for one request; construction allocates all retained pixel buffers.
-/// Large buffers use fallible reservations. Accepted groups do not allocate another video,
+/// Tiles and fading frames use fallible reservations. Accepted groups do not allocate another video,
 /// clip image, tile or fading buffer, and the original tile pixels are never blended in place.
 pub(super) struct Stitch {
     tiling: Tiling,
     /// The tiles of the clip being accepted, each in channel, frame, row, column order.
     tiles: Vec<Vec<f32>>,
     accepted: usize,
-    /// FP32 values as bytes, so the finished video moves into a host buffer without a copy.
-    values: Vec<u8>,
+    /// The video's FP32 values in the host memory a transfer reads.
+    values: HostBuffer,
     /// The frames of the last clip that fade into the next one.
     fading: Vec<f32>,
 }
@@ -35,7 +35,7 @@ impl Stitch {
         Ok(Self {
             tiles,
             accepted: 0,
-            values: zeroed(tiling.frames * pixels * size_of::<f32>())?,
+            values: HostBuffer::zero(tiling.frames * pixels * size_of::<f32>()),
             fading: zeroed(tiling.fade.len() * pixels)?,
             tiling,
         })
@@ -77,7 +77,7 @@ impl Stitch {
 
     /// Require all 49 groups, then move the bytes of FP32 `[1,3,frames,768,1344]` values out.
     /// Their order is channel, frame, row, column; there is no full-output copy.
-    pub(super) fn finish(self) -> Result<Vec<u8>, Error> {
+    pub(super) fn finish(self) -> Result<HostBuffer, Error> {
         if self.accepted != GROUPS {
             return Err(Error::InvalidInput(format!(
                 "video stitch requires {GROUPS} groups, accepted {}",
@@ -112,8 +112,8 @@ impl Stitch {
         let first = clip * kept.len();
         let last = clip + 1 == clips;
         let before = &self.fading;
-        // The system allocator aligns every block to at least an FP32 value.
-        let values = bytemuck::cast_slice_mut::<u8, f32>(&mut self.values);
+        // Host memory that is not page-locked is aligned to a byte alone, so no FP32 slice views it.
+        let values = self.values.as_chunks_mut::<{ size_of::<f32>() }>().0;
         std::thread::scope(|scope| {
             for (index, output) in values.chunks_exact_mut(plane).enumerate() {
                 let (channel, frame) = (index / frames, index % frames + skipped);
@@ -137,7 +137,7 @@ impl Stitch {
                         let pixel = faded.map_or(pixel, |(before, weight)| {
                             before[at] * (1.0 - weight) + pixel * weight
                         });
-                        output[at] = pixel;
+                        output[at] = pixel.to_ne_bytes();
                     });
                 });
             }
@@ -275,7 +275,7 @@ mod tests {
             .collect();
         video.push(0);
         assert_eq!(
-            *bytemuck::cast_slice::<u8, f32>(&video.values),
+            bytemuck::pod_collect_to_vec::<u8, f32>(&video.values),
             [
                 // Output row 0.
                 0.,
@@ -343,7 +343,7 @@ mod tests {
                 video.push(clip);
             }
             assert_eq!(
-                *bytemuck::cast_slice::<u8, f32>(&video.values),
+                bytemuck::pod_collect_to_vec::<u8, f32>(&video.values),
                 expected[expected.len() - frames..]
             );
         }

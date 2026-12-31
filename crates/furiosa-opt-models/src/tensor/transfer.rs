@@ -358,7 +358,11 @@ pub(crate) fn copy_buffers<'a>(
     device: &'a mut Device,
     pairs: impl IntoIterator<Item = (&'a HbmBuffer, &'a mut HbmBuffer)>,
 ) -> Result<Running<()>, prelude::Error> {
-    let mut copy: Running<()> = Box::pin(device.pdma.copy(pairs).submit());
+    accepted(Box::pin(device.pdma.copy(pairs).submit()))
+}
+
+/// `copy` once the device accepted it, or the error it refused it with.
+pub(crate) fn accepted(mut copy: Running<()>) -> Result<Running<()>, prelude::Error> {
     match copy.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(ended) => ended.map(|()| -> Running<()> { Box::pin(future::ready(Ok(()))) }),
         Poll::Pending => Ok(copy),

@@ -7,7 +7,7 @@
 //!   before.
 
 use crate::Error;
-use crate::tensor::{Dtype, Memory, Running, Tensor, device, host};
+use crate::tensor::{Dtype, Memory, Running, Tensor, accepted, device, host};
 use furiosa_opt_std::prelude::{self, Device, HbmBuffer};
 use furiosa_opt_std::runtime::{IntoOutput, Prepared, Returned, Submitted, Work};
 use std::ops::Range;
@@ -54,6 +54,20 @@ impl ArrayPack<host::Dram> {
     }
 }
 
+impl<X: Memory> ArrayPack<X> {
+    /// Lays the arrays out as `packed`, whose values `copy` writes here, once the device accepted
+    /// the copy.
+    fn adopt(
+        &mut self,
+        packed: &ArrayPack<host::Dram>,
+        copy: Running<()>,
+    ) -> Result<Running<()>, prelude::Error> {
+        let copy = accepted(copy)?;
+        self.ranges = Arc::clone(&packed.ranges);
+        Ok(copy)
+    }
+}
+
 impl ArrayPack {
     /// A view of each array, in the order they were packed.
     pub(crate) fn unpack(&self) -> Result<Vec<HbmBuffer>, Error> {
@@ -77,7 +91,8 @@ pub trait Place: Sized {
     /// Uninitialized memory of `device` that holds what `host` packs.
     fn empty(device: &Device, host: &Self) -> Result<Self::Placed, Error>;
 
-    /// Starts the copy into `placed`, which stays as it was if it has no room.
+    /// Starts the copy into `placed`, which stays as it was if it has no room or the device
+    /// refuses the copy.
     fn fill(
         &self,
         device: &mut Device,
@@ -115,9 +130,8 @@ impl Place for ArrayPack<host::Dram> {
             ));
         }
         let mut filled = (placed.values.slice(0..self.values.shape()[0])).map_err(refused)?;
-        placed.ranges = Arc::clone(&self.ranges);
         let copy = self.values.to_device(device).output(&mut filled);
-        Ok(Box::pin(copy.submit()))
+        placed.adopt(self, Box::pin(copy.submit()))
     }
 }
 
@@ -183,7 +197,8 @@ impl<'a, 'h, Source: Place> IntoOutput<&'h mut Source::Placed> for ToDevice<'a, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_std::prelude::Topology;
+    use furiosa_opt_std::prelude::{DeviceError, Topology};
+    use std::future;
 
     /// Each chip's I32 words of `buffer`, read back once the writes submitted before it completed.
     async fn words(device: &mut Device, buffer: &HbmBuffer) -> Result<Vec<Vec<i32>>, Error> {
@@ -198,6 +213,24 @@ mod tests {
                     .collect()
             })
             .collect())
+    }
+
+    /// A copy the device refuses leaves the arrays where they lay; one it accepts lays them out anew.
+    #[test]
+    fn keeps_its_layout_when_a_copy_is_refused() -> Result<(), Error> {
+        let mut placed = ArrayPack::pack(&[(vec![7], 1), (vec![1, 2, 3], 70)])?;
+        let packed = ArrayPack::pack(&[(vec![5], 1)])?;
+        let held = Arc::clone(&placed.ranges);
+        let foreign = future::ready(Err(DeviceError::ForeignBuffer.into()));
+        let refused = placed.adopt(&packed, Box::pin(foreign));
+        assert_eq!(placed.ranges, held, "a refused copy moved the arrays");
+        assert!(matches!(
+            refused.map(drop),
+            Err(prelude::Error::Device(DeviceError::ForeignBuffer))
+        ));
+        drop(placed.adopt(&packed, Box::pin(future::pending()))?);
+        assert_eq!(placed.ranges, packed.ranges);
+        Ok(())
     }
 
     /// Each view leads with its array's values on every chip, however the copy is driven.

@@ -236,8 +236,78 @@ where
     let (output, global, restore) = loader.leaf(|l| {
         let [input, weight] = scales(l, ["input_scale", "weight_scale_2"])?;
         let global = 1.0 / input;
-        let scale = |scale: f32| Reader::ready(padded::<8>([scale])).host();
-        Ok((scale(input * weight), scale(global), scale(1.0 / global)))
+        let scale = |scale: f32| match positive(scale) {
+            Ok(scale) => Ok(Reader::ready(padded::<8>([scale])).host()),
+            Err(reason) => Err(Error::InvalidData {
+                name: l.name(),
+                reason: format!(
+                    "input_scale {input:e} and weight_scale_2 {weight:e} derive {scale:e}: {reason}"
+                ),
+            }),
+        };
+        Ok((scale(input * weight)?, scale(global)?, scale(1.0 / global)?))
     })?;
     Ok((output, InputScales { global, restore }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::View;
+    use crate::checkpoint::tree::stage;
+    use crate::tensor::{Tensor, host};
+    use furiosa_opt_kernels::tensor::memory::Memory;
+    use std::collections::BTreeMap;
+
+    axes![In = 128, Out = 256];
+
+    type Scale<X> = <X as Memory>::Tensor<f32, Chip, m![1 # 8]>;
+    type Calibrated<X = furiosa_opt_kernels::tensor::memory::Dram> = Scaled<
+        <X as Memory>::Tensor<f4e2m1, Chip, m![Out, In]>,
+        <X as Memory>::Tensor<f8e4m3, Chip, m![Out, In / 16]>,
+        { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
+        (Scale<X>, InputScales<Scale<X>>),
+    >;
+
+    /// Two scales that are finite and positive are refused when one derived from them is not.
+    #[test]
+    fn refuses_scales_that_derive_no_finite_positive_scale() -> Result<(), Error> {
+        let mut missed = Vec::new();
+        for (input, weight, valid) in [
+            (0.5, 2.0, true),
+            (1e-40, 1.0, false),
+            (1e30, 1e30, false),
+            (1e-30, 1e-30, false),
+        ] {
+            let scale = |scale: f32| (scale.to_le_bytes().to_vec(), vec![], Dtype::F32);
+            let tensors = [
+                ("weight", (vec![0; 256 * 64], vec![256, 64], Dtype::U8)),
+                (
+                    "weight_scale",
+                    (vec![0x38; 256 * 8], vec![256, 8], Dtype::F8E4M3),
+                ),
+                ("input_scale", scale(input)),
+                ("weight_scale_2", scale(weight)),
+            ];
+            let stored = (tensors.into_iter())
+                .map(|(name, (bytes, shape, dtype))| {
+                    let tensor = Tensor::<host::Storage>::from_bytes(bytes, shape, dtype)?;
+                    Ok((format!("proj.{name}"), tensor))
+                })
+                .collect::<Result<BTreeMap<_, _>, Error>>()?;
+            let staged = Loader::new(View::from_tensors(&stored))
+                .load_at::<Calibrated<host::Storage>>("proj")
+                .and_then(|tree| stage::<Calibrated>(&tree));
+            let expected = match &staged {
+                Ok(_) => valid,
+                Err(Error::InvalidData { name, .. }) => !valid && name == "proj",
+                Err(_) => false,
+            };
+            if !expected {
+                missed.push(format!("{input:e} * {weight:e}: {:?}", staged.err()));
+            }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
+        Ok(())
+    }
 }

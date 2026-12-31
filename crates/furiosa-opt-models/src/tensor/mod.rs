@@ -21,7 +21,7 @@ mod transfer;
 pub use dtype::Dtype;
 pub use placement::VisibleChips;
 pub(crate) use rows::Rows;
-pub(crate) use transfer::{Running, block_on, copy_buffers};
+pub(crate) use transfer::{Running, accepted, block_on, copy_buffers};
 pub use transfer::{ToDevice, ToHost, copy, to_device, to_host};
 
 use std::any::Any;

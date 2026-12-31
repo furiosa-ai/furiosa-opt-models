@@ -53,7 +53,7 @@ impl Decoder {
         &self,
         device: &mut Device,
         latents: &Latents,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<HostBuffer, Error> {
         let model = borrow::<video::Decoder>(&self.model);
         let context = self.context.layer();
         let mut inputs = [

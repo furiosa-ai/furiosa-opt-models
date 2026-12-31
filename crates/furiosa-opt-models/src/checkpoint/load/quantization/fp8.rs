@@ -1,6 +1,6 @@
 //! [`Load`] of [`Scaled`] weights of E4M3 codes.
 
-mod stored;
+pub(super) mod stored;
 
 use std::marker::PhantomData;
 
@@ -103,7 +103,12 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let codes = children.ask(l.field("codes", "weight", Source::load))?;
+            let codes = children.ask(l.field("codes", "weight", |l| {
+                l.leaf(|l| {
+                    let codes = stored::codes::<m![In], m![Out]>(l)?;
+                    Ok(codes.replicated::<Chips, m![{ Chips }, { m![Out, In] }]>())
+                })
+            }))?;
             let scales = children.ask(l.field("scales", "", |l| {
                 l.leaf(|l| {
                     let scope = l.name();
@@ -289,5 +294,104 @@ where
             scales,
             extra: PhantomData,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::tree::stage;
+    use crate::checkpoint::{Transfer, View};
+    use crate::tensor::{Dtype, Tensor, host};
+    use std::collections::BTreeMap;
+
+    axes![In = 256, Out = 128];
+
+    type Codes = HbmTensor<f8e4m3, Chip, m![Out, In]>;
+    type Channels =
+        Scaled<Codes, HbmTensor<f32, Chip, m![Out, 1 # 8]>, { Quantization::Fp8Channel }>;
+    type Blocks =
+        Scaled<Codes, HbmTensor<f32, Chip, BlockScales<In, Out>>, { Quantization::FP8_BLOCK }>;
+    type Rows = Scaled<
+        Codes,
+        HbmTensor<f32, Chip, m![Out]>,
+        { Quantization::FP8_BLOCK },
+        WeightShape<m![In], m![Out]>,
+    >;
+
+    type Stored = BTreeMap<String, Tensor<host::Storage>>;
+
+    /// The name staging `T` from the tensors under `scope` refuses as invalid data.
+    fn refused<T: Transfer>(stored: &Stored, scope: &str) -> Option<String>
+    where
+        T::In<host::Storage>: Load,
+    {
+        let parsed = Loader::new(View::from_tensors(stored)).load_at::<T::In<host::Storage>>(scope);
+        match parsed.and_then(|tree| stage::<T>(&tree)) {
+            Ok(_) => None,
+            Err(Error::InvalidData { name, .. }) => Some(name),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Every stored form refuses codes that are not finite E4M3 and scales that are not finite and
+    /// positive, under the name of the tensor that holds them.
+    #[test]
+    fn refuses_invalid_codes_and_scales_in_every_form() -> Result<(), Error> {
+        type Form = (
+            &'static str,
+            fn(&Stored, &str) -> Option<String>,
+            &'static str,
+            &'static [usize],
+        );
+        let forms: [Form; 4] = [
+            ("channels", refused::<Channels>, "", &[Out::SIZE, 1]),
+            ("flat channels", refused::<Channels>, "", &[Out::SIZE]),
+            ("blocks", refused::<Blocks>, "", &[1, 2]),
+            ("folded rows", refused::<Rows>, "weight", &[1, 2]),
+        ];
+        let (fp8, bf16) = (Dtype::F8E4M3, Dtype::Bf16);
+        let cases = [
+            (fp8, 0x38, 1.0, None),
+            (fp8, 0x7f, 1.0, Some("weight")),
+            (fp8, 0xff, 1.0, Some("weight")),
+            (bf16, 0x38, 1.0, Some("weight")),
+            (fp8, 0x38, 0.0, Some("weight_scale")),
+            (fp8, 0x38, -1.0, Some("weight_scale")),
+            (fp8, 0x38, f32::NAN, Some("weight_scale")),
+            (fp8, 0x38, f32::INFINITY, Some("weight_scale")),
+        ];
+        let mut missed = Vec::new();
+        for (form, refused, scope, grid) in forms {
+            for (dtype, code, scale, expected) in cases {
+                let mut codes = vec![0x38; Out::SIZE * In::SIZE * dtype.size()];
+                codes[In::SIZE] = code;
+                let mut scales = vec![1.0; grid.iter().product()];
+                scales[1] = scale;
+                let scales = scales
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>();
+                let tensor = Tensor::<host::Storage>::from_bytes;
+                let stored = BTreeMap::from([
+                    (
+                        "weight".into(),
+                        tensor(codes, vec![Out::SIZE, In::SIZE], dtype)?,
+                    ),
+                    (
+                        "weight_scale".into(),
+                        tensor(scales, grid.to_vec(), Dtype::F32)?,
+                    ),
+                ]);
+                let found = refused(&stored, scope);
+                if found.as_deref() != expected {
+                    missed.push(format!(
+                        "{form}: {dtype} code {code:#x}, scale {scale}: {found:?}"
+                    ));
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
+        Ok(())
     }
 }

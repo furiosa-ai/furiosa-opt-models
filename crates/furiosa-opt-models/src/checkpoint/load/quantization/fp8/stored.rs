@@ -14,31 +14,46 @@ pub(super) const GROUP: usize = 128;
 /// Accepted weight-scale spellings, canonical first: both multiply the E4M3 weight.
 pub(super) const SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
 
-/// Readers of the native E4M3 codes at `loader`'s current position and of their finite positive
-/// channel scales.
-pub(super) fn channels<In: M + 'static, Out: M + 'static>(
+/// A reader of the native `[Out, In]` E4M3 codes at `loader`'s current position, each finite.
+pub(in crate::checkpoint::load) fn codes<In: M + 'static, Out: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
+) -> Result<Reader<Vec<f8e4m3>>, Error> {
     let shape = [Out::SIZE, In::SIZE];
-    let codes = loader.reader(
+    loader.reader(
         |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
             true => Ok(()),
             false => Err(format!("expected E4M3 codes of shape {shape:?}")),
         },
         |view| view.codes(),
-    )?;
-    let scales = loader.reader_of(
-        loader.sibling("weight_scale"),
-        |dtype, stored| match stored == [Out::SIZE, 1] && matches!(dtype, Dtype::Bf16 | Dtype::F32)
-        {
-            true => Ok(()),
-            false => Err(format!(
-                "expected BF16 or FP32 channel scales of shape [{}, 1]",
-                Out::SIZE
-            )),
+    )
+}
+
+/// A reader of the `[Out, 1]` or `[Out]` channel scales at `loader`'s current position, each finite
+/// and positive.
+pub(in crate::checkpoint::load) fn scales<Out: M + 'static>(
+    loader: &mut Loader<'_>,
+) -> Result<Reader<Vec<f32>>, Error> {
+    loader.reader(
+        |dtype, stored| {
+            let shaped = stored == [Out::SIZE, 1] || stored == [Out::SIZE];
+            match shaped && matches!(dtype, Dtype::Bf16 | Dtype::F32) {
+                true => Ok(()),
+                false => Err(format!(
+                    "expected BF16 or FP32 channel scales of shape [{0}, 1] or [{0}]",
+                    Out::SIZE
+                )),
+            }
         },
         |view| view.scales(),
-    )?;
+    )
+}
+
+/// Readers of the [`codes`] at `loader`'s current position and of the [`scales`] beside them.
+pub(super) fn channels<In: M + 'static, Out: M + 'static>(
+    loader: &mut Loader<'_>,
+) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
+    let codes = codes::<In, Out>(loader)?;
+    let scales = loader.beside("weight_scale", scales::<Out>)?;
     Ok((codes, scales))
 }
 
@@ -114,15 +129,8 @@ pub(super) fn folded<In: M + 'static, Out: M + 'static>(
             .collect()
     }
 
-    let shape = [Out::SIZE, In::SIZE];
     let mut children = Children::default();
-    let codes = children.ask(loader.reader(
-        |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
-            true => Ok(()),
-            false => Err(format!("expected E4M3 codes of shape {shape:?}")),
-        },
-        |view| Ok(view.data().to_vec()),
-    ))?;
+    let codes = children.ask(codes::<In, Out>(loader))?;
     let names = SPELLINGS.map(|spelling| loader.sibling(spelling));
     let blocks = children.ask(grid::<In, Out>(loader, names))?;
     let (codes, blocks) = children.node(codes.zip(blocks))?;
@@ -138,8 +146,7 @@ pub(super) fn folded<In: M + 'static, Out: M + 'static>(
             .map(|(index, &code)| {
                 let (row, column) = (index / inputs, index % inputs);
                 let block = blocks[row / GROUP * width + column / GROUP];
-                let value = <f8e4m3 as ScalarBytes>::from_le_bytes(&[code]).to_f32();
-                f8e4m3::from_f32(value * (block / rows[row]))
+                f8e4m3::from_f32(code.to_f32() * (block / rows[row]))
             })
             .collect();
         Ok(folded)

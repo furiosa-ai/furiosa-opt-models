@@ -299,11 +299,8 @@ impl Placed {
         let host = latents.to_host(device).await?;
         let latents = video::tiling::Latents::new(&host)?;
         let frames = self.video.decode(device, &latents).await?;
-        let host = Tensor::<host::Dram>::new(
-            HostBuffer::from_vec(frames),
-            video::tiling::OUTPUT_SHAPE.to_vec(),
-            Dtype::F32,
-        )?;
+        let host =
+            Tensor::<host::Dram>::new(frames, video::tiling::OUTPUT_SHAPE.to_vec(), Dtype::F32)?;
         // A whole copy a chip does not fit beside the encoder, so split the channel frames.
         let mut output =
             Tensor::<device::Dram>::sharded(device, host.shape().to_vec(), 3, Dtype::F32)?;
