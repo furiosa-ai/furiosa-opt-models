@@ -962,7 +962,11 @@ mod streamed {
             m![Block % 4, KeyValue, Head],
         > = flat_map::<DmTensor<_, _, _, _, _>, (), _>(
             device,
-            (Entry::from_layer(chunk.cache), &chunk.span::<Keys>(span)),
+            (
+                // SAFETY: the host names each span's keys by blocks of the cache.
+                unsafe { Entry::from_layer(chunk.cache) },
+                &chunk.span::<Keys>(span),
+            ),
         );
         // SAFETY: a block's 16 tokens are 4 slices x 4 tokens in `KeySlices`.
         unsafe { landed.reshape() }
@@ -1259,7 +1263,8 @@ mod resident {
             flat_map::<DmTensor<_, _, _, _, _>, (), _>(
                 device,
                 (
-                    Entry::from_layer(chunk.cache),
+                    // SAFETY: the host names each span's keys by blocks of the cache.
+                    unsafe { Entry::from_layer(chunk.cache) },
                     &chunk.span::<Keys>(at),
                     landed.view_mut(),
                 ),

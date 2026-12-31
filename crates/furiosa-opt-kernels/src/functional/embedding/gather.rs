@@ -212,7 +212,14 @@ impl<
     #[inline(always)]
     fn execute(self, context: &mut Device) -> DmTensor<D, Chips, C, S, E> {
         let Read { pool, indices, .. } = self;
-        flat_map::<DmTensor<_, _, _, _, _>, (), _>(context, (Entry::from_layer(pool), indices))
+        flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+            context,
+            (
+                // SAFETY: the host that fills the indices bounds them by the pool's blocks.
+                unsafe { Entry::from_layer(pool) },
+                indices,
+            ),
+        )
     }
 }
 
@@ -242,7 +249,8 @@ impl<
         flat_map::<DmTensor<_, _, _, _, _>, (), _>(
             context,
             (
-                Entry::from_layer(pool),
+                // SAFETY: the host that fills the indices bounds them by the pool's blocks.
+                unsafe { Entry::from_layer(pool) },
                 indices,
                 Lengths::<Sparse, _, true>::new(lengths, offset),
             ),
@@ -282,7 +290,8 @@ impl<
         flat_map::<DmTensor<_, _, _, _, _>, (), _>(
             context,
             (
-                Entry::from_layer(pool),
+                // SAFETY: the host that fills the indices bounds them by the pool's blocks.
+                unsafe { Entry::from_layer(pool) },
                 indices,
                 Lengths::<Sparse, _, true>::new(lengths, offset),
             ),

@@ -40,9 +40,18 @@ impl<S> Entry<S> {
 impl Entry<()> {
     /// The first entry of a layer of the KV cache, whose blocks follow one another in memory.
     ///
-    /// The host bounds the offsets by the layer's blocks: the hardware checks none of them.
+    /// # Safety
+    ///
+    /// Every offset looked up in the entry names a block of the layer: the host that writes the
+    /// offsets bounds them, and the hardware checks none.
     #[inline(always)]
-    pub fn from_layer<Heads: AxisName, Head: AxisName, Block: AxisName, D: Scalar, Chip: M>(
+    pub unsafe fn from_layer<
+        Heads: AxisName,
+        Head: AxisName,
+        Block: AxisName,
+        D: Scalar,
+        Chip: M,
+    >(
         layer: Layer<&Blocks<Heads, Head, Block, D, Chip>>,
     ) -> Entry<&Stack<D, Chip, m![Block, KeyValue, Heads, Head]>> {
         Entry {
@@ -52,8 +61,18 @@ impl Entry<()> {
     }
 
     /// [`from_layer`](Self::from_layer), to write.
+    ///
+    /// # Safety
+    ///
+    /// As for [`from_layer`](Self::from_layer).
     #[inline(always)]
-    pub fn from_layer_mut<Heads: AxisName, Head: AxisName, Block: AxisName, D: Scalar, Chip: M>(
+    pub unsafe fn from_layer_mut<
+        Heads: AxisName,
+        Head: AxisName,
+        Block: AxisName,
+        D: Scalar,
+        Chip: M,
+    >(
         layer: Layer<&mut Blocks<Heads, Head, Block, D, Chip>>,
     ) -> Entry<&mut Stack<D, Chip, m![Block, KeyValue, Heads, Head]>> {
         Entry {

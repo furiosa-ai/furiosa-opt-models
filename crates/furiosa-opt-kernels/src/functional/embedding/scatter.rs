@@ -141,10 +141,13 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
             device,
             (
-                Entry::from_layer_mut(Layer {
-                    blocks: &mut *self.pool.blocks,
-                    entry: self.pool.entry,
-                }),
+                // SAFETY: the host reserves a block of the layer for every live row.
+                unsafe {
+                    Entry::from_layer_mut(Layer {
+                        blocks: &mut *self.pool.blocks,
+                        entry: self.pool.entry,
+                    })
+                },
                 &*destination,
                 token.view(),
             ),
@@ -834,10 +837,13 @@ fn encode<
     flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
         device,
         (
-            Entry::from_layer_mut(Layer {
-                blocks: &mut *layer,
-                entry,
-            }),
+            // SAFETY: the host reserves a block of the layer for every live row.
+            unsafe {
+                Entry::from_layer_mut(Layer {
+                    blocks: &mut *layer,
+                    entry,
+                })
+            },
             &*destination,
             cast.view(),
         ),
