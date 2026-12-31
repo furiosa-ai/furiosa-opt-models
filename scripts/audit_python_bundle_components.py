@@ -9,13 +9,17 @@ import importlib.metadata
 import re
 from pathlib import PurePosixPath
 
-from audit_python_license_metadata import expression_is_allowed, normalized
+from audit_python_license_metadata import (
+    expression_is_allowed,
+    normalized,
+    verified_additional_license_evidence,
+)
 
 
 def _spdx_expression(value: str) -> str | None:
     aliases = {
         "LGPL-2+": "LGPL-2.0-or-later",
-        "LGPL-2.1": "LGPL-2.1-only",
+        "LGPL-2.1": "LGPL-2.1-or-later",
     }
     return aliases.get(value.strip(), value.strip()) or None
 
@@ -52,6 +56,58 @@ def _license_files(distribution, files, package_version: str, paths: list[str], 
         content = distribution.locate_file(file).read_bytes()
         material.append((bundle_path, content))
     return result, material
+
+
+def _attach_source_reviewed_license_material(
+    component: dict,
+    evidence: list[tuple[dict, str, bytes]],
+    distribution,
+    archive_path,
+) -> bool:
+    """Retain exact upstream license files for one fingerprinted bundled component."""
+    matches = [
+        (item, filename, content)
+        for item, filename, content in evidence
+        if normalized(item["name"]) == normalized(component["name"])
+        and item["expression"] == component["license_expression"]
+    ]
+    if not matches:
+        return False
+    if "GCC-exception-3.1" in component["license_expression"]:
+        required_files = {"COPYING3", "COPYING.RUNTIME"}
+        if required_files - {filename for _, filename, _ in matches}:
+            return False
+
+    package_name = distribution.metadata["Name"]
+    for item, filename, content in matches:
+        path = f"source-reviewed/{normalized(item['name'])}/{filename}"
+        bundle_path = archive_path(package_name, distribution.version, path)
+        component["license_files"].append(
+            {
+                "path": path,
+                "size_bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "bundle_path": bundle_path,
+            }
+        )
+        component["_license_material"].append((bundle_path, content))
+
+    component["license_status"] = "Source-reviewed"
+    component["license_material_status"] = "Present"
+    component["source_reviewed_license_evidence"] = [
+        {
+            "name": item["name"],
+            "expression": item["expression"],
+            "applies_to": item["applies-to"],
+            "evidence_url": item["evidence-url"],
+            "evidence_sha256": item["evidence-sha256"],
+            "evidence_file": item.get("evidence-file"),
+            "artifact_url": item.get("artifact-url"),
+            "artifact_sha256": item.get("artifact-sha256"),
+        }
+        for item, _, _ in matches
+    ]
+    return True
 
 
 def _component(
@@ -166,12 +222,25 @@ def audit_bundled_components(
     allowed: set[str],
     licensing,
     archive_path,
+    clarifications: dict[tuple[str, str], dict[str, object]] | None = None,
 ) -> tuple[list[dict], list[tuple[str, str, str, str]]]:
     """Audit license inventories for native libraries bundled in Python wheels."""
     components = []
     errors = []
+    clarifications = clarifications or {}
     for distribution in distributions:
         name = normalized(distribution.metadata.get("Name", ""))
+        clarification = clarifications.get((name, distribution.version))
+        additional_evidence = []
+        if clarification:
+            try:
+                additional_evidence = verified_additional_license_evidence(
+                    clarification, allowed
+                )
+            except Exception:
+                # The owning package audit also reports failed source evidence. Any bundled
+                # component that depends on it remains unresolved below.
+                additional_evidence = []
         if name == "scipy":
             scipy_components, scipy_errors = _audit_scipy_components(
                 distribution, allowed, licensing, archive_path
@@ -186,7 +255,7 @@ def audit_bundled_components(
             errors.extend(numpy_errors)
         elif name == "soundfile":
             soundfile_components, soundfile_errors = _audit_soundfile_components(
-                distribution, allowed, licensing, archive_path
+                distribution, allowed, licensing, archive_path, additional_evidence
             )
             components.extend(soundfile_components)
             errors.extend(soundfile_errors)
@@ -198,7 +267,7 @@ def audit_bundled_components(
             errors.extend(sympy_errors)
         elif name in {"opencv-python", "opencv-python-headless"}:
             opencv_components, opencv_errors = _audit_opencv_components(
-                distribution, allowed, licensing, archive_path
+                distribution, allowed, licensing, archive_path, additional_evidence
             )
             components.extend(opencv_components)
             errors.extend(opencv_errors)
@@ -301,7 +370,7 @@ def _audit_sympy_components(distribution, allowed, licensing, archive_path):
     return [item], [error] if error else []
 
 
-def _audit_opencv_components(distribution, allowed, licensing, archive_path):
+def _audit_opencv_components(distribution, allowed, licensing, archive_path, additional_evidence):
     """Report restrictive Linux libraries named by OpenCV wheel notices."""
     files = {item.as_posix(): item for item in distribution.files or ()}
     distribution_name = normalized(distribution.metadata["Name"]).replace("-", "_")
@@ -368,6 +437,39 @@ def _audit_opencv_components(distribution, allowed, licensing, archive_path):
             )
         )
 
+    # These exact binary hashes were matched to the OpenCV 5.1.0.95 x86_64 wheel
+    # and its pinned build image's RPM records. A different binary remains unresolved.
+    runtime_components = [
+        (
+            "OpenBLAS",
+            "0.3.15-6.el8",
+            "BSD-3-Clause",
+            r"libopenblasp-r0-59ffcd50\.3\.15\.so$",
+            "662f50460154002bd792d5e1cc921b6634123e5d195e652cf56387c0ab66fcd8",
+        ),
+        (
+            "LAPACK",
+            "3.8.0",
+            "BSD-3-Clause",
+            r"libopenblasp-r0-59ffcd50\.3\.15\.so$",
+            "662f50460154002bd792d5e1cc921b6634123e5d195e652cf56387c0ab66fcd8",
+        ),
+        (
+            "libgfortran",
+            "8.5.0-30.el8_10.alma.1",
+            "GPL-3.0-or-later WITH GCC-exception-3.1",
+            r"libgfortran-c796d592\.so\.5\.0\.0$",
+            "def96d59015036c3348aaa1a4239ec795ee73752bdfebf17fb297cc0adbf95f1",
+        ),
+        (
+            "libquadmath",
+            "8.5.0-30.el8_10.alma.1",
+            "LGPL-2.1-only",
+            r"libquadmath-e4014734\.so\.0\.0\.0$",
+            "8ebd51da90eb38ab760011bce06d4dd8f3d7dd3d8cedbd53ed4db949117b7862",
+        ),
+    ]
+
     components = []
     errors = []
     for name, expression, marker, license_pattern, binary_pattern in definitions:
@@ -394,19 +496,56 @@ def _audit_opencv_components(distribution, allowed, licensing, archive_path):
         if error:
             errors.append(error)
 
-    unlicensed_runtime_paths = [
+    expected_runtime_paths = set()
+    for name, version, expression, binary_pattern, expected_sha256 in runtime_components:
+        matched_binaries = [path for path in binaries if re.search(binary_pattern, path)]
+        expected_runtime_paths.update(matched_binaries)
+        matched_evidence = _file_evidence(distribution, files, matched_binaries)
+        fingerprint_matches = (
+            len(matched_evidence) == 1 and matched_evidence[0]["sha256"] == expected_sha256
+        )
+        item, error = _component(
+            distribution=distribution,
+            name=name,
+            expression=expression if fingerprint_matches else None,
+            license_paths=[],
+            evidence_paths=[license_path],
+            binary_paths=matched_binaries,
+            version=version if fingerprint_matches else "unknown",
+            allowed=allowed,
+            licensing=licensing,
+            archive_path=archive_path,
+            detail=(
+                None
+                if fingerprint_matches
+                else (
+                    "the exact OpenCV wheel binary is absent or its SHA-256 does not match "
+                    "the source-reviewed runtime"
+                )
+            ),
+        )
+        if fingerprint_matches and _attach_source_reviewed_license_material(
+            item, additional_evidence, distribution, archive_path
+        ):
+            error = None
+        components.append(item)
+        if error:
+            errors.append(error)
+
+    unmapped_runtime_paths = [
         path
         for path in binaries
         if PurePosixPath(path).name.startswith(("libgfortran-", "libquadmath-", "libopenblas"))
+        and path not in expected_runtime_paths
     ]
-    if unlicensed_runtime_paths:
+    if unmapped_runtime_paths:
         item, error = _component(
             distribution=distribution,
             name="unmapped compiler and BLAS runtime libraries",
             expression=None,
             license_paths=[],
             evidence_paths=[license_path],
-            binary_paths=unlicensed_runtime_paths,
+            binary_paths=unmapped_runtime_paths,
             version="as-bundled",
             allowed=allowed,
             licensing=licensing,
@@ -433,11 +572,20 @@ def _audit_onnxruntime_components(distribution, allowed, licensing, archive_path
     except (KeyError, OSError, UnicodeError):
         notices = ""
     has_mpl_eigen = re.search(r"(?ms)^Eigen\s*$.*?^MPL v2\.0\s*$", notices)
+    has_mpl_text = all(
+        marker in notices
+        for marker in (
+            "Mozilla Public License Version 2.0",
+            "1. Definitions",
+            "Exhibit A - Source Code Form License Notice",
+            "Exhibit B - \"Incompatible With Secondary Licenses\" Notice",
+        )
+    )
     item, error = _component(
         distribution=distribution,
         name="Eigen",
         expression="MPL-2.0" if has_mpl_eigen else None,
-        license_paths=[notice_path] if has_mpl_eigen else [],
+        license_paths=[notice_path] if has_mpl_eigen and has_mpl_text else [],
         evidence_paths=[notice_path, *source_paths],
         binary_paths=[
             path
@@ -451,29 +599,19 @@ def _audit_onnxruntime_components(distribution, allowed, licensing, archive_path
         detail=(
             "the ONNX Runtime notices do not identify the bundled Eigen MPL-2.0 component"
             if not has_mpl_eigen
-            else (
-                None
-                if source_paths
-                else "the wheel contains Eigen notices but does not include the MPL-covered source"
-            )
+            else None
+            if has_mpl_text
+            else "the ONNX Runtime wheel identifies Eigen/MPL but omits the full MPL-2.0 text"
         ),
     )
-    if not source_paths and error is None:
-        error = (
-            f"component:{distribution.metadata['Name']}/Eigen",
-            "as-bundled",
-            "Unresolved",
-            "the wheel contains Eigen notices but does not include the MPL-covered source",
-        )
-        item["license_status"] = "Unresolved"
-        item["source_material_status"] = "Missing"
-        item["obligations"].append("provide MPL-covered Eigen source for on-prem distribution")
-    elif source_paths:
+    if source_paths:
         item["source_material_status"] = "Present"
     return [item], [error] if error else []
 
 
-def _audit_soundfile_components(distribution, allowed, licensing, archive_path):
+def _audit_soundfile_components(
+    distribution, allowed, licensing, archive_path, additional_evidence
+):
     """Audit libsndfile and codecs bundled by python-soundfile wheels."""
     components = []
     errors = []
@@ -486,6 +624,14 @@ def _audit_soundfile_components(distribution, allowed, licensing, archive_path):
     )
     if not binary_paths:
         return components, errors
+
+    binary_evidence = _file_evidence(distribution, files, binary_paths)
+    exact_linux_binary = (
+        len(binary_evidence) == 1
+        and binary_evidence[0]["path"] == "_soundfile_data/libsndfile_x86_64.so"
+        and binary_evidence[0]["sha256"]
+        == "c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7"
+    )
 
     copying_path = "_soundfile_data/COPYING"
     try:
@@ -506,7 +652,7 @@ def _audit_soundfile_components(distribution, allowed, licensing, archive_path):
         license_paths=[copying_path],
         evidence_paths=[],
         binary_paths=binary_paths,
-        version="bundled",
+        version="1.2.2" if exact_linux_binary else "as-bundled",
         allowed=allowed,
         licensing=licensing,
         archive_path=archive_path,
@@ -543,6 +689,14 @@ def _audit_soundfile_components(distribution, allowed, licensing, archive_path):
         errors.append(error)
         return components, errors
 
+    codec_versions = {
+        "libflac": "1.4.3",
+        "libmp3lame": "3.100",
+        "libmpg123": "1.32.3",
+        "libogg": "1.3.5",
+        "libopus": "1.4",
+        "libvorbis": "1.3.7",
+    }
     sections = re.split(r"(?m)^##\s+([^\n]+)\s*$", notes)
     for index in range(1, len(sections), 2):
         name = sections[index].strip()
@@ -550,6 +704,11 @@ def _audit_soundfile_components(distribution, allowed, licensing, archive_path):
         license_match = re.search(r"(?m)^License:\s*(.+?)\s*$", section)
         raw_expression = license_match.group(1) if license_match else None
         expression = _spdx_expression(raw_expression) if raw_expression else None
+        version = (
+            codec_versions.get(normalized(name), "unknown")
+            if exact_linux_binary
+            else "unknown"
+        )
         item, error = _component(
             distribution=distribution,
             name=name,
@@ -557,11 +716,15 @@ def _audit_soundfile_components(distribution, allowed, licensing, archive_path):
             license_paths=[],
             evidence_paths=[notes_path],
             binary_paths=binary_paths,
-            version="as-bundled",
+            version=version,
             allowed=allowed,
             licensing=licensing,
             archive_path=archive_path,
         )
+        if exact_linux_binary and _attach_source_reviewed_license_material(
+            item, additional_evidence, distribution, archive_path
+        ):
+            error = None
         components.append(item)
         if error:
             errors.append(error)

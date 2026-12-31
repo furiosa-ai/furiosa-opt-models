@@ -35,6 +35,7 @@ def import_component_audit(monkeypatch: pytest.MonkeyPatch):
     metadata = types.ModuleType("audit_python_license_metadata")
     metadata.normalized = lambda name: re.sub(r"[-_.]+", "-", name).lower()
     metadata.expression_is_allowed = lambda expression, allowed: expression.key in allowed
+    metadata.verified_additional_license_evidence = lambda clarification, allowed: []
     monkeypatch.setitem(sys.modules, "audit_python_license_metadata", metadata)
     source = REPO_ROOT / "scripts/audit_python_bundle_components.py"
     spec = importlib.util.spec_from_file_location("audit_python_bundle_components_test", source)
@@ -466,10 +467,10 @@ def test_opencv_license_inventory_exposes_lgpl_components_and_unmapped_runtimes(
     }
 
 
-def test_onnxruntime_mpl_notice_without_source_remains_unresolved(
+def test_onnxruntime_mpl_notice_identifies_on_prem_source_obligation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """MPL notices alone do not satisfy the source availability condition."""
+    """The audit identifies MPL obligations without claiming release clearance."""
     audit_bundled_components = import_component_audit(monkeypatch)
 
     notice_path = PurePosixPath("onnxruntime/ThirdPartyNotices.txt")
@@ -482,7 +483,19 @@ def test_onnxruntime_mpl_notice_without_source_remains_unresolved(
 
         def __init__(self) -> None:
             for path, content in (
-                (notice_path, "Eigen\n\nMPL v2.0\nMozilla Public License Version 2.0\n"),
+                (
+                    notice_path,
+                    "\n".join(
+                        (
+                            "Eigen",
+                            "MPL v2.0",
+                            "Mozilla Public License Version 2.0",
+                            "1. Definitions",
+                            "Exhibit A - Source Code Form License Notice",
+                            'Exhibit B - "Incompatible With Secondary Licenses" Notice',
+                        )
+                    ),
+                ),
                 (binary_path, "binary"),
             ):
                 full_path = tmp_path / path
@@ -498,9 +511,9 @@ def test_onnxruntime_mpl_notice_without_source_remains_unresolved(
 
     assert len(components) == 1
     assert components[0]["license_expression"] == "MPL-2.0"
-    assert components[0]["license_status"] == "Unresolved"
-    assert components[0]["source_material_status"] == "Missing"
-    assert errors[0][2:] == (
-        "Unresolved",
-        "the wheel contains Eigen notices but does not include the MPL-covered source",
+    assert components[0]["license_status"] == "SPDX match"
+    assert components[0]["license_material_status"] == "Present"
+    assert components[0]["source_material_status"] == (
+        "Required for on-prem distribution; not evaluated by this CI report"
     )
+    assert errors == []

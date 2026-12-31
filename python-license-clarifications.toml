@@ -1144,19 +1144,181 @@ name = "opencv-python"
 version = "5.1.0.95"
 expression = "Apache-2.0"
 scope = "environment"
-evidence-url = "https://raw.githubusercontent.com/opencv/opencv-python/95/LICENSE-3RD-PARTY.txt"
-evidence-sha256 = "62e642873f509a614458665c9e75522545bc6120ff45bda27617958725e22ff3"
+evidence-url = "https://raw.githubusercontent.com/opencv/opencv-python/329633e9cd653b68e412c800966bd2d79cd1991e/LICENSE.txt"
+evidence-sha256 = "09d719058e782ac7bc71ba21c944e1136cde2bb957c0e888121f0218d6b5f02c"
+release-wheel-filename = "opencv_python-5.1.0.95-cp37-abi3-manylinux_2_28_x86_64.whl"
+release-wheel-sha256 = "54e3be8acbda657c51227379a657a706a4e88032ce4a070728a8d6531e7c9ffc"
+release-license-classifier = "License :: OSI Approved :: Apache Software License"
+source-provenance-note = "The exact OpenCV 5.1.0.95 x86_64 wheel contains runtime binaries whose SHA-256 values are matched by the scanner. They trace to OpenCV CI image quay.io/opencv-ci/opencv-python-manylinux_2_28-x86-64:20261111 (manifest sha256:19509befc1bb5695966a0523195de288d748754969e7f6fdb511e001c173f52c). Its RPM database records OpenBLAS 0.3.15-6.el8 (https://repo.almalinux.org/vault/8.10/AppStream/Source/Packages/openblas-0.3.15-6.el8.src.rpm; SHA-256 b60fa7b01c1dd721425ee1f2327069319187f3c268bc4f9c0df1a43cd8ff79f4) and GCC runtime 8.5.0-30.el8_10.alma.1 (https://repo.almalinux.org/vault/8.10/BaseOS/Source/Packages/gcc-8.5.0-30.el8_10.alma.1.src.rpm; SHA-256 8b476b1cbfd2acb8096c39baa49f336065bbef0a4f2dbb7e5b0390705ac52f51). On-prem source/relink duties remain outside this CI report."
+
+[[clarification.additional_license_evidence]]
+name = "OpenBLAS"
+expression = "BSD-3-Clause"
+applies-to = "OpenCV wheel opencv_python.libs/libopenblasp-r0-59ffcd50.3.15.so, SHA-256 662f50460154002bd792d5e1cc921b6634123e5d195e652cf56387c0ab66fcd8; source provenance is recorded on the exact wheel clarification."
+evidence-url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.15.tar.gz"
+evidence-file = "OpenBLAS-0.3.15/LICENSE"
+evidence-sha256 = "190b5a9c8d9723fe958ad33916bd7346d96fab3c5ea90832bb02d854f620fcff"
+artifact-url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.15.tar.gz"
+artifact-sha256 = "30a99dec977594b387a17f49904523e6bc8dd88bd247266e83485803759e4bbe"
+
+[[clarification.additional_license_evidence]]
+name = "LAPACK"
+expression = "BSD-3-Clause"
+applies-to = "OpenCV wheel opencv_python.libs/libopenblasp-r0-59ffcd50.3.15.so, SHA-256 662f50460154002bd792d5e1cc921b6634123e5d195e652cf56387c0ab66fcd8; the bundled OpenBLAS source includes LAPACK 3.8.0."
+evidence-url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.15.tar.gz"
+evidence-file = "OpenBLAS-0.3.15/lapack-netlib/LICENSE"
+evidence-sha256 = "d56bd4441b999b80c88df04faf0d8b3d7d3b2bd781cf91242c4188e8a6d0f8be"
+artifact-url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.15.tar.gz"
+artifact-sha256 = "30a99dec977594b387a17f49904523e6bc8dd88bd247266e83485803759e4bbe"
+
+[[clarification.additional_license_evidence]]
+name = "libgfortran"
+expression = "GPL-3.0-or-later WITH GCC-exception-3.1"
+applies-to = "OpenCV wheel opencv_python.libs/libgfortran-c796d592.so.5.0.0, SHA-256 def96d59015036c3348aaa1a4239ec795ee73752bdfebf17fb297cc0adbf95f1; exact GCC runtime source package provenance is recorded on the wheel clarification."
+evidence-url = "https://raw.githubusercontent.com/gcc-mirror/gcc/eafe83f2f20ef0c1e7703c361ba314b44574523c/COPYING3"
+evidence-sha256 = "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+
+[[clarification.additional_license_evidence]]
+name = "libgfortran"
+expression = "GPL-3.0-or-later WITH GCC-exception-3.1"
+applies-to = "OpenCV wheel libgfortran runtime under GCC Runtime Library Exception 3.1."
+evidence-url = "https://raw.githubusercontent.com/gcc-mirror/gcc/eafe83f2f20ef0c1e7703c361ba314b44574523c/COPYING.RUNTIME"
+evidence-sha256 = "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74"
+
+[[clarification.additional_license_evidence]]
+name = "libquadmath"
+expression = "LGPL-2.1-only"
+applies-to = "OpenCV wheel opencv_python.libs/libquadmath-e4014734.so.0.0.0, SHA-256 8ebd51da90eb38ab760011bce06d4dd8f3d7dd3d8cedbd53ed4db949117b7862; the bundled libquadmath source permits selecting LGPL-2.1 and its source header allows version 2 or later."
+evidence-url = "https://raw.githubusercontent.com/gcc-mirror/gcc/eafe83f2f20ef0c1e7703c361ba314b44574523c/libquadmath/COPYING.LIB"
+evidence-sha256 = "32434afcc8666ba060e111d715bfdb6c2d5dd8a35fa4d3ab8ad67d8f850d2f2b"
 
 [[clarification]]
 name = "opencv-python-headless"
 version = "5.1.0.95"
 expression = "Apache-2.0"
 scope = "environment"
-evidence-url = "https://pypi.org/project/opencv-python-headless/5.1.0.95/#files"
-evidence-file = "opencv_python_headless-5.1.0.95/LICENSE-3RD-PARTY.txt"
-evidence-sha256 = "62e642873f509a614458665c9e75522545bc6120ff45bda27617958725e22ff3"
-artifact-url = "https://files.pythonhosted.org/packages/6b/51/33b8c7255f3bdd920d6238aa478faf1e2136d5a51f17d826c13902ca7195/opencv_python_headless-5.1.0.95.tar.gz"
-artifact-sha256 = "9002add14b121b9a0d64dcaff48e5cac69a7987efcf2847f7db075c2d3b9633b"
+evidence-url = "https://raw.githubusercontent.com/opencv/opencv-python/329633e9cd653b68e412c800966bd2d79cd1991e/LICENSE.txt"
+evidence-sha256 = "09d719058e782ac7bc71ba21c944e1136cde2bb957c0e888121f0218d6b5f02c"
+release-wheel-filename = "opencv_python_headless-5.1.0.95-cp37-abi3-manylinux_2_28_x86_64.whl"
+release-wheel-sha256 = "7d387d4a64abe0c737440d38b5a90822f9bbcc10c8ce06a35904d6ecf7a2fb30"
+release-license-classifier = "License :: OSI Approved :: Apache Software License"
+source-provenance-note = "The exact OpenCV 5.1.0.95 x86_64 headless wheel contains runtime binaries whose SHA-256 values are matched by the scanner. They trace to OpenCV CI image quay.io/opencv-ci/opencv-python-manylinux_2_28-x86-64:20261111 (manifest sha256:19509befc1bb5695966a0523195de288d748754969e7f6fdb511e001c173f52c). Its RPM database records OpenBLAS 0.3.15-6.el8 (https://repo.almalinux.org/vault/8.10/AppStream/Source/Packages/openblas-0.3.15-6.el8.src.rpm; SHA-256 b60fa7b01c1dd721425ee1f2327069319187f3c268bc4f9c0df1a43cd8ff79f4) and GCC runtime 8.5.0-30.el8_10.alma.1 (https://repo.almalinux.org/vault/8.10/BaseOS/Source/Packages/gcc-8.5.0-30.el8_10.alma.1.src.rpm; SHA-256 8b476b1cbfd2acb8096c39baa49f336065bbef0a4f2dbb7e5b0390705ac52f51). On-prem source/relink duties remain outside this CI report."
+
+[[clarification.additional_license_evidence]]
+name = "OpenBLAS"
+expression = "BSD-3-Clause"
+applies-to = "OpenCV headless wheel opencv_python_headless.libs/libopenblasp-r0-59ffcd50.3.15.so, SHA-256 662f50460154002bd792d5e1cc921b6634123e5d195e652cf56387c0ab66fcd8; source provenance is recorded on the exact wheel clarification."
+evidence-url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.15.tar.gz"
+evidence-file = "OpenBLAS-0.3.15/LICENSE"
+evidence-sha256 = "190b5a9c8d9723fe958ad33916bd7346d96fab3c5ea90832bb02d854f620fcff"
+artifact-url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.15.tar.gz"
+artifact-sha256 = "30a99dec977594b387a17f49904523e6bc8dd88bd247266e83485803759e4bbe"
+
+[[clarification.additional_license_evidence]]
+name = "LAPACK"
+expression = "BSD-3-Clause"
+applies-to = "OpenCV headless wheel opencv_python_headless.libs/libopenblasp-r0-59ffcd50.3.15.so, SHA-256 662f50460154002bd792d5e1cc921b6634123e5d195e652cf56387c0ab66fcd8; the bundled OpenBLAS source includes LAPACK 3.8.0."
+evidence-url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.15.tar.gz"
+evidence-file = "OpenBLAS-0.3.15/lapack-netlib/LICENSE"
+evidence-sha256 = "d56bd4441b999b80c88df04faf0d8b3d7d3b2bd781cf91242c4188e8a6d0f8be"
+artifact-url = "https://github.com/OpenMathLib/OpenBLAS/archive/refs/tags/v0.3.15.tar.gz"
+artifact-sha256 = "30a99dec977594b387a17f49904523e6bc8dd88bd247266e83485803759e4bbe"
+
+[[clarification.additional_license_evidence]]
+name = "libgfortran"
+expression = "GPL-3.0-or-later WITH GCC-exception-3.1"
+applies-to = "OpenCV headless wheel opencv_python_headless.libs/libgfortran-c796d592.so.5.0.0, SHA-256 def96d59015036c3348aaa1a4239ec795ee73752bdfebf17fb297cc0adbf95f1; exact GCC runtime source package provenance is recorded on the wheel clarification."
+evidence-url = "https://raw.githubusercontent.com/gcc-mirror/gcc/eafe83f2f20ef0c1e7703c361ba314b44574523c/COPYING3"
+evidence-sha256 = "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+
+[[clarification.additional_license_evidence]]
+name = "libgfortran"
+expression = "GPL-3.0-or-later WITH GCC-exception-3.1"
+applies-to = "OpenCV headless wheel libgfortran runtime under GCC Runtime Library Exception 3.1."
+evidence-url = "https://raw.githubusercontent.com/gcc-mirror/gcc/eafe83f2f20ef0c1e7703c361ba314b44574523c/COPYING.RUNTIME"
+evidence-sha256 = "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74"
+
+[[clarification.additional_license_evidence]]
+name = "libquadmath"
+expression = "LGPL-2.1-only"
+applies-to = "OpenCV headless wheel opencv_python_headless.libs/libquadmath-e4014734.so.0.0.0, SHA-256 8ebd51da90eb38ab760011bce06d4dd8f3d7dd3d8cedbd53ed4db949117b7862; the bundled libquadmath source permits selecting LGPL-2.1 and its source header allows version 2 or later."
+evidence-url = "https://raw.githubusercontent.com/gcc-mirror/gcc/eafe83f2f20ef0c1e7703c361ba314b44574523c/libquadmath/COPYING.LIB"
+evidence-sha256 = "32434afcc8666ba060e111d715bfdb6c2d5dd8a35fa4d3ab8ad67d8f850d2f2b"
+
+[[clarification]]
+name = "soundfile"
+version = "0.14.0"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://files.pythonhosted.org/packages/7b/a2/70fd4432b924684c372df8b0a45708c36c057ef3596c9eb53e0a806b980b/soundfile-0.14.0-py2.py3-none-manylinux_2_28_x86_64.whl"
+evidence-file = "soundfile-0.14.0.dist-info/LICENSE"
+evidence-sha256 = "0dd2e411fed553ba891845077e5a32c5b726d1bbc46ff31a2118ae1ccf816752"
+artifact-url = "https://files.pythonhosted.org/packages/7b/a2/70fd4432b924684c372df8b0a45708c36c057ef3596c9eb53e0a806b980b/soundfile-0.14.0-py2.py3-none-manylinux_2_28_x86_64.whl"
+artifact-sha256 = "1e38bac1853412871318e82a1ba69a8be677619b56025bbfcccdb41b6cafe82d"
+release-wheel-filename = "soundfile-0.14.0-py2.py3-none-manylinux_2_28_x86_64.whl"
+release-wheel-sha256 = "1e38bac1853412871318e82a1ba69a8be677619b56025bbfcccdb41b6cafe82d"
+release-license-classifier = "License :: OSI Approved :: BSD License"
+source-provenance-note = "The exact wheel's bundled libsndfile_x86_64.so SHA-256 is c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7. The python-soundfile 0.14.0 linux binary submodule, https://github.com/bastibe/libsndfile-binaries, is pinned at a3e6f9769d0c7e91d2d036cf0fdbe5b4bbf18b87; its build script pins the codec source releases audited below."
+
+[[clarification.additional_license_evidence]]
+name = "libflac"
+expression = "BSD-3-Clause"
+applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+evidence-url = "https://downloads.xiph.org/releases/flac/flac-1.4.3.tar.xz"
+evidence-file = "flac-1.4.3/COPYING.Xiph"
+evidence-sha256 = "12600ea1a7affcbf469bd0d8b2cd725e4167114a2ee834b88f5d2857bfd7ddbf"
+artifact-url = "https://downloads.xiph.org/releases/flac/flac-1.4.3.tar.xz"
+artifact-sha256 = "6c58e69cd22348f441b861092b825e591d0b822e106de6eb0ee4d05d27205b70"
+
+[[clarification.additional_license_evidence]]
+name = "libmp3lame"
+expression = "LGPL-2.0-or-later"
+applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+evidence-url = "https://downloads.sourceforge.net/lame/lame-3.100.tar.gz"
+evidence-file = "lame-3.100/COPYING"
+evidence-sha256 = "bfe4a52dc4645385f356a8e83cc54216a293e3b6f1cb4f79f5fc0277abf937fd"
+artifact-url = "https://downloads.sourceforge.net/lame/lame-3.100.tar.gz"
+artifact-sha256 = "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
+
+[[clarification.additional_license_evidence]]
+name = "libmpg123"
+expression = "LGPL-2.1-or-later"
+applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+evidence-url = "https://www.mpg123.de/download/mpg123-1.32.3.tar.bz2"
+evidence-file = "mpg123-1.32.3/COPYING"
+evidence-sha256 = "c22482728a634a8dfdb4ff72a96d4c1ed64cd8f3e79335c401751ac591609366"
+artifact-url = "https://www.mpg123.de/download/mpg123-1.32.3.tar.bz2"
+artifact-sha256 = "2d9913a57d4ee8f497a182c6e82582602409782a4fb481e989feebf4435867b4"
+
+[[clarification.additional_license_evidence]]
+name = "libogg"
+expression = "BSD-3-Clause"
+applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+evidence-url = "https://downloads.xiph.org/releases/ogg/libogg-1.3.5.tar.xz"
+evidence-file = "libogg-1.3.5/COPYING"
+evidence-sha256 = "d2ab5758336489da61c12cc5bb757da5339c4ae9001f9bb0562b4370249af814"
+artifact-url = "https://downloads.xiph.org/releases/ogg/libogg-1.3.5.tar.xz"
+artifact-sha256 = "c4d91be36fc8e54deae7575241e03f4211eb102afb3fc0775fbbc1b740016705"
+
+[[clarification.additional_license_evidence]]
+name = "libopus"
+expression = "BSD-3-Clause"
+applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+evidence-url = "https://downloads.xiph.org/releases/opus/opus-1.4.tar.gz"
+evidence-file = "opus-1.4/COPYING"
+evidence-sha256 = "8338ce8d922bb4416ce3dd1e5680173332435e3f0755007ac7801ccd674fe682"
+artifact-url = "https://downloads.xiph.org/releases/opus/opus-1.4.tar.gz"
+artifact-sha256 = "c9b32b4253be5ae63d1ff16eea06b94b5f0f2951b7a02aceef58e3a3ce49c51f"
+
+[[clarification.additional_license_evidence]]
+name = "libvorbis"
+expression = "BSD-3-Clause"
+applies-to = "SoundFile 0.14.0 bundled libsndfile_x86_64.so, SHA-256 c872fb84af2afc0e96b603e0000f0f407af86c49ad1126f2785e5722c7bb27d7."
+evidence-url = "https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.xz"
+evidence-file = "libvorbis-1.3.7/COPYING"
+evidence-sha256 = "ec1815db59fcd302846df949d7424876cb2e2dc5ed1606c5fb0b36787b1cf43a"
+artifact-url = "https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.xz"
+artifact-sha256 = "b33cc4934322bcbf6efcbacf49e3ca01aadbea4114ec9589d1b1e9d20f72954b"
 
 [[clarification]]
 name = "retinaface-py"

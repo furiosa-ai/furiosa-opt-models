@@ -280,6 +280,23 @@ def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
                 )
             if not re.fullmatch(r"[0-9a-f]{64}", extra["evidence-sha256"]):
                 raise ValueError(f"invalid additional license SHA-256 for {key[0]}=={key[1]}")
+            if "artifact-url" in extra:
+                if not extra["artifact-url"].startswith("https://"):
+                    raise ValueError(
+                        f"additional source artifact must use HTTPS for {key[0]}=={key[1]}"
+                    )
+                if not re.fullmatch(r"[0-9a-f]{64}", extra.get("artifact-sha256", "")):
+                    raise ValueError(
+                        f"additional source artifact requires SHA-256 for {key[0]}=={key[1]}"
+                    )
+                if not extra.get("evidence-file"):
+                    raise ValueError(
+                        f"additional archive evidence requires a file path for {key[0]}=={key[1]}"
+                    )
+            elif "evidence-file" in extra:
+                raise ValueError(
+                    f"additional archive file path requires artifact URL for {key[0]}=={key[1]}"
+                )
         clarifications[key] = item
     return clarifications
 

@@ -458,7 +458,7 @@ def main() -> int:
         is_license_material_name,
     )
     bundled_components, bundled_errors = audit_bundled_components(
-        installed_distributions, allowed, licensing, archive_path
+        installed_distributions, allowed, licensing, archive_path, clarifications
     )
     embedded_components.extend(bundled_components)
     for component in embedded_components:
