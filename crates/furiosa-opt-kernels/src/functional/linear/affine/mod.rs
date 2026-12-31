@@ -5,7 +5,7 @@ use crate::functional::linear::Linear;
 use crate::functional::normalization;
 use crate::functional::normalization::{Cluster, FeatureSlices};
 use crate::primitives::order::Packets;
-use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::reduce::Along;
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -117,7 +117,7 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Lin
                     Reduce::<
                         { ReduceOp::Sum },
                         Sums<Rows>,
-                        Along<In, Order<In, Rows>, m![Rows], m![1 # 8], Everywhere>,
+                        Along<In, Order<In, Rows>, m![Rows], m![1 # 8], true>,
                     >::on(|x| x.narrow().mul(&weight), |sum| sum.pad()),
                     input.view(),
                 );

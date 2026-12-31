@@ -4,7 +4,7 @@ use crate::functional::normalization::RmsNorm;
 use crate::functional::shape::Tiles;
 use crate::functional::shape::packed::Rows;
 use crate::primitives::order::Packets;
-use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -106,7 +106,7 @@ impl<R: AxisName, Width: AxisName, const EPSILON: usize, X: M> RmsNorm
                     Reduce::<
                         { ReduceOp::Sum },
                         DmTensor<f32, X, Half, m![Strip % 32 / 8, 64], m![Strip % 8, 1 # 8]>,
-                        Along<Width, Eights<Width>, m![Strip % 8], m![1 # 8], Everywhere>,
+                        Along<Width, Eights<Width>, m![Strip % 8], m![1 # 8], true>,
                     >::on(
                         |x| x.narrow().square(),
                         |sum| {

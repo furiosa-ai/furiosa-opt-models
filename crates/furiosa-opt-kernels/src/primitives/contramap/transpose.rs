@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::ve::{Alone, Call, Order, Packets, Sink};
+use crate::primitives::hardware::ve::{Order, Packets, Sink};
 use crate::tensor::layout::Packet;
 
 /// The packets of `Order` turned: `Time` packets of the values `Kept`.
@@ -51,34 +51,40 @@ impl<D: Scalar> AxisName for Tall<D> {
     const SIZE: usize = 64 / D::BITS;
 }
 
-impl<'a, Args, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M> Command<Args>
+impl<'a, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M>
+    Command<(DmTensorView<'a, D, X, C, S, Source>, K)>
     for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Main) }, Transposed<O, Turned, Kept>>
 where
-    Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
     K: Sink<D, X, C, S, E, Output = R>,
     D: MaterializableScalar,
     O: Order<D>,
 {
     type Output = R;
 
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let (source, sink) = args.split();
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
+    ) -> R {
         turn::<_, O, Turned, Kept, _, _, _, _, _, E, _>(&mut device.main, source, sink)
     }
 }
 
-impl<'a, Args, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M> Command<Args>
+impl<'a, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M>
+    Command<(DmTensorView<'a, D, X, C, S, Source>, K)>
     for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Sub) }, Transposed<O, Turned, Kept>>
 where
-    Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
     K: Sink<D, X, C, S, E, Output = R>,
     D: MaterializableScalar,
     O: Order<D>,
 {
     type Output = R;
 
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let (source, sink) = args.split();
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
+    ) -> R {
         turn::<_, O, Turned, Kept, _, _, _, _, _, E, _>(&mut device.sub, source, sink)
     }
 }
@@ -99,12 +105,12 @@ where
             "a transpose packet must be one 32-byte flit"
         );
     }
-    unit.begin(source)
+    let turned = unit
+        .begin(source)
         .fetch::<O::FetchTime, O::Fetch>()
         .collect::<O::Time, O::Packet>()
-        .transpose::<Turned, m![{ Kept } # ({ Symbol<Packet<D>> })]>()
-        .commit_trim::<Kept>()
-        .commit_to(sink)
+        .transpose::<Turned, m![{ Kept } # ({ Symbol<Packet<D>> })]>();
+    sink.commit(turned.commit_trim::<Kept>())
 }
 
 #[cfg(test)]

@@ -3632,9 +3632,9 @@ where
     let largest = zip_with(
         device,
         ZipWith::<DmTensor<f32, Chip, SrcC, S, Rows>, Interleave<m![{ Rows } / 8]>, UNIT>::eights(
-            |pair, ()| pair.zip_max(),
+            |pair| pair.zip_max(),
         ),
-        (own.view(), peer.view(), ()),
+        (own.view(), peer.view()),
     );
     joined::<Over, _, _, _, _, _>(largest)
 }

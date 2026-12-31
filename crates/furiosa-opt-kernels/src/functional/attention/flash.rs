@@ -1127,7 +1127,7 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
             ZipWith::<
                 Product<Chips, G, R, C, GROUP, SLICE>,
                 Interleave<m![R % { SLICE }], m![C / 8]>,
-            >::on(|pair, decay| pair.mul(decay, ()).zip_add()),
+            >::with(|pair, decay| pair.mul(decay, ()).zip_add()),
             (sum.view(), product.view(), decay),
         )
     }

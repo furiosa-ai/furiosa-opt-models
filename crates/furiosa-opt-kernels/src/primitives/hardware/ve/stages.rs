@@ -2,32 +2,31 @@
 
 use core::marker::PhantomData;
 
+use furiosa_opt_std::prelude::stage::Way::{Way4, Way8};
 use furiosa_opt_std::prelude::stage::{
-    CanTransitionTo, Commitable, Narrow, Tag, Way, Widen, Zipped,
+    CanTransitionTo, Commitable, Narrow, Standalone, Tag, Widen, Zipped,
 };
 use furiosa_opt_std::prelude::*;
 
-use super::stream::{Eight, Fetched, Stream};
-use super::{Alone, Beside, Lays, Order, Sink, read};
+use super::stream::{Eight, Stream};
+use super::{Lays, Order, Sink};
 
-/// The comparisons that tag every value of a stream of `D`, if it takes any.
-pub(crate) type Tags<D> = Option<[Cmp<D>; 4]>;
-
-/// A stage function `F` beside its `Operands`, and what opens the stream that it takes:
+/// A stage function `F`, what it takes, and what opens the stream that it takes.
 ///
-/// - the engine's own split, for four lanes ([`Fours`]);
-/// - the tags of its values, for eight of `As` ([`Eights`]);
-/// - nothing, for eight that it tags itself ([`Untagged`]).
+/// `Operands` is `()` for the stream alone and `((),)` for operands beside it. Of two streams told
+/// apart by `Axis`, it is `(Axis, ())` and `(Axis, ((),))`.
+///
+/// `Opening` is:
+///
+/// - `PhantomData<Narrow>`, the engine's own split, for four lanes;
+/// - [`TagMode<As>`], the tags of its values, for eight of `As`;
+/// - `()`, nothing, for eight that it tags itself.
 #[derive(Clone, Copy, Debug)]
 pub struct Function<F, Operands, Opening> {
     f: F,
     opening: Opening,
     operands: PhantomData<Operands>,
 }
-
-pub(crate) type Fours<F, Operands> = Function<F, Operands, PhantomData<Narrow>>;
-pub(crate) type Eights<F, Operands, As> = Function<F, Operands, Tags<As>>;
-pub(crate) type Untagged<F> = Function<F, Beside, ()>;
 
 impl<F, Operands, Opening> Function<F, Operands, Opening> {
     pub(crate) const fn new(opening: Opening, f: F) -> Self {
@@ -38,10 +37,6 @@ impl<F, Operands, Opening> Function<F, Operands, Opening> {
         }
     }
 }
-
-/// The operands of a stage function that takes two streams, told apart by `Axis`, and what lies
-/// beside them.
-pub struct Halves<Axis>(PhantomData<Axis>);
 
 /// What a pass does between its fetch and its commit: from a stream of `As` to one of `D`, whose
 /// slices `To` hold `Rows` packets of `Lanes`, with the operands `Held` of the call.
@@ -57,23 +52,76 @@ pub(crate) trait Stages<
     Lanes: M,
     D: VeScalar,
     Held,
->
+>: Sized
 {
     type As: VeScalar;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, Self::As, X, C, S, Time, Packet>,
         held: Held,
     ) -> VectorFinalTensor<'l, T, D, X, C, To, Rows, Lanes>;
+
+    /// The pass over what `begun` reads in the order `O`, stored in `sink` as `Kept` lays it: the one
+    /// body of every primitive of the vector engine.
+    fn run<O, Kept, Elem, Out, In, Begun, Source, K>(
+        self,
+        begun: BeginTensor<'_, T, In, X, C, S, Begun, Source>,
+        held: Held,
+        sink: K,
+    ) -> K::Output
+    where
+        O: Order<
+                In,
+                (),
+                T,
+                Time = Time,
+                Packet = Packet,
+                Element: FetchCast<Self::As>,
+                Position: CanApplyFetchCast,
+            >,
+        Kept: Lays<Out, Lanes>,
+        Elem: M,
+        Out: CommitScalar<Lane = D>,
+        In: MaterializableScalar,
+        Begun: M,
+        Source: M,
+        K: Sink<Out, X, C, To, Elem>,
+    {
+        let stream = self.apply(O::read(begun), held);
+        Kept::lay::<_, _, _, _, _, _, Elem, _>(stream, sink)
+    }
 }
 
 /// Packets of eight in halves, one after the other.
-pub(crate) type Quarter<'l, const T: Tu, Stage, X, C, S, Time, Packet, Stashed = Fresh> =
-    Stream<'l, T, Stage, X, C, S, m![{ Time }, { Packet } / 4], m![{ Packet } % 4], f32, Stashed>;
+pub(crate) type Quarter<
+    'l,
+    const T: Tu,
+    Stage,
+    X,
+    C,
+    S,
+    Time,
+    Packet,
+    Stashed = Fresh,
+    Context = Standalone,
+> = Stream<
+    'l,
+    T,
+    Stage,
+    X,
+    C,
+    S,
+    m![{ Time }, { Packet } / 4],
+    m![{ Packet } % 4],
+    f32,
+    Stashed,
+    Context,
+>;
 
 impl<const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, F, Stage, Stashed>
-    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, ()> for Fours<F, Alone>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, ()>
+    for Function<F, (), PhantomData<Narrow>>
 where
     F: for<'l> Fn(
         Quarter<'l, T, Narrow, X, C, S, Time, Packet>,
@@ -83,8 +131,8 @@ where
 {
     type As = f32;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         (): (),
     ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
@@ -96,7 +144,8 @@ where
 }
 
 impl<const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, Held, F, Stage, Stashed>
-    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, Held> for Fours<F, Beside>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, Held>
+    for Function<F, ((),), PhantomData<Narrow>>
 where
     F: for<'l> Fn(
         Quarter<'l, T, Narrow, X, C, S, Time, Packet>,
@@ -107,8 +156,8 @@ where
 {
     type As = f32;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         held: Held,
     ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
@@ -119,76 +168,92 @@ where
     }
 }
 
-/// The packets that each of two streams has: `WIDTH` values of `Elem` lie together.
-pub(crate) type Rounds<Outer, Inner, Elem, const WIDTH: usize> =
-    m![{ Outer }, { Inner }, { Elem } % { WIDTH } / 8];
-
-/// [`Rounds`] four lanes wide.
-pub(crate) type Quarters<Outer, Inner, Elem, const WIDTH: usize> =
-    m![{ Outer }, { Inner }, { Elem } % { WIDTH } / 4];
-
-/// Two streams before any stage.
-pub(crate) type Both<'l, const T: Tu, X, C, S, Time, Packet, As> =
-    VectorTensorPair<'l, T, As, Tag, X, C, S, Time, Packet, { Way::Way8 }>;
-
-/// Two streams four lanes wide, and the one they join in.
-pub(crate) type Split<'l, const T: Tu, X, C, S, Time, Elem> =
-    VectorTensorPair<'l, T, f32, Narrow, X, C, S, Time, m![{ Elem } % 4], { Way::Way4 }>;
-pub(crate) type Joined<'l, const T: Tu, Stage, X, C, S, Time, Elem> =
-    Stream<'l, T, Stage, X, C, S, Time, m![{ Elem } % 4], f32, Fresh, Zipped>;
-
-impl<
-    const T: Tu,
+impl<const T: Tu, X, C, S, Time, Packet, Rows, Axis, F, Stage>
+    Stages<T, X, C, S, Time, Packet, S, Rows, Packet, f32, ()>
+    for Function<F, (Axis, ()), PhantomData<Narrow>>
+where
     X: M,
     C: M,
     S: M,
     Time: M,
-    Outer: M,
-    Inner: M,
-    Elem: M,
-    const WIDTH: usize,
+    Packet: M,
+    Rows: M,
     Axis: AxisName,
-    Held,
-    F,
-    Stage,
->
-    Stages<
-        T,
-        X,
-        C,
-        S,
-        Time,
-        m![{ Elem } % 8],
-        S,
-        Rounds<Outer, Inner, Elem, WIDTH>,
-        m![{ Elem } % 8],
-        f32,
-        Held,
-    > for Fours<F, Halves<Axis>>
-where
     F: for<'l> Fn(
-        Split<'l, T, X, C, S, Quarters<Outer, Inner, Elem, WIDTH>, Elem>,
-        Held,
-    ) -> Joined<'l, T, Stage, X, C, S, Quarters<Outer, Inner, Elem, WIDTH>, Elem>,
+        VectorTensorPair<
+            'l,
+            T,
+            f32,
+            Narrow,
+            X,
+            C,
+            S,
+            m![{ Rows }, { Packet } / 4],
+            m![{ Packet } % 4],
+            { Way4 },
+        >,
+    ) -> Quarter<'l, T, Stage, X, C, S, Rows, Packet, Fresh, Zipped>,
     Stage: stage::Stage + CanTransitionTo<Widen>,
 {
     type As = f32;
 
-    fn run<'l>(
-        &self,
-        stream: VectorInitTensor<'l, T, f32, X, C, S, Time, m![{ Elem } % 8]>,
-        held: Held,
-    ) -> VectorFinalTensor<'l, T, f32, X, C, S, Rounds<Outer, Inner, Elem, WIDTH>, m![{ Elem } % 8]>
-    {
+    fn apply<'l>(
+        self,
+        stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
+        (): (),
+    ) -> VectorFinalTensor<'l, T, f32, X, C, S, Rows, Packet> {
         let halves = stream
-            .vector_intra_slice_unzip::<Axis, Rounds<Outer, Inner, Elem, WIDTH>>()
+            .vector_intra_slice_unzip::<Axis, Rows>()
+            .vector_narrow_split();
+        (self.f)(halves).vector_widen_concat().vector_final()
+    }
+}
+
+impl<const T: Tu, X, C, S, Time, Packet, Rows, Axis, Held, F, Stage>
+    Stages<T, X, C, S, Time, Packet, S, Rows, Packet, f32, Held>
+    for Function<F, (Axis, ((),)), PhantomData<Narrow>>
+where
+    X: M,
+    C: M,
+    S: M,
+    Time: M,
+    Packet: M,
+    Rows: M,
+    Axis: AxisName,
+    F: for<'l> Fn(
+        VectorTensorPair<
+            'l,
+            T,
+            f32,
+            Narrow,
+            X,
+            C,
+            S,
+            m![{ Rows }, { Packet } / 4],
+            m![{ Packet } % 4],
+            { Way4 },
+        >,
+        Held,
+    ) -> Quarter<'l, T, Stage, X, C, S, Rows, Packet, Fresh, Zipped>,
+    Stage: stage::Stage + CanTransitionTo<Widen>,
+{
+    type As = f32;
+
+    fn apply<'l>(
+        self,
+        stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
+        held: Held,
+    ) -> VectorFinalTensor<'l, T, f32, X, C, S, Rows, Packet> {
+        let halves = stream
+            .vector_intra_slice_unzip::<Axis, Rows>()
             .vector_narrow_split();
         (self.f)(halves, held).vector_widen_concat().vector_final()
     }
 }
 
-impl<const T: Tu, X, C, S, Time, Packet, Rows, Axis, D, As, Held, F, Stage, Stashed, Context>
-    Stages<T, X, C, S, Time, Packet, S, Rows, Packet, D, Held> for Eights<F, Halves<Axis>, As>
+impl<const T: Tu, X, C, S, Time, Packet, Rows, Axis, D, As, F, Stage, Stashed, Context>
+    Stages<T, X, C, S, Time, Packet, S, Rows, Packet, D, ()>
+    for Function<F, (Axis, ()), TagMode<As>>
 where
     X: M,
     C: M,
@@ -200,8 +265,7 @@ where
     D: VeScalar,
     As: VeScalar,
     F: for<'l> Fn(
-        Both<'l, T, X, C, S, Rows, Packet, As>,
-        Held,
+        VectorTensorPair<'l, T, As, Tag, X, C, S, Rows, Packet, { Way8 }>,
     ) -> Eight<'l, T, Stage, X, C, S, Rows, Packet, D, Stashed, Context>,
     Stage: stage::Stage,
     Stashed: StashState,
@@ -209,18 +273,17 @@ where
 {
     type As = As;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Packet>,
-        held: Held,
+        (): (),
     ) -> VectorFinalTensor<'l, T, D, X, C, S, Rows, Packet> {
-        let halves = stream.vector_intra_slice_unzip::<Axis, Rows>();
-        (self.f)(halves, held).vector_final()
+        (self.f)(stream.vector_intra_slice_unzip::<Axis, Rows>()).vector_final()
     }
 }
 
 impl<const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, D, As, F, Stage, Stashed>
-    Stages<T, X, C, S, Time, Packet, S, Time, Packet, D, ()> for Eights<F, Alone, As>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, D, ()> for Function<F, (), TagMode<As>>
 where
     D: VeScalar,
     As: VeScalar,
@@ -232,17 +295,17 @@ where
 {
     type As = As;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Packet>,
         (): (),
     ) -> VectorFinalTensor<'l, T, D, X, C, S, Time, Packet> {
-        (self.f)(stream.vector_intra_slice_tag(tagging(self.opening))).vector_final()
+        (self.f)(stream.vector_intra_slice_tag(self.opening)).vector_final()
     }
 }
 
 impl<const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, D, As, Held, F, Stage, Stashed>
-    Stages<T, X, C, S, Time, Packet, S, Time, Packet, D, Held> for Eights<F, Beside, As>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, D, Held> for Function<F, ((),), TagMode<As>>
 where
     D: VeScalar,
     As: VeScalar,
@@ -255,21 +318,20 @@ where
 {
     type As = As;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Packet>,
         held: Held,
     ) -> VectorFinalTensor<'l, T, D, X, C, S, Time, Packet> {
-        let stream = stream.vector_intra_slice_tag(tagging(self.opening));
-        (self.f)(stream, held).vector_final()
+        (self.f)(stream.vector_intra_slice_tag(self.opening), held).vector_final()
     }
 }
 
 impl<const T: Tu, X: M, C: M, S: M, Time: M, Packet: M, Held, F, Stage, Stashed>
-    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, Held> for Untagged<F>
+    Stages<T, X, C, S, Time, Packet, S, Time, Packet, f32, Held> for Function<F, ((),), ()>
 where
     F: for<'l> Fn(
-        Fetched<'l, T, X, C, S, Time, Packet>,
+        VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         Held,
     ) -> Eight<'l, T, Stage, X, C, S, Time, Packet, f32, Stashed>,
     Stage: stage::Stage,
@@ -277,65 +339,11 @@ where
 {
     type As = f32;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         held: Held,
     ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
         (self.f)(stream, held).vector_final()
     }
-}
-
-/// How a slice's stream is tagged before its first stage.
-pub(crate) const fn tagging<D: VeScalar>(tags: Tags<D>) -> TagMode<D> {
-    match tags {
-        Some(comparisons) => TagMode::Comparison(comparisons),
-        None => TagMode::Zero,
-    }
-}
-
-/// The pass of `stages` over what `begun` reads, stored as `Kept` lays it: the one body of every
-/// primitive of the vector engine.
-pub(crate) fn run<
-    const T: Tu,
-    O,
-    Kept,
-    Out,
-    Elem,
-    In,
-    X,
-    C,
-    S,
-    Begun,
-    Source,
-    To,
-    Rows,
-    Lanes,
-    B,
-    Held,
-    K,
->(
-    begun: BeginTensor<'_, T, In, X, C, S, Begun, Source>,
-    (stages, held): (&B, Held),
-    sink: K,
-) -> K::Output
-where
-    O: Order<In>,
-    Kept: Lays<Out, Lanes>,
-    B: Stages<T, X, C, S, O::Time, O::Packet, To, Rows, Lanes, Out::Lane, Held>,
-    K: Sink<Out, X, C, To, Elem>,
-    In: MaterializableScalar + FetchCast<B::As>,
-    Out: CommitScalar,
-    X: M,
-    C: M,
-    S: M,
-    Begun: M,
-    Source: M,
-    To: M,
-    Rows: M,
-    Lanes: M,
-    Elem: M,
-{
-    let stream = stages.run(read::<T, O, _, _, _, _, _, _, _>(begun), held);
-    Kept::lay::<_, _, _, _, _, _, Elem, _>(stream, sink)
 }

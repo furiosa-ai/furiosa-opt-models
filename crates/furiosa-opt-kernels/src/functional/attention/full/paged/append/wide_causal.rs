@@ -1083,7 +1083,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
                     m![{ Symbol<TileGroup> }, Row % 8, Head],
                 >,
                 Interleave<m![{ Symbol<TileGroup> }, Row % 8, Head / 8]>,
-            >::on(|pair, (w_old, w_new)| pair.mul(w_old, ()).mul1((), w_new).zip_add()),
+            >::with(|pair, (w_old, w_new)| {
+                pair.mul(w_old, ()).mul1((), w_new).zip_add()
+            }),
             (
                 pv0_h1,
                 pv1.view(),

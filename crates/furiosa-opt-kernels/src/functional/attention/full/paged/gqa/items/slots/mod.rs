@@ -388,7 +388,7 @@ impl Records for bf16 {
                     >,
                 >,
             >::then(LaneMode::Interleaved, |x| x.scale(scale)),
-            (keys, &lanes, (raw, Leading::<m![T / 8]>::new(units))),
+            (keys, &lanes, (raw, Prefix::<m![T / 8]>::new(units))),
         );
     }
 
@@ -599,7 +599,7 @@ impl Records for f8e4m3 {
                     >,
                 >,
             >::then(LaneMode::Interleaved, |x| x.scale(scale)),
-            (keys, &lanes, (raw, Leading::<m![T / 8]>::new(units))),
+            (keys, &lanes, (raw, Prefix::<m![T / 8]>::new(units))),
         );
     }
 
@@ -651,7 +651,7 @@ impl Records for f8e4m3 {
                     m![Head % 8],
                 >,
             >::on(|x| x),
-            (vals, out.view_mut(), Prefix::<m![T / 8]>::new(units)),
+            (vals, (out.view_mut(), Prefix::<m![T / 8]>::new(units))),
         );
         out
     }

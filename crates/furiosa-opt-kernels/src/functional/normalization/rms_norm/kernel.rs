@@ -4,7 +4,7 @@ use crate::functional::On;
 use crate::functional::normalization::RmsNorm;
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::order::Packets;
-use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
+use crate::primitives::reduce::{Along, SliceReduce};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::Parameter;
 use crate::tensor::layout::Flat;
@@ -335,7 +335,7 @@ impl<
             Reduce::<
                 { ReduceOp::Sum },
                 RowSquares<X, C, S::Reduced, Rows>,
-                Along<Width, Order<Rows, Width, Part>, Rows, m![1 # 8], Everywhere>,
+                Along<Width, Order<Rows, Width, Part>, Rows, m![1 # 8], true>,
                 T,
             >::on(
                 |x| x.narrow().square(),

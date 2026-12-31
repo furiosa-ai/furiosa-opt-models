@@ -73,20 +73,18 @@ where
         );
         zip_with(
             device,
-            ZipWith::<Self::Output, Interleave<m![{ Row<S> }, Phase, C / 8]>>::words(
-                |copies, ()| {
-                    let turns = copies
-                        .mul_fixed(&periods, ())
-                        .shl1(12, ())
-                        .shr1(11, ())
-                        .add((), &offset)
-                        .from_fixed(INTEGER)
-                        .narrow()
-                        .mul(TAU, ());
-                    cos_first(turns).mul1(&weight, ()).zip_add().widen()
-                },
-            ),
-            (fixed.view(), fixed.view(), ()),
+            ZipWith::<Self::Output, Interleave<m![{ Row<S> }, Phase, C / 8]>>::words(|copies| {
+                let turns = copies
+                    .mul_fixed(&periods, ())
+                    .shl1(12, ())
+                    .shr1(11, ())
+                    .add((), &offset)
+                    .from_fixed(INTEGER)
+                    .narrow()
+                    .mul(TAU, ());
+                cos_first(turns).mul1(&weight, ()).zip_add().widen()
+            }),
+            (fixed.view(), fixed.view()),
         )
     }
 }

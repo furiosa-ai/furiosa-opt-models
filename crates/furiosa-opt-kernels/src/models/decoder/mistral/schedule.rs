@@ -26,7 +26,7 @@ use crate::modules::language::Embedding;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::{AllGather, Columns, Fill, Permute};
 use crate::primitives::order::{Lanes as _, Packets, Routed};
-use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::reduce::Along;
 use crate::primitives::tag::{self, Guard};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
@@ -1834,7 +1834,7 @@ mod resident {
                 Peak,
                 reduce::Slices<Packets<m![Groups, Queries % 128 / 4], m![Queries % 4, 1 # 2]>>,
             >::new()
-            .within(reduce::Span(KEY_LEVELS)),
+            .within(KEY_LEVELS),
             local.view(),
         )
     }
@@ -2201,8 +2201,8 @@ fn add_products<C: M, S: M, R1: M + 'static, R2: M + 'static, Channels: AxisName
         ZipWith::<
             DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
             Interleave<m![{ R1 }, { R2 }], m![Channels / 8]>,
-        >::eights(|pair, ()| pair.zip_add()),
-        (earlier.view(), product.view(), ()),
+        >::eights(|pair| pair.zip_add()),
+        (earlier.view(), product.view()),
     )
 }
 
@@ -2419,8 +2419,8 @@ fn add_fills(
         ZipWith::<
             DmTensor<bf16, _, _, _, m![Fills = 1 #{!} Fills, { RowElem<Wide> }, Hidden % 80]>,
             Interleave<m![{ RowElem<Wide> }, Hidden % 80 / 8]>,
-        >::eights(|pair, before| pair.narrow().zip_add().widen().plus(before)),
-        (fill_of(x, f), fill_of(y, f), &before, fill_mut(residual, f)),
+        >::eights(|pair| pair.narrow().zip_add().widen().plus(&before)),
+        (fill_of(x, f), fill_of(y, f), fill_mut(residual, f)),
     );
 }
 
@@ -2450,7 +2450,7 @@ fn rms_norm_encode<T: AxisName>(
                 Packets<m![{ RowElem<T> }, Hidden % 80 / 8], m![Hidden % 8]>,
                 RowElem<T>,
                 m![1 # 8],
-                Everywhere,
+                true,
             >,
         >::on(|x| x.narrow().square(), |sum| sum.pad()),
         res.view(),
@@ -2685,9 +2685,9 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
     let res2 = zip_with(
         device,
         ZipWith::<NormDmT<bf16, T>, Interleave<m![{ RowElem<T> }, Hidden % 80 / 8]>>::eights(
-            |pair, before| pair.narrow().zip_add().widen().plus(before),
+            |pair| pair.narrow().zip_add().widen().plus(&prev_vrf),
         ),
-        (s0.view(), s1.view(), &prev_vrf),
+        (s0.view(), s1.view()),
     );
 
     let (res2, next_coded) = if l + 1 < L {

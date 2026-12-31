@@ -50,10 +50,8 @@ pub mod zip_with;
 
 /// The order in which a pass reads its packets, and how it lays them where it ends.
 pub mod order {
-    pub use super::hardware::ve::{Dense, Packets, Turned};
-    pub(crate) use super::hardware::ve::{
-        Interleaved, Lanes, Looked, Narrowed, Own, ReadAs, Routed,
-    };
+    pub use super::hardware::ve::{Dense, Interleaved, Packets, Turned};
+    pub(crate) use super::hardware::ve::{Lanes, Looked, Narrowed, Own, ReadAs, Routed};
 }
 
 mod command {

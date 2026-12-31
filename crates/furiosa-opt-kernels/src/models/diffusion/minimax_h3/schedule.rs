@@ -13,7 +13,7 @@ use crate::modules::activation::Silu;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::{AllGather, Fill};
 use crate::primitives::hardware::ve::{Packets, Turned};
-use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
+use crate::primitives::reduce::{Along, SliceReduce};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
@@ -545,13 +545,13 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 let low = turned.view_mut().tile::<m![Head / 64], 1, HalfHeadMut>(0);
                 zip_with(
                     device,
-                    Turn::on(|pair, (cos, sin)| pair.mul(cos, ()).mul1((), sin).zip_sub()),
+                    Turn::with(|pair, (cos, sin)| pair.mul(cos, ()).mul1((), sin).zip_sub()),
                     (half(0), half(1), (cos, sin), low),
                 );
                 let high = turned.view_mut().tile::<m![Head / 64], 1, HalfHeadMut>(1);
                 zip_with(
                     device,
-                    Turn::on(|pair, (sin, cos)| pair.mul(sin, ()).mul1((), cos).zip_add()),
+                    Turn::with(|pair, (sin, cos)| pair.mul(sin, ()).mul1((), cos).zip_add()),
                     (half(0), half(1), (sin, cos), high),
                 );
                 turned
@@ -895,7 +895,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 );
                 let sum = zip_with(
                     device,
-                    ZipWith::<Rows, GateRuns>::on(|pair, gate: &ParamRegister| {
+                    ZipWith::<Rows, GateRuns>::with(|pair, gate: &ParamRegister| {
                         pair.mul(gate, ()).zip_add()
                     }),
                     (out.view(), base.view(), &gate),
@@ -1129,7 +1129,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                  -> Hidden {
                     let gate =
                         contramap::<PartsParamRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, gate);
-                    let sum = zip_with(device, ZipWith::<Parts, GateRuns>::on(|pair, gate: &PartsParamRegister| {
+                    let sum = zip_with(device, ZipWith::<Parts, GateRuns>::with(|pair, gate: &PartsParamRegister| {
                         pair.mul(gate, ()).zip_add()
                     }), (down.view(), base.view(), &gate));
                     contramap::<Hidden, { Transport::Tdma }, (), _>(device, (residual, tile, &sum))
@@ -1306,7 +1306,7 @@ fn mean_square(device: &mut Device, rows: &Rows) -> RowsMean {
                 Packets<m![Row, Width % 168 / 8], m![Width % 168 % 8]>,
                 m![Row],
                 Turned<m![Row / 2], m![Row % 2]>,
-                Everywhere,
+                true,
             >,
         >::on(
             |x| x.narrow().square(),

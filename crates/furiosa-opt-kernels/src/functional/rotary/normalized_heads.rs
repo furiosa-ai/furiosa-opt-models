@@ -117,7 +117,7 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>
             ZipWith::<
                 DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>>,
                 Unzip<Half, m![{ Local<N> }, OutputHalf], m![{ HalfWidth<Head> } / 16], 16>,
-            >::eights(|halves, ()| halves.narrow().zip_add().widen()),
+            >::eights(|halves| halves.narrow().zip_add().widen()),
             products.view(),
         );
         let output = output.relabel::<Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>();

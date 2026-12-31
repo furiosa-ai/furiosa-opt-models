@@ -174,7 +174,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
                 reduce::Slices<Packets<R, m![1 # 8]>>,
             >::new()
-            .within(reduce::Span(depth)),
+            .within(depth),
             local.view(),
         );
         let top = operand(context, &top);
@@ -210,7 +210,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
                 reduce::Slices<Packets<R, m![1 # 8]>>,
             >::new()
-            .within(reduce::Span(depth)),
+            .within(depth),
             local.view(),
         );
         let total = operand(context, &mass);

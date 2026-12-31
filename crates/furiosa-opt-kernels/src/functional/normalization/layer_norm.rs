@@ -3,7 +3,7 @@
 use super::{LayerNorm, Operand, Tile, TilePart, TileRows};
 use crate::functional::On;
 use crate::primitives::order::Packets;
-use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
+use crate::primitives::reduce::{Along, SliceReduce};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use furiosa_opt_std::prelude::*;
 
@@ -147,7 +147,7 @@ where
         let On((rows, (weight, bias, epsilon), normalized)) = self;
         const { S::NO_COPIES };
         type Statistic<X, C, S, Rows> = DmTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>;
-        type Total<W, Rows, Part> = Along<W, Eights<W, Rows, Part>, Rows, m![1 # 8], Everywhere>;
+        type Total<W, Rows, Part> = Along<W, Eights<W, Rows, Part>, Rows, m![1 # 8], true>;
         let total =
             reduce(
                 &mut *device,

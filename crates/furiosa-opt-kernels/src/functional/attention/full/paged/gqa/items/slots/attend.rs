@@ -515,7 +515,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Self::SlotsLocal<Chips, J>,
                 reduce::Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>>,
             >::after(|x| x.max(&before))
-            .within(reduce::Span(slices)),
+            .within(slices),
             (local.view(), new.peak.view_mut()),
         );
         let top = Self::slot_operand::<J, Chips>(context, &new.peak);
@@ -547,7 +547,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Self::SlotsLocal<Chips, J>,
                 reduce::Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>>,
             >::new()
-            .within(reduce::Span(slices)),
+            .within(slices),
             local.view(),
         );
         let weighted: Self::SlotsPartial<Chips, J> = contract(
@@ -590,7 +590,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
             ZipWith::<
                 Self::SlotsDm<Chips, f32, m![{ Self::SlotsRows<J> }, Lane]>,
                 Interleave<Self::SlotsRows<J>>,
-            >::on(|pair, factor| pair.mul(factor, ()).zip_add()),
+            >::with(|pair, factor| pair.mul(factor, ()).zip_add()),
             (carried, wave_mass, &factor, mass),
         );
         (weighted, factor)
@@ -620,7 +620,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Self::SlotsLocal<Chips, J>,
                 reduce::Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>>,
             >::new()
-            .within(reduce::Span(slices)),
+            .within(slices),
             (local.view(), new.peak.view_mut()),
         );
         let top = Self::slot_operand::<J, Chips>(context, &new.peak);
@@ -632,7 +632,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 Self::SlotsLocal<Chips, J>,
                 reduce::Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>>,
             >::new()
-            .within(reduce::Span(slices)),
+            .within(slices),
             (local.view(), new.mass.view_mut()),
         );
         (values, weights)
@@ -697,7 +697,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 ZipWith::<
                     Self::SlotsPartial<Chips, J>,
                     Interleave<m![{ Self::SlotsRows<J> }, Head / 8]>,
-                >::on(|pair, factor| pair.mul(factor, ()).zip_add()),
+                >::with(|pair, factor| pair.mul(factor, ()).zip_add()),
                 (old.sum.view(), weighted.view(), &factor, new.sum.view_mut()),
             );
         }
@@ -781,7 +781,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 ZipWith::<
                     Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
                     Interleave<m![{ Self::SlotsRows<J> }, Head / 8]>,
-                >::on(|pair, (factor, total)| {
+                >::with(|pair, (factor, total)| {
                     pair.mul(factor, ()).zip_add().div(total)
                 }),
                 (old.sum.view(), weighted.view(), (&factor, &total)),

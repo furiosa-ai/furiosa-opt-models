@@ -233,8 +233,8 @@ where
                 DmTensor<D, Chips, Cluster, Slice, Elements<Elem>>,
                 Interleave<m![{ Elements<Elem> } / 8]>,
                 UNIT,
-            >::eights(|pair, ()| pair.zip_add()),
-            (left, right, ()),
+            >::eights(|pair| pair.zip_add()),
+            (left, right),
         );
         // SAFETY: inverse of the local flattening above.
         unsafe { output.reshape() }
@@ -273,9 +273,9 @@ impl<C: AxisName, S: frames::Extent, X: M> Add
         zip_with(
             device,
             ZipWith::<Blocked<f32, C, S, X>, Interleave<m![{ frames::Row<S> }, C / 8]>>::eights(
-                |pair, ()| pair.narrow().zip_add().mul(scale).widen(),
+                |pair| pair.narrow().zip_add().mul(scale).widen(),
             ),
-            (x.view(), y.view(), ()),
+            (x.view(), y.view()),
         )
     }
 }

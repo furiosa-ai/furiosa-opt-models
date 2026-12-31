@@ -22,9 +22,9 @@ use super::{
 };
 use crate::functional::attention::ScaledDotProductAttention;
 use crate::primitives::contract::Nest;
-use crate::primitives::contramap::{Fill, direct};
+use crate::primitives::contramap::Fill;
 use crate::primitives::order::{Packets, Turned};
-use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::reduce::Along;
 use crate::primitives::{
     Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
 };
@@ -566,13 +566,19 @@ impl<Chips: M> Trip<Chips> {
     /// running product.
     #[inline(always)]
     fn load_score<const T: Tu>(device: &mut Device, key: Key<Chips>) -> Score<Chips> {
-        Score(direct::<
-            T,
-            KeyRegister<Chips>,
-            Packets<m![Span % 8, Span % 64 / 16, Head / 16, Span % 16 / 8], m![Head % 16]>,
-            _,
-            _,
-        >(device, key.view()))
+        type Order = Packets<m![Span % 8, Span % 64 / 16, Head / 16, Span % 16 / 8], m![Head % 16]>;
+        // No transport can be named by a parameter.
+        Score(if const { matches!(T, Tu::Main) } {
+            contramap::<KeyRegister<Chips>, { Transport::Direct(Tu::Main) }, Order, _>(
+                device,
+                key.view(),
+            )
+        } else {
+            contramap::<KeyRegister<Chips>, { Transport::Direct(Tu::Sub) }, Order, _>(
+                device,
+                key.view(),
+            )
+        })
     }
 }
 
@@ -661,7 +667,7 @@ impl<Chips: M> Trip<Chips> {
                     >,
                     m![Rows % 512],
                     Turned<m![Rows % 512 / 2], m![Rows % 2]>,
-                    Everywhere,
+                    true,
                 >,
                 { Tu::Sub },
             >::on(|x| x.narrow().mul(scale), |m| m.pad().max(&held)),

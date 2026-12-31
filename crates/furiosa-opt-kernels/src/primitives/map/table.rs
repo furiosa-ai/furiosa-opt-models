@@ -5,11 +5,9 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::stage::Tag;
 use furiosa_opt_std::prelude::*;
 
-use super::{Converted, Map};
+use super::Map;
 use crate::primitives::Command;
-use crate::primitives::hardware::ve::{
-    Alone, Call, Eight, Eights, Looked, Order, Packets, Sink, Stages,
-};
+use crate::primitives::hardware::ve::{Eight, Function, Looked, Order, Packets, Sink};
 
 impl<Dst, Code, Time: M, Packet: M, Kept, FetchTime, Fetch>
     Map<Dst, Looked<Code, Packets<Time, Packet, Kept, FetchTime, Fetch>>>
@@ -21,7 +19,7 @@ impl<Dst, Code, Time: M, Packet: M, Kept, FetchTime, Fetch>
         Dst,
         Looked<Code, Packets<Time, Packet, Kept, FetchTime, Fetch>>,
         { Tu::Main },
-        Eights<F, Alone, f32>,
+        Function<F, (), TagMode<f32>>,
     >
     where
         F: for<'l> Fn(
@@ -31,22 +29,25 @@ impl<Dst, Code, Time: M, Packet: M, Kept, FetchTime, Fetch>
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        Map(Eights::new(None, f), PhantomData)
+        Map(Function::new(TagMode::Zero, f), PhantomData)
     }
 
     /// The codes' values as the table holds them.
     pub(crate) const fn codes() -> Map<
         Dst,
-        Converted<Looked<Code, Packets<Time, Packet, Kept, FetchTime, Fetch>>>,
+        Looked<Code, Packets<Time, Packet, Kept, FetchTime, Fetch>>,
         { Tu::Main },
+        PhantomData<Code>,
     > {
-        Map((), PhantomData)
+        Map(PhantomData, PhantomData)
     }
 }
 
-impl<'a, In, Code, X, C, S, Source, Elem, O> Command<DmTensorView<'a, In, X, C, S, Source>>
-    for Map<DmTensor<Code, X, C, S, Elem>, Converted<Looked<Code, O>>>
+impl<'a, K, R, In, Code, X, C, S, Source, Elem, O>
+    Command<(DmTensorView<'a, In, X, C, S, Source>, K)>
+    for Map<DmTensor<Code, X, C, S, Elem>, Looked<Code, O>, { Tu::Main }, PhantomData<Code>>
 where
+    K: Sink<Code, X, C, S, Elem, Output = R>,
     In: MaterializableScalar + TableLookupCast<Code>,
     Code: MaterializableScalar,
     X: M,
@@ -56,55 +57,19 @@ where
     Elem: M,
     O: Order<In, Kept: M>,
 {
-    type Output = DmTensor<Code, X, C, S, Elem>;
+    type Output = R;
 
     fn execute(
         self,
         device: &mut Device,
-        input: DmTensorView<'a, In, X, C, S, Source>,
-    ) -> Self::Output {
-        device
+        (source, sink): (DmTensorView<'a, In, X, C, S, Source>, K),
+    ) -> R {
+        let codes = device
             .main
-            .begin(input)
+            .begin(source)
             .fetch::<O::FetchTime, O::Fetch>()
             .fetch_table_lookup::<Code>()
-            .collect::<O::Time, O::Packet>()
-            .commit_trim::<O::Kept>()
-            .commit()
-    }
-}
-
-impl<'a, Args, K, R, In, Code, Out, X, C, S, Source, Elem, O, F> Command<Args>
-    for Map<DmTensor<Out, X, C, S, Elem>, Looked<Code, O>, { Tu::Main }, F>
-where
-    Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Sink<Out, X, C, S, Elem, Output = R>,
-    In: MaterializableScalar + TableLookupCast<Code>,
-    Code: MaterializableScalar + FetchCast<F::As>,
-    Out: CommitScalar,
-    X: M,
-    C: M,
-    S: M,
-    Source: M,
-    Elem: M,
-    O: Order<In, Kept: M>,
-    F: Stages<{ Tu::Main }, X, C, S, O::Time, O::Packet, S, O::Time, O::Packet, Out::Lane, ()>,
-{
-    type Output = R;
-
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let (input, sink) = args.split();
-        let stream = device
-            .main
-            .begin(input)
-            .fetch::<O::FetchTime, O::Fetch>()
-            .fetch_table_lookup::<Code>()
-            .fetch_cast::<F::As>()
-            .collect::<O::Time, O::Packet>()
-            .vector_init();
-        self.0
-            .run(stream, ())
-            .trim_as::<Out, O::Kept>()
-            .commit_to(sink)
+            .collect::<O::Time, O::Packet>();
+        sink.commit(codes.commit_trim::<O::Kept>())
     }
 }

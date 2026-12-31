@@ -309,8 +309,8 @@ pub(crate) trait Partition: Sized {
                 crate::primitives::zip_with::Interleave<
                     m![{ Count }, { Self::Groups }, { Self::Head } / 8],
                 >,
-            >::on(|pair, ()| pair.zip_add()),
-            (a.view(), b.view(), (), partial),
+            >::on(|pair| pair.zip_add()),
+            (a.view(), b.view(), partial),
         );
     }
 

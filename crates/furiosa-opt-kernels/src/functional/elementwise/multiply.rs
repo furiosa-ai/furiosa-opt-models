@@ -104,9 +104,9 @@ impl<W: AxisName, R: AxisName, Chips: M + 'static> Mul
         let value = zip_with(
         device,
         ZipWith::<Spread<W, R, Chips>, Interleave<m![R], m![W % ({ Symbol<Chunk<W>> }) / 8]>>::on(
-            |pair, ()| pair.zip_mul(),
+            |pair| pair.zip_mul(),
         ),
-        (left.value().view(), right.value().view(), ()),
+        (left.value().view(), right.value().view()),
     );
         left.with(value)
     }

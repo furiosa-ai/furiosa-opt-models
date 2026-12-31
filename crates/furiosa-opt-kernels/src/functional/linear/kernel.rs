@@ -790,8 +790,17 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         D: MaterializableScalar + ContractionCast<Output = f32> + ContractionWeight<D> + Cast<f32>,
         T: CommitScalar<Lane = f32> + FetchCast<f32>,
         F: for<'l> Fn(
-            ve::Fetched<'l, { Tu::Main }, X, C, S, m![{ Rows }, { Time }], m![{ Lane } # 8]>,
-        ) -> ve::Past8<
+            VectorInitTensor<
+                'l,
+                { Tu::Main },
+                f32,
+                X,
+                C,
+                S,
+                m![{ Rows }, { Time }],
+                m![{ Lane } # 8],
+            >,
+        ) -> ve::Eight<
             'l,
             { Tu::Main },
             Stage,
@@ -802,6 +811,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
             m![{ Lane } # 8],
             f32,
             Stashed,
+            stage::Standalone,
             ORDER,
         >,
         K: Sink<T, X, C, To, Elem>,

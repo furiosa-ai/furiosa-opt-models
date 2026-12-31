@@ -5,7 +5,6 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub(crate) use collective::AllGather;
-pub(crate) use direct::direct;
 pub(crate) use exchange::{ClusterSwap, Permute};
 pub use fill::Fill;
 pub use transpose::{Columns, Transposed};
@@ -118,6 +117,44 @@ where
             scales,
             extra: (),
         }
+    }
+}
+
+/// A source alone makes a tensor of its own.
+impl<'a, D, Dst: Scalar, X: M, C: M, S: M, Source: M, To: M, E: M, Order, const BY: Transport>
+    Command<DmTensorView<'a, D, X, C, S, Source>>
+    for Contramap<DmTensor<Dst, X, C, To, E>, BY, Order>
+where
+    Self: Command<(DmTensorView<'a, D, X, C, S, Source>, ())>,
+    D: Scalar,
+{
+    type Output = <Self as Command<(DmTensorView<'a, D, X, C, S, Source>, ())>>::Output;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        source: DmTensorView<'a, D, X, C, S, Source>,
+    ) -> Self::Output {
+        self.execute(device, (source, ()))
+    }
+}
+
+impl<'a, D, Dst: Scalar, X: M, C: M, S: M, Source: M, To: M, E: M, Order, const BY: Transport>
+    Command<(DmTensorView<'a, D, X, C, S, Source>, SwitchConfig)>
+    for Contramap<DmTensor<Dst, X, C, To, E>, BY, Order>
+where
+    Self: Command<(DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, ())>,
+    D: Scalar,
+{
+    type Output =
+        <Self as Command<(DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, ())>>::Output;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, route): (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig),
+    ) -> Self::Output {
+        self.execute(device, (source, route, ()))
     }
 }
 

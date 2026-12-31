@@ -5,8 +5,9 @@ use crate::functional::On;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::elementwise::cast;
 use crate::functional::elementwise::cast::CastTo;
+use crate::primitives::order::Interleaved;
 use crate::primitives::order::Packets;
-use crate::primitives::zip_with::{Between, Interleave, Unzip};
+use crate::primitives::zip_with::{Interleave, Unzip};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::layout;
@@ -579,7 +580,7 @@ where
                     m![1, 1, OutputHalf, {Symbol<Row<Rotated>>}],
                 >,
                 Unzip<Half, m![OutputHalf], m![{Symbol<Row<Rotated>>} / 16], 16>,
-            >::eights(|halves, ()| halves.narrow().zip_add().widen()),
+            >::eights(|halves| halves.narrow().zip_add().widen()),
             (products.view(), output.view_mut()),
         );
         // SAFETY: the two output halves are the prefix in order.
@@ -744,10 +745,10 @@ impl<
                         m![{ Symbol<Row<Head>> } % ({ Part }) / 8],
                         8,
                         Half,
-                        crate::primitives::zip_with::Switched,
+                        (),
                     >,
-                >::eights(|pair, (low, high)| {
-                    pair.narrow().mul(low, ()).mul1((), high).zip_add().widen()
+                >::with(|pair, (low, high)| {
+                    pair.mul(low, ()).mul1((), high).zip_add()
                 }),
                 (
                     in_tile,
@@ -911,10 +912,10 @@ where
                         m![{ Symbol<Row<Head>> } / 16],
                         16,
                         Half,
-                        Between<OutputHalf>,
+                        Interleaved<OutputHalf>,
                     >,
                     UNIT,
-                >::eights(|halves, ()| {
+                >::eights(|halves| {
                     halves
                         .narrow()
                         .mul(&low, ())
@@ -925,7 +926,6 @@ where
                 (
                     in_tile.clone(),
                     in_tile,
-                    (),
                     output
                         .view_mut()
                         .tile::<Tiles<RowElem, Head>, 1, Place<RowElem, Head>>(sub),
@@ -1150,9 +1150,9 @@ impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
                     m![{ Symbol<Row<Head>> } / 16],
                     16,
                     Half,
-                    Between<OutputHalf>,
+                    Interleaved<OutputHalf>,
                 >,
-            >::eights(|halves, ()| {
+            >::eights(|halves| {
                 halves
                     .narrow()
                     .mul(low, ())
@@ -1160,7 +1160,7 @@ impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
                     .zip_add()
                     .widen()
             }),
-            (halves.clone(), halves, (), rotated),
+            (halves.clone(), halves, rotated),
         );
     }
 }

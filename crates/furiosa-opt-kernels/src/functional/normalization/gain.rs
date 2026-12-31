@@ -2,7 +2,7 @@
 
 use super::{Chunk, Cluster, FeatureSlices, RmsNorm, Spread};
 use crate::primitives::order::Packets;
-use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::layout::Tile;
 use crate::tensor::memory::Transfer;
@@ -181,7 +181,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M> Input<'_, Width, Rows, Chips> {
             Reduce::<
                 { ReduceOp::Sum },
                 DmTensor<f32, Chips, Cluster, Reduced, m![Rows, 1 # 8]>,
-                Along<Width, RowEights<Width, Rows>, m![Rows], m![1 # 8], Everywhere>,
+                Along<Width, RowEights<Width, Rows>, m![Rows], m![1 # 8], true>,
             >::on(
                 |x| x.narrow().square(),
                 |sum| sum.div(const { Width::SIZE as f32 }).pad(),

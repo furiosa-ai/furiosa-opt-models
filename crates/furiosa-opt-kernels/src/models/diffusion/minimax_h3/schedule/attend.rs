@@ -17,14 +17,25 @@ use super::super::block::mapping::*;
 use super::{SCALE, at, at_mut};
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::{Columns, Fill};
-use crate::primitives::hardware::ve::{Packets, Routed};
-use crate::primitives::reduce::Across;
+use crate::primitives::hardware::ve::{Packets, Routed, Turned};
+use crate::primitives::reduce::{Along, Slices};
 use crate::primitives::{
     Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
 };
 
 const NEG_LARGE: f32 = -1.0e30;
 
+/// The largest score of each query row, whose keys lie over several slices. A packet goes to the next
+/// owner of the rows each, so none waits for the float stage of another.
+type RowPeaks = Slices<
+    Packets<m![QueryRow, KeyBlock / 8, QueryShare], m![KeyBlock % 8]>,
+    Along<
+        KeyBlock,
+        Packets<m![QueryRow, KeyBlock / 8], m![KeyBlock % 8]>,
+        m![QueryRow],
+        Turned<m![QueryRow / 2], m![QueryRow % 2]>,
+    >,
+>;
 type Stream = m![QueryRow / 2, KeyBlock / 16, QueryShare, Head / 16];
 type Added = m![QueryRow / 2, KeyBlock / 16, QueryShare, KeyBlock % 16 / 8];
 /// A score of every row of a query tile, held by rows, and every key of a span, in registers.
@@ -232,8 +243,8 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             let sums = match sums {
                 Some(sums) => zip_with(
                     device,
-                    ZipWith::<Sums, SumRuns>::on(|pair, ()| pair.zip_add()),
-                    (sums.view(), span.view(), ()),
+                    ZipWith::<Sums, SumRuns>::on(|pair| pair.zip_add()),
+                    (sums.view(), span.view()),
                 ),
                 None => span,
             };
@@ -357,15 +368,15 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             let values = Self::turn(device, next);
             let sums = zip_with(
                 device,
-                ZipWith::<Sums, SumRuns>::on(|pair, factor: &PeakRegister| {
+                ZipWith::<Sums, SumRuns>::with(|pair, factor: &PeakRegister| {
                     pair.mul(factor, ()).zip_add()
                 }),
                 (scored.sums.view(), product.view(), &factor),
             );
             let peak = reduce(
                 device,
-                Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::before(
-                    |score| score.mul(SCALE),
+                Reduce::<{ ReduceOp::Max }, Peaks, RowPeaks>::on(
+                    |score| score.narrow().mul(SCALE),
                     |peak| peak.pad().max(&previous),
                 ),
                 scores.view(),
@@ -405,8 +416,8 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             let sums = contramap::<Sums, { Transport::Direct(Tu::Sub) }, (), _>(device, Fill::<0>);
             let peak = reduce(
                 device,
-                Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::before(
-                    |score| score.mul(SCALE),
+                Reduce::<{ ReduceOp::Max }, Peaks, RowPeaks>::on(
+                    |score| score.narrow().mul(SCALE),
                     |peak| peak.pad().max(&previous),
                 ),
                 scores.view(),

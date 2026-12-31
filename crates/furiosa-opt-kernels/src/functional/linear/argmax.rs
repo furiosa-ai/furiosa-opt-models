@@ -6,7 +6,7 @@ use crate::functional::linear::stream::{self, Block, Column, Columns, Logits, Pa
 use crate::primitives::contramap::ClusterSwap;
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::order::Packets;
-use crate::primitives::reduce::{Along, Down, Everywhere};
+use crate::primitives::reduce::{Along, Down};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::Chip;
 use crate::tensor::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
@@ -278,7 +278,7 @@ impl<V: AxisName, Chip: M> Argmax
         let (logits, indices) = self;
         let logits = contramap::<Rows<bf16, V, Chip>, { Transport::Tdma }, (), _>(device, logits);
         type Order<V> = Packets<Time<V>, m![V % 8]>;
-        type Whole<V> = Along<V, Order<V>, m![1], m![1 # 8], Everywhere>;
+        type Whole<V> = Along<V, Order<V>, m![1], m![1 # 8], true>;
         let maximum = reduce(
             &mut *device,
             Reduce::<{ ReduceOp::Max }, Reduced<f32, Chip>, Whole<V>>::on(

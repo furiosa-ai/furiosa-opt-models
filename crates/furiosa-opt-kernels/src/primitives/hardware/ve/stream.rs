@@ -25,41 +25,8 @@ pub(crate) type Stream<
     const WAY: Way = { Way4 },
 > = VectorTensor<'l, T, Stage, D, X, C, S, Time, Packet, Stashed, ORDER, Context, WAY>;
 
-/// Eight lanes of FP32 before every stage of the engine: a stage function tags them itself.
-pub(crate) type Fetched<'l, const T: Tu, X, C, S, Time, Packet> =
-    VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>;
-
-/// [`Stream`] eight lanes wide.
+/// [`Stream`] eight lanes wide, in an order of the reductions that `ORDER` says.
 pub(crate) type Eight<
-    'l,
-    const T: Tu,
-    Stage,
-    Chip,
-    Cluster,
-    Slice,
-    Time,
-    Packet,
-    D = f32,
-    Stashed = Fresh,
-    Context = Standalone,
-> = Stream<
-    'l,
-    T,
-    Stage,
-    Chip,
-    Cluster,
-    Slice,
-    Time,
-    Packet,
-    D,
-    Stashed,
-    Context,
-    { IntraFirst },
-    { Way8 },
->;
-
-/// [`Eight`] in an order of the reductions that `ORDER` says.
-pub(crate) type Past8<
     'l,
     const T: Tu,
     Stage,
@@ -68,10 +35,11 @@ pub(crate) type Past8<
     S,
     Time,
     Packet,
-    D,
-    Stashed,
-    const ORDER: VeOrder,
-> = Stream<'l, T, Stage, X, C, S, Time, Packet, D, Stashed, Standalone, ORDER, { Way8 }>;
+    D = f32,
+    Stashed = Fresh,
+    Context = Standalone,
+    const ORDER: VeOrder = { IntraFirst },
+> = Stream<'l, T, Stage, X, C, S, Time, Packet, D, Stashed, Context, ORDER, { Way8 }>;
 
 /// A stream four lanes wide.
 pub(crate) type Four<

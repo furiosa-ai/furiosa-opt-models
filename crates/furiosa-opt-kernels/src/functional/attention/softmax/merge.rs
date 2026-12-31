@@ -12,7 +12,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 use crate::primitives::order::Packets;
-use crate::primitives::reduce::{Along, Down, Everywhere};
+use crate::primitives::reduce::{Along, Down};
 use crate::primitives::{Map, Reduce, ZipWith, map, reduce, zip_with};
 
 /// The tag of a stream whose first comparison failed.
@@ -24,7 +24,7 @@ const SECOND: TagGuard =
 
 /// The summands `S` of each row, folded in a slice's time and then over its group's slices.
 type Summands<S, SliceTime, R> =
-    Along<S, Packets<m![{ R }, { SliceTime }], m![1 # 8]>, R, m![1 # 8], Everywhere>;
+    Along<S, Packets<m![{ R }, { SliceTime }], m![1 # 8]>, R, m![1 # 8], true>;
 
 /// Each row `R` of partials merged over its summands `S`, their statistics agreed over a group's
 /// `Agreed` slices.
@@ -104,7 +104,7 @@ impl<S: AxisName, SliceTime: M, R: M, Head: M, Agreed: M> LogSumExp<S, SliceTime
                     Packets<m![{ R }, { Head } / 8, { SliceTime }], m![{ Head } % 8]>,
                     m![{ R }, { Head } / 8],
                     m![{ Head } % 8],
-                    Everywhere,
+                    true,
                 >,
             >::on(|x| x.narrow(), |sum| sum.widen()),
             weighted.view(),

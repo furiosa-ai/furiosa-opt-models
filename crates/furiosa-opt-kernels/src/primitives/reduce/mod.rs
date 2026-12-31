@@ -7,18 +7,13 @@ use furiosa_opt_std::prelude::*;
 use super::Command;
 use crate::tensor::layout::SizeOf;
 use crate::tensor::layout::has_copies;
-pub(crate) use intra::Everywhere;
 pub use intra::{Along, Down};
-pub use slices::{Across, Slices};
+pub use slices::Slices;
 
 mod around;
+mod both;
 mod intra;
 mod slices;
-
-/// A number known at run time: every aligned run of `2^n` slices combines, and all of its slices
-/// hold the result.
-#[derive(Clone, Copy, Debug)]
-pub struct Span(pub usize);
 
 /// A pass of `UNIT` that combines an axis under `BY` and ends in `Dst`, and the functions that it
 /// computes before and after.
@@ -27,24 +22,39 @@ pub struct Span(pub usize);
 ///
 /// - [`Along`]: an axis of a slice, the lanes of a packet too;
 /// - [`Down`]: an axis of a slice, in every lane by itself;
-/// - [`Across`]: an axis whose rows go to a slice each;
-/// - [`Slices`]: the slices that `Dst` does not tell apart.
+/// - [`Slices`]: the slices that `Dst` does not tell apart, and then an axis, if an [`Along`] follows.
+///
+/// `F` is what opens the stream, then the functions before and after: `(opening, f, g)` within a
+/// slice. Over slices it is `(f, g, span)`, where `()` maps nothing, or spans every slice.
 pub struct Reduce<const BY: ReduceOp, Dst, Over, const UNIT: Tu = { Tu::Main }, F = ()>(
     F,
     PhantomData<fn() -> (Dst, Over)>,
 );
 
-impl<const BY: ReduceOp, Dst, Over, const UNIT: Tu, F: Clone> Clone
-    for Reduce<BY, Dst, Over, UNIT, F>
+/// A source alone makes a tensor of its own.
+impl<'a, const BY: ReduceOp, const T: Tu, In, Out, X, C, S, To, Source, Elem, Over, F>
+    Command<DmTensorView<'a, In, X, C, S, Source>>
+    for Reduce<BY, DmTensor<Out, X, C, To, Elem>, Over, T, F>
+where
+    Self: Command<(DmTensorView<'a, In, X, C, S, Source>, ())>,
+    In: Scalar,
+    Out: Scalar,
+    X: M,
+    C: M,
+    S: M,
+    To: M,
+    Source: M,
+    Elem: M,
 {
-    fn clone(&self) -> Self {
-        Self(self.0.clone(), PhantomData)
-    }
-}
+    type Output = <Self as Command<(DmTensorView<'a, In, X, C, S, Source>, ())>>::Output;
 
-impl<const BY: ReduceOp, Dst, Over, const UNIT: Tu, F: Copy> Copy
-    for Reduce<BY, Dst, Over, UNIT, F>
-{
+    fn execute(
+        self,
+        device: &mut Device,
+        source: DmTensorView<'a, In, X, C, S, Source>,
+    ) -> Self::Output {
+        self.execute(device, (source, ()))
+    }
 }
 
 /// The slices a reduction over `Width` in `Part` chunks reduces across.
@@ -55,19 +65,17 @@ pub(crate) trait SliceReduce<Width: AxisName, Part: Count>: M {
     const NO_COPIES: ();
 }
 
-type Copies<S> = Resize<Broadcast<256>, Symbol<SizeOf<S>>>;
-
 impl<Width: AxisName, Part: Count + 'static> SliceReduce<Width, Part>
     for Stride<Symbol<Width>, Part>
 {
-    type Reduced = Copies<Self>;
+    type Reduced = Resize<Broadcast<256>, Symbol<SizeOf<Self>>>;
     const NO_COPIES: () = ();
 }
 
 impl<Width: AxisName, Part: Count + 'static, Padded: Count + 'static> SliceReduce<Width, Part>
     for Padding<Stride<Symbol<Width>, Part>, Padded>
 {
-    type Reduced = Copies<Self>;
+    type Reduced = Resize<Broadcast<256>, Symbol<SizeOf<Self>>>;
     const NO_COPIES: () = ();
 }
 

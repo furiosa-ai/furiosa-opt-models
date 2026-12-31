@@ -691,7 +691,7 @@ fn turn<Count: AxisName, Head: AxisName, Rotated: AxisName>(
         ZipWith::<
             DmTensor<bf16, Chip, Clusters, Slices<Count>, First<Head, Rotated>>,
             Unzip<Half, m![Turned], m![{ Angle<Rotated> } / 16], 16>,
-        >::eights(|halves, ()| halves.narrow().zip_add().widen()),
+        >::eights(|halves| halves.narrow().zip_add().widen()),
         (
             products.view(),
             turned.tile::<Part<Head, Rotated>, 1, First<Head, Rotated>>(0),
@@ -779,11 +779,10 @@ fn multiply(device: &mut Device, live: Live<(), Batch>, left: &Factor, right: &F
             ZipWith::<
                 DmTensor<bf16, Chip, FactorCluster, FactorSlices, Place>,
                 Interleave<m![Batch % 8, { Outputs } / 16], m![{ Outputs } % 16 / 8]>,
-            >::on(|pair, ()| pair.zip_mul()),
+            >::on(|pair| pair.zip_mul()),
             (
                 left.view().tile::<m![Batch / 8], 1, Eights>(at),
                 right.view().tile::<m![Batch / 8], 1, Eights>(at),
-                (),
                 product.view_mut().tile::<m![Batch / 8], 1, Place>(at),
             ),
         );
@@ -797,9 +796,9 @@ fn add(device: &mut Device, rows: &Spread<Hidden>, branch: &Spread<Hidden>) -> S
     zip_with(
         device,
         ZipWith::<Spread<Hidden>, Interleave<m![Batch], m![Hidden % ({ Chunk<Hidden> }) / 8]>>::on(
-            |pair, ()| pair.zip_add(),
+            |pair| pair.zip_add(),
         ),
-        (rows.view(), branch.view(), ()),
+        (rows.view(), branch.view()),
     )
 }
 

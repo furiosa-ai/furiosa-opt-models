@@ -334,11 +334,10 @@ impl<I: AxisName, O: AxisName, R: AxisName> Swiglu
                     ZipWith::<
                         DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, Place<I, O, R>>,
                         Interleave<m![R % 8], m![{ Carried<I, O> } / 8]>,
-                    >::on(|pair, ()| pair.zip_mul()),
+                    >::on(|pair| pair.zip_mul()),
                     (
                         gated.view(),
                         raised.view(),
-                        (),
                         Slab::<I, O>::place(&mut output, (tile, slab)),
                     ),
                 );

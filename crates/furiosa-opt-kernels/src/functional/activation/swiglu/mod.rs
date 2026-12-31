@@ -213,8 +213,8 @@ where
                 Values<D, Chips, Cluster, Slice, Elem>,
                 Interleave<Runs<Elem>, m![{ Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8]>,
                 UNIT,
-            >::on(|pair, ()| pair.zip_mul()),
-            (activated.view(), up, ()),
+            >::on(|pair| pair.zip_mul()),
+            (activated.view(), up),
         );
         // SAFETY: inverse of the local flattening above.
         unsafe { product.reshape() }

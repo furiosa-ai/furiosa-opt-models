@@ -3,7 +3,7 @@
 use super::super::{Lines, Operand, Tile, TilePart, TileParts, TileRows};
 use crate::functional::normalization::RmsNorm;
 use crate::primitives::order::Packets;
-use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -82,7 +82,7 @@ where
                     Reduce::<
                         { ReduceOp::Sum },
                         Mean<R, Width, Chips>,
-                        Along<Width, Eights<Width>, m![1], m![1 # 8], Everywhere>,
+                        Along<Width, Eights<Width>, m![1], m![1 # 8], true>,
                     >::on(
                         |x| x.narrow().square(),
                         |sum| {

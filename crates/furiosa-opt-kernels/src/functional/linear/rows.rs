@@ -612,16 +612,17 @@ impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
         kept: &mut Result<D, I, O, R, Chips, E>,
     ) where
         F: for<'l> Fn(
-            ve::Fetched<
+            VectorInitTensor<
                 'l,
                 { Tu::Main },
+                f32,
                 Chips,
                 Cluster<R>,
                 Slices<I, O, R>,
                 Folded<I, O, R>,
                 m![{ B<R> } % 8],
             >,
-        ) -> ve::Past8<
+        ) -> ve::Eight<
             'l,
             { Tu::Main },
             Stage,
@@ -632,6 +633,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
             m![{ B<R> } % 8],
             f32,
             Stashed,
+            stage::Standalone,
             ORDER,
         >,
     {

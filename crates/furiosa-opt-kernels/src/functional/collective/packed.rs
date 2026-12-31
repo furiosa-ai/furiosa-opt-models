@@ -86,9 +86,9 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Add
             let added: Packed<bf16, W, N> = zip_with(
                 device,
                 ZipWith::<Packed<bf16, W, N>, Interleave<m![Tile % 4], m![W % 128 / 8]>>::eights(
-                    |pair, ()| pair.zip_add(),
+                    |pair| pair.zip_add(),
                 ),
-                (residual.view(), rounded.view(), ()),
+                (residual.view(), rounded.view()),
             );
             let target = output
                 .view_mut()

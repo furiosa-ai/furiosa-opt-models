@@ -59,20 +59,6 @@ pub fn imm<D: VeScalar, Mapping: M, Value: RegPayload<D, Mapping>>(
     Branched::imm(guard.0, value)
 }
 
-/// The values of `register`, for the tags of `guard`.
-#[inline(always)]
-pub fn reg<
-    D: VeScalar,
-    Mapping: M,
-    Value: RegPayload<D, Mapping>,
-    A: PortArg<D, Mapping, Value>,
->(
-    guard: Guard,
-    register: A,
-) -> VeOperandBuilder<D, Mapping, Value, A::Mark, AtRf> {
-    Branched::rf(guard.0, register)
-}
-
 /// Two constants, each for the tags of its own guard.
 #[inline(always)]
 pub fn two_imm<D: VeScalar, Mapping: M, First, Second>(
@@ -89,17 +75,4 @@ where
         >,
 {
     Branched::imm(first.0, a).imm(second.0, b)
-}
-
-/// A constant and the values of a register, each for the tags of its own guard.
-#[inline(always)]
-pub fn imm_reg<D: VeScalar, Mapping: M, Value, A>(
-    (constant, value): (Guard, Value),
-    (held, register): (Guard, A),
-) -> VeOperandBuilder<D, Mapping, Value::Canonical, A::Mark, AtRf>
-where
-    Value: RegPayload<D, Mapping>,
-    A: PortArg<D, Mapping, Value::Canonical>,
-{
-    Branched::imm(constant.0, value).rf(held.0, register)
 }

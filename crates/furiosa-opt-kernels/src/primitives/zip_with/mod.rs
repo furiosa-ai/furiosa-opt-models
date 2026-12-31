@@ -1,5 +1,5 @@
 //! [`zip_with`]: a stream beside operands in registers, here, or two streams of data memory, in
-//! `streams`.
+//! `pair` and `halves`.
 
 use core::marker::PhantomData;
 
@@ -7,17 +7,12 @@ use furiosa_opt_std::prelude::stage::{Narrow, Tag};
 use furiosa_opt_std::prelude::*;
 
 use super::Command;
-use super::hardware::ve::{
-    Beside, Call, Eight, Eights, Fetched, Fours, Lays, Order, Own, Packets, Plain, Quarter, Rounds,
-    Stages, Twice, Untagged, run,
-};
-use crate::primitives::hardware::ve::Sink;
-pub use streams::{Between, Interleave, Term, Unzip};
+use super::hardware::ve::{Eight, Function, Lays, Order, Own, Packets, Quarter, Sink, Stages};
+pub use interleave::{Interleave, Term, Unzip};
 
-mod streams;
-
-/// What a slice receives from the switch.
-pub(crate) struct Switched;
+mod halves;
+mod interleave;
+mod pair;
 
 /// A pass of `UNIT` that ends in `Dst`, and the function that it computes of the values of two
 /// tensors.
@@ -31,7 +26,7 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
 {
     pub const fn on<Held, F, Stage, Stashed>(
         f: F,
-    ) -> ZipWith<DmTensor<Out, X, C, S, Elem>, Own<Elem>, T, Fours<F, Beside>>
+    ) -> ZipWith<DmTensor<Out, X, C, S, Elem>, Own<Elem>, T, Function<F, ((),), PhantomData<Narrow>>>
     where
         F: for<'l> Fn(
             Quarter<'l, T, Narrow, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
@@ -50,16 +45,21 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        ZipWith(Fours::new(PhantomData, f), PhantomData)
+        ZipWith(Function::new(PhantomData, f), PhantomData)
     }
 
     /// As [`on`](Self::on), over packets of eight, which the stage function tags first.
     pub const fn eights<Held, F, Stage, Stashed>(
         f: F,
-    ) -> ZipWith<DmTensor<Out, X, C, S, Elem>, Plain<Elem>, T, Untagged<F>>
+    ) -> ZipWith<
+        DmTensor<Out, X, C, S, Elem>,
+        Packets<m![{ Elem } / 8], m![{ Elem } % 8]>,
+        T,
+        Function<F, ((),), ()>,
+    >
     where
         F: for<'l> Fn(
-            Fetched<'l, T, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
+            VectorInitTensor<'l, T, f32, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8]>,
             Held,
         ) -> Eight<
             'l,
@@ -76,13 +76,18 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        ZipWith(Untagged::new((), f), PhantomData)
+        ZipWith(Function::new((), f), PhantomData)
     }
 
     /// `f` of an I32 stream, eight lanes wide.
     pub const fn words<Held, D: VeScalar, F, Stage, Stashed>(
         f: F,
-    ) -> ZipWith<DmTensor<Out, X, C, S, Elem>, Plain<Elem>, T, Eights<F, Beside, i32>>
+    ) -> ZipWith<
+        DmTensor<Out, X, C, S, Elem>,
+        Packets<m![{ Elem } / 8], m![{ Elem } % 8]>,
+        T,
+        Function<F, ((),), TagMode<i32>>,
+    >
     where
         F: for<'l> Fn(
             Eight<'l, T, Tag, X, C, S, m![{ Elem } / 8], m![{ Elem } % 8], i32>,
@@ -102,147 +107,70 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
         Stage: stage::Stage,
         Stashed: StashState,
     {
-        ZipWith(Eights::new(None, f), PhantomData)
+        ZipWith(Function::new(TagMode::Zero, f), PhantomData)
     }
 }
 
-impl<
-    'a,
-    const T: Tu,
-    Args,
-    K,
-    R,
-    In,
-    Out,
-    X,
-    C,
-    S,
-    Source,
-    Elem,
-    Held,
-    Time,
-    Packet,
-    Kept,
-    Wide,
-    Fetch,
-    F,
-> Command<Args>
-    for ZipWith<DmTensor<Out, X, C, S, Elem>, Packets<Time, Packet, Kept, Wide, Fetch>, T, F>
+/// The operands alone make a tensor of their own.
+impl<'a, const T: Tu, In, Out, X, C, S, Source, Elem, Held, O, F, Opening>
+    Command<(DmTensorView<'a, In, X, C, S, Source>, Held)>
+    for ZipWith<DmTensor<Out, X, C, S, Elem>, O, T, Function<F, ((),), Opening>>
+where
+    Self: Command<(DmTensorView<'a, In, X, C, S, Source>, Held, ())>,
+    In: MaterializableScalar,
+    Out: Scalar,
+    X: M,
+    C: M,
+    S: M,
+    Source: M,
+    Elem: M,
+{
+    type Output = <Self as Command<(DmTensorView<'a, In, X, C, S, Source>, Held, ())>>::Output;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, held): (DmTensorView<'a, In, X, C, S, Source>, Held),
+    ) -> Self::Output {
+        self.execute(device, (source, held, ()))
+    }
+}
+
+impl<'a, const T: Tu, K, R, As, In, Out, X, C, S, Source, Elem, Held, O, F, Opening>
+    Command<(DmTensorView<'a, In, X, C, S, Source>, Held, K)>
+    for ZipWith<DmTensor<Out, X, C, S, Elem>, O, T, Function<F, ((),), Opening>>
 where
     Device: AsMut<TuContext<T>>,
-    Args: Call<Beside, Inputs = (DmTensorView<'a, In, X, C, S, Source>, Held), Sink = K>,
     K: Sink<Out, X, C, S, Elem, Output = R>,
-    In: MaterializableScalar + FetchCast<F::As>,
+    As: VeScalar,
+    In: MaterializableScalar,
     Out: CommitScalar,
     X: M,
     C: M,
     S: M,
     Source: M,
     Elem: M,
-    Time: M,
-    Packet: M,
-    Kept: Lays<Out, Packet>,
-    Packets<Time, Packet, Kept, Wide, Fetch>: Order<In, Time = Time, Packet = Packet>,
-    F: Stages<T, X, C, S, Time, Packet, S, Time, Packet, Out::Lane, Held>,
-{
-    type Output = R;
-
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let ((input, held), sink) = args.split();
-        let begun = device.tu::<T>().begin(input);
-        run::<
+    O: Order<
+            In,
+            (),
             T,
-            Packets<Time, Packet, Kept, Wide, Fetch>,
-            Kept,
-            _,
-            Elem,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(begun, (&self.0, held), sink)
-    }
-}
-
-impl<
-    'a,
-    To,
-    Held,
-    const T: Tu,
-    Args,
-    K,
-    R,
-    In,
-    Out,
-    X,
-    C,
-    S,
-    Source,
-    Elem,
-    Axis,
-    Outer,
-    Inner,
-    F,
-    const WIDTH: usize,
-> Command<Args>
-    for ZipWith<
-        DmTensor<Out, X, C, To, Elem>,
-        Interleave<Outer, Inner, WIDTH, Axis, Switched>,
-        T,
-        F,
-    >
-where
-    Device: AsMut<TuContext<T>>,
-    Args:
-        Call<Twice, Inputs = (DmTensorView<'a, In, X, C, S, Source>, SwitchConfig, Held), Sink = K>,
-    K: Sink<Out, X, C, To, Elem, Output = R>,
-    In: MaterializableScalar + FetchCast<F::As>,
-    Out: CommitScalar,
-    X: M,
-    C: M,
-    S: M,
-    To: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Outer: M,
-    Inner: M,
-    F: Stages<
-            T,
-            X,
-            C,
-            To,
-            m![{ Outer }, { Inner }, Axis, { Elem } % { WIDTH } / 8],
-            m![{ Elem } % 8],
-            To,
-            Rounds<Outer, Inner, Elem, WIDTH>,
-            m![{ Elem } % 8],
-            Out::Lane,
-            Held,
+            Kept: Lays<Out, <O as Order<In, (), T>>::Packet>,
+            Element: FetchCast<As>,
+            Position: CanApplyFetchCast,
         >,
+    Function<F, ((),), Opening>:
+        Stages<T, X, C, S, O::Time, O::Packet, S, O::Time, O::Packet, Out::Lane, Held, As = As>,
 {
     type Output = R;
 
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let ((source, route, held), sink) = args.split();
-        let stream = device
-            .tu::<T>()
-            .begin(source)
-            .fetch::<m![{ Outer }, { Inner }], m![{ Elem } % { WIDTH }]>()
-            .fetch_cast::<F::As>()
-            .switch::<To, m![{ Outer }, { Inner }, Axis]>(route)
-            .collect::<m![{ Outer }, { Inner }, Axis, { Elem } % { WIDTH } / 8], m![{ Elem } % 8]>()
-            .vector_init();
-        let joined = self.0.run(stream, held);
-        joined.trim_as::<Out, m![{ Elem } % 8]>().commit_to(sink)
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, held, sink): (DmTensorView<'a, In, X, C, S, Source>, Held, K),
+    ) -> R {
+        let begun = device.tu::<T>().begin(source);
+        self.0
+            .run::<O, O::Kept, Elem, _, _, _, _, _>(begun, held, sink)
     }
 }
 
@@ -253,7 +181,9 @@ where
 /// `zip_with(device, ZipWith::<Dst>::on(|x, held| x.mul(held)), (source.view(), &held))`
 ///
 /// `args` is the operands, then the part of a tensor that takes the result, if it is not a tensor of
-/// its own.
+/// its own: `(source, held, place)`, or `(first, second, place)` under [`Interleave`], whose function
+/// takes the pair alone. The operands that [`with`](ZipWith::with) lays beside it come before the
+/// place.
 pub fn zip_with<Dst, Order, const UNIT: Tu, F, Args>(
     device: &mut Device,
     pass: ZipWith<Dst, Order, UNIT, F>,

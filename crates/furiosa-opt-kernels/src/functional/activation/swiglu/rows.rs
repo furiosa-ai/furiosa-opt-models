@@ -262,8 +262,8 @@ impl<R: AxisName, U: AxisName> GateTile<R, U> {
             ZipWith::<
                 Part<I, R, U, Chips>,
                 Interleave<m![I % ({ F<I, R, U> }) / 64], m![I % 64 / 8]>,
-            >::on(|pair, ()| pair.zip_mul()),
-            (activated.view(), up.view(), (), product.view_mut()),
+            >::on(|pair| pair.zip_mul()),
+            (activated.view(), up.view(), product.view_mut()),
         );
     }
 

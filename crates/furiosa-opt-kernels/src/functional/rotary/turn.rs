@@ -3,8 +3,9 @@
 use furiosa_opt_std::prelude::*;
 
 use super::{Rotate, Rotation};
+use crate::primitives::order::Interleaved;
 use crate::primitives::order::Packets;
-use crate::primitives::zip_with::{Between, Interleave, Unzip};
+use crate::primitives::zip_with::{Interleave, Unzip};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 
 axes![Half = 2, Turned = 2];
@@ -81,9 +82,9 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
                         m![Head % 64 / 16],
                         16,
                         Half,
-                        Between<Turned>,
+                        Interleaved<Turned>,
                     >,
-                >::eights(|halves, ()| {
+                >::eights(|halves| {
                     halves
                         .narrow()
                         .mul(&low, ())
@@ -94,7 +95,6 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
                 (
                     rows.clone(),
                     rows,
-                    (),
                     out.view_mut()
                         .tile::<m![T % 8 / 4], 1, Place<T, H, Head>>(part),
                 ),
@@ -177,7 +177,7 @@ impl<Chips: M, C: M, S: M, R: AxisName, H: M, Head: AxisName> Rotate<Heads<Chips
                 ZipWith::<
                     DmTensor<bf16, Chips, C, S, Place<R, H, Head>>,
                     Unzip<Half, m![R % 4, { H }, Turned], m![Head % 64 / 16], 16>,
-                >::eights(|halves, ()| halves.narrow().zip_add().widen()),
+                >::eights(|halves| halves.narrow().zip_add().widen()),
                 (
                     products.view(),
                     out.view_mut()

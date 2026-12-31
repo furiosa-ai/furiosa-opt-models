@@ -7,7 +7,7 @@ use furiosa_opt_kernels::primitives::Prefix;
 use furiosa_opt_kernels::primitives::contract::Nest;
 use furiosa_opt_kernels::primitives::contramap::{Fill, upload};
 use furiosa_opt_kernels::primitives::order::{Dense, Packets, Turned};
-use furiosa_opt_kernels::primitives::reduce::{Across, Along, Down, Slices};
+use furiosa_opt_kernels::primitives::reduce::{Along, Down, Slices};
 use furiosa_opt_kernels::primitives::zip_with::{Interleave, Unzip};
 use furiosa_opt_kernels::primitives::{
     Contract, Keyed, Map, Reduce, Transport, ZipWith, contract, contramap, flat_map, map, reduce,
@@ -106,7 +106,7 @@ fn floats(device: &mut Device, left: &Table<bf16>, right: &Table<bf16>) -> Float
     );
     let summed = zip_with(
         device,
-        ZipWith::<Whole<f32>, Interleave<m![Row, Value / 32], m![Value % 32 / 8]>>::on(
+        ZipWith::<Whole<f32>, Interleave<m![Row, Value / 32], m![Value % 32 / 8]>>::with(
             |pair, held| pair.mul(held, ()).zip_add(),
         ),
         (a.view(), b.view(), &held),
@@ -142,10 +142,19 @@ fn floats(device: &mut Device, left: &Table<bf16>, right: &Table<bf16>) -> Float
     >(device, floor.view());
     let peaks = reduce(
         device,
-        Reduce::<{ ReduceOp::Max }, Peaks, Across<m![Owner], Key>>::before(
-            |x| x.mul(0.5),
-            |peak| peak.pad().max(&floor),
-        ),
+        Reduce::<
+            { ReduceOp::Max },
+            Peaks,
+            Slices<
+                Packets<m![Pick, Key / 8, Owner], m![Key % 8]>,
+                Along<
+                    Key,
+                    Packets<m![Pick, Key / 8], m![Key % 8]>,
+                    m![Pick],
+                    Turned<m![Pick / 2], m![Pick % 2]>,
+                >,
+            >,
+        >::on(|x| x.narrow().mul(0.5), |peak| peak.pad().max(&floor)),
         scores.view(),
     );
 
@@ -271,7 +280,7 @@ fn packets(device: &mut Device, table: &Table<bf16>) -> Ordered {
     map(
         device,
         Map::<Whole<f32>, ByRow>::on(|x| x.narrow().mul(2.0).widen()),
-        (a.view(), live.view_mut(), Prefix::<m![Row]>::new(LIVE)),
+        (a.view(), (live.view_mut(), Prefix::<m![Row]>::new(LIVE))),
     );
     let sums = reduce(
         device,
@@ -298,7 +307,7 @@ fn packets(device: &mut Device, table: &Table<bf16>) -> Ordered {
     let joined = zip_with(
         device,
         ZipWith::<Dm<f32, m![Row, Part]>, Unzip<Half, m![Row], m![Part / 16], 16>>::eights(
-            |halves, ()| halves.narrow().zip_add().widen(),
+            |halves| halves.narrow().zip_add().widen(),
         ),
         halves,
     );
@@ -418,8 +427,8 @@ fn words(
     );
     let joined = zip_with(
         device,
-        ZipWith::<Whole<i32>, Interleave<m![Row, Value / 8]>>::words(|pair, ()| pair.zip_or()),
-        (a.view(), b.view(), ()),
+        ZipWith::<Whole<i32>, Interleave<m![Row, Value / 8]>>::words(|pair| pair.zip_or()),
+        (a.view(), b.view()),
     );
     type Rows = Along<Value, ByRow, m![Row], Dense>;
     let sums = reduce(
@@ -845,10 +854,8 @@ mod eights {
         );
         let summed = zip_with(
             device,
-            ZipWith::<Whole<f32>, Interleave<m![Row, Value / 8]>>::eights(|pair, ()| {
-                pair.zip_add()
-            }),
-            (a.view(), b.view(), ()),
+            ZipWith::<Whole<f32>, Interleave<m![Row, Value / 8]>>::eights(|pair| pair.zip_add()),
+            (a.view(), b.view()),
         );
         // SAFETY: both scalars are four bytes.
         let bits = unsafe { a.view().reinterpret::<i32, m![Row, Value]>() };

@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 use super::{Contramap, PktElem, PktTime};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::ve::{Beside, Call, Order, Sink};
+use crate::primitives::hardware::ve::{Order, Sink};
 use crate::tensor::layout::{Packet, SizeOf, Switched};
 use layout::{Extent, Part, Route};
 
@@ -189,35 +189,41 @@ where
 }
 
 /// Along the route the caller gives.
-impl<'a, Args, K, R, D, To: M, X: M, C: M, S: M, Source: M, Elem: M, O> Command<Args>
+impl<'a, K, R, D, To: M, X: M, C: M, S: M, Source: M, Elem: M, O>
+    Command<(DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, K)>
     for Contramap<DmTensor<D, X, C, To, Elem>, { Transport::Switch(Tu::Main) }, O>
 where
-    Args: Call<Beside, Inputs = (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig), Sink = K>,
     K: Sink<D, X, C, To, Elem, Output = R>,
     D: MaterializableScalar,
     O: Order<D, DmTensor<D, X, C, To, Elem>, Kept: M>,
 {
     type Output = R;
 
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let ((source, route), sink) = args.split();
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, route, sink): (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, K),
+    ) -> R {
         routed::<_, O, _, _, _, _, _, To, Elem, _>(&mut device.main, source, route, sink)
     }
 }
 
 /// Along the route the caller gives.
-impl<'a, Args, K, R, D, To: M, X: M, C: M, S: M, Source: M, Elem: M, O> Command<Args>
+impl<'a, K, R, D, To: M, X: M, C: M, S: M, Source: M, Elem: M, O>
+    Command<(DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, K)>
     for Contramap<DmTensor<D, X, C, To, Elem>, { Transport::Switch(Tu::Sub) }, O>
 where
-    Args: Call<Beside, Inputs = (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig), Sink = K>,
     K: Sink<D, X, C, To, Elem, Output = R>,
     D: MaterializableScalar,
     O: Order<D, DmTensor<D, X, C, To, Elem>, Kept: M>,
 {
     type Output = R;
 
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let ((source, route), sink) = args.split();
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, route, sink): (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, K),
+    ) -> R {
         routed::<_, O, _, _, _, _, _, To, Elem, _>(&mut device.sub, source, route, sink)
     }
 }
@@ -233,12 +239,12 @@ where
     D: MaterializableScalar,
     K: Sink<D, X, C, To, Elem>,
 {
-    unit.begin(source)
+    let stream = unit
+        .begin(source)
         .fetch::<O::FetchTime, O::Fetch>()
         .switch::<To, O::Switched>(route)
-        .collect::<O::Time, O::Packet>()
-        .commit_trim::<O::Kept>()
-        .commit_to(sink)
+        .collect::<O::Time, O::Packet>();
+    sink.commit(stream.commit_trim::<O::Kept>())
 }
 
 /// A pass along `config` that reads and writes elements in their own order.

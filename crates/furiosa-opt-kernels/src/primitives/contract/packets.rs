@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::{stage, *};
 
 use super::Contract;
 use crate::primitives::hardware::engine::{Prefix, Transport};
-use crate::primitives::hardware::ve::{Fetched, Lays, Packets, Past8, Sink};
+use crate::primitives::hardware::ve::{self, Lays, Packets, Sink};
 
 /// The packets of a [`Contract`], each an order of its packets in time and of one packet's values:
 ///
@@ -84,9 +84,21 @@ impl<Dst, const BY: Transport, Stream, Steps, Added, Time: M, Packet: M, Kept, W
     >
     where
         F: for<'l> Fn(
-            Fetched<'l, { Tu::Main }, X, C, S, Time, Packet>,
-        )
-            -> Past8<'l, { Tu::Main }, Stage, X, C, To, Rows, Packet, D, Stashed, ORDER>,
+            VectorInitTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
+        ) -> ve::Eight<
+            'l,
+            { Tu::Main },
+            Stage,
+            X,
+            C,
+            To,
+            Rows,
+            Packet,
+            D,
+            Stashed,
+            stage::Standalone,
+            ORDER,
+        >,
         Stage: stage::Stage,
         Stashed: StashState,
     {

@@ -22,32 +22,29 @@ pub struct Packets<Time, Packet, Kept = Packet, FetchTime = Time, Fetch = Packet
     PhantomData<fn() -> (Time, Packet, Kept, FetchTime, Fetch)>,
 );
 
-/// The elements `Elem` in their own order, eight a packet.
-pub(crate) type Plain<Elem> = Packets<m![{ Elem } / 8], m![{ Elem } % 8]>;
+/// The elements `Elem` in their own order, eight a packet, fetched as wide as the scalar allows: the
+/// order of a pass that names none.
+pub struct Own<Elem>(PhantomData<fn() -> Elem>);
 
-/// [`Plain`], fetched as wide as the scalar allows: the order of a pass that names none.
-pub(crate) type Own<Elem> =
-    Packets<m![{ Elem } / 8], m![{ Elem } % 8], m![{ Elem } % 8], Widest<Elem>>;
-
-/// In place of the packets of a fetch: those of `Elem`, sixteen values each where they can be.
-pub struct Widest<Elem>(PhantomData<fn() -> Elem>);
-
-/// `Order`, each value read through the fetch's decode table to a `Code`. Only `Main` has the table.
+/// `Order`, each value read through the fetch's decode table to a `Code`. Only `Main` has the
+/// table.
 pub(crate) struct Looked<Code, Order>(PhantomData<fn() -> (Code, Order)>);
 
 /// `Order`, each value cast on fetch to `As`.
 pub(crate) struct ReadAs<As, Order>(PhantomData<fn() -> (As, Order)>);
 
-/// `Order`, two tensors read interleaved along `Axis`.
-pub(crate) struct Interleaved<Axis, Order>(PhantomData<fn() -> (Axis, Order)>);
+/// `Order`, two tensors read interleaved along `Axis`. Twice the same one, under an axis that the
+/// order names, reads its halves once for each of two outputs, as a rotation does.
+pub struct Interleaved<Axis, Order = ()>(PhantomData<fn() -> (Axis, Order)>);
 
 /// `Order`, whose packets leave the switch as `Time`, where a packet of the switch is wider than
 /// those it is collected in.
 pub(crate) struct Routed<Time, Order>(PhantomData<fn() -> (Time, Order)>);
 
 /// The packets a pass from `In` into `Dst` takes, and how its destination lays each. `()` is the
-/// elements of `Dst` in their own order, as many a packet as it holds.
-pub(crate) trait Order<In: MaterializableScalar, Dst = ()> {
+/// elements of `Dst` in their own order, as many a packet as it holds. An order is one of the unit `T`:
+/// the fetch of `Main` alone looks values up in a table.
+pub(crate) trait Order<In: MaterializableScalar, Dst = (), const T: Tu = { Tu::Main }> {
     type Time: M;
     type Packet: M;
     type Kept;
@@ -60,19 +57,26 @@ pub(crate) trait Order<In: MaterializableScalar, Dst = ()> {
     type Position: CanApplyCollect + CanApplySwitch;
 
     fn fetch<'l, X: M, C: M, S: M, Time: M, Packet: M>(
-        begun: BeginTensor<'l, { Tu::Main }, In, X, C, S, Time, Packet>,
-    ) -> Fetching<'l, Self::Position, Self::Element, X, C, S, Self::FetchTime, Self::Fetch>;
+        begun: BeginTensor<'l, T, In, X, C, S, Time, Packet>,
+    ) -> TuTensor<'l, T, Self::Position, Self::Element, X, C, S, Self::FetchTime, Self::Fetch>;
+
+    /// The stream of what a pass has begun, in these packets before any stage.
+    fn read<'l, As: VeScalar, X: M, C: M, S: M, Time: M, Packet: M>(
+        begun: BeginTensor<'l, T, In, X, C, S, Time, Packet>,
+    ) -> VectorInitTensor<'l, T, As, X, C, S, Self::Time, Self::Packet>
+    where
+        Self::Element: FetchCast<As>,
+        Self::Position: CanApplyFetchCast,
+    {
+        Self::fetch(begun)
+            .fetch_cast::<As>()
+            .collect::<Self::Time, Self::Packet>()
+            .vector_init()
+    }
 }
 
-type Fetching<'l, Position, D, X, C, S, Time, Packet> =
-    TuTensor<'l, { Tu::Main }, Position, D, X, C, S, Time, Packet>;
-
-/// The packets of `D` that hold `Elem`.
-type Flits<D, Elem> =
-    Packets<m![{ Elem } / ({ Symbol<Flit<D>> })], m![{ Elem } % ({ Symbol<Flit<D>> })]>;
-
-impl<In: MaterializableScalar, Dst, Time: M, Packet: M, Kept, FetchTime: M, Fetch: M> Order<In, Dst>
-    for Packets<Time, Packet, Kept, FetchTime, Fetch>
+impl<const T: Tu, In: MaterializableScalar, Dst, Time: M, Packet: M, Kept, FetchTime: M, Fetch: M>
+    Order<In, Dst, T> for Packets<Time, Packet, Kept, FetchTime, Fetch>
 {
     type Time = Time;
     type Packet = Packet;
@@ -83,10 +87,11 @@ impl<In: MaterializableScalar, Dst, Time: M, Packet: M, Kept, FetchTime: M, Fetc
     type Element = In;
     type Position = PositionFetch;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, T: M, P: M>(
-        begun: BeginTensor<'l, { Tu::Main }, In, Chip, Cluster, Slice, T, P>,
-    ) -> Fetching<
+    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
+    ) -> TuTensor<
         'l,
+        T,
         Self::Position,
         Self::Element,
         Chip,
@@ -99,22 +104,23 @@ impl<In: MaterializableScalar, Dst, Time: M, Packet: M, Kept, FetchTime: M, Fetc
     }
 }
 
-impl<In: MaterializableScalar, Dst, Time: M, Packet: M, Kept, Elem: M + 'static> Order<In, Dst>
-    for Packets<Time, Packet, Kept, Widest<Elem>>
+impl<const T: Tu, In: MaterializableScalar, Dst, Elem: M + 'static> Order<In, Dst, T>
+    for Own<Elem>
 {
-    type Time = Time;
-    type Packet = Packet;
-    type Kept = Kept;
+    type Time = m![{ Elem } / 8];
+    type Packet = m![{ Elem } % 8];
+    type Kept = m![{ Elem } % 8];
     type FetchTime = m![{ Elem } / ({ Symbol<FetchWidth<In, Elem>> })];
     type Fetch = m![{ Elem } % ({ Symbol<FetchWidth<In, Elem>> })];
-    type Switched = Time;
+    type Switched = Self::Time;
     type Element = In;
     type Position = PositionFetch;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, T: M, P: M>(
-        begun: BeginTensor<'l, { Tu::Main }, In, Chip, Cluster, Slice, T, P>,
-    ) -> Fetching<
+    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
+    ) -> TuTensor<
         'l,
+        T,
         Self::Position,
         Self::Element,
         Chip,
@@ -143,10 +149,11 @@ where
     type Element = Code;
     type Position = PositionFetchTableLookup;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, T: M, P: M>(
-        begun: BeginTensor<'l, { Tu::Main }, In, Chip, Cluster, Slice, T, P>,
-    ) -> Fetching<
+    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, { Tu::Main }, In, Chip, Cluster, Slice, Begun, Source>,
+    ) -> TuTensor<
         'l,
+        { Tu::Main },
         Self::Position,
         Self::Element,
         Chip,
@@ -159,25 +166,26 @@ where
     }
 }
 
-impl<In, Dst, As, O> Order<In, Dst> for ReadAs<As, O>
+impl<const T: Tu, In, Dst, As, O> Order<In, Dst, T> for ReadAs<As, O>
 where
     In: MaterializableScalar + FetchCast<As>,
     As: MaterializableScalar,
-    O: Order<In, Dst>,
+    O: Order<In, Dst, T>,
 {
-    type Time = <O as Order<In, Dst>>::Time;
-    type Packet = <O as Order<In, Dst>>::Packet;
-    type Kept = <O as Order<In, Dst>>::Kept;
-    type FetchTime = <O as Order<In, Dst>>::FetchTime;
-    type Fetch = <O as Order<In, Dst>>::Fetch;
-    type Switched = <O as Order<In, Dst>>::Switched;
+    type Time = <O as Order<In, Dst, T>>::Time;
+    type Packet = <O as Order<In, Dst, T>>::Packet;
+    type Kept = <O as Order<In, Dst, T>>::Kept;
+    type FetchTime = <O as Order<In, Dst, T>>::FetchTime;
+    type Fetch = <O as Order<In, Dst, T>>::Fetch;
+    type Switched = <O as Order<In, Dst, T>>::Switched;
     type Element = As;
     type Position = PositionFetchCast;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, T: M, P: M>(
-        begun: BeginTensor<'l, { Tu::Main }, In, Chip, Cluster, Slice, T, P>,
-    ) -> Fetching<
+    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
+    ) -> TuTensor<
         'l,
+        T,
         Self::Position,
         Self::Element,
         Chip,
@@ -190,74 +198,23 @@ where
     }
 }
 
-impl<In: MaterializableScalar, Dst, Time: M, O: Order<In, Dst>> Order<In, Dst> for Routed<Time, O> {
-    type Time = <O as Order<In, Dst>>::Time;
-    type Packet = <O as Order<In, Dst>>::Packet;
-    type Kept = <O as Order<In, Dst>>::Kept;
-    type FetchTime = <O as Order<In, Dst>>::FetchTime;
-    type Fetch = <O as Order<In, Dst>>::Fetch;
-    type Switched = Time;
-    type Element = <O as Order<In, Dst>>::Element;
-    type Position = <O as Order<In, Dst>>::Position;
-
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, T: M, P: M>(
-        begun: BeginTensor<'l, { Tu::Main }, In, Chip, Cluster, Slice, T, P>,
-    ) -> Fetching<
-        'l,
-        Self::Position,
-        Self::Element,
-        Chip,
-        Cluster,
-        Slice,
-        Self::FetchTime,
-        Self::Fetch,
-    > {
-        <O as Order<In, Dst>>::fetch(begun)
-    }
-}
-
-impl<D: MaterializableScalar, X: M, C: M, S: M, E: M> Order<D, DmTensor<D, X, C, S, E>> for () {
-    type Time = <Flits<D, E> as Order<D, ()>>::Time;
-    type Packet = <Flits<D, E> as Order<D, ()>>::Packet;
-    type Kept = <Flits<D, E> as Order<D, ()>>::Kept;
-    type FetchTime = <Flits<D, E> as Order<D, ()>>::FetchTime;
-    type Fetch = <Flits<D, E> as Order<D, ()>>::Fetch;
-    type Switched = <Flits<D, E> as Order<D, ()>>::Switched;
-    type Element = <Flits<D, E> as Order<D, ()>>::Element;
-    type Position = <Flits<D, E> as Order<D, ()>>::Position;
-
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, T: M, P: M>(
-        begun: BeginTensor<'l, { Tu::Main }, D, Chip, Cluster, Slice, T, P>,
-    ) -> Fetching<
-        'l,
-        Self::Position,
-        Self::Element,
-        Chip,
-        Cluster,
-        Slice,
-        Self::FetchTime,
-        Self::Fetch,
-    > {
-        <Flits<D, E> as Order<D, ()>>::fetch(begun)
-    }
-}
-
-impl<In: MaterializableScalar, D: VeScalar, X: M, C: M, S: M, E: M>
-    Order<In, VrfTensor<D, X, C, S, E>> for ()
+impl<const T: Tu, In: MaterializableScalar, Dst, Time: M, O: Order<In, Dst, T>> Order<In, Dst, T>
+    for Routed<Time, O>
 {
-    type Time = <Flits<D, E> as Order<In, ()>>::Time;
-    type Packet = <Flits<D, E> as Order<In, ()>>::Packet;
-    type Kept = <Flits<D, E> as Order<In, ()>>::Kept;
-    type FetchTime = <Flits<D, E> as Order<In, ()>>::FetchTime;
-    type Fetch = <Flits<D, E> as Order<In, ()>>::Fetch;
-    type Switched = <Flits<D, E> as Order<In, ()>>::Switched;
-    type Element = <Flits<D, E> as Order<In, ()>>::Element;
-    type Position = <Flits<D, E> as Order<In, ()>>::Position;
+    type Time = <O as Order<In, Dst, T>>::Time;
+    type Packet = <O as Order<In, Dst, T>>::Packet;
+    type Kept = <O as Order<In, Dst, T>>::Kept;
+    type FetchTime = <O as Order<In, Dst, T>>::FetchTime;
+    type Fetch = <O as Order<In, Dst, T>>::Fetch;
+    type Switched = Time;
+    type Element = <O as Order<In, Dst, T>>::Element;
+    type Position = <O as Order<In, Dst, T>>::Position;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, T: M, P: M>(
-        begun: BeginTensor<'l, { Tu::Main }, In, Chip, Cluster, Slice, T, P>,
-    ) -> Fetching<
+    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
+    ) -> TuTensor<
         'l,
+        T,
         Self::Position,
         Self::Element,
         Chip,
@@ -266,51 +223,86 @@ impl<In: MaterializableScalar, D: VeScalar, X: M, C: M, S: M, E: M>
         Self::FetchTime,
         Self::Fetch,
     > {
-        <Flits<D, E> as Order<In, ()>>::fetch(begun)
+        <O as Order<In, Dst, T>>::fetch(begun)
+    }
+}
+
+impl<const T: Tu, D: MaterializableScalar, X: M, C: M, S: M, E: M>
+    Order<D, DmTensor<D, X, C, S, E>, T> for ()
+{
+    type Time = m![{ E } / ({ Symbol<Flit<D>> })];
+    type Packet = m![{ E } % ({ Symbol<Flit<D>> })];
+    type Kept = m![{ E } % ({ Symbol<Flit<D>> })];
+    type FetchTime = m![{ E } / ({ Symbol<Flit<D>> })];
+    type Fetch = m![{ E } % ({ Symbol<Flit<D>> })];
+    type Switched = Self::Time;
+    type Element = D;
+    type Position = PositionFetch;
+
+    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, D, Chip, Cluster, Slice, Begun, Source>,
+    ) -> TuTensor<
+        'l,
+        T,
+        Self::Position,
+        Self::Element,
+        Chip,
+        Cluster,
+        Slice,
+        Self::FetchTime,
+        Self::Fetch,
+    > {
+        begun.fetch()
+    }
+}
+
+impl<const T: Tu, In: MaterializableScalar, D: VeScalar, X: M, C: M, S: M, E: M>
+    Order<In, VrfTensor<D, X, C, S, E>, T> for ()
+{
+    type Time = m![{ E } / ({ Symbol<Flit<D>> })];
+    type Packet = m![{ E } % ({ Symbol<Flit<D>> })];
+    type Kept = m![{ E } % ({ Symbol<Flit<D>> })];
+    type FetchTime = m![{ E } / ({ Symbol<Flit<D>> })];
+    type Fetch = m![{ E } % ({ Symbol<Flit<D>> })];
+    type Switched = Self::Time;
+    type Element = In;
+    type Position = PositionFetch;
+
+    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, In, Chip, Cluster, Slice, Begun, Source>,
+    ) -> TuTensor<
+        'l,
+        T,
+        Self::Position,
+        Self::Element,
+        Chip,
+        Cluster,
+        Slice,
+        Self::FetchTime,
+        Self::Fetch,
+    > {
+        begun.fetch()
     }
 }
 
 /// `Lane` by `Lane`.
-impl<D: MaterializableScalar, X: M, C: M, S: M, Lane: M, E: M>
-    Order<D, TrfTensor<D, X, C, S, Lane, E>> for ()
+impl<const T: Tu, D: MaterializableScalar, X: M, C: M, S: M, Lane: M, E: M>
+    Order<D, TrfTensor<D, X, C, S, Lane, E>, T> for ()
 {
-    type Time = <Packets<
-        m![{ Lane }, { E } / ({ Symbol<Flit<D>> })],
-        m![{ E } % ({ Symbol<Flit<D>> })],
-    > as Order<D, ()>>::Time;
-    type Packet = <Packets<
-        m![{ Lane }, { E } / ({ Symbol<Flit<D>> })],
-        m![{ E } % ({ Symbol<Flit<D>> })],
-    > as Order<D, ()>>::Packet;
-    type Kept = <Packets<
-        m![{ Lane }, { E } / ({ Symbol<Flit<D>> })],
-        m![{ E } % ({ Symbol<Flit<D>> })],
-    > as Order<D, ()>>::Kept;
-    type FetchTime = <Packets<
-        m![{ Lane }, { E } / ({ Symbol<Flit<D>> })],
-        m![{ E } % ({ Symbol<Flit<D>> })],
-    > as Order<D, ()>>::FetchTime;
-    type Fetch = <Packets<
-        m![{ Lane }, { E } / ({ Symbol<Flit<D>> })],
-        m![{ E } % ({ Symbol<Flit<D>> })],
-    > as Order<D, ()>>::Fetch;
-    type Switched = <Packets<
-        m![{ Lane }, { E } / ({ Symbol<Flit<D>> })],
-        m![{ E } % ({ Symbol<Flit<D>> })],
-    > as Order<D, ()>>::Switched;
-    type Element = <Packets<
-        m![{ Lane }, { E } / ({ Symbol<Flit<D>> })],
-        m![{ E } % ({ Symbol<Flit<D>> })],
-    > as Order<D, ()>>::Element;
-    type Position = <Packets<
-        m![{ Lane }, { E } / ({ Symbol<Flit<D>> })],
-        m![{ E } % ({ Symbol<Flit<D>> })],
-    > as Order<D, ()>>::Position;
+    type Time = m![{ Lane }, { E } / ({ Symbol<Flit<D>> })];
+    type Packet = m![{ E } % ({ Symbol<Flit<D>> })];
+    type Kept = m![{ E } % ({ Symbol<Flit<D>> })];
+    type FetchTime = m![{ Lane }, { E } / ({ Symbol<Flit<D>> })];
+    type Fetch = m![{ E } % ({ Symbol<Flit<D>> })];
+    type Switched = Self::Time;
+    type Element = D;
+    type Position = PositionFetch;
 
-    fn fetch<'l, Chip: M, Cluster: M, Slice: M, T: M, P: M>(
-        begun: BeginTensor<'l, { Tu::Main }, D, Chip, Cluster, Slice, T, P>,
-    ) -> Fetching<
+    fn fetch<'l, Chip: M, Cluster: M, Slice: M, Begun: M, Source: M>(
+        begun: BeginTensor<'l, T, D, Chip, Cluster, Slice, Begun, Source>,
+    ) -> TuTensor<
         'l,
+        T,
         Self::Position,
         Self::Element,
         Chip,
@@ -319,27 +311,6 @@ impl<D: MaterializableScalar, X: M, C: M, S: M, Lane: M, E: M>
         Self::FetchTime,
         Self::Fetch,
     > {
-        <Packets<m![{ Lane }, { E } / ({ Symbol<Flit<D>> })], m![{ E } % ({ Symbol<Flit<D>> })]> as Order<D, ()>>::fetch(begun)
+        begun.fetch()
     }
-}
-
-/// The stream of what a pass has begun, in the packets of `O` before any stage.
-pub(crate) fn read<'l, const T: Tu, O, In, As, X, C, S, Begun, Source>(
-    begun: BeginTensor<'l, T, In, X, C, S, Begun, Source>,
-) -> VectorInitTensor<'l, T, As, X, C, S, O::Time, O::Packet>
-where
-    O: Order<In>,
-    In: MaterializableScalar + FetchCast<As>,
-    As: VeScalar,
-    X: M,
-    C: M,
-    S: M,
-    Begun: M,
-    Source: M,
-{
-    begun
-        .fetch::<O::FetchTime, O::Fetch>()
-        .fetch_cast::<As>()
-        .collect::<O::Time, O::Packet>()
-        .vector_init()
 }

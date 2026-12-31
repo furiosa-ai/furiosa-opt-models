@@ -4,6 +4,8 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use crate::primitives::hardware::engine::Prefix;
+
 /// The first value of every packet, one after another.
 pub struct Dense;
 
@@ -14,33 +16,59 @@ pub struct Turned<Time, Kept>(PhantomData<fn() -> (Time, Kept)>);
 pub(crate) struct Narrowed<Kept>(PhantomData<fn() -> Kept>);
 
 /// Where a pass ends in slices `To`: `()` for a tensor of `Elem`, a view, which keeps its own
-/// elements whatever `Elem` the pass reads its order from, or the first rows of one.
-pub(crate) trait Sink<D: MaterializableScalar, Chip: M, Cluster: M, To: M, Elem: M>:
-    CommitTarget<D, Chip, Cluster, To, <Self as Sink<D, Chip, Cluster, To, Elem>>::Element>
-{
-    type Element: M;
+/// elements whatever `Elem` the pass reads its order from, or a view and the [`Prefix`] of its rows to
+/// write, past which it keeps its values.
+pub(crate) trait Sink<D: MaterializableScalar, Chip: M, Cluster: M, To: M, Elem: M> {
+    type Output;
+
+    fn commit<const T: Tu, P: CanApplyCommit, Time: M, Packet: M>(
+        self,
+        stream: TuTensor<'_, T, P, D, Chip, Cluster, To, Time, Packet>,
+    ) -> Self::Output;
 }
 
 impl<D: MaterializableScalar, Chip: M, Cluster: M, To: M, Elem: M> Sink<D, Chip, Cluster, To, Elem>
     for ()
 {
-    type Element = Elem;
+    type Output = DmTensor<D, Chip, Cluster, To, Elem>;
+
+    fn commit<const T: Tu, P: CanApplyCommit, Time: M, Packet: M>(
+        self,
+        stream: TuTensor<'_, T, P, D, Chip, Cluster, To, Time, Packet>,
+    ) -> Self::Output {
+        stream.commit()
+    }
 }
 
 impl<D: MaterializableScalar, Chip: M, Cluster: M, To: M, Slice: M, Element: M, Elem: M>
     Sink<D, Chip, Cluster, To, Elem> for DmTensorViewMut<'_, D, Chip, Cluster, Slice, Element>
 {
-    type Element = Element;
+    type Output = ();
+
+    fn commit<const T: Tu, P: CanApplyCommit, Time: M, Packet: M>(
+        self,
+        stream: TuTensor<'_, T, P, D, Chip, Cluster, To, Time, Packet>,
+    ) {
+        stream.commit_view(self);
+    }
 }
 
 impl<D: MaterializableScalar, Chip: M, Cluster: M, To: M, Slice: M, Element: M, Row: M, Elem: M>
     Sink<D, Chip, Cluster, To, Elem>
     for (
         DmTensorViewMut<'_, D, Chip, Cluster, Slice, Element>,
-        Leading<Row>,
+        Prefix<Row>,
     )
 {
-    type Element = Element;
+    type Output = ();
+
+    fn commit<const T: Tu, P: CanApplyCommit, Time: M, Packet: M>(
+        self,
+        stream: TuTensor<'_, T, P, D, Chip, Cluster, To, Time, Packet>,
+    ) {
+        let (view, rows) = self;
+        stream.commit_to((view, Leading::<Row>::new(rows.0)));
+    }
 }
 
 /// A layout of packets of `Packet` in a tensor of `D`.
@@ -63,7 +91,7 @@ impl<D: CommitScalar, Packet: M, Kept: M> Lays<D, Packet> for Kept {
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
         S: Sink<D, Chip, Cluster, Slice, Elem>,
     {
-        stream.trim_as::<D, Kept>().commit_to(sink)
+        sink.commit(stream.trim_as::<D, Kept>())
     }
 }
 
@@ -76,7 +104,7 @@ impl<D: CommitScalar> Lays<D, m![1 # 8]> for Dense {
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
         S: Sink<D, Chip, Cluster, Slice, Elem>,
     {
-        stream.pack_as::<D>().commit_to(sink)
+        sink.commit(stream.pack_as::<D>())
     }
 }
 
@@ -89,7 +117,7 @@ impl<D: CommitScalar, Packet: M, Turn: M, Kept: M> Lays<D, Packet> for Turned<Tu
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
         S: Sink<D, Chip, Cluster, Slice, Elem>,
     {
-        stream.turn_as::<D, Turn, Kept>().commit_to(sink)
+        sink.commit(stream.turn_as::<D, Turn, Kept>())
     }
 }
 
@@ -105,9 +133,6 @@ where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
         S: Sink<D, Chip, Cluster, Slice, Elem>,
     {
-        stream
-            .commit_trim::<Kept>()
-            .commit_cast::<D>()
-            .commit_to(sink)
+        sink.commit(stream.commit_trim::<Kept>().commit_cast::<D>())
     }
 }

@@ -301,8 +301,8 @@ fn add(device: &mut Device, rows: &Spread<Hidden>, branch: &Spread<Hidden>) -> S
     type Eights = m![Hidden % ({ Symbol<normalization::Chunk<Hidden>> }) / 8];
     zip_with(
         device,
-        ZipWith::<Spread<Hidden>, Interleave<m![Batch], Eights>>::on(|pair, ()| pair.zip_add()),
-        (rows.view(), branch.view(), ()),
+        ZipWith::<Spread<Hidden>, Interleave<m![Batch], Eights>>::on(|pair| pair.zip_add()),
+        (rows.view(), branch.view()),
     )
 }
 
@@ -486,8 +486,8 @@ fn gate_heads(
     );
     let product: Attended = zip_with(
         &mut *device,
-        ZipWith::<Attended, Interleave<m![1, Groups], m![Head / 8]>>::on(|pair, ()| pair.zip_mul()),
-        (heads.view(), gate.view(), ()),
+        ZipWith::<Attended, Interleave<m![1, Groups], m![Head / 8]>>::on(|pair| pair.zip_mul()),
+        (heads.view(), gate.view()),
     );
     let gated = gated
         .view_mut()

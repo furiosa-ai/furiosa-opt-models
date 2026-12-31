@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::functional::On;
 use crate::primitives::order::{Dense, Lanes, Packets};
-use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::reduce::Along;
 use crate::primitives::{Command, Contramap, Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::layout::{AxisFactor, FetchWidth, same_mapping};
 use crate::tensor::quantization::{Quantization, Scaled};
@@ -88,7 +88,7 @@ where
                 Reduce::<
                     { ReduceOp::Max },
                     Dm<f32, X, C, ScaleS, Lead>,
-                    Along<K::Axis, Order<Lead, K>, Lead, Dense, Everywhere>,
+                    Along<K::Axis, Order<Lead, K>, Lead, Dense, true>,
                     T,
                 >::on(
                     |x| x.abs().narrow(),

@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{Transport, VRF};
-use crate::primitives::hardware::ve::{Alone, Call, Order, Sink};
+use crate::primitives::hardware::ve::{Order, Sink};
 use crate::tensor::layout::Packet;
 use crate::tensor::quantization::{Quantization, Scaled};
 
@@ -115,10 +115,10 @@ where
 }
 
 /// Values can widen on their way.
-impl<'a, Args, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O> Command<Args>
+impl<'a, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O>
+    Command<(DmTensorView<'a, D, X, C, S, Source>, K)>
     for Contramap<DmTensor<V, X, C, S, Elem>, { MAIN }, O>
 where
-    Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
     K: Sink<V, X, C, S, Elem, Output = R>,
     D: MaterializableScalar + FetchCast<V>,
     V: MaterializableScalar,
@@ -126,17 +126,20 @@ where
 {
     type Output = R;
 
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let (source, sink) = args.split();
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
+    ) -> R {
         copy::<_, O, _, _, _, _, _, _, Elem, _>(&mut device.main, source, sink)
     }
 }
 
 /// Values can widen on their way.
-impl<'a, Args, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O> Command<Args>
+impl<'a, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O>
+    Command<(DmTensorView<'a, D, X, C, S, Source>, K)>
     for Contramap<DmTensor<V, X, C, S, Elem>, { SUB }, O>
 where
-    Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
     K: Sink<V, X, C, S, Elem, Output = R>,
     D: MaterializableScalar + FetchCast<V>,
     V: MaterializableScalar,
@@ -144,23 +147,12 @@ where
 {
     type Output = R;
 
-    fn execute(self, device: &mut Device, args: Args) -> R {
-        let (source, sink) = args.split();
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
+    ) -> R {
         copy::<_, O, _, _, _, _, _, _, Elem, _>(&mut device.sub, source, sink)
-    }
-}
-
-/// [`contramap`](super::contramap) in the order `O` on unit `T`, for a function over either unit:
-/// no transport can be named by a parameter.
-pub(crate) fn direct<const T: Tu, Dst, O, Args, R>(device: &mut Device, args: Args) -> R
-where
-    Contramap<Dst, { MAIN }, O>: Command<Args, Output = R>,
-    Contramap<Dst, { SUB }, O>: Command<Args, Output = R>,
-{
-    if const { matches!(T, Tu::Main) } {
-        Contramap::<Dst, { MAIN }, O>::new().execute(device, args)
-    } else {
-        Contramap::<Dst, { SUB }, O>::new().execute(device, args)
     }
 }
 
@@ -175,12 +167,12 @@ where
     V: MaterializableScalar,
     K: Sink<V, X, C, S, Elem>,
 {
-    unit.begin(source)
+    let stream = unit
+        .begin(source)
         .fetch::<O::FetchTime, O::Fetch>()
         .fetch_cast::<V>()
-        .collect::<O::Time, O::Packet>()
-        .commit_trim::<O::Kept>()
-        .commit_to(sink)
+        .collect::<O::Time, O::Packet>();
+    sink.commit(stream.commit_trim::<O::Kept>())
 }
 
 pub(super) fn check<DstD: VeScalar, Elem: M>() {

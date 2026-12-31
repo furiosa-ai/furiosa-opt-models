@@ -1,43 +1,20 @@
 //! Stage functions around an intra-slice reduction, with optional inter-slice reduction after.
 
-use core::marker::PhantomData;
-
 use furiosa_opt_std::prelude::stage::{
     CanTransitionTo, InterSliceReduce, IntraSliceReduce, IntraSliceStage, Tag,
 };
 use furiosa_opt_std::prelude::*;
 
 use super::Reduce;
-use super::intra::{Everywhere, Left, Within};
-use crate::primitives::hardware::ve::{Eight, Fetched, Four, Stages, Tags, tagging};
-
-/// The stage functions of a reduction over `Over`, with the tags of its source: `f` before the
-/// reduction and `g` after it. Under `()`, `f` tags its stream itself.
-#[derive(Clone, Copy, Debug)]
-pub struct Around<const BY: ReduceOp, Over, Opening, F, G> {
-    opening: Opening,
-    f: F,
-    g: G,
-    over: PhantomData<fn() -> Over>,
-}
-
-impl<const BY: ReduceOp, Over, Opening, F, G> Around<BY, Over, Opening, F, G> {
-    pub(super) const fn new(opening: Opening, f: F, g: G) -> Self {
-        Self {
-            opening,
-            f,
-            g,
-            over: PhantomData,
-        }
-    }
-}
+use super::intra::Within;
+use crate::primitives::hardware::ve::{Eight, Four, Stages};
 
 impl<const BY: ReduceOp, const T: Tu, Dst, Over, As: VeScalar, F, G>
-    Reduce<BY, Dst, Over, T, Around<BY, Over, Tags<As>, F, G>>
+    Reduce<BY, Dst, Over, T, (TagMode<As>, F, G)>
 {
     /// Each value under the tag of the four `comparisons` it passes, for guarded operands.
     pub fn tagged(mut self, comparisons: [Cmp<As>; 4]) -> Self {
-        self.0.opening = Some(comparisons);
+        self.0.0 = TagMode::Comparison(comparisons);
         self
     }
 }
@@ -45,6 +22,7 @@ impl<const BY: ReduceOp, const T: Tu, Dst, Over, As: VeScalar, F, G>
 impl<
     const BY: ReduceOp,
     const T: Tu,
+    Dst,
     X,
     C,
     S,
@@ -67,7 +45,7 @@ impl<
     Few,
     Stashed,
 > Stages<T, X, C, S, Time, Lanes, S, Rows, Packet, Out, ()>
-    for Around<BY, Within<Axis, O, Mid, Rows, Packet, Kept, ()>, Tags<As>, F, G>
+    for Reduce<BY, Dst, Within<Axis, O, Mid, Rows, Packet, Kept, false>, T, (TagMode<As>, F, G)>
 where
     X: M,
     C: M,
@@ -85,7 +63,7 @@ where
         Eight<'l, T, Tag, X, C, S, Time, Lanes, As>,
     ) -> Four<'l, T, First, X, C, S, Part, Few, D, Stashed>,
     G: for<'l> Fn(
-        Left<'l, T, X, C, S, Mid, Packet, D, Stashed>,
+        Four<'l, T, IntraSliceReduce, X, C, S, Mid, m![{ Packet } % 4], D, Stashed>,
     ) -> Eight<'l, T, Last, X, C, S, Rows, Packet, Out, Stashed>,
     First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
     Last: stage::Stage,
@@ -95,20 +73,21 @@ where
 {
     type As = As;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Lanes>,
         (): (),
     ) -> VectorFinalTensor<'l, T, Out, X, C, S, Rows, Packet> {
-        let rows = (self.f)(stream.vector_intra_slice_tag(tagging(self.opening)))
-            .reduce::<BY, Axis, _, _>();
-        (self.g)(rows).vector_final()
+        let (tags, f, g) = self.0;
+        let rows = f(stream.vector_intra_slice_tag(tags)).reduce::<BY, Axis, _, _>();
+        g(rows).vector_final()
     }
 }
 
 impl<
     const BY: ReduceOp,
     const T: Tu,
+    Dst,
     X,
     C,
     S,
@@ -132,7 +111,7 @@ impl<
     Few,
     Stashed,
 > Stages<T, X, C, S, Time, Lanes, To, Rows, Packet, Out, ()>
-    for Around<BY, Within<Axis, O, Mid, Rows, Packet, Kept, Everywhere>, Tags<As>, F, G>
+    for Reduce<BY, Dst, Within<Axis, O, Mid, Rows, Packet, Kept, true>, T, (TagMode<As>, F, G)>
 where
     X: M,
     C: M,
@@ -151,7 +130,7 @@ where
         Eight<'l, T, Tag, X, C, S, Time, Lanes, As>,
     ) -> Four<'l, T, First, X, C, S, Part, Few, D, Stashed>,
     G: for<'l> Fn(
-        Left<'l, T, X, C, S, Mid, Packet, D, Stashed>,
+        Four<'l, T, IntraSliceReduce, X, C, S, Mid, m![{ Packet } % 4], D, Stashed>,
     ) -> Eight<'l, T, Last, X, C, S, Rows, Packet, Out, Stashed>,
     First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
     Last: IntraSliceStage + CanTransitionTo<InterSliceReduce>,
@@ -161,22 +140,21 @@ where
 {
     type As = As;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Lanes>,
         (): (),
     ) -> VectorFinalTensor<'l, T, Out, X, C, To, Rows, Packet> {
-        let rows = (self.f)(stream.vector_intra_slice_tag(tagging(self.opening)))
-            .reduce::<BY, Axis, _, _>();
-        (self.g)(rows)
-            .reduce_slices::<BY, To, Rows>()
-            .vector_final()
+        let (tags, f, g) = self.0;
+        let rows = f(stream.vector_intra_slice_tag(tags)).reduce::<BY, Axis, _, _>();
+        g(rows).reduce_slices::<BY, To, Rows>().vector_final()
     }
 }
 
 impl<
     const BY: ReduceOp,
     const T: Tu,
+    Dst,
     X,
     C,
     S,
@@ -198,7 +176,7 @@ impl<
     Few,
     Stashed,
 > Stages<T, X, C, S, Time, Lanes, S, Rows, Packet, Out, ()>
-    for Around<BY, Within<Axis, O, Mid, Rows, Packet, Kept, ()>, (), F, G>
+    for Reduce<BY, Dst, Within<Axis, O, Mid, Rows, Packet, Kept, false>, T, ((), F, G)>
 where
     X: M,
     C: M,
@@ -212,10 +190,10 @@ where
     D: VeScalar,
     Out: VeScalar,
     F: for<'l> Fn(
-        Fetched<'l, T, X, C, S, Time, Lanes>,
+        VectorInitTensor<'l, T, f32, X, C, S, Time, Lanes>,
     ) -> Four<'l, T, First, X, C, S, Part, Few, D, Stashed>,
     G: for<'l> Fn(
-        Left<'l, T, X, C, S, Mid, Packet, D, Stashed>,
+        Four<'l, T, IntraSliceReduce, X, C, S, Mid, m![{ Packet } % 4], D, Stashed>,
     ) -> Eight<'l, T, Last, X, C, S, Rows, Packet, Out, Stashed>,
     First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
     Last: stage::Stage,
@@ -225,12 +203,13 @@ where
 {
     type As = f32;
 
-    fn run<'l>(
-        &self,
+    fn apply<'l>(
+        self,
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Lanes>,
         (): (),
     ) -> VectorFinalTensor<'l, T, Out, X, C, S, Rows, Packet> {
-        let rows = (self.f)(stream).reduce::<BY, Axis, _, _>();
-        (self.g)(rows).vector_final()
+        let ((), f, g) = self.0;
+        let rows = f(stream).reduce::<BY, Axis, _, _>();
+        g(rows).vector_final()
     }
 }
