@@ -14,12 +14,12 @@
 //! form needs its own typed capability; the runtime API does not erase distinct media into a generic
 //! container.
 
-mod launch;
 mod metadata;
+mod run;
 
 pub use super::Options;
-pub(crate) use launch::{AudioProgram, VisionProgram};
 pub use metadata::Metadata;
+pub(crate) use run::{AudioProgram, VisionProgram};
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;

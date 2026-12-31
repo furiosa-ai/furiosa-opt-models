@@ -1,6 +1,6 @@
 //! The encoders the registry lists: the launches of each that embed the media of a call.
 
-use super::metadata::{Batch, Metadata};
+use super::metadata::{Batch, ItemRows, Metadata};
 use super::{Clip, Image, Options};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer, View, tree};
@@ -14,8 +14,6 @@ use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::any::Any;
-use std::marker::PhantomData;
-use std::ops::Range;
 use std::sync::Arc;
 
 /// What the calls of one vision encoder take and return, and the functions of its type that run
@@ -138,16 +136,6 @@ impl Entry<Options, AudioProgram> {
     }
 }
 
-/// The rows of `media` that `batch` embeds, one run for each of its items.
-fn runs<Input: M>(
-    media: &[Rows<bf16, Input>],
-    batch: &Batch,
-) -> Result<Vec<Rows<bf16, Input>>, Error> {
-    (batch.items.iter())
-        .map(|item| Rows::new(media[item.item].buffer(), item.rows.clone()))
-        .collect()
-}
-
 fn embed_vision<E>(
     parameters: &dyn Any,
     device: &mut Device,
@@ -170,22 +158,19 @@ where
         ));
     }
     let mut views = metadata.arrays.unpack()?.into_iter();
-    let counts = patches.iter().map(Rows::len);
-    let mut output = Outputs::<Symbol<E::Text>>::new(device, counts, &metadata.launches)?;
-    for batch in metadata.launches.iter() {
-        let items = runs(&patches, batch)?;
+    let envelopes = [E::SmallRows::SIZE, E::LargeRows::SIZE];
+    let run = |device: &mut Device, envelope, buffers: [&HbmBuffer; 2]| {
         let offsets = [
             PackedArrays::next_view(&mut views)?,
             PackedArrays::next_view(&mut views)?,
         ];
-        let rows = if batch.rows <= E::SmallRows::SIZE {
-            embed_patches::<E, E::SmallRows>(encoder, device, &items, &offsets)?
+        if envelope == E::SmallRows::SIZE {
+            embed_patches::<E, E::SmallRows>(encoder, device, buffers, &offsets)
         } else {
-            embed_patches::<E, E::LargeRows>(encoder, device, &items, &offsets)?
-        };
-        output.keep(device, batch, rows)?;
-    }
-    output.into_tensors()
+            embed_patches::<E, E::LargeRows>(encoder, device, buffers, &offsets)
+        }
+    };
+    embed::<_, Symbol<E::Text>>(device, &patches, &metadata.launches, envelopes, run)
 }
 
 fn embed_audio<E>(
@@ -203,204 +188,148 @@ where
     let frames = (clips.iter())
         .map(|clip| Rows::<bf16, Symbol<E::Samples>>::of(&clip.frames))
         .collect::<Result<Vec<_>, _>>()?;
-    let counts = frames.iter().map(Rows::len);
-    let batches = Batch::pack(counts.clone(), E::LargeRows::SIZE);
-    let mut output = Outputs::<Symbol<E::Text>>::new(device, counts, &batches)?;
-    for batch in &batches {
-        let items = runs(&frames, batch)?;
-        let rows = if batch.rows <= E::SmallRows::SIZE {
-            embed_frames::<E, E::SmallRows>(encoder, device, &items)?
+    let batches = Batch::pack(frames.iter().map(Rows::len), E::LargeRows::SIZE);
+    let envelopes = [E::SmallRows::SIZE, E::LargeRows::SIZE];
+    let run = |device: &mut Device, envelope, buffers: [&HbmBuffer; 2]| {
+        if envelope == E::SmallRows::SIZE {
+            embed_frames::<E, E::SmallRows>(encoder, device, buffers)
         } else {
-            embed_frames::<E, E::LargeRows>(encoder, device, &items)?
-        };
-        output.keep(device, batch, rows)?;
+            embed_frames::<E, E::LargeRows>(encoder, device, buffers)
+        }
+    };
+    embed::<_, Symbol<E::Text>>(device, &frames, &batches, envelopes, run)
+}
+
+/// The output rows of each of `media`, embedded in `batches`. A launch takes the smaller of the two
+/// `envelopes` that holds its rows, and `run` submits it over its input and output buffers.
+fn embed<Input: M, Text: M>(
+    device: &mut Device,
+    media: &[Rows<bf16, Input>],
+    batches: &[Batch],
+    [small, large]: [usize; 2],
+    mut run: impl FnMut(&mut Device, usize, [&HbmBuffer; 2]) -> Result<(), Error>,
+) -> Result<Vec<Tensor>, Error> {
+    let (row, text) = (Rows::<bf16, Input>::bytes(), Rows::<bf16, Text>::bytes());
+    // Only an item larger than any launch is split, so only its rows are copied together.
+    let mut outputs = (media.iter().map(Rows::len))
+        .map(|count| {
+            (count == 0 || count > large)
+                .then(|| HbmBuffer::alloc(device, count * text))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for batch in batches {
+        let envelope = if batch.rows <= small { small } else { large };
+        let input = HbmBuffer::alloc(device, envelope * row)?;
+        let (mut sources, mut targets) = (Vec::new(), Vec::new());
+        for ItemRows { item, rows, at } in &batch.items {
+            sources.push(Rows::<bf16, Input>::new(
+                media[*item].buffer(),
+                rows.clone(),
+            )?);
+            targets.push(input.alias(at * row..(at + rows.len()) * row)?);
+        }
+        copy_buffers(device, sources.iter().map(Rows::buffer).zip(&mut targets)).map(drop)?;
+        let output = HbmBuffer::alloc(device, envelope * text)?;
+        run(device, envelope, [&input, &output])?;
+
+        let (mut sources, mut targets) = (Vec::new(), Vec::new());
+        for ItemRows { item, rows, at } in &batch.items {
+            let written = Rows::<bf16, Text>::new(&output, *at..at + rows.len())?.into_buffer();
+            match &mut outputs[*item] {
+                Some(split) => {
+                    sources.push(written);
+                    targets.push(split.alias(rows.start * text..rows.end * text)?);
+                }
+                whole => *whole = Some(written),
+            }
+        }
+        if !sources.is_empty() {
+            copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
+        }
     }
-    output.into_tensors()
+    (outputs.into_iter().zip(media))
+        .map(|(output, rows)| {
+            let output = output.expect("the launches embed every item");
+            Rows::<bf16, Text>::new(&output, 0..rows.len())?.into_tensor::<Chip>()
+        })
+        .collect()
 }
 
 fn embed_patches<E, R>(
     encoder: &E,
     device: &mut Device,
-    items: &[Rows<bf16, Symbol<E::Patch>>],
+    [input, output]: [&HbmBuffer; 2],
     [x, y]: &[HbmBuffer; 2],
-) -> Result<Vec<Rows<bf16, Symbol<E::Text>>>, Error>
+) -> Result<(), Error>
 where
     E: multimodal::Vision + Transfer<In<Dram> = E>,
     R: AxisName + Send + Sync,
     for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
     for<'a, 'x, 's> E::In<&'a Dram>: Module<VisionInput<'x, 's, E, R>, Output = ()>,
 {
-    let launch = Launch::new::<R, _>(device, items)?;
     let x: Offsets<R> = alias(x, ..)?;
     let y: Offsets<R> = alias(y, ..)?;
-    let patches: LaunchTensor<R, E::Patch> = alias(&launch.input, ..)?;
-    let mut rows: LaunchTensor<R, E::Text> = alias(&launch.output, ..)?;
+    let patches: LaunchTensor<R, E::Patch> = alias(input, ..)?;
+    let mut rows: LaunchTensor<R, E::Text> = alias(output, ..)?;
     let model = tree::borrow::<E>(encoder);
     let input = (&patches, &x, &y, &mut rows);
     let mut state = E::VisionState::default();
-    submit(device, &model, (input, &mut state), &mut ())?;
-    launch.rows()
+    submit(device, &model, (input, &mut state), &mut ())
 }
 
 fn embed_frames<E, R>(
     encoder: &E,
     device: &mut Device,
-    items: &[Rows<bf16, Symbol<E::Samples>>],
-) -> Result<Vec<Rows<bf16, Symbol<E::Text>>>, Error>
+    [input, output]: [&HbmBuffer; 2],
+) -> Result<(), Error>
 where
     E: multimodal::Audio + Transfer<In<Dram> = E>,
     R: AxisName + Send + Sync,
     for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
     for<'a, 'x, 's> E::In<&'a Dram>: Module<AudioInput<'x, 's, E, R>, Output = ()>,
 {
-    let launch = Launch::new::<R, _>(device, items)?;
-    let frames: LaunchTensor<R, E::Samples> = alias(&launch.input, ..)?;
-    let mut rows: LaunchTensor<R, E::Text> = alias(&launch.output, ..)?;
+    let frames: LaunchTensor<R, E::Samples> = alias(input, ..)?;
+    let mut rows: LaunchTensor<R, E::Text> = alias(output, ..)?;
     let model = tree::borrow::<E>(encoder);
     let mut state = E::AudioState::default();
-    submit(device, &model, ((&frames, &mut rows), &mut state), &mut ())?;
-    launch.rows()
+    submit(device, &model, ((&frames, &mut rows), &mut state), &mut ())
 }
 
-/// The envelopes of one launch, whose input rows its items fill in order.
-struct Launch<Text> {
-    input: HbmBuffer,
-    output: HbmBuffer,
-    output_ranges: Vec<Range<usize>>,
-    text: PhantomData<Text>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Dtype, device};
 
-impl<Text: M> Launch<Text> {
-    fn new<R: AxisName, Input: M>(
-        device: &mut Device,
-        items: &[Rows<bf16, Input>],
-    ) -> Result<Self, Error> {
-        let row = Rows::<bf16, Input>::bytes();
-        let ranges: Vec<Range<usize>> = (items.iter())
-            .scan(0, |at, rows| {
-                let start = *at;
-                *at += rows.len();
-                Some(start..*at)
-            })
-            .collect();
-        let input = HbmBuffer::alloc(device, R::SIZE * row)?;
-        let mut targets = (ranges.iter())
-            .map(|range| input.alias(range.start * row..range.end * row))
-            .collect::<Result<Vec<_>, _>>()?;
-        let sources = items.iter().map(|rows| rows.buffer());
-        copy_buffers(device, sources.zip(&mut targets)).map(drop)?;
-        let output = HbmBuffer::alloc(device, R::SIZE * Rows::<bf16, Text>::bytes())?;
-        Ok(Self {
-            input,
-            output,
-            output_ranges: ranges,
-            text: PhantomData,
-        })
-    }
-
-    fn rows(&self) -> Result<Vec<Rows<bf16, Text>>, Error> {
-        (self.output_ranges.iter())
-            .map(|range| Rows::new(&self.output, range.clone()))
-            .collect()
-    }
-}
-
-/// The output rows of each input of a call, collected launch by launch.
-struct Outputs<Text> {
-    slots: Vec<Slot>,
-    counts: Vec<usize>,
-    text: PhantomData<Text>,
-}
-
-/// Where the output rows of one input lie.
-enum Slot {
-    /// Those of the one launch that embeds the input, once it is submitted.
-    Single(Option<HbmBuffer>),
-    /// Memory that several launches' rows are copied to.
-    Split(HbmBuffer),
-}
-
-impl<Text: M> Outputs<Text> {
-    fn new(
-        device: &mut Device,
-        counts: impl Iterator<Item = usize>,
-        batches: &[Batch],
-    ) -> Result<Self, Error> {
-        let counts: Vec<_> = counts.collect();
-        let mut pieces = vec![0; counts.len()];
-        for item in batches.iter().flat_map(|batch| &batch.items) {
-            pieces[item.item] += 1;
+    /// Each input gets back its own rows in order: packed with others, split over launches or none.
+    #[tokio::test]
+    async fn returns_the_rows_of_each_input() -> Result<(), Error> {
+        axes![Width = 64];
+        const ENVELOPES: [usize; 2] = [2, 4];
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let mut inputs = Vec::new();
+        for (at, count) in [1, 2, 0, 9, 1].into_iter().enumerate() {
+            let values = (0..count * Width::SIZE * 2).map(|byte| (at * 50 + byte / 128) as u8);
+            let values: Vec<u8> = values.collect();
+            let host = Tensor::<host::Dram>::from_bytes(&values, vec![count, 64], Dtype::Bf16)?;
+            let placed: Tensor<device::Dram> = host.to_device(&mut device).await?;
+            inputs.push((values, Rows::<bf16, m![Width]>::of(&placed)?));
         }
-        let bytes = Rows::<bf16, Text>::bytes();
-        let slots = (counts.iter().zip(pieces))
-            .map(|(&count, pieces)| match (count, pieces) {
-                (0, 0) => Ok(Slot::Single(Some(HbmBuffer::alloc(device, 0usize)?))),
-                (0, _) => panic!("zero-row encoder item must not have launch rows"),
-                (_, 0) => panic!("non-empty encoder item has no launch rows"),
-                (_, 1) => Ok(Slot::Single(None)),
-                (_, _) => {
-                    let size = count.checked_mul(bytes).ok_or_else(|| {
-                        Error::InvalidInput("media output size overflows usize".into())
-                    })?;
-                    Ok(Slot::Split(HbmBuffer::alloc(device, size)?))
-                }
-            })
-            .collect::<Result<_, Error>>()?;
-        Ok(Self {
-            slots,
-            counts,
-            text: PhantomData,
-        })
-    }
-
-    /// Takes the `rows` a launch of `batch` writes, one run for each of its items.
-    fn keep(
-        &mut self,
-        device: &mut Device,
-        batch: &Batch,
-        rows: Vec<Rows<bf16, Text>>,
-    ) -> Result<(), Error> {
-        assert_eq!(
-            batch.items.len(),
-            rows.len(),
-            "launch output count must match packed items"
-        );
-        let row_bytes = Rows::<bf16, Text>::bytes();
-        let mut sources = Vec::new();
-        let mut targets = Vec::new();
-        for (item, rows) in batch.items.iter().zip(rows) {
-            match &mut self.slots[item.item] {
-                Slot::Single(slot) => {
-                    assert!(
-                        slot.is_none(),
-                        "single-piece encoder item received more than one output"
-                    );
-                    *slot = Some(rows.into_buffer());
-                }
-                Slot::Split(buffer) => {
-                    // The split allocation checked count * row_bytes; launch ranges fit that count.
-                    let start = item.rows.start * row_bytes;
-                    let end = item.rows.end * row_bytes;
-                    targets.push(buffer.alias(start..end)?);
-                    sources.push(rows.into_buffer());
-                }
-            }
-        }
-        if !sources.is_empty() {
-            copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
+        let media: Vec<_> = inputs.iter().map(|(_, rows)| rows.clone()).collect();
+        let batches = Batch::pack(media.iter().map(Rows::len), ENVELOPES[1]);
+        let mut taken = Vec::new();
+        let run = |device: &mut Device, envelope, [input, output]: [&HbmBuffer; 2]| {
+            taken.push(envelope);
+            let mut output = output.alias(..)?;
+            Ok(copy_buffers(device, [(input, &mut output)]).map(drop)?)
+        };
+        let outputs = embed::<_, m![Width]>(&mut device, &media, &batches, ENVELOPES, run)?;
+        assert_eq!(taken, [4, 4, 4, 2]);
+        assert_eq!(outputs.len(), inputs.len());
+        for ((values, _), output) in inputs.iter().zip(outputs) {
+            assert_eq!(output.shape(), [values.len() / 128, 64]);
+            assert_eq!(output.to_host(&mut device).await?.bytes()?, values);
         }
         Ok(())
-    }
-
-    fn into_tensors(self) -> Result<Vec<Tensor>, Error> {
-        (self.slots.into_iter().zip(self.counts))
-            .map(|(slot, count)| {
-                let buffer = match slot {
-                    Slot::Single(buffer) => buffer.expect("an encoder item has no output rows"),
-                    Slot::Split(buffer) => buffer,
-                };
-                Rows::<bf16, Text>::new(&buffer, 0..count)?.into_tensor::<Chip>()
-            })
-            .collect()
     }
 }

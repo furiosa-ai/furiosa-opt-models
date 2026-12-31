@@ -107,6 +107,8 @@ impl Place for Metadata<host::Dram> {
 pub(super) struct ItemRows {
     pub(super) item: usize,
     pub(super) rows: Range<usize>,
+    /// The first of them among the launch's rows.
+    pub(super) at: usize,
 }
 
 /// The consecutive item rows one launch embeds, and their total row count.
@@ -152,6 +154,7 @@ impl Batch {
                 batch.items.push(ItemRows {
                     item,
                     rows: start..end,
+                    at: batch.rows,
                 });
                 batch.rows += end - start;
                 start = end;
