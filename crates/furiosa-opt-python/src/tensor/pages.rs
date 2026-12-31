@@ -129,9 +129,7 @@ impl PagePool {
     #[new]
     fn new(py: Python<'_>, buffer_bytes: usize, buffer_count: usize) -> Result<Self, Error> {
         let geometry = Pages::new(buffer_bytes, buffer_count)?;
-        let buffer = py.detach(|| {
-            furiosa_opt_std::prelude::HostBuffer::zero(geometry.total)
-        })?;
+        let buffer = py.detach(|| furiosa_opt_std::prelude::HostBuffer::zero(geometry.total))?;
         let view = HostView::from(buffer);
         if !view.is_pinned(py) {
             return Err(PyRuntimeError::new_err(
