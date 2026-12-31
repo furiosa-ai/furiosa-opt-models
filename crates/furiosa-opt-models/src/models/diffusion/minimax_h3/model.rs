@@ -9,7 +9,7 @@ use super::parameters::Trees;
 use super::request::{Prompt, Request};
 use super::{AudioRows, VideoRows, audio, denoiser, video};
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
-use crate::models::diffusion::{Input, Latent, Output, Step};
+use crate::models::diffusion::{Input, Latent, Output, Program, Step};
 use crate::models::{Erased, Parameters, parameters, typed};
 use crate::tensor::alias;
 use crate::{Dtype, Error, Memory, Tensor, device, host};
@@ -29,16 +29,13 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
-    /// The size, as the hub spells it.
-    pub(crate) const SIZE: &'static str = "FL2VA";
-
     pub(crate) const CHIPS: usize = Chips::SIZE;
 
     pub(crate) const DEPTH: usize = DEPTH;
 
     /// How the pipeline's parameters move, read by [`Inputs`]: [`Trees`] in host memory, this on a
     /// device.
-    pub(crate) const OPS: &'static parameters::Ops = &parameters::Ops {
+    pub(crate) const OPS: Program = &parameters::Ops {
         stage: |checkpoint, inputs| {
             let staged = Trees::read(checkpoint.view(), typed(inputs))?.stage()?;
             Ok(Box::new(staged))

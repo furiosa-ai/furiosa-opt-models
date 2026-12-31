@@ -2,13 +2,12 @@
 //!
 //! Each row brings its own cache slot and history: the blocks of the positions it attends.
 
-use super::{Call, Check, Entry};
+use super::{Call, Check, Entry, Program};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::metadata::{Metadata, Packed, Plan};
 use crate::models::decoder::{Kind, Limits, cache};
 use crate::models::{parameters, submit, typed};
-use crate::registry::Candidate;
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Layers};
@@ -277,47 +276,47 @@ impl Entry {
             WINDOW,
         };
         Self {
-            candidate: Candidate {
-                architecture,
-                size,
-                chips: Chip::SIZE,
-                scope: "",
-                check,
-            },
-            kind: Kind::Tokens,
-            kv_cache: Dtype::Bf16,
-            adapter: None,
-            limits: |_| {
-                let bytes = Blocks::<KvHeads, Head>::BLOCK_BYTES;
-                limits::<FullWindows, SLIDING, FULL>(WINDOW, [bytes; 2])
-            },
-            pack: |packed, _| {
-                let pairs = PairFrequencies::<Head>::unscaled::<Head>(THETA)?;
-                let reads = [
-                    |rows: &[(usize, &[u32])]| {
-                        reads::<KvHeads, Head, SlidingWindows, Batch>(rows, WINDOW)
-                    },
-                    |rows: &[(usize, &[u32])]| {
-                        reads::<KvHeads, Head, FullWindows, Batch>(rows, usize::MAX)
-                    },
-                ];
-                let mut launches = stage::<Batch>(packed, &[pairs.pairs()], reads);
-                for launch in &mut launches {
-                    launch.arrays.extend(passes::<Batch, Pass, Pass>(launch));
-                }
-                Ok(launches)
-            },
-            ops: const { &parameters::Ops::tree::<K, ()>() },
-            forward: |parameters, device, call| {
-                let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
-                serve(kernel, device, call, rotation, |rows, mut views| {
-                    let mut longest =
-                        || alias(&Metadata::next_view(&mut views)?, ..).map_err(Error::from);
-                    Ok(Input {
-                        rows,
-                        longest: [longest()?, longest()?],
+            architecture,
+            size,
+            chips: Chip::SIZE,
+            scope: "",
+            check,
+            program: Program {
+                kind: Kind::Tokens,
+                kv_cache: Dtype::Bf16,
+                adapter: None,
+                limits: |_| {
+                    let bytes = Blocks::<KvHeads, Head>::BLOCK_BYTES;
+                    limits::<FullWindows, SLIDING, FULL>(WINDOW, [bytes; 2])
+                },
+                pack: |packed, _| {
+                    let pairs = PairFrequencies::<Head>::unscaled::<Head>(THETA)?;
+                    let reads = [
+                        |rows: &[(usize, &[u32])]| {
+                            reads::<KvHeads, Head, SlidingWindows, Batch>(rows, WINDOW)
+                        },
+                        |rows: &[(usize, &[u32])]| {
+                            reads::<KvHeads, Head, FullWindows, Batch>(rows, usize::MAX)
+                        },
+                    ];
+                    let mut launches = stage::<Batch>(packed, &[pairs.pairs()], reads);
+                    for launch in &mut launches {
+                        launch.arrays.extend(passes::<Batch, Pass, Pass>(launch));
+                    }
+                    Ok(launches)
+                },
+                ops: const { &parameters::Ops::tree::<K, ()>() },
+                forward: |parameters, device, call| {
+                    let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
+                    serve(kernel, device, call, rotation, |rows, mut views| {
+                        let mut longest =
+                            || alias(&Metadata::next_view(&mut views)?, ..).map_err(Error::from);
+                        Ok(Input {
+                            rows,
+                            longest: [longest()?, longest()?],
+                        })
                     })
-                })
+                },
             },
         }
     }
@@ -339,68 +338,69 @@ impl Entry {
             sliding,
         };
         Self {
-            candidate: Candidate {
-                architecture,
-                size,
-                chips: Chip::SIZE,
-                scope: "",
-                check,
-            },
-            kind: Kind::Tokens,
-            kv_cache: Dtype::Bf16,
-            adapter: None,
-            limits: |_| {
-                let bytes = [
-                    Blocks::<sliding::Heads, sliding::Head>::BLOCK_BYTES,
-                    Blocks::<full::Heads, full::Head>::BLOCK_BYTES,
-                ];
-                limits::<full::Windows, SLIDING, FULL>(WINDOW, bytes)
-            },
-            pack: |packed, _| {
-                let [own, global] = THETA;
-                let own = PairFrequencies::<sliding::Head>::unscaled::<sliding::Head>(own)?;
-                let global = PairFrequencies::<full::Rotated>::unscaled::<full::Head>(global)?;
-                let reads = [
-                    |rows: &[(usize, &[u32])]| {
-                        reads::<sliding::Heads, sliding::Head, sliding::Windows, Batch>(
-                            rows, WINDOW,
-                        )
-                    },
-                    |rows: &[(usize, &[u32])]| {
-                        reads::<full::Heads, full::Head, full::Windows, Batch>(rows, usize::MAX)
-                    },
-                ];
-                let mut launches = stage::<Batch>(packed, &[own.pairs(), global.pairs()], reads);
-                for launch in &mut launches {
-                    launch
-                        .arrays
-                        .extend(passes::<Batch, SlidingPass, FullPass>(launch));
-                }
-                Ok(launches)
-            },
-            ops: const { &parameters::Ops::tree::<K, ()>() },
-            forward: |parameters, device, call| {
-                let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
-                serve(
-                    kernel,
-                    device,
-                    call,
-                    |views| {
-                        Ok(Rotations {
-                            sliding: rotation(views)?,
-                            full: rotation(views)?,
-                        })
-                    },
-                    |rows, mut views| {
-                        Ok(Input {
-                            rows,
-                            longest: (
-                                alias(&Metadata::next_view(&mut views)?, ..)?,
-                                alias(&Metadata::next_view(&mut views)?, ..)?,
-                            ),
-                        })
-                    },
-                )
+            architecture,
+            size,
+            chips: Chip::SIZE,
+            scope: "",
+            check,
+            program: Program {
+                kind: Kind::Tokens,
+                kv_cache: Dtype::Bf16,
+                adapter: None,
+                limits: |_| {
+                    let bytes = [
+                        Blocks::<sliding::Heads, sliding::Head>::BLOCK_BYTES,
+                        Blocks::<full::Heads, full::Head>::BLOCK_BYTES,
+                    ];
+                    limits::<full::Windows, SLIDING, FULL>(WINDOW, bytes)
+                },
+                pack: |packed, _| {
+                    let [own, global] = THETA;
+                    let own = PairFrequencies::<sliding::Head>::unscaled::<sliding::Head>(own)?;
+                    let global = PairFrequencies::<full::Rotated>::unscaled::<full::Head>(global)?;
+                    let reads = [
+                        |rows: &[(usize, &[u32])]| {
+                            reads::<sliding::Heads, sliding::Head, sliding::Windows, Batch>(
+                                rows, WINDOW,
+                            )
+                        },
+                        |rows: &[(usize, &[u32])]| {
+                            reads::<full::Heads, full::Head, full::Windows, Batch>(rows, usize::MAX)
+                        },
+                    ];
+                    let mut launches =
+                        stage::<Batch>(packed, &[own.pairs(), global.pairs()], reads);
+                    for launch in &mut launches {
+                        launch
+                            .arrays
+                            .extend(passes::<Batch, SlidingPass, FullPass>(launch));
+                    }
+                    Ok(launches)
+                },
+                ops: const { &parameters::Ops::tree::<K, ()>() },
+                forward: |parameters, device, call| {
+                    let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
+                    serve(
+                        kernel,
+                        device,
+                        call,
+                        |views| {
+                            Ok(Rotations {
+                                sliding: rotation(views)?,
+                                full: rotation(views)?,
+                            })
+                        },
+                        |rows, mut views| {
+                            Ok(Input {
+                                rows,
+                                longest: (
+                                    alias(&Metadata::next_view(&mut views)?, ..)?,
+                                    alias(&Metadata::next_view(&mut views)?, ..)?,
+                                ),
+                            })
+                        },
+                    )
+                },
             },
         }
     }

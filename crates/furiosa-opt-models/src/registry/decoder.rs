@@ -281,7 +281,7 @@ mod tests {
     use crate::Error;
     use crate::checkpoint::Checkpoint;
     use crate::models::decoder::{Kind, Options};
-    use crate::registry::Candidate;
+    use crate::registry::select;
     use crate::{Dtype, Tensor, host};
     use furiosa_opt_std::prelude::AxisName;
     use serde_json::{Value, json};
@@ -291,22 +291,22 @@ mod tests {
     #[test]
     fn serves_the_kind_of_its_architecture() {
         for listed in DECODERS {
-            let expected = match listed.candidate.architecture {
+            let expected = match listed.architecture {
                 "Qwen3Model" => Kind::Hidden,
                 "Qwen3ForSequenceClassification" => Kind::Scores,
                 _ => Kind::Tokens,
             };
-            let chips = if listed.candidate.size == "Mistral-Nemo-12B" {
+            let chips = if listed.size == "Mistral-Nemo-12B" {
                 2
             } else {
                 1
             };
             assert_eq!(
-                (listed.kind, listed.candidate.chips),
+                (listed.program.kind, listed.chips),
                 (expected, chips),
                 "{} {}",
-                listed.candidate.architecture,
-                listed.candidate.size
+                listed.architecture,
+                listed.size
             );
         }
     }
@@ -340,8 +340,7 @@ mod tests {
         let options = Options::new().architecture("Qwen3Model");
         let scope = |names: &[&str]| {
             let source = holding(published(), names);
-            Candidate::select(DECODERS, source.view(), &options)
-                .map(|listed| listed.candidate.scope)
+            select(DECODERS, source.view(), &options).map(|listed| listed.scope)
         };
         let check = |config, names: &[&str]| {
             config::qwen3::base::<QWEN3_0_6B>(holding(config, names).view(), "")
@@ -414,7 +413,7 @@ mod tests {
             ..Default::default()
         };
         for options in [Options::new(), Options::new().batch_invariant()] {
-            let listed = Candidate::select(DECODERS, source.view(), &options).unwrap();
+            let listed = select(DECODERS, source.view(), &options).unwrap();
             assert!(std::ptr::eq(listed, &DECODERS[0]));
         }
     }
@@ -507,7 +506,7 @@ mod tests {
                 };
                 let options = Options::new().architecture(architecture);
                 let source = source.view().quantized(asked)?;
-                Candidate::select(DECODERS, source, &options).map(|listed| listed.candidate.size)
+                select(DECODERS, source, &options).map(|listed| listed.size)
             };
             let with = |declared: &Value| {
                 let mut config = config.clone();

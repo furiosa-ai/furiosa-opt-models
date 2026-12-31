@@ -1,13 +1,12 @@
 //! Decoders that run each part of a call as one launch over one view of every layer's cache blocks.
 
-use super::{Call, Check, Entry};
+use super::{Call, Check, Entry, Program};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::adapters::{Adapter, SLOTS};
 use crate::models::decoder::metadata::Metadata;
 use crate::models::decoder::{AdapterLimits, Kind, Limits, cache};
 use crate::models::{Constants, parameters, submit, typed};
-use crate::registry::Candidate;
 use crate::tensor::{Dtype, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
@@ -102,24 +101,26 @@ impl Entry {
             Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], O>, Output = ()>,
     {
         Self {
-            candidate: Candidate {
-                architecture,
-                size,
-                chips: <D as Module<Args<C, [decoder::Layer<()>; N], O>>>::TOPOLOGY.chips as usize,
-                scope: "",
-                check,
-            },
-            kind: O::KIND,
-            kv_cache: Dtype::Bf16,
-            limits: limits::<C, N, 0>,
-            adapter: None,
-            pack: |packed, batch_invariant| Ok(vec![packed.finish::<C>(batch_invariant)?]),
-            ops: const { &parameters::Ops::tree::<D, Masks<decoder::Windows<C>>>() },
-            forward: |parameters, device, call| {
-                let (decoder, masks) = typed::<Placed<D, C>>(parameters);
-                run::<O, C>(masks, device, call, |device, input, blocks, _, _| {
-                    start::<D, O, _, C, N>(decoder, device, input, blocks, |_| Default::default())
-                })
+            architecture,
+            size,
+            chips: <D as Module<Args<C, [decoder::Layer<()>; N], O>>>::TOPOLOGY.chips as usize,
+            scope: "",
+            check,
+            program: Program {
+                kind: O::KIND,
+                kv_cache: Dtype::Bf16,
+                limits: limits::<C, N, 0>,
+                adapter: None,
+                pack: |packed, batch_invariant| Ok(vec![packed.finish::<C>(batch_invariant)?]),
+                ops: const { &parameters::Ops::tree::<D, Masks<decoder::Windows<C>>>() },
+                forward: |parameters, device, call| {
+                    let (decoder, masks) = typed::<Placed<D, C>>(parameters);
+                    run::<O, C>(masks, device, call, |device, input, blocks, _, _| {
+                        start::<D, O, _, C, N>(decoder, device, input, blocks, |_| {
+                            Default::default()
+                        })
+                    })
+                },
             },
         }
     }
@@ -149,48 +150,58 @@ impl Entry {
         <decoder::Adapter<C, N, Dram> as Transfer>::In<host::Storage>: Load,
         <decoder::Adapter<C, N, Dram> as Transfer>::In<host::Dram>: Send + Sync + 'static,
     {
+        let dense = Self::dense::<D, O, C, N>(architecture, size, check);
         Self {
-            limits: limits::<C, N, SLOTS>,
-            adapter: Some(Adapter::<host::Storage>::stored::<decoder::Adapter<C, N, Dram>>),
-            pack: |packed, batch_invariant| {
-                for adapter in packed.adapters() {
-                    adapter.of::<decoder::Adapter<C, N, Dram>>()?;
-                }
-                Ok(vec![packed.finish::<C>(batch_invariant)?])
+            program: Program {
+                limits: limits::<C, N, SLOTS>,
+                adapter: Some(Adapter::<host::Storage>::stored::<decoder::Adapter<C, N, Dram>>),
+                pack: |packed, batch_invariant| {
+                    for adapter in packed.adapters() {
+                        adapter.of::<decoder::Adapter<C, N, Dram>>()?;
+                    }
+                    Ok(vec![packed.finish::<C>(batch_invariant)?])
+                },
+                forward: |parameters, device, call| {
+                    let (decoder, masks) = typed::<Placed<D, C>>(parameters);
+                    run::<O, C>(
+                        masks,
+                        device,
+                        call,
+                        |device, input, blocks, adapters, mut views| {
+                            let Some(held) =
+                                Adapter::held::<decoder::Adapter<C, N, Dram>>(adapters)?
+                            else {
+                                return start::<D, O, _, C, N>(
+                                    decoder,
+                                    device,
+                                    input,
+                                    blocks,
+                                    |_| Default::default(),
+                                );
+                            };
+                            // The slots' selections, one for each rank width, follow every other
+                            // array.
+                            let selections = (
+                                Adapter::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
+                                Adapter::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
+                            );
+                            let slot = |at| -> decoder::Layer<Held<'_, C>> {
+                                let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
+                                (Default::default(), states)
+                            };
+                            start::<D::Adapted, O, _, C, N>(
+                                decoder.adapting(),
+                                device,
+                                input,
+                                blocks,
+                                slot,
+                            )
+                        },
+                    )
+                },
+                ..dense.program
             },
-            forward: |parameters, device, call| {
-                let (decoder, masks) = typed::<Placed<D, C>>(parameters);
-                run::<O, C>(
-                    masks,
-                    device,
-                    call,
-                    |device, input, blocks, adapters, mut views| {
-                        let Some(held) = Adapter::held::<decoder::Adapter<C, N, Dram>>(adapters)?
-                        else {
-                            return start::<D, O, _, C, N>(decoder, device, input, blocks, |_| {
-                                Default::default()
-                            });
-                        };
-                        // The slots' selections, one for each rank width, follow every other array.
-                        let selections = (
-                            Adapter::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
-                            Adapter::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
-                        );
-                        let slot = |at| -> decoder::Layer<Held<'_, C>> {
-                            let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
-                            (Default::default(), states)
-                        };
-                        start::<D::Adapted, O, _, C, N>(
-                            decoder.adapting(),
-                            device,
-                            input,
-                            blocks,
-                            slot,
-                        )
-                    },
-                )
-            },
-            ..Self::dense::<D, O, C, N>(architecture, size, check)
+            ..dense
         }
     }
 }

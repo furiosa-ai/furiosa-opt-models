@@ -3,9 +3,9 @@
 use super::metadata::{Batch, Metadata};
 use super::{Clip, Image, Options};
 use crate::Error;
-use crate::checkpoint::{Load, Transfer, tree};
+use crate::checkpoint::{Load, Transfer, View, tree};
 use crate::models::{parameters, submit, typed};
-use crate::registry::Candidate;
+use crate::registry::Entry;
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::modules::multimodal;
@@ -17,11 +17,10 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// One vision encoder: what the registry chooses it by, what its calls take and return, and the
-/// functions of its type that run them.
+/// What the calls of one vision encoder take and return, and the functions of its type that run
+/// them.
 #[derive(Debug)]
-pub(crate) struct VisionEntry {
-    pub(super) candidate: Candidate<Options>,
+pub(crate) struct VisionProgram {
     /// Values of an input row.
     pub(super) input: usize,
     /// Values of an output row.
@@ -35,26 +34,13 @@ pub(crate) struct VisionEntry {
         fn(&dyn Any, &mut Device, &[Image], &Metadata) -> Result<Vec<Tensor>, Error>,
 }
 
-/// As [`VisionEntry`], one audio encoder, whose calls read no metadata.
+/// As [`VisionProgram`], that of one audio encoder, whose calls read no metadata.
 #[derive(Debug)]
-pub(crate) struct AudioEntry {
-    pub(super) candidate: Candidate<Options>,
+pub(crate) struct AudioProgram {
     pub(super) input: usize,
     pub(super) output: usize,
     pub(super) ops: &'static parameters::Ops,
     pub(super) forward: fn(&dyn Any, &mut Device, &[Clip]) -> Result<Vec<Tensor>, Error>,
-}
-
-impl AsRef<Candidate<Options>> for VisionEntry {
-    fn as_ref(&self) -> &Candidate<Options> {
-        &self.candidate
-    }
-}
-
-impl AsRef<Candidate<Options>> for AudioEntry {
-    fn as_ref(&self) -> &Candidate<Options> {
-        &self.candidate
-    }
 }
 
 type LaunchTensor<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
@@ -78,9 +64,13 @@ type AudioInput<'x, 's, E, R> = (
     &'s mut <E as multimodal::Audio>::AudioState,
 );
 
-impl VisionEntry {
-    /// The vision path of `E`, chosen as `candidate`.
-    pub(crate) const fn new<E>(candidate: Candidate<Options>) -> Self
+impl Entry<Options, VisionProgram> {
+    /// The vision path of `E`.
+    pub(crate) const fn vision<E>(
+        architecture: &'static str,
+        size: &'static str,
+        check: fn(View<'_>, &Options) -> Result<(), Error>,
+    ) -> Self
     where
         E: multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
         E::In<host::Storage>: Load + 'static,
@@ -95,19 +85,29 @@ impl VisionEntry {
             assert!(E::SmallRows::SIZE <= E::LargeRows::SIZE);
         }
         Self {
-            candidate,
-            input: E::Patch::SIZE,
-            output: E::Text::SIZE,
-            ops: const { &parameters::Ops::tree::<E, ()>() },
-            pack: Metadata::images::<E>,
-            forward: embed_vision::<E>,
+            architecture,
+            size,
+            chips: Chip::SIZE,
+            scope: "",
+            check,
+            program: VisionProgram {
+                input: E::Patch::SIZE,
+                output: E::Text::SIZE,
+                ops: const { &parameters::Ops::tree::<E, ()>() },
+                pack: Metadata::images::<E>,
+                forward: embed_vision::<E>,
+            },
         }
     }
 }
 
-impl AudioEntry {
-    /// The audio path of `E`, chosen as `candidate`.
-    pub(crate) const fn new<E>(candidate: Candidate<Options>) -> Self
+impl Entry<Options, AudioProgram> {
+    /// The audio path of `E`.
+    pub(crate) const fn audio<E>(
+        architecture: &'static str,
+        size: &'static str,
+        check: fn(View<'_>, &Options) -> Result<(), Error>,
+    ) -> Self
     where
         E: multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,
         E::In<host::Storage>: Load + 'static,
@@ -122,11 +122,17 @@ impl AudioEntry {
             assert!(E::SmallRows::SIZE <= E::LargeRows::SIZE);
         }
         Self {
-            candidate,
-            input: E::Samples::SIZE,
-            output: E::Text::SIZE,
-            ops: const { &parameters::Ops::tree::<E, ()>() },
-            forward: embed_audio::<E>,
+            architecture,
+            size,
+            chips: Chip::SIZE,
+            scope: "",
+            check,
+            program: AudioProgram {
+                input: E::Samples::SIZE,
+                output: E::Text::SIZE,
+                ops: const { &parameters::Ops::tree::<E, ()>() },
+                forward: embed_audio::<E>,
+            },
         }
     }
 }

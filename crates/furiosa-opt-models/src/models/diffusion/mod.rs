@@ -12,11 +12,10 @@
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::diffusion::minimax_h3 as config;
-use crate::models::{Model, Parameters};
-use crate::registry::{self, Candidate};
+use crate::models::{Model, Parameters, parameters};
+use crate::registry;
 use crate::{Memory, Tensor, device, host};
 use furiosa_opt_std::prelude::Device;
-use minimax_h3::Placed;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -24,7 +23,12 @@ use std::sync::Arc;
 
 pub(crate) mod minimax_h3;
 
+pub(crate) use minimax_h3::Placed;
+
 pub use super::Options;
+
+/// How the parameters of a pipeline the registry lists move; its component views run it.
+pub(crate) type Program = &'static parameters::Ops;
 
 /// Diffusion pipeline root in memory `X`.
 pub type Diffusion<X = device::Dram> = Model<Pipeline, X>;
@@ -34,7 +38,7 @@ impl Diffusion<host::Storage> {
     /// `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let source = checkpoint.view();
-        let listed = Candidate::select(registry::DIFFUSIONS, source, &options)?;
+        let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
         let inputs = config::check(source)?;
         let pipeline = Pipeline {
             spec: Spec {
@@ -45,7 +49,7 @@ impl Diffusion<host::Storage> {
                 boundary: None,
             },
         };
-        let parameters = Parameters::new(checkpoint.clone(), inputs, Placed::OPS);
+        let parameters = Parameters::new(checkpoint.clone(), inputs, listed.program);
         Ok(Self::from_kind(pipeline, parameters, None))
     }
 }

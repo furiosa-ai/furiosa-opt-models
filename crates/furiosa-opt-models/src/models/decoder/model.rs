@@ -7,7 +7,7 @@ use crate::Error;
 use crate::checkpoint::config::common::{classifier::Tokens, quantization::QuantConfig};
 use crate::checkpoint::{Checkpoint, View};
 use crate::models::{self, HostTensors, Parameters};
-use crate::registry::{self, Candidate};
+use crate::registry;
 use crate::tensor::{Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::decoder::COLUMNS;
 use furiosa_opt_std::prelude::Device;
@@ -34,7 +34,7 @@ impl<const K: Kind, X: Memory> Model<K, X> {
     /// Validate `checkpoint`, a PEFT LoRA checkpoint, as an adapter this model's calls run with; a
     /// model whose spec holds no adapter refuses it as unsupported.
     pub fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        match self.kind.listed.adapter {
+        match self.kind.listed.program.adapter {
             Some(stored) => stored(checkpoint),
             None => Err(Error::Unsupported {
                 name: "adapters".into(),
@@ -49,8 +49,8 @@ impl<const K: Kind> Model<K, host::Storage> {
     /// parameters and opening no device; refuses a checkpoint of another root.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let source = checkpoint.view().quantized(options.quantization)?;
-        let listed = Candidate::select(registry::DECODERS, source, &options)?;
-        if listed.kind != K {
+        let listed = registry::select(registry::DECODERS, source, &options)?;
+        if listed.program.kind != K {
             let served = match K {
                 Kind::Hidden => "hidden states",
                 Kind::Tokens => "a causal language model",
@@ -67,13 +67,13 @@ impl<const K: Kind> Model<K, host::Storage> {
             prompt_slots,
             cache,
             adapters,
-        } = (listed.limits)(options.batch_invariant);
+        } = (listed.program.limits)(options.batch_invariant);
         let spec = Spec {
-            architecture: listed.candidate.architecture,
-            size: listed.candidate.size,
+            architecture: listed.architecture,
+            size: listed.size,
             precision: QuantConfig::precision(source)?,
-            kv_cache: listed.kv_cache,
-            chips: listed.candidate.chips,
+            kv_cache: listed.program.kv_cache,
+            chips: listed.chips,
             window,
             rows,
             prompt_slots,
@@ -81,7 +81,7 @@ impl<const K: Kind> Model<K, host::Storage> {
             adapters,
             num_labels: match K {
                 Kind::Hidden | Kind::Tokens => None,
-                Kind::Scores => Some(Decoding::<K>::labels(source, listed.candidate.scope)?),
+                Kind::Scores => Some(Decoding::<K>::labels(source, listed.scope)?),
             },
         };
         if let Some(refusal) = options.refusal(&spec) {
@@ -94,8 +94,8 @@ impl<const K: Kind> Model<K, host::Storage> {
         };
         let parameters = Parameters::new(
             checkpoint.clone().unnest_language()?,
-            (listed.candidate.scope, options.quantization),
-            listed.ops,
+            (listed.scope, options.quantization),
+            listed.program.ops,
         );
         let updated = (K == Kind::Scores).then_some(Decoding::updated as _);
         Ok(Self::from_kind(decoding, parameters, updated))
@@ -118,9 +118,9 @@ impl<const K: Kind> Model<K, device::Dram> {
             batch_invariant,
             ..
         } = self.kind;
-        let limits = (listed.limits)(batch_invariant);
+        let limits = (listed.program.limits)(batch_invariant);
         Packed::metadata(sequences, &limits, &caches, |part| {
-            (listed.pack)(part, batch_invariant)
+            (listed.program.pack)(part, batch_invariant)
         })
     }
 
@@ -159,7 +159,7 @@ impl<const K: Kind> Model<K, device::Dram> {
             metadata,
             caches: caches.iter_mut().map(BorrowMut::borrow_mut).collect(),
         };
-        (listed.forward)(self.parameters.loaded()?, device, call)
+        (listed.program.forward)(self.parameters.loaded()?, device, call)
     }
 }
 
@@ -176,8 +176,7 @@ impl<const K: Kind> Decoding<K> {
     /// head.
     fn updated(&self, updates: HostTensors<'_>) -> Result<Self, Error> {
         let mut updated = self.clone();
-        let found =
-            updates.read(|source| Self::score_labels(source, self.listed.candidate.scope))?;
+        let found = updates.read(|source| Self::score_labels(source, self.listed.scope))?;
         if let Some((name, count)) = found {
             updated.spec.num_labels = Some(Self::checked_labels(&name, count)?);
         }
@@ -474,7 +473,7 @@ mod tests {
     fn refuses_a_bad_label_count_before_overwriting() {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let listed = (registry::DECODERS.iter())
-            .find(|listed| listed.kind == Kind::Scores)
+            .find(|listed| listed.program.kind == Kind::Scores)
             .unwrap();
         let decoding = Decoding {
             listed,
@@ -494,7 +493,7 @@ mod tests {
             },
         };
         // Parameters of no decoder's type, which a delta that reached them would fail to write.
-        let parameters = Parameters::hold((), listed.ops);
+        let parameters = Parameters::hold((), listed.program.ops);
         let mut decoder =
             Classifier::<device::Dram>::from_kind(decoding, parameters, Some(Decoding::updated));
         let labels = COLUMNS + 1;

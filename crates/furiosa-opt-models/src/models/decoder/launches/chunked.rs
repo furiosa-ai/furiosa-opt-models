@@ -1,13 +1,12 @@
 //! Decoders whose launches each attend one prompt chunk, or rows that each attend alone over their
 //! history: Mistral-NeMo, on two chips.
 
-use super::{Call, Check, Entry};
+use super::{Call, Check, Entry, Program};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::metadata::{Metadata, Packed, Plan, Request};
 use crate::models::decoder::{Kind, Limits, cache};
 use crate::models::{parameters, submit, typed};
-use crate::registry::Candidate;
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::mistral::Head;
@@ -174,38 +173,39 @@ impl Entry {
         for<'i, 'c> K: Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
     {
         Self {
-            candidate: Candidate {
-                architecture,
-                size,
-                chips: <K as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize,
-                scope: "",
-                check,
+            architecture,
+            size,
+            chips: <K as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize,
+            scope: "",
+            check,
+            program: Program {
+                kind: Kind::Tokens,
+                kv_cache: Dtype::F8E4M3,
+                limits: |_| Limits {
+                    window: WINDOW,
+                    rows: MaxRows::SIZE,
+                    prompt_slots: None,
+                    cache: vec![cache::Spec::paged(
+                        (0..DEPTH).collect(),
+                        AttnBlocks::BLOCK_BYTES,
+                        cache::Window::Full,
+                    )],
+                    adapters: None,
+                },
+                adapter: None,
+                pack: |packed, batch_invariant| {
+                    let tiling = match batch_invariant {
+                        true => Tiling::Fixed,
+                        false => Tiling::Adaptive,
+                    };
+                    let requests =
+                        (packed.requests(0).iter()).map(|own| (own.rows.len(), own.cached));
+                    let works = Work::split(requests, tiling).into_iter();
+                    Ok(works.map(|work| work.stage(packed, tiling)).collect())
+                },
+                ops: const { &parameters::Ops::tree::<K, ()>() },
+                forward: forward::<K>,
             },
-            kind: Kind::Tokens,
-            kv_cache: Dtype::F8E4M3,
-            limits: |_| Limits {
-                window: WINDOW,
-                rows: MaxRows::SIZE,
-                prompt_slots: None,
-                cache: vec![cache::Spec::paged(
-                    (0..DEPTH).collect(),
-                    AttnBlocks::BLOCK_BYTES,
-                    cache::Window::Full,
-                )],
-                adapters: None,
-            },
-            adapter: None,
-            pack: |packed, batch_invariant| {
-                let tiling = match batch_invariant {
-                    true => Tiling::Fixed,
-                    false => Tiling::Adaptive,
-                };
-                let requests = (packed.requests(0).iter()).map(|own| (own.rows.len(), own.cached));
-                let works = Work::split(requests, tiling).into_iter();
-                Ok(works.map(|work| work.stage(packed, tiling)).collect())
-            },
-            ops: const { &parameters::Ops::tree::<K, ()>() },
-            forward: forward::<K>,
         }
     }
 }

@@ -18,13 +18,13 @@ mod launch;
 mod metadata;
 
 pub use super::Options;
-pub(crate) use launch::{AudioEntry, VisionEntry};
+pub(crate) use launch::{AudioProgram, VisionProgram};
 pub use metadata::Metadata;
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::models::{Model, Parameters};
-use crate::registry::{self, Candidate};
+use crate::registry::{self, Entry};
 use crate::{Dtype, Memory, Quantization, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
 
@@ -34,13 +34,13 @@ pub type Vision<X = device::Dram> = Model<Visual, X>;
 impl Vision<host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let listed = Candidate::select(registry::VISION_ENCODERS, checkpoint.view(), &options)?;
+        let listed = registry::select(registry::VISION_ENCODERS, checkpoint.view(), &options)?;
         let kind = Visual {
-            spec: Spec::new(&listed.candidate, listed.input, listed.output),
+            spec: Spec::new(listed, listed.program.input, listed.program.output),
             listed,
         };
-        let opening = (listed.candidate.scope, None::<Quantization>);
-        let parameters = Parameters::new(checkpoint.clone(), opening, listed.ops);
+        let opening = (listed.scope, None::<Quantization>);
+        let parameters = Parameters::new(checkpoint.clone(), opening, listed.program.ops);
         Ok(Self::from_kind(kind, parameters, None))
     }
 }
@@ -55,7 +55,7 @@ impl<X: Memory> Vision<X> {
     /// each patch's place in the position table. It refuses patches of another width, and a position
     /// past the table.
     pub fn metadata(&self, images: &[Image]) -> Result<Metadata<host::Dram>, Error> {
-        (self.kind.listed.pack)(images)
+        (self.kind.listed.program.pack)(images)
     }
 }
 
@@ -69,7 +69,7 @@ impl Vision<device::Dram> {
         images: &[Image],
         metadata: &Metadata,
     ) -> Result<Vec<Tensor>, Error> {
-        (self.kind.listed.forward)(self.parameters.loaded()?, device, images, metadata)
+        (self.kind.listed.program.forward)(self.parameters.loaded()?, device, images, metadata)
     }
 }
 
@@ -79,13 +79,13 @@ pub type Audio<X = device::Dram> = Model<Auditory, X>;
 impl Audio<host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let listed = Candidate::select(registry::AUDIO_ENCODERS, checkpoint.view(), &options)?;
+        let listed = registry::select(registry::AUDIO_ENCODERS, checkpoint.view(), &options)?;
         let kind = Auditory {
-            spec: Spec::new(&listed.candidate, listed.input, listed.output),
+            spec: Spec::new(listed, listed.program.input, listed.program.output),
             listed,
         };
-        let opening = (listed.candidate.scope, None::<Quantization>);
-        let parameters = Parameters::new(checkpoint.clone(), opening, listed.ops);
+        let opening = (listed.scope, None::<Quantization>);
+        let parameters = Parameters::new(checkpoint.clone(), opening, listed.program.ops);
         Ok(Self::from_kind(kind, parameters, None))
     }
 }
@@ -95,7 +95,7 @@ impl Audio<device::Dram> {
     /// once the device accepted the launches; it waits for no transfer and refuses frames of another
     /// width.
     pub fn forward(&self, device: &mut Device, clips: &[Clip]) -> Result<Vec<Tensor>, Error> {
-        (self.kind.listed.forward)(self.parameters.loaded()?, device, clips)
+        (self.kind.listed.program.forward)(self.parameters.loaded()?, device, clips)
     }
 }
 
@@ -163,13 +163,13 @@ pub struct Spec {
 }
 
 impl Spec {
-    /// That of the encoder `candidate`, whose rows hold `input` values and `output`.
-    fn new(candidate: &Candidate<Options>, input: usize, output: usize) -> Self {
+    /// That of the encoder `listed`, whose rows hold `input` values and `output`.
+    fn new<Program>(listed: &Entry<Options, Program>, input: usize, output: usize) -> Self {
         Self {
-            architecture: candidate.architecture,
-            size: candidate.size,
+            architecture: listed.architecture,
+            size: listed.size,
             precision: Dtype::Bf16,
-            chips: candidate.chips,
+            chips: listed.chips,
             input,
             output,
         }
@@ -180,14 +180,14 @@ impl Spec {
 #[derive(Clone, Debug)]
 pub struct Visual {
     spec: Spec,
-    listed: &'static VisionEntry,
+    listed: &'static Entry<Options, VisionProgram>,
 }
 
 /// What an audio encoder root holds beside its parameters.
 #[derive(Clone, Debug)]
 pub struct Auditory {
     spec: Spec,
-    listed: &'static AudioEntry,
+    listed: &'static Entry<Options, AudioProgram>,
 }
 
 /// The rows of `tensor`, refused unless it is two-dimensional BF16.
