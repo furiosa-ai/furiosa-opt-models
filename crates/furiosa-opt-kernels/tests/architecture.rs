@@ -165,6 +165,127 @@ const PUBLISHED: &[&str] = &["deepseek_v2"];
 /// Every layer, below the ones that may name it.
 const LAYERS: &[&str] = &["tensor", "primitives", "functional", "modules", "models"];
 
+/// The functions of `functional`, by the module that owns each: the names of `torch.nn.functional`
+/// and `torch`.
+const CANONICAL: &[(&str, &[&str])] = &[
+    (
+        "activation/mod.rs",
+        &[
+            "gelu",
+            "gelu_tanh",
+            "quick_gelu",
+            "sigmoid",
+            "silu",
+            "softplus",
+            "swiglu",
+            "tanh",
+        ],
+    ),
+    ("attention/mod.rs", &["scaled_dot_product_attention"]),
+    ("collective/mod.rs", &["all_gather", "all_reduce"]),
+    ("convolution/mod.rs", &["conv1d", "interpolate", "unfold"]),
+    (
+        "elementwise/mod.rs",
+        &["add", "addcmul", "cast", "clamp", "lerp", "mul"],
+    ),
+    ("embedding/mod.rs", &["embedding", "scatter"]),
+    ("linear/mod.rs", &["argmax", "linear"]),
+    ("normalization/mod.rs", &["layer_norm", "rms_norm"]),
+    ("quantization/mod.rs", &["quantize"]),
+    ("rotary/mod.rs", &["rotate"]),
+    ("routing.rs", &["normalize", "topk"]),
+    ("shape/mod.rs", &["cat", "reshape"]),
+];
+
+/// What the compiler's own library calls the lanes, tags and casts of a pass, and an allocation.
+/// `tensor` and `primitives` have names of their own for each.
+const VISA: &[&str] = &[
+    "furiosa_opt_std",
+    ".narrow(",
+    ".widen(",
+    "BitReq",
+    "TagGuard",
+    "Branched",
+    "CommitScalar",
+    "FetchCast",
+    "CastEngineCast",
+    "DmTensor::new",
+    "HbmTensor::new",
+];
+
+/// The views that nothing proves, or that `tensor::view` names. A buffer's `alias` takes its bytes.
+const RAW_VIEW: &[&str] = &[
+    ".reshape(",
+    ".reshape::<",
+    ".relabel(",
+    ".relabel::<",
+    ".alias()",
+    ".alias::<",
+    ".tile::<m![",
+    ".pad::<",
+];
+
+/// How a name says what holds a value or how it is computed, which its type or its module says.
+const BANNED_SUFFIXES: &[&str] = &[
+    "_dm",
+    "_hbm",
+    "_vrf",
+    "_trf",
+    "_held",
+    "_carried",
+    "_staged",
+    "_live",
+    "_tile",
+    "_tiles",
+    "_rows",
+    "_views",
+    "_window",
+    "_blocked",
+    "_panel",
+    "_panels",
+    "_prefix",
+    "_spread",
+    "_interleaved",
+    "_parts",
+    "_bands",
+    "_groups",
+    "_heads",
+    "_sums",
+    "_wide",
+    "_single",
+    "_fp8",
+    "_nvfp4",
+    "_codes",
+    "_scalar",
+    "_unweighted",
+    "_retained",
+    "_inner",
+    "_helper",
+    "_impl",
+    "_fn",
+    "_raw",
+    "_direct",
+    "_fast",
+];
+
+/// The traits that another crate implements.
+const BOUNDARIES: &[&str] = &[
+    "Audio",
+    "Build",
+    "Child",
+    "Memory",
+    "Module",
+    "Patch",
+    "RowEncoder",
+    "Transfer",
+    "Vision",
+    "Visit",
+];
+
+/// Makes the sizes a span names the constant arguments of its views, which only the span's own
+/// parameters can be.
+const EXTENT: &str = "Extent";
+
 /// Every Rust file of the crate's `folder`, by its path from the crate.
 fn sources(folder: &str) -> Vec<(String, String)> {
     fn visit(folder: &Path, files: &mut Vec<PathBuf>) {
@@ -209,6 +330,37 @@ fn shipped(text: &str) -> &str {
         item.contains("mod ") && item.ends_with("tests {")
     });
     tests.map_or(text, |(at, _)| &text[..at])
+}
+
+/// The free functions of a file's shipped `text`: what comes before each `fn`, and its name.
+fn free_functions(text: &str) -> Vec<(&str, &str)> {
+    let mut previous = "";
+    (shipped(text).lines())
+        .filter(|line| {
+            let tested = std::mem::replace(&mut previous, line) == "#[cfg(test)]";
+            !tested && !line.starts_with([' ', '/'])
+        })
+        .filter_map(|line| line.split_once("fn "))
+        .filter(|(before, _)| {
+            (before
+                .split(' ')
+                .map(|word| word.split('(').next().unwrap()))
+            .all(|word| matches!(word, "" | "pub" | "const" | "unsafe" | "async"))
+        })
+        .map(|(before, rest)| (before, paths(rest).next().unwrap()))
+        .collect()
+}
+
+/// The names that `text` declares with `keyword`.
+fn declared<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
+    (text.lines())
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            words.find(|word| *word == keyword)?;
+            paths(words.next()?).next()
+        })
+        .collect()
 }
 
 /// Whether `path` is a model's schedule, a part of one, or a program that schedules share.
@@ -971,6 +1123,197 @@ fn modules_compute_only_through_functions() {
         direct.is_empty(),
         "import `functional` instead: {direct:#?}"
     );
+}
+
+/// The compiler's library stays below `functional`: only `tensor` and `primitives` name it, so the
+/// other layers hold its layout language alone, and no view that nothing proves.
+#[test]
+fn only_tensor_and_primitives_import_furiosa_opt_std() {
+    let mut named = Vec::new();
+    for (path, text) in [FUNCTIONS, MODULES, "src/models"]
+        .into_iter()
+        .flat_map(sources)
+    {
+        // A type's arguments are no part of its name.
+        let code = code(shipped(&text)).replace("Tensor::<", "Tensor<");
+        let allocates = (code.split("Tensor<").skip(1)).any(|rest| {
+            let mut depth = 1;
+            let end = rest.find(|c| {
+                depth += i32::from(c == '<') - i32::from(c == '>');
+                depth == 0
+            });
+            end.is_some_and(|end| rest[end..].starts_with(">::new("))
+        });
+        // The entries of a pool are the host's to bound.
+        let safe = code.replace("unsafe{Entry::from_layer", "");
+        let views = !path.starts_with("src/models/") && names(&safe, RAW_VIEW);
+        let vouches = !path.starts_with("src/models/") && safe.contains("unsafe");
+        named.extend(
+            (VISA.iter().filter(|word| code.contains(**word)))
+                .copied()
+                .chain(allocates.then_some("Tensor::<..>::new"))
+                .chain(views.then_some("a raw view"))
+                .chain(vouches.then_some("unsafe"))
+                .map(|word| format!("{path} names {word}")),
+        );
+    }
+    assert!(
+        named.is_empty(),
+        "take it from `tensor` or `primitives`: {named:#?}"
+    );
+}
+
+/// `functional` is the functions of torch: each once, in the module of its kind, and no other beside
+/// them. What they are made of is a method of the type it serves.
+#[test]
+fn functional_exposes_only_canonical_ops() {
+    let files = sources(FUNCTIONS);
+    let mut exposed: Vec<_> = (files.iter())
+        .flat_map(|(path, text)| {
+            (free_functions(text).into_iter())
+                .filter(|(before, _)| before.starts_with("pub"))
+                .map(|(_, name)| (path.strip_prefix(FUNCTIONS).unwrap(), name))
+        })
+        .collect();
+    exposed.sort_unstable();
+    let canonical: Vec<_> = (CANONICAL.iter())
+        .flat_map(|(file, names)| names.iter().map(move |name| (*file, *name)))
+        .collect();
+    assert_eq!(exposed, canonical, "make it a method, or private");
+
+    let renamed: Vec<_> = (files.iter())
+        .flat_map(|(path, text)| {
+            (shipped(text).split(';').map(str::trim_start))
+                .filter(|item| item.starts_with("pub use ") && item.contains(" as "))
+                .map(move |item| format!("{path}: {item}"))
+        })
+        .collect();
+    assert!(renamed.is_empty(), "name it once: {renamed:#?}");
+}
+
+/// A private function has two callers. One caller's is its body, a closure in it, or a method.
+#[test]
+fn no_single_use_private_free_functions() {
+    let mut single = Vec::new();
+    for (path, text) in LAYERS
+        .iter()
+        .flat_map(|layer| sources(&format!("src/{layer}")))
+    {
+        let code: String = (shipped(&text).lines())
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        for (before, name) in free_functions(&text) {
+            let calls = code.match_indices(name).filter(|(at, _)| {
+                let (head, tail) = (&code[..*at], &code[at + name.len()..]);
+                let whole = !head.ends_with(|c: char| c.is_alphanumeric() || "_.".contains(c));
+                whole
+                    && !head.ends_with("fn ")
+                    && (tail.starts_with('(') || tail.starts_with("::<"))
+            });
+            if !before.starts_with("pub") && calls.count() < 2 {
+                single.push(format!("{path}: {name}"));
+            }
+        }
+    }
+    assert!(single.is_empty(), "fold it into its caller: {single:#?}");
+}
+
+/// What a module does is its `forward`, or a method.
+#[test]
+fn no_free_functions_in_modules() {
+    let files = sources(MODULES);
+    let free: Vec<_> = (files.iter())
+        .flat_map(|(path, text)| {
+            (free_functions(text).into_iter()).map(move |(_, name)| format!("{path}: {name}"))
+        })
+        .collect();
+    assert!(free.is_empty(), "make it a method: {free:#?}");
+}
+
+/// Beside the names of torch, a function is a verb of one or two words: its type says what it holds,
+/// and its module what it is about.
+#[test]
+fn internal_functions_obey_naming_grammar() {
+    let canonical: BTreeSet<_> = (CANONICAL.iter())
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
+    let mut bad = Vec::new();
+    for (path, text) in sources(FUNCTIONS) {
+        let modules: Vec<_> = (path.strip_prefix(FUNCTIONS).unwrap().split('/').rev())
+            .map(|part| part.trim_end_matches(".rs"))
+            .filter(|part| *part != "mod")
+            .take(2)
+            .collect();
+        for name in declared(shipped(&text), "fn") {
+            let long = name.matches('_').count() > 1;
+            let suffixed = BANNED_SUFFIXES.iter().any(|suffix| name.ends_with(suffix));
+            let prefixed = (modules.iter()).any(|module| {
+                name.strip_prefix(module)
+                    .is_some_and(|rest| rest.starts_with('_'))
+            });
+            if !canonical.contains(name) && (long || suffixed || prefixed) {
+                bad.push(format!("{path}: {name}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A trait has a name of its own and at least two implementations: with one, it is a method of the
+/// type. One for every type of a bound is many.
+#[test]
+fn no_duplicate_traits_or_single_impl_traits() {
+    let files = sources("src");
+    let mut places: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (path, text) in &files {
+        for name in declared(shipped(text), "trait") {
+            places.entry(name).or_default().push(path);
+        }
+    }
+    let repeated: Vec<_> = places.iter().filter(|(_, paths)| paths.len() > 1).collect();
+    assert!(
+        repeated.is_empty(),
+        "name each for what it is: {repeated:#?}"
+    );
+
+    let mut impls: BTreeMap<&str, usize> = BTreeMap::new();
+    let texts: Vec<_> = (files.iter())
+        .map(|(_, text)| {
+            (shipped(text).lines())
+                .map(|line| line.split_once("//").map_or(line, |(code, _)| code).trim())
+                .map(|line| line.strip_prefix("unsafe ").unwrap_or(line))
+                .flat_map(|line| [line, "\n"])
+                .collect::<String>()
+        })
+        .collect();
+    for item in texts.iter().flat_map(|text| text.split("\nimpl").skip(1)) {
+        // The bounds of an impl's parameters come before its trait.
+        let (mut depth, mut last) = (0, ' ');
+        let end = item.find(|c| {
+            depth += i32::from(c == '<') - i32::from(c == '>' && last != '-');
+            last = c;
+            depth == 0
+        });
+        let (parameters, header) = item.split_at(end.unwrap());
+        let header = header.split(" {").next().unwrap().replace('\n', " ");
+        let Some((name, implementer)) = header.split_once(" for ") else {
+            continue;
+        };
+        let name = paths(name).next().unwrap().rsplit("::").next().unwrap();
+        let Some((name, _)) = places.get_key_value(name) else {
+            continue;
+        };
+        let implementer = implementer.split(" where").next().unwrap().trim();
+        let blanket = (parameters.split(['<', ',']))
+            .any(|parameter| parameter.split(':').next().unwrap().trim() == implementer);
+        *impls.entry(name).or_default() += if blanket { 2 } else { 1 };
+    }
+    let single: Vec<_> = (places.iter())
+        .filter(|(name, _)| !BOUNDARIES.contains(name) && **name != EXTENT)
+        .filter(|(name, _)| impls.get(*name).is_none_or(|count| *count < 2))
+        .collect();
+    assert!(single.is_empty(), "write its method instead: {single:#?}");
 }
 
 /// A function is no module, and takes none: its caller hands over what to apply. Inline tests too.
