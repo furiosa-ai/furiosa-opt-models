@@ -1,42 +1,18 @@
 //! Language model structure: embeddings, context-bearing bodies, final normalization and heads.
 
 use crate::Module;
-use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::Index;
 pub use backbone::Backbone;
 pub use embedding::{ConditionedEmbedding, Embedding};
 use furiosa_opt_std::prelude::*;
 pub use head::argmax::Argmax;
 pub use head::{Classifier, FeatureHead, Greedy, Pooler, Readout, SelectRow, Selected};
 pub use layers::Stacked;
-use std::marker::PhantomData;
 
 mod backbone;
 mod embedding;
 mod head;
 mod layers;
-
-/// Device operands of one packed prefix of at most `R` rows on the chips `Chips`: its tokens, its
-/// live row count, and the cache operands that hold its logical history.
-#[derive(DeviceSend)]
-pub struct Input<R, Tokens, Cache, Chips: M = Chip> {
-    pub(crate) tokens: Tokens,
-    pub(crate) count: Index<Chips>,
-    pub(crate) cache: Cache,
-    pub(crate) rows: PhantomData<R>,
-}
-
-impl<R, Tokens, Cache, Chips: M> Input<R, Tokens, Cache, Chips> {
-    pub const fn new(tokens: Tokens, count: Index<Chips>, cache: Cache) -> Self {
-        Self {
-            tokens,
-            count,
-            cache,
-            rows: PhantomData,
-        }
-    }
-}
 
 /// Normalizes the body's final hidden values before any readout; the norm is its checkpoint's
 /// `norm`.

@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, CONFIG>,
+        &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
         decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for Scheduled<Mistral3ForCausalLM>
 {
@@ -19,7 +19,7 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), tokens)): (
-            &'i mut decoder::Input<'a, CONFIG>,
+            &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
             decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {

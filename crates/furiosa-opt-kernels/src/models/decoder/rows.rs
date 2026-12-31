@@ -25,7 +25,6 @@ use crate::tensor::layout::{Eight, Single};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{Quantization, Scaled};
-use crate::tensor::scalar::Index;
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -62,12 +61,10 @@ pub struct Together<Leaf>(pub Leaf);
 #[derive(DeviceSend, Transfer)]
 pub struct Each<Leaf>(pub Leaf);
 
-/// A launch's rows: requests' appended tokens, each request's in position order.
+/// What the attention of a launch's rows reads: requests' appended tokens, each request's in position
+/// order.
 #[derive(DeviceSend)]
-pub struct Input<Rotations, Sliding: AxisName, Full: AxisName, R: AxisName = Capacity> {
-    pub tokens: Ids<R>,
-    /// The live rows.
-    pub live: Index,
+pub struct Operands<Rotations, Sliding: AxisName, Full: AxisName, R: AxisName = Capacity> {
     pub rotation: Rotations,
     pub sliding: Reads<Sliding, R>,
     pub full: Reads<Full, R>,

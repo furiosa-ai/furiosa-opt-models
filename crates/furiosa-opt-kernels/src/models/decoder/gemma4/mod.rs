@@ -11,7 +11,7 @@ use crate::functional::normalization::EPSILON;
 use crate::functional::rotary::Rotation;
 use crate::models::decoder;
 use crate::models::decoder::rows::{Capacity, Each, Every, Together};
-use crate::models::decoder::{ProjectedHeads, rows};
+use crate::models::decoder::{Input, ProjectedHeads, rows};
 use crate::modules::activation::NewGelu;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::attention::{self, Projection};
@@ -332,16 +332,17 @@ const UNSCALED: usize = 1.0_f32.to_bits() as usize;
 
 /// A launch takes eight rows at a time through the tree. Rows of one prompt read the keys of those
 /// before them, which an earlier tile has written.
-impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Gemma4ForCausalLM {
+impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Gemma4ForCausalLM {
     type Output = Tokens;
 
     #[inline]
     fn forward(
         &self,
         device: &mut Device,
-        (Input { rows, .. }, (sliding, full)): (&'i Input, Caches<'c>),
+        (input, (sliding, full)): (&'i Input<Operands, Batch>, Caches<'c>),
     ) -> Tokens {
-        let live = Live::<(), Batch>::read(&rows.live);
+        let live = Live::<(), Batch>::read(&input.live);
+        let rows = &input.attention.rows;
         let mut chosen = Tokens::new();
         for tile in 0..live.count::<Capacity>() {
             let within = live.within::<Capacity>(tile);
@@ -355,7 +356,7 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Gemma4ForCausalLM {
                 &reads.1.context(&global, within),
             );
             let mut layers = (sliding.each_mut(), full.each_mut());
-            let ids = rows::ids(&rows.tokens, tile);
+            let ids = rows::ids(&input.tokens, tile);
             let tokens = self.0.forward(&mut *device, (&ids, contexts, &mut layers));
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
@@ -381,11 +382,11 @@ pub struct Rotations {
     pub full: Rotation<full::Rotated, Chip, Batch>,
 }
 
-/// The rows of a launch, and the most windows after its first that a row of each pass attends: of
+/// What the attention of a launch's rows reads, and the most windows after its first that a row of each pass attends: of
 /// the sliding layers, then of the full ones.
 #[derive(DeviceSend)]
-pub struct Input {
-    pub rows: rows::Input<Rotations, sliding::Windows, full::Windows, Batch>,
+pub struct Operands {
+    pub rows: rows::Operands<Rotations, sliding::Windows, full::Windows, Batch>,
     pub longest: (
         HbmTensor<i32, Chip, m![Batch / SlidingPass]>,
         HbmTensor<i32, Chip, m![Batch / FullPass]>,

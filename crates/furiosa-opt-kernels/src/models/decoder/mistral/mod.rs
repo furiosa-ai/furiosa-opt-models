@@ -151,6 +151,7 @@ pub mod nemo {
         Items, ItemsShape, LayerPool, ReachRows, Records, Waves, WideTime128,
     };
     use crate::functional::collective::{Part, Shard};
+    use crate::functional::embedding::Ids;
     use crate::models::decoder::{FIELDS, ItemPacking, Tiling};
     use crate::modules::language::{Argmax, Greedy};
     use crate::modules::linear::Linear;
@@ -279,15 +280,11 @@ pub mod nemo {
     /// A launch's next tokens, one for each selected row in order; the tokens past them are unspecified.
     pub type Tokens = HbmTensor<i32, Chips, m![MaxRows]>;
 
-    /// A launch's operands, a copy on both chips; a row past the live ones holds token 0.
+    /// What a launch reads beside its tokens, a copy on both chips; a row past the live ones holds token 0.
     #[derive(DeviceSend)]
-    pub struct Input {
-        /// Each row's token.
-        pub tokens: HbmTensor<i32, Chips, m![MaxRows]>,
-        /// The live rows.
-        pub live: Index<Chips>,
+    pub struct Operands {
         /// The count of rows whose next token the launch returns, and those rows.
-        pub selected: (Index<Chips>, HbmTensor<i32, Chips, m![MaxRows]>),
+        pub selected: (Index<Chips>, Ids<MaxRows, Chips>),
         /// The cosines and sines of each row's position, as the rotation multiplies them.
         pub rotation: (RotRows, RotRows),
         /// Each row's cache slot, a byte offset in a layer.

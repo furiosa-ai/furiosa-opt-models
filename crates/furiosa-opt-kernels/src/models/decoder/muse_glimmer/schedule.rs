@@ -11,8 +11,8 @@
 //!   so the rows of one prompt read each other.
 
 use super::{
-    ActivatedGate, Batch, Caches, FULL, ForCausalLM, GatedAttention, Head, Hidden, Input,
-    Intermediate, KvHeads, KvWidth, Layer, Layers, Linear, NormalizedEmbedding, PERIOD, Queries,
+    ActivatedGate, Batch, Caches, FULL, ForCausalLM, GatedAttention, Head, Hidden, Intermediate,
+    KvHeads, KvWidth, Layer, Layers, Linear, NormalizedEmbedding, Operands, PERIOD, Queries,
     SLIDING, Scalar, ScaledQueryNorm, Tokens,
 };
 use crate::functional::activation::swiglu;
@@ -23,6 +23,7 @@ use crate::functional::linear::fp8::rows::{self as projection, Landed, Projected
 use crate::functional::linear::linear;
 use crate::functional::normalization::{self, Centered, rms_norm};
 use crate::functional::rotary::{Rotation, rotate};
+use crate::models::decoder::Input;
 use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
@@ -57,22 +58,22 @@ type Heads<Count> = DmTensor<bf16, Chip, HeadCluster, HeadSlices<Count>, m![Batc
 /// Each layer's norm of the rows of a branch.
 type BranchNorm = RmsNorm<Hidden, Scalar, Chip, Centered<HbmTensor<bf16, Chip, m![Hidden]>>>;
 
-impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
+impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<ForCausalLM> {
     type Output = Tokens;
 
     #[inline]
     fn forward(
         &self,
         device: &mut Device,
-        (input, (sliding, full)): (&'i Input, Caches<'c>),
+        (input, (sliding, full)): (&'i Input<Operands, Batch>, Caches<'c>),
     ) -> Tokens {
         const RUN: usize = PERIOD - 1;
         const { assert!(SLIDING == RUN * FULL) };
-        let Input {
+        let Operands {
             rows,
             longest: [own, global],
-        } = input;
-        let live = Live::<(), Batch>::read(&rows.live);
+        } = &input.attention;
+        let live = Live::<(), Batch>::read(&input.live);
         let ForCausalLM(Readout(
             Normalized {
                 body:
@@ -92,7 +93,7 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
         let global = (&rows.full, history(&rows.full, global));
 
         let offsets = ByteOffset::<bf16, m![Hidden], m![Batch]>::default()
-            .forward(&mut *device, &rows.tokens);
+            .forward(&mut *device, &input.tokens);
         let embedded = Gather.forward(&mut *device, (&table.weight.tensor, &offsets));
         let embedded = spread(device, live, &embedded);
         let RmsNorm {

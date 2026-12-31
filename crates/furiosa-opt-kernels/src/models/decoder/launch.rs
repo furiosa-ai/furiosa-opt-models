@@ -35,7 +35,7 @@ use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::scalar::F32;
+use crate::tensor::scalar::{F32, Index};
 use crate::tensor::{Chip, Parameter, live};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -104,8 +104,14 @@ pub type Values<const C: Config> =
 /// are unspecified.
 pub type Scores = HbmTensor<f32, Chip, m![{ Symbol<Capacity> }, { Symbol<Columns> }]>;
 
-/// A launch's input: its token IDs, live count and the operands its preparation reads.
-pub type Input<'a, const C: Config> = language::Input<Capacity, Ids, &'a Operands<C>>;
+/// A launch's rows of at most `R`, a copy on each chip of `Chips`: each row's token ID, the count of
+/// live rows, which come first, and the operands `Attn` of the model's attention.
+#[derive(DeviceSend)]
+pub struct Input<Attn, R: AxisName = Capacity, Chips: M = Chip> {
+    pub tokens: embedding::Ids<R, Chips>,
+    pub live: Index<Chips>,
+    pub attention: Attn,
+}
 
 /// A launch's operands beside its token IDs and live count: its rows, its attention work and the
 /// rows it returns; its rows' rotation is gathered in `Slots` tiles.
@@ -344,8 +350,10 @@ impl<const C: Config> Copy for Reads<'_, C> {}
 
 /// A launch of a causal model: the selected rows' greedy tokens.
 impl<'i, 'a, 's, 'b, const C: Config, L, const N: usize, const E: usize, const TIED: bool, A>
-    Module<(&'i mut Input<'a, C>, State<'s, C, Stack<'b, [Layer<A>; N]>>)>
-    for Model<C, L, N, E, TIED>
+    Module<(
+        &'i mut Input<&'a Operands<C>>,
+        State<'s, C, Stack<'b, [Layer<A>; N]>>,
+    )> for Model<C, L, N, E, TIED>
 where
     L: Transfer<In<Dram> = L>
         + for<'f, 'l> Module<(Flow<'f, C>, Reads<'f, C>, &'l mut Layer<A>), Output = Flow<'f, C>>,
@@ -355,7 +363,10 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, (body, tokens)): (&'i mut Input<'a, C>, State<'s, C, Stack<'b, [Layer<A>; N]>>),
+        (input, (body, tokens)): (
+            &'i mut Input<&'a Operands<C>>,
+            State<'s, C, Stack<'b, [Layer<A>; N]>>,
+        ),
     ) {
         let (rows, selected) = walk(device, &self.model, (input, body));
         self.lm_head.read(device, &rows, selected, tokens);
@@ -365,7 +376,7 @@ where
 /// A launch of a base model: the selected rows' hidden values.
 impl<'i, 'a, 's, 'b, const C: Config, L, const N: usize, const E: usize, A>
     Module<(
-        &'i mut Input<'a, C>,
+        &'i mut Input<&'a Operands<C>>,
         State<'s, C, Stack<'b, [Layer<A>; N]>, Values<C>>,
     )> for Base<C, L, N, E>
 where
@@ -378,7 +389,7 @@ where
         &self,
         device: &mut Device,
         (input, (body, values)): (
-            &'i mut Input<'a, C>,
+            &'i mut Input<&'a Operands<C>>,
             State<'s, C, Stack<'b, [Layer<A>; N]>, Values<C>>,
         ),
     ) {
@@ -390,7 +401,7 @@ where
 /// A launch of a sequence classifier: the selected rows' scores.
 impl<'i, 'a, 's, 'b, const C: Config, L, const N: usize, const E: usize, A>
     Module<(
-        &'i mut Input<'a, C>,
+        &'i mut Input<&'a Operands<C>>,
         State<'s, C, Stack<'b, [Layer<A>; N]>, Scores>,
     )> for Classifier<C, L, N, E>
 where
@@ -403,7 +414,7 @@ where
         &self,
         device: &mut Device,
         (input, (body, scores)): (
-            &'i mut Input<'a, C>,
+            &'i mut Input<&'a Operands<C>>,
             State<'s, C, Stack<'b, [Layer<A>; N]>, Scores>,
         ),
     ) {
@@ -472,7 +483,7 @@ pub(crate) fn run_body<
     device: &mut Device,
     (body, rotary): (&DecoderBody<C, Layers, EPSILON>, &Position<C>),
     (input, embedded, blocks): (
-        &mut Input<'a, C>,
+        &mut Input<&'a Operands<C>>,
         &'s mut HbmTensor<bf16, Chip, Blocked<Hidden<C>, Capacity>>,
         &'s mut &mut Blocks<KvHeads, Head>,
     ),
@@ -481,7 +492,7 @@ pub(crate) fn run_body<
     HbmTensor<bf16, Chip, Blocked<Hidden<C>, Capacity>>,
     &'a Selected<Capacity>,
 ) {
-    let live = Live::<(), Capacity>::read(&input.count);
+    let live = Live::<(), Capacity>::read(&input.live);
     let rotary = SplitHalf::<Head, _> {
         frequency: &rotary.frequency,
         head: PhantomData,
@@ -493,7 +504,7 @@ pub(crate) fn run_body<
             read: work_ctx,
         },
         selected,
-    ) = rotary.forward(&mut *device, (live, &mut input.cache));
+    ) = rotary.forward(&mut *device, (live, &mut input.attention));
     let (rot_low, rot_high) = split_rotary::<C, 0>(&mut *device, &group_rot.frequency, live);
     let tempered = match const { C.tempered } {
         true => Some(split_rotary::<C, 1>(
@@ -688,7 +699,10 @@ fn normalize_to_blocked<const C: Config, const EPSILON: usize>(
 fn walk<'a, 's, 'b, const C: Config, L, const N: usize, const E: usize, A>(
     device: &mut Device,
     base: &Base<C, L, N, E>,
-    (input, body): (&mut Input<'a, C>, Body<'s, C, Stack<'b, [Layer<A>; N]>>),
+    (input, body): (
+        &mut Input<&'a Operands<C>>,
+        Body<'s, C, Stack<'b, [Layer<A>; N]>>,
+    ),
 ) -> Outcome<'a, C>
 where
     L: Transfer<In<Dram> = L>
@@ -732,7 +746,7 @@ mod tests {
     fn runs<R, const C: Config, A, O, const N: usize>()
     where
         for<'i, 'a, 's, 'b> R: Module<(
-            &'i mut Input<'a, C>,
+            &'i mut Input<&'a Operands<C>>,
             State<'s, C, Stack<'b, [Layer<A>; N]>, O>,
         )>,
     {

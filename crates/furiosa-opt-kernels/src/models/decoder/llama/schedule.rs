@@ -114,7 +114,7 @@ pub type BlockScaled<X = Dram> = PreNorm<
 /// BF16 weights.
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, CONFIG>,
+        &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
         decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for Scheduled<LlamaForCausalLM<CONFIG, Dense<CONFIG>, DEPTH>>
 {
@@ -125,7 +125,7 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), tokens)): (
-            &'i mut decoder::Input<'a, CONFIG>,
+            &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
             decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
@@ -147,7 +147,7 @@ impl<'i, 'a, 's, 'b>
 /// FP8 weights: the checkpoint's codes and channel scales run unchanged.
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, CONFIG>,
+        &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
         decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for Scheduled<LlamaForCausalLM<CONFIG, ChannelScaled, DEPTH>>
 {
@@ -158,7 +158,7 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), tokens)): (
-            &'i mut decoder::Input<'a, CONFIG>,
+            &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
             decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
@@ -181,7 +181,7 @@ impl<'i, 'a, 's, 'b>
 /// NVFP4 weights.
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, CONFIG>,
+        &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
         decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for Scheduled<LlamaForCausalLM<CONFIG, BlockScaled, DEPTH>>
 {
@@ -196,7 +196,7 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), tokens)): (
-            &'i mut decoder::Input<'a, CONFIG>,
+            &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
             decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {

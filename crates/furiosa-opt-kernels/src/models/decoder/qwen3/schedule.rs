@@ -48,7 +48,7 @@ pub type RowScaled = channel_scaled::Layer<
 /// The BF16 causal model, at every size.
 impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
     Module<(
-        &'i mut decoder::Input<'a, C>,
+        &'i mut decoder::Input<&'a decoder::Operands<C>>,
         decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for Scheduled<Qwen3ForCausalLM<C, Dense<C>, DEPTH, TIED>>
 {
@@ -59,7 +59,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), output)): (
-            &'i mut decoder::Input<'a, C>,
+            &'i mut decoder::Input<&'a decoder::Operands<C>>,
             decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
@@ -81,7 +81,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
 /// The BF16 base model, at every size.
 impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
     Module<(
-        &'i mut decoder::Input<'a, C>,
+        &'i mut decoder::Input<&'a decoder::Operands<C>>,
         decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>, decoder::Values<C>>,
     )> for Scheduled<Qwen3Model<C, Dense<C>, DEPTH>>
 {
@@ -92,7 +92,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), output)): (
-            &'i mut decoder::Input<'a, C>,
+            &'i mut decoder::Input<&'a decoder::Operands<C>>,
             decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>, decoder::Values<C>>,
         ),
     ) {
@@ -114,7 +114,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
 /// The BF16 sequence classifier, at every size.
 impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
     Module<(
-        &'i mut decoder::Input<'a, C>,
+        &'i mut decoder::Input<&'a decoder::Operands<C>>,
         decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>, decoder::Scores>,
     )> for Scheduled<Qwen3ForSequenceClassification<C, Dense<C>, DEPTH>>
 {
@@ -125,7 +125,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), output)): (
-            &'i mut decoder::Input<'a, C>,
+            &'i mut decoder::Input<&'a decoder::Operands<C>>,
             decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>, decoder::Scores>,
         ),
     ) {
@@ -147,7 +147,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize>
 /// The causal model of E4M3 weights under one scale an output channel, at every size.
 impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
     Module<(
-        &'i mut decoder::Input<'a, C>,
+        &'i mut decoder::Input<&'a decoder::Operands<C>>,
         decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for Scheduled<Qwen3ForCausalLM<C, ChannelScaled<C>, DEPTH, TIED>>
 {
@@ -158,7 +158,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), output)): (
-            &'i mut decoder::Input<'a, C>,
+            &'i mut decoder::Input<&'a decoder::Operands<C>>,
             decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
@@ -183,7 +183,7 @@ impl<'i, 'a, 's, 'b, const C: Config, const DEPTH: usize, const TIED: bool>
 /// The FP8 causal model: the codes run as the load folded them.
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, QWEN3_8B>,
+        &'i mut decoder::Input<&'a decoder::Operands<QWEN3_8B>>,
         decoder::State<'s, QWEN3_8B, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for Scheduled<Qwen3ForCausalLM<QWEN3_8B, RowScaled, DEPTH, false>>
 {
@@ -194,7 +194,7 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), output)): (
-            &'i mut decoder::Input<'a, QWEN3_8B>,
+            &'i mut decoder::Input<&'a decoder::Operands<QWEN3_8B>>,
             decoder::State<'s, QWEN3_8B, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {

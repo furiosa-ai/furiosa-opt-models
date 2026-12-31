@@ -11,10 +11,10 @@ use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::mistral::Head;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
-    AttnBlocks, AttnPages, AttnWindows, DEPTH, DecodeItems, Input, MaxRows, THETA, Tokens, Wide,
-    pack,
+    AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, DecodeItems, MaxRows, Operands, THETA,
+    Tokens, Wide, pack,
 };
-use furiosa_opt_kernels::models::decoder::{ItemPacking, Tiling};
+use furiosa_opt_kernels::models::decoder::{Input, ItemPacking, Tiling};
 use furiosa_opt_kernels::modules::rotary::Rotation;
 use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -170,12 +170,14 @@ impl Entry {
         K: Transfer<In<Dram> = K> + DeviceSend + Send + Sync + 'static,
         K::In<host::Storage>: Load + 'static,
         K::In<host::Dram>: Send + Sync + 'static,
-        for<'i, 'c> K: Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
+        for<'i, 'c> K:
+            Module<(&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks), Output = Tokens>,
     {
         Self {
             architecture,
             size,
-            chips: <K as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize,
+            chips: <K as Module<(&Input<Operands, MaxRows, Chips>, &mut AttnBlocks)>>::TOPOLOGY
+                .chips as usize,
             scope: "",
             check,
             program: Program {
@@ -219,7 +221,8 @@ fn forward<K>(
 ) -> Result<Tensor, Error>
 where
     K: DeviceSend + 'static,
-    for<'i, 'c> K: Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
+    for<'i, 'c> K:
+        Module<(&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks), Output = Tokens>,
 {
     let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
     let [cache] = caches else {
@@ -232,16 +235,18 @@ where
         let input = Input {
             tokens: alias(tokens, ..)?,
             live: alias(&next()?, ..)?,
-            selected: (alias(&next()?, ..)?, alias(&next()?, ..)?),
-            rotation: (alias(&next()?, ..)?, alias(&next()?, ..)?),
-            slots: alias(&next()?, ..)?,
-            pages: AttnPages {
-                rows: alias(&next()?, ..)?,
-                history: alias(&next()?, ..)?,
-                blocks: alias(&next()?, ..)?,
-                positions: alias(&next()?, ..)?,
+            attention: Operands {
+                selected: (alias(&next()?, ..)?, alias(&next()?, ..)?),
+                rotation: (alias(&next()?, ..)?, alias(&next()?, ..)?),
+                slots: alias(&next()?, ..)?,
+                pages: AttnPages {
+                    rows: alias(&next()?, ..)?,
+                    history: alias(&next()?, ..)?,
+                    blocks: alias(&next()?, ..)?,
+                    positions: alias(&next()?, ..)?,
+                },
+                items: DecodeItems::bind(next)?,
             },
-            items: DecodeItems::bind(next)?,
         };
         let mut chosen: Tokens = DeviceOutput::alloc(device)?;
         submit(device, kernel, (&input, &mut *blocks), &mut chosen)?;

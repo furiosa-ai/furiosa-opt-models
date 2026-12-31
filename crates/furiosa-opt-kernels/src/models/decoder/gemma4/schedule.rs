@@ -15,9 +15,9 @@
 //!   rounds once where the tree's walk rounds twice.
 
 use super::{
-    Batch, ByKey, Caches, FULL, FullLayer, FullPass, Gemma4ForCausalLM, Hidden, Input,
-    Intermediate, Layer, Layers, Project, Queries, SLIDING, ScaledEmbedding, ScaledLayer,
-    SlidingLayer, SlidingPass, Tokens, UNSCALED, full, sliding,
+    Batch, ByKey, Caches, FULL, FullLayer, FullPass, Gemma4ForCausalLM, Hidden, Intermediate,
+    Layer, Layers, Operands, Project, Queries, SLIDING, ScaledEmbedding, ScaledLayer, SlidingLayer,
+    SlidingPass, Tokens, UNSCALED, full, sliding,
 };
 use crate::functional::attention::gqa::tile::History;
 use crate::functional::attention::scaled_dot_product_attention;
@@ -27,6 +27,7 @@ use crate::functional::linear::nvfp4::panels::{self as coded, Projected};
 use crate::functional::normalization::{self, EPSILON};
 use crate::functional::quantization::quantize;
 use crate::functional::rotary::Rotation;
+use crate::models::decoder::Input;
 use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;
 use crate::modules::elementwise::Scale;
@@ -79,18 +80,18 @@ type Turns<Rotated> = DmTensor<
 /// One value for each of [`Heads`].
 type HeadValues<Count> = DmTensor<f32, Chip, HeadCluster, HeadSlices<Count>, m![1, 1 # 8]>;
 
-impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<Gemma4ForCausalLM> {
+impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<Gemma4ForCausalLM> {
     type Output = Tokens;
 
     #[inline]
     fn forward(
         &self,
         device: &mut Device,
-        (input, (sliding, full)): (&'i Input, Caches<'c>),
+        (input, (sliding, full)): (&'i Input<Operands, Batch>, Caches<'c>),
     ) -> Tokens {
         const RUN: usize = SLIDING / FULL;
-        let Input { rows, longest } = input;
-        let live = Live::<(), Batch>::read(&rows.live);
+        let Operands { rows, longest } = &input.attention;
+        let live = Live::<(), Batch>::read(&input.live);
         let own = Context {
             turns: turns(device, &rows.rotation.sliding),
             slots: &rows.sliding.slots,
@@ -122,7 +123,7 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<Gemma4ForCausalLM> {
         } = layers;
 
         let offsets = ByteOffset::<bf16, m![Hidden], m![Batch]>::default()
-            .forward(&mut *device, &rows.tokens);
+            .forward(&mut *device, &input.tokens);
         let embedded = Gather.forward(&mut *device, (&table.weight.tensor, &offsets));
         let embedded = scale.forward(&mut *device, &embedded);
         let mut hidden = spread(device, live, &embedded);

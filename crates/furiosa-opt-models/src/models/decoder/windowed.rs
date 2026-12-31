@@ -12,7 +12,7 @@ use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Layers};
 use furiosa_opt_kernels::models::decoder::rows::{self, KEYS, Reads};
-use furiosa_opt_kernels::models::decoder::{BlockIndex, PADDING_BIAS, muse_glimmer};
+use furiosa_opt_kernels::models::decoder::{BlockIndex, Input, PADDING_BIAS, muse_glimmer};
 use furiosa_opt_kernels::modules::rotary::{PairFrequencies, Rotation};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
@@ -188,29 +188,29 @@ fn stage<R: AxisName>(
 }
 
 /// Runs the call of `metadata` by launches of `kernel`, which bind their rotations by `rotations` and
-/// make their input of the bound rows and the views left by `input`.
-fn serve<Kernel, I, Rotations, R, SH, SD, SW, FH, FD, FW, const S: usize, const F: usize>(
+/// make their operands of what the rows read and the views left by `operands`.
+fn serve<Kernel, Attn, Rotations, R, SH, SD, SW, FH, FD, FW, const S: usize, const F: usize>(
     kernel: &Kernel,
     device: &mut Device,
     ids: &HbmBuffer,
     metadata: &Metadata,
     caches: &mut [&mut Cache],
     rotations: fn(&mut dyn Iterator<Item = HbmBuffer>) -> Result<Rotations, Error>,
-    input: fn(
-        rows::Input<Rotations, SW, FW, R>,
+    operands: fn(
+        rows::Operands<Rotations, SW, FW, R>,
         &mut dyn Iterator<Item = HbmBuffer>,
-    ) -> Result<I, Error>,
+    ) -> Result<Attn, Error>,
 ) -> Result<Tensor, Error>
 where
     Kernel: DeviceSend
         + for<'i, 's> Module<
             (
-                &'i I,
+                &'i Input<Attn, R>,
                 (&'s mut [Blocks<SH, SD>; S], &'s mut [Blocks<FH, FD>; F]),
             ),
             Output = HbmTensor<i32, Chip, m![R]>,
         >,
-    I: DeviceSend,
+    Attn: DeviceSend,
     R: AxisName,
     SH: AxisName,
     SD: AxisName,
@@ -227,14 +227,17 @@ where
     let sliding = sliding.blocks_mut(layers::<SH, SD, S>)?;
     let full = full.blocks_mut(layers::<FH, FD, F>)?;
     metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
-        let rows = rows::Input {
-            tokens: alias(tokens, ..)?,
-            live: alias(&PackedArrays::next_view(&mut views)?, ..)?,
+        let live = alias(&PackedArrays::next_view(&mut views)?, ..)?;
+        let rows = rows::Operands {
             rotation: rotations(views)?,
             sliding: bind(views)?,
             full: bind(views)?,
         };
-        let input = input(rows, views)?;
+        let input = Input {
+            tokens: alias(tokens, ..)?,
+            live,
+            attention: operands(rows, views)?,
+        };
         let mut chosen: HbmTensor<i32, Chip, m![R]> = DeviceOutput::alloc(device)?;
         let args = (&input, (&mut *sliding, &mut *full));
         submit(device, kernel, args, &mut chosen)?;
@@ -271,13 +274,16 @@ impl Entry {
         K::In<host::Storage>: Load + 'static,
         K::In<host::Dram>: Send + Sync + 'static,
         for<'i, 'c> K: Module<
-                (&'i muse_glimmer::Input, muse_glimmer::Caches<'c>),
+                (
+                    &'i Input<muse_glimmer::Operands, muse_glimmer::Batch>,
+                    muse_glimmer::Caches<'c>,
+                ),
                 Output = muse_glimmer::Tokens,
             >,
     {
         use muse_glimmer::{
-            Batch, FULL, FullWindows, Head, Input, KvHeads, Pass, SLIDING, SlidingWindows, THETA,
-            WINDOW,
+            Batch, FULL, FullWindows, Head, KvHeads, Operands, Pass, SLIDING, SlidingWindows,
+            THETA, WINDOW,
         };
         Self {
             architecture,
@@ -324,7 +330,7 @@ impl Entry {
                                 alias(&PackedArrays::next_view(&mut views)?, ..)
                                     .map_err(Error::from)
                             };
-                            Ok(Input {
+                            Ok(Operands {
                                 rows,
                                 longest: [longest()?, longest()?],
                             })
@@ -345,10 +351,16 @@ impl Entry {
         K: Transfer<In<Dram> = K> + DeviceSend + Send + Sync + 'static,
         K::In<host::Storage>: Load + 'static,
         K::In<host::Dram>: Send + Sync + 'static,
-        for<'i, 'c> K: Module<(&'i gemma4::Input, gemma4::Caches<'c>), Output = gemma4::Tokens>,
+        for<'i, 'c> K: Module<
+                (
+                    &'i Input<gemma4::Operands, gemma4::Batch>,
+                    gemma4::Caches<'c>,
+                ),
+                Output = gemma4::Tokens,
+            >,
     {
         use gemma4::{
-            Batch, FULL, FullPass, Input, Rotations, SLIDING, SlidingPass, THETA, WINDOW, full,
+            Batch, FULL, FullPass, Operands, Rotations, SLIDING, SlidingPass, THETA, WINDOW, full,
             sliding,
         };
         Self {
@@ -407,7 +419,7 @@ impl Entry {
                             })
                         },
                         |rows, mut views| {
-                            Ok(Input {
+                            Ok(Operands {
                                 rows,
                                 longest: (
                                     alias(&PackedArrays::next_view(&mut views)?, ..)?,

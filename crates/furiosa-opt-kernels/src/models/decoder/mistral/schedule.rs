@@ -3,10 +3,10 @@
 
 use super::nemo::{
     AttnBlocks, AttnPages, AttnWindows, CachePool, Chips, DEPTH, DecodeItems, DecodeShape,
-    DownBlocks, DownElem, DownOwner, DownSlices, EPSILON, ForCausalLM, HalfHidden, HalfRows, Input,
+    DownBlocks, DownElem, DownOwner, DownSlices, EPSILON, ForCausalLM, HalfHidden, HalfRows,
     Layers, LocalHidden, LocalIntermediate, LocalKvHeads, MaxRows, MlpBlocks, MlpCluster, MlpElem,
-    MlpSlices, OBlocks, OCluster, OElem, OSlices, QkvBlocks, QkvCluster, QkvElem, QkvHeads,
-    QkvSlices, RotRows, SCALE, ScaleScalar, SlotTable, Tokens, Wide,
+    MlpSlices, OBlocks, OCluster, OElem, OSlices, Operands, QkvBlocks, QkvCluster, QkvElem,
+    QkvHeads, QkvSlices, RotRows, SCALE, ScaleScalar, SlotTable, Tokens, Wide,
 };
 use super::paged::{self, CONFIG, Dense, MistralForCausalLM};
 use super::{Groups, Head, Hidden, Queries};
@@ -15,10 +15,11 @@ use crate::functional::activation::swiglu;
 use crate::functional::attention::full::Pieces;
 use crate::functional::attention::full::paged::causal;
 use crate::functional::elementwise::add;
+use crate::functional::embedding::Ids;
 use crate::functional::normalization::Spread;
 use crate::functional::rotary::{rotate, turn::Turns};
 use crate::functional::shape::Tiles;
-use crate::models::decoder::{self, dense, launch};
+use crate::models::decoder::{self, Input, dense, launch};
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::collective;
 use crate::modules::indexing::{Scatter, Store};
@@ -78,7 +79,7 @@ const LAYERS: usize = CONFIG.layers;
 /// Mistral 7B in BF16.
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, CONFIG>,
+        &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
         decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; LAYERS]>>,
     )> for Scheduled<MistralForCausalLM<CONFIG, Dense<CONFIG>, LAYERS>>
 {
@@ -89,7 +90,7 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, (((embedded, (blocks, _)), ()), tokens)): (
-            &'i mut decoder::Input<'a, CONFIG>,
+            &'i mut decoder::Input<&'a decoder::Operands<CONFIG>>,
             decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; LAYERS]>>,
         ),
     ) {
@@ -109,7 +110,9 @@ impl<'i, 'a, 's, 'b>
 }
 
 /// Mistral NeMo: a launch reads and writes a cache of every layer's blocks.
-impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Scheduled<ForCausalLM> {
+impl<'i, 'c> Module<(&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks)>
+    for Scheduled<ForCausalLM>
+{
     type Output = Tokens;
 
     const TOPOLOGY: Topology = Topology { chips: 2, pes: 8 };
@@ -118,7 +121,7 @@ impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Scheduled<ForCausalLM> 
     fn forward(
         &self,
         device: &mut Device,
-        (input, cache): (&'i Input, &'c mut AttnBlocks),
+        (input, cache): (&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks),
     ) -> Tokens {
         let Self(model) = self;
         let live = Live::<(), MaxRows>::read(&input.live);
@@ -133,7 +136,7 @@ impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Scheduled<ForCausalLM> 
             blocks: cache,
             stride,
         };
-        let causal = input.pages.rows.extent::<m![MaxRows]>();
+        let causal = input.attention.pages.rows.extent::<m![MaxRows]>();
         let hidden = run::<DEPTH>(
             device,
             WORK,
@@ -142,16 +145,16 @@ impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Scheduled<ForCausalLM> 
             &model.layers,
             // SAFETY: a chip's half of the features under the name the layers give it.
             unsafe { rows.reshape() },
-            &input.rotation.0,
-            &input.rotation.1,
+            &input.attention.rotation.0,
+            &input.attention.rotation.1,
             cache,
-            &input.slots,
-            &input.items,
-            &input.pages,
+            &input.attention.slots,
+            &input.attention.items,
+            &input.attention.pages,
         );
         // SAFETY: the inverse of the relabel above.
         let hidden: HalfHiddenRows = unsafe { hidden.reshape() };
-        let (count, selected) = &input.selected;
+        let (count, selected) = &input.attention.selected;
         let mut tokens = Tokens::new();
         for at in 0..Live::<(), MaxRows>::read(count).count::<Window>() {
             let half = lookup(device, &hidden, selected, at);
@@ -3442,15 +3445,18 @@ fn run<const L: usize>(
 fn lookup<Table: AxisName>(
     device: &mut Device,
     table: &HbmTensor<bf16, Chips, m![Table, { Symbol<LocalHidden> }]>,
-    ids: &HbmTensor<i32, Chips, m![MaxRows]>,
+    ids: &Ids<MaxRows, Chips>,
     at: usize,
 ) -> Spread<LocalHidden, Window, Chips> {
     type T = Symbol<Window>;
     let mut window: HbmTensor<i32, Chips, m![MaxRows % ({ T })]> = HbmTensor::new();
-    let named = ids.view().tile::<m![MaxRows / ({ T })], 1, m![
-        MaxRows / ({ T }) = 1 # (MaxRows / ({ T })),
-        MaxRows % ({ T })
-    ]>(at);
+    let named = ids
+        .view()
+        .relabel::<Chips, m![MaxRows]>()
+        .tile::<m![MaxRows / ({ T })], 1, m![
+            MaxRows / ({ T }) = 1 # (MaxRows / ({ T })),
+            MaxRows % ({ T })
+        ]>(at);
     contramap::<_, { Transport::Tdma }, (), _>(device, (named, window.view_mut()));
     let window = window.relabel();
     let rows = Embedding::<Table, LocalHidden, Chips, _> {

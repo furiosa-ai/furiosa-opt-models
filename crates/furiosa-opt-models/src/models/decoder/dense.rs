@@ -11,7 +11,7 @@ use crate::tensor::{Dtype, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
 use furiosa_opt_kernels::modules::attention::key_value;
-use furiosa_opt_kernels::modules::language::{Input as LanguageInput, Selected};
+use furiosa_opt_kernels::modules::language::Selected;
 use furiosa_opt_kernels::tensor::cache::Blocks;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 /// A launch's arguments: its input, and its state of layers' slots `L` and outputs `O`.
 type Args<'i, 'a, 's, 'b, const C: Config, L, O> = (
-    &'i mut decoder::Input<'a, C>,
+    &'i mut decoder::Input<&'a decoder::Operands<C>>,
     decoder::State<'s, C, decoder::Stack<'b, L>, O>,
 );
 
@@ -225,7 +225,7 @@ fn run<O: Kept, const C: Config>(
     caches: &mut [&mut Cache],
     mut launch: impl FnMut(
         &mut Device,
-        &mut decoder::Input<'_, C>,
+        &mut decoder::Input<&'_ decoder::Operands<C>>,
         &mut Blocks<KvHeads, Head>,
         &[Adapter],
         &mut dyn Iterator<Item = HbmBuffer>,
@@ -236,10 +236,13 @@ fn run<O: Kept, const C: Config>(
     };
     let blocks = cache.blocks_mut(Blocks::<KvHeads, Head>::from_buffers)?;
     metadata.run::<O::Element, O::Row>(device, ids, |device, tokens, adapters, mut views| {
-        let count = alias(&PackedArrays::next_view(&mut views)?, ..)?;
+        let live = alias(&PackedArrays::next_view(&mut views)?, ..)?;
         let operands = operands::<C>(&mut views, masks)?;
-        let mut input: decoder::Input<'_, C> =
-            LanguageInput::new(alias(tokens, ..)?, count, &operands);
+        let mut input = decoder::Input {
+            tokens: alias(tokens, ..)?,
+            live,
+            attention: &operands,
+        };
         Ok(launch(device, &mut input, blocks, adapters, views)?.into_buffer())
     })
 }
@@ -249,7 +252,7 @@ fn run<O: Kept, const C: Config>(
 fn start<D, O, L, const C: Config, const N: usize>(
     decoder: &D,
     device: &mut Device,
-    input: &mut decoder::Input<'_, C>,
+    input: &mut decoder::Input<&'_ decoder::Operands<C>>,
     blocks: &mut Blocks<KvHeads, Head>,
     slot: impl FnMut(usize) -> L,
 ) -> Result<O, Error>

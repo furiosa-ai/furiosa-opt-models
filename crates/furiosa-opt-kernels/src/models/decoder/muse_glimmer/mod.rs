@@ -9,8 +9,8 @@ use crate::functional::attention::geometry::QueryGroups;
 use crate::functional::attention::{Strategy, geometry};
 use crate::functional::normalization::Centered;
 use crate::functional::rotary::Rotation;
-use crate::models::decoder::rows;
 use crate::models::decoder::rows::{Capacity, Each, Every, Together};
+use crate::models::decoder::{Input, rows};
 use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::attention::{NormalizedQkv, Projection};
@@ -248,16 +248,17 @@ pub struct ForCausalLM<Tree = Model>(pub Tree);
 
 /// A launch takes eight rows at a time through the tree. Rows of one prompt read the keys of those
 /// before them, which an earlier tile has written.
-impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for ForCausalLM {
+impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for ForCausalLM {
     type Output = Tokens;
 
     #[inline]
     fn forward(
         &self,
         device: &mut Device,
-        (Input { rows, .. }, (sliding, full)): (&'i Input, Caches<'c>),
+        (input, (sliding, full)): (&'i Input<Operands, Batch>, Caches<'c>),
     ) -> Tokens {
-        let live = Live::<(), Batch>::read(&rows.live);
+        let live = Live::<(), Batch>::read(&input.live);
+        let rows = &input.attention.rows;
         let mut chosen = Tokens::new();
         for tile in 0..live.count::<Capacity>() {
             let within = live.within::<Capacity>(tile);
@@ -265,7 +266,7 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for ForCausalLM {
             let (own, global) = (rows.sliding.tile(tile), rows.full.tile(tile));
             let contexts = (&own.context(&rotation, within), &global.context((), within));
             let mut layers = (sliding.each_mut(), full.each_mut());
-            let ids = rows::ids(&rows.tokens, tile);
+            let ids = rows::ids(&input.tokens, tile);
             let tokens = self.0.forward(&mut *device, (&ids, contexts, &mut layers));
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
@@ -284,11 +285,11 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for ForCausalLM {
     }
 }
 
-/// The rows of a launch, and the most windows after its first that a row of each sixteen attends:
+/// What the attention of a launch's rows reads, and the most windows after its first that a row of each sixteen attends:
 /// of the sliding layers, then of the full ones.
 #[derive(DeviceSend)]
-pub struct Input {
-    pub rows: rows::Input<Rotation<Head, Chip, Batch>, SlidingWindows, FullWindows, Batch>,
+pub struct Operands {
+    pub rows: rows::Operands<Rotation<Head, Chip, Batch>, SlidingWindows, FullWindows, Batch>,
     pub longest: [HbmTensor<i32, Chip, m![Batch / Pass]>; 2],
 }
 
