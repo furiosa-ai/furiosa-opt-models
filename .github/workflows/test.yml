@@ -223,26 +223,38 @@ jobs:
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
 
-      - name: Install Rust for license audit and SGLang source profiles
+      - name: Install Rust 1.92 for SGLang source profiles
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.92.0
 
-      - name: Install pinned cargo-about
-        env:
-          RUSTUP_TOOLCHAIN: 1.96.0
+      - name: Install repository Rust toolchain for inventory
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-05-01
+
+      - name: Download pinned cargo-about
         run: |
-          rustup toolchain install 1.96.0 --profile minimal
           cargo_root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
           cargo_bin="$cargo_root/bin"
-          export PATH="$cargo_bin:$PATH"
-          cargo +1.96.0 install cargo-about --version 0.9.3 --locked --root "$cargo_root"
-          cargo-about --version
+          archive="$RUNNER_TEMP/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz"
+          extract="$RUNNER_TEMP/cargo-about-0.9.3"
+          mkdir -p "$cargo_bin" "$extract"
+          curl --fail --location --silent --show-error --retry 3 --retry-delay 1 \
+            'https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz' \
+            --output "$archive"
+          printf '%s  %s\n' \
+            '3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4' \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$extract"
+          install -m 0755 "$extract/cargo-about-0.9.3-x86_64-unknown-linux-musl/cargo-about" \
+            "$cargo_bin/cargo-about"
+          "$cargo_bin/cargo-about" --version
           printf '%s\n' "$cargo_bin" >> "$GITHUB_PATH"
 
       - name: Audit Rust dependency license inventory
         env:
-          RUSTUP_TOOLCHAIN: 1.92.0
+          RUSTUP_TOOLCHAIN: nightly-2026-05-01
         run: python scripts/audit_rust_license_inventory.py --check
 
       - name: Audit Python wheel-build profile
