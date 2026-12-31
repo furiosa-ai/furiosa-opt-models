@@ -12,6 +12,7 @@ import re
 import tomllib
 import zipfile
 from collections import Counter
+from enum import Enum, auto
 from pathlib import Path, PurePosixPath
 
 from packaging.requirements import Requirement
@@ -34,6 +35,11 @@ TORCH_LICENSE_EXPRESSION = (
 SLEEF_BSL_SHA256 = "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
 TORCH_VERSIONS = {"vllm": "2.13.0", "sglang": "2.14.1"}
 TORCHVISION_VERSIONS = {"sglang": "0.29.2"}
+
+
+class InstallProfile(Enum):
+    FRAMEWORK_TEST = auto()
+    PRODUCT_RUNTIME = auto()
 
 
 def manifests() -> dict[str, dict]:
@@ -157,7 +163,8 @@ def check_wheels(products: Path) -> None:
         print(f"{wheel_files[0]} leaves {framework} to the documented {profile['profile']} profile")
 
 
-def check_environment(framework: str, *, product_profile: bool) -> None:
+def check_environment(framework: str, profile: InstallProfile) -> None:
+    product_profile = profile is InstallProfile.PRODUCT_RUNTIME
     project_data = manifests()
     if framework not in project_data:
         raise SystemExit(f"unsupported framework environment: {framework}")
@@ -228,6 +235,19 @@ def check_environment(framework: str, *, product_profile: bool) -> None:
 
 
 def verify_license_artifacts(directory: Path, profile: str, expected_scope: str) -> None:
+    """Verify artifacts and translate malformed JSON/ZIP shapes into actionable errors."""
+    try:
+        _verify_license_artifacts(directory, profile, expected_scope)
+    except SystemExit:
+        raise
+    except (KeyError, TypeError, AttributeError, OSError, zipfile.BadZipFile) as error:
+        raise SystemExit(
+            f"dependency report {directory / 'dependencies.json'} or notices archive "
+            f"{directory / 'THIRD-PARTY-NOTICES.zip'} validation failed: {error}"
+        ) from error
+
+
+def _verify_license_artifacts(directory: Path, profile: str, expected_scope: str) -> None:
     """Verify a resolved Python dependency report and its notices archive."""
     report_path = directory / "dependencies.json"
     notices_path = directory / "THIRD-PARTY-NOTICES.zip"
@@ -236,14 +256,21 @@ def verify_license_artifacts(directory: Path, profile: str, expected_scope: str)
     if not notices_path.is_file() or notices_path.stat().st_size == 0:
         raise SystemExit(f"missing or empty notices archive: {notices_path}")
 
-    report = json.loads(report_path.read_text())
+    try:
+        report = json.loads(report_path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SystemExit(f"dependency report JSON is invalid at {report_path}: {error}") from error
+    if not isinstance(report, dict):
+        raise SystemExit(f"dependency report must be a JSON object: {report_path}")
     if (
         report.get("profile") != profile
         or report.get("scope") != expected_scope
         or not report.get("packages")
     ):
         raise SystemExit(f"incomplete dependency report for {profile}")
-    expected_python = profile.split("-cpython-", 1)[1].split("-linux", 1)[0]
+    if "-cpython-" not in profile or not profile.endswith("-linux-x86_64"):
+        raise SystemExit(f"invalid license matrix profile identity: {profile}")
+    expected_python = profile.split("-cpython-", 1)[1].removesuffix("-linux-x86_64")
     if report.get("python_version") != expected_python:
         raise SystemExit("dependency report Python version does not match matrix profile")
     if report.get("platform") != {"system": "Linux", "machine": "x86_64"}:
@@ -254,10 +281,24 @@ def verify_license_artifacts(directory: Path, profile: str, expected_scope: str)
     if archive.get("sha256") != hashlib.sha256(notices_path.read_bytes()).hexdigest():
         raise SystemExit("notices archive checksum does not match dependency report")
 
-    with zipfile.ZipFile(notices_path) as notices:
+    try:
+        notices = zipfile.ZipFile(notices_path)
+    except (OSError, zipfile.BadZipFile) as error:
+        raise SystemExit(f"notices archive cannot be opened at {notices_path}: {error}") from error
+
+    with notices:
         if notices.testzip() is not None:
-            raise SystemExit("notices archive contains a corrupt member")
-        manifest = json.loads(notices.read("manifest.json"))
+            raise SystemExit(f"notices archive has a corrupt member: {notices_path}")
+        try:
+            manifest_bytes = notices.read("manifest.json")
+        except KeyError as error:
+            raise SystemExit(f"notices archive is missing manifest.json: {notices_path}") from error
+        try:
+            manifest = json.loads(manifest_bytes)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise SystemExit(f"notices archive manifest JSON is invalid: {error}") from error
+        if not isinstance(manifest, dict):
+            raise SystemExit("notices archive manifest must be a JSON object")
         if manifest.get("profile") != profile or manifest.get("scope") != expected_scope:
             raise SystemExit("notices archive profile or scope does not match dependency report")
         if report.get("embedded_components") != manifest.get("embedded_components"):
@@ -290,10 +331,38 @@ def verify_license_artifacts(directory: Path, profile: str, expected_scope: str)
         )
         if report_notices != manifest_notices:
             raise SystemExit("dependency report and notices archive file inventories differ")
+
+        license_fields = (
+            "license_expression",
+            "license_status",
+            "distribution_obligation_status",
+        )
+        report_license_rows = Counter(
+            (
+                package["name"],
+                package["version"],
+                *(json.dumps(package[field], sort_keys=True) for field in license_fields),
+            )
+            for package in report["packages"]
+        )
+        manifest_license_rows = Counter(
+            (
+                package["name"],
+                package["version"],
+                *(json.dumps(package[field], sort_keys=True) for field in license_fields),
+            )
+            for package in manifest["packages"]
+        )
+        if report_license_rows != manifest_license_rows:
+            raise SystemExit(
+                "dependency report and notices archive package license terms, statuses, or "
+                "obligations differ"
+            )
         report_evidence = Counter(
             (
                 package["name"],
                 package["version"],
+                json.dumps(package.get("source_reviewed_license_evidence"), sort_keys=True),
                 json.dumps(package.get("additional_license_evidence", []), sort_keys=True),
                 json.dumps(package.get("source_provenance"), sort_keys=True),
             )
@@ -303,6 +372,7 @@ def verify_license_artifacts(directory: Path, profile: str, expected_scope: str)
             (
                 package["name"],
                 package["version"],
+                json.dumps(package.get("source_reviewed_license_evidence"), sort_keys=True),
                 json.dumps(package.get("additional_license_evidence", []), sort_keys=True),
                 json.dumps(package.get("source_provenance"), sort_keys=True),
             )
@@ -315,57 +385,101 @@ def verify_license_artifacts(directory: Path, profile: str, expected_scope: str)
         for package in manifest["packages"]:
             for license_file in package["license_files"]:
                 bundle_path = license_file["bundle_path"]
-                parsed_path = PurePosixPath(bundle_path)
                 package_path = re.sub(r"[-_.]+", "-", package["name"]).lower()
                 expected_prefix = f"licenses/{package_path}/{package['version']}/"
-                if (
-                    parsed_path.is_absolute()
-                    or ".." in parsed_path.parts
-                    or not bundle_path.startswith(expected_prefix)
-                    or parsed_path.as_posix() != bundle_path
-                ):
-                    raise SystemExit(f"unsafe bundled license path: {bundle_path}")
+                validate_archive_path(bundle_path, "bundled license", expected_prefix)
                 expected_members.add(bundle_path)
-                content = notices.read(bundle_path)
-                if not content.strip():
-                    raise SystemExit(f"empty bundled license: {bundle_path}")
-                if len(content) != license_file["size_bytes"]:
-                    raise SystemExit(f"license size mismatch: {bundle_path}")
-                if hashlib.sha256(content).hexdigest() != license_file["sha256"]:
-                    raise SystemExit(f"license checksum mismatch: {bundle_path}")
+                verify_archived_license(notices, license_file, bundle_path, "bundled")
 
         for component in manifest["embedded_components"]:
             for license_file in component["license_files"]:
                 bundle_path = license_file["bundle_path"]
-                parsed_path = PurePosixPath(bundle_path)
                 parent_distribution = component.get("parent_distribution")
                 parent_version = component.get("parent_version")
                 expected_prefix = None
                 if parent_distribution and parent_version:
                     parent_name = re.sub(r"[-_.]+", "-", parent_distribution).lower()
                     expected_prefix = f"licenses/{parent_name}/{parent_version}/"
-                if (
-                    parsed_path.is_absolute()
-                    or ".." in parsed_path.parts
-                    or not bundle_path.startswith("licenses/")
-                    or parsed_path.as_posix() != bundle_path
-                    or (expected_prefix is not None and not bundle_path.startswith(expected_prefix))
-                ):
-                    raise SystemExit(f"unsafe embedded license path: {bundle_path}")
+                validate_archive_path(
+                    bundle_path, "embedded license", expected_prefix or "licenses/"
+                )
                 expected_members.add(bundle_path)
-                content = notices.read(bundle_path)
-                if not content.strip():
-                    raise SystemExit(f"empty embedded license: {bundle_path}")
-                if len(content) != license_file["size_bytes"]:
-                    raise SystemExit(f"embedded license size mismatch: {bundle_path}")
-                if hashlib.sha256(content).hexdigest() != license_file["sha256"]:
-                    raise SystemExit(f"embedded license checksum mismatch: {bundle_path}")
+                verify_archived_license(notices, license_file, bundle_path, "embedded")
+
+        validate_source_evidence(report["packages"], "packages")
+        validate_source_evidence(manifest["packages"], "notices manifest packages")
+        validate_source_evidence(report["embedded_components"], "embedded components")
+        validate_source_evidence(manifest["embedded_components"], "notices manifest components")
 
         actual_members = notices.namelist()
         if len(actual_members) != len(set(actual_members)):
             raise SystemExit("notices archive contains duplicate members")
         if set(actual_members) != expected_members:
-            raise SystemExit("notices archive contains missing or unreferenced members")
+            raise SystemExit(f"notices archive has missing or unreferenced members: {notices_path}")
+
+
+def verify_archived_license(notices, license_file: dict, bundle_path: str, phase: str) -> None:
+    """Verify one license member with a contextual error for absent or changed files."""
+    try:
+        content = notices.read(bundle_path)
+    except KeyError as error:
+        raise SystemExit(
+            f"notices archive is missing {phase} license member {bundle_path}"
+        ) from error
+    if not content.strip():
+        raise SystemExit(f"empty {phase} license member {bundle_path}")
+    if len(content) != license_file.get("size_bytes"):
+        raise SystemExit(f"{phase} license size mismatch for {bundle_path}")
+    actual_hash = hashlib.sha256(content).hexdigest()
+    if actual_hash != license_file.get("sha256"):
+        raise SystemExit(f"{phase} license checksum mismatch for {bundle_path}")
+
+
+def validate_archive_path(bundle_path: str, phase: str, expected_prefix: str) -> None:
+    """Require a canonical archive member under its owning distribution path."""
+    parsed_path = PurePosixPath(bundle_path)
+    if (
+        "\\" in bundle_path
+        or parsed_path.is_absolute()
+        or ".." in parsed_path.parts
+        or parsed_path.as_posix() != bundle_path
+        or not bundle_path.startswith(expected_prefix)
+    ):
+        raise SystemExit(f"unsafe {phase} path: {bundle_path}")
+
+
+def validate_source_evidence(records: list[dict], phase: str) -> None:
+    """Bind cited source license hashes and archive paths to the retained license files."""
+    for record in records:
+        license_files = record.get("license_files", [])
+        by_bundle_path = {item.get("bundle_path"): item for item in license_files}
+        evidence_sets = (
+            record.get("source_reviewed_license_evidence"),
+            record.get("additional_license_evidence", []),
+        )
+        for evidence_set in evidence_sets:
+            if evidence_set is None:
+                continue
+            evidence_items = evidence_set if isinstance(evidence_set, list) else [evidence_set]
+            for evidence in evidence_items:
+                if not isinstance(evidence, dict):
+                    raise SystemExit(f"{phase} source license evidence must be an object")
+                evidence_hash = evidence.get("evidence_sha256", evidence.get("sha256"))
+                if not isinstance(evidence_hash, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", evidence_hash
+                ):
+                    raise SystemExit(f"{phase} source license evidence has an invalid SHA-256")
+                bundle_path = evidence.get("bundle_path")
+                if bundle_path is not None:
+                    validate_archive_path(bundle_path, "source evidence", "licenses/")
+                    license_file = by_bundle_path.get(bundle_path)
+                    if license_file is None or license_file.get("sha256") != evidence_hash:
+                        raise SystemExit(
+                            f"{phase} source evidence hash does not match retained file "
+                            f"{bundle_path}"
+                        )
+                elif not any(item.get("sha256") == evidence_hash for item in license_files):
+                    raise SystemExit(f"{phase} source evidence hash has no retained license file")
 
 
 def main() -> int:
@@ -393,9 +507,9 @@ def main() -> int:
         check_wheel_licenses(args.products)
         check_wheels(args.products)
     if args.environment is not None:
-        check_environment(args.environment, product_profile=False)
+        check_environment(args.environment, InstallProfile.FRAMEWORK_TEST)
     if args.product_environment is not None:
-        check_environment(args.product_environment, product_profile=True)
+        check_environment(args.product_environment, InstallProfile.PRODUCT_RUNTIME)
     if args.license_audit_dir is not None:
         if args.license_profile is None or args.license_scope is None:
             parser.error("license-audit mode requires --license-profile and --license-scope")

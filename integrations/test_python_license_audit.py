@@ -1,4 +1,4 @@
-"""Test Python license audits and Rust dependency inventory rendering."""
+"""Test Python license audit behavior and bundled-component coverage."""
 
 from __future__ import annotations
 
@@ -39,8 +39,12 @@ def import_component_audit(
     """Load the scanner without requiring audit-only SPDX tooling in wheel tests."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     metadata = types.ModuleType("audit_python_license_metadata")
+    metadata.PythonLicenseClarification = dict
     metadata.normalized = lambda name: re.sub(r"[-_.]+", "-", name).lower()
     metadata.expression_is_allowed = lambda expression, allowed: expression.key in allowed
+    metadata.read_distribution_file = lambda distribution, path: distribution.locate_file(
+        path
+    ).read_bytes()
 
     def additional_license_evidence(clarification, allowed):
         del allowed
@@ -332,6 +336,17 @@ def test_omni_matrix_stays_within_upstream_python_support(monkeypatch: pytest.Mo
     assert profile_python_versions("sglang", "deployment", versions) == versions
 
 
+def test_matrix_python_minor_range_comes_from_requires_python_upper_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    from audit_python_license_matrix import python_versions
+
+    assert python_versions(">=3.11,<3.14") == ["3.11", "3.12", "3.13"]
+    with pytest.raises(ValueError, match="finite upper"):
+        python_versions(">=3.11")
+
+
 def test_license_matrix_has_each_exact_framework_python_profile_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -358,6 +373,17 @@ def test_license_matrix_has_each_exact_framework_python_profile_once(
         ("sglang", "3.12", "deployment"),
         ("sglang", "3.13", "deployment"),
     }
+    assert all(row["source_required"] for row in source_profile_rows(rows))
+    assert all(
+        row["scope"] == ("development" if row["profile"] == "test" else "product") for row in rows
+    )
+    assert all(isinstance(row["extras"], list) for row in rows)
+    assert (
+        next(row for row in rows if row["framework"] == "vllm" and row["profile"] == "base")[
+            "extras"
+        ]
+        == []
+    )
 
 
 def test_embedded_python_component_license_is_written_to_archive(
@@ -366,6 +392,7 @@ def test_embedded_python_component_license_is_written_to_archive(
     """Embedded component license text and manifest evidence share one retained archive."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     metadata = types.ModuleType("audit_python_license_metadata")
+    metadata.PythonLicenseClarification = dict
     metadata.ROOT = REPO_ROOT
     metadata.distribution_obligation_status = lambda expression, licensing: (
         "preserve applicable license notices"
@@ -376,6 +403,9 @@ def test_embedded_python_component_license_is_written_to_archive(
     metadata.normalized = lambda name: re.sub(r"[-_.]+", "-", name).lower()
     metadata.project_manifests = lambda: []
     metadata.pypi_info = lambda name, requirements: (None, None, None)
+    metadata.read_distribution_file = lambda distribution, path: distribution.locate_file(
+        path
+    ).read_bytes()
     metadata.spdx_licensing = lambda allowed: object()
     metadata.verified_additional_license_evidence = lambda clarification, allowed: []
     metadata.verified_license_evidence = lambda clarification: ("", b"")
@@ -411,6 +441,14 @@ def test_embedded_python_component_license_is_written_to_archive(
     }
     json_path = tmp_path / "dependencies.json"
     notices_path = tmp_path / "THIRD-PARTY-NOTICES.zip"
+    package = {
+        "name": "example-wheel",
+        "version": "1.2.3",
+        "license_expression": "BSD-3-Clause",
+        "license_status": "SPDX match",
+        "distribution_obligation_status": "preserve applicable license notices",
+        "_license_material": [],
+    }
 
     write_license_artifacts(
         json_path,
@@ -418,15 +456,7 @@ def test_embedded_python_component_license_is_written_to_archive(
         "test-profile",
         "product",
         "3.11",
-        [
-            {
-                "name": "example-wheel",
-                "version": "1.2.3",
-                "license_expression": "BSD-3-Clause",
-                "distribution_obligation_status": "preserve applicable license notices",
-                "_license_material": [],
-            }
-        ],
+        [package],
         [component],
     )
 
@@ -438,6 +468,8 @@ def test_embedded_python_component_license_is_written_to_archive(
         )
     report = json.loads(json_path.read_text())
     assert "_license_material" not in report["embedded_components"][0]
+    assert package["_license_material"] == []
+    assert component["_license_material"] == [(bundle_path, content)]
 
 
 def test_sympy_latex_parser_license_is_audited_as_a_separate_component(
@@ -639,8 +671,35 @@ def test_opencv_license_inventory_exposes_lgpl_components_and_unmapped_runtimes(
         def locate_file(self, path: PurePosixPath) -> Path:
             return tmp_path / path
 
+    module = sys.modules["audit_python_bundle_components_test"]
+    distribution = Distribution()
+    files = {item.as_posix(): item for item in distribution.files}
+    monkeypatch.setattr(
+        module,
+        "OPENCV_THIRD_PARTY_NOTICE_SHA256",
+        hashlib.sha256((tmp_path / inventory_path).read_bytes()).hexdigest(),
+    )
+    expected_fingerprints = {
+        ("opencv-python", "5.1.0.95", "FFmpeg"): module._binary_fingerprint(
+            distribution,
+            files,
+            [path.as_posix() for path in binary_paths if "libavcodec" in path.name],
+        ),
+        ("opencv-python", "5.1.0.95", "libvpx"): module._binary_fingerprint(
+            distribution,
+            files,
+            [path.as_posix() for path in binary_paths if "libvpx" in path.name],
+        ),
+        ("opencv-python", "5.1.0.95", "Qt 5"): module._binary_fingerprint(
+            distribution,
+            files,
+            [path.as_posix() for path in binary_paths if "libQt5" in path.name],
+        ),
+    }
+    monkeypatch.setattr(module, "OPENCV_BINARY_FINGERPRINTS", expected_fingerprints)
+
     components, errors = audit_bundled_components(
-        [Distribution()],
+        [distribution],
         {"BSD-3-Clause", "MIT", "MPL-2.0"},
         LicenseParser(),
         audit_archive_path,
@@ -670,6 +729,17 @@ def test_opencv_license_inventory_exposes_lgpl_components_and_unmapped_runtimes(
         "component:opencv-python/Qt 5",
         "component:opencv-python/unmapped compiler and BLAS runtime libraries",
     }
+
+    (tmp_path / binary_paths[1]).write_text("mutated native binary")
+    mutated_components, mutated_errors = audit_bundled_components(
+        [distribution],
+        {"BSD-3-Clause", "MIT", "MPL-2.0"},
+        LicenseParser(),
+        audit_archive_path,
+    )
+    mutated_vpx = next(item for item in mutated_components if item["name"] == "libvpx")
+    assert mutated_vpx["license_status"] == "Unresolved"
+    assert any(error[0] == "component:opencv-python/libvpx" for error in mutated_errors)
 
 
 def test_onnxruntime_mpl_notice_identifies_on_prem_source_obligation(

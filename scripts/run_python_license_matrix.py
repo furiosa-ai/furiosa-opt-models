@@ -10,33 +10,39 @@ import subprocess
 import sys
 import tomllib
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
 
 from audit_python_license_matrix import ROOT, matrix_rows
 
 MAX_PROFILE_WORKERS = 3
-SOURCE_PROFILES = {"deployment", "test"}
 SOURCE_REPOSITORIES = {
     "vllm": "https://github.com/vllm-project/vllm.git",
     "sglang": "https://github.com/sgl-project/sglang.git",
 }
 
 
-def profile_key(row: dict[str, str]) -> str:
+@dataclass
+class PreparedSources:
+    worktrees: dict[str, Path]
+    errors: dict[str, str]
+    worktree_repositories: dict[str, Path]
+    repositories: list[Path]
+
+
+def profile_key(row: dict[str, object]) -> str:
     return f"{row['framework']}-py{row['python']}-{row['profile']}"
 
 
-def requires_source(row: dict[str, str]) -> bool:
-    return row["profile"] in SOURCE_PROFILES
+def requires_source(row: dict[str, object]) -> bool:
+    return bool(row["source_required"])
 
 
-def source_profile_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+def source_profile_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     return [row for row in rows if requires_source(row)]
 
 
-def prepare_sources(
-    rows: list[dict[str, str]], runner_temp: Path
-) -> tuple[dict[str, Path], dict[str, str], dict[str, Path], list[Path]]:
+def prepare_sources(rows: list[dict[str, object]], runner_temp: Path) -> PreparedSources:
     """Clone each pinned framework tag once and prepare isolated profile worktrees."""
     worktrees: dict[str, Path] = {}
     errors: dict[str, str] = {}
@@ -119,10 +125,10 @@ def prepare_sources(
                     check=False,
                 )
 
-    return worktrees, errors, worktree_repositories, repositories
+    return PreparedSources(worktrees, errors, worktree_repositories, repositories)
 
 
-def clean_profile_venv(row: dict[str, str], runner_temp: Path) -> None:
+def clean_profile_venv(row: dict[str, object], runner_temp: Path) -> None:
     venv = runner_temp / "python-license-venvs" / profile_key(row)
     if venv.is_symlink():
         venv.unlink()
@@ -131,7 +137,7 @@ def clean_profile_venv(row: dict[str, str], runner_temp: Path) -> None:
 
 
 def run_profile(
-    row: dict[str, str],
+    row: dict[str, object],
     runner_temp: Path,
     source_checkout: Path | None,
     source_error: str | None,
@@ -154,6 +160,9 @@ def run_profile(
             "SUITE": "license",
             "PYTHON_VERSION": row["python"],
             "LICENSE_PROFILE": row["profile"],
+            "PYTHON_LICENSE_EXTRAS": ",".join(row["extras"]),
+            "PYTHON_LICENSE_SCOPE": row["scope"],
+            "PYTHON_LICENSE_SOURCE_REQUIRED": str(row["source_required"]).lower(),
             "PYTHON_SUITE_VENV": str(venv),
             "SCOPE": "pr",
             "UV_TORCH_BACKEND": "cpu",
@@ -186,7 +195,7 @@ def run_profile(
                     log.write(f"\n::error::Profile setup/audit exited {install_status}.\n")
                     success = False
 
-            scope = "development" if row["profile"] == "test" else "product"
+            scope = row["scope"]
             report_status = subprocess.run(
                 [
                     str(ROOT / ".venv/bin/python"),
@@ -253,7 +262,7 @@ def print_profile_result(key: str, success: bool, log_path: Path) -> None:
     print("::endgroup::", flush=True)
 
 
-def write_step_summary(rows: list[dict[str, str]], workers: int) -> None:
+def write_step_summary(rows: list[dict[str, object]], workers: int) -> None:
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary:
         return
@@ -286,12 +295,10 @@ def main() -> int:
     runner_temp = Path(runner_temp_value)
     workers = min(MAX_PROFILE_WORKERS, len(rows))
     write_step_summary(rows, workers)
-    worktrees, source_errors, worktree_repositories, repositories = prepare_sources(
-        rows, runner_temp
-    )
+    sources = prepare_sources(rows, runner_temp)
 
     failures = []
-    futures: dict[Future[tuple[bool, Path]], dict[str, str]] = {}
+    futures: dict[Future[tuple[bool, Path]], dict[str, object]] = {}
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
@@ -299,8 +306,8 @@ def main() -> int:
                     run_profile,
                     row,
                     runner_temp,
-                    worktrees.get(profile_key(row)),
-                    source_errors.get(profile_key(row)),
+                    sources.worktrees.get(profile_key(row)),
+                    sources.errors.get(profile_key(row)),
                 ): row
                 for row in rows
             }
@@ -328,7 +335,9 @@ def main() -> int:
                     if not success:
                         failures.append(key)
     finally:
-        failures.extend(cleanup_sources(worktrees, worktree_repositories, repositories))
+        failures.extend(
+            cleanup_sources(sources.worktrees, sources.worktree_repositories, sources.repositories)
+        )
 
     if failures:
         print(f"::error::Python license audit failures: {', '.join(failures)}")

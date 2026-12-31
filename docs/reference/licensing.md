@@ -9,11 +9,12 @@ graph; the Python audit covers resolved product profiles used by the plugins. Th
 observed license union includes Apache-2.0 (the Python aggregate includes
 `Apache-2.0 WITH LLVM-exception`), BSD-2-Clause, BSD-3-Clause (including BSD-3-Clause-Open-MPI),
 ISC, MIT (including MIT-CMU), Zlib, PSF-2.0, Unicode-3.0, Unicode-DFS-2016, CNRI-Python,
-Python-2.0.1, MPL-2.0, LGPL variants, and GPL-3.0 with GCC-exception-3.1. The Python reports also
+Python-2.0.1, MPL-2.0, LGPL variants, and GPL-3.0 with GCC-exception-3.1. Python profiles also
 include 0BSD, MIT-0, CC0-1.0, Unlicense, BSL-1.0, and the custom `LicenseRef-Supervisor-4.3.0`
-term. This union does not mean every profile contains every term; inspect the exact profile report
-and component license for the artifact being shipped. The allowlist in `deny.toml` is policy, not
-evidence that a license occurs in a release.
+term. Unlicense is observed in vLLM deployment and Omni product profiles; profile reports
+distinguish product from development scope. This union does not mean every profile contains every
+term; inspect the exact profile report and component license for the artifact being shipped. The
+allowlist in `deny.toml` is policy, not evidence that a license occurs in a release.
 
 ### Obligations by observed license family
 

@@ -10,10 +10,43 @@ import re
 from pathlib import PurePosixPath
 
 from audit_python_license_metadata import (
+    PythonLicenseClarification,
     expression_is_allowed,
     normalized,
+    read_distribution_file,
     verified_additional_license_evidence,
 )
+
+OPENCV_THIRD_PARTY_NOTICE_SHA256 = (
+    "62e642873f509a614458665c9e75522545bc6120ff45bda27617958725e22ff3"
+)
+OPENCV_BINARY_FINGERPRINTS = {
+    (
+        "opencv-python",
+        "5.1.0.95",
+        "FFmpeg",
+    ): "554d985198f4f99b792226fdbf85d90daf45115f5b44d157cecf01dab047007a",
+    (
+        "opencv-python",
+        "5.1.0.95",
+        "libvpx",
+    ): "e3e12b1aff4e04d9b9d9226029f3bb9ef79c707d2a8fa1bd4d302947367abd98",
+    (
+        "opencv-python",
+        "5.1.0.95",
+        "Qt 5",
+    ): "68ffdb21620959ffd2bd1814d2c397e331fc127e550de41d34cedaaf320fa1ad",
+    (
+        "opencv-python-headless",
+        "5.1.0.95",
+        "FFmpeg",
+    ): "75d7313417716a4a08248066516c2b92b67674560641253d9c8f7d107217fc0a",
+    (
+        "opencv-python-headless",
+        "5.1.0.95",
+        "libvpx",
+    ): "53eb7dea0684cd05c79ab56682f0e883340ba4ca5df5826f033604cf09b97674",
+}
 
 
 def _spdx_expression(value: str) -> str | None:
@@ -31,8 +64,8 @@ def _file_evidence(distribution, files: dict[str, object], paths: list[str]) -> 
         if file is None:
             continue
         try:
-            content = distribution.locate_file(file).read_bytes()
-        except OSError:
+            content = read_distribution_file(distribution, file)
+        except (OSError, ValueError):
             continue
         if not content.strip():
             continue
@@ -46,14 +79,36 @@ def _file_evidence(distribution, files: dict[str, object], paths: list[str]) -> 
     return evidence
 
 
+def _binary_fingerprint(distribution, files: dict[str, object], paths: list[str]) -> str | None:
+    evidence = _file_evidence(distribution, files, sorted(paths))
+    if len(evidence) != len(paths):
+        return None
+    encoded = "\n".join(
+        f"{item['path']}\0{item['size_bytes']}\0{item['sha256']}" for item in evidence
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def _license_files(distribution, files, package_version: str, paths: list[str], archive_path):
     result = []
     material = []
-    for evidence in _file_evidence(distribution, files, paths):
-        bundle_path = archive_path(distribution.metadata["Name"], package_version, evidence["path"])
+    for path in paths:
+        file = files.get(path)
+        if file is None:
+            continue
+        try:
+            content = read_distribution_file(distribution, file)
+        except (OSError, ValueError):
+            continue
+        if not content.strip():
+            continue
+        evidence = {
+            "path": path,
+            "size_bytes": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
+        bundle_path = archive_path(distribution.metadata["Name"], package_version, path)
         result.append({**evidence, "bundle_path": bundle_path})
-        file = files[evidence["path"]]
-        content = distribution.locate_file(file).read_bytes()
         material.append((bundle_path, content))
     return result, material
 
@@ -222,7 +277,7 @@ def audit_bundled_components(
     allowed: set[str],
     licensing,
     archive_path,
-    clarifications: dict[tuple[str, str], dict[str, object]] | None = None,
+    clarifications: dict[tuple[str, str], PythonLicenseClarification] | None = None,
 ) -> tuple[list[dict], list[tuple[str, str, str, str]]]:
     """Audit license inventories for native libraries bundled in Python wheels."""
     components = []
@@ -315,8 +370,8 @@ def _audit_tvm_ffi_components(distribution, allowed, licensing, archive_path):
         if path.startswith("tvm_ffi/") and PurePosixPath(path).suffix == ".so"
     )
     try:
-        license_text = distribution.locate_file(files[license_path]).read_text()
-    except (KeyError, OSError, UnicodeError):
+        license_text = read_distribution_file(distribution, files[license_path]).decode()
+    except (KeyError, OSError, ValueError, UnicodeError):
         license_text = ""
     recognized = (
         "Redistribution and use in source and binary forms" in license_text
@@ -357,8 +412,8 @@ def _audit_sympy_components(distribution, allowed, licensing, archive_path):
         if path.startswith(prefix) and PurePosixPath(path).suffix in {".g4", ".lark", ".py"}
     )
     try:
-        license_text = distribution.locate_file(files[license_path]).read_text()
-    except (KeyError, OSError, UnicodeError):
+        license_text = read_distribution_file(distribution, files[license_path]).decode()
+    except (KeyError, OSError, ValueError, UnicodeError):
         license_text = ""
     is_latex2sympy_mit = (
         "The MIT License (MIT)" in license_text and "Copyright 2016, latex2sympy" in license_text
@@ -413,8 +468,8 @@ def _audit_opencv_components(distribution, allowed, licensing, archive_path, add
         ]
 
     try:
-        license_text = distribution.locate_file(files[license_path]).read_text()
-    except (OSError, UnicodeError):
+        license_text = read_distribution_file(distribution, files[license_path]).decode()
+    except (OSError, ValueError, UnicodeError):
         license_text = ""
     library_directory = f"{distribution_name}.libs/"
     binaries = sorted(
@@ -485,13 +540,28 @@ def _audit_opencv_components(distribution, allowed, licensing, archive_path, add
 
     components = []
     errors = []
+    notice_evidence = _file_evidence(distribution, files, [license_path])
+    notice_matches = (
+        len(notice_evidence) == 1
+        and notice_evidence[0]["sha256"] == OPENCV_THIRD_PARTY_NOTICE_SHA256
+    )
     for name, expression, marker, license_pattern, binary_pattern in definitions:
         matched_binaries = [path for path in binaries if re.search(binary_pattern, path)]
+        expected_fingerprint = OPENCV_BINARY_FINGERPRINTS.get(
+            (normalized(distribution.metadata["Name"]), distribution.version, name)
+        )
+        fingerprint = _binary_fingerprint(distribution, files, matched_binaries)
+        exact_evidence = (
+            notice_matches
+            and expected_fingerprint is not None
+            and fingerprint == expected_fingerprint
+        )
         license_present = marker in license_text and re.search(license_pattern, license_text)
+        recognized = license_present and bool(matched_binaries) and exact_evidence
         item, error = _component(
             distribution=distribution,
             name=name,
-            expression=expression if license_present and matched_binaries else None,
+            expression=expression if recognized else None,
             license_paths=[license_path],
             evidence_paths=[license_path],
             binary_paths=matched_binaries,
@@ -501,8 +571,11 @@ def _audit_opencv_components(distribution, allowed, licensing, archive_path, add
             archive_path=archive_path,
             detail=(
                 None
-                if license_present and matched_binaries
-                else "the advertised OpenCV component or its native binary is missing"
+                if recognized
+                else (
+                    "the OpenCV notice or native binary does not match exact source-reviewed "
+                    "wheel evidence"
+                )
             ),
         )
         components.append(item)
@@ -583,8 +656,8 @@ def _audit_onnxruntime_components(distribution, allowed, licensing, archive_path
         path for path in files if path.startswith("onnxruntime/") and "/eigen/" in path.lower()
     ]
     try:
-        notices = distribution.locate_file(files[notice_path]).read_text()
-    except (KeyError, OSError, UnicodeError):
+        notices = read_distribution_file(distribution, files[notice_path]).decode()
+    except (KeyError, OSError, ValueError, UnicodeError):
         notices = ""
     has_mpl_eigen = re.search(r"(?ms)^Eigen\s*$.*?^MPL v2\.0\s*$", notices)
     has_mpl_text = all(
@@ -645,8 +718,8 @@ def _audit_soundfile_components(
 
     copying_path = "_soundfile_data/COPYING"
     try:
-        copying = distribution.locate_file(files[copying_path]).read_text()
-    except (KeyError, OSError, UnicodeError):
+        copying = read_distribution_file(distribution, files[copying_path]).decode()
+    except (KeyError, OSError, ValueError, UnicodeError):
         copying = ""
     copying_version = re.search(r"GNU LESSER GENERAL PUBLIC LICENSE\s+Version\s+([0-9.]+)", copying)
     copying_expression = None
@@ -678,8 +751,8 @@ def _audit_soundfile_components(
 
     notes_path = "licensing/license_notes.md"
     try:
-        notes = distribution.locate_file(files[notes_path]).read_text()
-    except (KeyError, OSError, UnicodeError):
+        notes = read_distribution_file(distribution, files[notes_path]).decode()
+    except (KeyError, OSError, ValueError, UnicodeError):
         notes = ""
 
     codec_versions = {
@@ -852,8 +925,8 @@ def _audit_native_license_inventory(
 
     license_path = license_paths[0]
     try:
-        license_text = distribution.locate_file(files[license_path]).read_text()
-    except (OSError, UnicodeError):
+        license_text = read_distribution_file(distribution, files[license_path]).decode()
+    except (OSError, ValueError, UnicodeError):
         license_text = ""
     entries = list(re.finditer(r"(?m)^Name:\s*(.+?)\s*$", license_text))
     if not entries:

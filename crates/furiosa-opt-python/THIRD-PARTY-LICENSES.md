@@ -8,27 +8,27 @@ This inventory is generated from the locked, non-development dependency graph of
 
 #### Used by
 
-- **approx 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/approx/0.4.0); [upstream](https://github.com/brendanzab/approx)
-- **deranged 0.5.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/deranged/0.5.8); [upstream](https://github.com/jhpratt/deranged)
-- **furiosa-opt-python 0.1.0** — workspace
-- **is-macro 0.3.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/is-macro/0.3.8); [upstream](https://github.com/dudykr/ddbase.git)
-- **powerfmt 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/powerfmt/0.2.1); [upstream](https://github.com/jhpratt/powerfmt)
-- **static_assertions 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/static_assertions/1.1.0); [upstream](https://github.com/nvzqz/static-assertions-rs)
-- **unty 0.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unty/0.0.4); [upstream](https://github.com/bincode-org/unty)
+- **approx 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/approx/0.4.0); [upstream](https://github.com/brendanzab/approx)
+- **deranged 0.5.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/deranged/0.5.8); [upstream](https://github.com/jhpratt/deranged)
+- **furiosa-opt-python 0.1.0** - workspace
+- **is-macro 0.3.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/is-macro/0.3.8); [upstream](https://github.com/dudykr/ddbase.git)
+- **powerfmt 0.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/powerfmt/0.2.1); [upstream](https://github.com/jhpratt/powerfmt)
+- **static_assertions 1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/static_assertions/1.1.0); [upstream](https://github.com/nvzqz/static-assertions-rs)
+- **unty 0.0.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unty/0.0.4); [upstream](https://github.com/bincode-org/unty)
 
 #### Copyright notices
 
 - Copyright 2023 Bincode
-  - **unty 0.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unty/0.0.4); [upstream](https://github.com/bincode-org/unty)
+  - **unty 0.0.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unty/0.0.4); [upstream](https://github.com/bincode-org/unty)
 - Copyright 2023 Jacob Pratt et al.
-  - **powerfmt 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/powerfmt/0.2.1); [upstream](https://github.com/jhpratt/powerfmt)
+  - **powerfmt 0.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/powerfmt/0.2.1); [upstream](https://github.com/jhpratt/powerfmt)
 - Copyright 2024 Jacob Pratt et al.
-  - **deranged 0.5.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/deranged/0.5.8); [upstream](https://github.com/jhpratt/deranged)
+  - **deranged 0.5.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/deranged/0.5.8); [upstream](https://github.com/jhpratt/deranged)
 - Copyright [yyyy] [name of copyright owner]
-  - **approx 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/approx/0.4.0); [upstream](https://github.com/brendanzab/approx)
-  - **furiosa-opt-python 0.1.0** — workspace
-  - **is-macro 0.3.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/is-macro/0.3.8); [upstream](https://github.com/dudykr/ddbase.git)
-  - **static_assertions 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/static_assertions/1.1.0); [upstream](https://github.com/nvzqz/static-assertions-rs)
+  - **approx 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/approx/0.4.0); [upstream](https://github.com/brendanzab/approx)
+  - **furiosa-opt-python 0.1.0** - workspace
+  - **is-macro 0.3.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/is-macro/0.3.8); [upstream](https://github.com/dudykr/ddbase.git)
+  - **static_assertions 1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/static_assertions/1.1.0); [upstream](https://github.com/nvzqz/static-assertions-rs)
 
 <details>
 <summary>License text</summary>
@@ -242,22 +242,22 @@ This inventory is generated from the locked, non-development dependency graph of
 
 #### Used by
 
-- **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
-- **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
-- **target-lexicon 0.13.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/target-lexicon/0.13.5); [upstream](https://github.com/bytecodealliance/target-lexicon)
-- **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
-- **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
-- **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
+- **linux-raw-sys 0.12.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
+- **rustix 1.1.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
+- **target-lexicon 0.13.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/target-lexicon/0.13.5); [upstream](https://github.com/bytecodealliance/target-lexicon)
+- **wasi 0.11.1+wasi-snapshot-preview1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
+- **wasip2 1.0.4+wasi-0.2.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
+- **wit-bindgen 0.57.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
 
 #### Copyright notices
 
 - Copyright [yyyy] [name of copyright owner]
-  - **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
-  - **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
-  - **target-lexicon 0.13.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/target-lexicon/0.13.5); [upstream](https://github.com/bytecodealliance/target-lexicon)
-  - **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
-  - **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
-  - **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
+  - **linux-raw-sys 0.12.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
+  - **rustix 1.1.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
+  - **target-lexicon 0.13.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/target-lexicon/0.13.5); [upstream](https://github.com/bytecodealliance/target-lexicon)
+  - **wasi 0.11.1+wasi-snapshot-preview1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
+  - **wasip2 1.0.4+wasi-0.2.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
+  - **wit-bindgen 0.57.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
 
 <details>
 <summary>License text</summary>
@@ -488,52 +488,52 @@ Software.
 
 #### Used by
 
-- **safetensors 0.4.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/safetensors/0.4.5); [upstream](https://github.com/huggingface/safetensors)
-- **windows-core 0.62.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-core/0.62.2); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-implement 0.60.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-implement/0.60.2); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-interface 0.59.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-interface/0.59.3); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-link 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-link/0.2.1); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-result 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-result/0.4.1); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-strings 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-strings/0.5.1); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-sys 0.52.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.52.0); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-sys 0.61.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.61.2); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-targets 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-targets/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-- **windows_aarch64_gnullvm 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_aarch64_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-- **windows_aarch64_msvc 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_aarch64_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-- **windows_i686_gnu 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_gnu/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-- **windows_i686_gnullvm 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-- **windows_i686_msvc 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-- **windows_x86_64_gnu 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_gnu/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-- **windows_x86_64_gnullvm 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-- **windows_x86_64_msvc 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-- **zerocopy 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy/0.8.56); [upstream](https://github.com/google/zerocopy)
-- **zerocopy-derive 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy-derive/0.8.56); [upstream](https://github.com/google/zerocopy)
+- **safetensors 0.4.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/safetensors/0.4.5); [upstream](https://github.com/huggingface/safetensors)
+- **windows-core 0.62.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-core/0.62.2); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-implement 0.60.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-implement/0.60.2); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-interface 0.59.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-interface/0.59.3); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-link 0.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-link/0.2.1); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-result 0.4.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-result/0.4.1); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-strings 0.5.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-strings/0.5.1); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-sys 0.52.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.52.0); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-sys 0.61.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.61.2); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-targets 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-targets/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+- **windows_aarch64_gnullvm 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_aarch64_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+- **windows_aarch64_msvc 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_aarch64_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+- **windows_i686_gnu 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_gnu/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+- **windows_i686_gnullvm 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+- **windows_i686_msvc 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+- **windows_x86_64_gnu 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_gnu/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+- **windows_x86_64_gnullvm 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+- **windows_x86_64_msvc 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+- **zerocopy 0.8.56** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy/0.8.56); [upstream](https://github.com/google/zerocopy)
+- **zerocopy-derive 0.8.56** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy-derive/0.8.56); [upstream](https://github.com/google/zerocopy)
 
 #### Copyright notices
 
 - Copyright (c) Microsoft Corporation.
-  - **windows-core 0.62.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-core/0.62.2); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows-implement 0.60.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-implement/0.60.2); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows-interface 0.59.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-interface/0.59.3); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows-link 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-link/0.2.1); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows-result 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-result/0.4.1); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows-strings 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-strings/0.5.1); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows-sys 0.52.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.52.0); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows-sys 0.61.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.61.2); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows-targets 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-targets/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows_aarch64_gnullvm 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_aarch64_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows_aarch64_msvc 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_aarch64_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows_i686_gnu 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_gnu/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows_i686_gnullvm 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows_i686_msvc 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows_x86_64_gnu 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_gnu/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows_x86_64_gnullvm 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
-  - **windows_x86_64_msvc 0.52.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-core 0.62.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-core/0.62.2); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-implement 0.60.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-implement/0.60.2); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-interface 0.59.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-interface/0.59.3); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-link 0.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-link/0.2.1); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-result 0.4.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-result/0.4.1); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-strings 0.5.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-strings/0.5.1); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-sys 0.52.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.52.0); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-sys 0.61.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.61.2); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-targets 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-targets/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows_aarch64_gnullvm 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_aarch64_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows_aarch64_msvc 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_aarch64_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows_i686_gnu 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_gnu/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows_i686_gnullvm 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows_i686_msvc 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_i686_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows_x86_64_gnu 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_gnu/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows_x86_64_gnullvm 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_gnullvm/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows_x86_64_msvc 0.52.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows_x86_64_msvc/0.52.6); [upstream](https://github.com/microsoft/windows-rs)
 - Copyright 2023 The Fuchsia Authors
-  - **zerocopy 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy/0.8.56); [upstream](https://github.com/google/zerocopy)
-  - **zerocopy-derive 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy-derive/0.8.56); [upstream](https://github.com/google/zerocopy)
+  - **zerocopy 0.8.56** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy/0.8.56); [upstream](https://github.com/google/zerocopy)
+  - **zerocopy-derive 0.8.56** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy-derive/0.8.56); [upstream](https://github.com/google/zerocopy)
 - Copyright [yyyy] [name of copyright owner]
-  - **safetensors 0.4.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/safetensors/0.4.5); [upstream](https://github.com/huggingface/safetensors)
+  - **safetensors 0.4.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/safetensors/0.4.5); [upstream](https://github.com/huggingface/safetensors)
 
 <details>
 <summary>License text</summary>
@@ -746,22 +746,22 @@ Software.
 
 #### Used by
 
-- **serde_spanned 1.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_spanned/1.1.1); [upstream](https://github.com/toml-rs/toml)
-- **toml 1.1.6+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml/1.1.6+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
-- **toml_datetime 1.1.1+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_datetime/1.1.1+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
-- **toml_parser 1.1.3+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_parser/1.1.3+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
-- **toml_writer 1.1.2+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_writer/1.1.2+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
-- **winapi 0.3.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi/0.3.9); [upstream](https://github.com/retep998/winapi-rs)
+- **serde_spanned 1.1.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_spanned/1.1.1); [upstream](https://github.com/toml-rs/toml)
+- **toml 1.1.6+spec-1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml/1.1.6+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+- **toml_datetime 1.1.1+spec-1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_datetime/1.1.1+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+- **toml_parser 1.1.3+spec-1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_parser/1.1.3+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+- **toml_writer 1.1.2+spec-1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_writer/1.1.2+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+- **winapi 0.3.9** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi/0.3.9); [upstream](https://github.com/retep998/winapi-rs)
 
 #### Copyright notices
 
 - Copyright {yyyy} {name of copyright owner}
-  - **serde_spanned 1.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_spanned/1.1.1); [upstream](https://github.com/toml-rs/toml)
-  - **toml 1.1.6+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml/1.1.6+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
-  - **toml_datetime 1.1.1+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_datetime/1.1.1+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
-  - **toml_parser 1.1.3+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_parser/1.1.3+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
-  - **toml_writer 1.1.2+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_writer/1.1.2+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
-  - **winapi 0.3.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi/0.3.9); [upstream](https://github.com/retep998/winapi-rs)
+  - **serde_spanned 1.1.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_spanned/1.1.1); [upstream](https://github.com/toml-rs/toml)
+  - **toml 1.1.6+spec-1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml/1.1.6+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+  - **toml_datetime 1.1.1+spec-1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_datetime/1.1.1+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+  - **toml_parser 1.1.3+spec-1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_parser/1.1.3+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+  - **toml_writer 1.1.2+spec-1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_writer/1.1.2+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+  - **winapi 0.3.9** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi/0.3.9); [upstream](https://github.com/retep998/winapi-rs)
 
 <details>
 <summary>License text</summary>
@@ -974,190 +974,190 @@ Software.
 
 #### Used by
 
-- **ahash 0.8.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ahash/0.8.12); [upstream](https://github.com/tkaitchuck/ahash)
-- **arc-swap 1.9.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arc-swap/1.9.2); [upstream](https://github.com/vorner/arc-swap)
-- **arrayvec 0.7.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arrayvec/0.7.8); [upstream](https://github.com/bluss/arrayvec)
-- **ascii-canvas 4.0.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ascii-canvas/4.0.0); [upstream](https://github.com/lalrpop/ascii-canvas)
-- **autocfg 1.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/autocfg/1.5.1); [upstream](https://github.com/cuviper/autocfg)
-- **bitflags 1.3.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/1.3.2); [upstream](https://github.com/bitflags/bitflags)
-- **bitflags 2.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/2.13.1); [upstream](https://github.com/bitflags/bitflags)
-- **bumpalo 3.20.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bumpalo/3.20.3); [upstream](https://github.com/fitzgen/bumpalo)
-- **cc 1.4.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cc/1.4.4); [upstream](https://github.com/rust-lang/cc-rs)
-- **cfg-if 1.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg-if/1.0.4); [upstream](https://github.com/rust-lang/cfg-if)
-- **core-foundation-sys 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core-foundation-sys/0.8.7); [upstream](https://github.com/servo/core-foundation-rs)
-- **crossbeam-channel 0.5.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-channel/0.5.16); [upstream](https://github.com/crossbeam-rs/crossbeam)
-- **crossbeam-deque 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-deque/0.8.7); [upstream](https://github.com/crossbeam-rs/crossbeam)
-- **crossbeam-epoch 0.9.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-epoch/0.9.20); [upstream](https://github.com/crossbeam-rs/crossbeam)
-- **crossbeam-utils 0.8.22** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-utils/0.8.22); [upstream](https://github.com/crossbeam-rs/crossbeam)
-- **either 1.18.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/either/1.18.0); [upstream](https://github.com/rayon-rs/either)
-- **ena 0.14.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ena/0.14.4); [upstream](https://github.com/rust-lang/ena)
-- **equivalent 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/equivalent/1.0.2); [upstream](https://github.com/indexmap-rs/equivalent)
-- **errno 0.3.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/errno/0.3.14); [upstream](https://github.com/lambda-fairy/rust-errno)
-- **find-msvc-tools 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/find-msvc-tools/0.1.11); [upstream](https://github.com/rust-lang/cc-rs)
-- **fixedbitset 0.5.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/fixedbitset/0.5.7); [upstream](https://github.com/petgraph/fixedbitset)
-- **futures-core 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-- **futures-executor 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-- **futures-task 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-- **futures-util 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-- **getopts 0.2.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getopts/0.2.24); [upstream](https://github.com/rust-lang/getopts)
-- **hashbrown 0.14.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.14.5); [upstream](https://github.com/rust-lang/hashbrown)
-- **hashbrown 0.17.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.17.1); [upstream](https://github.com/rust-lang/hashbrown)
-- **heck 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/heck/0.5.0); [upstream](https://github.com/withoutboats/heck)
-- **iana-time-zone 0.1.65** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone/0.1.65); [upstream](https://github.com/strawlab/iana-time-zone)
-- **iana-time-zone-haiku 0.1.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone-haiku/0.1.2); [upstream](https://github.com/strawlab/iana-time-zone)
-- **indexmap 2.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indexmap/2.14.0); [upstream](https://github.com/indexmap-rs/indexmap)
-- **io-uring 0.6.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/io-uring/0.6.4); [upstream](https://github.com/tokio-rs/io-uring)
-- **itertools 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.11.0); [upstream](https://github.com/rust-itertools/itertools)
-- **itertools 0.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.14.0); [upstream](https://github.com/rust-itertools/itertools)
-- **itertools 0.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.15.0); [upstream](https://github.com/rust-itertools/itertools)
-- **js-sys 0.3.106** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/js-sys/0.3.106); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
-- **lalrpop 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
-- **lalrpop-util 0.20.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.20.2); [upstream](https://github.com/lalrpop/lalrpop)
-- **lalrpop-util 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
-- **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
-- **lock_api 0.4.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lock_api/0.4.14); [upstream](https://github.com/Amanieu/parking_lot)
-- **log 0.4.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/log/0.4.34); [upstream](https://github.com/rust-lang/log)
-- **maplit 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/maplit/1.0.2); [upstream](https://github.com/bluss/maplit)
-- **matrixmultiply 0.3.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/matrixmultiply/0.3.11); [upstream](https://github.com/bluss/matrixmultiply/)
-- **memmap2 0.9.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memmap2/0.9.11); [upstream](https://github.com/RazrFalcon/memmap2-rs)
-- **ndarray 0.15.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ndarray/0.15.6); [upstream](https://github.com/rust-ndarray/ndarray)
-- **num-bigint 0.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-bigint/0.4.8); [upstream](https://github.com/rust-num/num-bigint)
-- **num-complex 0.4.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-complex/0.4.6); [upstream](https://github.com/rust-num/num-complex)
-- **num-integer 0.1.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-integer/0.1.47); [upstream](https://github.com/rust-num/num-integer)
-- **num-traits 0.2.19** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-traits/0.2.19); [upstream](https://github.com/rust-num/num-traits)
-- **once_cell 1.21.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/once_cell/1.21.4); [upstream](https://github.com/matklad/once_cell)
-- **parking_lot 0.12.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot/0.12.5); [upstream](https://github.com/Amanieu/parking_lot)
-- **parking_lot_core 0.9.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot_core/0.9.12); [upstream](https://github.com/Amanieu/parking_lot)
-- **petgraph 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/petgraph/0.7.1); [upstream](https://github.com/petgraph/petgraph)
-- **pyo3-log 0.13.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-log/0.13.4); [upstream](https://github.com/vorner/pyo3-log)
-- **rawpointer 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rawpointer/0.2.1); [upstream](https://github.com/bluss/rawpointer/)
-- **rayon 1.12.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon/1.12.0); [upstream](https://github.com/rayon-rs/rayon)
-- **rayon-core 1.13.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon-core/1.13.0); [upstream](https://github.com/rayon-rs/rayon)
-- **regex 1.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex/1.13.1); [upstream](https://github.com/rust-lang/regex)
-- **regex-automata 0.4.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-automata/0.4.18); [upstream](https://github.com/rust-lang/regex)
-- **regex-syntax 0.8.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-syntax/0.8.11); [upstream](https://github.com/rust-lang/regex)
-- **rustc-hash 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/1.1.0); [upstream](https://github.com/rust-lang-nursery/rustc-hash)
-- **rustc_version 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc_version/0.4.1); [upstream](https://github.com/djc/rustc-version-rs)
-- **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
-- **scopeguard 1.2.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/scopeguard/1.2.0); [upstream](https://github.com/bluss/scopeguard)
-- **signal-hook-registry 1.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/signal-hook-registry/1.4.8); [upstream](https://github.com/vorner/signal-hook)
-- **smallvec 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smallvec/1.15.2); [upstream](https://github.com/servo/rust-smallvec)
-- **socket2 0.6.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/socket2/0.6.5); [upstream](https://github.com/rust-lang/socket2)
-- **string_cache 0.8.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/string_cache/0.8.9); [upstream](https://github.com/servo/string-cache)
-- **syn 1.0.109** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/1.0.109); [upstream](https://github.com/dtolnay/syn)
-- **term 1.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/term/1.2.1); [upstream](https://github.com/Stebalien/term)
-- **typenum 1.20.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typenum/1.20.1); [upstream](https://github.com/paholg/typenum)
-- **unicode-width 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-width/0.2.2); [upstream](https://github.com/unicode-rs/unicode-width)
-- **unicode-xid 0.2.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-xid/0.2.6); [upstream](https://github.com/unicode-rs/unicode-xid)
-- **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
-- **unicode_names2_generator 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2_generator/1.3.0); [upstream](https://github.com/progval/unicode_names2)
-- **version_check 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/version_check/0.9.5); [upstream](https://github.com/SergioBenitez/version_check)
-- **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
-- **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
-- **wasm-bindgen 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen)
-- **wasm-bindgen-macro 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro)
-- **wasm-bindgen-macro-support 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro-support/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support)
-- **wasm-bindgen-shared 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-shared/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
-- **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
+- **ahash 0.8.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ahash/0.8.12); [upstream](https://github.com/tkaitchuck/ahash)
+- **arc-swap 1.9.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arc-swap/1.9.2); [upstream](https://github.com/vorner/arc-swap)
+- **arrayvec 0.7.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arrayvec/0.7.8); [upstream](https://github.com/bluss/arrayvec)
+- **ascii-canvas 4.0.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ascii-canvas/4.0.0); [upstream](https://github.com/lalrpop/ascii-canvas)
+- **autocfg 1.5.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/autocfg/1.5.1); [upstream](https://github.com/cuviper/autocfg)
+- **bitflags 1.3.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/1.3.2); [upstream](https://github.com/bitflags/bitflags)
+- **bitflags 2.13.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/2.13.1); [upstream](https://github.com/bitflags/bitflags)
+- **bumpalo 3.20.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bumpalo/3.20.3); [upstream](https://github.com/fitzgen/bumpalo)
+- **cc 1.4.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cc/1.4.4); [upstream](https://github.com/rust-lang/cc-rs)
+- **cfg-if 1.0.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg-if/1.0.4); [upstream](https://github.com/rust-lang/cfg-if)
+- **core-foundation-sys 0.8.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core-foundation-sys/0.8.7); [upstream](https://github.com/servo/core-foundation-rs)
+- **crossbeam-channel 0.5.16** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-channel/0.5.16); [upstream](https://github.com/crossbeam-rs/crossbeam)
+- **crossbeam-deque 0.8.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-deque/0.8.7); [upstream](https://github.com/crossbeam-rs/crossbeam)
+- **crossbeam-epoch 0.9.20** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-epoch/0.9.20); [upstream](https://github.com/crossbeam-rs/crossbeam)
+- **crossbeam-utils 0.8.22** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-utils/0.8.22); [upstream](https://github.com/crossbeam-rs/crossbeam)
+- **either 1.18.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/either/1.18.0); [upstream](https://github.com/rayon-rs/either)
+- **ena 0.14.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ena/0.14.4); [upstream](https://github.com/rust-lang/ena)
+- **equivalent 1.0.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/equivalent/1.0.2); [upstream](https://github.com/indexmap-rs/equivalent)
+- **errno 0.3.14** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/errno/0.3.14); [upstream](https://github.com/lambda-fairy/rust-errno)
+- **find-msvc-tools 0.1.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/find-msvc-tools/0.1.11); [upstream](https://github.com/rust-lang/cc-rs)
+- **fixedbitset 0.5.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/fixedbitset/0.5.7); [upstream](https://github.com/petgraph/fixedbitset)
+- **futures-core 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- **futures-executor 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- **futures-task 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- **futures-util 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- **getopts 0.2.24** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getopts/0.2.24); [upstream](https://github.com/rust-lang/getopts)
+- **hashbrown 0.14.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.14.5); [upstream](https://github.com/rust-lang/hashbrown)
+- **hashbrown 0.17.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.17.1); [upstream](https://github.com/rust-lang/hashbrown)
+- **heck 0.5.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/heck/0.5.0); [upstream](https://github.com/withoutboats/heck)
+- **iana-time-zone 0.1.65** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone/0.1.65); [upstream](https://github.com/strawlab/iana-time-zone)
+- **iana-time-zone-haiku 0.1.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone-haiku/0.1.2); [upstream](https://github.com/strawlab/iana-time-zone)
+- **indexmap 2.14.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indexmap/2.14.0); [upstream](https://github.com/indexmap-rs/indexmap)
+- **io-uring 0.6.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/io-uring/0.6.4); [upstream](https://github.com/tokio-rs/io-uring)
+- **itertools 0.11.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.11.0); [upstream](https://github.com/rust-itertools/itertools)
+- **itertools 0.14.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.14.0); [upstream](https://github.com/rust-itertools/itertools)
+- **itertools 0.15.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.15.0); [upstream](https://github.com/rust-itertools/itertools)
+- **js-sys 0.3.106** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/js-sys/0.3.106); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
+- **lalrpop 0.22.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
+- **lalrpop-util 0.20.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.20.2); [upstream](https://github.com/lalrpop/lalrpop)
+- **lalrpop-util 0.22.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
+- **linux-raw-sys 0.12.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
+- **lock_api 0.4.14** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lock_api/0.4.14); [upstream](https://github.com/Amanieu/parking_lot)
+- **log 0.4.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/log/0.4.34); [upstream](https://github.com/rust-lang/log)
+- **maplit 1.0.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/maplit/1.0.2); [upstream](https://github.com/bluss/maplit)
+- **matrixmultiply 0.3.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/matrixmultiply/0.3.11); [upstream](https://github.com/bluss/matrixmultiply/)
+- **memmap2 0.9.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memmap2/0.9.11); [upstream](https://github.com/RazrFalcon/memmap2-rs)
+- **ndarray 0.15.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ndarray/0.15.6); [upstream](https://github.com/rust-ndarray/ndarray)
+- **num-bigint 0.4.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-bigint/0.4.8); [upstream](https://github.com/rust-num/num-bigint)
+- **num-complex 0.4.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-complex/0.4.6); [upstream](https://github.com/rust-num/num-complex)
+- **num-integer 0.1.47** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-integer/0.1.47); [upstream](https://github.com/rust-num/num-integer)
+- **num-traits 0.2.19** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-traits/0.2.19); [upstream](https://github.com/rust-num/num-traits)
+- **once_cell 1.21.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/once_cell/1.21.4); [upstream](https://github.com/matklad/once_cell)
+- **parking_lot 0.12.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot/0.12.5); [upstream](https://github.com/Amanieu/parking_lot)
+- **parking_lot_core 0.9.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot_core/0.9.12); [upstream](https://github.com/Amanieu/parking_lot)
+- **petgraph 0.7.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/petgraph/0.7.1); [upstream](https://github.com/petgraph/petgraph)
+- **pyo3-log 0.13.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-log/0.13.4); [upstream](https://github.com/vorner/pyo3-log)
+- **rawpointer 0.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rawpointer/0.2.1); [upstream](https://github.com/bluss/rawpointer/)
+- **rayon 1.12.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon/1.12.0); [upstream](https://github.com/rayon-rs/rayon)
+- **rayon-core 1.13.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon-core/1.13.0); [upstream](https://github.com/rayon-rs/rayon)
+- **regex 1.13.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex/1.13.1); [upstream](https://github.com/rust-lang/regex)
+- **regex-automata 0.4.18** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-automata/0.4.18); [upstream](https://github.com/rust-lang/regex)
+- **regex-syntax 0.8.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-syntax/0.8.11); [upstream](https://github.com/rust-lang/regex)
+- **rustc-hash 1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/1.1.0); [upstream](https://github.com/rust-lang-nursery/rustc-hash)
+- **rustc_version 0.4.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc_version/0.4.1); [upstream](https://github.com/djc/rustc-version-rs)
+- **rustix 1.1.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
+- **scopeguard 1.2.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/scopeguard/1.2.0); [upstream](https://github.com/bluss/scopeguard)
+- **signal-hook-registry 1.4.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/signal-hook-registry/1.4.8); [upstream](https://github.com/vorner/signal-hook)
+- **smallvec 1.15.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smallvec/1.15.2); [upstream](https://github.com/servo/rust-smallvec)
+- **socket2 0.6.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/socket2/0.6.5); [upstream](https://github.com/rust-lang/socket2)
+- **string_cache 0.8.9** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/string_cache/0.8.9); [upstream](https://github.com/servo/string-cache)
+- **syn 1.0.109** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/1.0.109); [upstream](https://github.com/dtolnay/syn)
+- **term 1.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/term/1.2.1); [upstream](https://github.com/Stebalien/term)
+- **typenum 1.20.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typenum/1.20.1); [upstream](https://github.com/paholg/typenum)
+- **unicode-width 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-width/0.2.2); [upstream](https://github.com/unicode-rs/unicode-width)
+- **unicode-xid 0.2.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-xid/0.2.6); [upstream](https://github.com/unicode-rs/unicode-xid)
+- **unicode_names2 1.3.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+- **unicode_names2_generator 1.3.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2_generator/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+- **version_check 0.9.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/version_check/0.9.5); [upstream](https://github.com/SergioBenitez/version_check)
+- **wasi 0.11.1+wasi-snapshot-preview1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
+- **wasip2 1.0.4+wasi-0.2.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
+- **wasm-bindgen 0.2.129** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen)
+- **wasm-bindgen-macro 0.2.129** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro)
+- **wasm-bindgen-macro-support 0.2.129** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro-support/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support)
+- **wasm-bindgen-shared 0.2.129** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-shared/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
+- **wit-bindgen 0.57.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
 
 #### Copyright notices
 
 - Copyright (c) 2016 Alex Crichton
-  - **futures-core 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-  - **futures-executor 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-  - **futures-task 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-  - **futures-util 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-core 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-executor 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-task 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-util 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
 - Copyright (c) 2017 The Tokio Authors
-  - **futures-core 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-  - **futures-executor 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-  - **futures-task 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
-  - **futures-util 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-core 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-executor 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-task 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-util 0.3.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
 - Copyright 2014 Paho Lurie-Gregg
-  - **typenum 1.20.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typenum/1.20.1); [upstream](https://github.com/paholg/typenum)
+  - **typenum 1.20.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typenum/1.20.1); [upstream](https://github.com/paholg/typenum)
 - Copyright 2019 quininer kel
-  - **io-uring 0.6.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/io-uring/0.6.4); [upstream](https://github.com/tokio-rs/io-uring)
+  - **io-uring 0.6.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/io-uring/0.6.4); [upstream](https://github.com/tokio-rs/io-uring)
 - Copyright 2020 Andrew Straw
-  - **iana-time-zone 0.1.65** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone/0.1.65); [upstream](https://github.com/strawlab/iana-time-zone)
-  - **iana-time-zone-haiku 0.1.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone-haiku/0.1.2); [upstream](https://github.com/strawlab/iana-time-zone)
+  - **iana-time-zone 0.1.65** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone/0.1.65); [upstream](https://github.com/strawlab/iana-time-zone)
+  - **iana-time-zone-haiku 0.1.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone-haiku/0.1.2); [upstream](https://github.com/strawlab/iana-time-zone)
 - Copyright [2015] [Dan Burkert]
-  - **memmap2 0.9.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memmap2/0.9.11); [upstream](https://github.com/RazrFalcon/memmap2-rs)
+  - **memmap2 0.9.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memmap2/0.9.11); [upstream](https://github.com/RazrFalcon/memmap2-rs)
 - Copyright [yyyy] [name of copyright owner]
-  - **ahash 0.8.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ahash/0.8.12); [upstream](https://github.com/tkaitchuck/ahash)
-  - **arc-swap 1.9.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arc-swap/1.9.2); [upstream](https://github.com/vorner/arc-swap)
-  - **arrayvec 0.7.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arrayvec/0.7.8); [upstream](https://github.com/bluss/arrayvec)
-  - **ascii-canvas 4.0.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ascii-canvas/4.0.0); [upstream](https://github.com/lalrpop/ascii-canvas)
-  - **autocfg 1.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/autocfg/1.5.1); [upstream](https://github.com/cuviper/autocfg)
-  - **bitflags 1.3.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/1.3.2); [upstream](https://github.com/bitflags/bitflags)
-  - **bitflags 2.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/2.13.1); [upstream](https://github.com/bitflags/bitflags)
-  - **bumpalo 3.20.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bumpalo/3.20.3); [upstream](https://github.com/fitzgen/bumpalo)
-  - **cc 1.4.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cc/1.4.4); [upstream](https://github.com/rust-lang/cc-rs)
-  - **cfg-if 1.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg-if/1.0.4); [upstream](https://github.com/rust-lang/cfg-if)
-  - **core-foundation-sys 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core-foundation-sys/0.8.7); [upstream](https://github.com/servo/core-foundation-rs)
-  - **crossbeam-channel 0.5.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-channel/0.5.16); [upstream](https://github.com/crossbeam-rs/crossbeam)
-  - **crossbeam-deque 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-deque/0.8.7); [upstream](https://github.com/crossbeam-rs/crossbeam)
-  - **crossbeam-epoch 0.9.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-epoch/0.9.20); [upstream](https://github.com/crossbeam-rs/crossbeam)
-  - **crossbeam-utils 0.8.22** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-utils/0.8.22); [upstream](https://github.com/crossbeam-rs/crossbeam)
-  - **either 1.18.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/either/1.18.0); [upstream](https://github.com/rayon-rs/either)
-  - **ena 0.14.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ena/0.14.4); [upstream](https://github.com/rust-lang/ena)
-  - **equivalent 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/equivalent/1.0.2); [upstream](https://github.com/indexmap-rs/equivalent)
-  - **errno 0.3.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/errno/0.3.14); [upstream](https://github.com/lambda-fairy/rust-errno)
-  - **find-msvc-tools 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/find-msvc-tools/0.1.11); [upstream](https://github.com/rust-lang/cc-rs)
-  - **fixedbitset 0.5.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/fixedbitset/0.5.7); [upstream](https://github.com/petgraph/fixedbitset)
-  - **getopts 0.2.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getopts/0.2.24); [upstream](https://github.com/rust-lang/getopts)
-  - **hashbrown 0.14.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.14.5); [upstream](https://github.com/rust-lang/hashbrown)
-  - **hashbrown 0.17.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.17.1); [upstream](https://github.com/rust-lang/hashbrown)
-  - **heck 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/heck/0.5.0); [upstream](https://github.com/withoutboats/heck)
-  - **indexmap 2.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indexmap/2.14.0); [upstream](https://github.com/indexmap-rs/indexmap)
-  - **itertools 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.11.0); [upstream](https://github.com/rust-itertools/itertools)
-  - **itertools 0.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.14.0); [upstream](https://github.com/rust-itertools/itertools)
-  - **itertools 0.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.15.0); [upstream](https://github.com/rust-itertools/itertools)
-  - **js-sys 0.3.106** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/js-sys/0.3.106); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
-  - **lalrpop 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
-  - **lalrpop-util 0.20.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.20.2); [upstream](https://github.com/lalrpop/lalrpop)
-  - **lalrpop-util 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
-  - **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
-  - **lock_api 0.4.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lock_api/0.4.14); [upstream](https://github.com/Amanieu/parking_lot)
-  - **log 0.4.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/log/0.4.34); [upstream](https://github.com/rust-lang/log)
-  - **maplit 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/maplit/1.0.2); [upstream](https://github.com/bluss/maplit)
-  - **matrixmultiply 0.3.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/matrixmultiply/0.3.11); [upstream](https://github.com/bluss/matrixmultiply/)
-  - **ndarray 0.15.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ndarray/0.15.6); [upstream](https://github.com/rust-ndarray/ndarray)
-  - **num-bigint 0.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-bigint/0.4.8); [upstream](https://github.com/rust-num/num-bigint)
-  - **num-complex 0.4.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-complex/0.4.6); [upstream](https://github.com/rust-num/num-complex)
-  - **num-integer 0.1.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-integer/0.1.47); [upstream](https://github.com/rust-num/num-integer)
-  - **num-traits 0.2.19** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-traits/0.2.19); [upstream](https://github.com/rust-num/num-traits)
-  - **once_cell 1.21.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/once_cell/1.21.4); [upstream](https://github.com/matklad/once_cell)
-  - **parking_lot 0.12.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot/0.12.5); [upstream](https://github.com/Amanieu/parking_lot)
-  - **parking_lot_core 0.9.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot_core/0.9.12); [upstream](https://github.com/Amanieu/parking_lot)
-  - **petgraph 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/petgraph/0.7.1); [upstream](https://github.com/petgraph/petgraph)
-  - **pyo3-log 0.13.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-log/0.13.4); [upstream](https://github.com/vorner/pyo3-log)
-  - **rawpointer 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rawpointer/0.2.1); [upstream](https://github.com/bluss/rawpointer/)
-  - **rayon 1.12.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon/1.12.0); [upstream](https://github.com/rayon-rs/rayon)
-  - **rayon-core 1.13.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon-core/1.13.0); [upstream](https://github.com/rayon-rs/rayon)
-  - **regex 1.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex/1.13.1); [upstream](https://github.com/rust-lang/regex)
-  - **regex-automata 0.4.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-automata/0.4.18); [upstream](https://github.com/rust-lang/regex)
-  - **regex-syntax 0.8.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-syntax/0.8.11); [upstream](https://github.com/rust-lang/regex)
-  - **rustc-hash 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/1.1.0); [upstream](https://github.com/rust-lang-nursery/rustc-hash)
-  - **rustc_version 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc_version/0.4.1); [upstream](https://github.com/djc/rustc-version-rs)
-  - **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
-  - **scopeguard 1.2.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/scopeguard/1.2.0); [upstream](https://github.com/bluss/scopeguard)
-  - **signal-hook-registry 1.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/signal-hook-registry/1.4.8); [upstream](https://github.com/vorner/signal-hook)
-  - **smallvec 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smallvec/1.15.2); [upstream](https://github.com/servo/rust-smallvec)
-  - **socket2 0.6.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/socket2/0.6.5); [upstream](https://github.com/rust-lang/socket2)
-  - **string_cache 0.8.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/string_cache/0.8.9); [upstream](https://github.com/servo/string-cache)
-  - **syn 1.0.109** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/1.0.109); [upstream](https://github.com/dtolnay/syn)
-  - **term 1.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/term/1.2.1); [upstream](https://github.com/Stebalien/term)
-  - **unicode-width 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-width/0.2.2); [upstream](https://github.com/unicode-rs/unicode-width)
-  - **unicode-xid 0.2.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-xid/0.2.6); [upstream](https://github.com/unicode-rs/unicode-xid)
-  - **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
-  - **unicode_names2_generator 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2_generator/1.3.0); [upstream](https://github.com/progval/unicode_names2)
-  - **version_check 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/version_check/0.9.5); [upstream](https://github.com/SergioBenitez/version_check)
-  - **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
-  - **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
-  - **wasm-bindgen 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen)
-  - **wasm-bindgen-macro 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro)
-  - **wasm-bindgen-macro-support 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro-support/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support)
-  - **wasm-bindgen-shared 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-shared/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
-  - **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
+  - **ahash 0.8.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ahash/0.8.12); [upstream](https://github.com/tkaitchuck/ahash)
+  - **arc-swap 1.9.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arc-swap/1.9.2); [upstream](https://github.com/vorner/arc-swap)
+  - **arrayvec 0.7.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arrayvec/0.7.8); [upstream](https://github.com/bluss/arrayvec)
+  - **ascii-canvas 4.0.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ascii-canvas/4.0.0); [upstream](https://github.com/lalrpop/ascii-canvas)
+  - **autocfg 1.5.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/autocfg/1.5.1); [upstream](https://github.com/cuviper/autocfg)
+  - **bitflags 1.3.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/1.3.2); [upstream](https://github.com/bitflags/bitflags)
+  - **bitflags 2.13.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/2.13.1); [upstream](https://github.com/bitflags/bitflags)
+  - **bumpalo 3.20.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bumpalo/3.20.3); [upstream](https://github.com/fitzgen/bumpalo)
+  - **cc 1.4.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cc/1.4.4); [upstream](https://github.com/rust-lang/cc-rs)
+  - **cfg-if 1.0.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg-if/1.0.4); [upstream](https://github.com/rust-lang/cfg-if)
+  - **core-foundation-sys 0.8.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core-foundation-sys/0.8.7); [upstream](https://github.com/servo/core-foundation-rs)
+  - **crossbeam-channel 0.5.16** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-channel/0.5.16); [upstream](https://github.com/crossbeam-rs/crossbeam)
+  - **crossbeam-deque 0.8.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-deque/0.8.7); [upstream](https://github.com/crossbeam-rs/crossbeam)
+  - **crossbeam-epoch 0.9.20** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-epoch/0.9.20); [upstream](https://github.com/crossbeam-rs/crossbeam)
+  - **crossbeam-utils 0.8.22** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-utils/0.8.22); [upstream](https://github.com/crossbeam-rs/crossbeam)
+  - **either 1.18.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/either/1.18.0); [upstream](https://github.com/rayon-rs/either)
+  - **ena 0.14.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ena/0.14.4); [upstream](https://github.com/rust-lang/ena)
+  - **equivalent 1.0.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/equivalent/1.0.2); [upstream](https://github.com/indexmap-rs/equivalent)
+  - **errno 0.3.14** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/errno/0.3.14); [upstream](https://github.com/lambda-fairy/rust-errno)
+  - **find-msvc-tools 0.1.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/find-msvc-tools/0.1.11); [upstream](https://github.com/rust-lang/cc-rs)
+  - **fixedbitset 0.5.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/fixedbitset/0.5.7); [upstream](https://github.com/petgraph/fixedbitset)
+  - **getopts 0.2.24** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getopts/0.2.24); [upstream](https://github.com/rust-lang/getopts)
+  - **hashbrown 0.14.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.14.5); [upstream](https://github.com/rust-lang/hashbrown)
+  - **hashbrown 0.17.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.17.1); [upstream](https://github.com/rust-lang/hashbrown)
+  - **heck 0.5.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/heck/0.5.0); [upstream](https://github.com/withoutboats/heck)
+  - **indexmap 2.14.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indexmap/2.14.0); [upstream](https://github.com/indexmap-rs/indexmap)
+  - **itertools 0.11.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.11.0); [upstream](https://github.com/rust-itertools/itertools)
+  - **itertools 0.14.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.14.0); [upstream](https://github.com/rust-itertools/itertools)
+  - **itertools 0.15.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.15.0); [upstream](https://github.com/rust-itertools/itertools)
+  - **js-sys 0.3.106** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/js-sys/0.3.106); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
+  - **lalrpop 0.22.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
+  - **lalrpop-util 0.20.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.20.2); [upstream](https://github.com/lalrpop/lalrpop)
+  - **lalrpop-util 0.22.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
+  - **linux-raw-sys 0.12.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
+  - **lock_api 0.4.14** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lock_api/0.4.14); [upstream](https://github.com/Amanieu/parking_lot)
+  - **log 0.4.34** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/log/0.4.34); [upstream](https://github.com/rust-lang/log)
+  - **maplit 1.0.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/maplit/1.0.2); [upstream](https://github.com/bluss/maplit)
+  - **matrixmultiply 0.3.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/matrixmultiply/0.3.11); [upstream](https://github.com/bluss/matrixmultiply/)
+  - **ndarray 0.15.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ndarray/0.15.6); [upstream](https://github.com/rust-ndarray/ndarray)
+  - **num-bigint 0.4.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-bigint/0.4.8); [upstream](https://github.com/rust-num/num-bigint)
+  - **num-complex 0.4.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-complex/0.4.6); [upstream](https://github.com/rust-num/num-complex)
+  - **num-integer 0.1.47** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-integer/0.1.47); [upstream](https://github.com/rust-num/num-integer)
+  - **num-traits 0.2.19** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-traits/0.2.19); [upstream](https://github.com/rust-num/num-traits)
+  - **once_cell 1.21.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/once_cell/1.21.4); [upstream](https://github.com/matklad/once_cell)
+  - **parking_lot 0.12.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot/0.12.5); [upstream](https://github.com/Amanieu/parking_lot)
+  - **parking_lot_core 0.9.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot_core/0.9.12); [upstream](https://github.com/Amanieu/parking_lot)
+  - **petgraph 0.7.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/petgraph/0.7.1); [upstream](https://github.com/petgraph/petgraph)
+  - **pyo3-log 0.13.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-log/0.13.4); [upstream](https://github.com/vorner/pyo3-log)
+  - **rawpointer 0.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rawpointer/0.2.1); [upstream](https://github.com/bluss/rawpointer/)
+  - **rayon 1.12.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon/1.12.0); [upstream](https://github.com/rayon-rs/rayon)
+  - **rayon-core 1.13.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon-core/1.13.0); [upstream](https://github.com/rayon-rs/rayon)
+  - **regex 1.13.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex/1.13.1); [upstream](https://github.com/rust-lang/regex)
+  - **regex-automata 0.4.18** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-automata/0.4.18); [upstream](https://github.com/rust-lang/regex)
+  - **regex-syntax 0.8.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-syntax/0.8.11); [upstream](https://github.com/rust-lang/regex)
+  - **rustc-hash 1.1.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/1.1.0); [upstream](https://github.com/rust-lang-nursery/rustc-hash)
+  - **rustc_version 0.4.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc_version/0.4.1); [upstream](https://github.com/djc/rustc-version-rs)
+  - **rustix 1.1.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
+  - **scopeguard 1.2.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/scopeguard/1.2.0); [upstream](https://github.com/bluss/scopeguard)
+  - **signal-hook-registry 1.4.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/signal-hook-registry/1.4.8); [upstream](https://github.com/vorner/signal-hook)
+  - **smallvec 1.15.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smallvec/1.15.2); [upstream](https://github.com/servo/rust-smallvec)
+  - **socket2 0.6.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/socket2/0.6.5); [upstream](https://github.com/rust-lang/socket2)
+  - **string_cache 0.8.9** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/string_cache/0.8.9); [upstream](https://github.com/servo/string-cache)
+  - **syn 1.0.109** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/1.0.109); [upstream](https://github.com/dtolnay/syn)
+  - **term 1.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/term/1.2.1); [upstream](https://github.com/Stebalien/term)
+  - **unicode-width 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-width/0.2.2); [upstream](https://github.com/unicode-rs/unicode-width)
+  - **unicode-xid 0.2.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-xid/0.2.6); [upstream](https://github.com/unicode-rs/unicode-xid)
+  - **unicode_names2 1.3.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+  - **unicode_names2_generator 1.3.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2_generator/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+  - **version_check 0.9.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/version_check/0.9.5); [upstream](https://github.com/SergioBenitez/version_check)
+  - **wasi 0.11.1+wasi-snapshot-preview1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
+  - **wasip2 1.0.4+wasi-0.2.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
+  - **wasm-bindgen 0.2.129** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen)
+  - **wasm-bindgen-macro 0.2.129** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro)
+  - **wasm-bindgen-macro-support 0.2.129** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro-support/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support)
+  - **wasm-bindgen-shared 0.2.129** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-shared/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
+  - **wit-bindgen 0.57.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
 
 <details>
 <summary>License text</summary>
@@ -1370,14 +1370,14 @@ limitations under the License.
 
 #### Used by
 
-- **bit-set 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-set/0.8.0); [upstream](https://github.com/contain-rs/bit-set)
-- **bit-vec 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-vec/0.8.0); [upstream](https://github.com/contain-rs/bit-vec)
+- **bit-set 0.8.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-set/0.8.0); [upstream](https://github.com/contain-rs/bit-set)
+- **bit-vec 0.8.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-vec/0.8.0); [upstream](https://github.com/contain-rs/bit-vec)
 
 #### Copyright notices
 
 - Copyright [yyyy] [name of copyright owner]
-  - **bit-set 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-set/0.8.0); [upstream](https://github.com/contain-rs/bit-set)
-  - **bit-vec 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-vec/0.8.0); [upstream](https://github.com/contain-rs/bit-vec)
+  - **bit-set 0.8.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-set/0.8.0); [upstream](https://github.com/contain-rs/bit-set)
+  - **bit-vec 0.8.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-vec/0.8.0); [upstream](https://github.com/contain-rs/bit-vec)
 
 <details>
 <summary>License text</summary>
@@ -1590,25 +1590,25 @@ limitations under the License.
 
 #### Used by
 
-- **block-buffer 0.10.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/block-buffer/0.10.4); [upstream](https://github.com/RustCrypto/utils)
-- **cpufeatures 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cpufeatures/0.2.17); [upstream](https://github.com/RustCrypto/utils)
-- **crypto-common 0.1.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crypto-common/0.1.7); [upstream](https://github.com/RustCrypto/traits)
-- **digest 0.10.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/digest/0.10.7); [upstream](https://github.com/RustCrypto/traits)
-- **keccak 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/keccak/0.1.6); [upstream](https://github.com/RustCrypto/sponges/tree/master/keccak)
-- **ppv-lite86 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ppv-lite86/0.2.21); [upstream](https://github.com/cryptocorrosion/cryptocorrosion)
-- **sha3 0.10.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/sha3/0.10.9); [upstream](https://github.com/RustCrypto/hashes)
+- **block-buffer 0.10.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/block-buffer/0.10.4); [upstream](https://github.com/RustCrypto/utils)
+- **cpufeatures 0.2.17** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cpufeatures/0.2.17); [upstream](https://github.com/RustCrypto/utils)
+- **crypto-common 0.1.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crypto-common/0.1.7); [upstream](https://github.com/RustCrypto/traits)
+- **digest 0.10.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/digest/0.10.7); [upstream](https://github.com/RustCrypto/traits)
+- **keccak 0.1.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/keccak/0.1.6); [upstream](https://github.com/RustCrypto/sponges/tree/master/keccak)
+- **ppv-lite86 0.2.21** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ppv-lite86/0.2.21); [upstream](https://github.com/cryptocorrosion/cryptocorrosion)
+- **sha3 0.10.9** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/sha3/0.10.9); [upstream](https://github.com/RustCrypto/hashes)
 
 #### Copyright notices
 
 - Copyright 2019 The CryptoCorrosion Contributors
-  - **ppv-lite86 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ppv-lite86/0.2.21); [upstream](https://github.com/cryptocorrosion/cryptocorrosion)
+  - **ppv-lite86 0.2.21** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ppv-lite86/0.2.21); [upstream](https://github.com/cryptocorrosion/cryptocorrosion)
 - Copyright [yyyy] [name of copyright owner]
-  - **block-buffer 0.10.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/block-buffer/0.10.4); [upstream](https://github.com/RustCrypto/utils)
-  - **cpufeatures 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cpufeatures/0.2.17); [upstream](https://github.com/RustCrypto/utils)
-  - **crypto-common 0.1.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crypto-common/0.1.7); [upstream](https://github.com/RustCrypto/traits)
-  - **digest 0.10.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/digest/0.10.7); [upstream](https://github.com/RustCrypto/traits)
-  - **keccak 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/keccak/0.1.6); [upstream](https://github.com/RustCrypto/sponges/tree/master/keccak)
-  - **sha3 0.10.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/sha3/0.10.9); [upstream](https://github.com/RustCrypto/hashes)
+  - **block-buffer 0.10.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/block-buffer/0.10.4); [upstream](https://github.com/RustCrypto/utils)
+  - **cpufeatures 0.2.17** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cpufeatures/0.2.17); [upstream](https://github.com/RustCrypto/utils)
+  - **crypto-common 0.1.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crypto-common/0.1.7); [upstream](https://github.com/RustCrypto/traits)
+  - **digest 0.10.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/digest/0.10.7); [upstream](https://github.com/RustCrypto/traits)
+  - **keccak 0.1.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/keccak/0.1.6); [upstream](https://github.com/RustCrypto/sponges/tree/master/keccak)
+  - **sha3 0.10.9** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/sha3/0.10.9); [upstream](https://github.com/RustCrypto/hashes)
 
 <details>
 <summary>License text</summary>
@@ -1821,8 +1821,8 @@ limitations under the License.
 
 #### Used by
 
-- **rand_core 0.6.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_core/0.6.4); [upstream](https://github.com/rust-random/rand)
-- **rand_core 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_core/0.9.5); [upstream](https://github.com/rust-random/rand)
+- **rand_core 0.6.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_core/0.6.4); [upstream](https://github.com/rust-random/rand)
+- **rand_core 0.9.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_core/0.9.5); [upstream](https://github.com/rust-random/rand)
 
 <details>
 <summary>License text</summary>
@@ -2022,16 +2022,16 @@ APPENDIX: How to apply the Apache License to your work.
 
 #### Used by
 
-- **getrandom 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.2.17); [upstream](https://github.com/rust-random/getrandom)
-- **getrandom 0.3.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.3.4); [upstream](https://github.com/rust-random/getrandom)
-- **rand_chacha 0.3.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.3.1); [upstream](https://github.com/rust-random/rand)
+- **getrandom 0.2.17** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.2.17); [upstream](https://github.com/rust-random/getrandom)
+- **getrandom 0.3.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.3.4); [upstream](https://github.com/rust-random/getrandom)
+- **rand_chacha 0.3.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.3.1); [upstream](https://github.com/rust-random/rand)
 
 #### Copyright notices
 
 - Copyright [yyyy] [name of copyright owner]
-  - **getrandom 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.2.17); [upstream](https://github.com/rust-random/getrandom)
-  - **getrandom 0.3.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.3.4); [upstream](https://github.com/rust-random/getrandom)
-  - **rand_chacha 0.3.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.3.1); [upstream](https://github.com/rust-random/rand)
+  - **getrandom 0.2.17** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.2.17); [upstream](https://github.com/rust-random/getrandom)
+  - **getrandom 0.3.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.3.4); [upstream](https://github.com/rust-random/getrandom)
+  - **rand_chacha 0.3.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.3.1); [upstream](https://github.com/rust-random/rand)
 
 <details>
 <summary>License text</summary>
@@ -2244,12 +2244,12 @@ limitations under the License.
 
 #### Used by
 
-- **bytemuck 1.25.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytemuck/1.25.2); [upstream](https://github.com/Lokathor/bytemuck)
+- **bytemuck 1.25.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytemuck/1.25.2); [upstream](https://github.com/Lokathor/bytemuck)
 
 #### Copyright notices
 
 - Copyright [yyyy] [name of copyright owner]
-  - **bytemuck 1.25.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytemuck/1.25.2); [upstream](https://github.com/Lokathor/bytemuck)
+  - **bytemuck 1.25.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytemuck/1.25.2); [upstream](https://github.com/Lokathor/bytemuck)
 
 <details>
 <summary>License text</summary>
@@ -2322,154 +2322,154 @@ limitations under the License.
 
 #### Used by
 
-- **abi_stable 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-- **abi_stable_derive 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_derive/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-- **abi_stable_shared 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_shared/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-- **allocator-api2 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/allocator-api2/0.2.21); [upstream](https://github.com/zakarumych/allocator-api2)
-- **android_system_properties 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/android_system_properties/0.1.6); [upstream](https://github.com/nical/android_system_properties)
-- **anyhow 1.0.104** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/anyhow/1.0.104); [upstream](https://github.com/dtolnay/anyhow)
-- **as_derive_utils 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/as_derive_utils/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-- **core_extensions 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
-- **core_extensions_proc_macros 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions_proc_macros/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
-- **furiosa-mapping 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-mapping-macro 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-mapping-types 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-abi 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
-- **furiosa-opt-common-ir 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-ipc 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
-- **furiosa-opt-kernels 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
-- **furiosa-opt-kernels-macros 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
-- **furiosa-opt-lower 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-lower-types 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-macro 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-models 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
-- **furiosa-opt-rt 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
-- **furiosa-opt-std 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **half 2.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/half/2.7.1); [upstream](https://github.com/VoidStarKat/half-rs)
-- **indoc 2.0.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indoc/2.0.7); [upstream](https://github.com/dtolnay/indoc)
-- **inventory 0.3.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/inventory/0.3.24); [upstream](https://github.com/dtolnay/inventory)
-- **itoa 1.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itoa/1.0.18); [upstream](https://github.com/dtolnay/itoa)
-- **lasso 0.7.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lasso/0.7.3); [upstream](https://github.com/Kixiron/lasso)
-- **libc 0.2.189** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libc/0.2.189); [upstream](https://github.com/rust-lang/libc)
-- **num-conv 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-conv/0.2.2); [upstream](https://github.com/jhpratt/num-conv)
-- **paste 1.0.15** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/paste/1.0.15); [upstream](https://github.com/dtolnay/paste)
-- **pin-project-lite 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pin-project-lite/0.2.17); [upstream](https://github.com/taiki-e/pin-project-lite)
-- **portable-atomic 1.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/portable-atomic/1.15.0); [upstream](https://github.com/taiki-e/portable-atomic)
-- **proc-macro2 1.0.107** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/proc-macro2/1.0.107); [upstream](https://github.com/dtolnay/proc-macro2)
-- **pyo3 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-- **pyo3-build-config 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-build-config/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-- **pyo3-ffi 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-ffi/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-- **pyo3-macros 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-- **pyo3-macros-backend 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros-backend/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-- **pyo3-stub-gen 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
-- **pyo3-stub-gen-derive 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen-derive/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
-- **quote 1.0.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/quote/1.0.47); [upstream](https://github.com/dtolnay/quote)
-- **r-efi 5.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/r-efi/5.3.0); [upstream](https://github.com/r-efi/r-efi)
-- **rand 0.8.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.8.8); [upstream](https://github.com/rust-random/rand)
-- **rand 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.9.5); [upstream](https://github.com/rust-random/rand)
-- **rand_chacha 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.9.0); [upstream](https://github.com/rust-random/rand)
-- **rustc-hash 2.1.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/2.1.3); [upstream](https://github.com/rust-lang/rustc-hash)
-- **rustversion 1.0.23** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustversion/1.0.23); [upstream](https://github.com/dtolnay/rustversion)
-- **semver 1.0.28** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/semver/1.0.28); [upstream](https://github.com/dtolnay/semver)
-- **serde 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde/1.0.229); [upstream](https://github.com/serde-rs/serde)
-- **serde_core 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_core/1.0.229); [upstream](https://github.com/serde-rs/serde)
-- **serde_derive 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_derive/1.0.229); [upstream](https://github.com/serde-rs/serde)
-- **serde_json 1.0.151** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_json/1.0.151); [upstream](https://github.com/serde-rs/json)
-- **serde_path_to_error 0.1.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_path_to_error/0.1.20); [upstream](https://github.com/dtolnay/path-to-error)
-- **shlex 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/shlex/2.0.1); [upstream](https://github.com/comex/rust-shlex)
-- **siphasher 1.0.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/siphasher/1.0.3); [upstream](https://github.com/jedisct1/rust-siphash)
-- **syn 2.0.119** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/2.0.119); [upstream](https://github.com/dtolnay/syn)
-- **syn 3.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/3.0.6); [upstream](https://github.com/dtolnay/syn)
-- **thiserror 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
-- **thiserror-impl 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror-impl/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
-- **time 0.3.55** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time/0.3.55); [upstream](https://github.com/time-rs/time)
-- **time-core 0.1.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time-core/0.1.9); [upstream](https://github.com/time-rs/time)
-- **unic-char-property 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-property/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-char-range 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-range/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-common 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-common/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-emoji-char 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-emoji-char/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-ucd-ident 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-ident/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-ucd-version 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-version/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
-- **unindent 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unindent/0.2.4); [upstream](https://github.com/dtolnay/indoc)
-- **winapi-i686-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-i686-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
-- **winapi-x86_64-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-x86_64-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
+- **abi_stable 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+- **abi_stable_derive 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_derive/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+- **abi_stable_shared 0.11.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_shared/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+- **allocator-api2 0.2.21** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/allocator-api2/0.2.21); [upstream](https://github.com/zakarumych/allocator-api2)
+- **android_system_properties 0.1.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/android_system_properties/0.1.6); [upstream](https://github.com/nical/android_system_properties)
+- **anyhow 1.0.104** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/anyhow/1.0.104); [upstream](https://github.com/dtolnay/anyhow)
+- **as_derive_utils 0.11.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/as_derive_utils/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+- **core_extensions 1.5.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
+- **core_extensions_proc_macros 1.5.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions_proc_macros/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
+- **furiosa-mapping 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-mapping-macro 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-mapping-types 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-abi 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
+- **furiosa-opt-common-ir 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-ipc 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
+- **furiosa-opt-kernels 0.1.0** - workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+- **furiosa-opt-kernels-macros 0.1.0** - workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+- **furiosa-opt-lower 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-lower-types 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-macro 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-models 0.1.0** - workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+- **furiosa-opt-rt 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
+- **furiosa-opt-std 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **half 2.7.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/half/2.7.1); [upstream](https://github.com/VoidStarKat/half-rs)
+- **indoc 2.0.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indoc/2.0.7); [upstream](https://github.com/dtolnay/indoc)
+- **inventory 0.3.24** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/inventory/0.3.24); [upstream](https://github.com/dtolnay/inventory)
+- **itoa 1.0.18** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itoa/1.0.18); [upstream](https://github.com/dtolnay/itoa)
+- **lasso 0.7.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lasso/0.7.3); [upstream](https://github.com/Kixiron/lasso)
+- **libc 0.2.189** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libc/0.2.189); [upstream](https://github.com/rust-lang/libc)
+- **num-conv 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-conv/0.2.2); [upstream](https://github.com/jhpratt/num-conv)
+- **paste 1.0.15** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/paste/1.0.15); [upstream](https://github.com/dtolnay/paste)
+- **pin-project-lite 0.2.17** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pin-project-lite/0.2.17); [upstream](https://github.com/taiki-e/pin-project-lite)
+- **portable-atomic 1.15.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/portable-atomic/1.15.0); [upstream](https://github.com/taiki-e/portable-atomic)
+- **proc-macro2 1.0.107** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/proc-macro2/1.0.107); [upstream](https://github.com/dtolnay/proc-macro2)
+- **pyo3 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-build-config 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-build-config/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-ffi 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-ffi/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-macros 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-macros-backend 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros-backend/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-stub-gen 0.23.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
+- **pyo3-stub-gen-derive 0.23.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen-derive/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
+- **quote 1.0.47** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/quote/1.0.47); [upstream](https://github.com/dtolnay/quote)
+- **r-efi 5.3.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/r-efi/5.3.0); [upstream](https://github.com/r-efi/r-efi)
+- **rand 0.8.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.8.8); [upstream](https://github.com/rust-random/rand)
+- **rand 0.9.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.9.5); [upstream](https://github.com/rust-random/rand)
+- **rand_chacha 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.9.0); [upstream](https://github.com/rust-random/rand)
+- **rustc-hash 2.1.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/2.1.3); [upstream](https://github.com/rust-lang/rustc-hash)
+- **rustversion 1.0.23** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustversion/1.0.23); [upstream](https://github.com/dtolnay/rustversion)
+- **semver 1.0.28** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/semver/1.0.28); [upstream](https://github.com/dtolnay/semver)
+- **serde 1.0.229** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde/1.0.229); [upstream](https://github.com/serde-rs/serde)
+- **serde_core 1.0.229** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_core/1.0.229); [upstream](https://github.com/serde-rs/serde)
+- **serde_derive 1.0.229** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_derive/1.0.229); [upstream](https://github.com/serde-rs/serde)
+- **serde_json 1.0.151** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_json/1.0.151); [upstream](https://github.com/serde-rs/json)
+- **serde_path_to_error 0.1.20** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_path_to_error/0.1.20); [upstream](https://github.com/dtolnay/path-to-error)
+- **shlex 2.0.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/shlex/2.0.1); [upstream](https://github.com/comex/rust-shlex)
+- **siphasher 1.0.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/siphasher/1.0.3); [upstream](https://github.com/jedisct1/rust-siphash)
+- **syn 2.0.119** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/2.0.119); [upstream](https://github.com/dtolnay/syn)
+- **syn 3.0.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/3.0.6); [upstream](https://github.com/dtolnay/syn)
+- **thiserror 2.0.20** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
+- **thiserror-impl 2.0.20** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror-impl/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
+- **time 0.3.55** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time/0.3.55); [upstream](https://github.com/time-rs/time)
+- **time-core 0.1.9** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time-core/0.1.9); [upstream](https://github.com/time-rs/time)
+- **unic-char-property 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-property/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-char-range 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-range/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-common 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-common/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-emoji-char 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-emoji-char/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-ucd-ident 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-ident/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-ucd-version 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-version/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unicode-ident 1.0.24** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
+- **unindent 0.2.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unindent/0.2.4); [upstream](https://github.com/dtolnay/indoc)
+- **winapi-i686-pc-windows-gnu 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-i686-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
+- **winapi-x86_64-pc-windows-gnu 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-x86_64-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
 
 #### Copyright notices
 
 - Copyright [yyyy] [name of copyright owner]
-  - **abi_stable 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-  - **abi_stable_derive 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_derive/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-  - **abi_stable_shared 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_shared/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-  - **allocator-api2 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/allocator-api2/0.2.21); [upstream](https://github.com/zakarumych/allocator-api2)
-  - **android_system_properties 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/android_system_properties/0.1.6); [upstream](https://github.com/nical/android_system_properties)
-  - **anyhow 1.0.104** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/anyhow/1.0.104); [upstream](https://github.com/dtolnay/anyhow)
-  - **as_derive_utils 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/as_derive_utils/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-  - **core_extensions 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
-  - **core_extensions_proc_macros 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions_proc_macros/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
-  - **furiosa-mapping 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-  - **furiosa-mapping-macro 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-  - **furiosa-mapping-types 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-  - **furiosa-opt-abi 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
-  - **furiosa-opt-common-ir 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-  - **furiosa-opt-ipc 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
-  - **furiosa-opt-kernels 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
-  - **furiosa-opt-kernels-macros 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
-  - **furiosa-opt-lower 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-  - **furiosa-opt-lower-types 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-  - **furiosa-opt-macro 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-  - **furiosa-opt-models 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
-  - **furiosa-opt-rt 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
-  - **furiosa-opt-std 0.9.0+gbb94ca8a** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-  - **half 2.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/half/2.7.1); [upstream](https://github.com/VoidStarKat/half-rs)
-  - **indoc 2.0.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indoc/2.0.7); [upstream](https://github.com/dtolnay/indoc)
-  - **inventory 0.3.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/inventory/0.3.24); [upstream](https://github.com/dtolnay/inventory)
-  - **itoa 1.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itoa/1.0.18); [upstream](https://github.com/dtolnay/itoa)
-  - **lasso 0.7.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lasso/0.7.3); [upstream](https://github.com/Kixiron/lasso)
-  - **libc 0.2.189** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libc/0.2.189); [upstream](https://github.com/rust-lang/libc)
-  - **num-conv 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-conv/0.2.2); [upstream](https://github.com/jhpratt/num-conv)
-  - **paste 1.0.15** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/paste/1.0.15); [upstream](https://github.com/dtolnay/paste)
-  - **pin-project-lite 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pin-project-lite/0.2.17); [upstream](https://github.com/taiki-e/pin-project-lite)
-  - **portable-atomic 1.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/portable-atomic/1.15.0); [upstream](https://github.com/taiki-e/portable-atomic)
-  - **proc-macro2 1.0.107** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/proc-macro2/1.0.107); [upstream](https://github.com/dtolnay/proc-macro2)
-  - **pyo3 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-  - **pyo3-build-config 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-build-config/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-  - **pyo3-ffi 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-ffi/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-  - **pyo3-macros 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-  - **pyo3-macros-backend 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros-backend/0.27.2); [upstream](https://github.com/pyo3/pyo3)
-  - **pyo3-stub-gen 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
-  - **pyo3-stub-gen-derive 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen-derive/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
-  - **quote 1.0.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/quote/1.0.47); [upstream](https://github.com/dtolnay/quote)
-  - **r-efi 5.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/r-efi/5.3.0); [upstream](https://github.com/r-efi/r-efi)
-  - **rand 0.8.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.8.8); [upstream](https://github.com/rust-random/rand)
-  - **rand 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.9.5); [upstream](https://github.com/rust-random/rand)
-  - **rand_chacha 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.9.0); [upstream](https://github.com/rust-random/rand)
-  - **rustc-hash 2.1.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/2.1.3); [upstream](https://github.com/rust-lang/rustc-hash)
-  - **rustversion 1.0.23** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustversion/1.0.23); [upstream](https://github.com/dtolnay/rustversion)
-  - **semver 1.0.28** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/semver/1.0.28); [upstream](https://github.com/dtolnay/semver)
-  - **serde 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde/1.0.229); [upstream](https://github.com/serde-rs/serde)
-  - **serde_core 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_core/1.0.229); [upstream](https://github.com/serde-rs/serde)
-  - **serde_derive 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_derive/1.0.229); [upstream](https://github.com/serde-rs/serde)
-  - **serde_json 1.0.151** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_json/1.0.151); [upstream](https://github.com/serde-rs/json)
-  - **serde_path_to_error 0.1.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_path_to_error/0.1.20); [upstream](https://github.com/dtolnay/path-to-error)
-  - **shlex 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/shlex/2.0.1); [upstream](https://github.com/comex/rust-shlex)
-  - **siphasher 1.0.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/siphasher/1.0.3); [upstream](https://github.com/jedisct1/rust-siphash)
-  - **syn 2.0.119** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/2.0.119); [upstream](https://github.com/dtolnay/syn)
-  - **syn 3.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/3.0.6); [upstream](https://github.com/dtolnay/syn)
-  - **thiserror 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
-  - **thiserror-impl 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror-impl/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
-  - **time 0.3.55** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time/0.3.55); [upstream](https://github.com/time-rs/time)
-  - **time-core 0.1.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time-core/0.1.9); [upstream](https://github.com/time-rs/time)
-  - **unic-char-property 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-property/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-  - **unic-char-range 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-range/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-  - **unic-common 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-common/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-  - **unic-emoji-char 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-emoji-char/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-  - **unic-ucd-ident 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-ident/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-  - **unic-ucd-version 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-version/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
-  - **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
-  - **unindent 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unindent/0.2.4); [upstream](https://github.com/dtolnay/indoc)
-  - **winapi-i686-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-i686-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
-  - **winapi-x86_64-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-x86_64-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
+  - **abi_stable 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+  - **abi_stable_derive 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_derive/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+  - **abi_stable_shared 0.11.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_shared/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+  - **allocator-api2 0.2.21** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/allocator-api2/0.2.21); [upstream](https://github.com/zakarumych/allocator-api2)
+  - **android_system_properties 0.1.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/android_system_properties/0.1.6); [upstream](https://github.com/nical/android_system_properties)
+  - **anyhow 1.0.104** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/anyhow/1.0.104); [upstream](https://github.com/dtolnay/anyhow)
+  - **as_derive_utils 0.11.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/as_derive_utils/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+  - **core_extensions 1.5.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
+  - **core_extensions_proc_macros 1.5.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions_proc_macros/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
+  - **furiosa-mapping 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-mapping-macro 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-mapping-types 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-abi 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
+  - **furiosa-opt-common-ir 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-ipc 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
+  - **furiosa-opt-kernels 0.1.0** - workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+  - **furiosa-opt-kernels-macros 0.1.0** - workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+  - **furiosa-opt-lower 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-lower-types 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-macro 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-models 0.1.0** - workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+  - **furiosa-opt-rt 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`
+  - **furiosa-opt-std 0.9.0+gbb94ca8a** - `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=e14a67f2394141966c3266cad1544574e900003e#e14a67f2394141966c3266cad1544574e900003e`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **half 2.7.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/half/2.7.1); [upstream](https://github.com/VoidStarKat/half-rs)
+  - **indoc 2.0.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indoc/2.0.7); [upstream](https://github.com/dtolnay/indoc)
+  - **inventory 0.3.24** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/inventory/0.3.24); [upstream](https://github.com/dtolnay/inventory)
+  - **itoa 1.0.18** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itoa/1.0.18); [upstream](https://github.com/dtolnay/itoa)
+  - **lasso 0.7.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lasso/0.7.3); [upstream](https://github.com/Kixiron/lasso)
+  - **libc 0.2.189** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libc/0.2.189); [upstream](https://github.com/rust-lang/libc)
+  - **num-conv 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-conv/0.2.2); [upstream](https://github.com/jhpratt/num-conv)
+  - **paste 1.0.15** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/paste/1.0.15); [upstream](https://github.com/dtolnay/paste)
+  - **pin-project-lite 0.2.17** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pin-project-lite/0.2.17); [upstream](https://github.com/taiki-e/pin-project-lite)
+  - **portable-atomic 1.15.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/portable-atomic/1.15.0); [upstream](https://github.com/taiki-e/portable-atomic)
+  - **proc-macro2 1.0.107** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/proc-macro2/1.0.107); [upstream](https://github.com/dtolnay/proc-macro2)
+  - **pyo3 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-build-config 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-build-config/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-ffi 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-ffi/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-macros 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-macros-backend 0.27.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros-backend/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-stub-gen 0.23.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
+  - **pyo3-stub-gen-derive 0.23.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen-derive/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
+  - **quote 1.0.47** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/quote/1.0.47); [upstream](https://github.com/dtolnay/quote)
+  - **r-efi 5.3.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/r-efi/5.3.0); [upstream](https://github.com/r-efi/r-efi)
+  - **rand 0.8.8** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.8.8); [upstream](https://github.com/rust-random/rand)
+  - **rand 0.9.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.9.5); [upstream](https://github.com/rust-random/rand)
+  - **rand_chacha 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.9.0); [upstream](https://github.com/rust-random/rand)
+  - **rustc-hash 2.1.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/2.1.3); [upstream](https://github.com/rust-lang/rustc-hash)
+  - **rustversion 1.0.23** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustversion/1.0.23); [upstream](https://github.com/dtolnay/rustversion)
+  - **semver 1.0.28** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/semver/1.0.28); [upstream](https://github.com/dtolnay/semver)
+  - **serde 1.0.229** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde/1.0.229); [upstream](https://github.com/serde-rs/serde)
+  - **serde_core 1.0.229** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_core/1.0.229); [upstream](https://github.com/serde-rs/serde)
+  - **serde_derive 1.0.229** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_derive/1.0.229); [upstream](https://github.com/serde-rs/serde)
+  - **serde_json 1.0.151** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_json/1.0.151); [upstream](https://github.com/serde-rs/json)
+  - **serde_path_to_error 0.1.20** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_path_to_error/0.1.20); [upstream](https://github.com/dtolnay/path-to-error)
+  - **shlex 2.0.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/shlex/2.0.1); [upstream](https://github.com/comex/rust-shlex)
+  - **siphasher 1.0.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/siphasher/1.0.3); [upstream](https://github.com/jedisct1/rust-siphash)
+  - **syn 2.0.119** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/2.0.119); [upstream](https://github.com/dtolnay/syn)
+  - **syn 3.0.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/3.0.6); [upstream](https://github.com/dtolnay/syn)
+  - **thiserror 2.0.20** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
+  - **thiserror-impl 2.0.20** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror-impl/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
+  - **time 0.3.55** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time/0.3.55); [upstream](https://github.com/time-rs/time)
+  - **time-core 0.1.9** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time-core/0.1.9); [upstream](https://github.com/time-rs/time)
+  - **unic-char-property 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-property/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-char-range 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-range/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-common 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-common/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-emoji-char 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-emoji-char/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-ucd-ident 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-ident/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-ucd-version 0.9.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-version/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unicode-ident 1.0.24** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
+  - **unindent 0.2.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unindent/0.2.4); [upstream](https://github.com/dtolnay/indoc)
+  - **winapi-i686-pc-windows-gnu 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-i686-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
+  - **winapi-x86_64-pc-windows-gnu 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-x86_64-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
 
 <details>
 <summary>License text</summary>
@@ -2554,14 +2554,14 @@ limitations under the License.
 
 #### Used by
 
-- **chrono 0.4.45** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45); [upstream](https://github.com/chronotope/chrono)
+- **chrono 0.4.45** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45); [upstream](https://github.com/chronotope/chrono)
 
 #### Copyright notices
 
 - Copyright (c) 2014, Kang Seonghoon.
-  - **chrono 0.4.45** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45); [upstream](https://github.com/chronotope/chrono)
+  - **chrono 0.4.45** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45); [upstream](https://github.com/chronotope/chrono)
 - Copyright [yyyy] [name of copyright owner]
-  - **chrono 0.4.45** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45); [upstream](https://github.com/chronotope/chrono)
+  - **chrono 0.4.45** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45); [upstream](https://github.com/chronotope/chrono)
 
 <details>
 <summary>License text</summary>
@@ -2813,12 +2813,12 @@ limitations under the License.
 
 #### Used by
 
-- **numpy 0.27.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/numpy/0.27.1); [upstream](https://github.com/PyO3/rust-numpy)
+- **numpy 0.27.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/numpy/0.27.1); [upstream](https://github.com/PyO3/rust-numpy)
 
 #### Copyright notices
 
 - Copyright (c) 2017, Toshiki Teramura
-  - **numpy 0.27.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/numpy/0.27.1); [upstream](https://github.com/PyO3/rust-numpy)
+  - **numpy 0.27.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/numpy/0.27.1); [upstream](https://github.com/PyO3/rust-numpy)
 
 <details>
 <summary>License text</summary>
@@ -2857,7 +2857,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #### Used by
 
-- **tiny-keccak 2.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tiny-keccak/2.0.2)
+- **tiny-keccak 2.0.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tiny-keccak/2.0.2)
 
 <details>
 <summary>License text</summary>
@@ -2993,12 +2993,12 @@ express Statement of Purpose.
 
 #### Used by
 
-- **libloading 0.7.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libloading/0.7.4); [upstream](https://github.com/nagisa/rust_libloading/)
+- **libloading 0.7.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libloading/0.7.4); [upstream](https://github.com/nagisa/rust_libloading/)
 
 #### Copyright notices
 
 - Copyright © 2015, Simonas Kazlauskas
-  - **libloading 0.7.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libloading/0.7.4); [upstream](https://github.com/nagisa/rust_libloading/)
+  - **libloading 0.7.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libloading/0.7.4); [upstream](https://github.com/nagisa/rust_libloading/)
 
 <details>
 <summary>License text</summary>
@@ -3024,12 +3024,12 @@ THIS SOFTWARE.
 
 #### Used by
 
-- **redox_syscall 0.5.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/redox_syscall/0.5.18); [upstream](https://gitlab.redox-os.org/redox-os/syscall)
+- **redox_syscall 0.5.18** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/redox_syscall/0.5.18); [upstream](https://gitlab.redox-os.org/redox-os/syscall)
 
 #### Copyright notices
 
 - Copyright (c) 2017 Redox OS Developers
-  - **redox_syscall 0.5.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/redox_syscall/0.5.18); [upstream](https://gitlab.redox-os.org/redox-os/syscall)
+  - **redox_syscall 0.5.18** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/redox_syscall/0.5.18); [upstream](https://gitlab.redox-os.org/redox-os/syscall)
 
 <details>
 <summary>License text</summary>
@@ -3063,27 +3063,27 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #### Used by
 
-- **bytes 1.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytes/1.12.1); [upstream](https://github.com/tokio-rs/bytes)
-- **new_debug_unreachable 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/new_debug_unreachable/1.0.6); [upstream](https://github.com/mbrubeck/rust-debug-unreachable)
-- **ordered-float 5.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ordered-float/5.5.0); [upstream](https://github.com/reem/rust-ordered-float)
-- **slab 0.4.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/slab/0.4.12); [upstream](https://github.com/tokio-rs/slab)
-- **tracing 0.1.44** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing/0.1.44); [upstream](https://github.com/tokio-rs/tracing)
-- **tracing-attributes 0.1.31** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-attributes/0.1.31); [upstream](https://github.com/tokio-rs/tracing)
-- **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
+- **bytes 1.12.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytes/1.12.1); [upstream](https://github.com/tokio-rs/bytes)
+- **new_debug_unreachable 1.0.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/new_debug_unreachable/1.0.6); [upstream](https://github.com/mbrubeck/rust-debug-unreachable)
+- **ordered-float 5.5.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ordered-float/5.5.0); [upstream](https://github.com/reem/rust-ordered-float)
+- **slab 0.4.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/slab/0.4.12); [upstream](https://github.com/tokio-rs/slab)
+- **tracing 0.1.44** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing/0.1.44); [upstream](https://github.com/tokio-rs/tracing)
+- **tracing-attributes 0.1.31** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-attributes/0.1.31); [upstream](https://github.com/tokio-rs/tracing)
+- **tracing-core 0.1.36** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
 
 #### Copyright notices
 
 - Copyright (c) 2015 Jonathan Reem
-  - **new_debug_unreachable 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/new_debug_unreachable/1.0.6); [upstream](https://github.com/mbrubeck/rust-debug-unreachable)
-  - **ordered-float 5.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ordered-float/5.5.0); [upstream](https://github.com/reem/rust-ordered-float)
+  - **new_debug_unreachable 1.0.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/new_debug_unreachable/1.0.6); [upstream](https://github.com/mbrubeck/rust-debug-unreachable)
+  - **ordered-float 5.5.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ordered-float/5.5.0); [upstream](https://github.com/reem/rust-ordered-float)
 - Copyright (c) 2018 Carl Lerche
-  - **bytes 1.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytes/1.12.1); [upstream](https://github.com/tokio-rs/bytes)
+  - **bytes 1.12.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytes/1.12.1); [upstream](https://github.com/tokio-rs/bytes)
 - Copyright (c) 2019 Carl Lerche
-  - **slab 0.4.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/slab/0.4.12); [upstream](https://github.com/tokio-rs/slab)
+  - **slab 0.4.12** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/slab/0.4.12); [upstream](https://github.com/tokio-rs/slab)
 - Copyright (c) 2019 Tokio Contributors
-  - **tracing 0.1.44** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing/0.1.44); [upstream](https://github.com/tokio-rs/tracing)
-  - **tracing-attributes 0.1.31** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-attributes/0.1.31); [upstream](https://github.com/tokio-rs/tracing)
-  - **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
+  - **tracing 0.1.44** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing/0.1.44); [upstream](https://github.com/tokio-rs/tracing)
+  - **tracing-attributes 0.1.31** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-attributes/0.1.31); [upstream](https://github.com/tokio-rs/tracing)
+  - **tracing-core 0.1.36** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
 
 <details>
 <summary>License text</summary>
@@ -3120,15 +3120,15 @@ DEALINGS IN THE SOFTWARE.
 
 #### Used by
 
-- **mio 1.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/mio/1.2.2); [upstream](https://github.com/tokio-rs/mio)
-- **pico-args 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pico-args/0.5.0); [upstream](https://github.com/RazrFalcon/pico-args)
+- **mio 1.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/mio/1.2.2); [upstream](https://github.com/tokio-rs/mio)
+- **pico-args 0.5.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pico-args/0.5.0); [upstream](https://github.com/RazrFalcon/pico-args)
 
 #### Copyright notices
 
 - Copyright (c) 2014 Carl Lerche and other MIO contributors
-  - **mio 1.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/mio/1.2.2); [upstream](https://github.com/tokio-rs/mio)
+  - **mio 1.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/mio/1.2.2); [upstream](https://github.com/tokio-rs/mio)
 - Copyright (c) 2019 Yevhenii Reizner
-  - **pico-args 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pico-args/0.5.0); [upstream](https://github.com/RazrFalcon/pico-args)
+  - **pico-args 0.5.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pico-args/0.5.0); [upstream](https://github.com/RazrFalcon/pico-args)
 
 <details>
 <summary>License text</summary>
@@ -3159,12 +3159,12 @@ THE SOFTWARE.
 
 #### Used by
 
-- **memoffset 0.9.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memoffset/0.9.1); [upstream](https://github.com/Gilnaa/memoffset)
+- **memoffset 0.9.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memoffset/0.9.1); [upstream](https://github.com/Gilnaa/memoffset)
 
 #### Copyright notices
 
 - Copyright (c) 2017 Gilad Naaman
-  - **memoffset 0.9.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memoffset/0.9.1); [upstream](https://github.com/Gilnaa/memoffset)
+  - **memoffset 0.9.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memoffset/0.9.1); [upstream](https://github.com/Gilnaa/memoffset)
 
 <details>
 <summary>License text</summary>
@@ -3195,7 +3195,7 @@ SOFTWARE.
 
 #### Used by
 
-- **cfg_aliases 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2); [upstream](https://github.com/katharostech/cfg_aliases)
+- **cfg_aliases 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2); [upstream](https://github.com/katharostech/cfg_aliases)
 
 <details>
 <summary>License text</summary>
@@ -3234,31 +3234,31 @@ The `cfg_aliases!` macro uses a lot of the code from [`tectonic_cfg_support::tar
 
 #### Used by
 
-- **dashmap 6.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dashmap/6.2.1); [upstream](https://github.com/xacrimon/dashmap)
-- **dma-heap 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dma-heap/0.4.1); [upstream](https://github.com/mripard/dma-heap/)
-- **precomputed-hash 0.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/precomputed-hash/0.1.1); [upstream](https://github.com/emilio/precomputed-hash)
-- **smart-default 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smart-default/0.7.1); [upstream](https://github.com/idanarye/rust-smart-default)
-- **tokio 1.53.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio/1.53.1); [upstream](https://github.com/tokio-rs/tokio)
-- **tokio-macros 2.7.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2); [upstream](https://github.com/tokio-rs/tokio)
-- **typed-arena 2.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typed-arena/2.0.2); [upstream](https://github.com/SimonSapin/rust-typed-arena)
+- **dashmap 6.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dashmap/6.2.1); [upstream](https://github.com/xacrimon/dashmap)
+- **dma-heap 0.4.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dma-heap/0.4.1); [upstream](https://github.com/mripard/dma-heap/)
+- **precomputed-hash 0.1.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/precomputed-hash/0.1.1); [upstream](https://github.com/emilio/precomputed-hash)
+- **smart-default 0.7.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smart-default/0.7.1); [upstream](https://github.com/idanarye/rust-smart-default)
+- **tokio 1.53.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio/1.53.1); [upstream](https://github.com/tokio-rs/tokio)
+- **tokio-macros 2.7.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2); [upstream](https://github.com/tokio-rs/tokio)
+- **typed-arena 2.0.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typed-arena/2.0.2); [upstream](https://github.com/SimonSapin/rust-typed-arena)
 
 #### Copyright notices
 
 - Copyright (c) 2017 Emilio Cobos Álvarez
-  - **precomputed-hash 0.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/precomputed-hash/0.1.1); [upstream](https://github.com/emilio/precomputed-hash)
+  - **precomputed-hash 0.1.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/precomputed-hash/0.1.1); [upstream](https://github.com/emilio/precomputed-hash)
 - Copyright (c) 2017 Idan Arye
-  - **smart-default 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smart-default/0.7.1); [upstream](https://github.com/idanarye/rust-smart-default)
+  - **smart-default 0.7.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smart-default/0.7.1); [upstream](https://github.com/idanarye/rust-smart-default)
 - Copyright (c) 2018 The typed-arena developers
-  - **typed-arena 2.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typed-arena/2.0.2); [upstream](https://github.com/SimonSapin/rust-typed-arena)
+  - **typed-arena 2.0.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typed-arena/2.0.2); [upstream](https://github.com/SimonSapin/rust-typed-arena)
 - Copyright (c) 2019 Acrimon
-  - **dashmap 6.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dashmap/6.2.1); [upstream](https://github.com/xacrimon/dashmap)
+  - **dashmap 6.2.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dashmap/6.2.1); [upstream](https://github.com/xacrimon/dashmap)
 - Copyright (c) 2019 Yoshua Wuyts
-  - **tokio-macros 2.7.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2); [upstream](https://github.com/tokio-rs/tokio)
+  - **tokio-macros 2.7.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2); [upstream](https://github.com/tokio-rs/tokio)
 - Copyright (c) 2020 Maxime Ripard
-  - **dma-heap 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dma-heap/0.4.1); [upstream](https://github.com/mripard/dma-heap/)
+  - **dma-heap 0.4.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dma-heap/0.4.1); [upstream](https://github.com/mripard/dma-heap/)
 - Copyright (c) Tokio Contributors
-  - **tokio 1.53.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio/1.53.1); [upstream](https://github.com/tokio-rs/tokio)
-  - **tokio-macros 2.7.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2); [upstream](https://github.com/tokio-rs/tokio)
+  - **tokio 1.53.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio/1.53.1); [upstream](https://github.com/tokio-rs/tokio)
+  - **tokio-macros 2.7.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2); [upstream](https://github.com/tokio-rs/tokio)
 
 <details>
 <summary>License text</summary>
@@ -3291,12 +3291,12 @@ SOFTWARE.
 
 #### Used by
 
-- **rustpython-parser-vendored 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-vendored/0.4.0); [upstream](https://github.com/RustPython/Parser)
+- **rustpython-parser-vendored 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-vendored/0.4.0); [upstream](https://github.com/RustPython/Parser)
 
 #### Copyright notices
 
 - Copyright (c) 2022 Charles Marsh
-  - **rustpython-parser-vendored 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-vendored/0.4.0); [upstream](https://github.com/RustPython/Parser)
+  - **rustpython-parser-vendored 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-vendored/0.4.0); [upstream](https://github.com/RustPython/Parser)
 
 <details>
 <summary>License text</summary>
@@ -3331,18 +3331,18 @@ end of terms and conditions
 
 #### Used by
 
-- **libm 0.2.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libm/0.2.16); [upstream](https://github.com/rust-lang/compiler-builtins)
-- **rustpython-ast 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-ast/0.4.0); [upstream](https://github.com/RustPython/Parser)
-- **rustpython-parser 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser/0.4.0); [upstream](https://github.com/RustPython/Parser)
-- **rustpython-parser-core 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-core/0.4.0); [upstream](https://github.com/RustPython/Parser)
+- **libm 0.2.16** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libm/0.2.16); [upstream](https://github.com/rust-lang/compiler-builtins)
+- **rustpython-ast 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-ast/0.4.0); [upstream](https://github.com/RustPython/Parser)
+- **rustpython-parser 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser/0.4.0); [upstream](https://github.com/RustPython/Parser)
+- **rustpython-parser-core 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-core/0.4.0); [upstream](https://github.com/RustPython/Parser)
 
 #### Copyright notices
 
 - Copyright (c) <year> <copyright holders>
-  - **libm 0.2.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libm/0.2.16); [upstream](https://github.com/rust-lang/compiler-builtins)
-  - **rustpython-ast 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-ast/0.4.0); [upstream](https://github.com/RustPython/Parser)
-  - **rustpython-parser 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser/0.4.0); [upstream](https://github.com/RustPython/Parser)
-  - **rustpython-parser-core 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-core/0.4.0); [upstream](https://github.com/RustPython/Parser)
+  - **libm 0.2.16** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libm/0.2.16); [upstream](https://github.com/rust-lang/compiler-builtins)
+  - **rustpython-ast 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-ast/0.4.0); [upstream](https://github.com/RustPython/Parser)
+  - **rustpython-parser 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser/0.4.0); [upstream](https://github.com/RustPython/Parser)
+  - **rustpython-parser-core 0.4.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-core/0.4.0); [upstream](https://github.com/RustPython/Parser)
 
 <details>
 <summary>License text</summary>
@@ -3372,12 +3372,12 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #### Used by
 
-- **cfg_aliases 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2); [upstream](https://github.com/katharostech/cfg_aliases)
+- **cfg_aliases 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2); [upstream](https://github.com/katharostech/cfg_aliases)
 
 #### Copyright notices
 
 - Copyright (c) 2020 Katharos Technology
-  - **cfg_aliases 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2); [upstream](https://github.com/katharostech/cfg_aliases)
+  - **cfg_aliases 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2); [upstream](https://github.com/katharostech/cfg_aliases)
 
 <details>
 <summary>License text</summary>
@@ -3398,7 +3398,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 #### Used by
 
-- **zmij 1.0.23** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zmij/1.0.23); [upstream](https://github.com/dtolnay/zmij)
+- **zmij 1.0.23** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zmij/1.0.23); [upstream](https://github.com/dtolnay/zmij)
 
 <details>
 <summary>License text</summary>
@@ -3434,7 +3434,7 @@ DEALINGS IN THE SOFTWARE.
 
 #### Used by
 
-- **winnow 1.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winnow/1.0.4); [upstream](https://github.com/winnow-rs/winnow)
+- **winnow 1.0.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winnow/1.0.4); [upstream](https://github.com/winnow-rs/winnow)
 
 <details>
 <summary>License text</summary>
@@ -3465,8 +3465,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #### Used by
 
-- **serde-lite 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde-lite/0.5.1); [upstream](https://github.com/operutka/serde-lite)
-- **serde-lite-derive 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde-lite-derive/0.5.1); [upstream](https://github.com/operutka/serde-lite)
+- **serde-lite 0.5.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde-lite/0.5.1); [upstream](https://github.com/operutka/serde-lite)
+- **serde-lite-derive 0.5.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde-lite-derive/0.5.1); [upstream](https://github.com/operutka/serde-lite)
 
 <details>
 <summary>License text</summary>
@@ -3496,24 +3496,24 @@ SOFTWARE.
 
 #### Used by
 
-- **aho-corasick 1.1.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/aho-corasick/1.1.5); [upstream](https://github.com/BurntSushi/aho-corasick)
-- **memchr 2.8.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memchr/2.8.3); [upstream](https://github.com/BurntSushi/memchr)
-- **nix 0.29.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/nix/0.29.0); [upstream](https://github.com/nix-rust/nix)
-- **same-file 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/same-file/1.0.6); [upstream](https://github.com/BurntSushi/same-file)
-- **walkdir 2.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/walkdir/2.5.0); [upstream](https://github.com/BurntSushi/walkdir)
-- **winapi-util 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-util/0.1.11); [upstream](https://github.com/BurntSushi/winapi-util)
+- **aho-corasick 1.1.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/aho-corasick/1.1.5); [upstream](https://github.com/BurntSushi/aho-corasick)
+- **memchr 2.8.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memchr/2.8.3); [upstream](https://github.com/BurntSushi/memchr)
+- **nix 0.29.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/nix/0.29.0); [upstream](https://github.com/nix-rust/nix)
+- **same-file 1.0.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/same-file/1.0.6); [upstream](https://github.com/BurntSushi/same-file)
+- **walkdir 2.5.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/walkdir/2.5.0); [upstream](https://github.com/BurntSushi/walkdir)
+- **winapi-util 0.1.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-util/0.1.11); [upstream](https://github.com/BurntSushi/winapi-util)
 
 #### Copyright notices
 
 - Copyright (c) 2015 Andrew Gallant
-  - **aho-corasick 1.1.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/aho-corasick/1.1.5); [upstream](https://github.com/BurntSushi/aho-corasick)
-  - **memchr 2.8.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memchr/2.8.3); [upstream](https://github.com/BurntSushi/memchr)
-  - **walkdir 2.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/walkdir/2.5.0); [upstream](https://github.com/BurntSushi/walkdir)
+  - **aho-corasick 1.1.5** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/aho-corasick/1.1.5); [upstream](https://github.com/BurntSushi/aho-corasick)
+  - **memchr 2.8.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memchr/2.8.3); [upstream](https://github.com/BurntSushi/memchr)
+  - **walkdir 2.5.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/walkdir/2.5.0); [upstream](https://github.com/BurntSushi/walkdir)
 - Copyright (c) 2015 Carl Lerche + nix-rust Authors
-  - **nix 0.29.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/nix/0.29.0); [upstream](https://github.com/nix-rust/nix)
+  - **nix 0.29.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/nix/0.29.0); [upstream](https://github.com/nix-rust/nix)
 - Copyright (c) 2017 Andrew Gallant
-  - **same-file 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/same-file/1.0.6); [upstream](https://github.com/BurntSushi/same-file)
-  - **winapi-util 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-util/0.1.11); [upstream](https://github.com/BurntSushi/winapi-util)
+  - **same-file 1.0.6** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/same-file/1.0.6); [upstream](https://github.com/BurntSushi/same-file)
+  - **winapi-util 0.1.11** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-util/0.1.11); [upstream](https://github.com/BurntSushi/winapi-util)
 
 <details>
 <summary>License text</summary>
@@ -3546,26 +3546,26 @@ THE SOFTWARE.
 
 #### Used by
 
-- **bincode 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode/2.0.1); [upstream](https://github.com/bincode-org/bincode)
-- **bincode_derive 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode_derive/2.0.1); [upstream](https://github.com/bincode-org/bincode)
-- **crunchy 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crunchy/0.2.4); [upstream](https://github.com/eira-fransham/crunchy)
-- **generic-array 0.14.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generic-array/0.14.7); [upstream](https://github.com/fizyk20/generic-array.git)
-- **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
-- **virtue 0.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/virtue/0.0.18); [upstream](https://github.com/bincode-org/virtue)
+- **bincode 2.0.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode/2.0.1); [upstream](https://github.com/bincode-org/bincode)
+- **bincode_derive 2.0.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode_derive/2.0.1); [upstream](https://github.com/bincode-org/bincode)
+- **crunchy 0.2.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crunchy/0.2.4); [upstream](https://github.com/eira-fransham/crunchy)
+- **generic-array 0.14.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generic-array/0.14.7); [upstream](https://github.com/fizyk20/generic-array.git)
+- **tracing-core 0.1.36** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
+- **virtue 0.0.18** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/virtue/0.0.18); [upstream](https://github.com/bincode-org/virtue)
 
 #### Copyright notices
 
 - Copyright (c) 2014 Mathijs van de Nes
-  - **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
+  - **tracing-core 0.1.36** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
 - Copyright (c) 2014 Ty Overby
-  - **bincode 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode/2.0.1); [upstream](https://github.com/bincode-org/bincode)
-  - **bincode_derive 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode_derive/2.0.1); [upstream](https://github.com/bincode-org/bincode)
+  - **bincode 2.0.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode/2.0.1); [upstream](https://github.com/bincode-org/bincode)
+  - **bincode_derive 2.0.1** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode_derive/2.0.1); [upstream](https://github.com/bincode-org/bincode)
 - Copyright (c) 2015 Bartłomiej Kamiński
-  - **generic-array 0.14.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generic-array/0.14.7); [upstream](https://github.com/fizyk20/generic-array.git)
+  - **generic-array 0.14.7** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generic-array/0.14.7); [upstream](https://github.com/fizyk20/generic-array.git)
 - Copyright (c) 2021 Victor Koenders
-  - **virtue 0.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/virtue/0.0.18); [upstream](https://github.com/bincode-org/virtue)
+  - **virtue 0.0.18** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/virtue/0.0.18); [upstream](https://github.com/bincode-org/virtue)
 - Copyright 2017-2023 Eira Fransham.
-  - **crunchy 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crunchy/0.2.4); [upstream](https://github.com/eira-fransham/crunchy)
+  - **crunchy 0.2.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crunchy/0.2.4); [upstream](https://github.com/eira-fransham/crunchy)
 
 <details>
 <summary>License text</summary>
@@ -3598,18 +3598,18 @@ SOFTWARE.
 
 #### Used by
 
-- **phf 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
-- **phf_codegen 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_codegen/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
-- **phf_generator 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_generator/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
-- **phf_shared 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_shared/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+- **phf 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+- **phf_codegen 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_codegen/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+- **phf_generator 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_generator/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+- **phf_shared 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_shared/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
 
 #### Copyright notices
 
 - Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
-  - **phf 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
-  - **phf_codegen 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_codegen/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
-  - **phf_generator 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_generator/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
-  - **phf_shared 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_shared/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+  - **phf 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+  - **phf_codegen 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_codegen/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+  - **phf_generator 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_generator/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+  - **phf_shared 0.11.3** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_shared/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
 
 <details>
 <summary>License text</summary>
@@ -3643,7 +3643,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #### Used by
 
-- **generational-arena 0.2.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generational-arena/0.2.9); [upstream](https://github.com/fitzgen/generational-arena)
+- **generational-arena 0.2.9** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generational-arena/0.2.9); [upstream](https://github.com/fitzgen/generational-arena)
 
 <details>
 <summary>License text</summary>
@@ -4031,12 +4031,12 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 #### Used by
 
-- **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+- **unicode_names2 1.3.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
 
 #### Copyright notices
 
 - Copyright © 1991-2016 Unicode, Inc. All rights reserved. Distributed under the Terms of Use in http://www.unicode.org/copyright.html.
-  - **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+  - **unicode_names2 1.3.0** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
 
 <details>
 <summary>License text</summary>
@@ -4072,12 +4072,12 @@ Except as contained in this notice, the name of a copyright holder shall not be 
 
 #### Used by
 
-- **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
+- **unicode-ident 1.0.24** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
 
 #### Copyright notices
 
 - Copyright © 1991-2023 Unicode, Inc.
-  - **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
+  - **unicode-ident 1.0.24** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
 
 <details>
 <summary>License text</summary>
@@ -4130,19 +4130,19 @@ authorization of the copyright holder.
 
 #### Used by
 
-- **const_panic 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/const_panic/0.2.17); [upstream](https://github.com/rodrimati1992/const_panic/)
-- **tstr 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr/0.2.4); [upstream](https://github.com/rodrimati1992/tstr_crates/)
-- **tstr_proc_macros 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr_proc_macros/0.2.2); [upstream](https://github.com/rodrimati1992/tstr_crates/)
-- **typewit 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typewit/1.15.2); [upstream](https://github.com/rodrimati1992/typewit/)
+- **const_panic 0.2.17** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/const_panic/0.2.17); [upstream](https://github.com/rodrimati1992/const_panic/)
+- **tstr 0.2.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr/0.2.4); [upstream](https://github.com/rodrimati1992/tstr_crates/)
+- **tstr_proc_macros 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr_proc_macros/0.2.2); [upstream](https://github.com/rodrimati1992/tstr_crates/)
+- **typewit 1.15.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typewit/1.15.2); [upstream](https://github.com/rodrimati1992/typewit/)
 
 #### Copyright notices
 
 - Copyright (c) 2021 Matias Rodriguez.
-  - **const_panic 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/const_panic/0.2.17); [upstream](https://github.com/rodrimati1992/const_panic/)
-  - **tstr 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr/0.2.4); [upstream](https://github.com/rodrimati1992/tstr_crates/)
-  - **tstr_proc_macros 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr_proc_macros/0.2.2); [upstream](https://github.com/rodrimati1992/tstr_crates/)
+  - **const_panic 0.2.17** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/const_panic/0.2.17); [upstream](https://github.com/rodrimati1992/const_panic/)
+  - **tstr 0.2.4** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr/0.2.4); [upstream](https://github.com/rodrimati1992/tstr_crates/)
+  - **tstr_proc_macros 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr_proc_macros/0.2.2); [upstream](https://github.com/rodrimati1992/tstr_crates/)
 - Copyright (c) 2023 Matias Rodriguez.
-  - **typewit 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typewit/1.15.2); [upstream](https://github.com/rodrimati1992/typewit/)
+  - **typewit 1.15.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typewit/1.15.2); [upstream](https://github.com/rodrimati1992/typewit/)
 
 <details>
 <summary>License text</summary>
@@ -4171,7 +4171,7 @@ freely, subject to the following restrictions:
 
 #### Used by
 
-- **repr_offset 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/repr_offset/0.2.2); [upstream](https://github.com/rodrimati1992/repr_offset_crates/)
+- **repr_offset 0.2.2** - `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/repr_offset/0.2.2); [upstream](https://github.com/rodrimati1992/repr_offset_crates/)
 
 <details>
 <summary>License text</summary>

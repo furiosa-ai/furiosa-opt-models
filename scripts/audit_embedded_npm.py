@@ -99,6 +99,155 @@ def npm_scope_issue(
     return None
 
 
+def _read_npm_manifests(distribution, files, payload, expected_npm_version, read_file):
+    """Read the npm root and index named package manifests by name and version."""
+    errors = []
+    npm_manifest_path = f"{payload}/package.json"
+    if npm_manifest_path not in files:
+        errors.append(
+            (
+                distribution.metadata["Name"],
+                distribution.version,
+                "Unresolved",
+                "the embedded npm package manifest is missing",
+            )
+        )
+        return None, errors
+    try:
+        npm_manifest = json.loads(read_file(distribution, files[npm_manifest_path]))
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as failure:
+        errors.append(
+            (
+                distribution.metadata["Name"],
+                distribution.version,
+                "Unresolved",
+                f"embedded npm manifest cannot be read: {failure}",
+            )
+        )
+        return None, errors
+    if not isinstance(npm_manifest, dict):
+        errors.append(
+            (
+                "npm package.json",
+                npm_manifest_path,
+                "Unresolved",
+                "embedded npm manifest must be a JSON object",
+            )
+        )
+        return None, errors
+    if npm_manifest.get("version") != expected_npm_version:
+        errors.append(
+            (
+                "npm",
+                str(npm_manifest.get("version", "unknown")),
+                "Unresolved",
+                f"embedded npm version differs from reviewed {expected_npm_version}",
+            )
+        )
+
+    manifests = {}
+    for path, file in files.items():
+        if path != npm_manifest_path and (
+            not path.startswith(f"{payload}/node_modules/") or not path.endswith("/package.json")
+        ):
+            continue
+        try:
+            content = read_file(distribution, file)
+            data = json.loads(content)
+        except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as failure:
+            errors.append(
+                ("npm package.json", path, "Unresolved", f"manifest cannot be read: {failure}")
+            )
+            continue
+        if not isinstance(data, dict):
+            errors.append(
+                ("npm package.json", path, "Unresolved", "package manifest must be a JSON object")
+            )
+            continue
+        parts = PurePosixPath(path).parts
+        node_modules_indexes = [
+            index for index, part in enumerate(parts[:-1]) if part == "node_modules"
+        ]
+        if node_modules_indexes:
+            relative_parts = parts[node_modules_indexes[-1] + 1 : -1]
+            package_root = len(relative_parts) == 1 or (
+                len(relative_parts) == 2 and relative_parts[0].startswith("@")
+            )
+        else:
+            package_root = False
+        if package_root and not data.get("name"):
+            errors.append(
+                (
+                    "npm package.json",
+                    path,
+                    "Unresolved",
+                    "npm package root manifest has no package name",
+                )
+            )
+        if data.get("name"):
+            manifests[path] = (data, content)
+
+    groups: dict[tuple[str, str], list[tuple[str, dict, bytes]]] = {}
+    for path, (data, content) in manifests.items():
+        name = str(data["name"])
+        version = str(data.get("version", "unknown"))
+        if version == "unknown":
+            errors.append((f"npm:{name}", version, "Unresolved", "npm package root has no version"))
+        groups.setdefault((name, version), []).append((path, data, content))
+    return groups, errors
+
+
+def _npm_package_roots(distribution, entries, name, version, payload, files, read_file) -> set[str]:
+    """Resolve each manifest entry to its owning npm package root."""
+    roots = set()
+    leaf = name.rsplit("/", maxsplit=1)[-1]
+    for path, _, _ in entries:
+        parent = PurePosixPath(path).parent
+        if path == f"{payload}/package.json":
+            roots.add(payload)
+            break
+        while parent.as_posix().startswith(f"{payload}/node_modules/"):
+            root_manifest = f"{parent.as_posix()}/package.json"
+            if parent.name == leaf and root_manifest in files:
+                try:
+                    root_data = json.loads(read_file(distribution, files[root_manifest]))
+                except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                    root_data = {}
+                if not isinstance(root_data, dict):
+                    root_data = {}
+                if (
+                    root_data.get("name") == name
+                    and str(root_data.get("version", "unknown")) == version
+                ):
+                    roots.add(parent.as_posix())
+                    break
+            parent = parent.parent
+    return roots
+
+
+def _npm_license_files(distribution, roots, files_by_root, read_file, archive_path):
+    """Collect the licenses that are immediate files in the matched npm package roots."""
+    result = []
+    for root in sorted(roots):
+        for path, file in files_by_root.get(root, []):
+            try:
+                content = read_file(distribution, file)
+            except (OSError, ValueError):
+                continue
+            if content.strip():
+                result.append(
+                    {
+                        "path": path,
+                        "size_bytes": len(content),
+                        "sha256": hashlib.sha256(content).hexdigest(),
+                        "bundle_path": archive_path(
+                            distribution.metadata["Name"], distribution.version, path
+                        ),
+                    }
+                )
+    return result
+
+
 def audit_npm_payload(
     installed_distributions: list[importlib.metadata.Distribution],
     allowed: set[str],
@@ -109,7 +258,12 @@ def audit_npm_payload(
     is_license_material_name: Callable[[str], bool],
 ) -> tuple[list[dict], list[tuple[str, str, str, str]]]:
     """Audit named npm components embedded in the development Node.js wheel."""
-    from audit_python_license_metadata import ROOT, expression_is_allowed, normalized
+    from audit_python_license_metadata import (
+        ROOT,
+        expression_is_allowed,
+        normalized,
+        read_distribution_file,
+    )
 
     node_distributions = [
         distribution
@@ -146,75 +300,18 @@ def audit_npm_payload(
                 )
             )
         files = {item.as_posix(): item for item in distribution.files or ()}
-        payload = config["payload"]
-        npm_manifest_path = f"{payload}/package.json"
-        if npm_manifest_path not in files:
-            errors.append(
-                (
-                    distribution.metadata["Name"],
-                    distribution.version,
-                    "Unresolved",
-                    "the embedded npm package manifest is missing",
-                )
-            )
-            continue
-        npm_manifest = json.loads(distribution.locate_file(files[npm_manifest_path]).read_text())
-        if npm_manifest.get("version") != config["npm-version"]:
-            errors.append(
-                (
-                    "npm",
-                    str(npm_manifest.get("version", "unknown")),
-                    "Unresolved",
-                    f"embedded npm version differs from reviewed {config['npm-version']}",
-                )
-            )
-
-        manifests = {}
+        license_files_by_root = {}
         for path, file in files.items():
-            if path != npm_manifest_path and (
-                not path.startswith(f"{payload}/node_modules/")
-                or not path.endswith("/package.json")
-            ):
-                continue
-            try:
-                content = distribution.locate_file(file).read_bytes()
-                data = json.loads(content)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as failure:
-                errors.append(
-                    ("npm package.json", path, "Unresolved", f"manifest cannot be read: {failure}")
-                )
-                continue
-            parts = PurePosixPath(path).parts
-            node_modules_indexes = [
-                index for index, part in enumerate(parts[:-1]) if part == "node_modules"
-            ]
-            package_root = False
-            if node_modules_indexes:
-                relative_parts = parts[node_modules_indexes[-1] + 1 : -1]
-                package_root = len(relative_parts) == 1 or (
-                    len(relative_parts) == 2 and relative_parts[0].startswith("@")
-                )
-            if package_root and not data.get("name"):
-                errors.append(
-                    (
-                        "npm package.json",
-                        path,
-                        "Unresolved",
-                        "npm package root manifest has no package name",
-                    )
-                )
-            if data.get("name"):
-                manifests[path] = (data, content)
-
-        groups: dict[tuple[str, str], list[tuple[str, dict, bytes]]] = {}
-        for path, (data, content) in manifests.items():
-            name = str(data["name"])
-            version = str(data.get("version", "unknown"))
-            if version == "unknown":
-                errors.append(
-                    (f"npm:{name}", version, "Unresolved", "npm package root has no version")
-                )
-            groups.setdefault((name, version), []).append((path, data, content))
+            item = PurePosixPath(path)
+            if is_license_material_name(item.name):
+                license_files_by_root.setdefault(item.parent.as_posix(), []).append((path, file))
+        payload = config["payload"]
+        groups, manifest_errors = _read_npm_manifests(
+            distribution, files, payload, config["npm-version"], read_distribution_file
+        )
+        errors.extend(manifest_errors)
+        if groups is None:
+            continue
 
         for (name, version), entries in sorted(groups.items()):
             expressions = {npm_license_expression(data) for _, data, _ in entries}
@@ -239,50 +336,18 @@ def audit_npm_payload(
                         detail = f"{expression} has no choice in deny.toml"
 
             # package.json files in dist subdirectories inherit the package-root files.
-            roots = set()
-            leaf = name.rsplit("/", maxsplit=1)[-1]
-            for path, _, _ in entries:
-                parent = PurePosixPath(path).parent
-                if path == npm_manifest_path:
-                    roots.add(payload)
-                    break
-                while parent.as_posix().startswith(f"{payload}/node_modules/"):
-                    root_manifest = f"{parent.as_posix()}/package.json"
-                    if parent.name == leaf and root_manifest in files:
-                        try:
-                            root_data = json.loads(
-                                distribution.locate_file(files[root_manifest]).read_text()
-                            )
-                        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                            root_data = {}
-                        if (
-                            root_data.get("name") == name
-                            and str(root_data.get("version", "unknown")) == version
-                        ):
-                            roots.add(parent.as_posix())
-                            break
-                    parent = parent.parent
-
-            component_license_files = []
-            for path, file in files.items():
-                item = PurePosixPath(path)
-                if item.parent.as_posix() not in roots or not is_license_material_name(item.name):
-                    continue
-                try:
-                    content = distribution.locate_file(file).read_bytes()
-                except OSError:
-                    content = b""
-                if content.strip():
-                    component_license_files.append(
-                        {
-                            "path": path,
-                            "size_bytes": len(content),
-                            "sha256": hashlib.sha256(content).hexdigest(),
-                            "bundle_path": archive_path(
-                                distribution.metadata["Name"], distribution.version, path
-                            ),
-                        }
-                    )
+            roots = _npm_package_roots(
+                distribution,
+                entries,
+                name,
+                version,
+                payload,
+                files,
+                read_distribution_file,
+            )
+            component_license_files = _npm_license_files(
+                distribution, roots, license_files_by_root, read_distribution_file, archive_path
+            )
 
             missing_material = not component_license_files
             needs_license_text = (

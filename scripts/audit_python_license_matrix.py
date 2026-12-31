@@ -39,9 +39,22 @@ def supports(version: tuple[int, int, int], requirement: str) -> bool:
 
 
 def python_versions(requirement: str) -> list[str]:
-    if not any(part.startswith("<") for part in requirement.split(",")):
+    upper_bounds = []
+    for part in requirement.split(","):
+        match = VERSION.fullmatch(part)
+        if match is None:
+            raise ValueError(f"unsupported requires-python specifier: {part!r}")
+        operator, major, minor, _ = match.groups()
+        if operator in {"<", "<="}:
+            upper_bounds.append((int(major), int(minor)))
+    if not upper_bounds:
         raise ValueError("license matrix requires a finite upper Python version bound")
-    versions = [f"3.{minor}" for minor in range(0, 100) if supports((3, minor, 0), requirement)]
+    upper_major, upper_minor = min(upper_bounds)
+    if upper_major != 3:
+        raise ValueError(f"license matrix only supports CPython 3.x bounds: {requirement!r}")
+    versions = [
+        f"3.{minor}" for minor in range(upper_minor + 1) if supports((3, minor, 0), requirement)
+    ]
     if not versions:
         raise ValueError(f"no CPython 3.x versions satisfy {requirement!r}")
     return versions
@@ -73,7 +86,28 @@ def selected_frameworks() -> tuple[str, ...]:
     return selected
 
 
-def matrix_rows(frameworks: tuple[str, ...] | None = None) -> list[dict[str, str]]:
+def profile_metadata(
+    framework: str, profile: str, optional_dependencies: dict[str, list[str]]
+) -> dict[str, object]:
+    """Define each profile's extras, source requirement, and audit scope once."""
+    if profile == "base":
+        extras: list[str] = []
+    elif profile == "test":
+        extras = sorted(optional_dependencies)
+    elif profile == "deployment":
+        extras = sorted(extra for extra in optional_dependencies if extra != "test")
+    elif profile in optional_dependencies:
+        extras = [profile]
+    else:
+        raise ValueError(f"unknown {framework} license profile: {profile}")
+    return {
+        "extras": extras,
+        "source_required": profile in {"deployment", "test"},
+        "scope": "development" if profile == "test" else "product",
+    }
+
+
+def matrix_rows(frameworks: tuple[str, ...] | None = None) -> list[dict[str, object]]:
     """Return every supported framework, CPython, and dependency-profile combination."""
     rows = []
     for framework in frameworks or selected_frameworks():
@@ -84,11 +118,23 @@ def matrix_rows(frameworks: tuple[str, ...] | None = None) -> list[dict[str, str
         runtime_profiles = ["base", *sorted(set(optional_dependencies) - {"test"})]
         for profile in [*runtime_profiles, "deployment"]:
             rows.extend(
-                {"framework": framework, "python": version, "profile": profile}
+                {
+                    "framework": framework,
+                    "python": version,
+                    "profile": profile,
+                    **profile_metadata(framework, profile, optional_dependencies),
+                }
                 for version in profile_python_versions(framework, profile, versions)
             )
         if "test" in optional_dependencies and "3.11" in versions:
-            rows.append({"framework": framework, "python": "3.11", "profile": "test"})
+            rows.append(
+                {
+                    "framework": framework,
+                    "python": "3.11",
+                    "profile": "test",
+                    **profile_metadata(framework, "test", optional_dependencies),
+                }
+            )
     return rows
 
 

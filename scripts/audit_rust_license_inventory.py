@@ -69,7 +69,7 @@ def package_label(package: dict[str, Any]) -> str:
     if not all(isinstance(value, str) and value for value in (name, version)):
         raise ValueError("cargo-about returned an incomplete crate identity")
     origin = f"`{source}`" if source else "workspace"
-    label = f"**{name} {version}** — {origin}"
+    label = f"**{name} {version}** - {origin}"
     registry_url = f"https://crates.io/crates/{name}/{version}"
     if isinstance(source, str) and source.startswith("registry+"):
         label += f"; [crates.io release]({registry_url})"

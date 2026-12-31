@@ -59,3 +59,4 @@ def test_rust_license_report_deduplicates_text_and_keeps_attributions(
     assert "Copyright 2025 Example Two" in markdown
     assert "first-crate 1.0.0" in markdown
     assert "second-crate 2.0.0" in markdown
+    assert " — " not in markdown

@@ -5,6 +5,11 @@
 set -euo pipefail
 
 [[ $SUITE =~ ^(cpu|npu|license)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu, npu, or license)." >&2; exit 1; }
+license_source_required=${PYTHON_LICENSE_SOURCE_REQUIRED:-false}
+[[ $license_source_required =~ ^(true|false)$ ]] || {
+  echo "::error::PYTHON_LICENSE_SOURCE_REQUIRED must be true or false." >&2
+  exit 1
+}
 read -ra frameworks <<< "$FRAMEWORKS"
 (( ${#frameworks[@]} > 0 )) || { echo "::error::Expected at least one framework." >&2; exit 1; }
 if (( ${#frameworks[@]} > 1 )) && [[ $SUITE != npu ]]; then
@@ -36,25 +41,21 @@ run_framework() {
     [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${fw}-*.whl." >&2; exit 1; }
     local framework_config framework_version framework_extras plugin_spec
     # Resolve the pinned framework version and requested extras from its package metadata.
-    framework_config=$("$venv/bin/python" - "$fw" "$SUITE" "$LICENSE_PROFILE" <<'PY'
+    framework_config=$("$venv/bin/python" - "$fw" "$SUITE" "$LICENSE_PROFILE" \
+      "${PYTHON_LICENSE_EXTRAS:-}" <<'PY'
 import pathlib, sys, tomllib
-framework, suite, license_profile = sys.argv[1:]
+framework, suite, license_profile, license_extras = sys.argv[1:]
 manifest = pathlib.Path(f"integrations/furiosa-opt-{framework}/pyproject.toml")
 data = tomllib.loads(manifest.read_text())
 version = data["tool"]["furiosa-opt"]["framework"]["version"]
 optional = data["project"].get("optional-dependencies", {})
-if suite != "license":
+if suite == "license":
+    extras = license_extras.split(",") if license_extras else []
+elif suite != "license":
     extras = ["test", "diffusion"]
-elif license_profile == "base":
-    extras = []
-elif license_profile == "test":
-    extras = sorted(optional)
-elif license_profile == "deployment":
-    extras = sorted(extra for extra in optional if extra != "test")
-elif license_profile in optional:
-    extras = [license_profile]
 else:
-    raise SystemExit(f"unknown {framework} license profile: {license_profile}")
+    if license_profile:
+        raise SystemExit("license profile is only valid in license suite")
 print(version)
 print(",".join(extras) or "-")
 PY
@@ -63,8 +64,8 @@ PY
     framework_version=${framework_config[0]}
     framework_extras=${framework_config[1]}
     [[ $framework_extras != - ]] || framework_extras=""
-    if [[ $SUITE != license || $LICENSE_PROFILE == test || $LICENSE_PROFILE == deployment ]]; then
-      # CPU/NPU suites and test/deployment license profiles include the framework runtime closure.
+    if [[ $SUITE != license || $license_source_required == true ]]; then
+      # Source-backed profiles install the exact pinned framework dependency closure.
       if [[ $fw == vllm ]]; then
         # Build in the target environment so vLLM's dynamic requirements
         # use CPU PyTorch and VLLM_TARGET_DEVICE=empty.
@@ -176,8 +177,7 @@ if [[ $SUITE == license ]]; then
   # Test/deployment audits use development scope; deployable profiles use product scope.
   fw=${frameworks[0]}
   venv="${PYTHON_SUITE_VENV:-$PWD/.venv-$fw}"
-  audit_scope=product
-  [[ $LICENSE_PROFILE != test ]] || audit_scope=development
+  audit_scope=${PYTHON_LICENSE_SCOPE:?license matrix scope must be supplied}
   audit_dir="$RUNNER_TEMP/python-license-audit/$fw-py$PYTHON_VERSION-$LICENSE_PROFILE"
   mkdir -p "$audit_dir"
   audit_args=(
@@ -192,7 +192,7 @@ if [[ $SUITE == license ]]; then
   "$GITHUB_WORKSPACE/.venv/bin/python" "$GITHUB_WORKSPACE/scripts/audit_python_environment.py" \
     "${audit_args[@]}" || audit_status=$?
   profile_status=0
-  if [[ $LICENSE_PROFILE == deployment || $LICENSE_PROFILE == test ]]; then
+  if [[ $license_source_required == true ]]; then
     "$venv/bin/python" scripts/audit_python_artifacts.py \
       --environment "$fw" || profile_status=$?
   else

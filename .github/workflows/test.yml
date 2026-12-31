@@ -261,6 +261,7 @@ jobs:
         env:
           AUDIT_DIR: ${{ runner.temp }}/python-license-audit/python-wheel-build-cpython-3.11-linux-x86_64
           EXPECTED_PROFILE: python-wheel-build-cpython-3.11-linux-x86_64
+          PYTHON_LICENSE_METADATA_CACHE: ${{ runner.temp }}/python-license-pypi-cache.sqlite
         run: |
           mkdir -p "$AUDIT_DIR"
           uv run --locked --only-group build python scripts/audit_python_environment.py \
@@ -283,6 +284,7 @@ jobs:
         env:
           RUN_VLLM: ${{ inputs.run-vllm }}
           RUN_SGLANG: ${{ inputs.run-sglang }}
+          PYTHON_LICENSE_METADATA_CACHE: ${{ runner.temp }}/python-license-pypi-cache.sqlite
         run: python scripts/run_python_license_matrix.py
 
       - name: Retain Python dependency reports and notices

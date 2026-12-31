@@ -23,6 +23,7 @@ from audit_embedded_npm import audit_npm_payload
 from audit_python_bundle_components import audit_bundled_components
 from audit_python_license_metadata import (
     ROOT,
+    PythonLicenseClarification,
     distribution_obligation_status,
     expression_is_allowed,
     license_metadata_context,
@@ -30,6 +31,7 @@ from audit_python_license_metadata import (
     normalized,
     project_manifests,
     pypi_info,
+    read_distribution_file,
     spdx_licensing,
     verified_additional_license_evidence,
     verified_license_evidence,
@@ -71,7 +73,7 @@ def distributions(environment: Path | None) -> list[importlib.metadata.Distribut
 def audit_distribution(
     distribution: importlib.metadata.Distribution,
     allowed: set[str],
-    clarifications: dict[tuple[str, str], dict[str, str]],
+    clarifications: dict[tuple[str, str], PythonLicenseClarification],
     licensing,
 ) -> tuple[str, str, str, str]:
     """Return one exact installed package's audit result."""
@@ -165,7 +167,7 @@ def audit_distribution(
 def audit_distributions(
     distributions_to_audit: Iterable[importlib.metadata.Distribution],
     allowed: set[str],
-    clarifications: dict[tuple[str, str], dict[str, str]],
+    clarifications: dict[tuple[str, str], PythonLicenseClarification],
     *,
     max_workers: int = 12,
 ) -> list[tuple[str, str, str, str]]:
@@ -207,7 +209,10 @@ def license_material(
                 continue
             for path in matching:
                 try:
-                    content = distribution.locate_file(path).read_bytes()
+                    content = read_distribution_file(distribution, path)
+                except ValueError as error:
+                    missing.append(f"{license_file} at {path.as_posix()} ({error})")
+                    continue
                 except OSError:
                     missing.append(f"{license_file} at {path.as_posix()} (unreadable)")
                     continue
@@ -223,7 +228,10 @@ def license_material(
         if path.as_posix() in known_paths:
             continue
         try:
-            content = distribution.locate_file(path).read_bytes()
+            content = read_distribution_file(distribution, path)
+        except ValueError as error:
+            missing.append(f"{path.as_posix()} ({error})")
+            continue
         except OSError:
             missing.append(f"{path.as_posix()} (unreadable)")
             continue
@@ -312,7 +320,7 @@ def write_license_artifacts(
             ),
         },
         "packages": [],
-        "embedded_components": embedded_components,
+        "embedded_components": [],
         "embedded_tool_scope": (
             EMBEDDED_TOOL_SCOPE
             if any(component.get("kind") == "npm" for component in embedded_components)
@@ -330,9 +338,10 @@ def write_license_artifacts(
                 notices.writestr(path, content)
                 written_material[path] = content
 
+        report_packages = []
         for package in package_rows:
             files = []
-            for path, content in package.pop("_license_material"):
+            for path, content in package.get("_license_material", []):
                 bundle_path = archive_path(package["name"], package["version"], path)
                 retain(bundle_path, content)
                 files.append(
@@ -343,12 +352,16 @@ def write_license_artifacts(
                         "sha256": hashlib.sha256(content).hexdigest(),
                     }
                 )
-            package["license_files"] = files
+            report_packages.append(
+                {key: value for key, value in package.items() if key != "_license_material"}
+                | {"license_files": files}
+            )
             notice_manifest["packages"].append(
                 {
                     "name": package["name"],
                     "version": package["version"],
                     "license_expression": package["license_expression"],
+                    "license_status": package["license_status"],
                     "distribution_obligation_status": package["distribution_obligation_status"],
                     "license_files": files,
                     "source_reviewed_license_evidence": package.get(
@@ -359,16 +372,24 @@ def write_license_artifacts(
                     "source_provenance_note": package.get("source_provenance_note"),
                 }
             )
+        report_components = []
+        manifest_components = []
         for component in embedded_components:
-            for bundle_path, content in component.pop("_license_material", []):
+            for bundle_path, content in component.get("_license_material", []):
                 retain(bundle_path, content)
+            public_component = {
+                key: value for key, value in component.items() if key != "_license_material"
+            }
+            report_components.append(public_component)
+            manifest_components.append(public_component)
+        notice_manifest["embedded_components"] = manifest_components
         notices.writestr(
             "manifest.json",
             json.dumps(notice_manifest, indent=2, sort_keys=True) + "\n",
         )
 
     with zipfile.ZipFile(notices_path) as notices:
-        for component in embedded_components:
+        for component in report_components:
             for item in component["license_files"]:
                 try:
                     content = notices.read(item["bundle_path"])
@@ -398,8 +419,8 @@ def write_license_artifacts(
             ),
         },
         "platform": {"system": platform.system(), "machine": platform.machine()},
-        "packages": package_rows,
-        "embedded_components": embedded_components,
+        "packages": report_packages,
+        "embedded_components": report_components,
         "embedded_tool_scope": (
             EMBEDDED_TOOL_SCOPE
             if any(component.get("kind") == "npm" for component in embedded_components)
@@ -412,6 +433,94 @@ def write_license_artifacts(
         },
     }
     json_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+
+
+def load_audit_policy() -> tuple[
+    set[str],
+    dict[tuple[str, str], PythonLicenseClarification],
+    set[str],
+    dict[str, str],
+]:
+    """Load SPDX policy and the in-tree project identities once for an audit run."""
+    policy = tomllib.loads((ROOT / "deny.toml").read_text())
+    allowed = set(policy["licenses"]["allow"])
+    clarifications = load_clarifications()
+    internal_projects = set()
+    internal_project_licenses = {}
+    for path in project_manifests():
+        project = tomllib.loads(path.read_text()).get("project", {})
+        if project.get("name"):
+            name = normalized(project["name"])
+            internal_projects.add(name)
+            if isinstance(project.get("license"), str):
+                internal_project_licenses[name] = project["license"]
+    return allowed, clarifications, internal_projects, internal_project_licenses
+
+
+def collect_installed_distributions(
+    environment: Path | None,
+) -> tuple[list[importlib.metadata.Distribution], list[tuple[str, str]]]:
+    """Materialize distributions and note duplicate normalized package names."""
+    packages: dict[str, importlib.metadata.Distribution] = {}
+    installed = []
+    duplicates = []
+    for distribution in distributions(environment):
+        name = distribution.metadata.get("Name")
+        if not name:
+            continue
+        installed.append(distribution)
+        key = normalized(name)
+        if key in packages:
+            duplicates.append((name, distribution.version))
+        packages[key] = distribution
+    return installed, duplicates
+
+
+def audit_embedded_components(
+    installed: list[importlib.metadata.Distribution],
+    allowed: set[str],
+    clarifications: dict[tuple[str, str], PythonLicenseClarification],
+    scope: str,
+    licensing,
+) -> tuple[list[dict], list[tuple[str, str, str, str]]]:
+    """Audit npm payloads and native libraries bundled inside installed wheels."""
+    components, npm_errors = audit_npm_payload(
+        installed,
+        allowed,
+        licensing,
+        scope,
+        archive_path,
+        requires_license_material,
+        is_license_material_name,
+    )
+    bundled_components, bundled_errors = audit_bundled_components(
+        installed, allowed, licensing, archive_path, clarifications
+    )
+    components.extend(bundled_components)
+    for component in components:
+        component["distribution_obligation_status"] = distribution_obligation_status(
+            component.get("license_expression"), licensing
+        )
+    return components, [*npm_errors, *bundled_errors]
+
+
+def audit_internal_distributions(
+    installed: list[importlib.metadata.Distribution],
+    internal_projects: set[str],
+    internal_project_licenses: dict[str, str],
+) -> list[tuple[str, str, str, str]]:
+    """Compare installed in-tree wheels with their declared project SPDX expressions."""
+    rows = []
+    for package in installed:
+        name = normalized(package.metadata["Name"])
+        if name not in internal_projects:
+            continue
+        expected = internal_project_licenses.get(name)
+        actual = package.metadata.get("License-Expression") or package.metadata.get("License")
+        status = "SPDX match" if expected and actual == expected else "Unresolved"
+        detail = expected if status == "SPDX match" else f"expected {expected!r}, found {actual!r}"
+        rows.append((package.metadata.get("Name") or name, package.version, status, detail))
+    return rows
 
 
 def main() -> int:
@@ -435,30 +544,8 @@ def main() -> int:
     if (arguments.json_output is None) != (arguments.notices_output is None):
         parser.error("--json-output and --notices-output must be provided together")
 
-    policy = tomllib.loads((ROOT / "deny.toml").read_text())
-    allowed = set(policy["licenses"]["allow"])
-    clarifications = load_clarifications()
-    internal_projects = set()
-    internal_project_licenses = {}
-    for path in project_manifests():
-        project = tomllib.loads(path.read_text()).get("project", {})
-        if project.get("name"):
-            name = normalized(project["name"])
-            internal_projects.add(name)
-            if isinstance(project.get("license"), str):
-                internal_project_licenses[name] = project["license"]
-    packages: dict[str, importlib.metadata.Distribution] = {}
-    installed_distributions = []
-    duplicates: list[tuple[str, str]] = []
-    for distribution in distributions(arguments.environment):
-        name = distribution.metadata.get("Name")
-        if not name:
-            continue
-        installed_distributions.append(distribution)
-        key = normalized(name)
-        if key in packages:
-            duplicates.append((name, distribution.version))
-        packages[key] = distribution
+    allowed, clarifications, internal_projects, internal_project_licenses = load_audit_policy()
+    installed_distributions, duplicates = collect_installed_distributions(arguments.environment)
 
     rows = audit_distributions(
         (
@@ -470,34 +557,15 @@ def main() -> int:
         clarifications,
     )
     licensing = spdx_licensing(allowed)
-    embedded_components, npm_errors = audit_npm_payload(
-        installed_distributions,
-        allowed,
-        licensing,
-        arguments.scope,
-        archive_path,
-        requires_license_material,
-        is_license_material_name,
+    embedded_components, embedded_errors = audit_embedded_components(
+        installed_distributions, allowed, clarifications, arguments.scope, licensing
     )
-    bundled_components, bundled_errors = audit_bundled_components(
-        installed_distributions, allowed, licensing, archive_path, clarifications
-    )
-    embedded_components.extend(bundled_components)
-    for component in embedded_components:
-        component["distribution_obligation_status"] = distribution_obligation_status(
-            component.get("license_expression"), licensing
+    rows.extend(embedded_errors)
+    rows.extend(
+        audit_internal_distributions(
+            installed_distributions, internal_projects, internal_project_licenses
         )
-    rows.extend(npm_errors)
-    rows.extend(bundled_errors)
-    for package in installed_distributions:
-        name = normalized(package.metadata["Name"])
-        if name not in internal_projects:
-            continue
-        expected = internal_project_licenses.get(name)
-        actual = package.metadata.get("License-Expression") or package.metadata.get("License")
-        status = "SPDX match" if expected and actual == expected else "Unresolved"
-        detail = expected if status == "SPDX match" else f"expected {expected!r}, found {actual!r}"
-        rows.append((package.metadata.get("Name") or name, package.version, status, detail))
+    )
     rows.extend(
         (name, version, "Unresolved", "multiple installed distributions share this package name")
         for name, version in duplicates
@@ -747,7 +815,7 @@ def main() -> int:
             "the product allowlist remain visible in this internal-only report."
         ),
         "",
-        f"Scanned {len(packages) + len(duplicates)} distributions and "
+        f"Scanned {len(installed_distributions)} distributions and "
         f"{len(embedded_components)} embedded components; "
         f"{sum(status in {'Unresolved', 'SPDX mismatch'} for _, _, status, _ in rows)} "
         "unresolved or disallowed. "

@@ -9,14 +9,17 @@ import json
 import os
 import platform
 import re
+import sqlite3
 import tarfile
+import threading
 import tomllib
 import urllib.error
 import urllib.request
 import zipfile
 from collections import defaultdict
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import NotRequired, Required, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from packaging.requirements import Requirement
@@ -24,6 +27,42 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+AdditionalLicenseEvidence = TypedDict(
+    "AdditionalLicenseEvidence",
+    {
+        "name": Required[str],
+        "expression": Required[str],
+        "applies-to": Required[str],
+        "evidence-url": Required[str],
+        "evidence-sha256": Required[str],
+        "artifact-url": NotRequired[str],
+        "artifact-sha256": NotRequired[str],
+        "evidence-file": NotRequired[str],
+    },
+    total=False,
+)
+PythonLicenseClarification = TypedDict(
+    "PythonLicenseClarification",
+    {
+        "name": Required[str],
+        "version": Required[str],
+        "expression": Required[str],
+        "evidence-url": Required[str],
+        "evidence-sha256": Required[str],
+        "scope": NotRequired[str],
+        "evidence-file": NotRequired[str],
+        "artifact-url": NotRequired[str],
+        "artifact-sha256": NotRequired[str],
+        "release-wheel-filename": NotRequired[str],
+        "release-wheel-sha256": NotRequired[str],
+        "release-license-classifier": NotRequired[str],
+        "source-provenance-note": NotRequired[str],
+        "additional_license_evidence": NotRequired[list[AdditionalLicenseEvidence]],
+    },
+    total=False,
+)
 
 
 def project_manifests() -> list[Path]:
@@ -41,6 +80,25 @@ def project_manifests() -> list[Path]:
 
 def normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def read_distribution_file(distribution, path) -> bytes:
+    """Read a distribution-relative file only when its resolved path stays in the wheel root."""
+    raw_path = path.as_posix() if hasattr(path, "as_posix") else str(path)
+    relative = PurePosixPath(raw_path)
+    if (
+        "\\" in raw_path
+        or relative.is_absolute()
+        or not relative.parts
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        raise ValueError(f"unsafe distribution file path: {relative}")
+
+    root = Path(distribution.locate_file("")).resolve()
+    resolved = Path(distribution.locate_file(path)).resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"distribution file escapes its root: {relative}")
+    return resolved.read_bytes()
 
 
 def external_requirements() -> tuple[dict[tuple[str, str], set[str]], set[str]]:
@@ -79,6 +137,61 @@ def external_requirements() -> tuple[dict[tuple[str, str], set[str]], set[str]]:
     return requirements, internal_projects
 
 
+_pypi_memory_cache: dict[str, str] = {}
+_pypi_memory_lock = threading.Lock()
+
+
+def _download_pypi_json(endpoint: str) -> str:
+    request = urllib.request.Request(
+        endpoint, headers={"User-Agent": "furiosa-opt-license-audit/1"}
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.dumps(json.load(response), separators=(",", ":"))
+
+
+def _pypi_json(endpoint: str) -> dict:
+    """Cache exact PyPI API endpoints in memory and, when configured, across profile processes."""
+    cache_value = os.getenv("PYTHON_LICENSE_METADATA_CACHE")
+    if not cache_value:
+        with _pypi_memory_lock:
+            encoded = _pypi_memory_cache.get(endpoint)
+            if encoded is None:
+                encoded = _download_pypi_json(endpoint)
+                _pypi_memory_cache[endpoint] = encoded
+        return json.loads(encoded)
+
+    cache_path = Path(cache_value)
+    lock_path = cache_path.with_name(
+        f"{cache_path.name}.{hashlib.sha256(endpoint.encode()).hexdigest()}.lock"
+    )
+    try:
+        import fcntl
+
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with sqlite3.connect(cache_path, timeout=30) as database:
+                database.execute(
+                    "CREATE TABLE IF NOT EXISTS pypi_json "
+                    "(endpoint TEXT PRIMARY KEY, response TEXT NOT NULL)"
+                )
+                row = database.execute(
+                    "SELECT response FROM pypi_json WHERE endpoint = ?", (endpoint,)
+                ).fetchone()
+                if row is not None:
+                    return json.loads(row[0])
+            encoded = _download_pypi_json(endpoint)
+            with sqlite3.connect(cache_path, timeout=30) as database:
+                database.execute(
+                    "INSERT OR IGNORE INTO pypi_json(endpoint, response) VALUES (?, ?)",
+                    (endpoint, encoded),
+                )
+            return json.loads(encoded)
+    except (OSError, sqlite3.Error):
+        # Cache availability must not replace the authoritative PyPI request.
+        return json.loads(_download_pypi_json(endpoint))
+
+
 def pypi_info(name: str, declarations: set[str]) -> tuple[str, dict | None, str | None]:
     # Direct wheel URLs (vLLM CPU) are not downloaded. Read that release's PyPI
     # metadata as the declared project's licensing record.
@@ -102,13 +215,9 @@ def pypi_info(name: str, declarations: set[str]) -> tuple[str, dict | None, str 
         f"https://pypi.org/pypi/{name}/{pin}/json" if pin else f"https://pypi.org/pypi/{name}/json"
     )
     try:
-        request = urllib.request.Request(
-            endpoint, headers={"User-Agent": "furiosa-opt-license-audit/1"}
-        )
-        with urllib.request.urlopen(request, timeout=20) as response:
-            project = json.load(response)
-            info = project["info"]
-            info["_release_files"] = project.get("urls", [])
+        project = _pypi_json(endpoint)
+        info = project["info"]
+        info["_release_files"] = project.get("urls", [])
     except (
         urllib.error.HTTPError,
         urllib.error.URLError,
@@ -145,15 +254,11 @@ def pypi_info(name: str, declarations: set[str]) -> tuple[str, dict | None, str 
         if not candidates:
             return "unresolved", None, "no non-yanked release satisfies declared specifiers"
         selected = str(max(candidates))
-        request = urllib.request.Request(
-            f"https://pypi.org/pypi/{name}/{selected}/json",
-            headers={"User-Agent": "furiosa-opt-license-audit/1"},
-        )
+        selected_endpoint = f"https://pypi.org/pypi/{name}/{selected}/json"
         try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                project = json.load(response)
-                info = project["info"]
-                info["_release_files"] = project.get("urls", [])
+            project = _pypi_json(selected_endpoint)
+            info = project["info"]
+            info["_release_files"] = project.get("urls", [])
             version = selected
         except (
             urllib.error.HTTPError,
@@ -247,19 +352,70 @@ def distribution_obligation_status(expression: str | None, licensing) -> str:
     return obligation(parsed)
 
 
-def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
+def _safe_archive_member(value: str, context: str) -> PurePosixPath:
+    path = PurePosixPath(value)
+    if (
+        not value
+        or "\\" in value
+        or path.is_absolute()
+        or not path.parts
+        or any(part in {"", ".", ".."} for part in path.parts)
+        or path.as_posix() != value
+    ):
+        raise ValueError(f"unsafe {context} path: {value!r}")
+    return path
+
+
+def _require_string_fields(item: dict, fields: set[str], context: str) -> None:
+    for field in fields:
+        if not isinstance(item.get(field), str) or not item[field].strip():
+            raise ValueError(f"{context} requires a non-empty string field {field!r}")
+
+
+def load_clarifications() -> dict[tuple[str, str], PythonLicenseClarification]:
     config = tomllib.loads((ROOT / "python-license-clarifications.toml").read_text())
-    clarifications: dict[tuple[str, str], dict[str, str]] = {}
-    for item in config.get("clarification", []):
+    items = config.get("clarification", [])
+    if not isinstance(items, list):
+        raise ValueError("Python license clarifications must be an array of tables")
+    clarifications: dict[tuple[str, str], PythonLicenseClarification] = {}
+    required_fields = {"name", "version", "expression", "evidence-url", "evidence-sha256"}
+    optional_fields = {
+        "scope",
+        "evidence-file",
+        "artifact-url",
+        "artifact-sha256",
+        "release-wheel-filename",
+        "release-wheel-sha256",
+        "release-license-classifier",
+        "source-provenance-note",
+        "additional_license_evidence",
+    }
+    nested_required = {"name", "expression", "applies-to", "evidence-url", "evidence-sha256"}
+    nested_optional = {"artifact-url", "artifact-sha256", "evidence-file"}
+    for index, item in enumerate(items):
+        context = f"Python license clarification #{index + 1}"
+        if not isinstance(item, dict):
+            raise ValueError(f"{context} must be a table")
+        unknown = set(item) - required_fields - optional_fields
+        if unknown:
+            raise ValueError(f"{context} has unknown fields: {', '.join(sorted(unknown))}")
+        _require_string_fields(item, required_fields, context)
         key = normalized(item["name"]), item["version"]
         if key in clarifications:
             raise ValueError(f"duplicate Python license clarification for {key[0]}=={key[1]}")
+        for field in optional_fields - {"additional_license_evidence"}:
+            if field in item and (not isinstance(item[field], str) or not item[field].strip()):
+                raise ValueError(f"{context} field {field!r} must be a non-empty string")
+        if "source-provenance-note" in item and not item["source-provenance-note"].strip():
+            raise ValueError(f"{context} field 'source-provenance-note' must not be empty")
         if item.get("scope", "direct") not in {"direct", "environment"}:
             raise ValueError(f"invalid Python license clarification scope for {key[0]}=={key[1]}")
         if not re.fullmatch(r"[0-9a-f]{64}", item["evidence-sha256"]):
             raise ValueError(f"invalid license evidence SHA-256 for {key[0]}=={key[1]}")
         if "artifact-sha256" in item and not re.fullmatch(r"[0-9a-f]{64}", item["artifact-sha256"]):
             raise ValueError(f"invalid artifact SHA-256 for {key[0]}=={key[1]}")
+        if "artifact-sha256" in item and "artifact-url" not in item:
+            raise ValueError(f"artifact SHA-256 requires an artifact URL for {key[0]}=={key[1]}")
         if "artifact-url" in item and not re.fullmatch(
             r"[0-9a-f]{64}", item.get("artifact-sha256", "")
         ):
@@ -270,6 +426,10 @@ def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
             raise ValueError(f"source artifact must use HTTPS for {key[0]}=={key[1]}")
         if "evidence-file" in item and "artifact-url" not in item:
             raise ValueError(f"archive file path requires artifact URL for {key[0]}=={key[1]}")
+        if "artifact-url" in item and "evidence-file" not in item:
+            raise ValueError(f"artifact URL requires an archive file path for {key[0]}=={key[1]}")
+        if "evidence-file" in item:
+            _safe_archive_member(item["evidence-file"], "clarification evidence file")
         release_fields = {
             "release-wheel-filename",
             "release-wheel-sha256",
@@ -281,18 +441,32 @@ def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
             r"[0-9a-f]{64}", item["release-wheel-sha256"]
         ):
             raise ValueError(f"invalid release wheel SHA-256 for {key[0]}=={key[1]}")
-        for extra in item.get("additional_license_evidence", []):
-            required = {"name", "expression", "applies-to", "evidence-url", "evidence-sha256"}
-            if not required.issubset(extra):
+        extras = item.get("additional_license_evidence", [])
+        if not isinstance(extras, list):
+            raise ValueError(f"{context} additional_license_evidence must be an array of tables")
+        for extra_index, extra in enumerate(extras):
+            extra_context = f"{context} additional evidence #{extra_index + 1}"
+            if not isinstance(extra, dict):
+                raise ValueError(f"{extra_context} must be a table")
+            extra_unknown = set(extra) - nested_required - nested_optional
+            if extra_unknown:
                 raise ValueError(
-                    f"additional license evidence is incomplete for {key[0]}=={key[1]}"
+                    f"{extra_context} has unknown fields: {', '.join(sorted(extra_unknown))}"
                 )
+            _require_string_fields(extra, nested_required, extra_context)
+            for field in nested_optional:
+                if field in extra and (
+                    not isinstance(extra[field], str) or not extra[field].strip()
+                ):
+                    raise ValueError(f"{extra_context} field {field!r} must be a non-empty string")
             if not extra["evidence-url"].startswith("https://"):
                 raise ValueError(
                     f"additional license evidence must use HTTPS for {key[0]}=={key[1]}"
                 )
             if not re.fullmatch(r"[0-9a-f]{64}", extra["evidence-sha256"]):
                 raise ValueError(f"invalid additional license SHA-256 for {key[0]}=={key[1]}")
+            if "evidence-file" in extra:
+                _safe_archive_member(extra["evidence-file"], "additional evidence file")
             if "artifact-url" in extra:
                 if not extra["artifact-url"].startswith("https://"):
                     raise ValueError(
@@ -310,14 +484,20 @@ def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
                 raise ValueError(
                     f"additional archive file path requires artifact URL for {key[0]}=={key[1]}"
                 )
-        clarifications[key] = item
+            elif "artifact-sha256" in extra:
+                raise ValueError(
+                    f"additional artifact SHA-256 requires an artifact URL for {key[0]}=={key[1]}"
+                )
+        clarifications[key] = cast(PythonLicenseClarification, item)
     return clarifications
 
 
 _verified_license_evidence: dict[tuple[str, str, str, str], tuple[str, bytes]] = {}
 
 
-def verified_license_evidence(clarification: dict[str, str]) -> tuple[str, bytes]:
+def verified_license_evidence(
+    clarification: PythonLicenseClarification | AdditionalLicenseEvidence,
+) -> tuple[str, bytes]:
     """Fetch and verify exact upstream license text and its archive filename."""
     source_url = clarification.get("artifact-url", clarification["evidence-url"])
     cache_key = (
@@ -342,9 +522,7 @@ def verified_license_evidence(clarification: dict[str, str]) -> tuple[str, bytes
         evidence_file = clarification.get("evidence-file")
         if not evidence_file:
             raise ValueError("archive license evidence requires evidence-file")
-        evidence_path = Path(evidence_file)
-        if evidence_path.is_absolute() or ".." in evidence_path.parts:
-            raise ValueError("unsafe archive license evidence path")
+        evidence_path = _safe_archive_member(evidence_file, "archive license evidence")
         if zipfile.is_zipfile(io.BytesIO(artifact)):
             with zipfile.ZipFile(io.BytesIO(artifact)) as source:
                 try:
@@ -377,12 +555,16 @@ def verified_license_evidence(clarification: dict[str, str]) -> tuple[str, bytes
     return result
 
 
-def verify_license_evidence(clarification: dict[str, str]) -> None:
+def verify_license_evidence(
+    clarification: PythonLicenseClarification | AdditionalLicenseEvidence,
+) -> None:
     """Verify license evidence without retaining its text."""
     verified_license_evidence(clarification)
 
 
-def verify_release_wheel_claim(clarification: dict[str, object], info: dict | None) -> None:
+def verify_release_wheel_claim(
+    clarification: PythonLicenseClarification, info: dict | None
+) -> None:
     """Verify an exact PyPI wheel hash and its declared license classifier."""
     filename = clarification.get("release-wheel-filename")
     if not filename:
@@ -403,12 +585,12 @@ def verify_release_wheel_claim(clarification: dict[str, object], info: dict | No
 
 
 def verified_additional_license_evidence(
-    clarification: dict[str, object], allowed: set[str]
-) -> list[tuple[dict, str, bytes]]:
+    clarification: PythonLicenseClarification, allowed: set[str]
+) -> list[tuple[AdditionalLicenseEvidence, str, bytes]]:
     """Verify exact extra component licenses and return their notice text."""
     from license_expression import get_spdx_licensing
 
-    evidence = []
+    evidence: list[tuple[AdditionalLicenseEvidence, str, bytes]] = []
     for item in clarification.get("additional_license_evidence", []):
         try:
             parsed = get_spdx_licensing().parse(item["expression"], validate=True)
