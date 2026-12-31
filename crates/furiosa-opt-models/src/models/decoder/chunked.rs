@@ -1,11 +1,10 @@
 //! Decoders whose launches each attend one prompt chunk, or rows that each attend alone over their
 //! history: Mistral-NeMo, on two chips.
 
-use super::{Call, Check, Entry, Program};
+use super::metadata::{Metadata, Packed, Plan, Request};
+use super::{Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::decoder::metadata::{Metadata, Packed, Plan, Request};
-use crate::models::decoder::{Kind, Limits, cache};
 use crate::models::{parameters, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
@@ -213,16 +212,20 @@ impl Entry {
 fn forward<K>(
     parameters: &dyn Any,
     device: &mut Device,
-    mut call: Call<'_>,
+    ids: &HbmBuffer,
+    metadata: &Metadata,
+    caches: &mut [&mut Cache],
 ) -> Result<Tensor, Error>
 where
     K: DeviceSend + 'static,
     for<'i, 'c> K: Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
 {
     let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
-    let [cache] = call.caches();
+    let [cache] = caches else {
+        unreachable!("a packed call holds the caches its limits list")
+    };
     let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
-    call.run::<i32, m![1]>(device, |device, tokens, _, mut views| {
+    metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
         // A launch's operands, in the order `Work::stage` lists them.
         let mut next = || Metadata::next_view(&mut views).map_err(io::Error::other);
         let input = Input {

@@ -1,11 +1,10 @@
 //! Decoders that run each part of a call as one launch over one view of every layer's cache blocks.
 
-use super::{Call, Check, Entry, Program};
+use super::adapters::{Adapter, SLOTS};
+use super::metadata::Metadata;
+use super::{AdapterLimits, Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::decoder::adapters::{Adapter, SLOTS};
-use crate::models::decoder::metadata::Metadata;
-use crate::models::decoder::{AdapterLimits, Kind, Limits, cache};
 use crate::models::{Constants, parameters, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::Module;
@@ -113,13 +112,20 @@ impl Entry {
                 adapter: None,
                 pack: |packed, batch_invariant| Ok(vec![packed.finish::<C>(batch_invariant)?]),
                 ops: const { &parameters::Ops::tree::<D, Masks<decoder::Windows<C>>>() },
-                forward: |parameters, device, call| {
+                forward: |parameters, device, ids, metadata, caches| {
                     let (decoder, masks) = typed::<Placed<D, C>>(parameters);
-                    run::<O, C>(masks, device, call, |device, input, blocks, _, _| {
-                        start::<D, O, _, C, N>(decoder, device, input, blocks, |_| {
-                            Default::default()
-                        })
-                    })
+                    run::<O, C>(
+                        masks,
+                        device,
+                        ids,
+                        metadata,
+                        caches,
+                        |device, input, blocks, _, _| {
+                            start::<D, O, _, C, N>(decoder, device, input, blocks, |_| {
+                                Default::default()
+                            })
+                        },
+                    )
                 },
             },
         }
@@ -161,12 +167,14 @@ impl Entry {
                     }
                     Ok(vec![packed.finish::<C>(batch_invariant)?])
                 },
-                forward: |parameters, device, call| {
+                forward: |parameters, device, ids, metadata, caches| {
                     let (decoder, masks) = typed::<Placed<D, C>>(parameters);
                     run::<O, C>(
                         masks,
                         device,
-                        call,
+                        ids,
+                        metadata,
+                        caches,
                         |device, input, blocks, adapters, mut views| {
                             let Some(held) =
                                 Adapter::held::<decoder::Adapter<C, N, Dram>>(adapters)?
@@ -206,12 +214,14 @@ impl Entry {
     }
 }
 
-/// Runs each launch of `call` by `launch`, over its input, the cache's blocks, its adapters and the
-/// views of its arrays past the input's, and returns the kept rows once the device accepted them all.
+/// Runs each launch of the call of `metadata` by `launch`, over its input, the cache's blocks, its
+/// adapters and the views of its arrays past the input's, and returns the kept rows.
 fn run<O: Kept, const C: Config>(
     masks: &Masks<decoder::Windows<C>>,
     device: &mut Device,
-    mut call: Call<'_>,
+    ids: &HbmBuffer,
+    metadata: &Metadata,
+    caches: &mut [&mut Cache],
     mut launch: impl FnMut(
         &mut Device,
         &mut decoder::Input<'_, C>,
@@ -220,9 +230,11 @@ fn run<O: Kept, const C: Config>(
         &mut dyn Iterator<Item = HbmBuffer>,
     ) -> Result<O, Error>,
 ) -> Result<Tensor, Error> {
-    let [cache] = call.caches();
+    let [cache] = caches else {
+        unreachable!("a packed call holds the caches its limits list")
+    };
     let blocks = cache.blocks_mut(Blocks::<KvHeads, Head>::from_buffers)?;
-    call.run::<O::Element, O::Row>(device, |device, tokens, adapters, mut views| {
+    metadata.run::<O::Element, O::Row>(device, ids, |device, tokens, adapters, mut views| {
         let count = alias(&Metadata::next_view(&mut views)?, ..)?;
         let operands = operands::<C>(&mut views, masks)?;
         let mut input: decoder::Input<'_, C> =
@@ -290,11 +302,7 @@ fn operands<const C: Config>(
 /// What a launch over dimensions `C` holds: the context its rows are compiled for, one paged cache
 /// of `LAYERS` layers' blocks, `ADAPTERS` adapters, and the launch's rows. A batch-invariant launch
 /// attends every row as a work item, so it holds the rows its items hold over the whole context.
-pub(in crate::models::decoder) fn limits<
-    const C: Config,
-    const LAYERS: usize,
-    const ADAPTERS: usize,
->(
+pub(super) fn limits<const C: Config, const LAYERS: usize, const ADAPTERS: usize>(
     batch_invariant: bool,
 ) -> Limits {
     Limits {

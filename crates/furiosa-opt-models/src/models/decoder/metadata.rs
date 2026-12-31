@@ -71,7 +71,7 @@ pub(crate) struct Plan {
 
 impl Layout {
     /// The rows the call keeps, each a `Row` of `T`, out of what each launch wrote.
-    pub(super) fn gather<T: Scalar, Row: M>(
+    fn gather<T: Scalar, Row: M>(
         &self,
         device: &mut Device,
         written: Vec<HbmBuffer>,
@@ -118,15 +118,37 @@ impl Layout {
 }
 
 impl Metadata {
-    /// The token IDs of each launch's rows, which `input` holds on `device` in the order of the
-    /// call's sequences; rows past a launch's hold token 0.
-    pub(super) fn tokens(
+    /// Runs the launches in turn on the call's token IDs and returns the kept rows, each a `Row` of `T`.
+    /// `submit` launches one over its token IDs, its adapters and the views of its other arrays, and
+    /// returns its output.
+    pub(super) fn run<T: Scalar, Row: M>(
         &self,
         device: &mut Device,
-        input: &Input,
-    ) -> Result<Vec<HbmBuffer>, Error> {
+        ids: &HbmBuffer,
+        mut submit: impl FnMut(
+            &mut Device,
+            &HbmBuffer,
+            &[Adapter],
+            &mut dyn Iterator<Item = HbmBuffer>,
+        ) -> Result<HbmBuffer, Error>,
+    ) -> Result<Tensor, Error> {
+        let layout = self.layout();
+        let tokens = self.tokens(device, ids)?;
+        let mut views = self.views()?.into_iter();
+        let written = (layout.launches.iter().zip(&tokens))
+            .map(|(launch, tokens)| {
+                Self::next_view(&mut views)?;
+                let mut own = views.by_ref().take(launch.arrays.len() - 1);
+                submit(&mut *device, tokens, &launch.adapters, &mut own)
+            })
+            .collect::<Result<_, Error>>()?;
+        layout.gather::<T, Row>(device, written)
+    }
+
+    /// The token IDs of each launch's rows, out of `ids`, which holds those of the call's sequences in
+    /// turn; rows past a launch's hold token 0.
+    fn tokens(&self, device: &mut Device, ids: &HbmBuffer) -> Result<Vec<HbmBuffer>, Error> {
         let launches = &self.layout().launches;
-        let ids = input.ids(&self.layout().spans)?.buffer();
         let row = Rows::<i32, m![1]>::bytes();
         let bytes = |rows: &Range<usize>| rows.start * row..rows.end * row;
         let views = self.views()?;
@@ -730,7 +752,7 @@ impl<'a> Packed<'a> {
 impl Input {
     /// The token IDs of a call whose sequences take the rows `spans` in turn; refuses an operand
     /// that does not fit them, and an input no decoder serves.
-    fn ids(&self, spans: &[Range<usize>]) -> Result<&Tensor, Error> {
+    pub(super) fn ids(&self, spans: &[Range<usize>]) -> Result<&Tensor, Error> {
         let tokens = spans.last().map_or(0, |span| span.end);
         let unsupported = |reason: &str| Error::Unsupported {
             name: "input".into(),
@@ -793,7 +815,7 @@ mod tests {
     use super::super::AdapterLimits;
     use super::super::adapters::tests::MockTree;
     use super::super::cache::Window;
-    use super::super::launches::limits;
+    use super::super::dense::limits;
     use super::*;
     use furiosa_opt_kernels::models::decoder::qwen3::QWEN3_4B;
     use std::num::NonZeroUsize;
@@ -1443,6 +1465,81 @@ mod tests {
         Ok(())
     }
 
+    fn layout(kept: &[&[(usize, usize)]]) -> Layout {
+        let launches = kept
+            .iter()
+            .map(|rows| Launch {
+                arrays: 0..0,
+                rows: Vec::new(),
+                kept: rows.to_vec(),
+                adapters: Vec::new(),
+            })
+            .collect();
+        Layout {
+            launches,
+            spans: Vec::new(),
+            kept: kept.iter().map(|rows| rows.len()).sum(),
+            counts: Vec::new(),
+        }
+    }
+
+    /// Keeping no row releases the launch envelope even while its empty result stays alive;
+    /// useful rows share the envelope until dropped, and multiple or reordered launches copy in
+    /// step order.
+    #[tokio::test]
+    async fn assembles_empty_single_and_multi_launch_outputs() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let bytes = 65536 * size_of::<i32>();
+
+        let available = device.memory().usage().available;
+        let place = HbmBuffer::alloc(&device, bytes)?;
+        let useful = layout(&[&[(0, 0)]]).gather::<i32, m![1]>(&mut device, vec![place])?;
+        assert_eq!(useful.shape(), [1]);
+        assert!(available - device.memory().usage().available >= bytes);
+        drop(useful);
+
+        let available = device.memory().usage().available;
+        let place = HbmBuffer::alloc(&device, bytes)?;
+        let empty = layout(&[&[]]).gather::<i32, m![1]>(&mut device, vec![place])?;
+        assert_eq!(empty.shape(), [0]);
+        assert!(available - device.memory().usage().available < bytes);
+
+        async fn upload(device: &mut Device, values: &[i32]) -> Result<HbmBuffer, Error> {
+            let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let host = Tensor::<host::Dram>::from_bytes(&raw, vec![values.len()], Dtype::I32)?;
+            Ok(host.to_device(device).await?.into_buffer())
+        }
+        let a = upload(&mut device, &[10, 20, 99]).await?;
+        let b = upload(&mut device, &[88]).await?;
+        let c = upload(&mut device, &[30, 40, 50]).await?;
+        let joined = layout(&[&[(0, 0), (1, 1)], &[], &[(0, 2), (1, 3), (2, 4)]])
+            .gather::<i32, m![1]>(&mut device, vec![a, b, c])?;
+        assert_eq!(joined.shape(), [5]);
+        let host = joined.to_host(&mut device).await?;
+        let values: Vec<i32> = host
+            .bytes()?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| i32::from_le_bytes(w))
+            .collect();
+        assert_eq!(values, [10, 20, 30, 40, 50]);
+
+        let reordered = upload(&mut device, &[70, 60, 80]).await?;
+        let scattered = layout(&[&[(1, 0), (0, 1), (2, 2)]])
+            .gather::<i32, m![1]>(&mut device, vec![reordered])?;
+        let host = scattered.to_host(&mut device).await?;
+        let values: Vec<i32> = host
+            .bytes()?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| i32::from_le_bytes(w))
+            .collect();
+        assert_eq!(values, [60, 70, 80]);
+        Ok(())
+    }
+
     /// Token IDs fill the rows their metadata gives them, for every input of its shape.
     #[tokio::test]
     async fn fills_the_launch_rows_with_token_ids() -> Result<(), Error> {
@@ -1457,8 +1554,8 @@ mod tests {
         for ids in [[11i32, 12, 13, 21], [5, 6, 7, 8]] {
             let bytes = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
             let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![4], Dtype::I32)?;
-            let input = Input::Ids(stored.to_device(&mut device).await?);
-            let [tokens] = &metadata.tokens(&mut device, &input)?[..] else {
+            let input = stored.to_device(&mut device).await?;
+            let [tokens] = &metadata.tokens(&mut device, input.buffer())?[..] else {
                 panic!("one launch");
             };
             let rows = Rows::<i32, m![1]>::new(tokens, 0..decoder::Capacity::SIZE)?;

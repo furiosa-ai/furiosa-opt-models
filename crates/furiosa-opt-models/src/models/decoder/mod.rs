@@ -18,24 +18,34 @@
 //!   parameters onto a device, where the root runs calls against them.
 //! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
 //!   and `metadata` deduplicates shared adapters into the call's adapter slots.
+//! - The registry lists each decoder as an `Entry`, whose `Program` names no decoder type. `dense` runs
+//!   a part of a call as one launch; `windowed` and `chunked` split its rows over several.
+//! - A request's rows run in position order, so a later launch reads the keys and values that an
+//!   earlier one wrote.
 
 mod adapters;
 pub mod cache;
-mod launches;
+mod chunked;
+mod dense;
 mod metadata;
 mod model;
+mod windowed;
 
 pub use adapters::Adapter;
 pub use cache::Cache;
 pub use metadata::Metadata;
 pub use model::{CausalLM, Classifier, Decoder, Model};
 
-pub(crate) use launches::{Adapting, Entry};
+pub(crate) use dense::Adapting;
 
 use crate::Error;
-use crate::checkpoint::Quantization;
-use crate::models;
-use crate::tensor::{Dtype, Tensor};
+use crate::checkpoint::{Checkpoint, Quantization, View};
+use crate::models::{self, parameters};
+use crate::registry;
+use crate::tensor::{Dtype, Tensor, host};
+use furiosa_opt_std::prelude::{Device, HbmBuffer};
+use metadata::{Packed, Plan};
+use std::any::Any;
 use std::marker::ConstParamTy;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -51,6 +61,37 @@ pub enum Keep {
     All,
     /// The rows of this range of them, in position order.
     Range(Range<usize>),
+}
+
+/// A decoder the registry lists.
+pub(crate) type Entry = registry::Entry<Options, Program>;
+
+/// Refuses a checkpoint that a decoder does not serve as the options ask.
+type Check = fn(View<'_>, &Options) -> Result<(), Error>;
+
+/// What the calls of one decoder return and may hold, and the functions of its type that run them.
+#[derive(Debug)]
+pub(crate) struct Program {
+    pub(crate) kind: Kind,
+    /// The element type of the cached keys and values.
+    pub(crate) kv_cache: Dtype,
+    /// What a call may hold, batch-invariant or not.
+    pub(crate) limits: fn(bool) -> Limits,
+    /// The adapter a checkpoint holds, for a decoder whose projections take one.
+    pub(crate) adapter: Option<fn(&Checkpoint) -> Result<Adapter<host::Storage>, Error>>,
+    /// The launches of one part of a call in the order they run, batch-invariant or not.
+    pub(crate) pack: fn(&Packed<'_>, bool) -> Result<Vec<Plan>, Error>,
+    /// How its parameters move, read by a prefix and a quantization.
+    pub(crate) ops: &'static parameters::Ops,
+    /// Runs a call on its loaded parameters, its token IDs, its metadata and the caches its limits
+    /// list, and returns the kept rows once the device accepted its launches.
+    pub(crate) forward: fn(
+        &dyn Any,
+        &mut Device,
+        &HbmBuffer,
+        &Metadata,
+        &mut [&mut Cache],
+    ) -> Result<Tensor, Error>,
 }
 
 /// What one call of a decoder may hold; a [`Spec`] states it flat.

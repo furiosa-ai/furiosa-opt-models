@@ -2,11 +2,10 @@
 //!
 //! Each row brings its own cache slot and history: the blocks of the positions it attends.
 
-use super::{Call, Check, Entry, Program};
+use super::metadata::{Metadata, Packed, Plan};
+use super::{Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::decoder::metadata::{Metadata, Packed, Plan};
-use crate::models::decoder::{Kind, Limits, cache};
 use crate::models::{parameters, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
@@ -187,12 +186,14 @@ fn stage<R: AxisName>(
         .collect()
 }
 
-/// Runs `call` by launches of `kernel`, which bind their rotations by `rotations` and make their
-/// input of the bound rows and the views left by `input`.
+/// Runs the call of `metadata` by launches of `kernel`, which bind their rotations by `rotations` and
+/// make their input of the bound rows and the views left by `input`.
 fn serve<Kernel, I, Rotations, R, SH, SD, SW, FH, FD, FW, const S: usize, const F: usize>(
     kernel: &Kernel,
     device: &mut Device,
-    mut call: Call<'_>,
+    ids: &HbmBuffer,
+    metadata: &Metadata,
+    caches: &mut [&mut Cache],
     rotations: fn(&mut dyn Iterator<Item = HbmBuffer>) -> Result<Rotations, Error>,
     input: fn(
         rows::Input<Rotations, SW, FW, R>,
@@ -219,10 +220,12 @@ where
     [Blocks<SH, SD>; S]: Send + Sync + 'static,
     [Blocks<FH, FD>; F]: Send + Sync + 'static,
 {
-    let [sliding, full] = call.caches();
+    let [sliding, full] = caches else {
+        unreachable!("a packed call holds the caches its limits list")
+    };
     let sliding = sliding.blocks_mut(layers::<SH, SD, S>)?;
     let full = full.blocks_mut(layers::<FH, FD, F>)?;
-    call.run::<i32, m![1]>(device, |device, tokens, _, mut views| {
+    metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
         let rows = rows::Input {
             tokens: alias(tokens, ..)?,
             live: alias(&Metadata::next_view(&mut views)?, ..)?,
@@ -306,16 +309,25 @@ impl Entry {
                     Ok(launches)
                 },
                 ops: const { &parameters::Ops::tree::<K, ()>() },
-                forward: |parameters, device, call| {
+                forward: |parameters, device, ids, metadata, caches| {
                     let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
-                    serve(kernel, device, call, rotation, |rows, mut views| {
-                        let mut longest =
-                            || alias(&Metadata::next_view(&mut views)?, ..).map_err(Error::from);
-                        Ok(Input {
-                            rows,
-                            longest: [longest()?, longest()?],
-                        })
-                    })
+                    serve(
+                        kernel,
+                        device,
+                        ids,
+                        metadata,
+                        caches,
+                        rotation,
+                        |rows, mut views| {
+                            let mut longest = || {
+                                alias(&Metadata::next_view(&mut views)?, ..).map_err(Error::from)
+                            };
+                            Ok(Input {
+                                rows,
+                                longest: [longest()?, longest()?],
+                            })
+                        },
+                    )
                 },
             },
         }
@@ -378,12 +390,14 @@ impl Entry {
                     Ok(launches)
                 },
                 ops: const { &parameters::Ops::tree::<K, ()>() },
-                forward: |parameters, device, call| {
+                forward: |parameters, device, ids, metadata, caches| {
                     let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
                     serve(
                         kernel,
                         device,
-                        call,
+                        ids,
+                        metadata,
+                        caches,
                         |views| {
                             Ok(Rotations {
                                 sliding: rotation(views)?,

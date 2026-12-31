@@ -1,8 +1,7 @@
 //! The decoder root: a model of one [`Kind`] in one memory.
 
-use super::launches::{Call, Entry};
 use super::metadata::{Metadata, Packed};
-use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
+use super::{Adapter, Cache, Entry, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
 use crate::checkpoint::config::common::{classifier::Tokens, quantization::QuantConfig};
 use crate::checkpoint::{Checkpoint, View};
@@ -154,12 +153,16 @@ impl<const K: Kind> Model<K, device::Dram> {
                 reason: "adapters are not served".into(),
             });
         }
-        let call = Call {
-            tokens: metadata.tokens(device, input)?,
-            metadata,
-            caches: caches.iter_mut().map(BorrowMut::borrow_mut).collect(),
+        let ids = input.ids(&layout.spans)?.buffer();
+        let parameters = self.parameters.loaded()?;
+        let mut run = |caches: &mut [&mut Cache]| {
+            (listed.program.forward)(parameters, device, ids, metadata, caches)
         };
-        (listed.program.forward)(self.parameters.loaded()?, device, call)
+        match caches {
+            [only] => run(&mut [only.borrow_mut()]),
+            [first, second] => run(&mut [first.borrow_mut(), second.borrow_mut()]),
+            _ => unreachable!("a decoder lists one cache or two"),
+        }
     }
 }
 
