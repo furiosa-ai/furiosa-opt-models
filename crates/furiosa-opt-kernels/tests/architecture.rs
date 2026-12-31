@@ -254,7 +254,12 @@ const PUBLISHED: &[(&str, &[&str])] = &[
     ),
     (
         "diffusion",
-        &["autoencoder_kl", "dit", "flux", "minimax_h3"],
+        &[
+            "autoencoder_kl",
+            "dit_transformer_2d_model",
+            "flux_transformer_2d_model",
+            "minimax_h3",
+        ],
     ),
     ("encoder", &["bert", "clip", "siglip", "xlm_roberta"]),
     ("encoder_decoder", &["mt5", "t5", "whisper"]),

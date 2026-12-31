@@ -2,11 +2,6 @@ src/models/decoder/channel_scaled.rs
 src/models/decoder/dense.rs
 src/models/decoder/launch.rs
 src/models/decoder/rows.rs
-src/models/diffusion/autoencoder_kl/stage.rs
-src/models/diffusion/dit/pipeline.rs
-src/models/diffusion/flux/joint.rs
-src/models/diffusion/flux/pipeline.rs
-src/models/diffusion/flux/stream.rs
 src/models/encoder/clip/pool.rs
 src/models/encoder_decoder/t5/relative.rs
 src/models/vision_language/gemma4_unified/mod.rs

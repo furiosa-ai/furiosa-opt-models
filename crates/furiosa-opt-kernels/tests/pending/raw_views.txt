@@ -39,9 +39,9 @@ src/models/decoder/rows.rs: .alias x3
 src/models/decoder/rows.rs: .reshape x9
 src/models/decoder/rows.rs: .tile x10
 src/models/decoder/rows.rs: unsafe x8
-src/models/diffusion/autoencoder_kl/mod.rs: .reshape
-src/models/diffusion/autoencoder_kl/mod.rs: .tile
-src/models/diffusion/autoencoder_kl/mod.rs: unsafe
+src/models/diffusion/autoencoder_kl.rs: .reshape
+src/models/diffusion/autoencoder_kl.rs: .tile
+src/models/diffusion/autoencoder_kl.rs: unsafe
 src/models/diffusion/minimax_h3/audio_vae.rs: .reshape x6
 src/models/diffusion/minimax_h3/audio_vae.rs: .tile x3
 src/models/diffusion/minimax_h3/audio_vae.rs: unsafe x6

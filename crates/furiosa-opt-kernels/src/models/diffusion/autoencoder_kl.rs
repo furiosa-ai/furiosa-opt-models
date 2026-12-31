@@ -7,20 +7,18 @@ use crate::functional::convolution::image::Image;
 use crate::functional::convolution::{Bias, Spatial};
 use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::modules::activation::Silu;
-use crate::modules::attention::{self, dot_product};
+use crate::modules::attention::dot_product;
 use crate::modules::convolution::{Convolution, Upsample};
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
-use crate::modules::linear;
-use crate::modules::{language, residual};
+use crate::modules::{attention, language, linear, residual};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::{
-    hbm, memory, memory::Transfer, prelude::Device, prelude::DeviceSend, prelude::*, scalar::Scalar,
-};
+use crate::tensor::memory::Transfer;
+use crate::tensor::prelude::*;
+use crate::tensor::scalar::Scalar;
+use crate::tensor::{hbm, memory};
 use crate::{Module, modules};
 use std::marker::PhantomData;
-
-mod stage;
 
 /// Spatial KL autoencoder; defaults use RGB pixels and four-channel latents.
 #[expect(
@@ -84,7 +82,7 @@ pub type Residual<I, O, G, A = Add> = residual::Residual<
     Norm<I, G>,
     Activated<
         Silu,
-        stage::Branch<
+        Branch<
             Convolution<Spatial<I, O, Kernel>, Bias<O, m![1]>>,
             Norm<O, G>,
             Silu,
@@ -106,7 +104,7 @@ type DownTransition<I, O, G, const N: usize> = VaeStage<
 type Projection<I, O, G> =
     Residual<I, O, G, Shortcut<Convolution<Spatial<I, O, Point>, Bias<O, m![1]>>, Add>>;
 
-pub type Stack<C, G, const N: usize> = stage::Stack<Residual<C, C, G>, Residual<C, C, G>, N>;
+pub type Stack<C, G, const N: usize> = Widening<Residual<C, C, G>, Residual<C, C, G>, N>;
 
 pub type Attention<C, G> = VaeAttention<
     Norm<C, G>,
@@ -140,17 +138,16 @@ pub type DecoderBody<O, L, Channels0, Channels1, Channels2, G, const N: usize> =
     Convolution<Spatial<L, Channels2, Kernel>, Bias<Channels2, m![1]>>,
     Residual<Channels2, Channels2, G>,
     Attention<Channels2, G>,
-    stage::Stage<Stack<Channels2, G, N>, Up<Channels2>>,
-    stage::Stage<Stack<Channels2, G, N>, Up<Channels2>>,
-    stage::Stage<Transition<Channels2, Channels1, G, N>, Up<Channels1>>,
+    Stage<Stack<Channels2, G, N>, Up<Channels2>>,
+    Stage<Stack<Channels2, G, N>, Up<Channels2>>,
+    Stage<Transition<Channels2, Channels1, G, N>, Up<Channels1>>,
     Transition<Channels1, Channels0, G, N>,
     Head<Channels0, O, G>,
 >;
 
 type Up<C> = UpsampleConv<Upsample, Convolution<Spatial<C, C, Kernel>, Bias<C, m![1]>>>;
 
-pub type Transition<I, O, G, const N: usize> =
-    stage::Stack<Projection<I, O, G>, Residual<O, O, G>, N>;
+pub type Transition<I, O, G, const N: usize> = Widening<Projection<I, O, G>, Residual<O, O, G>, N>;
 
 /// Autoencoder using moments and latents directly, with no 1×1 latent projections.
 pub type Unprojected<I, O, L, Channels0, Channels1, Channels2, G, const E: usize, const D: usize> =
@@ -334,7 +331,7 @@ where
 pub(crate) type VaeAttention<Norm, Qkv, Attend, Project, Add, Flatten = (), Restore = ()> =
     residual::Residual<
         Norm,
-        stage::Reshaped<
+        Reshaped<
             Flatten,
             SpatialAttention<attention::Attention<Qkv, Identity, Attend, Project, "out_proj">>,
             Restore,
@@ -389,7 +386,7 @@ where
 
 /// The first residual may change channels; each resampler owns its spatial or temporal history.
 pub(crate) type VaeStage<First, Residual, Resample, const REPEATS: usize> =
-    stage::Stage<stage::Stack<First, Residual, REPEATS>, Resample>;
+    Stage<Widening<First, Residual, REPEATS>, Resample>;
 
 /// Four resolution levels retain distinct channel, extent and history types; each stage takes the
 /// output of the stage before it, and the head reads the middle's.
@@ -617,6 +614,141 @@ impl<Channels: AxisName, Groups: AxisName, H: AxisName, W: AxisName> Module<&Ima
         todo!(
             "NPU group normalization with FP32 statistics over each channel group and its spatial extent"
         )
+    }
+}
+
+// # Stages of a resolution
+
+/// A residual block's branch: first layer, norm, activation, then second layer.
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct Branch<First, Norm, Activation, Second> {
+    pub first: First,
+    pub norm: Norm,
+    pub activation: Activation,
+    pub second: Second,
+}
+
+impl<I, Y, Z, W, O, First, Norm, Activation, Second> Module<I>
+    for Branch<First, Norm, Activation, Second>
+where
+    First: Module<I, Output = Y>,
+    Norm: for<'y> Module<&'y Y, Output = Z>,
+    Activation: for<'z> Module<&'z Z, Output = W>,
+    Second: for<'w> Module<&'w W, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let hidden = self.first.forward(&mut *device, input);
+        let hidden = self.norm.forward(&mut *device, &hidden);
+        let hidden = self.activation.forward(&mut *device, &hidden);
+        self.second.forward(device, &hidden)
+    }
+}
+
+/// A resolution stage may change both the tensor type and its spatial or temporal extent.
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct Stage<Layers, Resample> {
+    pub layers: Layers,
+    pub resample: Resample,
+}
+
+impl<Args, Y, O, Layers, Resample> Module<Args> for Stage<Layers, Resample>
+where
+    Layers: Module<Args, Output = Y>,
+    Resample: for<'y> Module<&'y Y, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let hidden = self.layers.forward(&mut *device, args);
+        self.resample.forward(device, &hidden)
+    }
+}
+
+/// Applies a channel-changing first layer, then `REPEATS` layers at the new width.
+#[derive(Clone, DeviceSend, Transfer)]
+pub struct Widening<First, Layer, const REPEATS: usize> {
+    #[transfer(flatten)]
+    pub first: First,
+    pub layers: [Layer; REPEATS],
+}
+
+impl<X, Y, First, Layer, const REPEATS: usize> Module<&X> for Widening<First, Layer, REPEATS>
+where
+    First: for<'x> Module<&'x X, Output = Y>,
+    Layer: for<'y> Module<&'y Y, Output = Y>,
+{
+    type Output = Y;
+
+    fn forward(&self, device: &mut Device, input: &X) -> Y {
+        let mut hidden = self.first.forward(&mut *device, input);
+        #[unroll]
+        for index in 0..REPEATS {
+            hidden = self.layers[index].forward(&mut *device, &hidden);
+        }
+        hidden
+    }
+}
+
+impl<'s, X, Y, FirstState, LayerState, First, Layer, const REPEATS: usize, Env: Copy>
+    Module<(X, Env, &'s mut (FirstState, [LayerState; REPEATS]))>
+    for Widening<First, Layer, REPEATS>
+where
+    First: Module<(X, Env, &'s mut FirstState), Output = Y>,
+    Layer: Module<(Y, Env, &'s mut LayerState), Output = Y>,
+{
+    type Output = Y;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, env, (first, layers)): (X, Env, &'s mut (FirstState, [LayerState; REPEATS])),
+    ) -> Y {
+        let hidden = self.first.forward(&mut *device, (input, env, first));
+        self.layers.forward(device, (hidden, env, layers))
+    }
+}
+
+/// Projects the input into the body's layout, runs the body and restores the input's shape.
+#[derive(DeviceSend)]
+pub struct Reshaped<Project, Body, Restore> {
+    pub project: Project,
+    pub body: Body,
+    pub restore: Restore,
+}
+
+impl<X, Y, Z, S, O, Project, Body, Restore> Module<&X> for Reshaped<Project, Body, Restore>
+where
+    Project: for<'x> Module<&'x X, Output = (Y, S)>,
+    Body: Module<Y, Output = Z>,
+    Restore: for<'z> Module<(&'z Z, S), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: &X) -> O {
+        let (hidden, shape) = self.project.forward(&mut *device, input);
+        let hidden = self.body.forward(&mut *device, hidden);
+        self.restore.forward(device, (&hidden, shape))
+    }
+}
+
+/// The body takes the projected rows; the state is its slot.
+impl<X, Y, Z, S, O, BodyState, Project, Body, Restore, Env> Module<(&X, Env, BodyState)>
+    for Reshaped<Project, Body, Restore>
+where
+    Project: for<'x> Module<&'x X, Output = (Y, S)>,
+    Body: Module<(Y, Env, BodyState), Output = Z>,
+    Restore: for<'z> Module<(&'z Z, S), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, env, state): (&X, Env, BodyState)) -> O {
+        let (hidden, shape) = self.project.forward(&mut *device, input);
+        let hidden = self.body.forward(&mut *device, (hidden, env, state));
+        self.restore.forward(device, (&hidden, shape))
     }
 }
 
