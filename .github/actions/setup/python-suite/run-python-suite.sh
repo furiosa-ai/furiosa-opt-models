@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Shared by the CPU, NPU, and license profiles configured in action.yml.
+# CPU/NPU retain their pytest flows; license mode audits a selected dependency profile and verifies
+# its report artifacts. Success is reported only after every requested check passes.
 set -euo pipefail
 
 [[ $SUITE =~ ^(cpu|npu|license)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu, npu, or license)." >&2; exit 1; }
@@ -11,6 +14,7 @@ fi
 
 run_framework() {
   local fw=$1 workers=$2
+  # Keep pre-releases pinned to explicit dependency requests, while allowing required framework RCs.
   export UV_PRERELEASE=if-necessary-or-explicit
   if [[ $SUITE == license && $fw == engine ]]; then
     echo "::error::The license profile requires vllm or sglang." >&2
@@ -31,6 +35,7 @@ run_framework() {
     wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
     [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${fw}-*.whl." >&2; exit 1; }
     local framework_config framework_version framework_extras plugin_spec
+    # Resolve the pinned framework version and requested extras from its package metadata.
     framework_config=$("$venv/bin/python" - "$fw" "$SUITE" "$LICENSE_PROFILE" <<'PY'
 import pathlib, sys, tomllib
 framework, suite, license_profile = sys.argv[1:]
@@ -59,6 +64,7 @@ PY
     framework_extras=${framework_config[1]}
     [[ $framework_extras != - ]] || framework_extras=""
     if [[ $SUITE != license || $LICENSE_PROFILE == test || $LICENSE_PROFILE == deployment ]]; then
+      # CPU/NPU suites and test/deployment license profiles include the framework runtime closure.
       if [[ $fw == vllm ]]; then
         # Build in the target environment so vLLM's dynamic requirements
         # use CPU PyTorch and VLLM_TARGET_DEVICE=empty.
@@ -104,7 +110,7 @@ PY
   fi
 
   if [[ $SUITE != license && $fw != engine ]]; then
-    "$venv/bin/python" scripts/check_python_artifacts.py --environment "$fw"
+    "$venv/bin/python" scripts/audit_python_artifacts.py --environment "$fw"
   fi
 
   if [[ $SUITE != license && $fw == vllm ]]; then
@@ -157,6 +163,7 @@ else
 fi
 
 if [[ $SUITE == license ]]; then
+  # Test/deployment audits use development scope; deployable profiles use product scope.
   fw=${frameworks[0]}
   audit_scope=product
   [[ $LICENSE_PROFILE != test ]] || audit_scope=development
@@ -175,14 +182,15 @@ if [[ $SUITE == license ]]; then
     python scripts/audit_python_environment.py "${audit_args[@]}" || audit_status=$?
   profile_status=0
   if [[ $LICENSE_PROFILE == deployment || $LICENSE_PROFILE == test ]]; then
-    "$PWD/.venv-$fw/bin/python" scripts/check_python_artifacts.py \
+    "$PWD/.venv-$fw/bin/python" scripts/audit_python_artifacts.py \
       --environment "$fw" || profile_status=$?
   else
-    "$PWD/.venv-$fw/bin/python" scripts/check_python_artifacts.py \
+    "$PWD/.venv-$fw/bin/python" scripts/audit_python_artifacts.py \
       --product-environment "$fw" || profile_status=$?
   fi
   if (( audit_status != 0 || profile_status != 0 )); then
     exit 1
   fi
 fi
+# The composite action consumes this output only after every requested check succeeds.
 echo "completed=true" >> "$GITHUB_OUTPUT"

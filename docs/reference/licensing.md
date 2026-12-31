@@ -65,6 +65,11 @@ also inventories npm packages bundled by the development-only `basedpyright` too
 retains a generated Rust license inventory, and Python wheels retain the repository `LICENSE` and
 `NOTICE`.
 
+`deny.toml` is the shared license allowlist and Cargo Deny policy. Rust crate clarifications use
+Cargo Deny's schema there; `python-license-clarifications.toml` records exact Python releases and
+source evidence for the Python metadata audit. The Rust inventory generator creates its temporary
+Cargo About configuration from `deny.toml`, keeping the accepted-license policy in one place.
+
 The resolved transitive versions in CI are evidence for tested profiles, not a release-specific
 lockfile. Re-run the inventory and license review for the exact artifacts you ship. CI does not
 establish copyright ownership, contributor authority, or rights to third-party model checkpoints,

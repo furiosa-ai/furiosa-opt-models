@@ -36,10 +36,10 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
 
-      - name: Audit Python direct dependency license metadata
+      - name: Audit declared Python dependency licenses
         run: uv run --locked --only-group dev python scripts/audit_python_license_metadata.py
 
-      - name: Audit Python development dependency closure
+      - name: Audit installed Python development profile
         run: >-
           uv run --locked --only-group dev python scripts/audit_python_environment.py
           --label development --scope development
@@ -47,7 +47,7 @@ jobs:
       - name: Format Rust
         run: cargo fmt --all --check
 
-      - name: Check Rust dependency license policy
+      - name: Audit Rust dependency licenses
         uses: EmbarkStudios/cargo-deny-action@v2
         env:
           RUSTUP_TOOLCHAIN: stable

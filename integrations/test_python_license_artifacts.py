@@ -1,3 +1,5 @@
+"""Test integrity checks for generated Python dependency reports and notice archives."""
+
 from __future__ import annotations
 
 import hashlib
@@ -6,7 +8,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from scripts.check_python_artifacts import verify_license_artifacts
+from scripts.audit_python_artifacts import verify_license_artifacts
 
 pytestmark = pytest.mark.cpu
 

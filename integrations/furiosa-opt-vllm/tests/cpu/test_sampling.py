@@ -172,7 +172,7 @@ def pytorch_rejection_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
                 output_token_ids[request, end - start] = bonus_token_ids[request]
 
     def register_warmup(**_: object) -> None:
-        """The CPU implementations need no Triton warmup kernels."""
+        """Satisfy vLLM's kernel wrapper; this CPU stub has no warmup work."""
 
     rejection_greedy_sample.register_warmup = register_warmup  # type: ignore[attr-defined]
     rejection_random_sample.register_warmup = register_warmup  # type: ignore[attr-defined]

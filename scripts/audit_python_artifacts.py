@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Python wheel notices, framework profiles, and license audit artifacts."""
+"""Audit Python wheel notices, framework profiles, and generated license artifacts."""
 
 from __future__ import annotations
 

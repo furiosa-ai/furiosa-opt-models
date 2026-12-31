@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit CPython minor-version rows for each plugin's declared Python range."""
+"""Emit framework, CPython, and dependency-profile rows for license audits."""
 
 from __future__ import annotations
 

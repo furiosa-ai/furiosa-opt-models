@@ -1,5 +1,5 @@
 name: python-suite
-description: Install an engine or framework wheel in an isolated venv, run its pytest suite, and emit completion.
+description: Install an engine or framework profile, run tests or license audits, and report completion.
 
 inputs:
   framework:
@@ -12,7 +12,7 @@ inputs:
     description: CPython version for the isolated framework environment.
     default: '3.11'
   license-profile:
-    description: License closure profile (`base`, one runtime extra, `test`, or combined `deployment`).
+    description: License dependency profile (`base`, one runtime extra, `test`, or combined `deployment`).
     default: base
   scope:
     description: '`pr` or `nightly`.'
@@ -20,13 +20,14 @@ inputs:
 
 outputs:
   completed:
-    description: Set to `true` only after the requested test suite or license audit completes.
+    description: Set to `true` only after the requested checks finish successfully.
     value: ${{ steps.run.outputs.completed }}
 
 runs:
   using: composite
   steps:
-    - name: Install Rust 1.92.0 for the SGLang source profile
+    # SGLang source installs build Rust-backed components; the vLLM source build does not use Rust.
+    - name: Install Rust for the SGLang source build
       if: >-
         ${{ contains(inputs.framework, 'sglang') &&
         (inputs.suite != 'license' || inputs.license-profile == 'test' ||
@@ -35,7 +36,7 @@ runs:
       with:
         toolchain: 1.92.0
 
-    - name: Install wheels and run pytest suite
+    - name: Install packages and run suite checks
       id: run
       shell: bash
       env:

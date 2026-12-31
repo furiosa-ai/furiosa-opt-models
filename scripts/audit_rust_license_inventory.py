@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate or verify the Rust third-party license inventory and wheel notices."""
+"""Generate or verify the Rust third-party license inventory and package notices."""
 
 from __future__ import annotations
 

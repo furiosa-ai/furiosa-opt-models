@@ -220,7 +220,7 @@ jobs:
         env:
           RUN_VLLM: ${{ inputs.run-vllm }}
           RUN_SGLANG: ${{ inputs.run-sglang }}
-        run: echo "matrix=$(python3 scripts/python_license_matrix.py)" >> "$GITHUB_OUTPUT"
+        run: echo "matrix=$(python3 scripts/audit_python_license_matrix.py)" >> "$GITHUB_OUTPUT"
 
   python-license:
     if: inputs.run-vllm || inputs.run-sglang
@@ -260,7 +260,7 @@ jobs:
           EXPECTED_PROFILE: ${{ matrix.framework }}-${{ matrix.profile }}-cpython-${{ matrix.python }}-linux-x86_64
           EXPECTED_AUDIT_SCOPE: ${{ matrix.profile == 'test' && 'development' || 'product' }}
         run: |
-          python3 scripts/check_python_artifacts.py \
+          python3 scripts/audit_python_artifacts.py \
             --license-audit-dir "$AUDIT_DIR" \
             --license-profile "$EXPECTED_PROFILE" \
             --license-scope "$EXPECTED_AUDIT_SCOPE"

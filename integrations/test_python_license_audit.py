@@ -1,3 +1,5 @@
+"""Test Python license audits and Rust dependency inventory rendering."""
+
 from __future__ import annotations
 
 import hashlib
@@ -272,7 +274,7 @@ def test_rust_license_report_deduplicates_text_and_keeps_attributions(
 ) -> None:
     """Shared license terms appear once while each crate's copyright notice remains visible."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from update_third_party_licenses import render
+    from audit_rust_license_inventory import render
 
     body = "Permission is hereby granted, free of charge, to any person obtaining a copy."
     report = {
@@ -321,7 +323,7 @@ def test_rust_license_report_deduplicates_text_and_keeps_attributions(
 def test_omni_matrix_stays_within_upstream_python_support(monkeypatch: pytest.MonkeyPatch) -> None:
     """The vLLM-Omni profiles stop at the upstream package's Python 3.13 limit."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from python_license_matrix import profile_python_versions
+    from audit_python_license_matrix import profile_python_versions
 
     versions = ["3.11", "3.12", "3.13", "3.14"]
     assert profile_python_versions("vllm", "omni", versions) == versions[:3]

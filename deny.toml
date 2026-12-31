@@ -1,4 +1,4 @@
-# Dependency licenses for distributed Rust artifacts. Unlisted or unlicensed crates fail closed.
+# Shared license allowlist; Cargo Deny and the Python license audits fail closed on unlisted terms.
 [graph]
 all-features = true
 

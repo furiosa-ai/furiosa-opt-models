@@ -283,19 +283,25 @@ jobs:
         uses: ./.github/actions/cache/sccache
         with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.write }}'}
 
-      - name: Install cargo-about and verify wheel license notices
+      - name: Install pinned cargo-about
         run: |
-          mkdir -p "$RUNNER_TEMP/cargo-about/bin" "$RUNNER_TEMP/cargo-about/archive"
+          cargo_about_dir="$RUNNER_TEMP/cargo-about"
+          archive="$RUNNER_TEMP/cargo-about.tar.gz"
+          mkdir -p "$cargo_about_dir"
           curl --fail --location --silent --show-error \
             https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz \
-            --output "$RUNNER_TEMP/cargo-about.tar.gz"
-          echo '3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  '"$RUNNER_TEMP/cargo-about.tar.gz" | sha256sum --check
-          tar --extract --gzip --file "$RUNNER_TEMP/cargo-about.tar.gz" --directory "$RUNNER_TEMP/cargo-about/archive"
-          install -m 0755 "$RUNNER_TEMP/cargo-about/archive/cargo-about-0.9.3-x86_64-unknown-linux-musl/cargo-about" "$RUNNER_TEMP/cargo-about/bin/cargo-about"
-          export PATH="$RUNNER_TEMP/cargo-about/bin:$PATH"
-          python scripts/update_third_party_licenses.py --check
+            --output "$archive"
+          printf '%s  %s\n' \
+            '3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4' \
+            "$archive" | sha256sum --check --status
+          tar --extract --gzip --file "$archive" --directory "$cargo_about_dir" --strip-components=1
+          chmod 0755 "$cargo_about_dir/cargo-about"
+          echo "$cargo_about_dir" >> "$GITHUB_PATH"
 
-      - name: Audit Python wheel build dependency closure
+      - name: Audit Rust dependency license inventory
+        run: python scripts/audit_rust_license_inventory.py --check
+
+      - name: Audit installed Python wheel-build profile
         run: >-
           uv run --locked --only-group build python scripts/audit_python_environment.py
           --label python-wheel-build --scope development
@@ -326,7 +332,7 @@ jobs:
             test -s products/"$pkg"-*.whl
           done
 
-          python scripts/check_python_artifacts.py products
+          python scripts/audit_python_artifacts.py products
 
       - name: Check Python stubs against the wheel
         run: |
