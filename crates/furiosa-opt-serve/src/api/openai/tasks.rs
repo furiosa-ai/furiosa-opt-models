@@ -290,23 +290,20 @@ pub(crate) async fn embeddings(
     let encoding_format = encoding_format.to_owned();
     let deadline = None;
     let serialization_cancel = cancel.clone();
-    let bytes = engine
-        .cpu_workers()
-        .spawn_blocking(
-            &cancel,
+    let serialization = tokio::task::spawn_blocking(move || {
+        serialize_embedding_response(
+            model.as_str().to_owned(),
+            output,
+            encoding_format == "base64",
+            serialization_cancel,
             deadline,
-            "embedding JSON serialization task",
-            move || {
-                serialize_embedding_response(
-                    model.as_str().to_owned(),
-                    output,
-                    encoding_format == "base64",
-                    serialization_cancel,
-                    deadline,
-                )
-            },
         )
-        .await?;
+    });
+    let bytes = crate::lifecycle::wait_with_lifecycle(serialization, &cancel, deadline)
+        .await?
+        .map_err(|error| {
+            ServeError::Internal(format!("embedding JSON serialization task: {error}"))
+        })??;
     let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
