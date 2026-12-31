@@ -285,6 +285,10 @@ jobs:
 
       - name: Install pinned cargo-binstall and cargo-about
         run: |
+          cargo_root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
+          cargo_bin="$cargo_root/bin"
+          export PATH="$cargo_bin:$PATH"
+
           if ! command -v cargo-binstall >/dev/null || [[ $(cargo-binstall -V) != 1.24.0 ]]; then
             cargo install cargo-binstall --version 1.24.0 --locked
           fi
@@ -296,7 +300,7 @@ jobs:
           printf '%s  %s\n' \
             'e902609296601f873c08ca912acea0c37b375128ea3940eb307a76080afb8211' \
             "$cargo_about" | sha256sum --check --status
-          dirname "$cargo_about" >> "$GITHUB_PATH"
+          printf '%s\n' "$cargo_bin" >> "$GITHUB_PATH"
 
       - name: Audit Rust dependency license inventory
         run: python scripts/audit_rust_license_inventory.py --check
