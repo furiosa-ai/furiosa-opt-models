@@ -9,7 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-
 _EXAMPLE_PATH = Path(__file__).resolve().parents[3] / "examples/ray/serve_opt_serve.py"
 _EXAMPLE_SPEC = importlib.util.spec_from_file_location("serve_opt_serve", _EXAMPLE_PATH)
 if _EXAMPLE_SPEC is None or _EXAMPLE_SPEC.loader is None:
