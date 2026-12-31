@@ -15,7 +15,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::latent::{Latent, 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{
     AmpBlock, AmpUnit, BigVGAN, C8, C16, C32, C64, C128, C256, C512, Stage, Stages,
 };
-use furiosa_opt_kernels::tensor::memory::{AutoLoad, Memory};
+use furiosa_opt_kernels::tensor::memory::{Build, Memory};
 use furiosa_opt_std::prelude::*;
 
 const PROJECTED: usize = 2048;
@@ -68,25 +68,25 @@ const STAGES: [&[(&str, &str)]; 7] = [
 
 impl<C: M + 'static, X: Memory> Load for Stages<C, X>
 where
-    Stage<C1024, C512, 5, C, X>: for<'a> AutoLoad<Loader<'a>>,
-    Stage<C512, C256, 5, C, X>: for<'a> AutoLoad<Loader<'a>>,
-    Stage<C256, C128, 2, C, X>: for<'a> AutoLoad<Loader<'a>>,
-    Stage<C128, C64, 2, C, X>: for<'a> AutoLoad<Loader<'a>>,
-    Stage<C64, C32, 2, C, X>: for<'a> AutoLoad<Loader<'a>>,
-    Stage<C32, C16, 2, C, X>: for<'a> AutoLoad<Loader<'a>>,
-    Stage<C16, C8, 2, C, X, Edge>: for<'a> AutoLoad<Loader<'a>>,
+    Stage<C1024, C512, 5, C, X>: for<'a> Build<Loader<'a>>,
+    Stage<C512, C256, 5, C, X>: for<'a> Build<Loader<'a>>,
+    Stage<C256, C128, 2, C, X>: for<'a> Build<Loader<'a>>,
+    Stage<C128, C64, 2, C, X>: for<'a> Build<Loader<'a>>,
+    Stage<C64, C32, 2, C, X>: for<'a> Build<Loader<'a>>,
+    Stage<C32, C16, 2, C, X>: for<'a> Build<Loader<'a>>,
+    Stage<C16, C8, 2, C, X, Edge>: for<'a> Build<Loader<'a>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let stages = (
-                children.ask(l.field("stage0", "", |l| l.rename(STAGES[0], AutoLoad::build)))?,
-                children.ask(l.field("stage1", "", |l| l.rename(STAGES[1], AutoLoad::build)))?,
-                children.ask(l.field("stage2", "", |l| l.rename(STAGES[2], AutoLoad::build)))?,
-                children.ask(l.field("stage3", "", |l| l.rename(STAGES[3], AutoLoad::build)))?,
-                children.ask(l.field("stage4", "", |l| l.rename(STAGES[4], AutoLoad::build)))?,
-                children.ask(l.field("stage5", "", |l| l.rename(STAGES[5], AutoLoad::build)))?,
-                children.ask(l.field("stage6", "", |l| l.rename(STAGES[6], AutoLoad::build)))?,
+                children.ask(l.field("stage0", "", |l| l.rename(STAGES[0], Build::build)))?,
+                children.ask(l.field("stage1", "", |l| l.rename(STAGES[1], Build::build)))?,
+                children.ask(l.field("stage2", "", |l| l.rename(STAGES[2], Build::build)))?,
+                children.ask(l.field("stage3", "", |l| l.rename(STAGES[3], Build::build)))?,
+                children.ask(l.field("stage4", "", |l| l.rename(STAGES[4], Build::build)))?,
+                children.ask(l.field("stage5", "", |l| l.rename(STAGES[5], Build::build)))?,
+                children.ask(l.field("stage6", "", |l| l.rename(STAGES[6], Build::build)))?,
             );
             children.node(match stages {
                 (

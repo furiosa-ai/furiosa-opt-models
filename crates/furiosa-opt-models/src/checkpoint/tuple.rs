@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::tensor::memory::Build;
+use furiosa_opt_kernels::tensor::memory::Child;
 
 use super::{Children, Load, Loader};
 use crate::Error;
@@ -35,7 +35,7 @@ macro_rules! tuples {
         impl<$($T: Load),*> Load for ($($T,)*) {
             fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
                 loader.tree(|_loader| {
-                    $(let $item = Build::<$T>::child(_loader, "");)*
+                    $(let $item = Child::<$T>::child(_loader, "");)*
                     Some(($($item?,)*))
                 })
             }

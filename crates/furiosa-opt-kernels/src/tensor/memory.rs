@@ -101,13 +101,13 @@ pub trait Patch<'a, Old: Memory, New: Memory> {
 }
 
 /// Reads the children of a tree, each a `T`.
-pub trait Build<T> {
+pub trait Child<T> {
     /// The child `name`, empty for one that stands for its parent; `None` when it is absent.
     fn child(&mut self, name: &'static str) -> Option<T>;
 }
 
-/// A tree that `V` makes from its children alone, each read under its field's name.
-pub trait AutoLoad<V>: Sized {
+/// A tree that is built from its children alone, each read by `V` under its field's name.
+pub trait Build<V>: Sized {
     /// The tree of its children as `visitor` reads them, each of which it asks for; `None` when it
     /// lacks one.
     fn build(visitor: &mut V) -> Option<Self>;

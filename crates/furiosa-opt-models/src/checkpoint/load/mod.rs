@@ -1,6 +1,6 @@
 //! [`Load`] implementations for kernel trees.
 //!
-//! - A tree whose children load themselves is [`AutoLoad`]. One marked `#[transfer(manual)]` is
+//! - A tree whose children load themselves is [`Build`]. One marked `#[transfer(manual)]` is
 //!   implemented here, as [`Loader::rename`] of its derived `build` when only names differ.
 //! - A leaf the checkpoint stores in another form is [`Loader::leaf`] of a parser of one layer.
 //!   [`Target`] says how the leaf, or a tree that wraps it, takes what the parser reads.
@@ -11,7 +11,7 @@ use super::{Load, Loader, Reader};
 use crate::Error;
 use crate::checkpoint::tree::Source;
 use crate::tensor::{Dtype, TensorView};
-use furiosa_opt_kernels::tensor::memory::AutoLoad;
+use furiosa_opt_kernels::tensor::memory::Build;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{HostBuffer, HostTensor, M, Mapping, MaterializableScalar};
 
@@ -19,7 +19,7 @@ mod models;
 mod modules;
 pub(crate) mod quantization;
 
-impl<T: for<'a> AutoLoad<Loader<'a>>> Load for T {
+impl<T: for<'a> Build<Loader<'a>>> Load for T {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(T::build)
     }

@@ -26,7 +26,7 @@ use furiosa_opt_kernels::modules::feedforward::Mlp;
 use furiosa_opt_kernels::modules::linear::Linear;
 use furiosa_opt_kernels::modules::normalization::LayerNorm;
 use furiosa_opt_kernels::modules::rotary::Rotary;
-use furiosa_opt_kernels::tensor::memory::{Build, Memory};
+use furiosa_opt_kernels::tensor::memory::{Child, Memory};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 use std::marker::PhantomData;

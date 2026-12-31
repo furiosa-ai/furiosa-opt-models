@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::tensor::memory::Build;
+use furiosa_opt_kernels::tensor::memory::Child;
 
 use super::{Children, Load, View};
 use crate::Error;
@@ -634,7 +634,7 @@ impl<'a> Loader<'a> {
     }
 }
 
-impl<T: Load> Build<T> for Loader<'_> {
+impl<T: Load> Child<T> for Loader<'_> {
     fn child(&mut self, name: &'static str) -> Option<T> {
         if self.children.failed.is_some() {
             return None;
