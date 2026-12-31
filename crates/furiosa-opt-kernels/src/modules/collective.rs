@@ -2,11 +2,10 @@
 
 use crate::Module;
 use crate::functional::collective;
-use crate::functional::collective::gather::{
-    Fresh, InTiles, Pieces, Tile, Tiled, Whole, all_gather_tiles,
-};
+use crate::functional::collective::gather::{Fresh, InTiles, Pieces, Tile, Tiled, Whole};
 use crate::functional::collective::packed::{Hidden, Partial};
-use crate::functional::collective::{ChipMap, OutputScalar, Part, Rows, gather, packed};
+use crate::functional::collective::{ChipMap, Part, Rows};
+use crate::functional::elementwise::add;
 use crate::modules::elementwise::Add;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
@@ -58,7 +57,7 @@ impl<D: MaterializableScalar, V: AxisName, const N: usize>
         device: &mut Device,
         input: HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
     ) -> Self::Output {
-        gather::all_gather_parts(device, input)
+        collective::all_gather(device, input)
     }
 }
 
@@ -68,7 +67,7 @@ impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
     type Output = Rows<D, N, Pieces<S, N>, W>;
 
     fn forward(&self, device: &mut Device, input: &'x Rows<D, N, S, W>) -> Self::Output {
-        gather::all_gather_rows(device, input)
+        collective::all_gather(device, input)
     }
 }
 
@@ -83,7 +82,7 @@ where
     type Output = Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>;
 
     fn forward(&self, device: &mut Device, input: &'x Rows<D, N, S, W>) -> Self::Output {
-        all_gather_tiles(device, input, Live::all())
+        collective::all_gather(device, (input, Live::all()))
     }
 }
 
@@ -105,7 +104,10 @@ where
         device: &mut Device,
         input: &'x Live<&Rows<D, N, S, W>, S, B>,
     ) -> Self::Output {
-        input.with(all_gather_tiles(device, input.value(), input.interval()))
+        input.with(collective::all_gather(
+            device,
+            (*input.value(), input.interval()),
+        ))
     }
 }
 
@@ -139,18 +141,24 @@ impl<D: Scalar, C: M, S: M, E: M, R> Module<Live<DmTensor<D, m![1], C, S, E>, R>
     }
 }
 
-impl<D: OutputScalar, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N>, m![W]>>
+impl<D: Scalar, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N>, m![W]>>
     for AllReduce<N>
+where
+    HbmTensor<D, ChipMap<N>, m![W]>:
+        collective::AllReduce<Output = HbmTensor<D, ChipMap<N>, m![W]>>,
 {
     type Output = HbmTensor<D, ChipMap<N>, m![W]>;
 
     fn forward(&self, device: &mut Device, input: HbmTensor<D, ChipMap<N>, m![W]>) -> Self::Output {
-        collective::all_reduce_vector(device, input)
+        collective::all_reduce(device, input)
     }
 }
 
-impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
-    Module<HbmTensor<D, ChipMap<N>, m![R, W]>> for AllReduce<N>
+impl<D: Scalar, R: AxisName, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N>, m![R, W]>>
+    for AllReduce<N>
+where
+    HbmTensor<D, ChipMap<N>, m![R, W]>:
+        collective::AllReduce<Output = HbmTensor<D, ChipMap<N>, m![R, W]>>,
 {
     type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
 
@@ -159,7 +167,7 @@ impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
         device: &mut Device,
         input: HbmTensor<D, ChipMap<N>, m![R, W]>,
     ) -> Self::Output {
-        collective::all_reduce_matrix(device, input)
+        collective::all_reduce(device, input)
     }
 }
 
@@ -169,7 +177,7 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Module<Live<Hidden<R
     type Output = Partial<R, W, B, N>;
 
     fn forward(&self, device: &mut Device, input: Live<Hidden<R, W, N>, R, B>) -> Self::Output {
-        packed::reduce_packed(device, input)
+        collective::all_reduce(device, input)
     }
 }
 
@@ -183,6 +191,6 @@ impl<'x, 'z, R: AxisName, W: AxisName, B: AxisName, const N: usize>
         device: &mut Device,
         (residual, partial): (&'x Live<Hidden<R, W, N>, R, B>, &'z Partial<R, W, B, N>),
     ) -> Self::Output {
-        packed::add_partial(device, residual, partial)
+        add(device, (residual, partial))
     }
 }

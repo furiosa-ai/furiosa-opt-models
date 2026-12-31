@@ -6,7 +6,7 @@
 //! - Probabilities and the weighted sums are FP32, a sum in choice order; a BF16 sum rounds once.
 //! - Every op is generic over the chips its tensors lie on, each chip routing its own rows.
 
-use crate::functional::collective::{ChipMap, all_reduce_matrix};
+use crate::functional::collective::{ChipMap, all_reduce};
 use crate::functional::linear::experts::{Indices, Rows};
 use crate::functional::normalization::{Chunk, FeatureSlices};
 use crate::primitives;
@@ -255,7 +255,7 @@ pub fn reduce_experts<R: AxisName, K: AxisName, W: AxisName, const N: usize>(
     // A selection's row is nonzero on one chip, so the chips' rows add exactly.
     // SAFETY: the rows' selections in order; every cell keeps its address.
     let flat: HbmTensor<bf16, ChipMap<N>, m![{ Flat<R, K> }, W]> = unsafe { rows.view().alias() };
-    let flat = all_reduce_matrix(&mut *device, flat);
+    let flat = all_reduce(&mut *device, flat);
     // SAFETY: as above, back to the rows' selections.
     let rows: Rows<R, K, W, ChipMap<N>> = unsafe { flat.view().alias() };
     combine_experts(device, &rows, probabilities)

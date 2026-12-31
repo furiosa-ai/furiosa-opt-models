@@ -13,10 +13,11 @@ use std::marker::PhantomData;
 pub(crate) mod gather;
 pub mod packed;
 
-/// A slice's four columns of every 1024.
-type Columns<W> = Packets<m![W / 1024], m![W % 4 # 8], m![W % 4]>;
-/// The same of every row.
-type RowColumns<R, W> = Packets<m![R, W / 1024], m![W % 4 # 8], m![W % 4]>;
+/// A slice's four columns of every 1024, of every row of `Lead`.
+type RowColumns<Lead, W> = Packets<m![{ Lead }, W / 1024], m![W % 4 # 8], m![W % 4]>;
+
+/// The sum of rows `Lead` over `N` chips.
+struct Sum<Lead, W, const N: usize>(PhantomData<(Lead, W)>);
 
 // The chips whose parts make up the rows, as an axis of the rows.
 axes![Two = 2];
@@ -50,10 +51,9 @@ impl<W: AxisName, const N: usize> AxisName for Part<W, N> {
 pub type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
 pub(crate) type Rows<D, const N: usize, R, W> = HbmTensor<D, ChipMap<N>, m![R, W]>;
 type ReductionSlices<W> = m![W % 1024 / 128, W % 128 / 4];
-type Local<D, Chips, W> = DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![W / 1024, W % 4]>;
 /// A chip's rows in the sum's layout: each slice one part of every row.
-pub(crate) type RowsLocal<D, Chips, R, W> =
-    DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![R, W / 1024, W % 4]>;
+type RowsLocal<D, Chips, Lead, W> =
+    DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![{ Lead }, W / 1024, W % 4]>;
 
 /// The rows one pass of a sum of rows takes: the partner's rows of a pass take one 32-byte VRF
 /// packet for each row and kilofeature, at most 4 KiB.
@@ -71,137 +71,157 @@ impl<R: AxisName, W: AxisName> AxisName for Tile<R, W> {
     };
 }
 
-/// Floating-point storage supported by the chip sum.
-pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
-    /// Convert the completed f32 reduction to its output element type.
-    fn narrow<Chips: M, W: AxisName>(
-        device: &mut Device,
-        input: Local<f32, Chips, W>,
-    ) -> Local<Self, Chips, W>;
+/// A chip's part of a sum, by what it holds: [`all_reduce`].
+pub trait AllReduce {
+    type Output;
 
-    /// [`OutputScalar::narrow`] for every row of a sum of rows.
-    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
-        device: &mut Device,
-        input: RowsLocal<f32, Chips, R, W>,
-    ) -> RowsLocal<Self, Chips, R, W>;
+    fn execute(self, device: &mut Device) -> Self::Output;
 }
 
-impl OutputScalar for f32 {
-    fn narrow<Chips: M, W: AxisName>(
-        _: &mut Device,
-        input: Local<f32, Chips, W>,
-    ) -> Local<Self, Chips, W> {
-        input
-    }
-
-    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
-        _: &mut Device,
-        input: RowsLocal<f32, Chips, R, W>,
-    ) -> RowsLocal<Self, Chips, R, W> {
-        input
-    }
+/// A chip's part of a whole, by what it holds: [`all_gather`].
+pub trait AllGather<Out> {
+    fn execute(self, device: &mut Device) -> Out;
 }
 
-impl OutputScalar for bf16 {
-    fn narrow<Chips: M, W: AxisName>(
+/// The passes of a sum of rows.
+type Passes<R, W> = Symbol<Count<R, Tile<R, W>>>;
+
+impl<Lead: M + 'static, W: AxisName, const N: usize> Sum<Lead, W, N> {
+    /// The chips' `input` summed in FP32, a pair of chips a round.
+    fn of<D: MaterializableScalar + FetchCast<f32>>(
         device: &mut Device,
-        input: Local<f32, Chips, W>,
-    ) -> Local<Self, Chips, W> {
-        map(
-            device,
-            Map::<Local<Self, Chips, W>, Columns<W>>::cast(),
-            input.view(),
-        )
-    }
-
-    fn narrow_rows<Chips: M, R: AxisName, W: AxisName>(
-        device: &mut Device,
-        input: RowsLocal<f32, Chips, R, W>,
-    ) -> RowsLocal<Self, Chips, R, W> {
-        map(
-            device,
-            Map::<RowsLocal<Self, Chips, R, W>, RowColumns<R, W>>::cast(),
-            input.view(),
-        )
-    }
-}
-
-/// The sum of the chips' vectors, on every chip.
-pub(crate) fn all_reduce_vector<D: OutputScalar, W: AxisName, const N: usize>(
-    device: &mut Device,
-    input: HbmTensor<D, ChipMap<N>, m![W]>,
-) -> HbmTensor<D, ChipMap<N>, m![W]> {
-    const {
-        assert!(W::SIZE > 0 && W::SIZE % 1024 == 0 && W::SIZE <= 32768);
-    }
-    let input = contramap::<Local<D, ChipMap<N>, W>, { Transport::Tdma }, (), _>(device, &input);
-    let input =
-        contramap::<Local<f32, ChipMap<N>, W>, { Transport::Direct(Tu::Main) }, Columns<W>, _>(
-            &mut *device,
-            input.view(),
-        );
-    let mut sum = input;
-    #[unroll]
-    for round in 0..const { rounds(N) } {
-        sum = reduce_round(device, sum, round);
-    }
-    let sum = D::narrow::<ChipMap<N>, W>(device, sum);
-    contramap::<HbmTensor<D, ChipMap<N>, m![W]>, { Transport::Tdma }, (), _>(device, &sum)
-}
-
-/// Every row summed over the chips as the vector sum is: FP32 pairwise rounds, then one narrowing.
-pub(crate) fn all_reduce_matrix<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>(
-    device: &mut Device,
-    input: HbmTensor<D, ChipMap<N>, m![R, W]>,
-) -> HbmTensor<D, ChipMap<N>, m![R, W]> {
-    /// The passes of a sum of rows.
-    type Passes<R, W> = Symbol<Count<R, Tile<R, W>>>;
-    const { assert!(W::SIZE > 0 && W::SIZE % 1024 == 0 && W::SIZE <= 32768) };
-    let rows = input
-        .view()
-        .relabel::<ChipMap<N>, m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W]>();
-    let mut output: HbmTensor<D, ChipMap<N>, m![R, W]> = HbmTensor::new();
-    for pass in 0..<Passes<R, W> as M>::SIZE {
-        let tile = contramap::<RowsLocal<D, ChipMap<N>, Tile<R, W>, W>, { Transport::Tdma }, (), _>(
-            device,
-            rows.tile::<Passes<R, W>, 1, m![
-                { Passes<R, W> } = 1 # ({ Passes<R, W> }),
-                { Symbol<Tile<R, W>> },
-                W
-            ]>(pass),
-        );
+        input: RowsLocal<D, ChipMap<N>, Lead, W>,
+    ) -> RowsLocal<f32, ChipMap<N>, Lead, W> {
+        const { assert!(W::SIZE > 0 && W::SIZE % 1024 == 0 && W::SIZE <= 32768) };
         let mut sum = contramap::<
-            RowsLocal<f32, ChipMap<N>, Tile<R, W>, W>,
+            RowsLocal<f32, ChipMap<N>, Lead, W>,
             { Transport::Direct(Tu::Main) },
-            RowColumns<Tile<R, W>, W>,
+            RowColumns<Lead, W>,
             _,
-        >(&mut *device, tile.view());
+        >(&mut *device, input.view());
         #[unroll]
         for round in 0..const { rounds(N) } {
-            sum = reduce_rows_round::<_, Tile<R, W>, W>(device, sum, round);
+            let (low, high) = exchange(device, sum, round);
+            let high = contramap::<
+                VrfTensor<
+                    f32,
+                    ChipMap<N>,
+                    m![1 # 2],
+                    ReductionSlices<W>,
+                    m![{ Lead }, W / 1024, W % 4 # 8],
+                >,
+                { Transport::Direct(Tu::Sub) },
+                RowColumns<Lead, W>,
+                _,
+            >(&mut *device, high.view());
+            // Both partners use low + high, including when NaN operand order matters.
+            sum = map(
+                device,
+                Map::<RowsLocal<f32, ChipMap<N>, Lead, W>, RowColumns<Lead, W>>::on(|low| {
+                    low.narrow().add(&high).widen()
+                }),
+                low.view(),
+            );
         }
-        let target = output
-            .view_mut()
-            .relabel::<ChipMap<N>, m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W]>();
-        let sum = D::narrow_rows::<ChipMap<N>, Tile<R, W>, W>(device, sum);
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                sum.view(),
-                target.tile::<Passes<R, W>, 1, m![
-                    { Passes<R, W> } = 1 #{!} ({ Passes<R, W> }),
-                    { Symbol<Tile<R, W>> },
-                    W
-                ]>(pass),
-            ),
-        );
+        sum
     }
-    output
+
+    /// `sum` rounded once to BF16.
+    fn round(
+        device: &mut Device,
+        sum: RowsLocal<f32, ChipMap<N>, Lead, W>,
+    ) -> RowsLocal<bf16, ChipMap<N>, Lead, W> {
+        map(
+            device,
+            Map::<RowsLocal<bf16, ChipMap<N>, Lead, W>, RowColumns<Lead, W>>::cast(),
+            sum.view(),
+        )
+    }
+}
+
+macro_rules! sums {
+    ($($D:ty => |$device:ident, $sum:ident| $round:expr),*) => {$(
+        /// The sum of the chips' vectors, on every chip.
+        impl<W: AxisName, const N: usize> AllReduce for HbmTensor<$D, ChipMap<N>, m![W]> {
+            type Output = Self;
+
+            #[inline(always)]
+            fn execute(self, $device: &mut Device) -> Self {
+                let input = contramap::<
+                    RowsLocal<$D, ChipMap<N>, m![1], W>, { Transport::Tdma }, (), _,
+                >($device, &self);
+                let $sum = Sum::<m![1], W, N>::of($device, input);
+                let $sum = $round;
+                contramap::<Self, { Transport::Tdma }, (), _>($device, &$sum)
+            }
+        }
+
+        /// Every row summed over the chips as a vector is.
+        impl<R: AxisName, W: AxisName, const N: usize> AllReduce
+            for HbmTensor<$D, ChipMap<N>, m![R, W]>
+        {
+            type Output = Self;
+
+            #[inline(always)]
+            fn execute(self, $device: &mut Device) -> Self {
+                let rows = self
+                    .view()
+                    .relabel::<ChipMap<N>, m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W]>();
+                let mut output: Self = HbmTensor::new();
+                for pass in 0..<Passes<R, W> as M>::SIZE {
+                    let tile = contramap::<
+                        RowsLocal<$D, ChipMap<N>, m![{ Symbol<Tile<R, W>> }], W>,
+                        { Transport::Tdma },
+                        (),
+                        _,
+                    >(
+                        $device,
+                        rows.tile::<Passes<R, W>, 1, m![
+                            { Passes<R, W> } = 1 # ({ Passes<R, W> }),
+                            { Symbol<Tile<R, W>> },
+                            W
+                        ]>(pass),
+                    );
+                    let $sum = Sum::<m![{ Symbol<Tile<R, W>> }], W, N>::of($device, tile);
+                    let target = output
+                        .view_mut()
+                        .relabel::<ChipMap<N>, m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W]>();
+                    let $sum = $round;
+                    contramap::<_, { Transport::Tdma }, (), _>(
+                        $device,
+                        (
+                            $sum.view(),
+                            target.tile::<Passes<R, W>, 1, m![
+                                { Passes<R, W> } = 1 #{!} ({ Passes<R, W> }),
+                                { Symbol<Tile<R, W>> },
+                                W
+                            ]>(pass),
+                        ),
+                    );
+                }
+                output
+            }
+        }
+    )*};
+}
+
+sums!(f32 => |device, sum| sum, bf16 => |device, sum| Sum::round(device, sum));
+
+/// The sum over the chips in a fixed order of FP32 pairs, rounded once, on every chip.
+#[inline(always)]
+pub fn all_reduce<A: AllReduce>(device: &mut Device, args: A) -> A::Output {
+    args.execute(device)
+}
+
+/// Every chip's part on every chip, the parts in chip order.
+#[inline(always)]
+pub fn all_gather<Out, A: AllGather<Out>>(device: &mut Device, args: A) -> Out {
+    args.execute(device)
 }
 
 /// Each chip's partner in each round: round `r` pairs the chips whose indices differ in bit
 /// `r`. The first `rounds(N)` of the `N` rows are the rounds.
-pub(crate) const fn partners<const N: usize>() -> [[usize; N]; N] {
+const fn partners<const N: usize>() -> [[usize; N]; N] {
     let mut partners = [[0; N]; N];
     let (mut round, mut mask) = (0, 1);
     while mask < N {
@@ -217,7 +237,7 @@ pub(crate) const fn partners<const N: usize>() -> [[usize; N]; N] {
 
 /// Where each chip finds, in each round, the partial of the pair's chip whose round bit is
 /// `high`: its own (0) or its partner's (1).
-pub(crate) const fn selections<const N: usize>(high: bool) -> [[usize; N]; N] {
+const fn selections<const N: usize>(high: bool) -> [[usize; N]; N] {
     let mut selections = [[0; N]; N];
     let (mut round, mut mask) = (0, 1);
     while mask < N {
@@ -232,7 +252,7 @@ pub(crate) const fn selections<const N: usize>(high: bool) -> [[usize; N]; N] {
 }
 
 /// Both partials of each chip's pair in round `round`, the lower chip's first.
-pub(crate) fn exchange<const N: usize, Cluster: M, Slice: M, E: M>(
+fn exchange<const N: usize, Cluster: M, Slice: M, E: M>(
     device: &mut Device,
     input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
     round: usize,
@@ -273,7 +293,7 @@ pub(crate) fn exchange<const N: usize, Cluster: M, Slice: M, E: M>(
 }
 
 /// One butterfly exchange and canonical `low + high` FP32 sum in any vector-aligned layout.
-pub(crate) fn round<const N: usize, Cluster: M, Slice: M, E: M + 'static>(
+fn round<const N: usize, Cluster: M, Slice: M, E: M + 'static>(
     device: &mut Device,
     input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
     round: usize,
@@ -282,52 +302,8 @@ pub(crate) fn round<const N: usize, Cluster: M, Slice: M, E: M + 'static>(
     add(device, (low.view(), high.view()))
 }
 
-/// The pairwise sums of round `round`.
-pub(crate) fn reduce_round<const N: usize, W: AxisName>(
-    device: &mut Device,
-    input: Local<f32, ChipMap<N>, W>,
-    round: usize,
-) -> Local<f32, ChipMap<N>, W> {
-    let (low, high) = exchange(device, input, round);
-    let high = contramap::<
-        VrfTensor<f32, ChipMap<N>, m![1 # 2], ReductionSlices<W>, m![W / 1024, W % 4 # 8]>,
-        { Transport::Direct(Tu::Sub) },
-        Columns<W>,
-        _,
-    >(&mut *device, high.view());
-    // Both partners use low + high, including when NaN operand order matters.
-    map(
-        device,
-        Map::<Local<f32, ChipMap<N>, W>, Columns<W>>::on(|low| low.narrow().add(&high).widen()),
-        low.view(),
-    )
-}
-
-/// The pairwise sums of round `round`, every row at once.
-pub(crate) fn reduce_rows_round<const N: usize, R: AxisName, W: AxisName>(
-    device: &mut Device,
-    input: RowsLocal<f32, ChipMap<N>, R, W>,
-    round: usize,
-) -> RowsLocal<f32, ChipMap<N>, R, W> {
-    let (low, high) = exchange(device, input, round);
-    let high = contramap::<
-        VrfTensor<f32, ChipMap<N>, m![1 # 2], ReductionSlices<W>, m![R, W / 1024, W % 4 # 8]>,
-        { Transport::Direct(Tu::Sub) },
-        RowColumns<R, W>,
-        _,
-    >(&mut *device, high.view());
-    // Both partners use low + high, including when NaN operand order matters.
-    map(
-        device,
-        Map::<RowsLocal<f32, ChipMap<N>, R, W>, RowColumns<R, W>>::on(|low| {
-            low.narrow().add(&high).widen()
-        }),
-        low.view(),
-    )
-}
-
 /// Rounds of an all-reduce over `chips` chips, a power of two.
-pub(crate) const fn rounds(chips: usize) -> usize {
+const fn rounds(chips: usize) -> usize {
     assert!(
         chips.is_power_of_two(),
         "a pairwise all-reduce pairs the chips bit by bit"

@@ -1,7 +1,7 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
-use crate::functional::collective::{ChipMap, rounds};
-use crate::functional::elementwise::cast;
+use crate::functional::collective::{AllReduce, ChipMap, rounds};
+use crate::functional::elementwise::{Add, cast};
 use crate::functional::linear::panels::Count;
 use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Interleave;
@@ -25,100 +25,92 @@ type Time<W> = m![Tile % 4, W % 128 / 8];
 type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
 pub(crate) type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
 
-/// The chips' partial rows, whose sum [`add_partial`] takes with the residual.
-pub fn reduce_packed<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
-    _: &mut Device,
-    input: Live<Hidden<R, W, N>, R, B>,
-) -> Partial<R, W, B, N> {
-    Partial(input)
-}
+/// The chips' partial rows, whose sum the residual add takes with it.
+impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> AllReduce
+    for Live<Hidden<R, W, N>, R, B>
+{
+    type Output = Partial<R, W, B, N>;
 
-/// Residual and partial operands must share the same prefix block count; `residual` supplies it.
-pub fn add_partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
-    device: &mut Device,
-    residual: &Live<Hidden<R, W, N>, R, B>,
-    partial: &Partial<R, W, B, N>,
-) -> Live<Hidden<R, W, N>, R, B> {
-    let work = residual.with((residual.value(), partial.0.value()));
-    residual.with(add_packed(device, &work))
-}
-
-/// FP32 all-reduce followed by a BF16 residual add, in 32-row packed tiles.
-fn add_packed<'a, R: AxisName, W: AxisName, B: AxisName, const N: usize>(
-    device: &mut Device,
-    input: &Live<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>,
-) -> Hidden<R, W, N> {
-    const { assert!(B::SIZE.is_multiple_of(Tile::SIZE)) };
-    let &(residual, partial) = input.value();
-    add_to(device, residual, partial, input.interval().count::<Tile>())
-}
-
-fn add_to<R: AxisName, W: AxisName, const N: usize>(
-    device: &mut Device,
-    residual: &HbmTensor<bf16, ChipMap<N>, m![R, W]>,
-    partial: &HbmTensor<bf16, ChipMap<N>, m![R, W]>,
-    tiles: usize,
-) -> HbmTensor<bf16, ChipMap<N>, m![R, W]> {
-    const {
-        assert!(R::SIZE > 0 && R::SIZE.is_multiple_of(Tile::SIZE));
-        assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(128) && W::SIZE / 128 * 4 <= 256);
+    #[inline(always)]
+    fn execute(self, _: &mut Device) -> Self::Output {
+        Partial(self)
     }
-    let (residual, rows) = (
-        residual
-            .view()
-            .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
-        partial
-            .view()
-            .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
-    );
-    type RowTile<R, W> = m![{ Passes<R> } = 1 # ({ Passes<R> }), Tile, W];
-    let mut output: HbmTensor<bf16, ChipMap<N>, m![R, W]> = HbmTensor::new();
-    for pass in 0..tiles {
-        let tile = contramap::<Packed<bf16, W, N>, { Transport::Tdma }, (), _>(
-            device,
-            rows.tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass),
-        );
-        let mut sum = contramap::<
-            Packed<f32, W, N>,
-            { Transport::Direct(Tu::Main) },
-            Packets<Time<W>, Lanes<W>>,
-            _,
-        >(&mut *device, tile.view());
-        #[unroll]
-        for round in 0..const { rounds(N) } {
-            sum = super::round::<N, _, _, _>(device, sum, round);
+}
+
+/// The residual plus the chips' summed partial rows, in 32-row tiles; `residual` says which rows are
+/// live, and both operands must share them.
+impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Add
+    for (&Live<Hidden<R, W, N>, R, B>, &Partial<R, W, B, N>)
+{
+    type Output = Live<Hidden<R, W, N>, R, B>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (live, Partial(partial)) = self;
+        let (residual, partial) = (live.value(), partial.value());
+        const {
+            assert!(B::SIZE.is_multiple_of(Tile::SIZE));
+            assert!(R::SIZE > 0 && R::SIZE.is_multiple_of(Tile::SIZE));
+            assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(128) && W::SIZE / 128 * 4 <= 256);
         }
-        let rounded: Packed<bf16, W, N> = cast(device, sum);
-        let residual = contramap::<Packed<bf16, W, N>, { Transport::Tdma }, (), _>(
-            device,
-            residual.tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass),
+        let (residual, rows) = (
+            residual
+                .view()
+                .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
+            partial
+                .view()
+                .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
         );
-        let added: Packed<bf16, W, N> = zip_with(
-            device,
-            ZipWith::<Packed<bf16, W, N>, Interleave<m![Tile % 4], m![W % 128 / 8]>>::eights(
-                |pair, ()| pair.zip_add(),
-            ),
-            (residual.view(), rounded.view(), ()),
-        );
-        let target = output
-            .view_mut()
-            .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>();
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                added.view(),
-                target.tile::<m![{ Passes<R> }], 1, m![
-                    { Passes<R> } = 1 #{!} ({ Passes<R> }), Tile, W
-                ]>(pass),
-            ),
-        );
+        type RowTile<R, W> = m![{ Passes<R> } = 1 # ({ Passes<R> }), Tile, W];
+        let mut output: HbmTensor<bf16, ChipMap<N>, m![R, W]> = HbmTensor::new();
+        for pass in 0..live.interval().count::<Tile>() {
+            let tile = contramap::<Packed<bf16, W, N>, { Transport::Tdma }, (), _>(
+                device,
+                rows.tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass),
+            );
+            let mut sum = contramap::<
+                Packed<f32, W, N>,
+                { Transport::Direct(Tu::Main) },
+                Packets<Time<W>, Lanes<W>>,
+                _,
+            >(&mut *device, tile.view());
+            #[unroll]
+            for round in 0..const { rounds(N) } {
+                sum = super::round::<N, _, _, _>(device, sum, round);
+            }
+            let rounded: Packed<bf16, W, N> = cast(device, sum);
+            let residual = contramap::<Packed<bf16, W, N>, { Transport::Tdma }, (), _>(
+                device,
+                residual.tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass),
+            );
+            let added: Packed<bf16, W, N> = zip_with(
+                device,
+                ZipWith::<Packed<bf16, W, N>, Interleave<m![Tile % 4], m![W % 128 / 8]>>::eights(
+                    |pair, ()| pair.zip_add(),
+                ),
+                (residual.view(), rounded.view(), ()),
+            );
+            let target = output
+                .view_mut()
+                .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    added.view(),
+                    target.tile::<m![{ Passes<R> }], 1, m![
+                        { Passes<R> } = 1 #{!} ({ Passes<R> }), Tile, W
+                    ]>(pass),
+                ),
+            );
+        }
+        live.with(output)
     }
-    output
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functional::elementwise::add;
     use crate::tensor::scalar::Index;
     use furiosa_opt_std::runtime::launch;
 
@@ -130,12 +122,12 @@ mod tests {
     #[device(chip = 4)]
     fn reduce_add(
         device: &mut Device,
-        residual: &Operand,
-        partial: &Operand,
+        residual: Operand,
+        partial: Operand,
         count: &Index<m![4]>,
     ) -> Operand {
         let work = Live::<(), Capacity, Tile>::read_blocks(count);
-        add_packed(device, &work.with((residual, partial)))
+        add(device, (&work.with(residual), &Partial(work.with(partial)))).into_value()
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -176,7 +168,7 @@ mod tests {
                 .unwrap();
             let actual = launch(
                 reduce_add,
-                (&mut device, &residual_rows, &partial_rows, &count),
+                (&mut device, residual_rows, partial_rows, &count),
             )
             .await
             .unwrap()
