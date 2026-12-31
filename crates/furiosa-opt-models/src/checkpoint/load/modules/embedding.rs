@@ -1,7 +1,7 @@
 //! [`Load`] of a vocabulary's table, for its embedding and the head that shares its form.
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Target};
+use crate::checkpoint::load::Target;
 use crate::checkpoint::{Load, Loader, Reader};
 use crate::tensor::TensorView;
 use furiosa_opt_kernels::modules::language::Embedding;
@@ -11,7 +11,7 @@ use furiosa_opt_std::runtime::HostBuffer;
 /// The BF16 rows of a vocabulary's tokens, then zero rows up to `Vocabulary`.
 pub(in crate::checkpoint::load) fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<bf16, m![Vocabulary, Hidden]>, Error> {
+) -> Result<Reader<HostTensor<bf16, m![Vocabulary, Hidden]>>, Error> {
     // Check the tensor header before reading config so absent delta leaves stay cleanly optional.
     let (_, (_, shape)) = loader.header()?;
     let rows = loader.vocab_rows(shape, Vocabulary::SIZE)?;
@@ -30,7 +30,7 @@ pub(in crate::checkpoint::load) fn embedding_table<Vocabulary: AxisName, Hidden:
 impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, P> Load
     for Embedding<Vocabulary, Hidden, Chips, P>
 where
-    P: Target<HostReader<bf16, m![Vocabulary, Hidden]>>,
+    P: Target<Reader<HostTensor<bf16, m![Vocabulary, Hidden]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {

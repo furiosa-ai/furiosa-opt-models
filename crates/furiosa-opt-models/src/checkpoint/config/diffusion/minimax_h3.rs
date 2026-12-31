@@ -31,6 +31,36 @@ pub(crate) struct Shifts {
     pub(crate) audio: f64,
 }
 
+impl Shifts {
+    /// Reads the shifts of the pipeline index.
+    fn read(index: &Value) -> Result<Self, Refusal> {
+        #[derive(Deserialize)]
+        struct Pipeline {
+            #[serde(rename = "_minimax_h3")]
+            h3: Section,
+            scheduler: Option<Value>,
+        }
+        #[derive(Deserialize)]
+        struct Section {
+            schema_version: Option<usize>,
+            partition: String,
+            sigma_shift_scales: Shifts,
+        }
+        let Pipeline { h3, scheduler } = parse(index)?;
+        fixed(
+            "_minimax_h3.schema_version",
+            h3.schema_version.unwrap_or(1),
+            1,
+        )?;
+        fixed("_minimax_h3.partition", h3.partition.as_str(), "fl2va")?;
+        fixed("scheduler", scheduler, None)?;
+        let shifts = h3.sigma_shift_scales;
+        positive("_minimax_h3.sigma_shift_scales.video", shifts.video)?;
+        positive("_minimax_h3.sigma_shift_scales.audio", shifts.audio)?;
+        Ok(shifts)
+    }
+}
+
 /// Finite latent means and positive finite deviations, at their checkpoint precision.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Statistics<const CHANNELS: usize> {
@@ -69,34 +99,6 @@ impl<const CHANNELS: usize> Statistics<CHANNELS> {
             std: array("latents_std", read.latents_std)?,
         })
     }
-}
-
-/// Reads the shifts of the pipeline index.
-fn shifts(index: &Value) -> Result<Shifts, Refusal> {
-    #[derive(Deserialize)]
-    struct Pipeline {
-        #[serde(rename = "_minimax_h3")]
-        h3: Section,
-        scheduler: Option<Value>,
-    }
-    #[derive(Deserialize)]
-    struct Section {
-        schema_version: Option<usize>,
-        partition: String,
-        sigma_shift_scales: Shifts,
-    }
-    let Pipeline { h3, scheduler } = parse(index)?;
-    fixed(
-        "_minimax_h3.schema_version",
-        h3.schema_version.unwrap_or(1),
-        1,
-    )?;
-    fixed("_minimax_h3.partition", h3.partition.as_str(), "fl2va")?;
-    fixed("scheduler", scheduler, None)?;
-    let shifts = h3.sigma_shift_scales;
-    positive("_minimax_h3.sigma_shift_scales.video", shifts.video)?;
-    positive("_minimax_h3.sigma_shift_scales.audio", shifts.audio)?;
-    Ok(shifts)
 }
 
 /// Checks the joint transformer's config and reads its rotary base.
@@ -445,6 +447,15 @@ pub(crate) struct Inputs {
 /// Checks the pipeline index, each component's `config.json`, and the documents beside the video and
 /// audio weights.
 pub(crate) fn check(source: View<'_>) -> Result<Inputs, Error> {
+    /// What `parse` takes from the document `name`.
+    fn read<T>(
+        source: View<'_>,
+        name: &str,
+        parse: fn(&Value) -> Result<T, Refusal>,
+    ) -> Result<T, Error> {
+        parse(source.object(name)?).map_err(|refusal| refusal.at(name))
+    }
+
     let layout = Layout {
         transformer: Component::read(source, "transformer", "MiniMaxH3DiTModel")?,
         text_encoder: Component::read(source, "text_encoder", "MiniMaxH3Qwen3VLHFEncoder")?,
@@ -452,38 +463,29 @@ pub(crate) fn check(source: View<'_>) -> Result<Inputs, Error> {
         audio_vae: Component::read(source, "audio_vae", "MiniMaxH3AudioVAE")?,
     };
     let inputs = Inputs {
-        shifts: checked(source, INDEX, shifts)?,
-        rope_theta: checked(source, &layout.transformer.config_name(), transformer)?,
-        text_encoder: checked(
+        shifts: read(source, INDEX, Shifts::read)?,
+        rope_theta: read(source, &layout.transformer.config_name(), transformer)?,
+        text_encoder: read(
             source,
             &layout.text_encoder.config_name(),
             TextEncoder::read,
         )?,
-        video: checked(source, &layout.video_vae.config_name(), video)?,
-        audio: checked(source, &layout.audio_vae.config_name(), audio)?,
+        video: read(source, &layout.video_vae.config_name(), video)?,
+        audio: read(source, &layout.audio_vae.config_name(), audio)?,
         layout,
     };
     let layout = &inputs.layout;
-    checked(
+    read(
         source,
         &layout.video_vae.weights_name("config.json"),
         video_source,
     )?;
-    checked(
+    read(
         source,
         &layout.audio_vae.weights_name("metadata.json"),
         audio_source,
     )?;
     Ok(inputs)
-}
-
-/// What `read` takes from the document `name`.
-fn checked<T>(
-    source: View<'_>,
-    name: &str,
-    read: fn(&Value) -> Result<T, Refusal>,
-) -> Result<T, Error> {
-    read(source.object(name)?).map_err(|refusal| refusal.at(name))
 }
 
 #[cfg(test)]
@@ -601,10 +603,10 @@ pub(crate) mod tests {
         let changed = |path: &str, value: Value| {
             let mut document = index.clone();
             *document.pointer_mut(path).unwrap() = value;
-            shifts(&document)
+            Shifts::read(&document)
         };
         assert_eq!(
-            shifts(index),
+            Shifts::read(index),
             Ok(Shifts {
                 video: 2.0,
                 audio: 1.0

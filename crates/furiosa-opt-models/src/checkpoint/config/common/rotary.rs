@@ -186,15 +186,15 @@ impl Document {
             ));
         }
         let read: Parameters = parse(&Value::Object(fields.clone()))?;
-        let theta = agree("rope_theta", read.rope_theta, self.rope_theta)?
+        let theta = Self::agree("rope_theta", read.rope_theta, self.rope_theta)?
             .ok_or_else(|| Refusal::Invalid("missing field `rope_theta`".into()))?;
-        let fraction = agree(
+        let fraction = Self::agree(
             "partial_rotary_factor",
             read.partial_rotary_factor,
             self.partial_rotary_factor,
         )?;
         fixed("partial_rotary_factor", fraction.unwrap_or(1.0), 1.0)?;
-        let kind = match agree("rope_type", read.rope_type.clone(), read.alias.clone())? {
+        let kind = match Self::agree("rope_type", read.rope_type.clone(), read.alias.clone())? {
             Some(kind) => kind,
             // Only a base and its rotated fraction stand without a kind.
             None if (fields.keys())
@@ -209,7 +209,7 @@ impl Document {
             }
         };
         // Transformers takes the declared context where a rescaling names no trained one.
-        let original = agree(
+        let original = Self::agree(
             "original_max_position_embeddings",
             read.original_max_position_embeddings,
             self.original_max_position_embeddings,
@@ -238,7 +238,7 @@ impl Document {
         let scaling = match kind.as_str() {
             "default" => Scaling::Default,
             "linear" => Scaling::Linear {
-                factor: factor(read.factor)?,
+                factor: read.factor(None)?,
             },
             "llama3" => read.llama3(trained()?)?,
             "yarn" => {
@@ -248,7 +248,7 @@ impl Document {
                     (true, Some(declared)) => Some(declared.get() as f64 / trained()?),
                     _ => None,
                 };
-                read.yarn(factor(read.factor.or(implied))?, trained()?)?
+                read.yarn(read.factor(implied)?, trained()?)?
             }
             other => {
                 return Err(Refusal::Unsupported(format!(
@@ -262,9 +262,34 @@ impl Document {
             temperature,
         })
     }
+
+    /// The value two spellings of one field give, refusing two that differ.
+    fn agree<T: PartialEq + Debug>(
+        field: &str,
+        nested: Option<T>,
+        outer: Option<T>,
+    ) -> Result<Option<T>, Refusal> {
+        match (nested, outer) {
+            (Some(nested), Some(outer)) if nested != outer => Err(Refusal::Invalid(format!(
+                "{field}: found {nested:?} and {outer:?}"
+            ))),
+            (nested, outer) => Ok(nested.or(outer)),
+        }
+    }
 }
 
 impl Parameters {
+    /// The factor of a rescaling, at least one: the one given, else the `implied`.
+    fn factor(&self, implied: Option<f64>) -> Result<f64, Refusal> {
+        match self.factor.or(implied) {
+            Some(factor) if factor.is_finite() && factor >= 1.0 => Ok(factor),
+            Some(factor) => Err(Refusal::Invalid(format!(
+                "factor: found {factor}, expected >= 1"
+            ))),
+            None => Err(Refusal::Invalid("missing field `factor`".into())),
+        }
+    }
+
     fn llama3(&self, original: f64) -> Result<Scaling, Refusal> {
         let given = |field: &str, value: Option<f64>| match value {
             Some(value) => positive(field, value),
@@ -274,7 +299,7 @@ impl Parameters {
         let high = given("high_freq_factor", self.high_freq_factor)?;
         match high > low {
             true => Ok(Scaling::Llama3 {
-                factor: factor(self.factor)?,
+                factor: self.factor(None)?,
                 low,
                 high,
                 original,
@@ -311,31 +336,6 @@ impl Parameters {
             truncate: self.truncate.unwrap_or(true),
             amplitude: positive("attention_factor", self.attention_factor.unwrap_or(implied))?,
         })
-    }
-}
-
-/// The factor of a rescaling, at least one.
-fn factor(found: Option<f64>) -> Result<f64, Refusal> {
-    match found {
-        Some(factor) if factor.is_finite() && factor >= 1.0 => Ok(factor),
-        Some(factor) => Err(Refusal::Invalid(format!(
-            "factor: found {factor}, expected >= 1"
-        ))),
-        None => Err(Refusal::Invalid("missing field `factor`".into())),
-    }
-}
-
-/// The value two spellings of one field give, refusing two that differ.
-fn agree<T: PartialEq + Debug>(
-    field: &str,
-    nested: Option<T>,
-    outer: Option<T>,
-) -> Result<Option<T>, Refusal> {
-    match (nested, outer) {
-        (Some(nested), Some(outer)) if nested != outer => Err(Refusal::Invalid(format!(
-            "{field}: found {nested:?} and {outer:?}"
-        ))),
-        (nested, outer) => Ok(nested.or(outer)),
     }
 }
 

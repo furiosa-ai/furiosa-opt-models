@@ -4,7 +4,7 @@ use super::rounded::round_f32;
 use crate::Error;
 use crate::checkpoint::codec::split;
 use crate::checkpoint::config::diffusion::minimax_h3::LATENT_CHANNELS as CHANNELS;
-use crate::checkpoint::load::{HostReader, RawReader, Target};
+use crate::checkpoint::load::Target;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
@@ -91,8 +91,8 @@ impl<Attention: Load, FeedForward: Load, Norm: Load, Scale: Load> Load
 impl<C: M + 'static, T, B> Load for Folded<C, T, B>
 where
     (T, B): Target<(
-        HostReader<bf16, m![{ C }, { InputLayout }]>,
-        HostReader<f32, m![{ C }, { InputBiasLayout }]>,
+        Reader<HostTensor<bf16, m![{ C }, { InputLayout }]>>,
+        Reader<HostTensor<f32, m![{ C }, { InputBiasLayout }]>>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -122,8 +122,26 @@ where
                 let (((quant, quant_bias), embed), bias) =
                     children.node(quant.zip(quant_bias).zip(embed).zip(bias))?;
                 let embedding = embed.clone();
-                let weight =
-                    Reader::new(move || Ok(folded_parts(&quant.read()?, &embedding.read()?)));
+                // The split coefficients of the embedding applied after the convolution.
+                let weight = Reader::new(move || {
+                    let (quant, embed) = (quant.read()?, embedding.read()?);
+                    let mut parts = vec![bf16::from_f32(0.0); Hidden::SIZE * Parts::SIZE];
+                    for (row, embedded) in embed.chunks_exact(CHANNELS).enumerate() {
+                        for input in 0..CHANNELS {
+                            let product: f64 = (0..CHANNELS)
+                                .map(|middle| {
+                                    f64::from(embedded[middle])
+                                        * f64::from(quant[middle * CHANNELS + input])
+                                })
+                                .sum();
+                            let (high, low) = split(product as f32);
+                            let at = row * Parts::SIZE + input;
+                            (parts[at], parts[at + CHANNELS], parts[at + 2 * CHANNELS]) =
+                                (high, high, low);
+                        }
+                    }
+                    Ok(parts)
+                });
                 // The convolution's bias embedded, plus the embedding's own.
                 let bias = Reader::new(move || {
                     let (quant, embed, offsets) = (quant_bias.read()?, embed.read()?, bias.read()?);
@@ -148,24 +166,6 @@ where
             })
         })
     }
-}
-
-/// The split coefficients of the embedding `embed` applied after the convolution `quant`.
-fn folded_parts(quant: &[f32], embed: &[f32]) -> Vec<bf16> {
-    let mut parts = vec![bf16::from_f32(0.0); Hidden::SIZE * Parts::SIZE];
-    for (row, embedded) in embed.chunks_exact(CHANNELS).enumerate() {
-        for input in 0..CHANNELS {
-            let product: f64 = (0..CHANNELS)
-                .map(|middle| {
-                    f64::from(embedded[middle]) * f64::from(quant[middle * CHANNELS + input])
-                })
-                .sum();
-            let (high, low) = split(product as f32);
-            let at = row * Parts::SIZE + input;
-            (parts[at], parts[at + CHANNELS], parts[at + 2 * CHANNELS]) = (high, high, low);
-        }
-    }
-    parts
 }
 
 // video::parameters::Dense
@@ -247,14 +247,14 @@ where
 impl<C: M + 'static, T, B> Load for Fused<C, T, B>
 where
     (T, T, T): Target<(
-        HostReader<bf16, QkvWeightLayout>,
-        HostReader<bf16, QkvWeightLayout>,
-        HostReader<bf16, QkvWeightLayout>,
+        Reader<HostTensor<bf16, QkvWeightLayout>>,
+        Reader<HostTensor<bf16, QkvWeightLayout>>,
+        Reader<HostTensor<bf16, QkvWeightLayout>>,
     )>,
     (B, B, B): Target<(
-        HostReader<f32, QkvBiasLayout>,
-        HostReader<f32, QkvBiasLayout>,
-        HostReader<f32, QkvBiasLayout>,
+        Reader<HostTensor<f32, QkvBiasLayout>>,
+        Reader<HostTensor<f32, QkvBiasLayout>>,
+        Reader<HostTensor<f32, QkvBiasLayout>>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -341,7 +341,7 @@ fn row_map(part: usize) -> impl Iterator<Item = (usize, usize)> {
     })
 }
 
-fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<RawReader<f32>, Error> {
+fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Reader<Vec<f32>>, Error> {
     let values = loader.floats(shape)?;
     Ok(values.map(|values| values.into_iter().map(round_f32).collect()))
 }

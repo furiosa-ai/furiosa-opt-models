@@ -268,6 +268,12 @@ impl TensorView<'_> {
         }
     }
 
+    /// The scales stored in a float dtype, each finite and positive.
+    pub(crate) fn scales(&self) -> Result<Vec<f32>, String> {
+        let scales = self.floats().expect("a scale dtype was admitted");
+        scales.into_iter().map(positive).collect()
+    }
+
     /// Whether chip mapping `C` names an axis stored by element mapping `S`.
     pub(crate) fn splits<C: M, S: M>() -> bool {
         let chips = C::to_value().idents();

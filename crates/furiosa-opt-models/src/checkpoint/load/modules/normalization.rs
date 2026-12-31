@@ -1,7 +1,7 @@
 //! [`Load`] implementations for normalizations.
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Layers, Target};
+use crate::checkpoint::load::{Layers, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::normalization::head::{HeadNorm, Replicated};
 use furiosa_opt_kernels::modules::normalization::{LayerNorm, RmsNorm, UnitRmsNorm};
@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 impl<Width: AxisName, const EPSILON: usize, Chips: M + 'static, T> Load
     for UnitRmsNorm<Width, EPSILON, Chips, T>
 where
-    T: Target<HostReader<bf16, m![{ Chips }, { m![Width] }]>>,
+    T: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![Width] }]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -34,7 +34,7 @@ where
 
 impl<W: Load, Epsilon, const EPSILON: usize> Load for LayerNorm<W, Epsilon, EPSILON>
 where
-    Epsilon: Target<HostReader<f32, m![{ m![1] }, { m![1] }]>>,
+    Epsilon: Target<Reader<HostTensor<f32, m![{ m![1] }, { m![1] }]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -55,16 +55,17 @@ where
 
 // HeadNorm
 
-impl<Head: AxisName, Chips: M + 'static, T> Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>
+impl<Head: AxisName, Chips: M + 'static, T>
+    Target<Reader<HostTensor<f32, m![{ Chips }, { m![Head] }]>>>
     for Parameter<Replicated<Head>, Chips, T>
 where
-    T: Target<HostReader<bf16, m![{ Chips }, { Replicated<Head> }]>>,
+    T: Target<Reader<HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]>>>,
 {
     fn depth() -> Option<usize> {
         T::depth()
     }
 
-    fn fill(layers: Layers<HostReader<f32, m![{ Chips }, { m![Head] }]>>) -> Self {
+    fn fill(layers: Layers<Reader<HostTensor<f32, m![{ Chips }, { m![Head] }]>>>) -> Self {
         let gains = layers.map(|gain| {
             gain.map(|gain| {
                 let replicated = gain.into_vec();
@@ -84,8 +85,8 @@ where
 impl<Head: AxisName, Chips: M + 'static, P, Epsilon, const EPSILON: usize, Rotated: AxisName> Load
     for HeadNorm<Head, Chips, P, Epsilon, EPSILON, Rotated>
 where
-    P: Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>,
-    Epsilon: Target<HostReader<f32, m![{ Chips }, { m![1] }]>>,
+    P: Target<Reader<HostTensor<f32, m![{ Chips }, { m![Head] }]>>>,
+    Epsilon: Target<Reader<HostTensor<f32, m![{ Chips }, { m![1] }]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {

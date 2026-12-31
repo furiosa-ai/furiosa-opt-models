@@ -21,47 +21,18 @@ impl Memory for host::Dram {
         HostLeaf<D, Chip, Element>;
 }
 
-/// The host bytes of one layer of a leaf, which every clone shares.
-#[derive(Clone)]
-pub(crate) enum Image {
-    /// The bytes that each of several chips holds, kept once.
-    Replicated(Arc<HostBuffer>),
-    /// Each chip's own bytes, chip after chip.
-    Sharded(Arc<HostBuffer>),
-}
-
-impl Image {
-    /// Keeps the bytes of one of the `chips` of `image` when all of them hold equal bytes.
-    pub(crate) fn new(image: HostBuffer, chips: usize) -> Self {
-        if chips > 1 {
-            let (first, rest) = image.split_at(image.len() / chips);
-            if rest.chunks(first.len().max(1)).all(|other| other == first) {
-                return Self::Replicated(Arc::new(HostBuffer::from_vec(first.to_vec())));
-            }
-        }
-        Self::Sharded(Arc::new(image))
-    }
-
-    /// Runs `copy` on the bytes of all `chips`; those of a replicated layer exist for this call
-    /// alone.
-    pub(crate) fn with_chips<R>(&self, chips: usize, copy: impl FnOnce(&HostBuffer) -> R) -> R {
-        match self {
-            Self::Replicated(image) => copy(&HostBuffer::from_vec(image.repeat(chips))),
-            Self::Sharded(image) => copy(image),
-        }
-    }
-}
-
 /// The host bytes of one leaf for the chips `Chip`, which every clone shares.
 pub struct HostLeaf<D: MaterializableScalar, Chip: M, Element: M> {
-    layers: Vec<Image>,
+    /// Each layer's bytes, outermost first: one chip's if every chip holds equal ones, as its flag
+    /// says, else each chip's in turn.
+    layers: Vec<(Arc<HostBuffer>, bool)>,
     tie: Option<u64>,
     leaf: PhantomData<fn() -> (D, Chip, Element)>,
 }
 
 impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> HostLeaf<D, Chip, Element> {
     /// The leaf of these layers, outermost first, tied to the others of `tie`.
-    pub(crate) fn new(layers: Vec<Image>, tie: Option<u64>) -> Self {
+    pub(crate) fn new(layers: Vec<(Arc<HostBuffer>, bool)>, tie: Option<u64>) -> Self {
         assert_eq!(
             layers.len(),
             Source::<D, Chip, Element>::depth().unwrap_or(1)
@@ -73,8 +44,28 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> HostLeaf<
         }
     }
 
-    pub(crate) fn layers(&self) -> &[Image] {
+    /// The layer whose bytes on every chip are `image`, one chip's kept alone when all are equal.
+    pub(crate) fn pack_layer(image: HostBuffer) -> (Arc<HostBuffer>, bool) {
+        if Chip::SIZE > 1 {
+            let (first, rest) = image.split_at(image.len() / Chip::SIZE);
+            if rest.chunks(first.len().max(1)).all(|other| other == first) {
+                return (Arc::new(HostBuffer::from_vec(first.to_vec())), true);
+            }
+        }
+        (Arc::new(image), false)
+    }
+
+    pub(crate) fn layers(&self) -> &[(Arc<HostBuffer>, bool)] {
         &self.layers
+    }
+
+    /// Runs `copy` on the bytes every chip holds of layer `at`; those of a replicated layer exist
+    /// for this call alone.
+    pub(crate) fn with_chips<R>(&self, at: usize, copy: impl FnOnce(&HostBuffer) -> R) -> R {
+        match &self.layers[at] {
+            (image, true) => copy(&HostBuffer::from_vec(image.repeat(Chip::SIZE))),
+            (image, false) => copy(image),
+        }
     }
 
     /// What the leaves tied to this one share with it, if a load or a download tied it.

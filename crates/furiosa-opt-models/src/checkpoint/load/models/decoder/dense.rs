@@ -88,17 +88,18 @@ fn cache_scales(loader: &mut Loader<'_>, layers: usize) -> Result<(), Error> {
 
 // Config-derived SplitHalf rotary table
 
-/// The table a load reads for dimensions `C`.
-type Table<const C: Config> = m![
-    { Symbol<Rotations<C>> },
-    { Symbol<Row<Head>> },
-    OutputHalf,
-    InputHalf
-];
-
 /// Every position's rotation, then where the queries are tempered every one times its temperature;
 /// an update, which has no config, leaves the table out.
-impl<const C: Config> Load for SplitHalf<Head, Source<bf16, Chip, Table<C>>> {
+impl<const C: Config> Load
+    for SplitHalf<
+        Head,
+        Source<
+            bf16,
+            Chip,
+            m![{ Symbol<Rotations<C>> }, { Symbol<Row<Head>> }, OutputHalf, InputHalf],
+        >,
+    >
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let table = |frequency| Self {
             frequency: Source::new([frequency]),
@@ -160,7 +161,14 @@ mod tests {
         }
     }
 
-    type Loaded<const C: Config> = SplitHalf<Head, Source<bf16, Chip, Table<C>>>;
+    type Loaded<const C: Config> = SplitHalf<
+        Head,
+        Source<
+            bf16,
+            Chip,
+            m![{ Symbol<Rotations<C>> }, { Symbol<Row<Head>> }, OutputHalf, InputHalf],
+        >,
+    >;
 
     /// A query's rotation is its key's times `1 + 0.1 * ln(1 + floor(position / 16384))`.
     #[test]

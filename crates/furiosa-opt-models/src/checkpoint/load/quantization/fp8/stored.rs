@@ -5,26 +5,14 @@ use std::iter;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::codec::positive;
 use crate::checkpoint::{Children, Loader, Reader};
-use crate::tensor::{Dtype, TensorView};
+use crate::tensor::Dtype;
 
 /// The outputs and inputs of a block that shares one scale.
-const GROUP: usize = 128;
+pub(super) const GROUP: usize = 128;
 
 /// Accepted weight-scale spellings, canonical first: both multiply the E4M3 weight.
 pub(super) const SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
-
-/// A checkpoint's `[out / 128, in / 128]` block scales `grid` in the device form `BlockScales`: a pair
-/// of input blocks after another, each block row once per four output rows.
-pub(super) fn pairs<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec<f32> {
-    let blocks = In::SIZE / GROUP;
-    (0..blocks / 2)
-        .flat_map(|pair| (0..Out::SIZE / 4).map(move |tile| (pair, tile)))
-        .flat_map(|(pair, tile)| [0, 1].map(|block| tile * 4 / GROUP * blocks + 2 * pair + block))
-        .map(|at| grid[at])
-        .collect()
-}
 
 /// Readers of the native E4M3 codes at `loader`'s current position and of their finite positive
 /// channel scales.
@@ -33,7 +21,10 @@ pub(super) fn channels<In: M + 'static, Out: M + 'static>(
 ) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
     let shape = [Out::SIZE, In::SIZE];
     let codes = loader.reader(
-        |dtype, stored| admit_codes(dtype, stored, &shape),
+        |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
+            true => Ok(()),
+            false => Err(format!("expected E4M3 codes of shape {shape:?}")),
+        },
         |view| view.codes(),
     )?;
     let scales = loader.reader_of(
@@ -46,22 +37,9 @@ pub(super) fn channels<In: M + 'static, Out: M + 'static>(
                 Out::SIZE
             )),
         },
-        scales,
+        |view| view.scales(),
     )?;
     Ok((codes, scales))
-}
-
-/// The scales `view` stores in BF16 or FP32, each finite and positive.
-fn scales(view: &TensorView<'_>) -> Result<Vec<f32>, String> {
-    let scales = view.floats().expect("a scale dtype was admitted");
-    scales.into_iter().map(positive).collect()
-}
-
-fn admit_codes(dtype: Dtype, stored: &[usize], shape: &[usize]) -> Result<(), String> {
-    match dtype == Dtype::F8E4M3 && stored == shape {
-        true => Ok(()),
-        false => Err(format!("expected E4M3 codes of shape {shape:?}")),
-    }
 }
 
 /// [`channels`] whose scales are read into BF16, refused unless each is exact there.
@@ -118,7 +96,7 @@ pub(super) fn grid<In: M + 'static, Out: M + 'static>(
                 false => Err("expected FP32 or BF16 scales".into()),
             }
         },
-        scales,
+        |view| view.scales(),
     )
 }
 
@@ -139,7 +117,10 @@ pub(super) fn folded<In: M + 'static, Out: M + 'static>(
     let shape = [Out::SIZE, In::SIZE];
     let mut children = Children::default();
     let codes = children.ask(loader.reader(
-        |dtype, stored| admit_codes(dtype, stored, &shape),
+        |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
+            true => Ok(()),
+            false => Err(format!("expected E4M3 codes of shape {shape:?}")),
+        },
         |view| Ok(view.data().to_vec()),
     ))?;
     let names = SPELLINGS.map(|spelling| loader.sibling(spelling));

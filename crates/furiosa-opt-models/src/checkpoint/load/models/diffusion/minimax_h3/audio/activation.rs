@@ -2,8 +2,8 @@
 
 use crate::Error;
 use crate::checkpoint::codec::split;
-use crate::checkpoint::load::{HostReader, RawReader, Target};
-use crate::checkpoint::{Children, Load, Loader};
+use crate::checkpoint::load::Target;
+use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::snake::{AntiAliased, Snake};
 use furiosa_opt_kernels::modules::convolution::{Convolution, ConvolutionTranspose};
 use furiosa_opt_std::prelude::*;
@@ -13,9 +13,9 @@ use std::marker::PhantomData;
 impl<C: AxisName, Chips: M + 'static, I, F> Load for Snake<C, Chips, I, F>
 where
     (I, I, F): Target<(
-        HostReader<i32, m![{ Chips }, { m![C] }]>,
-        HostReader<i32, m![{ Chips }, { m![C] }]>,
-        HostReader<f32, m![{ Chips }, { m![C] }]>,
+        Reader<HostTensor<i32, m![{ Chips }, { m![C] }]>>,
+        Reader<HostTensor<i32, m![{ Chips }, { m![C] }]>>,
+        Reader<HostTensor<f32, m![{ Chips }, { m![C] }]>>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -61,29 +61,9 @@ where
     }
 }
 
-fn lowpass(taps: &[f32]) -> Vec<bf16> {
-    let mut band = Vec::with_capacity(512);
-    for lane in 0..8 {
-        for part in 0..2 {
-            for term in 0..2 {
-                for reach in 0..16 {
-                    let tap = (16 * term + reach) as isize - 2 * lane as isize;
-                    let weight = if (0..12).contains(&tap) {
-                        taps[tap as usize]
-                    } else {
-                        0.0
-                    };
-                    band.push(<[bf16; 2]>::from(split(weight))[part]);
-                }
-            }
-        }
-    }
-    band
-}
-
 impl<C: AxisName, Chips: M + 'static, U, D, I, F> Load for AntiAliased<C, Chips, U, D, I, F>
 where
-    (U, D): Target<(RawReader<bf16>, RawReader<bf16>)>,
+    (U, D): Target<(Reader<Vec<bf16>>, Reader<Vec<bf16>>)>,
     Snake<C, Chips, I, F>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -124,7 +104,25 @@ where
                         }
                         band.repeat(Chips::SIZE)
                     }),
-                    down.map(|taps| lowpass(&taps).repeat(Chips::SIZE)),
+                    down.map(|taps| {
+                        let mut band = Vec::with_capacity(512);
+                        for lane in 0..8 {
+                            for part in 0..2 {
+                                for term in 0..2 {
+                                    for reach in 0..16 {
+                                        let tap = (16 * term + reach) as isize - 2 * lane as isize;
+                                        let weight = if (0..12).contains(&tap) {
+                                            taps[tap as usize]
+                                        } else {
+                                            0.0
+                                        };
+                                        band.push(<[bf16; 2]>::from(split(weight))[part]);
+                                    }
+                                }
+                            }
+                        }
+                        band.repeat(Chips::SIZE)
+                    }),
                 ))
             }))?;
             let snake = children.ask(l.field("snake", "act", Snake::<C, Chips, I, F>::load))?;

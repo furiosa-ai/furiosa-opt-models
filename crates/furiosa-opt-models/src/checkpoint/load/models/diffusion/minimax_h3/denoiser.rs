@@ -14,9 +14,8 @@ use furiosa_opt_std::prelude::*;
 
 use super::images;
 use crate::Error;
-use crate::checkpoint::load::{HostReader, RawReader, Target};
-use crate::checkpoint::loader::Reader;
-use crate::checkpoint::{Children, Load, Loader};
+use crate::checkpoint::load::Target;
+use crate::checkpoint::{Children, Load, Loader, Reader};
 
 // TiedHeads
 
@@ -60,33 +59,35 @@ impl<VM: Load, VN: Load, VP: Load, AM: Load, AN: Load, AP: Load> Load
 
 // BlockWeights
 
-/// Features of a block's joined gate and up rows.
-type Gated = Rows<{ 2 * Expanded::SIZE }>;
-
-/// A leaf in the layout `E` its kernel reads.
-type Packed<E> = HostReader<bf16, m![{ Chip }, { E }]>;
-type Image<E> = HostTensor<bf16, m![{ Chip }, { E }]>;
-
 /// The BF16 values of the tensor `S` stored as `name`.
-fn stored<S: M + 'static>(loader: &mut Loader<'_>, name: &str) -> Result<RawReader<bf16>, Error> {
+fn stored<S: M + 'static>(loader: &mut Loader<'_>, name: &str) -> Result<Reader<Vec<bf16>>, Error> {
     let values = loader.field(name, name, |l| l.host::<bf16, S, S>())?;
     Ok(values.map(HostTensor::into_vec))
 }
 
 /// A leaf that `pack` lays the stored `S` out as.
-fn packed<S: M + 'static, E: M + 'static, T: Target<Packed<E>>>(
+fn packed<
+    S: M + 'static,
+    E: M + 'static,
+    T: Target<Reader<HostTensor<bf16, m![{ Chip }, { E }]>>>,
+>(
     loader: &mut Loader<'_>,
     name: &str,
-    pack: fn(&[bf16]) -> Image<E>,
+    pack: fn(&[bf16]) -> HostTensor<bf16, m![{ Chip }, { E }]>,
 ) -> Result<T, Error> {
     loader.leaf(|l| Ok(stored::<S>(l, name)?.map(move |values| pack(&values))))
 }
 
 /// A leaf that `pack` lays the stored `A` and `B` out as, refused together when either is absent.
-fn joined<A: M + 'static, B: M + 'static, E: M + 'static, T: Target<Packed<E>>>(
+fn joined<
+    A: M + 'static,
+    B: M + 'static,
+    E: M + 'static,
+    T: Target<Reader<HostTensor<bf16, m![{ Chip }, { E }]>>>,
+>(
     loader: &mut Loader<'_>,
     [first, second]: [&str; 2],
-    pack: fn(&[bf16], &[bf16]) -> Image<E>,
+    pack: fn(&[bf16], &[bf16]) -> HostTensor<bf16, m![{ Chip }, { E }]>,
 ) -> Result<T, Error> {
     loader.leaf(|l| {
         let mut children = Children::default();
@@ -100,10 +101,14 @@ fn joined<A: M + 'static, B: M + 'static, E: M + 'static, T: Target<Packed<E>>>(
 }
 
 /// The halves of the stored `S`, each a leaf that `pack` lays out.
-fn halves<S: M + 'static, E: M + 'static, T: Target<Packed<E>>>(
+fn halves<
+    S: M + 'static,
+    E: M + 'static,
+    T: Target<Reader<HostTensor<bf16, m![{ Chip }, { E }]>>>,
+>(
     loader: &mut Loader<'_>,
     name: &str,
-    pack: fn(&[bf16], usize) -> Image<E>,
+    pack: fn(&[bf16], usize) -> HostTensor<bf16, m![{ Chip }, { E }]>,
 ) -> Result<[T; 2], Error> {
     let (first, second) = loader.leaf(|l| {
         let values = stored::<S>(l, name)?;
@@ -116,14 +121,18 @@ fn halves<S: M + 'static, E: M + 'static, T: Target<Packed<E>>>(
 /// Every leaf is packed from the checkpoint on its own, when a later stage takes it.
 impl<X: Memory> Load for BlockWeights<X>
 where
-    X::Tensor<bf16, Chip, AdalnLayout>: Target<Packed<AdalnLayout>>,
-    X::Tensor<bf16, Chip, NormLayout>: Target<Packed<NormLayout>>,
-    X::Tensor<bf16, Chip, QkvLayout>: Target<Packed<QkvLayout>>,
-    X::Tensor<bf16, Chip, HeadNormLayout>: Target<Packed<HeadNormLayout>>,
-    X::Tensor<bf16, Chip, OutLayout>: Target<Packed<OutLayout>>,
-    X::Tensor<bf16, Chip, UpLayout>: Target<Packed<UpLayout>>,
-    X::Tensor<bf16, Chip, DownLayout>: Target<Packed<DownLayout>>,
-    X::Tensor<i32, Chip, m![1]>: Target<HostReader<i32, m![{ Chip }, 1]>>,
+    X::Tensor<bf16, Chip, AdalnLayout>:
+        Target<Reader<HostTensor<bf16, m![{ Chip }, { AdalnLayout }]>>>,
+    X::Tensor<bf16, Chip, NormLayout>:
+        Target<Reader<HostTensor<bf16, m![{ Chip }, { NormLayout }]>>>,
+    X::Tensor<bf16, Chip, QkvLayout>: Target<Reader<HostTensor<bf16, m![{ Chip }, { QkvLayout }]>>>,
+    X::Tensor<bf16, Chip, HeadNormLayout>:
+        Target<Reader<HostTensor<bf16, m![{ Chip }, { HeadNormLayout }]>>>,
+    X::Tensor<bf16, Chip, OutLayout>: Target<Reader<HostTensor<bf16, m![{ Chip }, { OutLayout }]>>>,
+    X::Tensor<bf16, Chip, UpLayout>: Target<Reader<HostTensor<bf16, m![{ Chip }, { UpLayout }]>>>,
+    X::Tensor<bf16, Chip, DownLayout>:
+        Target<Reader<HostTensor<bf16, m![{ Chip }, { DownLayout }]>>>,
+    X::Tensor<i32, Chip, m![1]>: Target<Reader<HostTensor<i32, m![{ Chip }, 1]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -133,11 +142,9 @@ where
                 ["adaln_proj.linear.weight", "adaln_proj.linear.bias"],
                 images::pack_adaln,
             ))?;
-            let norm1 = children.ask(packed::<m![Width], _, _>(
-                l,
-                "norm1.weight",
-                images::pack_norm,
-            ))?;
+            let norm1 = children.ask(packed::<m![Width], _, _>(l, "norm1.weight", |gain| {
+                HostTensor::from_vec(gain.repeat(Chip::SIZE))
+            }))?;
             let qkv_proj = children.ask(packed::<
                 m![{ Symbol<Rows<{ 3 * Attended::SIZE }>> }, Width],
                 _,
@@ -166,22 +173,20 @@ where
                 "attn.out_proj.weight",
                 images::pack_out,
             ))?;
-            let norm2 = children.ask(packed::<m![Width], _, _>(
-                l,
-                "norm2.weight",
-                images::pack_norm,
-            ))?;
+            let norm2 = children.ask(packed::<m![Width], _, _>(l, "norm2.weight", |gain| {
+                HostTensor::from_vec(gain.repeat(Chip::SIZE))
+            }))?;
             let up = "mlp.fc1.weight";
-            let gate_proj = children.ask(halves::<m![Gated, Width], _, _>(
-                l,
-                up,
-                images::pack_wide::<false>,
-            ))?;
-            let up_proj = children.ask(halves::<m![Gated, Width], _, _>(
-                l,
-                up,
-                images::pack_wide::<true>,
-            ))?;
+            let gate_proj = children.ask(halves::<
+                m![{ Symbol<Rows<{ 2 * Expanded::SIZE }>> }, Width],
+                _,
+                _,
+            >(l, up, images::pack_wide::<false>))?;
+            let up_proj = children.ask(halves::<
+                m![{ Symbol<Rows<{ 2 * Expanded::SIZE }>> }, Width],
+                _,
+                _,
+            >(l, up, images::pack_wide::<true>))?;
             let down_proj = children.ask(halves::<m![Width, Expanded], _, _>(
                 l,
                 "mlp.fc2.weight",

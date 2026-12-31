@@ -1,12 +1,12 @@
 //! The E4M3 codes and row scales a load computes from a BF16 weight.
 
+use std::slice::ChunksExact;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::quantization::Quantization;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::RawReader;
 use crate::checkpoint::{Children, Loader, Reader};
 
 /// How a load quantizes the projections a checkpoint stores in BF16.
@@ -39,62 +39,48 @@ const FUSED: [&[&str]; 2] = [&["q_proj", "k_proj", "v_proj"], &["gate_proj", "up
 /// The largest finite E4M3 value.
 const LARGEST: f32 = 448.0;
 
-const NOT_FINITE: &str = "holds a value that is not finite, so it has no scale";
-
-/// A weight's finite FP32 values in whole rows of `inputs`.
-struct Finite {
-    values: Vec<f32>,
-    inputs: usize,
-}
-
-impl Finite {
-    /// Returns `values` grouped into rows of `inputs`, or `None` if any element is non-finite.
-    pub(crate) fn new(values: Vec<f32>, inputs: usize) -> Option<Self> {
-        assert!(
-            inputs > 0 && values.len().is_multiple_of(inputs),
-            "whole rows"
-        );
-        values
-            .iter()
-            .all(|value| value.is_finite())
-            .then_some(Self { values, inputs })
+impl Online {
+    /// `values`, refused unless every one is finite.
+    fn finite(values: Vec<f32>) -> Result<Vec<f32>, String> {
+        match values.iter().all(|value| value.is_finite()) {
+            true => Ok(values),
+            false => Err("holds a value that is not finite, so it has no scale".into()),
+        }
     }
 
-    /// The largest magnitude across all values.
-    pub(crate) fn largest(&self) -> f32 {
-        Self::magnitude(&self.values)
+    /// The largest magnitude among `values`.
+    fn largest(values: &[f32]) -> f32 {
+        let magnitudes = values.iter().map(|value| value.abs());
+        magnitudes.fold(0.0, f32::max)
     }
 
-    /// The E4M3 codes of the rows under `scales`: each value times the reciprocal of its row's scale,
+    /// The FP32 scale of each of a weight's `rows`, as frameworks quantize online: the largest
+    /// magnitude over 448 of the row, or of the tensor and the weights fused with it, `fused`.
+    fn scales(self, rows: ChunksExact<'_, f32>, fused: f32) -> Vec<f32> {
+        match self {
+            Self::Tensor => {
+                let largest = rows.clone().map(Self::largest).fold(fused, f32::max);
+                vec![largest / LARGEST; rows.len()]
+            }
+            Self::Channel => rows.map(|row| Self::largest(row) / LARGEST).collect(),
+        }
+    }
+
+    /// The E4M3 codes of `rows` under `scales`: each value times the reciprocal of its row's scale,
     /// saturated, to nearest even; a row of scale zero has zero codes.
     #[expect(
         clippy::manual_clamp,
         reason = "a product that is no number saturates too"
     )]
-    pub(crate) fn codes(&self, scales: &[f32]) -> Vec<f8e4m3> {
-        let rows = self.values.chunks_exact(self.inputs).zip(scales);
-        rows.flat_map(|(row, &scale)| {
-            let reciprocal = if scale == 0.0 { 0.0 } else { 1.0 / scale };
-            row.iter()
-                .map(move |value| f8e4m3::from_f32((value * reciprocal).min(LARGEST).max(-LARGEST)))
-        })
-        .collect()
-    }
-
-    /// Each row's FP32 scale, as frameworks quantize online: a part's largest magnitude over 448, a
-    /// tensor's part also covering `fused`, the largest magnitude of the weights fused with it.
-    pub(crate) fn scales(&self, quantization: Online, fused: f32) -> Vec<f32> {
-        let rows = self.values.chunks_exact(self.inputs);
-        match quantization {
-            Online::Tensor => vec![self.largest().max(fused) / LARGEST; rows.len()],
-            Online::Channel => rows.map(|row| Self::magnitude(row) / LARGEST).collect(),
-        }
-    }
-
-    fn magnitude(values: &[f32]) -> f32 {
-        values
-            .iter()
-            .fold(0.0f32, |max, value| max.max(value.abs()))
+    fn codes(rows: ChunksExact<'_, f32>, scales: &[f32]) -> Vec<f8e4m3> {
+        rows.zip(scales)
+            .flat_map(|(row, &scale)| {
+                let reciprocal = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+                row.iter().map(move |value| {
+                    f8e4m3::from_f32((value * reciprocal).min(LARGEST).max(-LARGEST))
+                })
+            })
+            .collect()
     }
 }
 
@@ -104,7 +90,7 @@ impl Loader<'_> {
     /// the BF16 weight it stores.
     pub(super) fn quantized<In: AxisName, Out: AxisName>(
         &mut self,
-    ) -> Result<(RawReader<f8e4m3>, RawReader<f32>), Error> {
+    ) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
         let Some(quantization) = self.source().quantization() else {
             let mut children = Children::default();
             let codes = children.ask(self.field("weight", "weight", |l| {
@@ -131,20 +117,20 @@ impl Loader<'_> {
                 largest = largest.max(sibling.read()?);
             }
             let weight = weight.read()?;
-            let scales = weight.scales(quantization, largest);
+            let scales = quantization.scales(weight.chunks_exact(In::SIZE), largest);
             Ok::<_, Error>((weight, scales))
         };
         let scaled = read.clone();
         Ok((
             Reader::new(move || {
                 let (weight, scales) = read()?;
-                Ok(weight.codes(&scales))
+                Ok(Online::codes(weight.chunks_exact(In::SIZE), &scales))
             }),
             Reader::new(move || Ok(scaled()?.1)),
         ))
     }
 
-    fn unquantized<In: AxisName, Out: AxisName>(&mut self) -> Result<Reader<Finite>, Error> {
+    fn unquantized<In: AxisName, Out: AxisName>(&mut self) -> Result<Reader<Vec<f32>>, Error> {
         let (name, (dtype, _)) = self.header()?;
         if !dtype.is_float() {
             return Err(Error::InvalidData {
@@ -154,9 +140,9 @@ impl Loader<'_> {
         }
         let values = self.host::<f32, m![Out, In], m![Out, In]>()?;
         Ok(Reader::new(move || {
-            Finite::new(values.read()?.into_vec(), In::SIZE).ok_or_else(|| Error::InvalidData {
+            Online::finite(values.read()?.into_vec()).map_err(|reason| Error::InvalidData {
                 name: name.clone(),
-                reason: NOT_FINITE.into(),
+                reason,
             })
         }))
     }
@@ -180,9 +166,7 @@ impl Loader<'_> {
                     },
                     |view| {
                         let values = view.floats().expect("a float dtype was admitted");
-                        let inputs = view.shape().last().copied().unwrap_or(1).max(1);
-                        let weight = Finite::new(values, inputs);
-                        Ok(weight.ok_or(NOT_FINITE)?.largest())
+                        Ok(Online::largest(&Online::finite(values)?))
                     },
                 )
             })
@@ -228,18 +212,11 @@ mod tests {
         [0x3b4b_6db7, 0x3908_0000, 0x3c53_6db7, 0x369a_4925],
     );
 
-    fn weight(rows: &[[u16; 8]]) -> Finite {
-        let values = rows
-            .as_flattened()
-            .iter()
-            .map(|&bits| bf16::from_bits(bits).to_f32());
-        Finite::new(values.collect(), 8).unwrap()
-    }
-
     fn quantize(quantization: Online, rows: &[[u16; 8]], fused: f32) -> (Vec<f8e4m3>, Vec<f32>) {
-        let weight = weight(rows);
-        let scales = weight.scales(quantization, fused);
-        (weight.codes(&scales), scales)
+        let values = rows.as_flattened().iter();
+        let weight: Vec<f32> = values.map(|&bits| bf16::from_bits(bits).to_f32()).collect();
+        let scales = quantization.scales(weight.chunks_exact(8), fused);
+        (Online::codes(weight.chunks_exact(8), &scales), scales)
     }
 
     fn bits(scales: &[f32]) -> Vec<u32> {
@@ -256,8 +233,9 @@ mod tests {
         let (codes, scales) = quantize(Online::Channel, &WEIGHT, 0.0);
         assert_eq!(f8e4m3::to_buf(&codes), CHANNEL.0.as_flattened());
         assert_eq!(bits(&scales), CHANNEL.1);
-        let pair = Finite::new(vec![1.625, 0.3046875], 2).unwrap();
-        let codes = pair.codes(&pair.scales(Online::Tensor, 0.0));
+        let pair = [1.625, 0.3046875].chunks_exact(2);
+        let scales = Online::Tensor.scales(pair.clone(), 0.0);
+        let codes = Online::codes(pair, &scales);
         assert_eq!(
             f8e4m3::to_buf(&codes),
             f8e4m3::to_buf(&[448.0, 88.0].map(f8e4m3::from_f32))
@@ -274,10 +252,10 @@ mod tests {
             .map(|&bits| f8e4m3::from_f32(bf16::from_bits(bits).to_f32()))
             .collect();
         assert_eq!(f8e4m3::to_buf(&codes), f8e4m3::to_buf(&expected));
-        let zeros = Finite::new(vec![0.0; 8], 4).unwrap();
+        let zeros = [0.0; 8].chunks_exact(4);
         for quantization in [Online::Tensor, Online::Channel] {
-            let scales = zeros.scales(quantization, 0.0);
-            let codes = zeros.codes(&scales);
+            let scales = quantization.scales(zeros.clone(), 0.0);
+            let codes = Online::codes(zeros.clone(), &scales);
             assert_eq!((f8e4m3::to_buf(&codes), scales), (vec![0; 8], vec![0.0; 2]));
         }
     }
@@ -286,7 +264,7 @@ mod tests {
     #[test]
     fn refuses_values_that_are_not_finite() {
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert!(Finite::new(vec![1.0, value], 2).is_none(), "{value}");
+            assert!(Online::finite(vec![1.0, value]).is_err(), "{value}");
         }
     }
 
@@ -352,9 +330,8 @@ mod tests {
     }
 
     fn bytes<D: MaterializableScalar, S: M + 'static>(tensor: &HostLeaf<D, Chip, S>) -> Vec<u8> {
-        let layers = tensor.layers().iter();
-        layers
-            .flat_map(|image| image.with_chips(Chip::SIZE, |image| image.to_vec()))
+        (0..tensor.layers().len())
+            .flat_map(|at| tensor.with_chips(at, |image| image.to_vec()))
             .collect()
     }
 

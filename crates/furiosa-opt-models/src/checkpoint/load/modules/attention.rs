@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Target};
+use crate::checkpoint::load::Target;
 use crate::checkpoint::{Load, Loader, Reader};
 use crate::tensor::TensorView;
 
@@ -16,7 +16,7 @@ impl<In: AxisName, W: AxisName, Chips: M + 'static, T, Head: AxisName, Rotated: 
     for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>
 where
     Linear<In, Joint<W>, Chips, T>:
-        Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>,
+        Target<Reader<HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {

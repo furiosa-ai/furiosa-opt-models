@@ -12,66 +12,10 @@ use rayon::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::codec::positive;
-use crate::checkpoint::load::{HostReader, Target, padded};
-use crate::checkpoint::tree::Leaf;
+use crate::checkpoint::load::{Target, padded};
+use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
-
-/// An order in which a kernel stores an NVFP4 weight's codes, and its block scales with them.
-trait CodeMatrix: M + Sized + 'static {
-    type In: AxisName;
-    type Out: AxisName;
-    /// One scale for each 16 inputs of an output.
-    type Scales: M + 'static;
-
-    /// A checkpoint's values, `Out` rows of equal bytes, in this order.
-    fn lay(rows: &[u8]) -> Vec<u8>;
-}
-
-impl<In: AxisName, Out: AxisName> CodeMatrix for m![Out, In] {
-    type In = In;
-    type Out = Out;
-    type Scales = m![Out, In / 16];
-
-    fn lay(rows: &[u8]) -> Vec<u8> {
-        rows.to_vec()
-    }
-}
-
-impl<In: AxisName, Out: AxisName> CodeMatrix for CodePanels<In, Out> {
-    type In = In;
-    type Out = Out;
-    type Scales = ScalePanels<In, Out>;
-
-    fn lay(rows: &[u8]) -> Vec<u8> {
-        let (row, panels) = (rows.len() / Out::SIZE, In::SIZE / PANEL);
-        let width = row / panels;
-        (0..panels)
-            .into_par_iter()
-            .flat_map_iter(|at| {
-                (rows.chunks_exact(row)).flat_map(move |row| &row[at * width..][..width])
-            })
-            .copied()
-            .collect()
-    }
-}
-
-/// A reader of the packed E2M1 codes (`[Out, In / 2]` U8) at `loader`'s current position, in the
-/// order `E`, replicated on `C`.
-fn codes<C: M + 'static, E: CodeMatrix>(
-    loader: &mut Loader<'_>,
-) -> Result<Reader<HostTensor<f4e2m1, m![{ C }, { E }]>>, Error> {
-    let (rows, bytes) = (E::Out::SIZE, E::In::SIZE / 2);
-    loader.reader(
-        |dtype, stored| match dtype == Dtype::U8 && stored == [rows, bytes] {
-            true => Ok(()),
-            false => Err(format!(
-                "expected U8 [{rows}, {bytes}], two E2M1 codes a byte"
-            )),
-        },
-        |view| TensorView::packed(E::lay(view.data()).repeat(C::SIZE)),
-    )
-}
 
 /// Reads `N` finite positive FP32 scalar scales at `leaves`, reporting all absent ones together.
 pub(in crate::checkpoint::load) fn scales<const N: usize>(
@@ -95,31 +39,54 @@ pub(in crate::checkpoint::load) fn scales<const N: usize>(
     Ok(values.try_into().expect("one value per leaf"))
 }
 
-/// An NVFP4 weight whose codes the checkpoint stores as `name` and whose tensor scales `extra`
-/// loads.
-fn load<E: CodeMatrix, W, S, const Q: Quantization, Extra>(
+/// An NVFP4 weight whose codes, two a byte, the checkpoint stores as `name`, and whose tensor
+/// scales `extra` loads. `lay` puts `Out` rows of equal bytes in the order of the leaves.
+fn load<
+    In: AxisName,
+    Out: AxisName,
+    Codes: M + 'static,
+    Scales: M + 'static,
+    W,
+    S,
+    const Q: Quantization,
+    Extra,
+>(
     loader: &mut Loader<'_>,
     name: &str,
+    lay: fn(&[u8]) -> Vec<u8>,
     extra: impl FnOnce(&mut Loader<'_>) -> Result<Extra, Error>,
 ) -> Result<Scaled<W, S, Q, Extra>, Error>
 where
-    W: Target<HostReader<f4e2m1, m![{ Chip }, { E }]>>,
-    S: Target<HostReader<f8e4m3, E::Scales>>,
+    W: Target<Reader<HostTensor<f4e2m1, m![{ Chip }, { Codes }]>>>,
+    S: Target<Reader<HostTensor<f8e4m3, Scales>>>,
 {
     loader.strict(|l| {
         let mut children = Children::default();
-        let codes = children.ask(l.field("codes", name, |l| l.leaf(codes::<Chip, E>)))?;
+        let codes = children.ask(l.field("codes", name, |l| {
+            l.leaf(|l| {
+                let (rows, bytes) = (Out::SIZE, In::SIZE / 2);
+                l.reader(
+                    |dtype, stored| match dtype == Dtype::U8 && stored == [rows, bytes] {
+                        true => Ok(()),
+                        false => Err(format!(
+                            "expected U8 [{rows}, {bytes}], two E2M1 codes a byte"
+                        )),
+                    },
+                    move |view| TensorView::packed(lay(view.data()).repeat(Chip::SIZE)),
+                )
+            })
+        }))?;
         let scales = children.ask(l.field("scales", "weight_scale", |l| {
             l.leaf(|l| {
-                let shape = [E::Out::SIZE, E::In::SIZE / 16];
+                let shape = [Out::SIZE, In::SIZE / 16];
                 l.reader(
                     |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
                         true => Ok(()),
                         false => Err(format!("expected F8_E4M3 {shape:?}")),
                     },
-                    |view| match view.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
+                    move |view| match view.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
                         true => Err("block scales must be finite and nonnegative".into()),
-                        false => TensorView::packed(E::lay(view.data())),
+                        false => TensorView::packed(lay(view.data())),
                     },
                 )
             })
@@ -134,72 +101,100 @@ where
     })
 }
 
-/// The input calibration that a projection of BF16 inputs has no use for.
-fn ignore_inputs(loader: &mut Loader<'_>) {
-    loader.ignore("input_scale");
-    loader.ignore("input_global_scale");
-}
-
 /// A compressed-tensors projection, whose global scale divides each coefficient.
-impl<In: AxisName, Out: AxisName, W, S, T: Load> Load
-    for Scaled<W, S, { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) }, T>
+impl<In: AxisName, Out: AxisName, S, T: Load> Load
+    for Scaled<
+        Source<f4e2m1, Chip, m![Out, In]>,
+        S,
+        { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) },
+        T,
+    >
 where
-    W: Leaf<Scalar = f4e2m1, Chip = Chip, Element = m![Out, In]>
-        + Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
+    S: Target<Reader<HostTensor<f8e4m3, m![Out, In / 16]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load::<m![Out, In], _, _, _, _>(loader, "weight_packed", |l| {
-            ignore_inputs(l);
+        load::<In, Out, m![Out, In], _, _, _, _, _>(loader, "weight_packed", <[u8]>::to_vec, |l| {
+            l.ignore("input_scale");
+            l.ignore("input_global_scale");
             l.field("scale", "weight_global_scale", T::load)
         })
     }
 }
 
 /// A ModelOpt projection of BF16 inputs, whose weight tensor scale multiplies the reduced sum.
-impl<In: AxisName, Out: AxisName, W, S, T: Load> Load
-    for Scaled<W, S, { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) }, (T, ())>
+impl<In: AxisName, Out: AxisName, S, T: Load> Load
+    for Scaled<
+        Source<f4e2m1, Chip, m![Out, In]>,
+        S,
+        { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) },
+        (T, ()),
+    >
 where
-    W: Leaf<Scalar = f4e2m1, Chip = Chip, Element = m![Out, In]>
-        + Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
+    S: Target<Reader<HostTensor<f8e4m3, m![Out, In / 16]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load::<m![Out, In], _, _, _, _>(loader, "weight", |l| {
-            ignore_inputs(l);
+        load::<In, Out, m![Out, In], _, _, _, _, _>(loader, "weight", <[u8]>::to_vec, |l| {
+            l.ignore("input_scale");
+            l.ignore("input_global_scale");
             Ok((l.field("scale", "weight_scale_2", T::load)?, ()))
         })
     }
 }
 
 /// A ModelOpt projection whose inputs quantize too, by the checkpoint's calibrated input scale.
-impl<W, S, T> Load
+impl<In: AxisName, Out: AxisName, S, T> Load
     for Scaled<
-        W,
+        Source<f4e2m1, Chip, m![Out, In]>,
         S,
         { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
         (T, InputScales<T>),
     >
 where
-    W: Leaf<Scalar = f4e2m1, Chip = Chip, Element: CodeMatrix>
-        + Target<HostReader<f4e2m1, m![{ Chip }, { W::Element }]>>,
-    S: Target<HostReader<f8e4m3, <W::Element as CodeMatrix>::Scales>>,
+    S: Target<Reader<HostTensor<f8e4m3, m![Out, In / 16]>>>,
     (T, T, T): Target<(
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+        Reader<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+        Reader<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+        Reader<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load::<W::Element, _, _, _, _>(loader, "weight", |l| {
-            let (output, global, restore) = l.leaf(|l| {
-                let [input, weight] = scales(l, ["input_scale", "weight_scale_2"])?;
-                let global = 1.0 / input;
-                let scale = |scale: f32| Reader::ready(padded::<8>([scale])).host();
-                Ok((scale(input * weight), scale(global), scale(1.0 / global)))
-            })?;
-            Ok((output, InputScales { global, restore }))
-        })
+        load::<In, Out, m![Out, In], _, _, _, _, _>(loader, "weight", <[u8]>::to_vec, calibrated)
+    }
+}
+
+/// The same projection, which the kernel reads panel by panel.
+impl<In: AxisName, Out: AxisName, S, T> Load
+    for Scaled<
+        Source<f4e2m1, Chip, CodePanels<In, Out>>,
+        S,
+        { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
+        (T, InputScales<T>),
+    >
+where
+    S: Target<Reader<HostTensor<f8e4m3, ScalePanels<In, Out>>>>,
+    (T, T, T): Target<(
+        Reader<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+        Reader<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+        Reader<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        load::<In, Out, CodePanels<In, Out>, _, _, _, _, _>(
+            loader,
+            "weight",
+            |rows| {
+                let (row, panels) = (rows.len() / Out::SIZE, In::SIZE / PANEL);
+                let width = row / panels;
+                (0..panels)
+                    .into_par_iter()
+                    .flat_map_iter(|at| {
+                        (rows.chunks_exact(row)).flat_map(move |row| &row[at * width..][..width])
+                    })
+                    .copied()
+                    .collect()
+            },
+            calibrated,
+        )
     }
 }
 
@@ -212,12 +207,12 @@ impl<I: AxisName, O: AxisName, W, B, T> Load
         (T, WeightShape<I, O>),
     >
 where
-    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
-    B: Target<HostReader<f8e4m3, m![O, I / 16]>>,
-    T: Target<HostReader<f32, m![1 # 8]>>,
+    W: Target<Reader<HostTensor<f4e2m1, m![{ Chip }, { m![O, I] }]>>>,
+    B: Target<Reader<HostTensor<f8e4m3, m![O, I / 16]>>>,
+    T: Target<Reader<HostTensor<f32, m![1 # 8]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load::<m![O, I], _, _, _, _>(loader, "weight", |l| {
+        load::<I, O, m![O, I], _, _, _, _, _>(loader, "weight", <[u8]>::to_vec, |l| {
             Ok((
                 l.leaf(|l| {
                     let [_, output] = scales(l, ["input_scale", "weight_scale_2"])?;
@@ -227,4 +222,22 @@ where
             ))
         })
     }
+}
+
+/// The scale of the outputs of a projection whose inputs quantize, and those of its inputs.
+fn calibrated<T>(loader: &mut Loader<'_>) -> Result<(T, InputScales<T>), Error>
+where
+    (T, T, T): Target<(
+        Reader<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+        Reader<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+        Reader<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+    )>,
+{
+    let (output, global, restore) = loader.leaf(|l| {
+        let [input, weight] = scales(l, ["input_scale", "weight_scale_2"])?;
+        let global = 1.0 / input;
+        let scale = |scale: f32| Reader::ready(padded::<8>([scale])).host();
+        Ok((scale(input * weight), scale(global), scale(1.0 / global)))
+    })?;
+    Ok((output, InputScales { global, restore }))
 }

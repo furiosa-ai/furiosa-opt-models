@@ -1,7 +1,6 @@
 //! [`Load`] implementations for the terms of LoRA adapters.
 
 use crate::Error;
-use crate::checkpoint::load::RawReader;
 use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::linear::Affine;
@@ -15,8 +14,8 @@ const FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 #[derive(Clone)]
 struct StoredLora {
     rank: usize,
-    a: RawReader<f32>,
-    b: RawReader<f32>,
+    a: Reader<Vec<f32>>,
+    b: Reader<Vec<f32>>,
 }
 
 impl StoredLora {
@@ -65,45 +64,45 @@ impl StoredLora {
             b: loader.row(&b_name, 0, outputs * rank),
         }))
     }
-}
 
-/// The term whose rank columns hold those of each of `parts` in turn, `columns` a part, and whose
-/// output rows are split evenly among them; an absent part is zero.
-fn joined_term<In: AxisName, Out: AxisName, K: AxisName, const N: usize>(
-    parts: [Option<StoredLora>; N],
-    columns: usize,
-) -> Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>> {
-    let expands = parts.clone();
-    let a = Reader::new(move || {
-        let mut a = vec![bf16::from_f32(0.0); K::SIZE * In::SIZE];
-        for (part, stored) in parts.iter().enumerate() {
-            let Some(stored) = stored else { continue };
-            for (into, value) in a[part * columns * In::SIZE..]
-                .iter_mut()
-                .zip(stored.a.read()?)
-            {
-                *into = bf16::from_f32(value);
-            }
-        }
-        Ok(a)
-    });
-    let b = Reader::new(move || {
-        let mut b = vec![bf16::from_f32(0.0); Out::SIZE * K::SIZE];
-        let rows = Out::SIZE / N;
-        for (part, stored) in expands.iter().enumerate() {
-            let Some(stored) = stored else { continue };
-            for (row, values) in stored.b.read()?.chunks_exact(stored.rank).enumerate() {
-                let into = &mut b[(part * rows + row) * K::SIZE + part * columns..];
-                for (into, &value) in into.iter_mut().zip(values) {
+    /// The term whose rank columns hold those of each of `parts` in turn, `columns` a part, and
+    /// whose output rows are split evenly among them; an absent part is zero.
+    fn join<In: AxisName, Out: AxisName, K: AxisName, const N: usize>(
+        parts: [Option<Self>; N],
+        columns: usize,
+    ) -> Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>> {
+        let expands = parts.clone();
+        let a = Reader::new(move || {
+            let mut a = vec![bf16::from_f32(0.0); K::SIZE * In::SIZE];
+            for (part, stored) in parts.iter().enumerate() {
+                let Some(stored) = stored else { continue };
+                for (into, value) in a[part * columns * In::SIZE..]
+                    .iter_mut()
+                    .zip(stored.a.read()?)
+                {
                     *into = bf16::from_f32(value);
                 }
             }
+            Ok(a)
+        });
+        let b = Reader::new(move || {
+            let mut b = vec![bf16::from_f32(0.0); Out::SIZE * K::SIZE];
+            let rows = Out::SIZE / N;
+            for (part, stored) in expands.iter().enumerate() {
+                let Some(stored) = stored else { continue };
+                for (row, values) in stored.b.read()?.chunks_exact(stored.rank).enumerate() {
+                    let into = &mut b[(part * rows + row) * K::SIZE + part * columns..];
+                    for (into, &value) in into.iter_mut().zip(values) {
+                        *into = bf16::from_f32(value);
+                    }
+                }
+            }
+            Ok(b)
+        });
+        Term {
+            lora_a: Affine::new(Source::new([Some(a.bytes())]), ()),
+            lora_b: Affine::new(Source::new([Some(b.bytes())]), ()),
         }
-        Ok(b)
-    });
-    Term {
-        lora_a: Affine::new(Source::new([Some(a.bytes())]), ()),
-        lora_b: Affine::new(Source::new([Some(b.bytes())]), ()),
     }
 }
 
@@ -113,7 +112,7 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let stored = StoredLora::read(l, (In::SIZE, Out::SIZE), K::SIZE)?;
-            Ok(joined_term([stored], K::SIZE))
+            Ok(StoredLora::join([stored], K::SIZE))
         })
     }
 }
@@ -128,7 +127,7 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
             let mut part =
                 |name| l.field(name, name, |l| StoredLora::read(l, (In::SIZE, rows), RANK));
             let stored = [part("gate_proj")?, part("up_proj")?];
-            Ok(GateUp(joined_term(stored, RANK)))
+            Ok(GateUp(StoredLora::join(stored, RANK)))
         })
     }
 }

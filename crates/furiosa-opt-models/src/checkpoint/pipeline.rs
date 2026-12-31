@@ -36,6 +36,10 @@ impl Component {
 
     /// Where the index of `source` places the component `name`, refused unless it is of `class`.
     pub(crate) fn read(source: View<'_>, name: &str, class: &str) -> Result<Self, Error> {
+        let invalid = |name: &str, reason: &str| Error::InvalidData {
+            name: name.into(),
+            reason: reason.into(),
+        };
         let key = format!("{INDEX}:{name}");
         let value = source
             .object(INDEX)?
@@ -55,7 +59,7 @@ impl Component {
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid(&key, "modular component requires a string subfolder"))?,
             [Value::String(_), Value::String(found), ..] if found != class => {
-                return Err(invalid(&key, format!("expected {class}, found {found}")));
+                return Err(invalid(&key, &format!("expected {class}, found {found}")));
             }
             _ => {
                 return Err(invalid(
@@ -64,7 +68,7 @@ impl Component {
                 ));
             }
         };
-        single_entry(folder, &key)?;
+        Self::single_entry(folder, &key)?;
         let config_name = format!("{folder}/config.json");
         let subfolder = source
             .object(&config_name)?
@@ -74,7 +78,7 @@ impl Component {
                 let entry = value
                     .as_str()
                     .ok_or_else(|| invalid(&name, "expected one filename"))?;
-                single_entry(entry, &name)?;
+                Self::single_entry(entry, &name)?;
                 Ok::<_, Error>(entry)
             })
             .transpose()?;
@@ -90,27 +94,22 @@ impl Component {
             prefix: nested("."),
         })
     }
-}
 
-fn single_entry(entry: &str, name: &str) -> Result<(), Error> {
-    let mut components = Path::new(entry).components();
-    if !matches!(components.next(), Some(path::Component::Normal(_)))
-        || components.next().is_some()
-        || Path::new(entry)
-            .file_name()
-            .is_none_or(|file| file != entry)
-    {
-        return Err(invalid(
-            name,
-            "expected one normal filename, without parent, absolute or nested paths",
-        ));
-    }
-    Ok(())
-}
-
-fn invalid(name: &str, reason: impl Into<String>) -> Error {
-    Error::InvalidData {
-        name: name.into(),
-        reason: reason.into(),
+    /// Refuses the `entry` that `name` gives unless it is the name of one file or folder.
+    fn single_entry(entry: &str, name: &str) -> Result<(), Error> {
+        let mut components = Path::new(entry).components();
+        if !matches!(components.next(), Some(path::Component::Normal(_)))
+            || components.next().is_some()
+            || Path::new(entry)
+                .file_name()
+                .is_none_or(|file| file != entry)
+        {
+            return Err(Error::InvalidData {
+                name: name.into(),
+                reason: "expected one normal filename, without parent, absolute or nested paths"
+                    .into(),
+            });
+        }
+        Ok(())
     }
 }

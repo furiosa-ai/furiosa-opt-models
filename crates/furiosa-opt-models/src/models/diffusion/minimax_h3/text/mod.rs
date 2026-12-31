@@ -3,9 +3,10 @@
 use super::{occupied, replicate};
 use crate::checkpoint::config::diffusion::minimax_h3::TextEncoder;
 use crate::checkpoint::tree::{
-    borrow, download, load_device, overwrite, replace, replace_host, share_host, upload,
+    borrow, download, overwrite, replace, replace_host, share_host, upload,
 };
 use crate::models::forward;
+use crate::tensor::block_on;
 use crate::{Error, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::Chips, geometry::DEFAULT_MAX_TEXT, text,
@@ -45,11 +46,11 @@ impl Encoder {
             (HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask)),
         )>::load(forward, device)?;
         let mask = replicate(diagonal_mask::<ChunkRows>());
-        let mask: DiagonalMask = load_device(&mask, device)?;
+        let mask: DiagonalMask = block_on(mask.to_hbm(&mut device.pdma).into_future())?;
         let [low, high] = ChunkRows::rotation(TextEncoder::ROPE_THETA);
         let rotation: RotationTable = (
-            load_device(&replicate(low), device)?,
-            load_device(&replicate(high), device)?,
+            block_on(replicate(low).to_hbm(&mut device.pdma).into_future())?,
+            block_on(replicate(high).to_hbm(&mut device.pdma).into_future())?,
         );
         let embedding = upload::<text::Embedding>(&weights.embed_tokens, device)?;
         drop(weights.embed_tokens);

@@ -7,22 +7,13 @@ use std::future::IntoFuture;
 use std::ops::Range;
 
 use furiosa_opt_kernels::tensor::memory::{Dram, Patch, Transfer, Visit};
-use furiosa_opt_std::prelude::{
-    Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, MaterializableScalar, Pair, m,
-};
+use furiosa_opt_std::prelude::{Device, HbmBuffer, HbmTensor, HostBuffer, M, MaterializableScalar};
 
-use super::memory::{HostLeaf, Image};
+use super::memory::HostLeaf;
 use super::source::Source;
 use crate::Error;
-use crate::checkpoint::loader::Ties;
+use crate::checkpoint::Loader;
 use crate::tensor::{block_on, host};
-
-fn mismatch(target: usize, update: usize) -> Error {
-    Error::InvalidData {
-        name: "updates".into(),
-        reason: format!("{update} parts, the loaded tree holds {target}"),
-    }
-}
 
 /// Materializes stored leaves into shared host tensors.
 pub(crate) fn stage<T: Transfer>(
@@ -125,29 +116,23 @@ impl TieCache {
         self.shared.insert(key, Box::new(share(&value)));
         Ok(value)
     }
-}
 
-/// Uploads `host` into a fresh allocation on `device`.
-pub(crate) fn load_device<D: MaterializableScalar, Chip: M, Element: M>(
-    host: &HostTensor<D, m![{ Chip }, { Element }]>,
-    device: &mut Device,
-) -> Result<HbmTensor<D, Chip, Element>, Error> {
-    let transfer = host.to_hbm::<Chip, Element>(&mut device.pdma).into_future();
-    Ok(block_on(transfer)?)
-}
-
-/// Aliases `tensor`'s read-only device memory in O(1).
-fn alias<D: MaterializableScalar, Chip: M, Element: M>(
-    tensor: &HbmTensor<D, Chip, Element>,
-) -> HbmTensor<D, Chip, Element> {
-    // SAFETY: parameters are read-only; the alias names the same cells in the same order.
-    unsafe { tensor.view().alias::<Chip, Element>() }
-}
-
-/// The bytes of layer `at` of the `layers` a chip's `buffer` holds one after another.
-fn span(buffer: &HbmBuffer, at: usize, layers: usize) -> Range<usize> {
-    let bytes = buffer.size() / layers;
-    at * bytes..(at + 1) * bytes
+    /// The host leaf of the layers `source` holds and, for those it lacks, `base`'s, shared.
+    fn images<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
+        &mut self,
+        source: &Source<D, Chip, Element>,
+        base: Option<&HostLeaf<D, Chip, Element>>,
+    ) -> Result<HostLeaf<D, Chip, Element>, Error> {
+        self.get(source.tie(), Clone::clone, || {
+            let layers = source.layers().iter().enumerate();
+            let images = layers.map(|(at, read)| match read {
+                Some(reader) => reader.read().map(HostLeaf::<D, Chip, Element>::pack_layer),
+                None => Ok(base.expect("a full load holds every layer").layers()[at].clone()),
+            });
+            let images = images.collect::<Result<_, _>>()?;
+            Ok(HostLeaf::new(images, source.tie()))
+        })
+    }
 }
 
 /// Writes `image`, every chip's bytes in turn, over `span` of `buffer` on each chip.
@@ -162,46 +147,6 @@ fn write_span(
     block_on(write)
 }
 
-/// The leaf on `device` of the layers `source` holds and, for those it lacks, `base`'s.
-fn fill<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
-    source: &Source<D, Chip, Element>,
-    base: Option<&HbmTensor<D, Chip, Element>>,
-    device: &mut Device,
-) -> Result<HbmTensor<D, Chip, Element>, Error> {
-    let layers = source.layers();
-    let mut buffer = HbmTensor::<D, Chip, Element>::alloc(device)?.into_buffer();
-    for (at, read) in layers.iter().enumerate() {
-        let span = span(&buffer, at, layers.len());
-        let moved = match read {
-            Some(reader) => write_span(&reader.read()?, &mut buffer, span, device),
-            None => {
-                let base = alias(base.expect("a full load holds every layer")).into_buffer();
-                base.slice(.., span.clone()).and_then(|kept| {
-                    let target = buffer.slice_mut(.., span)?;
-                    let copy = kept.copy(&mut device.pdma).output(target).into_future();
-                    block_on(copy)
-                })
-            }
-        };
-        moved?;
-    }
-    HbmTensor::try_from(buffer).map_err(Error::Device)
-}
-
-/// The host leaf of the layers `source` holds and, for those it lacks, `base`'s, shared.
-fn images<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
-    source: &Source<D, Chip, Element>,
-    base: Option<&HostLeaf<D, Chip, Element>>,
-) -> Result<HostLeaf<D, Chip, Element>, Error> {
-    let layers = source.layers().iter().enumerate();
-    let images = layers.map(|(at, read)| match read {
-        Some(reader) => reader.read().map(|image| Image::new(image, Chip::SIZE)),
-        None => Ok(base.expect("a full load holds every layer").layers()[at].clone()),
-    });
-    let images = images.collect::<Result<_, _>>()?;
-    Ok(HostLeaf::new(images, source.tie()))
-}
-
 impl<'a> Visit<'a, host::Storage, host::Dram> for TieCache {
     type Error = Error;
 
@@ -209,7 +154,7 @@ impl<'a> Visit<'a, host::Storage, host::Dram> for TieCache {
         &mut self,
         from: &'a Source<D, Chip, Element>,
     ) -> Result<HostLeaf<D, Chip, Element>, Error> {
-        self.get(from.tie(), Clone::clone, || images(from, None))
+        self.images(from, None)
     }
 }
 
@@ -226,6 +171,39 @@ impl<'d> Moving<'d> {
             ties: TieCache::default(),
         }
     }
+
+    /// The leaf on the device of the layers `source` holds and, for those it lacks, `base`'s.
+    fn fill<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
+        &mut self,
+        source: &Source<D, Chip, Element>,
+        base: Option<&HbmTensor<D, Chip, Element>>,
+    ) -> Result<HbmTensor<D, Chip, Element>, Error> {
+        // SAFETY: parameters are read-only; the alias names the same cells in the same order.
+        let share = |tensor: &HbmTensor<D, Chip, Element>| unsafe {
+            tensor.view().alias::<Chip, Element>()
+        };
+        self.ties.get(source.tie(), share, || {
+            let layers = source.layers();
+            let mut buffer = HbmTensor::<D, Chip, Element>::alloc(self.device)?.into_buffer();
+            let bytes = buffer.size() / layers.len();
+            for (at, read) in layers.iter().enumerate() {
+                let span = at * bytes..(at + 1) * bytes;
+                let moved = match read {
+                    Some(reader) => write_span(&reader.read()?, &mut buffer, span, self.device),
+                    None => {
+                        let base = share(base.expect("a full load holds every layer"));
+                        base.into_buffer().slice(.., span.clone()).and_then(|kept| {
+                            let target = buffer.slice_mut(.., span)?;
+                            let pdma = &mut self.device.pdma;
+                            block_on(kept.copy(pdma).output(target).into_future())
+                        })
+                    }
+                };
+                moved?;
+            }
+            HbmTensor::try_from(buffer).map_err(Error::Device)
+        })
+    }
 }
 
 impl<'a> Visit<'a, host::Storage, Dram> for Moving<'_> {
@@ -235,8 +213,7 @@ impl<'a> Visit<'a, host::Storage, Dram> for Moving<'_> {
         &mut self,
         from: &'a Source<D, Chip, Element>,
     ) -> Result<HbmTensor<D, Chip, Element>, Error> {
-        self.ties
-            .get(from.tie(), alias, || fill(from, None, self.device))
+        self.fill(from, None)
     }
 }
 
@@ -247,12 +224,17 @@ impl<'a> Visit<'a, host::Dram, Dram> for Moving<'_> {
         &mut self,
         from: &'a HostLeaf<D, Chip, Element>,
     ) -> Result<HbmTensor<D, Chip, Element>, Error> {
-        self.ties.get(from.tie(), alias, || {
-            let layers = from.layers();
+        // SAFETY: parameters are read-only; the alias names the same cells in the same order.
+        let share = |tensor: &HbmTensor<D, Chip, Element>| unsafe {
+            tensor.view().alias::<Chip, Element>()
+        };
+        self.ties.get(from.tie(), share, || {
+            let layers = from.layers().len();
             let mut buffer = HbmTensor::<D, Chip, Element>::alloc(self.device)?.into_buffer();
-            for (at, image) in layers.iter().enumerate() {
-                let span = span(&buffer, at, layers.len());
-                image.with_chips(Chip::SIZE, |image| {
+            let bytes = buffer.size() / layers;
+            for at in 0..layers {
+                let span = at * bytes..(at + 1) * bytes;
+                from.with_chips(at, |image| {
                     write_span(image, &mut buffer, span, self.device)
                 })?;
             }
@@ -268,22 +250,23 @@ impl<'a> Visit<'a, Dram, host::Dram> for Moving<'_> {
         &mut self,
         from: &'a HbmTensor<D, Chip, Element>,
     ) -> Result<HostLeaf<D, Chip, Element>, Error> {
-        let group = alias(from).into_buffer().addr() as u64;
-        self.ties.get(Some(group), Clone::clone, || {
+        // SAFETY: parameters are read-only; the alias names the same cells in the same order.
+        let buffer = unsafe { from.view().alias::<Chip, Element>() }.into_buffer();
+        self.ties.get(Some(buffer.addr() as u64), Clone::clone, || {
             let layers = Source::<D, Chip, Element>::depth().unwrap_or(1);
-            let buffer = alias(from).into_buffer();
+            let bytes = buffer.size() / layers;
             let images = (0..layers).map(|at| {
                 let read = buffer
-                    .slice(.., span(&buffer, at, layers))
+                    .slice(.., at * bytes..(at + 1) * bytes)
                     .and_then(|slice| {
                         let read = slice.to_host(&mut self.device.pdma).into_future();
                         block_on(read)
                     });
-                read.map(|image| Image::new(image, Chip::SIZE))
+                read.map(HostLeaf::<D, Chip, Element>::pack_layer)
                     .map_err(Error::Device)
             });
             let images = images.collect::<Result<_, _>>()?;
-            Ok(HostLeaf::new(images, Some(Ties::next())))
+            Ok(HostLeaf::new(images, Some(Loader::next_tie())))
         })
     }
 }
@@ -309,7 +292,8 @@ impl<'a> Visit<'a, Dram, Dram> for Alias {
         &mut self,
         from: &'a HbmTensor<D, Chip, Element>,
     ) -> Result<HbmTensor<D, Chip, Element>, Infallible> {
-        Ok(alias(from))
+        // SAFETY: parameters are read-only; the alias names the same cells in the same order.
+        Ok(unsafe { from.view().alias::<Chip, Element>() })
     }
 }
 
@@ -333,15 +317,16 @@ impl<'a> Patch<'a, Dram, host::Storage> for Moving<'_> {
         update: &'a Source<D, Chip, Element>,
     ) -> Result<(), Error> {
         if !update.is_absent() {
-            *target = self.ties.get(update.tie(), alias, || {
-                fill(update, Some(&*target), self.device)
-            })?;
+            *target = self.fill(update, Some(&*target))?;
         }
         Ok(())
     }
 
     fn mismatch(&mut self, target: usize, update: usize) -> Error {
-        mismatch(target, update)
+        Error::InvalidData {
+            name: "updates".into(),
+            reason: format!("{update} parts, the loaded tree holds {target}"),
+        }
     }
 }
 
@@ -368,12 +353,14 @@ impl<'a> Patch<'a, Dram, host::Storage> for OverwriteDram<'_> {
         update: &'a Source<D, Chip, Element>,
     ) -> Result<(), Error> {
         let layers = update.layers();
-        let mut buffer = alias(target).into_buffer();
+        // SAFETY: the update has the only access to `target`, whose cells the alias names in order.
+        let mut buffer = unsafe { target.view().alias::<Chip, Element>() }.into_buffer();
+        let bytes = buffer.size() / layers.len();
         for (at, read) in layers.iter().enumerate() {
             let Some(reader) = read else {
                 continue;
             };
-            let span = span(&buffer, at, layers.len());
+            let span = at * bytes..(at + 1) * bytes;
             let key = (
                 buffer.addr() + span.start,
                 TypeId::of::<(D, Chip, Element)>(),
@@ -387,7 +374,10 @@ impl<'a> Patch<'a, Dram, host::Storage> for OverwriteDram<'_> {
     }
 
     fn mismatch(&mut self, target: usize, update: usize) -> Error {
-        mismatch(target, update)
+        Error::InvalidData {
+            name: "updates".into(),
+            reason: format!("{update} parts, the loaded tree holds {target}"),
+        }
     }
 }
 
@@ -400,23 +390,24 @@ impl<'a> Patch<'a, host::Dram, host::Storage> for TieCache {
         update: &'a Source<D, Chip, Element>,
     ) -> Result<(), Error> {
         if !update.is_absent() {
-            *target = self.get(update.tie(), Clone::clone, || {
-                images(update, Some(&*target))
-            })?;
+            *target = self.images(update, Some(&*target))?;
         }
         Ok(())
     }
 
     fn mismatch(&mut self, target: usize, update: usize) -> Error {
-        mismatch(target, update)
+        Error::InvalidData {
+            name: "updates".into(),
+            reason: format!("{update} parts, the loaded tree holds {target}"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{alias, download, load, overwrite, replace, replace_host, stage, upload};
+    use super::{download, load, overwrite, replace, replace_host, stage, upload};
     use crate::Error;
-    use crate::checkpoint::tree::{HostLeaf, Image, Source};
+    use crate::checkpoint::tree::{HostLeaf, Source};
     use crate::checkpoint::{Children, Load, Loader, View};
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::tensor::memory::{Depth, Transfer};
@@ -487,13 +478,15 @@ mod tests {
     fn address<D: MaterializableScalar, Chip: M, Element: M>(
         tensor: &HbmTensor<D, Chip, Element>,
     ) -> usize {
-        alias(tensor).into_buffer().addr()
+        // SAFETY: the alias gives its address alone.
+        unsafe { tensor.view().alias::<Chip, Element>() }
+            .into_buffer()
+            .addr()
     }
 
     fn bytes<C: M + 'static, S: M + 'static>(tensor: &HostLeaf<bf16, C, S>) -> Vec<u8> {
-        let layers = tensor.layers().iter();
-        layers
-            .flat_map(|image| image.with_chips(C::SIZE, |image| image.to_vec()))
+        (0..tensor.layers().len())
+            .flat_map(|at| tensor.with_chips(at, |image| image.to_vec()))
             .collect()
     }
 
@@ -632,12 +625,12 @@ mod tests {
         for replicated in moved::<m![4], Table>(&stored, &mut device)? {
             assert!(matches!(
                 replicated.layers(),
-                [Image::Replicated(image)] if ***image == *expected
+                [(image, true)] if ***image == *expected
             ));
             assert_eq!(bytes(&replicated), expected.repeat(4));
         }
         for sharded in moved::<m![Out / 2], m![Out % 2, In]>(&stored, &mut device)? {
-            assert!(matches!(sharded.layers(), [Image::Sharded(_)]));
+            assert!(matches!(sharded.layers(), [(_, false)]));
             assert_eq!(bytes(&sharded), expected);
         }
         Ok(())

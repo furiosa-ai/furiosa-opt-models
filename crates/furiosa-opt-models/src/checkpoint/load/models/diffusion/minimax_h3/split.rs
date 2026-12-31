@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::checkpoint::codec::split;
-use crate::checkpoint::load::{HostReader, RawReader, Target};
+use crate::checkpoint::load::Target;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::split::{
     Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 
 fn read_stored<In: AxisName, Out: AxisName>(
     loader: &mut Loader<'_>,
-) -> Result<(RawReader<f32>, RawReader<f32>), Error> {
+) -> Result<(Reader<Vec<f32>>, Reader<Vec<f32>>), Error> {
     let mut children = Children::default();
     let weight =
         children.ask(loader.field("weight", "weight", |l| l.floats(&[Out::SIZE, In::SIZE])))?;
@@ -26,8 +26,8 @@ impl<In: AxisName, Out: AxisName, Chips: M + 'static, Matrix, Offset> Load
     for Precise<In, Out, Chips, Matrix, Offset>
 where
     (Matrix, Offset): Target<(
-        HostReader<bf16, m![{ Symbol<Stacked<Out>> }, In]>,
-        HostReader<f32, m![Out]>,
+        Reader<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, In]>>,
+        Reader<HostTensor<f32, m![Out]>>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -59,8 +59,8 @@ impl<In: AxisName, Out: AxisName, Chips: M + 'static, Matrix, Offset> Load
     for Embedding<In, Out, Chips, Matrix, Offset>
 where
     (Matrix, Offset): Target<(
-        HostReader<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
-        HostReader<f32, m![Out]>,
+        Reader<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>>,
+        Reader<HostTensor<f32, m![Out]>>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -100,7 +100,7 @@ impl<Hidden: AxisName, Out: AxisName, Chips: M + 'static, First, Second, Frequen
 where
     First: Load,
     Second: Load,
-    Frequencies: Target<HostReader<f32, m![Frequency]>>,
+    Frequencies: Target<Reader<HostTensor<f32, m![Frequency]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {

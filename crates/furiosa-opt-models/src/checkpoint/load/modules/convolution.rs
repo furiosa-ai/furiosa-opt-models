@@ -2,7 +2,7 @@
 //! direction.
 
 use crate::Error;
-use crate::checkpoint::load::{RawReader, Target};
+use crate::checkpoint::load::Target;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::convolution::{
     Coefficients, Convolution, ConvolutionTranspose, TransposeCoefficients,
@@ -14,7 +14,7 @@ impl Loader<'_> {
     pub(in crate::checkpoint::load) fn normed(
         &mut self,
         shape: &[usize],
-    ) -> Result<RawReader<f64>, Error> {
+    ) -> Result<Reader<Vec<f64>>, Error> {
         let rows = shape[0];
         let mut children = Children::default();
         let magnitude =
@@ -44,7 +44,7 @@ impl Loader<'_> {
 impl<In: AxisName, Out: AxisName, Tap: AxisName, Chips: M + 'static, T, B, const D: usize, P> Load
     for Convolution<Coefficients<In, Out, Tap, Chips, T>, B, 1, D, P>
 where
-    T: Target<RawReader<bf16>>,
+    T: Target<Reader<Vec<bf16>>>,
     B: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -84,7 +84,7 @@ where
 impl<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M + 'static, T, B, P> Load
     for ConvolutionTranspose<TransposeCoefficients<In, Out, STRIDE, Chips, T>, B, STRIDE, P>
 where
-    (T, B): Target<(RawReader<bf16>, RawReader<f32>)>,
+    (T, B): Target<(Reader<Vec<bf16>>, Reader<Vec<f32>>)>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {

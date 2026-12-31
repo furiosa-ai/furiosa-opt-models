@@ -2,7 +2,7 @@
 //! the language model beside the vision tower its checkpoint stores.
 
 use crate::Error;
-use crate::checkpoint::load::{RawReader, Target, padded, quantization::nvfp4};
+use crate::checkpoint::load::{Target, padded, quantization::nvfp4};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::decoder::gemma4::{
     ByKey, Gemma4ForCausalLM, Layers, ScaledEmbedding, ScaledLayer,
@@ -18,7 +18,7 @@ impl<V: AxisName, H: AxisName, W, Factor> Load
     for ScaledEmbedding<Together<Embedding<V, H, Chip, W>>, Scale<Factor>>
 where
     Embedding<V, H, Chip, W>: Load,
-    Factor: Target<RawReader<f32>>,
+    Factor: Target<Reader<Vec<f32>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {

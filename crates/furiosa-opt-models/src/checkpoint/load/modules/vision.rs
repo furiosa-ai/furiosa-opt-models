@@ -1,8 +1,8 @@
 //! [`Load`] of the learned rows an image encoder adds to its patches.
 
 use crate::Error;
-use crate::checkpoint::load::{RawReader, Target};
-use crate::checkpoint::{Load, Loader};
+use crate::checkpoint::load::Target;
+use crate::checkpoint::{Load, Loader, Reader};
 use furiosa_opt_kernels::modules::vision::{RegisterShape, Registers};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -12,7 +12,7 @@ impl<
     const AT: usize,
     const N: usize,
     Chips: M + 'static,
-    T: Target<RawReader<f32>>,
+    T: Target<Reader<Vec<f32>>>,
     const SHAPE: RegisterShape,
 > Load for Registers<W, AT, N, Chips, T, SHAPE>
 {

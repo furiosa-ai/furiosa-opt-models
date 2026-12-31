@@ -11,32 +11,32 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Layers, RawReader, Target};
+use crate::checkpoint::load::{Layers, Target};
 use crate::checkpoint::{Load, Loader, Reader};
 use crate::tensor::TensorView;
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
 
-impl<S: M, Chips: M, T: Target<RawReader<bf16>>> Target<RawReader<bf16>>
+impl<S: M, Chips: M, T: Target<Reader<Vec<bf16>>>> Target<Reader<Vec<bf16>>>
     for Parameter<S, Chips, T>
 {
     fn depth() -> Option<usize> {
         T::depth()
     }
 
-    fn fill(layers: Layers<RawReader<bf16>>) -> Self {
+    fn fill(layers: Layers<Reader<Vec<bf16>>>) -> Self {
         Self::new(T::fill(layers))
     }
 }
 
-impl<S: M, Chips: M, E: M + 'static, T: Target<HostReader<bf16, E>>> Target<HostReader<bf16, E>>
-    for Parameter<S, Chips, T>
+impl<S: M, Chips: M, E: M + 'static, T: Target<Reader<HostTensor<bf16, E>>>>
+    Target<Reader<HostTensor<bf16, E>>> for Parameter<S, Chips, T>
 {
     fn depth() -> Option<usize> {
         T::depth()
     }
 
-    fn fill(layers: Layers<HostReader<bf16, E>>) -> Self {
+    fn fill(layers: Layers<Reader<HostTensor<bf16, E>>>) -> Self {
         Self::new(T::fill(layers))
     }
 }
@@ -102,18 +102,18 @@ fn pack_host<In: AxisName, Out: AxisName, S: M, E: M>(
 }
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory>
-    Target<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>> for Grouped<In, Out, Chips, X>
+    Target<Reader<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>>> for Grouped<In, Out, Chips, X>
 where
     X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
-        Target<HostReader<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>>,
+        Target<Reader<HostTensor<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>>>,
 {
     fn depth() -> Option<usize> {
         <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<
-            HostReader<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>,
+            Reader<HostTensor<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>>,
         >>::depth()
     }
 
-    fn fill(layers: Layers<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>) -> Self {
+    fn fill(layers: Layers<Reader<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>>>) -> Self {
         let packed =
             layers.map(|host| host.map(|host| pack_host::<In, Out, _, _>(host, Chips::SIZE)));
         Self {
@@ -124,18 +124,18 @@ where
 }
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory>
-    Target<HostReader<bf16, m![Out, In]>> for Grouped<In, Out, Chips, X>
+    Target<Reader<HostTensor<bf16, m![Out, In]>>> for Grouped<In, Out, Chips, X>
 where
     X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
-        Target<HostReader<bf16, grouped::Layout<In, Out>>>,
+        Target<Reader<HostTensor<bf16, grouped::Layout<In, Out>>>>,
 {
     fn depth() -> Option<usize> {
         <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<
-            HostReader<bf16, grouped::Layout<In, Out>>,
+            Reader<HostTensor<bf16, grouped::Layout<In, Out>>>,
         >>::depth()
     }
 
-    fn fill(layers: Layers<HostReader<bf16, m![Out, In]>>) -> Self {
+    fn fill(layers: Layers<Reader<HostTensor<bf16, m![Out, In]>>>) -> Self {
         let packed = layers.map(|host| host.map(|host| pack_host::<In, Out, _, _>(host, 1)));
         Self {
             weight: <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(packed),
@@ -147,7 +147,7 @@ where
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Load for Grouped<In, Out, Chips, X>
 where
     X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
-        Target<HostReader<bf16, grouped::Layout<In, Out>>>,
+        Target<Reader<HostTensor<bf16, grouped::Layout<In, Out>>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -171,7 +171,7 @@ where
 impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, X: Memory> Load
     for Sharded<In, Out, WI, WO, C, X>
 where
-    X::Tensor<bf16, C, m![Out, In]>: Target<HostReader<bf16, m![{ C }, { m![Out, In] }]>>,
+    X::Tensor<bf16, C, m![Out, In]>: Target<Reader<HostTensor<bf16, m![{ C }, { m![Out, In] }]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         const {
@@ -182,19 +182,21 @@ where
             );
         }
         loader.strict(|l| {
-            let tensor = l.leaf::<HostReader<bf16, m![{ C }, { m![Out, In] }]>, _>(|l| {
-                let name = l.name();
-                let layout = if const { WI::SIZE == In::SIZE } {
-                    type ByOutput<WO, Out, WI> =
-                        m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];
-                    ByOutput::<WO, Out, WI>::to_value()
-                } else {
-                    type ByInput<WI, In, WO> = m![WI / ({ Symbol<In> }), WO, WI % ({ Symbol<In> })];
-                    ByInput::<WI, In, WO>::to_value()
-                };
-                let image = l.image::<bf16>(<m![WO, WI]>::to_value(), layout)?;
-                Ok(Reader::new(move || TensorView::typed(image.read()?, &name)))
-            })?;
+            let tensor =
+                l.leaf::<Reader<HostTensor<bf16, m![{ C }, { m![Out, In] }]>>, _>(|l| {
+                    let name = l.name();
+                    let layout = if const { WI::SIZE == In::SIZE } {
+                        type ByOutput<WO, Out, WI> =
+                            m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];
+                        ByOutput::<WO, Out, WI>::to_value()
+                    } else {
+                        type ByInput<WI, In, WO> =
+                            m![WI / ({ Symbol<In> }), WO, WI % ({ Symbol<In> })];
+                        ByInput::<WI, In, WO>::to_value()
+                    };
+                    let image = l.image::<bf16>(<m![WO, WI]>::to_value(), layout)?;
+                    Ok(Reader::new(move || TensorView::typed(image.read()?, &name)))
+                })?;
             Ok(Self {
                 tensor,
                 shape: PhantomData,

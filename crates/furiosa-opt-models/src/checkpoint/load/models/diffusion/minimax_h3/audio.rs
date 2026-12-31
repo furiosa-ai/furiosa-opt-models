@@ -4,7 +4,7 @@ mod activation;
 mod waveform;
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Target};
+use crate::checkpoint::load::Target;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::Edge;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
@@ -115,8 +115,8 @@ where
 
 impl<C: M + 'static, T, B> Load for Folded<C, T, B>
 where
-    T: Target<HostReader<bf16, m![{ C }, { Layout }]>>,
-    B: Target<HostReader<f32, m![{ C }, { BiasLayout }]>>,
+    T: Target<Reader<HostTensor<bf16, m![{ C }, { Layout }]>>>,
+    B: Target<Reader<HostTensor<f32, m![{ C }, { BiasLayout }]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {

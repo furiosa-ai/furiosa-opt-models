@@ -7,8 +7,9 @@ mod stitch;
 pub(crate) mod tiling;
 
 use super::{occupied, replicate};
-use crate::checkpoint::tree::{borrow, download, load_device, overwrite, replace};
+use crate::checkpoint::tree::{borrow, download, overwrite, replace};
 use crate::models::forward;
+use crate::tensor::block_on;
 use crate::{Error, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rotation, Rows as TileRows, Span,
@@ -205,9 +206,11 @@ impl Decoder {
             |values: Vec<bf16>| HostTensor::<bf16, m![TileRows, HeadWidth]>::from_vec(values);
         let visible = (0..Span::SIZE).map(|row| bf16::from_f32(f32::from(row < video::LIVE)));
         let visible = replicate(HostTensor::<bf16, m![Span]>::from_vec(visible));
-        let low = load_device(&replicate(table(low)), device)?;
-        let high = load_device(&replicate(table(high)), device)?;
-        let visible = load_device(&visible, device)?;
+        let low = replicate(table(low));
+        let low = block_on(low.to_hbm(&mut device.pdma).into_future())?;
+        let high = replicate(table(high));
+        let high = block_on(high.to_hbm(&mut device.pdma).into_future())?;
+        let visible = block_on(visible.to_hbm(&mut device.pdma).into_future())?;
         Ok(video::Context {
             rotation: Rotation { low, high },
             visible,

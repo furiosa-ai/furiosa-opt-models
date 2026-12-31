@@ -25,18 +25,12 @@ impl<T: for<'a> AutoLoad<Loader<'a>>> Load for T {
     }
 }
 
-/// Reads a leaf's scalars `D` as a host tensor in layout `E`.
-pub(super) type HostReader<D, E> = Reader<HostTensor<D, E>>;
-
-/// Reads a leaf's scalars whose order is already the target tensor's.
-pub(super) type RawReader<D> = Reader<Vec<D>>;
-
-impl<D: MaterializableScalar> RawReader<D> {
-    fn host<E: M + 'static>(self) -> HostReader<D, E> {
+impl<D: MaterializableScalar> Reader<Vec<D>> {
+    fn host<E: M + 'static>(self) -> Reader<HostTensor<D, E>> {
         self.map(HostTensor::from_vec)
     }
 
-    fn replicated<C: M, E: M + 'static>(self) -> HostReader<D, E> {
+    fn replicated<C: M, E: M + 'static>(self) -> Reader<HostTensor<D, E>> {
         self.map(|values| HostTensor::from_vec(values.repeat(C::SIZE)))
     }
 
@@ -46,7 +40,7 @@ impl<D: MaterializableScalar> RawReader<D> {
     }
 }
 
-impl<D: MaterializableScalar, E: M + 'static> HostReader<D, E> {
+impl<D: MaterializableScalar, E: M + 'static> Reader<HostTensor<D, E>> {
     /// The bytes of one layer of a leaf of `Element` cells on each chip of `Chip`, in turn.
     fn image<Chip: M + 'static, Element: M + 'static>(self) -> Reader<HostBuffer> {
         let layout = Chip::to_value().pair(Source::<D, Chip, Element>::layer());
@@ -96,7 +90,7 @@ impl Loader<'_> {
 
     /// A reader of row `index`, `width` values long, of the float tensor `name`, whose header this
     /// loader checked.
-    fn row(&self, name: &str, index: usize, width: usize) -> RawReader<f32> {
+    fn row(&self, name: &str, index: usize, width: usize) -> Reader<Vec<f32>> {
         let stored = self.stored(name);
         Reader::new(move || {
             let view = stored.view();
@@ -135,26 +129,26 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Target<Reader<Host
     }
 }
 
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Target<RawReader<D>>
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Target<Reader<Vec<D>>>
     for Source<D, C, S>
 {
     fn depth() -> Option<usize> {
         Self::depth()
     }
 
-    fn fill(layers: Layers<RawReader<D>>) -> Self {
+    fn fill(layers: Layers<Reader<Vec<D>>>) -> Self {
         Self::fill(layers.map(|values| values.bytes()))
     }
 }
 
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, E: M + 'static>
-    Target<HostReader<D, E>> for Source<D, C, S>
+    Target<Reader<HostTensor<D, E>>> for Source<D, C, S>
 {
     fn depth() -> Option<usize> {
         Self::depth()
     }
 
-    fn fill(layers: Layers<HostReader<D, E>>) -> Self {
+    fn fill(layers: Layers<Reader<HostTensor<D, E>>>) -> Self {
         Self::fill(layers.map(|host| host.image::<C, S>()))
     }
 }
@@ -192,30 +186,26 @@ impl<U, V, W, A: Target<U>, B: Target<V>, C: Target<W>> Target<(U, V, W)> for (A
     }
 }
 
-impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS> {
+impl<const BITS: usize, E: M + 'static> Target<Reader<HostTensor<f32, E>>> for F32<BITS> {
     fn depth() -> Option<usize> {
         None
     }
 
-    fn fill(_: Layers<HostReader<f32, E>>) -> Self {
+    fn fill(_: Layers<Reader<HostTensor<f32, E>>>) -> Self {
         Self
     }
 }
 
-/// The image of a layer whose axes the checkpoint stores as `Element` orders them.
-fn image<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<Reader<HostBuffer>, Error> {
-    let element = Source::<D, Chip, Element>::layer();
-    let layout = Chip::to_value().pair(element.clone());
-    loader.image::<D>(element, layout)
-}
-
+/// The checkpoint stores the axes of a layer as `Element` orders them.
 impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
     for Source<D, Chip, Element>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.leaf(image::<D, Chip, Element>)
+        loader.leaf(|l| {
+            let element = Self::layer();
+            let layout = Chip::to_value().pair(element.clone());
+            l.image::<D>(element, layout)
+        })
     }
 }
 
@@ -369,8 +359,8 @@ mod tests {
             &mut self,
             from: &'a HostLeaf<D, C, E>,
         ) -> Result<HostLeaf<D, C, E>, Infallible> {
-            for layer in from.layers() {
-                layer.with_chips(C::SIZE, |bytes| {
+            for at in 0..from.layers().len() {
+                from.with_chips(at, |bytes| {
                     self.0 = bytes.iter().fold(self.0, |hash, &byte| {
                         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
                     });

@@ -1,8 +1,8 @@
 //! [`Load`] of the last convolution, a band over the channels of each sample.
 
 use crate::Error;
-use crate::checkpoint::load::{RawReader, Target};
-use crate::checkpoint::{Load, Loader};
+use crate::checkpoint::load::Target;
+use crate::checkpoint::{Load, Loader, Reader};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::waveform::{
     Band, Lag, Lane, Term, Waveform,
 };
@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 
 fn band_values<C: AxisName, Chips: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<RawReader<bf16>, Error> {
+) -> Result<Reader<Vec<bf16>>, Error> {
     const TAPS: usize = 7;
     let channels = C::SIZE;
     let normed = loader.normed(&[1, channels, TAPS])?;
@@ -35,7 +35,7 @@ fn band_values<C: AxisName, Chips: M + 'static>(
     }))
 }
 
-impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load
+impl<C: AxisName, Chips: M + 'static, T: Target<Reader<Vec<bf16>>>> Load
     for Convolution<Band<C, Chips, T>>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -50,7 +50,7 @@ impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load
     }
 }
 
-impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<C, Chips, T> {
+impl<C: AxisName, Chips: M + 'static, T: Target<Reader<Vec<bf16>>>> Load for Waveform<C, Chips, T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let band = l.field("band", "", |l| l.leaf(band_values::<C, Chips>))?;

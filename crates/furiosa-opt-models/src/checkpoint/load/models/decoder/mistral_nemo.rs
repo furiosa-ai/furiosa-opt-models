@@ -4,7 +4,7 @@
 
 use crate::checkpoint::codec::positive;
 use crate::checkpoint::load::modules::embedding::embedding_table;
-use crate::checkpoint::load::{RawReader, Target, padded};
+use crate::checkpoint::load::{Target, padded};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
 use crate::{Dtype, Error};
@@ -30,23 +30,6 @@ const QKV: [(&str, usize); 3] = [
     ("v_proj", KvWidth::SIZE),
 ];
 
-type Norm<X> = RmsNorm<
-    Hidden,
-    EPSILON,
-    Chips,
-    Parameter<m![Hidden], Chips, <X as Memory>::Tensor<bf16, Chips, m![Hidden]>>,
->;
-type LmHead<X> = Greedy<
-    Hidden,
-    Vocabulary,
-    Affine<
-        <X as Memory>::Tensor<bf16, Chips, m![Vocabulary, Hidden]>,
-        <X as Memory>::Tensor<f32, Chips, m![Vocabulary]>,
-    >,
-    Argmax<Vocabulary, Chips, <X as Memory>::Tensor<i32, Chips, m![Vocabulary]>>,
->;
-type Leaf<X, D, S> = <X as Memory>::Tensor<D, Chips, S>;
-
 /// Each chip's half of the columns of `width`-wide rows, chip by chip.
 fn columns<T: Copy>(rows: &[T], width: usize) -> [Vec<T>; 2] {
     let half = width / 2;
@@ -58,7 +41,7 @@ fn columns<T: Copy>(rows: &[T], width: usize) -> [Vec<T>; 2] {
 }
 
 /// The finite E4M3 codes at the loader's position, `out` rows of `width`.
-fn codes(loader: &mut Loader<'_>, out: usize, width: usize) -> Result<RawReader<f8e4m3>, Error> {
+fn codes(loader: &mut Loader<'_>, out: usize, width: usize) -> Result<Reader<Vec<f8e4m3>>, Error> {
     loader.reader(
         |dtype, stored| {
             Loader::same_shape(stored, &[out, width])?;
@@ -76,9 +59,9 @@ fn projection<const BLOCKS: usize>(
     loader: &mut Loader<'_>,
     name: &str,
     [out, width]: [usize; 2],
-    half: fn(&[f8e4m3], usize) -> [Vec<f8e4m3>; 2],
+    half: impl Fn(&[f8e4m3], usize) -> [Vec<f8e4m3>; 2] + Send + Sync + 'static,
     packed: [usize; 2],
-) -> Result<RawReader<f8e4m3>, Error> {
+) -> Result<Reader<Vec<f8e4m3>>, Error> {
     let codes = loader.field(name, name, |l| {
         l.field("weight", "weight", |l| codes(l, out, width))
     })?;
@@ -87,45 +70,6 @@ fn projection<const BLOCKS: usize>(
         let halves = half(&codes.read()?, width);
         Ok((halves.iter())
             .flat_map(|half| pack_slab(half, 1, rows, columns, BLOCKS, 64))
-            .collect())
-    }))
-}
-
-/// Each chip's half of the rows.
-fn halves<T: Copy>(rows: &[T], _: usize) -> [Vec<T>; 2] {
-    let (first, second) = rows.split_at(rows.len() / 2);
-    [first.to_vec(), second.to_vec()]
-}
-
-/// The query, key and value codes, each chip's half of every one fused by head.
-fn fused(loader: &mut Loader<'_>) -> Result<RawReader<f8e4m3>, Error> {
-    let mut children = Children::default();
-    let read = QKV.map(|(name, out)| {
-        children.ask(loader.field(name, name, |l| {
-            l.field("weight", "weight", |l| codes(l, out, HIDDEN))
-        }))
-    });
-    let read: Vec<_> = read.into_iter().collect::<Result<_, _>>()?;
-    let read = children.node(read.into_iter().collect::<Option<Vec<_>>>())?;
-    Ok(Reader::new(move || {
-        let parts = read
-            .iter()
-            .map(Reader::read)
-            .collect::<Result<Vec<_>, _>>()?;
-        let head = Head::SIZE * HIDDEN;
-        Ok((0..2)
-            .flat_map(|chip| {
-                let local: Vec<_> = (parts.iter())
-                    .flat_map(|rows| rows.chunks_exact(rows.len() / 2).nth(chip))
-                    .flatten()
-                    .copied()
-                    .collect();
-                let ordered: Vec<_> = (0..local.len() / head)
-                    .flat_map(|at| &local[fused_head(at) * head..][..head])
-                    .copied()
-                    .collect();
-                pack_slab(&ordered, 1, ordered.len() / HIDDEN, HIDDEN, 4, 64)
-            })
             .collect())
     }))
 }
@@ -157,16 +101,13 @@ fn scales(loader: &mut Loader<'_>, names: &[&str], leaf: &str) -> Result<Vec<f32
     children.node(read.into_iter().collect())
 }
 
-/// `value` in the first of a slice word's elements, on both chips.
-fn scalar(value: f32) -> RawReader<f32> {
-    Reader::ready(padded::<{ ScaleScalar::SIZE }>([value; Chips::SIZE]))
-}
-
 /// The inverse of the input scale the projections `names` share.
-fn inverse(loader: &mut Loader<'_>, names: &[&str]) -> Result<RawReader<f32>, Error> {
+fn inverse(loader: &mut Loader<'_>, names: &[&str]) -> Result<Reader<Vec<f32>>, Error> {
     let read = scales(loader, names, "input_scale")?;
     match read.iter().all(|&scale| scale == read[0]) {
-        true => Ok(scalar(1.0 / read[0])),
+        true => Ok(Reader::ready(padded::<{ ScaleScalar::SIZE }>(
+            [1.0 / read[0]; Chips::SIZE],
+        ))),
         false => Err(Error::Unsupported {
             name: loader.name(),
             reason: format!(
@@ -187,7 +128,7 @@ fn combined(loader: &mut Loader<'_>, names: &[&str]) -> Result<Vec<f32>, Error> 
 }
 
 /// A layer norm's gains: the chips' halves in turn are the whole row.
-fn gains(loader: &mut Loader<'_>) -> Result<RawReader<bf16>, Error> {
+fn gains(loader: &mut Loader<'_>) -> Result<Reader<Vec<bf16>>, Error> {
     let (name, dtype) = loader.expect_shape(&[HIDDEN])?;
     TensorView::admit_bf16(dtype, &name)?;
     let stored = loader.stored(&name);
@@ -201,13 +142,13 @@ fn gains(loader: &mut Loader<'_>) -> Result<RawReader<bf16>, Error> {
 
 impl<X: Memory> Load for Layers<X>
 where
-    Leaf<X, bf16, HalfHidden>: Target<RawReader<bf16>>,
-    Leaf<X, f32, ScaleScalar>: Target<RawReader<f32>>,
-    Leaf<X, f32, QkvScaleElem>: Target<RawReader<f32>>,
-    Leaf<X, f8e4m3, QkvSlabs>: Target<RawReader<f8e4m3>>,
-    Leaf<X, f8e4m3, OSlabs>: Target<RawReader<f8e4m3>>,
-    Leaf<X, f8e4m3, MlpSlabs>: Target<RawReader<f8e4m3>>,
-    Leaf<X, f8e4m3, DownSlabs>: Target<RawReader<f8e4m3>>,
+    X::Tensor<bf16, Chips, HalfHidden>: Target<Reader<Vec<bf16>>>,
+    X::Tensor<f32, Chips, ScaleScalar>: Target<Reader<Vec<f32>>>,
+    X::Tensor<f32, Chips, QkvScaleElem>: Target<Reader<Vec<f32>>>,
+    X::Tensor<f8e4m3, Chips, QkvSlabs>: Target<Reader<Vec<f8e4m3>>>,
+    X::Tensor<f8e4m3, Chips, OSlabs>: Target<Reader<Vec<f8e4m3>>>,
+    X::Tensor<f8e4m3, Chips, MlpSlabs>: Target<Reader<Vec<f8e4m3>>>,
+    X::Tensor<f8e4m3, Chips, DownSlabs>: Target<Reader<Vec<f8e4m3>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         const ATTENTION: &str = "self_attn";
@@ -231,7 +172,12 @@ where
             let down_inv = inverted(&mut children, "down_inv", MLP, &["down_proj"])?;
             let mut scaled = |children: &mut Children, tree, module, name| {
                 children.ask(l.field(tree, module, |l| {
-                    l.leaf(|l| Ok(scalar(combined(l, &[name])?[0])))
+                    l.leaf(|l| {
+                        let scale = combined(l, &[name])?[0];
+                        Ok(Reader::ready(padded::<{ ScaleScalar::SIZE }>(
+                            [scale; Chips::SIZE],
+                        )))
+                    })
                 }))
             };
             let o_scale = scaled(&mut children, "o_scale", ATTENTION, "o_proj")?;
@@ -251,7 +197,44 @@ where
                     Ok(Reader::ready(heads.repeat(Chips::SIZE)))
                 })
             }))?;
-            let qkv_codes = children.ask(l.field("qkv_codes", ATTENTION, |l| l.leaf(fused)))?;
+            let qkv_codes = children.ask(l.field("qkv_codes", ATTENTION, |l| {
+                l.leaf(|l| {
+                    let mut children = Children::default();
+                    let read = QKV.map(|(name, out)| {
+                        children.ask(l.field(name, name, |l| {
+                            l.field("weight", "weight", |l| codes(l, out, HIDDEN))
+                        }))
+                    });
+                    let read: Vec<_> = read.into_iter().collect::<Result<_, _>>()?;
+                    let read = children.node(read.into_iter().collect::<Option<Vec<_>>>())?;
+                    Ok(Reader::new(move || {
+                        let parts = read
+                            .iter()
+                            .map(Reader::read)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let head = Head::SIZE * HIDDEN;
+                        Ok((0..2)
+                            .flat_map(|chip| {
+                                let local: Vec<_> = (parts.iter())
+                                    .flat_map(|rows| rows.chunks_exact(rows.len() / 2).nth(chip))
+                                    .flatten()
+                                    .copied()
+                                    .collect();
+                                let ordered: Vec<_> = (0..local.len() / head)
+                                    .flat_map(|at| &local[fused_head(at) * head..][..head])
+                                    .copied()
+                                    .collect();
+                                pack_slab(&ordered, 1, ordered.len() / HIDDEN, HIDDEN, 4, 64)
+                            })
+                            .collect())
+                    }))
+                })
+            }))?;
+            // Each chip's half of the rows.
+            let halves = |rows: &[f8e4m3], _: usize| {
+                let (first, second) = rows.split_at(rows.len() / 2);
+                [first.to_vec(), second.to_vec()]
+            };
             let o_codes = children.ask(l.field("o_codes", ATTENTION, |l| {
                 let shape = [HIDDEN, QueryWidth::SIZE];
                 let packed = [HIDDEN / 2, QueryWidth::SIZE];
@@ -297,9 +280,22 @@ where
 impl<X: Memory, Stack: Load> Load for ForCausalLM<X, Stack>
 where
     <X as Memory>::Tensor<bf16, Chips, m![Vocabulary, { Symbol<LocalHidden> }]>:
-        Target<RawReader<bf16>>,
-    Norm<X>: Load,
-    LmHead<X>: Load,
+        Target<Reader<Vec<bf16>>>,
+    RmsNorm<
+        Hidden,
+        EPSILON,
+        Chips,
+        Parameter<m![Hidden], Chips, X::Tensor<bf16, Chips, m![Hidden]>>,
+    >: Load,
+    Greedy<
+        Hidden,
+        Vocabulary,
+        Affine<
+            X::Tensor<bf16, Chips, m![Vocabulary, Hidden]>,
+            X::Tensor<f32, Chips, m![Vocabulary]>,
+        >,
+        Argmax<Vocabulary, Chips, X::Tensor<i32, Chips, m![Vocabulary]>>,
+    >: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -316,8 +312,8 @@ where
                     })
                 }))?;
             let layers = children.ask(l.layered("layers", "model.layers", Stack::load))?;
-            let norm = children.ask(l.field("norm", "model.norm", Norm::<X>::load))?;
-            let lm_head = children.ask(l.field("lm_head", "lm_head", LmHead::<X>::load))?;
+            let norm = children.ask(l.field("norm", "model.norm", Load::load))?;
+            let lm_head = children.ask(l.field("lm_head", "lm_head", Load::load))?;
             let model = || {
                 Some(Self {
                     embed_tokens: embed_tokens?,

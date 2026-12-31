@@ -17,10 +17,7 @@ mod motion;
 mod source;
 
 pub(crate) use memory::HostLeaf;
-#[cfg(test)]
-pub(crate) use memory::Image;
 pub(crate) use motion::{
-    borrow, download, load, load_device, overwrite, replace, replace_host, share_host, stage,
-    upload,
+    borrow, download, load, overwrite, replace, replace_host, share_host, stage, upload,
 };
-pub(crate) use source::{Leaf, Source};
+pub(crate) use source::Source;

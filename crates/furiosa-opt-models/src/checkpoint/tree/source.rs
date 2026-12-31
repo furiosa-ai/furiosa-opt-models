@@ -97,18 +97,3 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> fmt::Debu
             .finish_non_exhaustive()
     }
 }
-
-/// A leaf of a tree a load makes, whole or a partial update, by the tensor it stands for.
-pub(crate) trait Leaf {
-    type Scalar: MaterializableScalar;
-    type Chip: M + 'static;
-    type Element: M + 'static;
-}
-
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Leaf
-    for Source<D, Chip, Element>
-{
-    type Scalar = D;
-    type Chip = Chip;
-    type Element = Element;
-}

@@ -56,16 +56,16 @@ impl<'a> Visit<'a, host::Dram, host::Dram> for Footprint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::tree::Image;
 
     /// A leaf counts what one upload of it takes from every chip.
     #[test]
     fn counts_the_bytes_an_upload_takes() -> Result<(), Error> {
         axes![Out = 3, In = 100];
         type Leaf = HbmTensor<bf16, m![1], m![Out, In]>;
+        type Host = HostLeaf<bf16, m![1], m![Out, In]>;
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let image = Image::new(HostBuffer::zero(Out::SIZE * In::SIZE * 2), 1);
-        let host = HostLeaf::<bf16, m![1], m![Out, In]>::new(vec![image], None);
+        let image = Host::pack_layer(HostBuffer::zero(Out::SIZE * In::SIZE * 2));
+        let host = Host::new(vec![image], None);
         let before = device.memory().usage().available;
         let leaf = crate::checkpoint::tree::upload::<Leaf>(&host, &mut device)?;
         let taken = before - device.memory().usage().available;

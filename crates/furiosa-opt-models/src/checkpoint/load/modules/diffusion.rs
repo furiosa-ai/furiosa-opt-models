@@ -1,8 +1,8 @@
 //! [`Load`] implementations for the modulated layers of diffusion transformers.
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Target, padded};
-use crate::checkpoint::{Children, Load, Loader};
+use crate::checkpoint::load::{Target, padded};
+use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::diffusion::{Adaptive, HeadModulation, ShiftScale};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -34,7 +34,7 @@ impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M + 'static, T, B>
     for HeadModulation<In, W, TIMESTEP, Chips, T, B>
 where
     T: Load,
-    B: Target<HostReader<f32, m![{ Chips }, { m![{ Symbol<ShiftScale<W>> }, 1 # 8] }]>>,
+    B: Target<Reader<HostTensor<f32, m![{ Chips }, { m![{ Symbol<ShiftScale<W>> }, 1 # 8] }]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {

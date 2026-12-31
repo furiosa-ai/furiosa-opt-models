@@ -1,8 +1,8 @@
 //! [`Load`] implementations for feed-forward modules and the routing of experts.
 
 use crate::Error;
+use crate::checkpoint::load::Target;
 use crate::checkpoint::load::quantization::fp8::load_joined;
-use crate::checkpoint::load::{HostReader, Target};
 use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::activation::SwiGlu;
@@ -20,52 +20,6 @@ impl<Up: Load, Activation: Load, Down: Load> Load for Mlp<Up, Activation, Down> 
 }
 
 // Mlp around SwiGlu
-
-fn load_bf16_projections<In, Out, Chips, T, const N: usize>(
-    loader: &mut Loader<'_>,
-    names: [&'static str; N],
-) -> Result<Linear<In, Out, Chips, T>, Error>
-where
-    In: AxisName,
-    Out: AxisName,
-    Chips: M + 'static,
-    T: Target<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>,
-{
-    loader
-        .leaf(|l| {
-            let mut children = Children::default();
-            let parts = names
-                .iter()
-                .map(|name| {
-                    let item = l.field(name, name, |l| {
-                        l.field("weight", "weight", |l| {
-                    type Rows<Out, const N: usize> = Symbol<ProjectionPart<Out, N>>;
-                    l.host::<bf16, m![{ Rows<Out, N> }, In], m![{ Chips }, { Rows<Out, N> }, In]>()
-                })
-                    });
-                    children.ask(item)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
-            let share = ProjectionPart::<Out, N>::SIZE * In::SIZE;
-            Ok(Reader::new(move || {
-                let parts = parts
-                    .iter()
-                    .map(|reader| Ok(reader.read()?.into_vec()))
-                    .collect::<Result<Vec<Vec<bf16>>, Error>>()?;
-                let rows: Vec<bf16> = (0..Chips::SIZE)
-                    .flat_map(|chip| parts.iter().map(move |part| &part[chip * share..][..share]))
-                    .flatten()
-                    .copied()
-                    .collect();
-                Ok(HostTensor::from_vec(rows))
-            }))
-        })
-        .map(|weight| Linear {
-            affine: Affine::new(weight, ()),
-            shape: PhantomData,
-        })
-}
 
 fn load_swiglu<F, D>(
     loader: &mut Loader<'_>,
@@ -93,13 +47,63 @@ where
     G: AxisName,
     DIn: AxisName,
     Chips: M + 'static,
-    TF: Target<HostReader<bf16, m![{ Chips }, { m![G, H] }]>>,
-    TD: Target<HostReader<bf16, m![{ Chips }, { m![H, DIn] }]>>,
+    TF: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![G, H] }]>>>,
+    TD: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![H, DIn] }]>>>,
 {
+    fn projections<In, Out, Chips, T, const N: usize>(
+        loader: &mut Loader<'_>,
+        names: [&'static str; N],
+    ) -> Result<Linear<In, Out, Chips, T>, Error>
+    where
+        In: AxisName,
+        Out: AxisName,
+        Chips: M + 'static,
+        T: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>>>,
+    {
+        loader
+            .leaf(|l| {
+                let mut children = Children::default();
+                let parts = names
+                    .iter()
+                    .map(|name| {
+                        children.ask(l.field(name, name, |l| {
+                            l.field("weight", "weight", |l| {
+                                l.host::<
+                                    bf16,
+                                    m![{ Symbol<ProjectionPart<Out, N>> }, In],
+                                    m![{ Chips }, { Symbol<ProjectionPart<Out, N>> }, In],
+                                >()
+                            })
+                        }))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
+                let share = ProjectionPart::<Out, N>::SIZE * In::SIZE;
+                Ok(Reader::new(move || {
+                    let parts = parts
+                        .iter()
+                        .map(|reader| Ok(reader.read()?.into_vec()))
+                        .collect::<Result<Vec<Vec<bf16>>, Error>>()?;
+                    let rows: Vec<bf16> = (0..Chips::SIZE)
+                        .flat_map(|chip| {
+                            parts.iter().map(move |part| &part[chip * share..][..share])
+                        })
+                        .flatten()
+                        .copied()
+                        .collect();
+                    Ok(HostTensor::from_vec(rows))
+                }))
+            })
+            .map(|weight| Linear {
+                affine: Affine::new(weight, ()),
+                shape: PhantomData,
+            })
+    }
+
     load_swiglu(
         loader,
-        |l| load_bf16_projections(l, ["gate_proj", "up_proj"]),
-        |l| load_bf16_projections(l, ["down_proj"]),
+        |l| projections(l, ["gate_proj", "up_proj"]),
+        |l| projections(l, ["down_proj"]),
     )
 }
 
@@ -123,8 +127,8 @@ impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M, SD: M, 
         Linear<DIn, H, Chips, Parameter<SD, Chips, TD>>,
     >
 where
-    TF: Target<HostReader<bf16, m![{ Chips }, { m![G, H] }]>>,
-    TD: Target<HostReader<bf16, m![{ Chips }, { m![H, DIn] }]>>,
+    TF: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![G, H] }]>>>,
+    TD: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![H, DIn] }]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_bf16_mlp(loader)
@@ -139,12 +143,12 @@ impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, CG, SG, CD, SD
     >
 where
     (CG, SG): Target<(
-        HostReader<f8e4m3, m![{ Chips }, { m![G, H] }]>,
-        HostReader<f32, m![{ Chips }, { m![G, 1 # 8] }]>,
+        Reader<HostTensor<f8e4m3, m![{ Chips }, { m![G, H] }]>>,
+        Reader<HostTensor<f32, m![{ Chips }, { m![G, 1 # 8] }]>>,
     )>,
     (CD, SD): Target<(
-        HostReader<f8e4m3, m![{ Chips }, { m![H, DIn] }]>,
-        HostReader<f32, m![{ Chips }, { m![H, 1 # 8] }]>,
+        Reader<HostTensor<f8e4m3, m![{ Chips }, { m![H, DIn] }]>>,
+        Reader<HostTensor<f32, m![{ Chips }, { m![H, 1 # 8] }]>>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -172,7 +176,7 @@ where
 
 impl<Experts: AxisName, Selected, C: M + 'static, Ranks> Load for TopK<Experts, Selected, C, Ranks>
 where
-    Ranks: Target<HostReader<i32, m![{ C }, { m![Experts] }]>>,
+    Ranks: Target<Reader<HostTensor<i32, m![{ C }, { m![Experts] }]>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {

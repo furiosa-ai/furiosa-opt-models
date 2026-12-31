@@ -125,13 +125,73 @@ pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::St
             .map(|folder| (dir.join(folder), folder.replace('/', ".") + "."))
             .collect(),
     };
+    let invalid = |path: &Path, reason: String| Error::InvalidData {
+        name: path.display().to_string(),
+        reason,
+    };
     let mut tensors = BTreeMap::new();
     for (place, prefix) in places {
-        for path in shards(dir, &place)? {
+        // A hub snapshot may also hold the indexed weights under another layout, which Transformers
+        // does not read (`consolidated.safetensors`).
+        let index = place.join("model.safetensors.index.json");
+        // The files the index names, each inside the checkpoint, else all the folder holds.
+        let shards: BTreeSet<PathBuf> = match parse(&index)? {
+            None => {
+                let entries = fs::read_dir(place)?.map(|entry| Ok(entry?.path()));
+                entries
+                    .filter(|path: &io::Result<PathBuf>| {
+                        path.as_ref().map_or(true, |path| {
+                            path.extension().is_some_and(|e| e == "safetensors")
+                        })
+                    })
+                    .collect::<io::Result<_>>()?
+            }
+            Some(document) => {
+                let map = document["weight_map"].as_object().ok_or_else(|| {
+                    invalid(&index, "holds no weight_map of names to files".into())
+                })?;
+                let root = dir.canonicalize()?;
+                // The Hugging Face cache keeps the files that a snapshot,
+                // `<cache>/<repository>/snapshots/<revision>`, links to in the `blobs` of its
+                // repository, and those its repositories share in the cache's.
+                let snapshots = root.parent().filter(|folder| folder.ends_with("snapshots"));
+                let blobs: Vec<PathBuf> = (snapshots.into_iter())
+                    .flat_map(|snapshots| snapshots.ancestors().skip(1).take(2))
+                    .filter_map(|folder| folder.join("blobs").canonicalize().ok())
+                    .collect();
+                let files: BTreeSet<&str> = map
+                    .values()
+                    .map(|file| {
+                        file.as_str()
+                            .ok_or_else(|| invalid(&index, format!("{file} is no file name")))
+                    })
+                    .collect::<Result<_, _>>()?;
+                files
+                    .into_iter()
+                    .map(|file| {
+                        let outside =
+                            || invalid(&index, format!("{file:?} is outside the checkpoint"));
+                        let mut parts = Path::new(file).components().peekable();
+                        if parts.peek().is_none()
+                            || !parts.all(|part| matches!(part, Component::Normal(_)))
+                        {
+                            return Err(outside());
+                        }
+                        let shard = place.join(file).canonicalize()?;
+                        let inside = |folder: &PathBuf| shard.starts_with(folder);
+                        match inside(&root) || blobs.iter().any(inside) {
+                            true => Ok(shard),
+                            false => Err(outside()),
+                        }
+                    })
+                    .collect::<Result<_, Error>>()?
+            }
+        };
+        for path in shards {
             // SAFETY: nothing writes the checkpoint's files while it is open.
             let mapping = Arc::new(unsafe { Mmap::map(&File::open(&path)?)? });
-            let file =
-                SafeTensors::deserialize(&mapping[..]).map_err(|error| invalid(&path, error))?;
+            let file = SafeTensors::deserialize(&mapping[..])
+                .map_err(|error| invalid(&path, error.to_string()))?;
             for (name, view) in file.tensors() {
                 let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
                 let dtype = Dtype::from_safetensors(view.dtype())
@@ -152,20 +212,15 @@ pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::St
     Ok(tensors)
 }
 
-/// The refusal of the file or folder at `path` for `reason`.
-fn invalid(path: &Path, reason: impl fmt::Display) -> Error {
-    Error::InvalidData {
-        name: path.display().to_string(),
-        reason: reason.to_string(),
-    }
-}
-
 /// The JSON document at `path`, if there is a file.
 fn parse(path: &Path) -> Result<Option<Value>, Error> {
     match fs::read(path) {
         Ok(bytes) => parse_json(&bytes)
             .map(Some)
-            .map_err(|error| invalid(path, error)),
+            .map_err(|error| Error::InvalidData {
+                name: path.display().to_string(),
+                reason: error.to_string(),
+            }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -188,7 +243,10 @@ fn components(dir: &Path) -> Result<Option<Vec<String>>, Error> {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .ok_or_else(|| invalid(path, "a name not in UTF-8"))?;
+                .ok_or_else(|| Error::InvalidData {
+                    name: path.display().to_string(),
+                    reason: "a name not in UTF-8".into(),
+                })?;
             let folder = format!("{prefix}{name}");
             let below = below(path, &format!("{folder}/"))?;
             Ok([vec![folder], below].concat())
@@ -199,59 +257,6 @@ fn components(dir: &Path) -> Result<Option<Vec<String>>, Error> {
         true => below(dir, "").map(Some),
         false => Ok(None),
     }
-}
-
-/// The safetensors files of the folder `place` of the checkpoint `root`: those its index names, each
-/// inside the checkpoint, else all it holds.
-fn shards(root: &Path, place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
-    // A hub snapshot may also hold the indexed weights under another layout, which Transformers
-    // does not read (`consolidated.safetensors`).
-    let index = place.join("model.safetensors.index.json");
-    let Some(document) = parse(&index)? else {
-        let entries = fs::read_dir(place)?.map(|entry| Ok(entry?.path()));
-        return entries
-            .filter(|path: &io::Result<PathBuf>| {
-                path.as_ref().map_or(true, |path| {
-                    path.extension().is_some_and(|e| e == "safetensors")
-                })
-            })
-            .collect::<io::Result<_>>()
-            .map_err(Error::from);
-    };
-    let shards = document["weight_map"]
-        .as_object()
-        .ok_or_else(|| invalid(&index, "holds no weight_map of names to files"))?;
-    let root = root.canonicalize()?;
-    // The Hugging Face cache keeps the files that a snapshot, `<cache>/<repository>/snapshots/<revision>`,
-    // links to in the `blobs` of its repository, and those its repositories share in the cache's.
-    let snapshots = root.parent().filter(|folder| folder.ends_with("snapshots"));
-    let blobs: Vec<PathBuf> = (snapshots.into_iter())
-        .flat_map(|snapshots| snapshots.ancestors().skip(1).take(2))
-        .filter_map(|folder| folder.join("blobs").canonicalize().ok())
-        .collect();
-    let files: BTreeSet<&str> = shards
-        .values()
-        .map(|file| {
-            file.as_str()
-                .ok_or_else(|| invalid(&index, format!("{file} is no file name")))
-        })
-        .collect::<Result<_, _>>()?;
-    files
-        .into_iter()
-        .map(|file| {
-            let outside = || invalid(&index, format!("{file:?} is outside the checkpoint"));
-            let mut parts = Path::new(file).components().peekable();
-            if parts.peek().is_none() || !parts.all(|part| matches!(part, Component::Normal(_))) {
-                return Err(outside());
-            }
-            let shard = place.join(file).canonicalize()?;
-            let inside = |folder: &PathBuf| shard.starts_with(folder);
-            match inside(&root) || blobs.iter().any(inside) {
-                true => Ok(shard),
-                false => Err(outside()),
-            }
-        })
-        .collect()
 }
 
 /// `bytes` parsed as the JSON Python's `json` writes, which spells an infinite float as a bare

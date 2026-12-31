@@ -50,44 +50,25 @@ impl<T> Reader<T> {
 /// tied, and whether absent leaves resolve to `None` (delta mode).
 pub(crate) struct Loader<'a> {
     source: View<'a>,
-    cursor: Cursor,
-    ties: Ties,
+    tree: Vec<String>,
+    path: Vec<String>,
+    config: Option<String>,
+    scope: Vec<String>,
+    /// The target's name and the own name of the tied field this loader is in.
+    tied: Option<(String, String)>,
+    layer_slot: Option<(usize, usize)>,
+    /// The names whose leaves other fields may be tied to.
+    targets: Vec<String>,
+    /// The tie of each leaf under a target, by its name.
+    shared: BTreeMap<String, u64>,
     read: Vec<String>,
     strict: Option<Strict>,
     optional: bool,
     /// The tree being built: what its children read, and the names some load under.
     children: Children,
-    renames: Renames,
+    renames: &'static [(&'static str, &'static str)],
     /// The names a model's checkpoint gives the fields of modules several families share.
-    family: Renames,
-}
-
-/// Fields and the checkpoint names they load under.
-type Renames = &'static [(&'static str, &'static str)];
-
-#[derive(Default)]
-struct Cursor {
-    tree: Vec<String>,
-    path: Vec<String>,
-    config: Option<String>,
-    scope: Vec<String>,
-    tied: Option<(String, String)>,
-    layer_slot: Option<(usize, usize)>,
-}
-
-#[derive(Default)]
-pub(super) struct Ties {
-    targets: Vec<String>,
-    /// The tie of each leaf under a target, by its name.
-    shared: BTreeMap<String, u64>,
-}
-
-impl Ties {
-    /// A tie no other leaf has, for the leaves that share one weight.
-    pub(super) fn next() -> u64 {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    }
+    family: &'static [(&'static str, &'static str)],
 }
 
 struct Strict {
@@ -116,8 +97,14 @@ impl<'a> Loader<'a> {
     pub(crate) fn new(source: View<'a>) -> Self {
         Self {
             source,
-            cursor: Cursor::default(),
-            ties: Ties::default(),
+            tree: Vec::new(),
+            path: Vec::new(),
+            config: None,
+            scope: Vec::new(),
+            tied: None,
+            layer_slot: None,
+            targets: Vec::new(),
+            shared: BTreeMap::new(),
             read: Vec::new(),
             strict: None,
             optional: false,
@@ -152,7 +139,7 @@ impl<'a> Loader<'a> {
 
     /// The checkpoint name of the current position.
     pub(crate) fn name(&self) -> String {
-        Self::join(&self.cursor.path)
+        Self::join(&self.path)
     }
 
     /// The checkpoint name `name` beside the current name, under the same parent.
@@ -165,7 +152,7 @@ impl<'a> Loader<'a> {
 
     /// The config key the current leaf reads instead of a tensor.
     pub(crate) fn config_key(&self) -> Option<&str> {
-        self.cursor.config.as_deref()
+        self.config.as_deref()
     }
 
     /// Runs `visit` one field down: `tree` and `checkpoint` segments, both restored after it.
@@ -175,22 +162,22 @@ impl<'a> Loader<'a> {
         checkpoint: &str,
         visit: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.cursor.tree.push(tree.into());
-        self.cursor.path.push(checkpoint.into());
+        self.tree.push(tree.into());
+        self.path.push(checkpoint.into());
         let result = self.below(visit);
-        self.cursor.path.pop();
-        self.cursor.tree.pop();
+        self.path.pop();
+        self.tree.pop();
         result
     }
 
     /// Runs `visit` at the checkpoint name `name` beside the current one, under the same parent.
     pub(crate) fn beside<R>(&mut self, name: &str, visit: impl FnOnce(&mut Self) -> R) -> R {
-        let path = &mut self.cursor.path;
+        let path = &mut self.path;
         let last =
             (path.iter().rposition(|segment| !segment.is_empty())).expect("a name to replace");
         let own = mem::replace(&mut path[last], name.into());
         let result = visit(self);
-        self.cursor.path[last] = own;
+        self.path[last] = own;
         result
     }
 
@@ -203,16 +190,16 @@ impl<'a> Loader<'a> {
         visit: impl FnOnce(&mut Self) -> R,
     ) -> R {
         assert!(
-            self.cursor.layer_slot.is_none(),
+            self.layer_slot.is_none(),
             "a layered stack cannot nest inside another layered stack"
         );
-        self.cursor.tree.push(tree.into());
-        self.cursor.path.push(checkpoint.into());
-        self.cursor.layer_slot = Some((self.cursor.tree.len(), self.cursor.path.len()));
+        self.tree.push(tree.into());
+        self.path.push(checkpoint.into());
+        self.layer_slot = Some((self.tree.len(), self.path.len()));
         let result = self.below(visit);
-        self.cursor.layer_slot = None;
-        self.cursor.path.pop();
-        self.cursor.tree.pop();
+        self.layer_slot = None;
+        self.path.pop();
+        self.tree.pop();
         result
     }
 
@@ -239,26 +226,26 @@ impl<'a> Loader<'a> {
 
     /// Runs `visit` with `index` inserted at the stack's segment.
     fn at_layer<R>(&mut self, index: usize, visit: impl FnOnce(&mut Self) -> R) -> R {
-        let slot = self.cursor.layer_slot.take();
+        let slot = self.layer_slot.take();
         let (tree, path) = slot.expect("a stack's leaf lies in a layered field");
-        self.cursor.tree.insert(tree, index.to_string());
-        self.cursor.path.insert(path, index.to_string());
+        self.tree.insert(tree, index.to_string());
+        self.path.insert(path, index.to_string());
         let result = visit(self);
-        self.cursor.path.remove(path);
-        self.cursor.tree.remove(tree);
-        self.cursor.layer_slot = slot;
+        self.path.remove(path);
+        self.tree.remove(tree);
+        self.layer_slot = slot;
         result
     }
 
     /// Runs `visit` reading its config under `key`, relative to the current scope.
     pub(crate) fn config<R>(&mut self, key: &str, visit: impl FnOnce(&mut Self) -> R) -> R {
-        let entered = match &self.cursor.config {
+        let entered = match &self.config {
             Some(outer) => Self::join(&[outer.clone(), key.into()]),
             None => key.into(),
         };
-        let previous = self.cursor.config.replace(entered);
+        let previous = self.config.replace(entered);
         let result = visit(self);
-        self.cursor.config = previous;
+        self.config = previous;
         result
     }
 
@@ -286,15 +273,15 @@ impl<'a> Loader<'a> {
     ) -> R {
         let base = self.name();
         let at = |relative: &str| Self::join(&[base.clone(), relative.into()]);
-        let previous = self.cursor.tied.replace((at(target), at(own)));
-        let path = mem::replace(&mut self.cursor.path, vec![at(target)]);
-        let layer_slot = self.cursor.layer_slot.take();
-        self.cursor.tree.push(tree.into());
+        let previous = self.tied.replace((at(target), at(own)));
+        let path = mem::replace(&mut self.path, vec![at(target)]);
+        let layer_slot = self.layer_slot.take();
+        self.tree.push(tree.into());
         let result = self.below(visit);
-        self.cursor.tree.pop();
-        self.cursor.layer_slot = layer_slot;
-        self.cursor.path = path;
-        self.cursor.tied = previous;
+        self.tree.pop();
+        self.layer_slot = layer_slot;
+        self.path = path;
+        self.tied = previous;
         result
     }
 
@@ -302,16 +289,15 @@ impl<'a> Loader<'a> {
     /// name), which the fields tied to them share.
     pub(crate) fn ties<R>(&mut self, targets: &[&str], visit: impl FnOnce(&mut Self) -> R) -> R {
         let base = self.name();
-        let count = self.ties.targets.len();
-        self.ties.targets.extend(
+        let count = self.targets.len();
+        self.targets.extend(
             targets
                 .iter()
                 .map(|target| Self::join(&[base.clone(), (*target).into()])),
         );
         let result = visit(self);
-        let added = self.ties.targets.split_off(count);
-        self.ties
-            .shared
+        let added = self.targets.split_off(count);
+        self.shared
             .retain(|name, _| !added.iter().any(|target| Self::under(name, target)));
         result
     }
@@ -346,7 +332,7 @@ impl<'a> Loader<'a> {
     /// [`Self::tree`] whose checkpoint stores each field of `renames` under the name beside it.
     pub(crate) fn rename<T>(
         &mut self,
-        renames: Renames,
+        renames: &'static [(&'static str, &'static str)],
         build: impl FnOnce(&mut Self) -> Option<T>,
     ) -> Result<T, Error> {
         self.strict(|loader| {
@@ -360,7 +346,11 @@ impl<'a> Loader<'a> {
 
     /// Runs `visit` where each field of `family` loads under the name beside it, whatever its module
     /// calls it.
-    pub(crate) fn family<R>(&mut self, family: Renames, visit: impl FnOnce(&mut Self) -> R) -> R {
+    pub(crate) fn family<R>(
+        &mut self,
+        family: &'static [(&'static str, &'static str)],
+        visit: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         let outer = mem::replace(&mut self.family, family);
         let result = visit(self);
         self.family = outer;
@@ -511,7 +501,7 @@ impl<'a> Loader<'a> {
         &mut self,
         key: &str,
     ) -> Result<(String, &'a serde_json::Value), Error> {
-        let path = Self::join(&[Self::join(&self.cursor.scope), key.into()]);
+        let path = Self::join(&[Self::join(&self.scope), key.into()]);
         let name = format!("{}:{path}", self.source.config_name());
         self.read(&name);
         let value = path
@@ -566,12 +556,7 @@ impl<'a> Loader<'a> {
     /// own name, refusing a copy that differs from the target.
     pub(crate) fn compare(&mut self) -> Result<(), Error> {
         let name = self.name();
-        let Some((target, own)) = self
-            .cursor
-            .tied
-            .as_ref()
-            .filter(|_| self.cursor.config.is_none())
-        else {
+        let Some((target, own)) = self.tied.as_ref().filter(|_| self.config.is_none()) else {
             return Ok(());
         };
         let rest = name
@@ -594,25 +579,31 @@ impl<'a> Loader<'a> {
         }
     }
 
+    /// A tie no other leaf has, for the leaves that share one weight.
+    pub(super) fn next_tie() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// The tie of the leaf at the current name: a tied field's is its target's, and a leaf no field
     /// may be tied to has none.
     pub(crate) fn tie(&mut self) -> Option<u64> {
         let name = self.name();
-        if self.cursor.tied.is_some() {
-            return self.ties.shared.get(&name).copied();
+        if self.tied.is_some() {
+            return self.shared.get(&name).copied();
         }
-        let mut targets = self.ties.targets.iter();
+        let mut targets = self.targets.iter();
         let target = targets.any(|target| Self::under(&name, target));
-        target.then(|| *self.ties.shared.entry(name).or_insert_with(Ties::next))
+        target.then(|| *self.shared.entry(name).or_insert_with(Self::next_tie))
     }
 
     fn below<R>(&mut self, visit: impl FnOnce(&mut Self) -> R) -> R {
-        let entered = self.cursor.config.take();
+        let entered = self.config.take();
         let scoped = entered.is_some();
-        self.cursor.scope.extend(entered);
+        self.scope.extend(entered);
         let result = visit(self);
         if scoped {
-            self.cursor.config = self.cursor.scope.pop();
+            self.config = self.scope.pop();
         }
         result
     }
