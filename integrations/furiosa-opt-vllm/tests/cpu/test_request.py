@@ -1,5 +1,8 @@
+import json
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -8,7 +11,9 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-from furiosa_opt_vllm.decoder.inputs import Rows, State, plan_calls, prompt_prefix
+import furiosa_opt_models as engine
+from furiosa_opt_vllm.decoder import inputs
+from furiosa_opt_vllm.decoder.inputs import Rows, State, Step, partition_calls
 from furiosa_opt_vllm.decoder.runner import draw
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
@@ -278,42 +283,125 @@ def test_restores_pending(state: State) -> None:
     assert state.requests == {} and state.draws == {}
 
 
-def test_prompt_prefix() -> None:
-    decode = [str(i) for i in range(16)]
-    prompts = [req for req in decode for _ in range(16)]
-    assert prompt_prefix(decode, 8) == 16
-    assert prompt_prefix(prompts[:128], 8) == 128
-    assert prompt_prefix(prompts[:144], 8) == 128
-    mixed = ["decode", *prompts[:240]]
-    assert prompt_prefix(mixed, 8) == 129
-    assert prompt_prefix(mixed[129:], 8) == 112
-    assert prompt_prefix(mixed, None) == 241
+@pytest.fixture
+def spec(served: Path) -> engine.decoder.Spec:
+    """The decoder's limits from its checkpoint config, without loading weights or a device."""
+    config = json.loads((served / "config.json").read_text())
+    return engine.CausalLM(engine.Checkpoint({"config.json": config}, {})).spec
 
 
-@pytest.mark.parametrize(
-    ("scheduled", "slots", "calls"),
-    [
-        ({}, None, []),
-        # A prompt longer than a call goes on where the call before it ended.
-        (
-            {"a": range(2, 7), "b": range(9, 10)},
-            None,
-            [
-                Rows(["a"] * 4, [2, 3, 4, 5]),
-                Rows(["a", "b"], [6, 9]),
-            ],
+def test_partitions_a_step_into_calls(spec: engine.decoder.Spec) -> None:
+    """Calls run every supplied position once and in order, within a call's rows and prompts."""
+    assert list(partition_calls({}, spec, {})) == []
+    (cache,) = spec.cache
+    count = spec.rows
+    blocks = {"a": [list(range(-(-(count + 1) // cache.block_size)))], "b": [[count + 1]]}
+    assert list(partition_calls({"a": range(count + 1), "b": range(1)}, spec, blocks)) == [
+        Rows(["a"] * count, list(range(count))),
+        Rows(["a", "b"], [count, 0]),
+    ]
+    assert spec.prompt_slots is not None
+    prompts = {str(i): range(2) for i in range(spec.prompt_slots + 1)}
+    blocks = {req_id: [[i]] for i, req_id in enumerate(prompts)}
+    assert list(partition_calls(prompts, spec, blocks)) == [
+        Rows(
+            [str(i) for i in range(spec.prompt_slots) for _ in range(2)],
+            [0, 1] * spec.prompt_slots,
         ),
-        # The second prompt waits for the next call, which has the one prompt slot free again.
-        (
-            {"a": range(2), "b": range(2)},
-            1,
-            [Rows(["a", "a"], [0, 1]), Rows(["b", "b"], [0, 1])],
-        ),
-    ],
-    ids=["idle", "rows", "prompt-slots"],
-)
-def test_splits_a_step_into_calls(
-    scheduled: dict[str, range], slots: int | None, calls: list[Rows]
-) -> None:
-    """Calls run every scheduled position once and in order, within a call's rows and prompts."""
-    assert list(plan_calls(scheduled, 4, slots)) == calls
+        Rows([str(spec.prompt_slots)] * 2, [0, 1]),
+    ]
+
+
+def test_partitions_shared_prefix_dependencies(spec: engine.decoder.Spec) -> None:
+    """A request reading a prefix written in this step follows its writer's call."""
+    (cache,) = spec.cache
+    count = cache.block_size
+    assert list(
+        partition_calls(
+            {"writer": range(count), "reader": range(count, count + 1)},
+            spec,
+            {"writer": [[0]], "reader": [[0, 1]]},
+        )
+    ) == [Rows(["writer"] * count, list(range(count))), Rows(["reader"], [count])]
+
+
+def test_passes_a_step_to_one_primitive_batch_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Partitioning constructs no native sequences or tables; the bridge receives the full step."""
+    spec = object()
+    calls = []
+
+    def partition(given, sequences):
+        assert given is spec
+        calls.append(sequences)
+        return [range(2), range(2, 3)]
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("partitioning constructed a native sequence or table")
+
+    monkeypatch.setattr(inputs, "partition_paged", partition)
+    monkeypatch.setattr(engine.decoder, "Sequence", unexpected)
+    monkeypatch.setattr(engine.decoder.cache, "Table", None)
+    assert list(
+        partition_calls(
+            {"empty": range(0), "a": range(4, 6), "b": range(2, 3)},
+            spec,
+            {"a": [[7, 9], [3, 4, 5]], "b": [[1], [6, 8]]},
+        )
+    ) == [Rows(["a", "a"], [4, 5]), Rows(["b"], [2])]
+    assert calls == [[(2, 4, [[7, 9], [3, 4, 5]]), (1, 2, [[1], [6, 8]])]]
+
+
+def test_prepares_one_call_from_primitive_sequences(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One preparation bridge preserves rows, cache groups, Keep ranges and adapters."""
+    device, adapter, metadata, operand, output = (object() for _ in range(5))
+    requests = {
+        "a": SimpleNamespace(block_ids=[[7, 9], [3, 4]], num_computed_tokens=4),
+        "b": SimpleNamespace(block_ids=[[1], [6, 8]], num_computed_tokens=2),
+    }
+    calls = []
+
+    def prepare(given, placed, sequences, caches):
+        assert given is model and placed is device and caches == [cache]
+        calls.append(sequences)
+        return metadata
+
+    def forward(given, tokens, packed, caches):
+        assert given is device and tokens is operand and packed is metadata and caches == [cache]
+        return output
+
+    model, cache = SimpleNamespace(forward=forward), object()
+    step = Step(
+        SimpleNamespace(active=model, device=device),
+        [cache],
+        {"a": adapter},
+        SimpleNamespace(requests=requests),
+        None,
+    )
+    monkeypatch.setattr(inputs, "prepare_paged", prepare)
+    monkeypatch.setattr(Step, "operand", lambda self, rows: operand)
+    monkeypatch.setattr(engine.decoder, "Input", SimpleNamespace(ids=lambda tokens: tokens))
+    monkeypatch.setattr(engine.decoder, "Sequence", None)
+    monkeypatch.setattr(engine.decoder.cache, "Table", None)
+    assert step.run(Rows(["a", "a", "b"], [4, 5, 2]), [False, True, True]) is output
+    assert calls == [
+        [
+            (2, 4, requests["a"].block_ids, engine.decoder.Keep.Range(1, 2), adapter),
+            (1, 2, requests["b"].block_ids, engine.decoder.Keep.Range(0, 1), None),
+        ]
+    ]
+    assert [request.num_computed_tokens for request in requests.values()] == [6, 3]
+
+
+def test_uploads_ids_through_one_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The adapter delegates validation and upload together without intermediate native tensors."""
+    device, output = object(), object()
+    calls = []
+
+    def upload(ids, vocabulary, given):
+        calls.append((ids, vocabulary, given))
+        return output
+
+    monkeypatch.setattr(inputs, "upload_token_ids", upload)
+    monkeypatch.setattr(engine, "Tensor", None)
+    assert inputs.upload([1, 3], 4, device) is output
+    assert calls == [([1, 3], 4, device)]

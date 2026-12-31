@@ -30,7 +30,7 @@ impl Metadata {
     ///     TypeError: This metadata is already in `device.Dram`.
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-    fn to_device(
+    pub(super) fn to_device(
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
@@ -55,8 +55,18 @@ impl Metadata {
         let sequences = (sequences.iter())
             .map(|sequence| sequence.read())
             .collect::<Result<Vec<_>, _>>()?;
+        Self::pack_sequences(py, model, &sequences, caches)
+    }
+
+    /// Pack Rust sequences through the same model boundary as the mirrored Python interface.
+    pub(super) fn pack_sequences<const K: decoder::Kind>(
+        py: Python<'_>,
+        model: &RwLock<decoder::Model<K>>,
+        sequences: &[decoder::Sequence],
+        caches: &[PyRef<'_, Cache>],
+    ) -> Result<Self, Error> {
         let caches: Vec<&decoder::Cache> = caches.iter().map(|cache| &cache.0).collect();
-        let packed = py.detach(|| shared(model).metadata(&sequences, &caches))?;
+        let packed = py.detach(|| shared(model).metadata(sequences, &caches))?;
         Ok(Self(InMemory::Host(packed)))
     }
 

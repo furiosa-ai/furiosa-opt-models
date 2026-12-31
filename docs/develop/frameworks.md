@@ -5,7 +5,7 @@ This page shows that mapping for vLLM and SGLang; [Using furiosa-opt-models from
 
 ## Map a scheduled chunk to a sequence
 
-Each scheduled sequence becomes one `furiosa_opt_models.decoder.Sequence` of a call: its appended token count, its cached positions, one `Table` per cache, and the rows to return.
+Each sequence in the current framework step becomes one `furiosa_opt_models.decoder.Sequence` of a call: its appended token count, its cached positions, one `Table` per cache, and the rows to return.
 The framework assigns blocks, and the plugin translates its assignment into block IDs:
 
 === "vLLM"
@@ -43,8 +43,9 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     metadata = model.metadata([sequence], caches).to_device(device)
     ```
 
-A scheduler step can hold more rows than one call takes, so the plugin splits it into bounded calls in order.
-The plugin then calls `model.forward(device, input, metadata, caches)`, where `input` is `furiosa_opt_models.decoder.Input.ids(tokens)`, the rows of every sequence in turn. It keeps the `Device` beside the model and its caches: neither holds it.
+A scheduler step can hold more rows than one call takes. Both plugins pass primitive token counts, cached counts and block IDs for the whole step through the opt-python `furiosa_opt_models.decoder_calls.partition_paged` bridge in one native call. It constructs Rust sequences and delegates to `model.spec.partition(sequences)`, which uses that model's row, prompt-slot and cache geometry limits to return ranges of the flat input rows. The `decoder` module remains a mirror of the Rust decoder; `decoder_calls` exposes Python composition helpers above that interface.
+The host partitioner separates calls when one sequence reads or writes a physical cache block another writes, including a partially cached block. Sequences sharing only committed prefix blocks can stay together. The ranges preserve input order; the framework must order a prefix writer before a reader that needs the history it writes in this step.
+For each call the plugins pass primitive sequence fields, their `Keep` choices and optional adapters to `decoder_calls.prepare_paged(model, device, sequences, caches)`. It composes the same host metadata packing and asynchronous device placement as `model.metadata(...).to_device(device)` in one binding call. The plugin then calls `model.forward(device, input, metadata, caches)`, where `input` is `furiosa_opt_models.decoder.Input.ids(tokens)`, the rows of every sequence in turn. It keeps the `Device` beside the model and its caches: neither holds it.
 `metadata` runs on the host alone, so the plugin packs a step while the device still runs the one before ([Metadata](../design/architecture.md#metadata)).
 
 Drafting with another model is plugin code too: a draft session batches the draft model's calls over the target's block tables and reuses the prefixes it has cached, and the framework keeps scheduling, verification and acceptance.
@@ -60,6 +61,10 @@ Drafting with another model is plugin code too: a draft session batches the draf
 A step whose requests are all greedy, without logprobs, penalties or other sampling modifiers, takes its tokens from `CausalLM.forward` and keeps them on the device for the next step.
 Every other step needs scores for the framework's sampler, which a causal model's calls do not return yet, so the plugins refuse it.
 The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/decoder/config.py) and [`greedy` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/decoder/runner.py).
+
+A prompt chunk that continues in a later call or framework step keeps no row: it only writes keys and values for the remaining prompt. Such a call waits for its launch and releases its output backing before returning an empty tensor, so unused output allocations do not accumulate across chunks. Calls with useful rows retain their asynchronous completion contract, and their tokens can feed the next call on the device.
+
+Both plugins call `decoder_calls.upload_token_ids(ids, vocabulary, device)` to validate IDs, form their I32 tensor and submit its upload in one binding call. It refuses negative IDs, IDs outside the configured vocabulary and IDs that cannot fit the operand; device-resident tokens from earlier calls need no host read. SGLang keeps its early request admission check in Python, before a request enters the scheduler.
 
 ## Keep the cache allocation alive
 

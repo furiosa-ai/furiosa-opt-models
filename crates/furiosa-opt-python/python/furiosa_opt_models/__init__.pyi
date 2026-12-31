@@ -11,7 +11,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import checkpoint, decoder, device, diffusion, encoder, host
+from . import checkpoint, decoder, decoder_calls, device, diffusion, encoder, host
 
 __all__ = [
     "Adapter",
@@ -30,6 +30,7 @@ __all__ = [
     "Vision",
     "checkpoint",
     "decoder",
+    "decoder_calls",
     "device",
     "diffusion",
     "encoder",

@@ -1,4 +1,5 @@
 from array import array
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -6,7 +7,10 @@ from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 
+import furiosa_opt_models as engine
+from furiosa_opt_sglang.decoder import inputs
 from furiosa_opt_sglang.decoder.inputs import Inputs
+from furiosa_opt_sglang.decoder.speculative import Decoding, Worker
 
 
 @pytest.mark.parametrize(
@@ -41,6 +45,99 @@ def test_refuses_counts_that_do_not_partition_the_tokens(
     """Scheduled lengths split the flat token buffer exactly, each within its sequence."""
     with pytest.raises(ValueError, match="partition 2 tokens"):
         _ = Inputs.parse([4, 5], lengths, totals)
+
+
+@pytest.mark.parametrize("every", [False, True], ids=["last", "all"])
+def test_partitions_one_primitive_batch_before_building_calls(
+    monkeypatch: pytest.MonkeyPatch, every: bool
+) -> None:
+    """One bridge receives page IDs for the full step; execution keeps its original row mapping."""
+    spec, device, storage, output = object(), object(), object(), object()
+    bridged, packed, uploaded = [], [], []
+
+    def partition(given, sequences):
+        assert given is spec and not packed
+        bridged.append(sequences)
+        return [range(2), range(2, 4)]
+
+    def prepare(model, given, sequences, caches):
+        assert model is loaded and given is device and caches == [storage]
+        packed.append(sequences)
+        return len(packed)
+
+    def upload(ids, vocabulary, given):
+        assert vocabulary == 16 and given is device
+        uploaded.append(ids)
+        return ids
+
+    loaded = SimpleNamespace(spec=spec, forward=lambda *args: output)
+    runner = SimpleNamespace(
+        model=SimpleNamespace(
+            decoder=SimpleNamespace(active=loaded, device=device, vocabulary=16),
+            pool=SimpleNamespace(storage=storage, page_size=2),
+        ),
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[0, 1, 2], [0, 1, 4]])),
+    )
+    batch = SimpleNamespace(
+        reqs=[SimpleNamespace(kv=SimpleNamespace(req_pool_idx=i)) for i in range(2)]
+    )
+    monkeypatch.setattr(inputs, "partition_paged", partition)
+    monkeypatch.setattr(inputs, "prepare_paged", prepare)
+    monkeypatch.setattr(inputs, "upload", upload)
+    monkeypatch.setattr(engine.decoder.cache, "Table", None)
+    monkeypatch.setattr(engine.decoder, "Sequence", None)
+    monkeypatch.setattr(engine.decoder, "Input", SimpleNamespace(ids=lambda ids: ids))
+    snapshot = Inputs(((4, 5, 6), (7,)), (0, 2))
+    result = list(inputs.forward(runner, batch, snapshot, every=every, feed={}))
+    assert bridged == [[(3, 0, [[0, 1]]), (1, 2, [[0, 2]])]]
+    assert uploaded == [[4, 5], [6, 7]]
+    assert [[row[:2] for row in call] for call in packed] == [
+        [(2, 0)],
+        [(1, 2), (1, 2)],
+    ]
+    assert [[row[2] for row in call] for call in packed] == [
+        [[[0, 1]]],
+        [[[0, 1]], [[0, 2]]],
+    ]
+    assert all(row[4] is None for call in packed for row in call)
+    if every:
+        assert result == [([(0, 0), (0, 1)], output), ([(0, 2), (1, 0)], output)]
+        assert all(row[3] == engine.decoder.Keep.All() for call in packed for row in call)
+    else:
+        assert result == [([], output), ([(0, 2), (1, 0)], output)]
+        assert packed[0][0][3] == engine.decoder.Keep.Nothing()
+        assert all(row[3] == engine.decoder.Keep.Last() for row in packed[1])
+
+
+def test_uses_pool_pages_for_decoding_requests() -> None:
+    """Draft block IDs use the validated Python page size without reading a native decoder spec."""
+    runner = SimpleNamespace(
+        model=SimpleNamespace(pool=SimpleNamespace(page_size=2)),
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[0, 1, 4, 5, 8]])),
+    )
+    worker = SimpleNamespace(
+        target_worker=SimpleNamespace(runner=runner, model_config=SimpleNamespace(context_len=8)),
+        width=3,
+    )
+    request = SimpleNamespace(
+        rid="a", origin_input_ids=[4, 5], output_ids=[6], kv=SimpleNamespace(req_pool_idx=0)
+    )
+    assert Worker.decoding(worker, request, 2) == Decoding("a", [4, 5, 6], 2, (0, 2, 4))
+
+
+def test_uploads_ids_through_one_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The adapter delegates validation and upload together without intermediate native tensors."""
+    device, output = object(), object()
+    calls = []
+
+    def upload(ids, vocabulary, given):
+        calls.append((ids, vocabulary, given))
+        return output
+
+    monkeypatch.setattr(inputs, "upload_token_ids", upload)
+    monkeypatch.setattr(engine, "Tensor", None)
+    assert inputs.upload([1, 3], 4, device) is output
+    assert calls == [([1, 3], 4, device)]
 
 
 def test_sampling_state_is_classified_for_device_selection() -> None:
