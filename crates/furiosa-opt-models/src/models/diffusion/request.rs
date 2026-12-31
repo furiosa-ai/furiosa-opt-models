@@ -1,10 +1,7 @@
 //! What the denoising steps of one prompt share: a [`Prompt`] packs it on the host alone, and a
 //! [`Request`] holds it on the chips.
 
-use super::packing::{
-    AudioRows, Capacity, DEFAULT_MAX_TEXT, JointRows, Packing, TextRows, VideoRows,
-    positions::Positions,
-};
+use super::packing::{AudioRows, JointRows, Packing, TextRows, VideoRows, positions::Positions};
 use super::{condition, occupied};
 use crate::{Error, Tensor};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -34,8 +31,7 @@ pub(crate) struct Prompt {
 }
 
 impl Prompt {
-    /// Packs the metadata of `packing`, whose rows lie at `positions` that rotate by `theta`; refuses
-    /// one the compiled rows do not hold before any device memory is allocated.
+    /// Packs the metadata of `packing`, whose rows lie at `positions` that rotate by `theta`.
     pub(super) fn new(
         packing: Packing,
         positions: &[[f64; 3]],
@@ -44,7 +40,7 @@ impl Prompt {
     ) -> Result<Self, Error> {
         Ok(Self {
             packing,
-            rows: Self::layout(packing)?,
+            rows: packing.row_layout()?,
             positions: Positions::new(packing, positions, theta)?,
             condition,
         })
@@ -62,31 +58,6 @@ impl Prompt {
             condition: Mutex::new(Some(self.condition.clone())),
             text: OnceCell::new(),
         })
-    }
-
-    /// The longest prompt's packing, refused unless the compiled rows hold it.
-    pub(super) fn longest() -> Result<Packing, Error> {
-        let capacity = Capacity::default();
-        let packing = capacity.pack(capacity.max_text())?;
-        Self::layout::<JointRows, TextRows, AudioRows, VideoRows>(packing)?;
-        Ok(packing)
-    }
-
-    /// The row transfers of `packing`, refused unless the compiled local rows `R` and modality rows hold
-    /// them.
-    fn layout<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
-        packing: Packing,
-    ) -> Result<RowLayout<R, T, A, V>, Error> {
-        if packing.capacity().max_text() > DEFAULT_MAX_TEXT {
-            return Err(Error::Unsupported {
-                name: "text capacity".into(),
-                reason: format!(
-                    "joint execution supports maximum text capacity {DEFAULT_MAX_TEXT}"
-                ),
-            });
-        }
-        packing.capacity().check_rows::<R>()?;
-        packing.row_layout()
     }
 
     /// What the joint blocks read of a request, from its `packing` and `rotation`, 64 cosines then 64 sines a
@@ -181,10 +152,6 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    pub(super) fn packing(&self) -> Packing {
-        self.packing
-    }
-
     /// The rows each modality takes in the joint rows.
     pub(super) fn rows(&self) -> &Rows {
         &self.rows
@@ -252,14 +219,14 @@ const ONE: bf16 = bf16::from_bits(0x3f80);
 mod tests {
     use super::*;
     use crate::Dtype;
+    use crate::models::diffusion::packing::DEFAULT_MAX_TEXT;
     use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Condition;
-    use furiosa_opt_kernels::tensor::live::Rows;
 
     /// The bytes reserved for a request's metadata are those its placement takes.
     #[tokio::test]
     async fn reserves_placement_bytes() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 4, pes: 8 });
-        let packing = Prompt::longest()?;
+        let packing = Packing::new(DEFAULT_MAX_TEXT)?;
         let positions = vec![[0.0; 3]; packing.key_count()];
         let shape = vec![packing.text_tokens(), Condition::SIZE];
         let condition = Tensor::<crate::device::Dram>::empty(&device, shape, Dtype::Bf16)?;
@@ -270,29 +237,5 @@ mod tests {
         assert_eq!(taken, Request::metadata_bytes(&device));
         drop(request);
         Ok(())
-    }
-
-    /// A packing whose capacity differs from the compiled rows is refused.
-    #[test]
-    fn refuses_a_capacity_the_rows_are_not_compiled_for() {
-        let source = Capacity::default().pack(77).unwrap();
-        assert!(matches!(
-            Prompt::layout::<Rows<9984>, Rows<128>, Rows<112>, Rows<9328>>(source),
-            Err(Error::InvalidInput(_))
-        ));
-    }
-
-    /// A text capacity past the compiled maximum is refused as unsupported.
-    #[test]
-    fn refuses_text_past_the_compiled_maximum() {
-        let source = Capacity::new(DEFAULT_MAX_TEXT + 1)
-            .unwrap()
-            .pack(1)
-            .unwrap();
-        let error = Prompt::layout::<Rows<10496>, Rows<128>, Rows<112>, Rows<9328>>(source)
-            .err()
-            .unwrap();
-        assert!(matches!(error, Error::Unsupported { .. }));
-        assert!(error.to_string().contains("maximum text capacity 2048"));
     }
 }

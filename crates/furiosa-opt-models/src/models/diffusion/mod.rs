@@ -25,7 +25,6 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 mod audio;
-mod components;
 mod condition;
 mod denoiser;
 mod packing;

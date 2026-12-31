@@ -1,30 +1,38 @@
 //! The pipeline on its device, as one set of parameters: the text encoder streams some layers, so
 //! placement needs the whole pipeline's memory budget.
 
-use super::components::Components;
 use super::packing::{
-    AUDIO_TOKENS, AudioRows, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS,
-    VideoRows,
+    AUDIO_ROWS, AUDIO_TOKENS, AudioRows, DEFAULT_MAX_TEXT, PARTS, Packing, VIDEO_ROWS,
+    VIDEO_TOKENS, VideoRows, gather, split,
 };
 use super::parameters::Trees;
 use super::request::{Prompt, Request};
-use super::{Input, Latent, Output, Program, Step, audio, denoiser, video};
+use super::{Input, Latent, Output, Program, Step, audio, condition, denoiser, text, video};
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
+use crate::checkpoint::tree::{download, overwrite, replace, upload};
 use crate::models::{Erased, Parameters, parameters, typed};
 use crate::tensor::alias;
 use crate::{Dtype, Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
+    audio as model_audio,
     block::HIDDEN_SHAPE,
-    denoiser::DEPTH,
+    denoiser::{DEPTH, Denoiser},
     embeddings::{Chips, Condition, Latent as AudioLatent, Patch},
+    video as model_video,
 };
-use furiosa_opt_kernels::tensor::live::Rows;
+use furiosa_opt_kernels::tensor::{live::Rows, memory::Dram};
 use furiosa_opt_std::prelude::*;
 use tokio::sync::Mutex;
 
-/// The loaded pipeline: its parameters, and the memory its steps' media pass through.
+/// The loaded pipeline: its components, whose text encoder is partly streamed, and the memory its
+/// steps' media pass through.
 pub(crate) struct Placed {
-    components: Components,
+    denoiser: Denoiser<Dram>,
+    video: video::Decoder,
+    audio: audio::Decoder,
+    encoder: text::Encoder,
+    /// The denoiser's rotary base.
+    rope_theta: f32,
     state: Mutex<State>,
 }
 
@@ -53,7 +61,7 @@ impl Placed {
         },
         download: |placed, device| {
             let placed: &Self = typed(placed);
-            Ok(Box::new(placed.components.to_host(device)?))
+            Ok(Box::new(placed.to_host(device)?))
         },
         update: Some((
             |updates, inputs| Ok(Box::new(Trees::update(updates, typed(inputs))?)),
@@ -63,14 +71,13 @@ impl Placed {
             },
             |placed, delta, device| {
                 let placed: &Self = typed(placed);
-                let components = placed.components.replace(typed(delta), device)?;
-                Ok(Box::new(Self::new(components)))
+                Ok(Box::new(placed.replace(typed(delta), device)?))
             },
             |placed, delta, device| {
                 let Some(placed) = placed.downcast_mut::<Self>() else {
                     unreachable!("a model's parameters keep their type")
                 };
-                placed.components.overwrite(typed(delta), device)
+                placed.overwrite(typed(delta), device)
             },
         )),
     };
@@ -80,20 +87,77 @@ impl Placed {
         parameters.loaded().map(typed)
     }
 
-    fn new(components: Components) -> Self {
-        Self {
-            components,
-            state: Mutex::new(State::new()),
-        }
-    }
-
+    /// Uploads host parameters to `device`, primes entries, and gives the text encoder's resident
+    /// layers the memory that calls leave.
     fn place(
         host: Trees<host::Dram>,
         inputs: &Inputs,
         device: &mut Device,
     ) -> Result<Erased, Error> {
-        let components = Components::place(host, inputs.rope_theta, device)?;
-        Ok(Box::new(Self::new(components)))
+        let Trees {
+            denoiser: host_denoiser,
+            video: host_video,
+            audio: host_audio,
+            text,
+        } = host;
+        let denoiser = upload::<Denoiser>(&host_denoiser, device)?;
+        drop(host_denoiser);
+        let video = upload::<model_video::Decoder>(&host_video, device)?;
+        drop(host_video);
+        let audio = upload::<model_audio::Decoder>(&host_audio, device)?;
+        drop(host_audio);
+        condition::prime(device)?;
+        denoiser::prime(device)?;
+        let video = video::Decoder::new(video, device)?;
+        let audio = audio::Decoder::new(audio, device)?;
+        // One component runs at a time, beside the metadata of one request.
+        let stage = condition::workspace_bytes(device, &denoiser)
+            .max(denoiser::workspace_bytes(device))
+            .max(video::Decoder::workspace_bytes(device))
+            .max(audio::Decoder::workspace_bytes(device));
+        let encoder = text::Encoder::place(text, device, Request::bytes(device), stage)?;
+        Ok(Box::new(Self {
+            denoiser,
+            video,
+            audio,
+            encoder,
+            rope_theta: inputs.rope_theta,
+            state: Mutex::new(State::new()),
+        }))
+    }
+
+    /// A pipeline of its own with the values of `delta`, aliasing every unchanged leaf zero-copy.
+    fn replace(&self, delta: &Trees<host::Storage>, device: &mut Device) -> Result<Self, Error> {
+        Ok(Self {
+            denoiser: replace::<Denoiser>(&self.denoiser, &delta.denoiser, device)?,
+            video: self.video.replace(&delta.video, device)?,
+            audio: self.audio.replace(&delta.audio, device)?,
+            encoder: self.encoder.replace(&delta.text, device)?,
+            rope_theta: self.rope_theta,
+            state: Mutex::new(State::new()),
+        })
+    }
+
+    /// Writes `delta` into the loaded parameters in place.
+    fn overwrite(
+        &mut self,
+        delta: &Trees<host::Storage>,
+        device: &mut Device,
+    ) -> Result<(), Error> {
+        overwrite::<Denoiser>(&mut self.denoiser, &delta.denoiser, device)?;
+        self.video.overwrite(&delta.video, device)?;
+        self.audio.overwrite(&delta.audio, device)?;
+        self.encoder.overwrite(&delta.text, device)
+    }
+
+    /// Downloads every component's parameters into the host form they were placed from.
+    fn to_host(&self, device: &mut Device) -> Result<Trees<host::Dram>, Error> {
+        Ok(Trees {
+            denoiser: download::<Denoiser>(&self.denoiser, device)?,
+            video: self.video.to_host(device)?,
+            audio: self.audio.to_host(device)?,
+            text: self.encoder.to_host(device)?,
+        })
     }
 
     /// Refuses a device that does not hold the pipeline's chips whole.
@@ -116,7 +180,7 @@ impl Placed {
         } = input;
         check_replicated(condition, "condition")?;
         let tokens = rows(condition, "condition", Dtype::Bf16, Condition::SIZE)?;
-        let packing = Capacity::default().pack(tokens)?;
+        let packing = Packing::new(tokens)?;
         if rows(position, "position", Dtype::F64, 3)? != packing.key_count() {
             return Err(Error::invalid(format!(
                 "position must be F64 [{}, 3], not {} {:?}",
@@ -126,8 +190,7 @@ impl Placed {
             )));
         }
         let positions: Vec<[f64; 3]> = bytemuck::pod_collect_to_vec(position.bytes()?);
-        packing.check_positions(&positions)?;
-        self.components.pack(packing, &positions, condition.clone())
+        Prompt::new(packing, &positions, self.rope_theta, condition.clone())
     }
 
     /// Runs one complete denoising step over device tensors.
@@ -137,13 +200,13 @@ impl Placed {
         step: &Step,
         request: &Request,
     ) -> Result<Output, Error> {
-        let parameters = &self.components.denoiser;
+        let parameters = &self.denoiser;
         // The refinement and the step each fit beside the request, so neither runs in the other.
         let text = request.text(parameters, device).await?;
         let mut state = self.state.lock().await;
-        let sample = state.upload(device, step, request.packing()).await?;
+        let sample = state.upload(device, step).await?;
         let velocities = denoiser::step(parameters, device, request, text, &sample).await?;
-        state.finish(device, request.packing(), velocities).await
+        state.finish(device, velocities).await
     }
 
     /// Runs the embedding stage over device tensors, returning joint hidden rows and the step's
@@ -154,10 +217,10 @@ impl Placed {
         step: &Step,
         request: &Request,
     ) -> Result<(Tensor, Tensor), Error> {
-        let parameters = &self.components.denoiser;
+        let parameters = &self.denoiser;
         let text = request.text(parameters, device).await?;
         let mut state = self.state.lock().await;
-        let sample = state.upload(device, step, request.packing()).await?;
+        let sample = state.upload(device, step).await?;
         let (hidden, time) = denoiser::embed(parameters, device, request, text, &sample).await?;
         Ok((
             Tensor::from_hbm(hidden, HIDDEN_SHAPE.to_vec())?,
@@ -174,7 +237,7 @@ impl Placed {
         time: &Tensor,
         request: &Request,
     ) -> Result<Tensor, Error> {
-        let parameters = &self.components.denoiser;
+        let parameters = &self.denoiser;
         let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN_SHAPE)?;
         let time: denoiser::Time = placed(time, "time", &TIME)?;
         let output = denoiser::block(parameters, device, index, request, time, &input).await?;
@@ -189,12 +252,12 @@ impl Placed {
         time: &Tensor,
         request: &Request,
     ) -> Result<Output, Error> {
-        let parameters = &self.components.denoiser;
+        let parameters = &self.denoiser;
         let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN_SHAPE)?;
         let time: denoiser::Time = placed(time, "time", &TIME)?;
         let mut state = self.state.lock().await;
         let velocities = denoiser::head(parameters, device, request, time, &input).await?;
-        state.finish(device, request.packing(), velocities).await
+        state.finish(device, velocities).await
     }
 
     /// Encodes 1D I32 device token IDs `[tokens]` into `[tokens, Condition::SIZE]` BF16 on device.
@@ -203,7 +266,6 @@ impl Placed {
         device: &mut Device,
         tokens: &Tensor,
     ) -> Result<Tensor, Error> {
-        let components = &self.components;
         if !tokens.is_replicated() {
             return Err(Error::invalid("tokens must be replicated across chips"));
         }
@@ -222,7 +284,8 @@ impl Placed {
         }
         let host = tokens.to_host(device).await?;
         let ids: Vec<i32> = bytemuck::pod_collect_to_vec(host.bytes()?);
-        components.encode(device, &ids).await
+        let rows = self.encoder.encode(device, &ids).await?;
+        Tensor::<device::Dram>::new(device, rows, vec![count, Condition::SIZE], Dtype::Bf16)
     }
 
     /// Decodes FP32 `[1, 24, 37, 48, 84]` device latents into `[1, 3, 124, 768, 1344]` FP32 split
@@ -232,11 +295,10 @@ impl Placed {
         device: &mut Device,
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
-        let components = &self.components;
         check_replicated(latents, "latents")?;
         let host = latents.to_host(device).await?;
         let latents = video::tiling::Latents::new(&host)?;
-        let frames = components.video.decode(device, &latents).await?;
+        let frames = self.video.decode(device, &latents).await?;
         let host = Tensor::<host::Dram>::new(
             HostBuffer::from_vec(frames),
             video::tiling::OUTPUT_SHAPE.to_vec(),
@@ -255,11 +317,10 @@ impl Placed {
         device: &mut Device,
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
-        let components = &self.components;
         check_replicated(latents, "latents")?;
         let host = latents.to_host(device).await?;
         let latents = audio::Latents::new(&host)?;
-        let samples = components.audio.decode(device, latents).await?;
+        let samples = self.audio.decode(device, latents).await?;
         let host = Tensor::<host::Dram>::new(
             f32::to_buf(&samples).into(),
             audio::OUTPUT_SHAPE.to_vec(),
@@ -284,18 +345,17 @@ impl State {
         }
     }
 
-    /// Uploads the noisy media and timesteps of `step`, laid out as `packing` says.
+    /// Uploads the noisy media and timesteps of `step`, split over the chips.
     async fn upload(
         &mut self,
         device: &mut Device,
         step: &Step,
-        packing: Packing,
     ) -> Result<denoiser::Sample, Error> {
         let (times, video, audio) = Self::read(device, step).await?;
-        self.video
-            .split::<VideoRows>(packing, &video, Modality::Video, Patch::SIZE)?;
-        self.audio
-            .split::<AudioRows>(packing, &audio, Modality::Audio, AudioLatent::SIZE)?;
+        let rows = Staging::values(&mut self.video.rows)?;
+        split::<VideoRows>(&video, VIDEO_ROWS, Patch::SIZE, rows);
+        let rows = Staging::values(&mut self.audio.rows)?;
+        split::<AudioRows>(&audio, AUDIO_ROWS, AudioLatent::SIZE, rows);
         let mut lanes = vec![0.0_f32; 64 * 8];
         (lanes[0], lanes[8]) = (times[0], times[1]);
         let times = HostTensor::<f32, m![{ Symbol<Rows<64>> }, 1 # 8]>::from_vec(lanes);
@@ -309,13 +369,12 @@ impl State {
     async fn finish(
         &mut self,
         device: &mut Device,
-        packing: Packing,
         (video, audio): (denoiser::Video, denoiser::Audio),
     ) -> Result<Output, Error> {
         let video = self.video.download(device, &video).await?;
         let audio = self.audio.download(device, &audio).await?;
-        let video = packing.gather::<VideoRows>(video, Modality::Video, Patch::SIZE)?;
-        let audio = packing.gather::<AudioRows>(audio, Modality::Audio, AudioLatent::SIZE)?;
+        let video = gather::<VideoRows>(video, VIDEO_ROWS, Patch::SIZE, VIDEO_TOKENS);
+        let audio = gather::<AudioRows>(audio, AUDIO_ROWS, AudioLatent::SIZE, AUDIO_TOKENS);
         let video = Tensor::<host::Dram>::new(
             f32::to_buf(&video).into(),
             [VIDEO_TOKENS, Patch::SIZE].to_vec(),
@@ -453,16 +512,10 @@ impl Staging {
         }
     }
 
-    fn split<R: AxisName>(
-        &mut self,
-        packing: Packing,
-        source: &[f32],
-        modality: Modality,
-        width: usize,
-    ) -> Result<(), Error> {
-        let target = bytemuck::try_cast_slice_mut::<u8, f32>(&mut self.rows)
-            .map_err(|error| Error::Internal(format!("pinned FP32 staging: {error:?}")))?;
-        packing.split_into::<R>(source, modality, width, target)
+    /// The FP32 values of `buffer`, rows or velocities.
+    fn values(buffer: &mut HostBuffer) -> Result<&mut [f32], Error> {
+        bytemuck::try_cast_slice_mut::<u8, f32>(buffer)
+            .map_err(|error| Error::Internal(format!("pinned FP32 staging: {error:?}")))
     }
 
     async fn upload<R: AxisName, W: AxisName>(
@@ -487,7 +540,6 @@ impl Staging {
             self.velocities = HostBuffer::zero(self.velocities.len());
             return Err(error.into());
         }
-        bytemuck::try_cast_slice::<u8, f32>(&self.velocities)
-            .map_err(|error| Error::Internal(format!("pinned FP32 velocities: {error:?}")))
+        Self::values(&mut self.velocities).map(|values| &*values)
     }
 }

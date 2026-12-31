@@ -20,7 +20,7 @@ use furiosa_opt_std::prelude::*;
 use half::f16;
 use std::array;
 use std::sync::Arc;
-use stitch::Stitch;
+use stitch::{Stitch, Tiling};
 use tiling::{GroupIndex, Latents};
 
 type DecoderState = [video::LayerState; video::DEPTH];
@@ -64,7 +64,7 @@ impl Decoder {
             video::Pixels::<Chips>::alloc(device)?,
             video::Pixels::<Chips>::alloc(device)?,
         ];
-        let mut stitch = Stitch::new()?;
+        let mut stitch = Stitch::new(Tiling::VIDEO)?;
         // Reuse one host pixel-group target for the complete decode.
         let mut host = HostBuffer::zero(video::Pixels::<Chips>::size());
         let mut previous = None;

@@ -2,7 +2,7 @@
 
 use super::tiling::{
     CLIPS, DECODED_VALUES, FADE_FRAMES, GROUPS, GroupIndex, KEPT_FRAMES, OUTPUT_SHAPE, PIXEL_LEFTS,
-    PIXEL_TOPS, SPATIAL_GROUPS, TILE_SHAPE, TILES,
+    PIXEL_TOPS, SPATIAL_GROUPS, TILE_SHAPE,
 };
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
 use crate::Error;
@@ -14,35 +14,30 @@ use video::TOKENS;
 /// Large buffers use fallible reservations. Accepted groups do not allocate another video,
 /// clip image, tile or fading buffer, and the original tile pixels are never blended in place.
 pub(super) struct Stitch {
-    video: Video,
-    tiles: Vec<Pixels>,
+    tiling: Tiling,
+    /// The tiles of the clip being accepted, each in channel, frame, row, column order.
+    tiles: Vec<Vec<f32>>,
     accepted: usize,
+    /// FP32 values as bytes, so the finished video moves into a host buffer without a copy.
+    values: Vec<u8>,
+    /// The frames of the last clip that fade into the next one.
+    fading: Vec<f32>,
 }
 
 impl Stitch {
-    pub(super) fn new() -> Result<Self, Error> {
-        let mut tiles = Vec::new();
-        tiles
-            .try_reserve_exact(TILES)
-            .map_err(|error| Error::OutOfMemory(error.to_string()))?;
-        for _ in 0..TILES {
-            tiles.push(Pixels::tile()?);
-        }
-        let video = Video::new(
-            Tiling {
-                tops: &PIXEL_TOPS,
-                lefts: &PIXEL_LEFTS,
-                kept: KEPT_FRAMES,
-                fade: FADE_FRAMES,
-            },
-            CLIPS,
-            OUTPUT_SHAPE[2],
-            TILE_SHAPE,
-        )?;
+    pub(super) fn new(tiling: Tiling) -> Result<Self, Error> {
+        let [height, width] = tiling.extent();
+        let [channels, ..] = tiling.tile;
+        let pixels = channels * height * width;
+        let tiles = (0..tiling.tops.len() * tiling.lefts.len())
+            .map(|_| zeroed(tiling.tile.iter().product()))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
-            video,
             tiles,
             accepted: 0,
+            values: zeroed(tiling.frames * pixels * size_of::<f32>())?,
+            fading: zeroed(tiling.fade.len() * pixels)?,
+            tiling,
         })
     }
 
@@ -70,11 +65,11 @@ impl Stitch {
                 .iter_mut()
                 .zip(decoded.chunks_exact(Rows::SIZE * Patch::SIZE))
             {
-                scope.spawn(move || tile.unpack(source));
+                scope.spawn(move || Self::unpack(tile, source));
             }
         });
         if group.spatial() + 1 == SPATIAL_GROUPS {
-            self.video.push(&self.tiles);
+            self.push(group.clip());
         }
         self.accepted += 1;
         Ok(())
@@ -89,54 +84,115 @@ impl Stitch {
                 self.accepted
             )));
         }
-        Ok(self.video.values)
-    }
-}
-
-/// One reusable decoded tile, stored in channel, frame, row, column order.
-struct Pixels {
-    values: Vec<f32>,
-    shape: [usize; 4],
-}
-
-impl Pixels {
-    fn tile() -> Result<Self, Error> {
-        Ok(Self {
-            values: zeroed(TILE_SHAPE.iter().product())?,
-            shape: TILE_SHAPE,
-        })
+        Ok(self.values)
     }
 
     /// A token is 3 channels × 4 frames × 16 rows × 16 columns, in runs of 16 columns.
     /// Input padding rows are deliberately absent from the unpacked tile.
-    fn unpack(&mut self, source: &[f32]) {
+    fn unpack(tile: &mut [f32], source: &[f32]) {
         for (token, row) in source.chunks_exact(Patch::SIZE).take(TOKENS).enumerate() {
             for (run, pixels) in row.chunks_exact(16).enumerate() {
                 let channel = run / 64;
                 let frame = token / 256 * 4 + run / 16 % 4;
                 let y = token / 16 % 16 * 16 + run % 16;
                 let start = ((channel * 28 + frame) * 256 + y) * 256 + token % 16 * 16;
-                self.values[start..start + 16].copy_from_slice(pixels);
+                tile[start..start + 16].copy_from_slice(pixels);
             }
+        }
+    }
+
+    /// Writes the frames that `clip`, whose tiles are complete, keeps, faded from the clip before.
+    fn push(&mut self, clip: usize) {
+        let (tiling, grid) = (&self.tiling, &self.tiles);
+        let [_, time, ..] = tiling.tile;
+        let plane = tiling.extent().iter().product();
+        let (clips, frames) = (tiling.clips, tiling.frames);
+        let (kept, fade) = (&tiling.kept, &tiling.fade);
+        let skipped = clips * kept.len() + fade.len() - frames;
+        let first = clip * kept.len();
+        let last = clip + 1 == clips;
+        let before = &self.fading;
+        // The system allocator aligns every block to at least an FP32 value.
+        let values = bytemuck::cast_slice_mut::<u8, f32>(&mut self.values);
+        std::thread::scope(|scope| {
+            for (index, output) in values.chunks_exact_mut(plane).enumerate() {
+                let (channel, frame) = (index / frames, index % frames + skipped);
+                let Some(offset) = frame.checked_sub(first) else {
+                    continue;
+                };
+                let source = match offset.checked_sub(kept.len()) {
+                    None => kept.start + offset,
+                    Some(after) if last && after < fade.len() => fade.start + after,
+                    Some(_) => continue,
+                };
+                let faded = (offset < fade.len() && clip != 0).then(|| {
+                    let weight = offset as f32 / fade.len() as f32;
+                    (
+                        &before[(channel * fade.len() + offset) * plane..][..plane],
+                        weight,
+                    )
+                });
+                scope.spawn(move || {
+                    tiling.blend(grid, channel * time + source, |at, pixel| {
+                        let pixel = faded.map_or(pixel, |(before, weight)| {
+                            before[at] * (1.0 - weight) + pixel * weight
+                        });
+                        output[at] = pixel;
+                    });
+                });
+            }
+        });
+        // All previous fade readers finished above. Overwrite the single fading image only now.
+        if !last {
+            std::thread::scope(|scope| {
+                for (index, values) in self.fading.chunks_exact_mut(plane).enumerate() {
+                    let (channel, offset) = (index / fade.len(), index % fade.len());
+                    scope.spawn(move || {
+                        tiling.blend(grid, channel * time + fade.start + offset, |at, pixel| {
+                            values[at] = pixel;
+                        });
+                    });
+                }
+            });
         }
     }
 }
 
 /// Spatial tile origins and the frame ranges retained or faded between temporal clips.
-struct Tiling {
+pub(super) struct Tiling {
     tops: &'static [usize],
     lefts: &'static [usize],
+    /// Channels, frames, rows and columns of a tile.
+    tile: [usize; 4],
+    clips: usize,
+    /// Frames of the video, the last of those the clips keep.
+    frames: usize,
     kept: Range<usize>,
     fade: Range<usize>,
 }
 
 impl Tiling {
+    /// That of the one video the decoder is compiled for.
+    pub(super) const VIDEO: Self = Self {
+        tops: &PIXEL_TOPS,
+        lefts: &PIXEL_LEFTS,
+        tile: TILE_SHAPE,
+        clips: CLIPS,
+        frames: OUTPUT_SHAPE[2],
+        kept: KEPT_FRAMES,
+        fade: FADE_FRAMES,
+    };
+
+    /// Rows and columns of the video.
+    fn extent(&self) -> [usize; 2] {
+        [self.tops, self.lefts].map(|origins| origins[origins.len() - 1] + self.tile[2])
+    }
+
     /// Blend above, then before, always from original neighbors rather than updated tiles.
-    fn stitch(&self, grid: &[Pixels], plane: usize, mut write: impl FnMut(usize, f32)) {
+    fn blend(&self, grid: &[Vec<f32>], plane: usize, mut write: impl FnMut(usize, f32)) {
         let (tops, lefts) = (self.tops, self.lefts);
-        let side = grid[0].shape[2];
-        let width = lefts[lefts.len() - 1] + side;
-        let tile = |index: usize| &grid[index].values[plane * side * side..][..side * side];
+        let (side, [_, width]) = (self.tile[2], self.extent());
+        let tile = |index: usize| &grid[index][plane * side * side..][..side * side];
         for (i, &top) in tops.iter().enumerate() {
             for (j, &left) in lefts.iter().enumerate() {
                 let index = i * lefts.len() + j;
@@ -166,93 +222,6 @@ impl Tiling {
     }
 }
 
-/// Channel-major video output and causal temporal fading, with reusable storage.
-struct Video {
-    tiling: Tiling,
-    clips: usize,
-    pushed: usize,
-    frames: usize,
-    /// FP32 values as bytes, so the finished video moves into a host buffer without a copy.
-    values: Vec<u8>,
-    fading: Vec<f32>,
-    shape: [usize; 4],
-}
-
-impl Video {
-    fn new(tiling: Tiling, clips: usize, frames: usize, tile: [usize; 4]) -> Result<Self, Error> {
-        let [channels, _, side, _] = tile;
-        let height = tiling.tops[tiling.tops.len() - 1] + side;
-        let width = tiling.lefts[tiling.lefts.len() - 1] + side;
-        let plane = height * width;
-        let values = zeroed(channels * frames * plane * size_of::<f32>())?;
-        let fading = zeroed(channels * tiling.fade.len() * plane)?;
-        Ok(Self {
-            tiling,
-            clips,
-            pushed: 0,
-            frames,
-            values,
-            fading,
-            shape: [channels, frames, height, width],
-        })
-    }
-
-    fn push(&mut self, grid: &[Pixels]) {
-        let [_, time, _, _] = grid[0].shape;
-        let plane = self.shape[2] * self.shape[3];
-        let tiling = &self.tiling;
-        let (kept, fade) = (&tiling.kept, &tiling.fade);
-        let skipped = self.clips * kept.len() + fade.len() - self.frames;
-        let first = self.pushed * kept.len();
-        let last = self.pushed + 1 == self.clips;
-        let before = &self.fading;
-        // The system allocator aligns every block to at least an FP32 value.
-        let values = bytemuck::cast_slice_mut::<u8, f32>(&mut self.values);
-        std::thread::scope(|scope| {
-            for (index, output) in values.chunks_exact_mut(plane).enumerate() {
-                let (channel, frame) = (index / self.frames, index % self.frames + skipped);
-                let Some(offset) = frame.checked_sub(first) else {
-                    continue;
-                };
-                let source = match offset.checked_sub(kept.len()) {
-                    None => kept.start + offset,
-                    Some(after) if last && after < fade.len() => fade.start + after,
-                    Some(_) => continue,
-                };
-                let faded = (offset < fade.len() && self.pushed != 0).then(|| {
-                    let weight = offset as f32 / fade.len() as f32;
-                    (
-                        &before[(channel * fade.len() + offset) * plane..][..plane],
-                        weight,
-                    )
-                });
-                scope.spawn(move || {
-                    tiling.stitch(grid, channel * time + source, |at, pixel| {
-                        let pixel = faded.map_or(pixel, |(before, weight)| {
-                            before[at] * (1.0 - weight) + pixel * weight
-                        });
-                        output[at] = pixel;
-                    });
-                });
-            }
-        });
-        // All previous fade readers finished above. Overwrite the single fading image only now.
-        if !last {
-            std::thread::scope(|scope| {
-                for (index, values) in self.fading.chunks_exact_mut(plane).enumerate() {
-                    let (channel, offset) = (index / fade.len(), index % fade.len());
-                    scope.spawn(move || {
-                        tiling.stitch(grid, channel * time + fade.start + offset, |at, pixel| {
-                            values[at] = pixel;
-                        });
-                    });
-                }
-            });
-        }
-        self.pushed += 1;
-    }
-}
-
 fn zeroed<T: bytemuck::Zeroable>(length: usize) -> Result<Vec<T>, Error> {
     bytemuck::allocation::try_zeroed_vec(length)
         .map_err(|()| Error::OutOfMemory(format!("the host cannot hold {length} video elements")))
@@ -267,10 +236,10 @@ mod tests {
     fn preserves_pixel_order() {
         let mut source: Vec<f32> = (0..1792 * 3072).map(|index| index as f32).collect();
         source.resize(2048 * 3072, f32::NAN);
-        let mut pixels = Pixels::tile().unwrap();
-        pixels.unpack(&source);
-        assert_eq!(pixels.values.len(), 3 * 28 * 256 * 256);
-        for (index, &value) in pixels.values.iter().enumerate() {
+        let mut tile = vec![0.0; TILE_SHAPE.iter().product()];
+        Stitch::unpack(&mut tile, &source);
+        assert_eq!(tile.len(), 3 * 28 * 256 * 256);
+        for (index, &value) in tile.iter().enumerate() {
             let x = index % 256;
             let y = index / 256 % 256;
             let frame = index / (256 * 256) % 28;
@@ -291,20 +260,20 @@ mod tests {
     #[test]
     fn stitches_from_original_neighbors() {
         // A pixel is `tile * 100 + 4 * y + x`, and an overlap of two weighs the later tile 0, then 1/2.
-        let grid = (0..4)
-            .map(|tile| Pixels {
-                values: (0..16).map(|pixel| (tile * 100 + pixel) as f32).collect(),
-                shape: [1, 1, 4, 4],
-            })
-            .collect::<Vec<_>>();
-        let tiling = Tiling {
+        let mut video = Stitch::new(Tiling {
             tops: &[0, 2],
             lefts: &[0, 2],
+            tile: [1, 1, 4, 4],
+            clips: 1,
+            frames: 1,
             kept: 0..1,
             fade: 1..1,
-        };
-        let mut video = Video::new(tiling, 1, 1, [1, 1, 4, 4]).unwrap();
-        video.push(&grid);
+        })
+        .unwrap();
+        video.tiles = (0..4)
+            .map(|tile| (0..16).map(|pixel| (tile * 100 + pixel) as f32).collect())
+            .collect();
+        video.push(0);
         assert_eq!(
             *bytemuck::cast_slice::<u8, f32>(&video.values),
             [
@@ -357,23 +326,22 @@ mod tests {
     /// Clips fade into the next one, and the last frames are kept.
     #[test]
     fn fades_clips_and_keeps_the_last_frames() {
-        let clip = |values: [f32; 4]| {
-            [Pixels {
-                values: values.to_vec(),
-                shape: [1, 4, 1, 1],
-            }]
-        };
-        let tiling = || Tiling {
-            tops: &[0],
-            lefts: &[0],
-            kept: 0..2,
-            fade: 2..4,
-        };
         let expected = [1., 2., 3., 12., 30., 40.];
         for frames in [1, 5, 6] {
-            let mut video = Video::new(tiling(), 2, frames, [1, 4, 1, 1]).unwrap();
-            video.push(&clip([1., 2., 3., 4.]));
-            video.push(&clip([10., 20., 30., 40.]));
+            let mut video = Stitch::new(Tiling {
+                tops: &[0],
+                lefts: &[0],
+                tile: [1, 4, 1, 1],
+                clips: 2,
+                frames,
+                kept: 0..2,
+                fade: 2..4,
+            })
+            .unwrap();
+            for (clip, values) in [[1., 2., 3., 4.], [10., 20., 30., 40.]].iter().enumerate() {
+                video.tiles[0].copy_from_slice(values);
+                video.push(clip);
+            }
             assert_eq!(
                 *bytemuck::cast_slice::<u8, f32>(&video.values),
                 expected[expected.len() - frames..]

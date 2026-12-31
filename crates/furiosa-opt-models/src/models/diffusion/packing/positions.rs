@@ -5,22 +5,22 @@
 //! Rotation rows follow compact query work, including identity padding, inside the allocation
 //! envelope.
 
-use super::{PARTS, Packing, multiply};
+use super::{JointRows, PARTS, Packing};
 use crate::Error;
+use furiosa_opt_std::prelude::AxisName;
 use half::bf16;
-use std::mem::size_of;
 
 const AXES: usize = 3;
 const FREQUENCIES: usize = 16;
 const HEAD: usize = 128;
 const HALF: usize = HEAD / 2;
 
-/// The rotation of one request's compact Q/K rows, `[query_capacity, 128]` row-major as
+/// The rotation of one request's compact Q/K rows, `[4 * JointRows, 128]` row-major as
 /// `[cos | sin]`, which every chip takes.
 ///
 /// The first 48 pairs rotate, with 16 frequencies per supplied axis; the last 16 pairs remain
-/// unchanged. Semantic tokens land at [`Token::query_row`](super::Token::query_row). All modality padding, work
-/// guards and unused allocation rows hold the identity.
+/// unchanged. The computed rows of a part follow those of the part before. All modality padding,
+/// work guards and unused allocation rows hold the identity.
 #[derive(Debug)]
 pub(in super::super) struct Positions {
     low: Vec<bf16>,
@@ -35,14 +35,13 @@ impl Positions {
     /// FP32 before multiplication by `1 / theta.powf(j / 16)`; sine and cosine are evaluated
     /// separately in FP32, then rounded to BF16.
     ///
-    /// Shape arithmetic, all input coordinates, frequencies and resulting phases are checked
-    /// before allocating output buffers. Allocation failure returns [`Error::OutOfMemory`].
+    /// All input coordinates, frequencies and resulting phases are checked before allocating output
+    /// buffers. Allocation failure returns [`Error::OutOfMemory`].
     pub(in super::super) fn new(
         packing: Packing,
         upstream: &[[f64; AXES]],
         theta: f32,
     ) -> Result<Self, Error> {
-        let rotation_len = Self::elements(packing.capacity().query_capacity())?;
         if upstream.len() != packing.key_count() {
             return Err(Error::InvalidInput(format!(
                 "positions: expected {} valid upstream triples, found {}",
@@ -76,6 +75,7 @@ impl Positions {
             }
         }
 
+        let rotation_len = PARTS * JointRows::SIZE * HEAD;
         let mut low = Vec::new();
         low.try_reserve_exact(rotation_len)
             .map_err(|error| Error::OutOfMemory(error.to_string()))?;
@@ -88,8 +88,8 @@ impl Positions {
                 let Some(token) = packing.token(part, local_row) else {
                     continue;
                 };
-                let position = upstream[token.upstream_row()];
-                let at = token.query_row() * HEAD;
+                let position = upstream[token];
+                let at = (part * packing.work_rows() + local_row) * HEAD;
                 for angle in 0..AXES * FREQUENCIES {
                     let phase =
                         position[angle / FREQUENCIES] as f32 * frequencies[angle % FREQUENCIES];
@@ -104,21 +104,11 @@ impl Positions {
     pub(in super::super) fn low(&self) -> &[bf16] {
         &self.low
     }
-
-    /// The elements of `rows` rotations, refused unless their bytes are addressable.
-    fn elements(rows: usize) -> Result<usize, Error> {
-        let count = multiply(rows, HEAD, "rotation elements")?;
-        match multiply(count, size_of::<bf16>(), "rotation bytes")? > isize::MAX as usize {
-            true => Err(Error::invalid("rotation bytes exceed isize::MAX")),
-            false => Ok(count),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::diffusion::packing::{Capacity, GATHER_BODY, GATHER_HEAD};
 
     fn input(packing: Packing) -> Vec<[f64; AXES]> {
         vec![[0.0; AXES]; packing.key_count()]
@@ -127,7 +117,7 @@ mod tests {
     /// Coefficients match FP64 trigonometry, and the pairs no axis turns hold the identity.
     #[test]
     fn matches_independent_trigonometry_and_preserves_unrotated_pairs() {
-        let packing = Capacity::new(128).unwrap().pack(2).unwrap();
+        let packing = Packing::new(2).unwrap();
         let supplied = vec![[1.0, 2.0, 3.0]; packing.key_count()];
         let positions = Positions::new(packing, &supplied, 65_536.0).unwrap();
         // With theta = 2^16, frequency j is exactly 2^-j. Evaluate the known
@@ -152,13 +142,13 @@ mod tests {
     #[test]
     fn places_upstream_positions_at_independently_derived_compact_addresses() {
         for (text, t, g) in [(77, 32, 9472), (129, 48, 9728), (2048, 512, 9984)] {
-            let packing = Capacity::default().pack(text).unwrap();
+            let packing = Packing::new(text).unwrap();
             let supplied: Vec<_> = (0..text + 414 + 37296)
                 .map(|row| [row as f64 / 32.0, 0.0, 0.0])
                 .collect();
             let positions = Positions::new(packing, &supplied, 1.0).unwrap();
             assert_eq!(positions.low().len(), 41984 * 128);
-            // Independent modality counts, starts and per-part strides; do not use locate/token
+            // Independent modality counts, starts and per-part strides; do not use `token`
             // to choose the addresses whose coefficient placement is being checked.
             for (count, source, start, stride) in [
                 (text, 0, 0, t),
@@ -182,7 +172,7 @@ mod tests {
     /// Rows without a token hold the identity rotation.
     #[test]
     fn padding_guards_and_allocation_tail_are_finite_identity() {
-        let packing = Capacity::default().pack(129).unwrap();
+        let packing = Packing::new(129).unwrap();
         let positions = Positions::new(packing, &input(packing), 10_000.0).unwrap();
         let mut semantic = vec![false; 41984];
         for (count, start, stride) in [(129, 0, 48), (414, 48, 112), (37296, 160, 9328)] {
@@ -207,7 +197,7 @@ mod tests {
     /// Coordinates round to FP32 before the trigonometry, and zeros keep their sign.
     #[test]
     fn narrows_coordinates_before_trigonometry_and_preserves_signed_zero() {
-        let packing = Capacity::default().pack(1).unwrap();
+        let packing = Packing::new(1).unwrap();
         let mut supplied = input(packing);
         // A value that narrows to exactly one in FP32 must produce the same bits as one.
         supplied[0] = [1.0 + f64::from(f32::EPSILON) / 4.0, -0.0, 0.0];
@@ -220,7 +210,7 @@ mod tests {
     /// A wrong number of positions or a coordinate that is not finite in FP32 is refused.
     #[test]
     fn rejects_missing_extra_and_non_finite_upstream_positions() {
-        let packing = Capacity::default().pack(1).unwrap();
+        let packing = Packing::new(1).unwrap();
         let supplied = input(packing);
         let error = Positions::new(packing, &supplied[..supplied.len() - 1], 1.0).unwrap_err();
         assert!(matches!(error, Error::InvalidInput(_)), "{error}");
@@ -245,7 +235,7 @@ mod tests {
     /// A base that yields no finite frequencies, or a phase that overflows FP32, is refused.
     #[test]
     fn rejects_bad_bases_and_finite_inputs_with_non_finite_fp32_phases() {
-        let packing = Capacity::default().pack(1).unwrap();
+        let packing = Packing::new(1).unwrap();
         let mut supplied = input(packing);
         for theta in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::from_bits(1)] {
             assert!(
@@ -258,25 +248,5 @@ mod tests {
         supplied[0][0] = f64::from(f32::MAX);
         let error = Positions::new(packing, &supplied, 0.25).unwrap_err();
         assert!(error.to_string().contains("FP32 phases"));
-    }
-
-    /// A table too large to address is refused before its positions are read.
-    #[test]
-    fn refuses_unrepresentable_buffers_before_examining_positions_or_allocating() {
-        let gather = usize::MAX / (8 * GATHER_BODY) * GATHER_BODY + GATHER_HEAD;
-        let capacity = Capacity::with_gather_rows(1, gather).unwrap();
-        let error = Positions::new(capacity.pack(1).unwrap(), &[], 1.0).unwrap_err();
-        assert!(matches!(error, Error::InvalidInput(_)), "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains("rotation elements: overflows usize")
-        );
-        assert!(
-            Positions::elements(isize::MAX as usize / (2 * HEAD) + 1)
-                .unwrap_err()
-                .to_string()
-                .contains("isize::MAX")
-        );
     }
 }

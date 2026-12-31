@@ -1,7 +1,7 @@
 //! Request-level conditioning with separate projection, refiner-layer and final-norm launches.
 //! Runtime prompt padding and distribution supply chip-local text rows for denoising.
 
-use super::packing::{DEFAULT_MAX_TEXT, Modality, PARTS, Packing, TextRows};
+use super::packing::{DEFAULT_MAX_TEXT, PARTS, Packing, TextRows};
 use super::{occupied, request::Text};
 use crate::checkpoint::tree::borrow;
 use crate::models::forward;
@@ -119,16 +119,12 @@ pub(super) async fn refine(
     let refined = HostTensor::<bf16, m![{ PromptRows }, Width]>::try_from(host)?.into_vec();
     let mut parts = vec![bf16::from_bits(0); PARTS * TextRows::SIZE * Width::SIZE];
     for chip in 0..PARTS {
-        let span = packing
-            .part(chip)
-            .expect("checked four-part packing")
-            .span(Modality::Text);
-        for row in span.valid_rows() {
-            let token = packing
-                .token(chip, row)
-                .expect("valid text rows have semantic tokens");
-            let source = token.modality_row() * Width::SIZE;
-            let destination = (chip * TextRows::SIZE + row - span.rows().start) * Width::SIZE;
+        for row in 0..packing.text_rows() {
+            let Some(token) = packing.token(chip, row) else {
+                continue;
+            };
+            let source = token * Width::SIZE;
+            let destination = (chip * TextRows::SIZE + row) * Width::SIZE;
             parts[destination..destination + Width::SIZE]
                 .copy_from_slice(&refined[source..source + Width::SIZE]);
         }
