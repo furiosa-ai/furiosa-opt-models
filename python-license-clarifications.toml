@@ -257,7 +257,6 @@ evidence-sha256 = "6502f676851cfe25f8af75531dfb32375b7325b73c37e7b43741fa422893e
 name = "torchvision"
 version = "0.29.2"
 expression = "BSD-3-Clause"
-scope = "environment"
 evidence-url = "https://raw.githubusercontent.com/pytorch/vision/v0.29.2/LICENSE"
 evidence-sha256 = "6502f676851cfe25f8af75531dfb32375b7325b73c37e7b43741fa422893e71d"
 
@@ -747,7 +746,6 @@ evidence-sha256 = "b35d026cc7aca9d5859a02eb87ddf7a386a24c986838651bd1f283f94e003
 name = "numba"
 version = "0.68.1"
 expression = "BSD-2-Clause"
-scope = "environment"
 evidence-url = "https://raw.githubusercontent.com/numba/numba/0.68.1/LICENSE"
 evidence-sha256 = "3a70e0a21cad03147246f6363d07bf76fae216c72779707f4ae5db06bcacf067"
 
