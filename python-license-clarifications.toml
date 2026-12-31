@@ -992,6 +992,17 @@ artifact-url = "https://files.pythonhosted.org/packages/3a/96/3cea37510507035878
 artifact-sha256 = "88cacfafad03646ff7646dd5ef2400a4c566780964948d432c488995f3729e10"
 
 [[clarification]]
+name = "x-transformers"
+version = "2.35.32"
+expression = "MIT"
+scope = "environment"
+evidence-url = "https://pypi.org/project/x-transformers/2.35.32/#files"
+evidence-file = "x_transformers-2.35.32.dist-info/licenses/LICENSE"
+evidence-sha256 = "02cf6ed7df17f94fafa61e67a089ee51faac006db35ffa173c70e6763c253cf6"
+artifact-url = "https://files.pythonhosted.org/packages/5d/1a/bb994b2a4251a85b7370c0128fabb97ce90c36d44d40c644585c036a71f7/x_transformers-2.35.32-py3-none-any.whl"
+artifact-sha256 = "4a5693698b5229ae88735962540659dc0280fe0a16a33053fe6ec88392543782"
+
+[[clarification]]
 name = "accelerated-scan"
 version = "0.3.1"
 expression = "MIT"
