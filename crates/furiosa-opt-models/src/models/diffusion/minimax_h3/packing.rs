@@ -5,7 +5,7 @@
 //! runtime work stride. This descriptor specifies addresses, not a kernel or exchange dispatch.
 //! Padding has no semantic position. Consumers must initialize computed padding before reading it.
 
-pub(super) mod layout;
+mod layout;
 pub(super) mod positions;
 
 use crate::Error;
@@ -24,7 +24,9 @@ const ROW_BLOCK: usize = 256;
 pub(super) struct Packing {
     capacity: Capacity,
     text_tokens: usize,
-    work: Work,
+    text_rows: usize,
+    packed_rows: usize,
+    work_rows: usize,
     key_count: usize,
 }
 
@@ -39,17 +41,17 @@ impl Packing {
 
     /// Text rows of one part, with their strip padding.
     pub(super) fn text_rows(&self) -> usize {
-        self.work.text
+        self.text_rows
     }
 
     /// Text and media rows of one part, before block padding.
     pub(super) fn packed_rows(&self) -> usize {
-        self.work.packed
+        self.packed_rows
     }
 
     /// Computed rows of one part, in whole projection blocks.
     pub(super) fn work_rows(&self) -> usize {
-        self.work.computed
+        self.work_rows
     }
 
     /// Pack prepared per-chip text and media rows into the same allocation used by the blocks.
@@ -59,18 +61,18 @@ impl Packing {
         &self,
     ) -> Result<RowLayout<R, T, A, V>, Error> {
         let spans = [Modality::Text, Modality::Audio, Modality::Video]
-            .map(|modality| self.coordinates(modality));
+            .map(|modality| self.coordinates(modality).0);
         Ok(RowLayout::try_new(
-            std::array::from_fn(|i| 0..spans[i].stride),
-            std::array::from_fn(|i| (0..spans[i].stride, spans[i].local_start)),
-            self.work.computed,
+            std::array::from_fn(|i| 0..spans[i].rows),
+            std::array::from_fn(|i| (0..spans[i].rows, spans[i].start)),
+            self.work_rows,
         )?)
     }
 
     /// Joined rows written by compact projection, including finite computed padding.
     #[cfg(test)]
     fn query_rows(&self) -> usize {
-        PARTS * self.work.computed
+        PARTS * self.work_rows
     }
 
     /// Visible keys only after K/V are packed in video/audio/text order.
@@ -100,42 +102,50 @@ impl Packing {
 
     /// Locate a valid semantic token. All address arithmetic is bounded by the checked capacity.
     pub(super) fn locate(&self, modality: Modality, row: usize) -> Option<Token> {
-        let coordinates = self.coordinates(modality);
-        if row >= coordinates.valid {
+        let (span, upstream_start) = self.coordinates(modality);
+        if row >= span.valid {
             return None;
         }
-        let part = row / coordinates.stride;
-        let local_row = coordinates.local_start + row % coordinates.stride;
+        let part = row / span.rows;
+        let local_row = span.start + row % span.rows;
         Some(Token {
             modality_row: row,
             part,
             local_row,
-            upstream_row: coordinates.upstream_start + row,
-            query_row: part * self.work.computed + local_row,
+            upstream_row: upstream_start + row,
+            query_row: part * self.work_rows + local_row,
         })
     }
 
-    fn coordinates(&self, modality: Modality) -> Coordinates {
-        match modality {
-            Modality::Text => Coordinates {
-                valid: self.text_tokens,
-                stride: self.work.text,
-                local_start: 0,
-                upstream_start: 0,
-            },
-            Modality::Audio => Coordinates {
-                valid: AUDIO_TOKENS,
-                stride: AUDIO_ROWS,
-                local_start: self.work.text,
-                upstream_start: self.text_tokens,
-            },
-            Modality::Video => Coordinates {
-                valid: VIDEO_TOKENS,
-                stride: VIDEO_ROWS,
-                local_start: self.work.text + AUDIO_ROWS,
-                upstream_start: self.text_tokens + AUDIO_TOKENS,
-            },
-        }
+    /// Where a modality's rows lie in the first part, all its valid ones counted there, and the first
+    /// of their supplied positions: one source of both for forward and reverse lookups.
+    fn coordinates(&self, modality: Modality) -> (Span, usize) {
+        let (start, rows, valid, upstream_start) = match modality {
+            Modality::Text => (0, self.text_rows, self.text_tokens, 0),
+            Modality::Audio => (self.text_rows, AUDIO_ROWS, AUDIO_TOKENS, self.text_tokens),
+            Modality::Video => (
+                self.text_rows + AUDIO_ROWS,
+                VIDEO_ROWS,
+                VIDEO_TOKENS,
+                self.text_tokens + AUDIO_TOKENS,
+            ),
+        };
+        (Span { start, rows, valid }, upstream_start)
+    }
+
+    /// The text, the packed and the computed rows of a part that `text_tokens` take.
+    fn rows(text_tokens: usize) -> Result<[usize; 3], Error> {
+        let text = multiply(
+            text_tokens.div_ceil(PARTS * TEXT_STRIP),
+            TEXT_STRIP,
+            "working text rows per part",
+        )?;
+        let packed = add(text, AUDIO_ROWS + VIDEO_ROWS, "packed rows per part")?;
+        Ok([
+            text,
+            packed,
+            round_up(packed, ROW_BLOCK, "computed rows per part")?,
+        ])
     }
 }
 
@@ -191,12 +201,14 @@ impl Capacity {
                 self.max_text
             )));
         }
-        let work = Work::new(text_tokens)?;
+        let [text_rows, packed_rows, work_rows] = Packing::rows(text_tokens)?;
         Ok(Packing {
             capacity: *self,
             text_tokens,
-            work,
-            key_count: add(media_tokens(), text_tokens, "valid key count")?,
+            text_rows,
+            packed_rows,
+            work_rows,
+            key_count: add(MEDIA_TOKENS, text_tokens, "valid key count")?,
         })
     }
 
@@ -206,19 +218,15 @@ impl Capacity {
                 "max_text: must be greater than zero".into(),
             ));
         }
-        add(media_tokens(), max_text, "maximum valid key count")?;
-        let max_work = Work::new(max_text)?;
-        let bodies = round_up(
-            max_work.computed - GATHER_HEAD,
-            GATHER_BODY,
-            "gather bodies",
-        )?;
+        add(MEDIA_TOKENS, max_text, "maximum valid key count")?;
+        let [_, _, max_rows] = Packing::rows(max_text)?;
+        let bodies = round_up(max_rows - GATHER_HEAD, GATHER_BODY, "gather bodies")?;
         let minimum = add(GATHER_HEAD, bodies, "gather allocation rows")?;
         let gather_rows = gather_rows.unwrap_or(minimum);
-        if gather_rows < max_work.computed {
+        if gather_rows < max_rows {
             return Err(Error::InvalidInput(format!(
                 "gather_rows: {gather_rows} cannot hold {} computed rows per part",
-                max_work.computed
+                max_rows
             )));
         }
         if !(gather_rows - GATHER_HEAD).is_multiple_of(GATHER_BODY) {
@@ -241,37 +249,6 @@ impl Default for Capacity {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Work {
-    text: usize,
-    packed: usize,
-    computed: usize,
-}
-
-impl Work {
-    fn new(text_tokens: usize) -> Result<Self, Error> {
-        let text = multiply(
-            text_tokens.div_ceil(PARTS * TEXT_STRIP),
-            TEXT_STRIP,
-            "working text rows per part",
-        )?;
-        let packed = add(text, AUDIO_ROWS + VIDEO_ROWS, "packed rows per part")?;
-        Ok(Self {
-            text,
-            packed,
-            computed: round_up(packed, ROW_BLOCK, "computed rows per part")?,
-        })
-    }
-}
-
-/// One source of modality counts and offsets for both forward and reverse semantic lookups.
-struct Coordinates {
-    valid: usize,
-    stride: usize,
-    local_start: usize,
-    upstream_start: usize,
-}
-
 /// Semantic modality, independent of its physical or attention-key ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Modality {
@@ -289,14 +266,11 @@ pub(super) struct Part<'a> {
 
 impl Part<'_> {
     pub(super) fn span(&self, modality: Modality) -> Span {
-        let coordinates = self.packing.coordinates(modality);
+        let (span, _) = self.packing.coordinates(modality);
+        let before = self.index * span.rows;
         Span {
-            start: coordinates.local_start,
-            rows: coordinates.stride,
-            valid: coordinates
-                .valid
-                .saturating_sub(self.index * coordinates.stride)
-                .min(coordinates.stride),
+            valid: span.valid.saturating_sub(before).min(span.rows),
+            ..span
         }
     }
 }
@@ -363,9 +337,7 @@ pub(super) const DEFAULT_GATHER_ROWS: usize =
 pub(super) const AUDIO_TOKENS: usize = 414;
 pub(super) const VIDEO_TOKENS: usize = 37_296;
 
-fn media_tokens() -> usize {
-    AUDIO_TOKENS + VIDEO_TOKENS
-}
+const MEDIA_TOKENS: usize = AUDIO_TOKENS + VIDEO_TOKENS;
 
 fn add(left: usize, right: usize, field: &str) -> Result<usize, Error> {
     left.checked_add(right)

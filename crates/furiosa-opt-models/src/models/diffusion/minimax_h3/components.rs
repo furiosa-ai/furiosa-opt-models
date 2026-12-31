@@ -2,7 +2,7 @@
 
 use super::packing::Packing;
 use super::parameters::Trees;
-use super::request::{self, Prompt, Request};
+use super::request::{Prompt, Request};
 use super::{audio, condition, denoiser, text, video};
 use crate::Error;
 use crate::checkpoint::tree::{download, overwrite, replace, upload};
@@ -31,7 +31,7 @@ impl Components {
         rope_theta: f32,
         device: &mut Device,
     ) -> Result<Self, Error> {
-        request::longest()?;
+        Prompt::longest()?;
         let Trees {
             denoiser: host_denoiser,
             video: host_video,

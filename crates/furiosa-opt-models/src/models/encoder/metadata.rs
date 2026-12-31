@@ -1,10 +1,10 @@
 //! How the rows of a call are packed into launches, and the metadata of a vision encoder's call:
 //! those launches, and where each patch lies in its frame.
 
-use super::{Image, rows};
+use super::Image;
 use crate::Error;
 use crate::models;
-use crate::tensor::{device, host};
+use crate::tensor::{Rows, device, host};
 use furiosa_opt_kernels::modules::multimodal::{self, Coordinate};
 use furiosa_opt_std::prelude::*;
 use std::ops::Range;
@@ -21,35 +21,40 @@ pub struct Layout {
     pub(super) batches: Vec<Batch>,
 }
 
-/// Packs `images` into launches of `E`; refuses patches of another width and a position past its
-/// table.
-pub(super) fn images<E: multimodal::Vision>(
-    images: &[Image],
-) -> Result<Metadata<host::Dram>, Error> {
-    let positions = images.iter().flat_map(|image| image.positions.iter());
-    validate_positions(positions, E::Positions::SIZE)?;
-    let counts = (images.iter())
-        .map(|image| Ok(rows::<Symbol<E::Patch>>(&image.patches)?.len()))
-        .collect::<Result<Vec<_>, Error>>()?;
-    let batches = batches(counts.iter().copied(), E::LargeRows::SIZE);
-    let mut arrays = Vec::with_capacity(2 * batches.len());
-    for batch in &batches {
-        let envelope = match batch.rows <= E::SmallRows::SIZE {
-            true => E::SmallRows::SIZE,
-            false => E::LargeRows::SIZE,
-        };
-        for coordinate in [Coordinate::X, Coordinate::Y] {
-            let positions = (batch.items.iter())
-                .flat_map(|item| &images[item.item].positions[item.rows.clone()]);
-            let mut offsets: Vec<i32> = positions
-                .map(|xy| E::offset(xy[coordinate.index()] as usize, coordinate))
-                .collect();
-            // Unused patch rows are independent, but their offsets still index the position table.
-            offsets.resize(envelope, E::offset(0, coordinate));
-            arrays.push((offsets, envelope));
+impl Metadata<host::Dram> {
+    /// Packs `images` into launches of `E`; refuses patches of another width and a position past its
+    /// table.
+    pub(super) fn images<E: multimodal::Vision>(images: &[Image]) -> Result<Self, Error> {
+        let positions = images.iter().flat_map(|image| image.positions.iter());
+        let limit = E::Positions::SIZE;
+        if positions.flatten().any(|&at| at as usize >= limit) {
+            return Err(Error::InvalidInput(format!(
+                "a patch position reaches past the {limit} positions"
+            )));
         }
+        let counts = (images.iter())
+            .map(|image| Ok(Rows::<bf16, Symbol<E::Patch>>::of(&image.patches)?.len()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let batches = Batch::pack(counts.iter().copied(), E::LargeRows::SIZE);
+        let mut arrays = Vec::with_capacity(2 * batches.len());
+        for batch in &batches {
+            let envelope = match batch.rows <= E::SmallRows::SIZE {
+                true => E::SmallRows::SIZE,
+                false => E::LargeRows::SIZE,
+            };
+            for coordinate in [Coordinate::X, Coordinate::Y] {
+                let positions = (batch.items.iter())
+                    .flat_map(|item| &images[item.item].positions[item.rows.clone()]);
+                let mut offsets: Vec<i32> = positions
+                    .map(|xy| E::offset(xy[coordinate.index()] as usize, coordinate))
+                    .collect();
+                // Unused patch rows are independent, but their offsets still index the position table.
+                offsets.resize(envelope, E::offset(0, coordinate));
+                arrays.push((offsets, envelope));
+            }
+        }
+        Metadata::pack(&arrays, Layout { counts, batches })
     }
-    Metadata::pack(&arrays, Layout { counts, batches })
 }
 
 /// A consecutive part of one input item's rows.
@@ -66,69 +71,57 @@ pub(super) struct Batch {
     pub(super) rows: usize,
 }
 
-/// Every position is within the encoder's table, refusing the first one past it.
-pub(super) fn validate_positions<'a>(
-    positions: impl IntoIterator<Item = &'a [i32; 2]>,
-    limit: usize,
-) -> Result<(), Error> {
-    if positions
-        .into_iter()
-        .any(|xy| xy.iter().any(|&at| at as usize >= limit))
-    {
-        return Err(Error::InvalidInput(format!(
-            "a patch position reaches past the {limit} positions"
-        )));
-    }
-    Ok(())
-}
+impl Batch {
+    /// Launches of items of `rows` rows each, packed into at most `largest` rows in order;
+    /// oversized items split and zero-row items need no launch.
+    pub(super) fn pack(rows: impl IntoIterator<Item = usize>, largest: usize) -> Vec<Self> {
+        // Modality registration enforces positive, ordered launch row counts at compile time.
+        let mut batches = Vec::<Batch>::new();
+        for (item, count) in rows.into_iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
 
-/// Launches of items of `rows` rows each, packed into at most `largest` rows in order;
-/// oversized items split and zero-row items need no launch.
-pub(super) fn batches(rows: impl IntoIterator<Item = usize>, largest: usize) -> Vec<Batch> {
-    // Modality registration enforces positive, ordered launch row counts at compile time.
-    let mut batches = Vec::<Batch>::new();
-    for (item, count) in rows.into_iter().enumerate() {
-        if count == 0 {
-            continue;
-        }
-
-        if count <= largest
-            && batches
-                .last()
-                .is_some_and(|batch| count > largest - batch.rows)
-        {
-            batches.push(Batch {
-                items: Vec::new(),
-                rows: 0,
-            });
-        }
-
-        let mut start = 0;
-        while start < count {
-            if batches.last().is_none_or(|batch| batch.rows == largest) {
+            if count <= largest
+                && batches
+                    .last()
+                    .is_some_and(|batch| count > largest - batch.rows)
+            {
                 batches.push(Batch {
                     items: Vec::new(),
                     rows: 0,
                 });
             }
-            let batch = batches.last_mut().expect("a launch was just added");
-            let rows = (count - start).min(largest - batch.rows);
-            let end = start + rows;
-            batch.items.push(ItemRows {
-                item,
-                rows: start..end,
-            });
-            batch.rows += end - start;
-            start = end;
+
+            let mut start = 0;
+            while start < count {
+                if batches.last().is_none_or(|batch| batch.rows == largest) {
+                    batches.push(Batch {
+                        items: Vec::new(),
+                        rows: 0,
+                    });
+                }
+                let batch = batches.last_mut().expect("a launch was just added");
+                let rows = (count - start).min(largest - batch.rows);
+                let end = start + rows;
+                batch.items.push(ItemRows {
+                    item,
+                    rows: start..end,
+                });
+                batch.rows += end - start;
+                start = end;
+            }
         }
+        batches
     }
-    batches
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{batches, validate_positions};
-    use crate::Error;
+    use super::*;
+    use crate::{Dtype, Tensor};
+    use furiosa_opt_kernels::models::vision_language::gemma4_unified::Encoder;
+    use furiosa_opt_kernels::tensor::memory::Dram;
 
     /// Launches hold every row of every item once and in order, and none more than the largest.
     #[test]
@@ -141,7 +134,7 @@ mod tests {
             &[0, 5, 0],
             &[0],
         ] {
-            let packed = batches(counts.iter().copied(), LARGEST);
+            let packed = Batch::pack(counts.iter().copied(), LARGEST);
             for batch in &packed {
                 let rows: usize = batch.items.iter().map(|item| item.rows.len()).sum();
                 assert_eq!(batch.rows, rows, "{counts:?}");
@@ -157,13 +150,18 @@ mod tests {
 
     /// A position of the table is taken and the first one past it refused.
     #[test]
-    fn refuses_distant_positions() {
-        validate_positions([&[1119, 1119]], 1120).unwrap();
+    fn refuses_distant_positions() -> Result<(), Error> {
+        let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let width = <Encoder<Dram> as multimodal::Vision>::Patch::SIZE;
+        let patch = Tensor::<device::Dram>::empty(&device, vec![1, width], Dtype::Bf16)?;
+        let pack = |position| {
+            let image = Image::new(patch.clone(), vec![position])?;
+            Metadata::images::<Encoder<Dram>>(&[image])
+        };
+        pack([1119, 1119])?;
         for position in [[1120, 0], [0, 1120]] {
-            assert!(matches!(
-                validate_positions([&position], 1120),
-                Err(Error::InvalidInput(_))
-            ));
+            assert!(matches!(pack(position), Err(Error::InvalidInput(_))));
         }
+        Ok(())
     }
 }

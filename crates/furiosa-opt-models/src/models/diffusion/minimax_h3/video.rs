@@ -41,7 +41,7 @@ impl Decoder {
             &&video::Decoder<Chips, &Dram>,
             (&video::Latent, &video::LayerContext<'_>, &mut DecoderState),
         )>::load(forward, device)?;
-        let context = Arc::new(load_context(device)?);
+        let context = Arc::new(Self::context(device)?);
         Ok(Self { model, context })
     }
 
@@ -83,13 +83,13 @@ impl Decoder {
                 .accepted()?;
             if let Some((group, work)) = previous.replace((group, work)) {
                 work.await?;
-                absorb(device, group, &pixels[1 - slot], &mut host, &mut stitch).await?;
+                Self::absorb(device, group, &pixels[1 - slot], &mut host, &mut stitch).await?;
             }
         }
         let (group, work) = previous.expect("the fixed profile contains groups");
         work.await?;
         let pixels = &pixels[group.index() % 2];
-        absorb(device, group, pixels, &mut host, &mut stitch).await?;
+        Self::absorb(device, group, pixels, &mut host, &mut stitch).await?;
         stitch.finish()
     }
 
@@ -129,23 +129,90 @@ impl Decoder {
         let frames = tiling::OUTPUT_SHAPE.into_iter().product::<usize>() * size_of::<f32>();
         occupied(device, [input, input, pixels, pixels]).max(occupied(device, [frames]))
     }
-}
 
-/// Stitches the rows every chip decoded for `group`, read through `host`.
-async fn absorb(
-    device: &mut Device,
-    group: GroupIndex,
-    pixels: &video::Pixels,
-    host: &mut HostBuffer,
-    stitch: &mut Stitch,
-) -> Result<(), Error> {
-    HbmBufferSlice::from(pixels)
-        .to_host(&mut device.pdma)
-        .output(&mut *host)
-        .await?;
-    let values = bytemuck::try_cast_slice::<u8, f32>(host)
-        .map_err(|error| Error::Internal(format!("pinned H3 video pixels: {error:?}")))?;
-    stitch.accept(group, values)
+    /// Stitches the rows every chip decoded for `group`, read through `host`.
+    async fn absorb(
+        device: &mut Device,
+        group: GroupIndex,
+        pixels: &video::Pixels,
+        host: &mut HostBuffer,
+        stitch: &mut Stitch,
+    ) -> Result<(), Error> {
+        HbmBufferSlice::from(pixels)
+            .to_host(&mut device.pdma)
+            .output(&mut *host)
+            .await?;
+        let values = bytemuck::try_cast_slice::<u8, f32>(host)
+            .map_err(|error| Error::Internal(format!("pinned H3 video pixels: {error:?}")))?;
+        stitch.accept(group, values)
+    }
+
+    /// Inverse frequencies `1 / ROPE_THETA^(j / 8)`, the power rounding to FP32 before the reciprocal.
+    fn inverse_frequencies() -> [f32; FREQUENCIES] {
+        array::from_fn(|j| 1.0 / ROPE_THETA.powf(j as f64 / FREQUENCIES as f64) as f32)
+    }
+
+    /// The rotation of every token of a tile and which rows hold one, a copy a chip.
+    fn context(device: &mut Device) -> Result<video::Context, Error> {
+        const {
+            assert!(TileRows::SIZE == Span::SIZE && TileRows::SIZE == 2048);
+        }
+        let axis = |size: usize| -> Vec<f16> {
+            (0..size)
+                .map(|index| {
+                    let center = f16::from_f32(index as f32 + 0.5);
+                    let fraction = f16::from_f32(center.to_f32() / size as f32);
+                    let doubled = f16::from_f32(2.0 * fraction.to_f32());
+                    f16::from_f32(doubled.to_f32() - 1.0)
+                })
+                .collect()
+        };
+        let (time, height, width) = (axis(TIME), axis(HEIGHT), axis(WIDTH));
+        let inverse = Self::inverse_frequencies();
+        let head = video::HeadWidth::SIZE;
+        let half = head / 2;
+        let mut low = vec![bf16::from_f32(0.0); TileRows::SIZE * head];
+        let mut high = vec![bf16::from_f32(0.0); TileRows::SIZE * head];
+        for row in 0..TileRows::SIZE {
+            low[row * head..][..half].fill(bf16::from_f32(1.0));
+            high[row * head + half..][..half].fill(bf16::from_f32(1.0));
+            if row >= video::LIVE {
+                continue;
+            }
+            let ids = if row < video::TOKENS {
+                [
+                    time[row / (HEIGHT * WIDTH)],
+                    height[row / WIDTH % HEIGHT],
+                    width[row % WIDTH],
+                ]
+            } else {
+                [f16::from_f32(0.0); 3]
+            };
+            for (axis, id) in ids.iter().enumerate() {
+                let scaled = f16::from_f32(id.to_f32() * core::f32::consts::TAU).to_f32();
+                for (j, inverse) in inverse.iter().enumerate() {
+                    let angle = scaled * inverse;
+                    let pair = axis * FREQUENCIES + j;
+                    let (cos, sin) = (angle.cos(), angle.sin());
+                    low[row * head + pair] = bf16::from_f32(cos);
+                    low[row * head + half + pair] = bf16::from_f32(sin);
+                    high[row * head + pair] = bf16::from_f32(-sin);
+                    high[row * head + half + pair] = bf16::from_f32(cos);
+                }
+            }
+        }
+        let table =
+            |values: Vec<bf16>| HostTensor::<bf16, m![TileRows, HeadWidth]>::from_vec(values);
+        let visible = (0..Span::SIZE).map(|row| bf16::from_f32(f32::from(row < video::LIVE)));
+        let visible = replicate(HostTensor::<bf16, m![Span]>::from_vec(visible));
+        let low = load_device(&replicate(table(low)), device)?;
+        let high = load_device(&replicate(table(high)), device)?;
+        let visible = load_device(&visible, device)?;
+        Ok(video::Context {
+            rotation: Rotation { low, high },
+            visible,
+        })
+    }
 }
 
 /// The rotary base every checked video decoder declares.
@@ -158,71 +225,6 @@ const FREQUENCIES: usize = 8;
 const TIME: usize = video::TOKENS / (HEIGHT * WIDTH);
 const HEIGHT: usize = 16;
 const WIDTH: usize = 16;
-
-/// Inverse frequencies `1 / ROPE_THETA^(j / 8)`, the power rounding to FP32 before the reciprocal.
-fn inverse_frequencies() -> [f32; FREQUENCIES] {
-    array::from_fn(|j| 1.0 / ROPE_THETA.powf(j as f64 / FREQUENCIES as f64) as f32)
-}
-
-fn load_context(device: &mut Device) -> Result<video::Context, Error> {
-    const {
-        assert!(TileRows::SIZE == Span::SIZE && TileRows::SIZE == 2048);
-    }
-    let axis = |size: usize| -> Vec<f16> {
-        (0..size)
-            .map(|index| {
-                let center = f16::from_f32(index as f32 + 0.5);
-                let fraction = f16::from_f32(center.to_f32() / size as f32);
-                let doubled = f16::from_f32(2.0 * fraction.to_f32());
-                f16::from_f32(doubled.to_f32() - 1.0)
-            })
-            .collect()
-    };
-    let (time, height, width) = (axis(TIME), axis(HEIGHT), axis(WIDTH));
-    let inverse = inverse_frequencies();
-    let head = video::HeadWidth::SIZE;
-    let half = head / 2;
-    let mut low = vec![bf16::from_f32(0.0); TileRows::SIZE * head];
-    let mut high = vec![bf16::from_f32(0.0); TileRows::SIZE * head];
-    for row in 0..TileRows::SIZE {
-        low[row * head..][..half].fill(bf16::from_f32(1.0));
-        high[row * head + half..][..half].fill(bf16::from_f32(1.0));
-        if row >= video::LIVE {
-            continue;
-        }
-        let ids = if row < video::TOKENS {
-            [
-                time[row / (HEIGHT * WIDTH)],
-                height[row / WIDTH % HEIGHT],
-                width[row % WIDTH],
-            ]
-        } else {
-            [f16::from_f32(0.0); 3]
-        };
-        for (axis, id) in ids.iter().enumerate() {
-            let scaled = f16::from_f32(id.to_f32() * core::f32::consts::TAU).to_f32();
-            for (j, inverse) in inverse.iter().enumerate() {
-                let angle = scaled * inverse;
-                let pair = axis * FREQUENCIES + j;
-                let (cos, sin) = (angle.cos(), angle.sin());
-                low[row * head + pair] = bf16::from_f32(cos);
-                low[row * head + half + pair] = bf16::from_f32(sin);
-                high[row * head + pair] = bf16::from_f32(-sin);
-                high[row * head + half + pair] = bf16::from_f32(cos);
-            }
-        }
-    }
-    let table = |values: Vec<bf16>| HostTensor::<bf16, m![TileRows, HeadWidth]>::from_vec(values);
-    let visible = (0..Span::SIZE).map(|row| bf16::from_f32(f32::from(row < video::LIVE)));
-    let visible = replicate(HostTensor::<bf16, m![Span]>::from_vec(visible));
-    let low = load_device(&replicate(table(low)), device)?;
-    let high = load_device(&replicate(table(high)), device)?;
-    let visible = load_device(&visible, device)?;
-    Ok(video::Context {
-        rotation: Rotation { low, high },
-        visible,
-    })
-}
 
 #[cfg(test)]
 mod tests {
@@ -241,6 +243,6 @@ mod tests {
             0x3d01_86e3,
             0x3c91_ad39,
         ];
-        assert_eq!(inverse_frequencies().map(f32::to_bits), bits);
+        assert_eq!(Decoder::inverse_frequencies().map(f32::to_bits), bits);
     }
 }

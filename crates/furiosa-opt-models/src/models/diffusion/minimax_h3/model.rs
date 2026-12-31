@@ -3,15 +3,15 @@
 
 use super::components::Components;
 use super::packing::{
-    AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS, layout,
+    AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS,
 };
 use super::parameters::Trees;
 use super::request::{Prompt, Request};
 use super::{AudioRows, VideoRows, audio, denoiser, video};
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
 use crate::models::diffusion::{Input, Latent, Output, Step};
-use crate::models::{Erased, UpdateOps, WeightOps, typed};
-use crate::tensor::{alias, dtype};
+use crate::models::{Erased, Parameters, UpdateOps, WeightOps, typed};
+use crate::tensor::alias;
 use crate::{Dtype, Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     block::HIDDEN_SHAPE,
@@ -77,6 +77,11 @@ impl Placed {
         }),
     };
 
+    /// The placed pipeline of `parameters`, refused once a failed overwrite may have torn it.
+    pub(crate) fn of(parameters: &Parameters) -> Result<&Self, Error> {
+        parameters.loaded().map(typed)
+    }
+
     fn new(components: Components) -> Self {
         Self {
             components,
@@ -123,7 +128,7 @@ impl Placed {
             )));
         }
         let positions: Vec<[f64; 3]> = bytemuck::pod_collect_to_vec(position.bytes()?);
-        layout::check_positions(packing, &positions)?;
+        packing.check_positions(&positions)?;
         self.components.pack(packing, &positions, condition.clone())
     }
 
@@ -234,7 +239,11 @@ impl Placed {
         let host = latents.to_host(device).await?;
         let latents = video::tiling::Latents::new(&host)?;
         let frames = components.video.decode(device, &latents).await?;
-        let host = host_tensor(frames, &video::tiling::OUTPUT_SHAPE)?;
+        let host = Tensor::<host::Dram>::new(
+            HostBuffer::from_vec(frames),
+            video::tiling::OUTPUT_SHAPE.to_vec(),
+            Dtype::F32,
+        )?;
         // A whole copy a chip does not fit beside the encoder, so split the channel frames.
         let mut output =
             Tensor::<device::Dram>::sharded(device, host.shape().to_vec(), 3, Dtype::F32)?;
@@ -253,7 +262,11 @@ impl Placed {
         let host = latents.to_host(device).await?;
         let latents = audio::Latents::new(&host)?;
         let samples = components.audio.decode(device, latents).await?;
-        let host = host_tensor(f32::to_buf(&samples), &audio::OUTPUT_SHAPE)?;
+        let host = Tensor::<host::Dram>::new(
+            f32::to_buf(&samples).into(),
+            audio::OUTPUT_SHAPE.to_vec(),
+            Dtype::F32,
+        )?;
         Ok(host.to_device(device).await?)
     }
 }
@@ -280,17 +293,16 @@ impl State {
         step: &Step,
         packing: Packing,
     ) -> Result<denoiser::Sample, Error> {
-        let Media {
-            times,
-            video,
-            audio,
-        } = Media::read(device, step).await?;
+        let (times, video, audio) = Self::read(device, step).await?;
         self.video
             .split::<VideoRows>(packing, &video, Modality::Video, Patch::SIZE)?;
         self.audio
             .split::<AudioRows>(packing, &audio, Modality::Audio, AudioLatent::SIZE)?;
+        let mut lanes = vec![0.0_f32; 64 * 8];
+        (lanes[0], lanes[8]) = (times[0], times[1]);
+        let times = HostTensor::<f32, m![{ Symbol<Rows<64>> }, 1 # 8]>::from_vec(lanes);
         Ok(denoiser::Sample {
-            times: upload_times(device, times).await?,
+            times: times.to_hbm(&mut device.pdma).await?,
             video: self.video.upload::<VideoRows, Patch>(device).await?,
             audio: self.audio.upload::<AudioRows, AudioLatent>(device).await?,
         })
@@ -304,28 +316,30 @@ impl State {
     ) -> Result<Output, Error> {
         let video = self.video.download(device, &video).await?;
         let audio = self.audio.download(device, &audio).await?;
-        let video = layout::gather::<VideoRows>(packing, video, Modality::Video, Patch::SIZE)?;
-        let audio =
-            layout::gather::<AudioRows>(packing, audio, Modality::Audio, AudioLatent::SIZE)?;
-        let video = host_tensor(f32::to_buf(&video), &[VIDEO_TOKENS, Patch::SIZE])?;
-        let audio = host_tensor(f32::to_buf(&audio), &[AUDIO_TOKENS, AudioLatent::SIZE])?;
+        let video = packing.gather::<VideoRows>(video, Modality::Video, Patch::SIZE)?;
+        let audio = packing.gather::<AudioRows>(audio, Modality::Audio, AudioLatent::SIZE)?;
+        let video = Tensor::<host::Dram>::new(
+            f32::to_buf(&video).into(),
+            [VIDEO_TOKENS, Patch::SIZE].to_vec(),
+            Dtype::F32,
+        )?;
+        let audio = Tensor::<host::Dram>::new(
+            f32::to_buf(&audio).into(),
+            [AUDIO_TOKENS, AudioLatent::SIZE].to_vec(),
+            Dtype::F32,
+        )?;
         Ok(Output::AudioVideo {
             video: video.to_device(device).await?,
             audio: audio.to_device(device).await?,
         })
     }
-}
 
-/// The checked values of one step.
-struct Media {
-    times: [f32; 2],
-    video: Vec<f32>,
-    audio: Vec<f32>,
-}
-
-impl Media {
-    /// Reads `step` to the host once every operand's shape is checked.
-    async fn read(device: &mut Device, step: &Step) -> Result<Self, Error> {
+    /// The timesteps, the video and the audio of `step`, read to the host once every operand's shape is
+    /// checked.
+    async fn read(
+        device: &mut Device,
+        step: &Step,
+    ) -> Result<([f32; 2], Vec<f32>, Vec<f32>), Error> {
         let Step { time, latent } = step;
         check_replicated(time, "time")?;
         if time.dtype() != Dtype::F32 || time.shape() != [2] {
@@ -365,11 +379,11 @@ impl Media {
         }
         let video = video.to_host(device).await?;
         let audio = audio.to_host(device).await?;
-        Ok(Self {
+        Ok((
             times,
-            video: bytemuck::pod_collect_to_vec(video.bytes()?),
-            audio: bytemuck::pod_collect_to_vec(audio.bytes()?),
-        })
+            bytemuck::pod_collect_to_vec(video.bytes()?),
+            bytemuck::pod_collect_to_vec(audio.bytes()?),
+        ))
     }
 }
 
@@ -407,7 +421,7 @@ fn placed<D: Scalar, C: M, E: M>(
     name: &str,
     shape: &[usize],
 ) -> Result<HbmTensor<D, C, E>, Error> {
-    let want = dtype::<D>()?;
+    let want = Dtype::of::<D>()?;
     if tensor.dtype() != want || tensor.shape() != shape {
         return Err(Error::invalid(format!(
             "{name} must be {want} {shape:?}, not {} {:?}",
@@ -450,7 +464,7 @@ impl Staging {
     ) -> Result<(), Error> {
         let target = bytemuck::try_cast_slice_mut::<u8, f32>(&mut self.rows)
             .map_err(|error| Error::Internal(format!("pinned FP32 staging: {error:?}")))?;
-        layout::split_into::<R>(packing, source, modality, width, target)
+        packing.split_into::<R>(source, modality, width, target)
     }
 
     async fn upload<R: AxisName, W: AxisName>(
@@ -478,16 +492,4 @@ impl Staging {
         bytemuck::try_cast_slice::<u8, f32>(&self.velocities)
             .map_err(|error| Error::Internal(format!("pinned FP32 velocities: {error:?}")))
     }
-}
-
-async fn upload_times(device: &mut Device, times: [f32; 2]) -> Result<denoiser::Times, Error> {
-    let mut values = vec![0.0_f32; 64 * 8];
-    values[0] = times[0];
-    values[8] = times[1];
-    let host = HostTensor::<f32, m![{ Symbol<Rows<64>> }, 1 # 8]>::from_vec(values);
-    Ok(host.to_hbm(&mut device.pdma).await?)
-}
-
-fn host_tensor(bytes: Vec<u8>, shape: &[usize]) -> Result<Tensor<host::Dram>, Error> {
-    Tensor::<host::Dram>::new(HostBuffer::from_vec(bytes), shape.to_vec(), Dtype::F32)
 }

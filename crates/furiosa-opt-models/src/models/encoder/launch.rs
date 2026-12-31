@@ -1,10 +1,10 @@
 //! The calls of each encoder type: the launches that embed the media of a call.
 
-use super::metadata::{self, Batch, Metadata};
-use super::{Clip, Image, rows};
+use super::metadata::{Batch, Metadata};
+use super::{Clip, Image};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer, tree};
-use crate::models::{WeightOps, submit, typed, viewed};
+use crate::models::{WeightOps, submit, typed};
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::modules::multimodal;
@@ -82,7 +82,7 @@ impl VisionCalls {
             input: E::Patch::SIZE,
             output: E::Text::SIZE,
             ops: const { &WeightOps::tree::<E, ()>() },
-            pack: metadata::images::<E>,
+            pack: Metadata::images::<E>,
             forward: embed_vision::<E>,
         }
     }
@@ -138,7 +138,7 @@ where
     let (encoder, _) = typed::<(E, Arc<()>)>(weights);
     let layout = metadata.layout();
     let patches = (images.iter())
-        .map(|image| rows::<Symbol<E::Patch>>(&image.patches))
+        .map(|image| Rows::<bf16, Symbol<E::Patch>>::of(&image.patches))
         .collect::<Result<Vec<_>, _>>()?;
     if !(patches.iter().map(Rows::len)).eq(layout.counts.iter().copied()) {
         return Err(Error::InvalidInput(
@@ -150,7 +150,10 @@ where
     let mut output = Outputs::<Symbol<E::Text>>::new(device, counts, &layout.batches)?;
     for batch in &layout.batches {
         let items = runs(&patches, batch)?;
-        let offsets = [viewed(&mut views)?, viewed(&mut views)?];
+        let offsets = [
+            Metadata::next_view(&mut views)?,
+            Metadata::next_view(&mut views)?,
+        ];
         let rows = if batch.rows <= E::SmallRows::SIZE {
             embed_patches::<E, E::SmallRows>(encoder, device, &items, &offsets)?
         } else {
@@ -174,10 +177,10 @@ where
 {
     let (encoder, _) = typed::<(E, Arc<()>)>(weights);
     let frames = (clips.iter())
-        .map(|clip| rows::<Symbol<E::Samples>>(&clip.frames))
+        .map(|clip| Rows::<bf16, Symbol<E::Samples>>::of(&clip.frames))
         .collect::<Result<Vec<_>, _>>()?;
     let counts = frames.iter().map(Rows::len);
-    let batches = metadata::batches(counts.clone(), E::LargeRows::SIZE);
+    let batches = Batch::pack(counts.clone(), E::LargeRows::SIZE);
     let mut output = Outputs::<Symbol<E::Text>>::new(device, counts, &batches)?;
     for batch in &batches {
         let items = runs(&frames, batch)?;

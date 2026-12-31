@@ -6,7 +6,7 @@ use super::{Call, Calls};
 use crate::Error;
 use crate::models::decoder::metadata::{Metadata, Packed, Plan};
 use crate::models::decoder::{Kind, Limits, cache};
-use crate::models::{WeightOps, submit, typed, viewed};
+use crate::models::{WeightOps, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias};
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Layers};
 use furiosa_opt_kernels::models::decoder::rows::{self, KEYS, Reads};
@@ -73,7 +73,7 @@ fn bind<W: AxisName, R: AxisName>(
     views: &mut dyn Iterator<Item = HbmBuffer>,
 ) -> Result<Reads<W, R>, Error> {
     let mut views = views;
-    let mut next = || viewed(&mut views);
+    let mut next = || Metadata::next_view(&mut views);
     Ok(Reads {
         slots: alias(&next()?, ..)?,
         blocks: alias(&next()?, ..)?,
@@ -110,8 +110,8 @@ fn rotation<Rotated: AxisName, R: AxisName>(
 ) -> Result<Rotation<Rotated, Chip, R>, Error> {
     let mut views = views;
     Ok(Rotation {
-        low: alias(&viewed(&mut views)?, ..)?,
-        high: alias(&viewed(&mut views)?, ..)?,
+        low: alias(&Metadata::next_view(&mut views)?, ..)?,
+        high: alias(&Metadata::next_view(&mut views)?, ..)?,
     })
 }
 
@@ -223,7 +223,7 @@ where
     call.run(device, |device, tokens, mut views| {
         let rows = rows::Input {
             tokens: alias(tokens, ..)?,
-            live: alias(&viewed(&mut views)?, ..)?,
+            live: alias(&Metadata::next_view(&mut views)?, ..)?,
             rotation: rotations(views)?,
             sliding: bind(views)?,
             full: bind(views)?,
@@ -289,7 +289,8 @@ impl Calls {
             forward: |weights, device, call| {
                 let (kernel, _) = typed::<(Scheduled<ForCausalLM>, Arc<()>)>(weights);
                 serve(kernel, device, call, rotation, |rows, mut views| {
-                    let mut longest = || alias(&viewed(&mut views)?, ..).map_err(Error::from);
+                    let mut longest =
+                        || alias(&Metadata::next_view(&mut views)?, ..).map_err(Error::from);
                     Ok(Input {
                         rows,
                         longest: [longest()?, longest()?],
@@ -356,8 +357,8 @@ impl Calls {
                         Ok(Input {
                             rows,
                             longest: (
-                                alias(&viewed(&mut views)?, ..)?,
-                                alias(&viewed(&mut views)?, ..)?,
+                                alias(&Metadata::next_view(&mut views)?, ..)?,
+                                alias(&Metadata::next_view(&mut views)?, ..)?,
                             ),
                         })
                     },

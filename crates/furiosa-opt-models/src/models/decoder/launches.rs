@@ -21,7 +21,7 @@ use super::metadata::{Metadata, Packed};
 use super::{Kind, Limits};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::models::{WeightOps, viewed};
+use crate::models::WeightOps;
 use crate::tensor::{Dtype, Rows, Tensor, copy_buffers, host};
 use furiosa_opt_std::prelude::*;
 use std::any::Any;
@@ -79,7 +79,7 @@ impl<'a> Call<'a> {
         let output = HbmBuffer::alloc(&*device, (layout.kept * word).next_multiple_of(8).max(8))?;
         let mut views = self.metadata.views()?.into_iter();
         for (launch, tokens) in layout.launches.iter().zip(&self.tokens) {
-            viewed(&mut views)?;
+            Metadata::next_view(&mut views)?;
             let mut own = views.by_ref().take(launch.arrays.len() - 1);
             let chosen = submit(&mut *device, tokens, &mut own)?;
             let part = |buffer: &HbmBuffer, at: usize| buffer.alias(at * word..(at + 1) * word);

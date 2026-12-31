@@ -88,7 +88,10 @@ impl Encoder {
         device: &mut Device,
         tokens: &[i32],
     ) -> Result<HbmBuffer, Error> {
-        let prompt = upload_prompt(device, tokens).await?;
+        let packed = HostPrompt::new(tokens, DEFAULT_MAX_TEXT)?;
+        let image = HostBuffer::from_vec(packed.image().repeat(Chips::SIZE));
+        let storage = image.to_hbm(&mut device.pdma).await?;
+        let (_, prompt) = packed.bind(&storage)?;
         let embedding = borrow::<text::Embedding>(&self.embedding);
         let work = launch(forward, (&mut *device, &embedding, &prompt)).submit();
         let mut next = match self.resident.is_empty() {
@@ -177,13 +180,4 @@ impl Encoder {
     fn upload_streamed(&self, device: &mut Device, at: usize) -> Result<text::Layer<Dram>, Error> {
         upload::<text::Layer>(&self.streamed[at - self.resident.len()], device)
     }
-}
-
-/// Uploads a prompt's checked IDs and panel count to every chip.
-async fn upload_prompt(device: &mut Device, tokens: &[i32]) -> Result<Tokens, Error> {
-    let prompt = HostPrompt::new(tokens, DEFAULT_MAX_TEXT)?;
-    let image = HostBuffer::from_vec(prompt.image().repeat(Chips::SIZE));
-    let storage = image.to_hbm(&mut device.pdma).await?;
-    let (_, tokens) = prompt.bind(&storage)?;
-    Ok(tokens)
 }

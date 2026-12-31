@@ -3,7 +3,7 @@
 //! - A [`Candidate`] implements one architecture at one size: `check` refuses a checkpoint it does
 //!   not serve as the options ask, from its config and tensor names alone, and `calls` moves
 //!   its weights and runs it. Each kind of root has a table of its own.
-//! - [`select`] picks the one candidate of a table that serves a checkpoint. An architecture the
+//! - [`Candidate::select`] picks the one candidate of a table that serves a checkpoint. An architecture the
 //!   table does not list is `Unsupported`.
 
 mod decoder;
@@ -15,9 +15,8 @@ pub(crate) use diffusion::DIFFUSIONS;
 pub(crate) use encoder::{AUDIO_ENCODERS, VISION_ENCODERS};
 
 use crate::Error;
-use crate::checkpoint::{View, pipeline};
+use crate::checkpoint::View;
 use crate::models::Options;
-use serde_json::Value;
 
 /// One implementation of an architecture, opened by `Options` and run by its `Calls`.
 #[derive(Debug)]
@@ -33,103 +32,79 @@ pub(crate) struct Candidate<Options, Calls> {
     pub(crate) calls: Calls,
 }
 
-/// The one of `candidates` that serves `source` as `asked`. Its architecture is the one the options
-/// name, else the first of those the checkpoint names that the table lists.
-pub(crate) fn select<Asked: AsRef<Options>, Calls>(
-    candidates: &'static [Candidate<Asked, Calls>],
-    source: View<'_>,
-    asked: &Asked,
-) -> Result<&'static Candidate<Asked, Calls>, Error> {
-    let options: &Options = asked.as_ref();
-    if options.chips == Some(0) {
-        return Err(Error::InvalidInput(
-            "chips: a model loads onto at least one chip".into(),
-        ));
-    }
-    let names = match &options.architecture {
-        Some(name) => vec![name.as_str()],
-        None => architectures(source)?,
-    };
-    let mut listed =
-        (names.iter()).filter(|&&name| candidates.iter().any(|other| other.architecture == name));
-    let Some(&name) = listed.next() else {
-        return Err(Error::Unsupported {
-            name: names.join(", "),
-            reason: "no model of this kind is implemented".into(),
-        });
-    };
-    let (mut served, mut refused) = (Vec::new(), Vec::new());
-    for candidate in candidates.iter().filter(|other| other.architecture == name) {
-        match (candidate.check)(source, asked) {
-            Ok(()) => served.push(candidate),
-            Err(refusal) => refused.push(refusal),
+impl<Asked: AsRef<Options>, Calls> Candidate<Asked, Calls> {
+    /// The one of `candidates` that serves `source` as `asked`. Its architecture is the one the options
+    /// name, else the first of those the checkpoint names that the table lists.
+    pub(crate) fn select(
+        candidates: &'static [Self],
+        source: View<'_>,
+        asked: &Asked,
+    ) -> Result<&'static Self, Error> {
+        let options: &Options = asked.as_ref();
+        if options.chips == Some(0) {
+            return Err(Error::InvalidInput(
+                "chips: a model loads onto at least one chip".into(),
+            ));
         }
-    }
-    let invalid = |reason: String| Error::InvalidData {
-        name: name.into(),
-        reason,
-    };
-    let candidate = match served.as_slice() {
-        &[chosen] => chosen,
-        [] if refused.len() == 1 => return Err(refused.remove(0)),
-        [] => {
-            let refused: Vec<_> = refused.iter().map(ToString::to_string).collect();
-            return Err(invalid(format!(
-                "no implementation serves the checkpoint: {}",
-                refused.join("; ")
-            )));
-        }
-        several => {
-            let sizes: Vec<_> = several.iter().map(|chosen| chosen.size).collect();
-            return Err(invalid(format!(
-                "implementations of sizes {} all serve the checkpoint",
-                sizes.join("; ")
-            )));
-        }
-    };
-    match options.chips {
-        Some(chips) if chips != candidate.chips => Err(Error::Unsupported {
-            name: "chips".into(),
-            reason: format!(
-                "the {name} {} implementation runs on {} chips, not {chips}",
-                candidate.size, candidate.chips
-            ),
-        }),
-        _ => Ok(candidate),
-    }
-}
-
-/// The architectures `source` names: those of its config's `architectures` and `_class_name`, then
-/// the pipeline of its `model_index.json`.
-fn architectures(source: View<'_>) -> Result<Vec<&str>, Error> {
-    let config = source.config();
-    let index = source.document(pipeline::INDEX);
-    let names: Vec<&str> = config["architectures"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain([&config["_class_name"]])
-        .chain(index.map(|index| &index["_class_name"]))
-        .filter_map(Value::as_str)
-        .collect();
-    if names.is_empty() {
-        let name = match index {
-            Some(_) => "model_index.json:_class_name",
-            None => "config.json:architectures",
+        let names = match &options.architecture {
+            Some(name) => vec![name.as_str()],
+            None => source.architectures()?,
         };
-        return Err(Error::InvalidData {
+        let mut listed = (names.iter())
+            .filter(|&&name| candidates.iter().any(|other| other.architecture == name));
+        let Some(&name) = listed.next() else {
+            return Err(Error::Unsupported {
+                name: names.join(", "),
+                reason: "no model of this kind is implemented".into(),
+            });
+        };
+        let (mut served, mut refused) = (Vec::new(), Vec::new());
+        for candidate in candidates.iter().filter(|other| other.architecture == name) {
+            match (candidate.check)(source, asked) {
+                Ok(()) => served.push(candidate),
+                Err(refusal) => refused.push(refusal),
+            }
+        }
+        let invalid = |reason: String| Error::InvalidData {
             name: name.into(),
-            reason: "the config names no architecture".into(),
-        });
+            reason,
+        };
+        let candidate = match served.as_slice() {
+            &[chosen] => chosen,
+            [] if refused.len() == 1 => return Err(refused.remove(0)),
+            [] => {
+                let refused: Vec<_> = refused.iter().map(ToString::to_string).collect();
+                return Err(invalid(format!(
+                    "no implementation serves the checkpoint: {}",
+                    refused.join("; ")
+                )));
+            }
+            several => {
+                let sizes: Vec<_> = several.iter().map(|chosen| chosen.size).collect();
+                return Err(invalid(format!(
+                    "implementations of sizes {} all serve the checkpoint",
+                    sizes.join("; ")
+                )));
+            }
+        };
+        match options.chips {
+            Some(chips) if chips != candidate.chips => Err(Error::Unsupported {
+                name: "chips".into(),
+                reason: format!(
+                    "the {name} {} implementation runs on {} chips, not {chips}",
+                    candidate.size, candidate.chips
+                ),
+            }),
+            _ => Ok(candidate),
+        }
     }
-    Ok(names)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::checkpoint::Checkpoint;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// Serves the checkpoints whose config's `size` is `size` or `every`.
     fn sized(source: View<'_>, size: &str) -> Result<(), Error> {
@@ -174,7 +149,8 @@ mod tests {
             configs: [("config.json".into(), config)].into(),
             ..Default::default()
         };
-        select(&SIZES, checkpoint.view(), options).map(|chosen| (chosen.architecture, chosen.size))
+        Candidate::select(&SIZES, checkpoint.view(), options)
+            .map(|chosen| (chosen.architecture, chosen.size))
     }
 
     /// The one candidate that matches the config is chosen; a config none serves is refused with

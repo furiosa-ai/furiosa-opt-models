@@ -25,7 +25,6 @@ use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::models::{Model, Parameters};
 use crate::registry::{self, Candidate};
-use crate::tensor::Rows;
 use crate::{Dtype, Memory, Quantization, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
 
@@ -35,7 +34,7 @@ pub type Vision<X = device::Dram> = Model<Visual, X>;
 impl Vision<host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let listed = registry::select(registry::VISION_ENCODERS, checkpoint.view(), &options)?;
+        let listed = Candidate::select(registry::VISION_ENCODERS, checkpoint.view(), &options)?;
         let calls = &listed.calls;
         let kind = Visual {
             spec: Spec::new(listed, calls.input, calls.output),
@@ -81,7 +80,7 @@ pub type Audio<X = device::Dram> = Model<Auditory, X>;
 impl Audio<host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let listed = registry::select(registry::AUDIO_ENCODERS, checkpoint.view(), &options)?;
+        let listed = Candidate::select(registry::AUDIO_ENCODERS, checkpoint.view(), &options)?;
         let calls = &listed.calls;
         let kind = Auditory {
             spec: Spec::new(listed, calls.input, calls.output),
@@ -203,22 +202,12 @@ fn count(tensor: &Tensor) -> Result<usize, Error> {
     }
 }
 
-/// The rows of `tensor`, refused unless each is of the width `Row` maps.
-fn rows<Row: M>(tensor: &Tensor) -> Result<Rows<bf16, Row>, Error> {
-    match tensor.shape() {
-        &[count, width] if width == Row::SIZE => Rows::new(tensor.buffer(), 0..count),
-        shape => Err(Error::InvalidInput(format!(
-            "media of shape {shape:?} are not rows of {} values",
-            Row::SIZE
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Audio, Clip, Image, Options, Spec, Vision, rows};
+    use super::{Audio, Clip, Image, Options, Spec, Vision};
     use crate::Error;
     use crate::checkpoint::Checkpoint;
+    use crate::tensor::Rows;
     use crate::{Dtype, Tensor, device, host};
     use furiosa_opt_std::prelude::*;
     use serde_json::json;
@@ -283,10 +272,10 @@ mod tests {
         let media = hold(&[2, 4], Dtype::Bf16)?;
         Image::new(media.clone(), vec![[0, 0], [1, 0]])?;
         Clip::new(media.clone())?;
-        assert_eq!(rows::<m![4]>(&media)?.len(), 2);
+        assert_eq!(Rows::<bf16, m![4]>::of(&media)?.len(), 2);
 
         let refused = |error: Option<Error>| matches!(error, Some(Error::InvalidInput(_)));
-        assert!(refused(rows::<m![8]>(&media).err()));
+        assert!(refused(Rows::<bf16, m![8]>::of(&media).err()));
         for positions in [vec![[0, 0]], vec![[0, 0], [-1, 0]]] {
             assert!(refused(Image::new(media.clone(), positions).err()));
         }

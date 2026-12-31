@@ -122,16 +122,27 @@ impl<Layout> Metadata<Layout> {
                 "the placed metadata has no room for the packed one",
             ));
         }
-        let mut filled = (self.operands.slice(0..source.operands.shape()[0])).map_err(refused)?;
+        let mut filled =
+            (self.operands.slice(0..source.operands.shape()[0])).map_err(Self::refused)?;
         self.shared = Arc::clone(&source.shared);
         let copy = source.operands.to_device(device).output(&mut filled);
         Ok(Box::pin(copy.submit()))
     }
-}
 
-/// The next of `views`, which hold one for each array of a call's metadata.
-pub(crate) fn viewed(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<HbmBuffer, Error> {
-    (views.next()).ok_or_else(|| Error::InvalidInput("metadata of another model".into()))
+    /// The next of `views`, which hold one for each array of a call's metadata.
+    pub(crate) fn next_view(
+        views: &mut impl Iterator<Item = HbmBuffer>,
+    ) -> Result<HbmBuffer, Error> {
+        (views.next()).ok_or_else(|| Error::InvalidInput("metadata of another model".into()))
+    }
+
+    /// The runtime's error that `error` carries, as a prepared copy reports it.
+    fn refused(error: Error) -> prelude::Error {
+        match error {
+            Error::Device(source) => source,
+            _ => prelude::Error::Invalid("the metadata does not fit device memory"),
+        }
+    }
 }
 
 /// A copy of packed metadata to every chip of a device, as a [`Prepared`] holds it: into new
@@ -152,7 +163,7 @@ impl<Layout: Send + Sync + 'static> Work for ToDevice<'_, Layout> {
             device,
             output: Returned,
         } = self;
-        let placed = (Metadata::empty(device, source).map_err(refused))
+        let placed = (Metadata::empty(device, source).map_err(Metadata::<Layout>::refused))
             .and_then(|mut placed| Ok((placed.fill(device, source)?, placed)));
         Submitted::new(Box::pin(async move {
             let (copy, placed) = placed?;
@@ -184,14 +195,6 @@ impl<'a, 'h, Layout: Send + Sync + 'static> IntoOutput<&'h mut Metadata<Layout>>
             device: self.device,
             output,
         }
-    }
-}
-
-/// The runtime's error that `error` carries, as a prepared copy reports it.
-fn refused(error: Error) -> prelude::Error {
-    match error {
-        Error::Device(source) => source,
-        _ => prelude::Error::Invalid("the metadata does not fit device memory"),
     }
 }
 

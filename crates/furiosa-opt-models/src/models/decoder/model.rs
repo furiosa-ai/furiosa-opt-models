@@ -1,7 +1,7 @@
 //! The decoder root: a model of one [`Kind`] in one memory.
 
 use super::launches::{Call, Calls};
-use super::metadata::{self, Metadata, Packed};
+use super::metadata::{Metadata, Packed};
 use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
 use crate::checkpoint::config::common::{classifier::Tokens, language, quantization};
@@ -49,7 +49,7 @@ impl<const K: Kind> Model<K, host::Storage> {
     /// weights and opening no device; refuses a checkpoint of another root.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let source = checkpoint.view().quantized(options.quantization)?;
-        let listed = registry::select(registry::DECODERS, source, &options)?;
+        let listed = Candidate::select(registry::DECODERS, source, &options)?;
         let calls = &listed.calls;
         if calls.kind != K {
             let served = match K {
@@ -82,7 +82,7 @@ impl<const K: Kind> Model<K, host::Storage> {
             adapters,
             num_labels: match K {
                 Kind::Hidden | Kind::Tokens => None,
-                Kind::Scores => Some(labels(source, listed.scope)?),
+                Kind::Scores => Some(Decoding::<K>::labels(source, listed.scope)?),
             },
         };
         if let Some(refusal) = options.refusal(&spec) {
@@ -136,7 +136,7 @@ impl<const K: Kind> Model<K, device::Dram> {
         let Decoding { spec, listed, .. } = &self.kind;
         let layout = metadata.layout();
         let held: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
-        metadata::fit(&spec.cache, &held)?;
+        Cache::check_all(&spec.cache, &held)?;
         if !held
             .iter()
             .map(|cache| cache.count())
@@ -173,84 +173,80 @@ impl<const K: Kind> Decoding<K> {
     /// A classifier's once `updates` replaced weights: this one unless they hold another score head.
     fn updated(&self, updates: HostTensors<'_>) -> Result<Self, Error> {
         let mut updated = self.clone();
-        let found = updates.read(|source| score_labels(source, self.listed.scope))?;
+        let found = updates.read(|source| Self::score_labels(source, self.listed.scope))?;
         if let Some((name, count)) = found {
-            updated.spec.num_labels = Some(checked_labels(&name, count)?);
+            updated.spec.num_labels = Some(Self::checked_labels(&name, count)?);
         }
         Ok(updated)
     }
-}
 
-/// `count` labels, refused under `name` unless a head compiles a column for each.
-fn checked_labels(name: &str, count: usize) -> Result<usize, Error> {
-    if !(1..=COLUMNS).contains(&count) {
-        return Err(Error::Unsupported {
-            name: name.into(),
-            reason: format!("{count} labels, a head compiles 1 to {COLUMNS}"),
-        });
-    }
-    Ok(count)
-}
-
-/// The labels of the score head under `scope` as its tokens or its weights select them, with what
-/// says so; none when only the config may declare them.
-fn explicit_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>, Error> {
-    if let Some(tokens) = Tokens::read(source.config())? {
-        return Ok(Some((Tokens::KEY.into(), tokens.labels())));
-    }
-    score_labels(source, scope)
-}
-
-/// The labels the score head under `scope` holds a row for, if `source` holds one.
-fn score_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>, Error> {
-    let weight_name = match scope {
-        "" => "score.weight".to_owned(),
-        prefix => format!("{prefix}.score.weight"),
-    };
-    if let Some((_, shape)) = source.header(&weight_name) {
-        let &[rows, _] = shape else {
-            return Err(Error::InvalidData {
-                name: weight_name,
-                reason: format!("shape {shape:?}, expected 2D score weight"),
-            });
+    /// The label count of a score head: the rows its tokens or weights select, else the one `source`'s
+    /// config declares.
+    fn labels(source: View<'_>, scope: &str) -> Result<usize, Error> {
+        let config = source.config();
+        let explicit = match Tokens::read(config)? {
+            Some(tokens) => Some((Tokens::KEY.into(), tokens.labels())),
+            None => Self::score_labels(source, scope)?,
         };
-        return Ok(Some((weight_name, rows)));
-    }
-    Ok(None)
-}
-
-/// The label count of a score head: the rows its tokens or weights select, else the one `source`'s
-/// config declares.
-fn labels(source: View<'_>, scope: &str) -> Result<usize, Error> {
-    let config = source.config();
-    let (name, count) = match explicit_labels(source, scope)? {
-        Some(found) => found,
-        None => match config.get("num_labels") {
-            Some(value) if !value.is_null() => {
-                let count = value
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| Error::InvalidData {
-                        name: "config.json:num_labels".into(),
-                        reason: format!("{value} is no label count"),
-                    })?;
-                ("config.json:num_labels".into(), count)
-            }
-            _ => match config.get("id2label") {
+        let (name, count) = match explicit {
+            Some(found) => found,
+            None => match config.get("num_labels") {
                 Some(value) if !value.is_null() => {
-                    let count = value.as_object().map(serde_json::Map::len).ok_or_else(|| {
-                        Error::InvalidData {
-                            name: "config.json:id2label".into(),
-                            reason: format!("{value} is no label map"),
-                        }
-                    })?;
-                    ("config.json:id2label".into(), count)
+                    let count = value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| Error::InvalidData {
+                            name: "config.json:num_labels".into(),
+                            reason: format!("{value} is no label count"),
+                        })?;
+                    ("config.json:num_labels".into(), count)
                 }
-                _ => ("config.json:num_labels".into(), 2),
+                _ => match config.get("id2label") {
+                    Some(value) if !value.is_null() => {
+                        let count =
+                            value.as_object().map(serde_json::Map::len).ok_or_else(|| {
+                                Error::InvalidData {
+                                    name: "config.json:id2label".into(),
+                                    reason: format!("{value} is no label map"),
+                                }
+                            })?;
+                        ("config.json:id2label".into(), count)
+                    }
+                    _ => ("config.json:num_labels".into(), 2),
+                },
             },
-        },
-    };
-    checked_labels(&name, count)
+        };
+        Self::checked_labels(&name, count)
+    }
+
+    /// The labels the score head under `scope` holds a row for, if `source` holds one.
+    fn score_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>, Error> {
+        let weight_name = match scope {
+            "" => "score.weight".to_owned(),
+            prefix => format!("{prefix}.score.weight"),
+        };
+        if let Some((_, shape)) = source.header(&weight_name) {
+            let &[rows, _] = shape else {
+                return Err(Error::InvalidData {
+                    name: weight_name,
+                    reason: format!("shape {shape:?}, expected 2D score weight"),
+                });
+            };
+            return Ok(Some((weight_name, rows)));
+        }
+        Ok(None)
+    }
+
+    /// `count` labels, refused under `name` unless a head compiles a column for each.
+    fn checked_labels(name: &str, count: usize) -> Result<usize, Error> {
+        if !(1..=COLUMNS).contains(&count) {
+            return Err(Error::Unsupported {
+                name: name.into(),
+                reason: format!("{count} labels, a head compiles 1 to {COLUMNS}"),
+            });
+        }
+        Ok(count)
+    }
 }
 
 #[cfg(test)]

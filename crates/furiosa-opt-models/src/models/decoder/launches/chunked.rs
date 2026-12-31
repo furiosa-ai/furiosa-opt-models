@@ -5,7 +5,7 @@ use super::{Call, Calls};
 use crate::Error;
 use crate::models::decoder::metadata::{Metadata, Packed, Plan, Request};
 use crate::models::decoder::{Kind, Limits, cache};
-use crate::models::{WeightOps, submit, typed, viewed};
+use crate::models::{WeightOps, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias};
 use furiosa_opt_kernels::models::decoder::mistral::Head;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
@@ -198,7 +198,7 @@ fn forward(weights: &dyn Any, device: &mut Device, mut call: Call<'_>) -> Result
     let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
     call.run(device, |device, tokens, mut views| {
         // A launch's operands, in the order `Work::stage` lists them.
-        let mut next = || viewed(&mut views).map_err(io::Error::other);
+        let mut next = || Metadata::next_view(&mut views).map_err(io::Error::other);
         let input = Input {
             tokens: alias(tokens, ..)?,
             live: alias(&next()?, ..)?,

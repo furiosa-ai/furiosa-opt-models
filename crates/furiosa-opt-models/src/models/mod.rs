@@ -22,7 +22,6 @@ mod model;
 mod parameters;
 
 pub use metadata::Metadata;
-pub(crate) use metadata::viewed;
 pub use model::Model;
 pub use parameters::HostTensors;
 #[cfg(test)]

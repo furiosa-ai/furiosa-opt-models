@@ -377,7 +377,6 @@ impl Candidate<Options, Calls> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::select;
     use super::*;
     use crate::checkpoint::Checkpoint;
     use crate::models::decoder::Kind;
@@ -439,7 +438,7 @@ mod tests {
         let options = Options::new().architecture("Qwen3Model");
         let scope = |names: &[&str]| {
             let source = holding(published(), names);
-            select(DECODERS, source.view(), &options).map(|listed| listed.scope)
+            Candidate::select(DECODERS, source.view(), &options).map(|listed| listed.scope)
         };
         let check = |config, names: &[&str]| {
             config::qwen3::base::<QWEN3_0_6B>(holding(config, names).view(), "")
@@ -512,7 +511,7 @@ mod tests {
             ..Default::default()
         };
         for options in [Options::new(), Options::new().batch_invariant()] {
-            let listed = select(DECODERS, source.view(), &options).unwrap();
+            let listed = Candidate::select(DECODERS, source.view(), &options).unwrap();
             assert!(std::ptr::eq(listed, &DECODERS[0]));
         }
     }
@@ -605,7 +604,7 @@ mod tests {
                 };
                 let options = Options::new().architecture(architecture);
                 let source = source.view().quantized(asked)?;
-                super::super::select(DECODERS, source, &options).map(|listed| listed.size)
+                Candidate::select(DECODERS, source, &options).map(|listed| listed.size)
             };
             let with = |declared: &Value| {
                 let mut config = config.clone();

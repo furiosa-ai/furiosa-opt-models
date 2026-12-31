@@ -19,7 +19,6 @@ mod rows;
 mod transfer;
 
 pub use dtype::Dtype;
-pub(crate) use dtype::dtype;
 pub use placement::VisibleChips;
 pub(crate) use rows::Rows;
 pub(crate) use transfer::{Running, block_on, copy_buffers};
@@ -50,7 +49,7 @@ pub(crate) struct TensorView<'a> {
 impl<'a> TensorView<'a> {
     /// Views little-endian `data`, refused unless it is exactly `shape` elements of `dtype`.
     pub(crate) fn new(dtype: Dtype, shape: Vec<usize>, data: &'a [u8]) -> Result<Self, Error> {
-        check_size(dtype, &shape, data.len())?;
+        dtype.check_bytes(&shape, data.len())?;
         Ok(Self { dtype, shape, data })
     }
 
@@ -158,41 +157,49 @@ impl DeviceBuffer {
         };
         Self {
             buffer,
-            mapping: Arc::new((chip, axes(shape, 0))),
+            mapping: Arc::new((chip, Self::axes(shape, 0))),
         }
     }
-}
 
-/// The axes of `shape`, the first of which is axis `from` of a tensor's shape, in row-major order.
-fn axes(shape: &[usize], from: usize) -> Mapping {
-    Mapping::pairs((from..).zip(shape).map(|(at, &size)| axis(at, size)))
-}
-
-/// Axis `at` of a tensor's shape, of `size` cells.
-fn axis(at: usize, size: usize) -> Mapping {
-    let symbol = Ident::try_from(format!("d{at}").as_str()).expect("a letter and digits");
-    Mapping::Symbol { symbol, size }
-}
-
-/// Distinct chip shards `chip` addresses: `1` when broadcast across chips, or the shard count.
-fn chip_shards(chip: &Mapping) -> usize {
-    match chip {
-        Mapping::Broadcast { .. } => 1,
-        Mapping::Symbol { .. } | Mapping::Stride { .. } => chip.size(),
-        Mapping::Pair { left, right } => chip_shards(left) * chip_shards(right),
-        _ => 1,
+    /// `size` uninitialized bytes on each chip of `device`.
+    fn alloc(device: &Device, size: usize) -> Result<HbmBuffer, prelude::Error> {
+        // The runtime allocates whole words, also for a tensor without elements.
+        HbmBuffer::alloc(device, size.max(size_of::<u64>())).and_then(|buffer| buffer.alias(..size))
     }
-}
 
-/// `element` with `rows` cells of its leading axis.
-fn lead(element: &Mapping, rows: usize) -> Mapping {
-    match element {
-        Mapping::Pair { left, right } => lead(left, rows).pair((**right).clone()),
-        Mapping::Symbol { symbol, .. } => Mapping::Symbol {
-            symbol: *symbol,
-            size: rows,
-        },
-        _ => unreachable!("the leading axis of a tensor is a symbol"),
+    /// Distinct shards of the elements that the chips hold: one when every chip holds the same.
+    fn shards(&self) -> usize {
+        fn of(chip: &Mapping) -> usize {
+            match chip {
+                Mapping::Symbol { .. } | Mapping::Stride { .. } => chip.size(),
+                Mapping::Pair { left, right } => of(left) * of(right),
+                _ => 1,
+            }
+        }
+        of(&self.mapping.0)
+    }
+
+    /// The axes of `shape`, the first of which is axis `from` of a tensor's shape, in row-major order.
+    fn axes(shape: &[usize], from: usize) -> Mapping {
+        Mapping::pairs((from..).zip(shape).map(|(at, &size)| Self::axis(at, size)))
+    }
+
+    /// Axis `at` of a tensor's shape, of `size` cells.
+    fn axis(at: usize, size: usize) -> Mapping {
+        let symbol = Ident::try_from(format!("d{at}").as_str()).expect("a letter and digits");
+        Mapping::Symbol { symbol, size }
+    }
+
+    /// `element` with `rows` cells of its leading axis.
+    fn lead(element: &Mapping, rows: usize) -> Mapping {
+        match element {
+            Mapping::Pair { left, right } => Self::lead(left, rows).pair((**right).clone()),
+            Mapping::Symbol { symbol, .. } => Mapping::Symbol {
+                symbol: *symbol,
+                size: rows,
+            },
+            _ => unreachable!("the leading axis of a tensor is a symbol"),
+        }
     }
 }
 
@@ -252,7 +259,7 @@ impl<X: Memory> Tensor<X> {
         shape: Vec<usize>,
         dtype: Dtype,
     ) -> Result<Self, Error> {
-        check_size(dtype, &shape, size)?;
+        dtype.check_bytes(&shape, size)?;
         Ok(Self {
             buffer,
             shape,
@@ -273,7 +280,7 @@ impl<X: Memory> Tensor<X> {
 impl Tensor<host::Storage> {
     /// Constructs a stored tensor from raw little-endian `bytes`, refusing a length mismatch.
     pub fn from_bytes(bytes: Vec<u8>, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        check_size(dtype, &shape, bytes.len())?;
+        dtype.check_bytes(&shape, bytes.len())?;
         let range = 0..bytes.len();
         Ok(Self::from_mapped(dtype, shape, Arc::new(bytes), range))
     }
@@ -384,7 +391,7 @@ impl Tensor<host::Dram> {
 impl Tensor<device::Dram> {
     /// An uninitialized tensor of `shape` on each chip of `device`.
     pub fn empty(device: &Device, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        let buffer = allocate(device, dtype.nbytes(&shape)?)?;
+        let buffer = DeviceBuffer::alloc(device, dtype.nbytes(&shape)?)?;
         Self::new(device, buffer, shape, dtype)
     }
 
@@ -398,16 +405,19 @@ impl Tensor<device::Dram> {
     ) -> Result<Self, Error> {
         let chips = usize::from(device.topology().chips);
         let (split, inner) = shape.split_at(outer);
-        let split = axes(split, 0);
+        let split = DeviceBuffer::axes(split, 0);
         if split.size() == 0 || !split.size().is_multiple_of(chips) {
             return Err(Error::InvalidInput(format!(
                 "the first {outer} axes of {shape:?} do not split over {chips} chips"
             )));
         }
         let held = split.size() / chips;
-        let element = split.clone().modulo(held).pair(axes(inner, outer));
+        let element = split
+            .clone()
+            .modulo(held)
+            .pair(DeviceBuffer::axes(inner, outer));
         let buffer = DeviceBuffer {
-            buffer: allocate(device, dtype.nbytes(&shape)? / chips)?,
+            buffer: DeviceBuffer::alloc(device, dtype.nbytes(&shape)? / chips)?,
             mapping: Arc::new((split.stride(held), element)),
         };
         Self::mapped(buffer, shape, dtype)
@@ -432,7 +442,7 @@ impl Tensor<device::Dram> {
 
     /// The rows `rows` of the leading axis, sharing this tensor's storage.
     pub fn slice(&self, rows: Range<usize>) -> Result<Self, Error> {
-        if chip_shards(&self.buffer.mapping.0) > 1 {
+        if self.buffer.shards() > 1 {
             return Err(Error::InvalidInput(
                 "cannot slice rows of a chip-sharded tensor".into(),
             ));
@@ -450,7 +460,7 @@ impl Tensor<device::Dram> {
         let (chip, element) = self.mapping();
         let buffer = DeviceBuffer {
             buffer: buffer?,
-            mapping: Arc::new((chip.clone(), lead(element, rows.len()))),
+            mapping: Arc::new((chip.clone(), DeviceBuffer::lead(element, rows.len()))),
         };
         let shape = [&[rows.len()], inner].concat();
         Self::mapped(buffer, shape, self.dtype)
@@ -458,7 +468,7 @@ impl Tensor<device::Dram> {
 
     /// Whether every chip holds the same elements (not sharded across chips).
     pub(crate) fn is_replicated(&self) -> bool {
-        chip_shards(&self.buffer.mapping.0) == 1
+        self.buffer.shards() == 1
     }
 
     /// Wraps a typed `HbmTensor`, preserving its exact chip and element mappings.
@@ -470,7 +480,7 @@ impl Tensor<device::Dram> {
             buffer: tensor.into_buffer(),
             mapping: Arc::new((C::to_value(), E::to_value())),
         };
-        Self::mapped(buffer, shape, dtype::<D>()?)
+        Self::mapped(buffer, shape, Dtype::of::<D>()?)
     }
 
     /// The tensor `buffer` holds in row-major order on each chip of `device`, refused unless a
@@ -491,7 +501,7 @@ impl Tensor<device::Dram> {
         let size = buffer
             .buffer
             .size()
-            .checked_mul(chip_shards(&buffer.mapping.0))
+            .checked_mul(buffer.shards())
             .ok_or_else(|| Error::InvalidInput("tensor size overflows".into()))?;
         Self::checked(buffer, size, shape, dtype)
     }
@@ -507,6 +517,16 @@ impl Tensor<device::Dram> {
     pub fn to_host<'a>(&'a self, device: &'a mut Device) -> Prepared<ToHost<'a>> {
         ToHost::new(self, device)
     }
+
+    /// Refuses the tensor unless it has the `shape` and `dtype` of the values a copy moves.
+    fn check_alike(&self, shape: &[usize], dtype: Dtype) -> Result<(), prelude::Error> {
+        if self.shape != shape || self.dtype != dtype {
+            return Err(prelude::Error::Invalid(
+                "the host and device tensors differ in shape or dtype",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The tensor's memory, without a copy unless another owner shares it.
@@ -514,22 +534,6 @@ impl From<Tensor<host::Dram>> for HostBuffer {
     fn from(tensor: Tensor<host::Dram>) -> Self {
         Arc::unwrap_or_clone(tensor.buffer)
     }
-}
-
-/// `size` uninitialized bytes on each chip of `device`.
-fn allocate(device: &Device, size: usize) -> Result<HbmBuffer, prelude::Error> {
-    // The runtime allocates whole words, also for a tensor without elements.
-    HbmBuffer::alloc(device, size.max(size_of::<u64>())).and_then(|buffer| buffer.alias(..size))
-}
-
-/// Refuses `size` bytes that do not hold exactly `shape` elements of `dtype`.
-fn check_size(dtype: Dtype, shape: &[usize], size: usize) -> Result<(), Error> {
-    if dtype.nbytes(shape).ok() != Some(size) {
-        return Err(Error::InvalidInput(format!(
-            "{size} bytes do not hold {dtype} elements of shape {shape:?}"
-        )));
-    }
-    Ok(())
 }
 
 /// Another owner of `buffer`'s whole storage.

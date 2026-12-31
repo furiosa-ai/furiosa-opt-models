@@ -59,22 +59,41 @@ pub(super) async fn refine(
     condition: &Tensor,
 ) -> Result<Text, Error> {
     condition.ready().await?;
-    let inputs = TextInputs::upload(device, packing.text_tokens(), condition).await?;
+    // The encoded rows, borrowed in place, and a zero row for padding.
+    let tokens = packing.text_tokens();
+    const BYTES: usize = Encoded::SIZE * size_of::<bf16>();
+    let mut rows = (0..tokens)
+        .map(|row| alias(condition.buffer(), row * BYTES..(row + 1) * BYTES))
+        .collect::<io::Result<RowStorage<Encoded, bf16, Chips>>>()?;
+    let zero = HostTensor::<bf16, m![Encoded]>::zero();
+    let zero: EncodedRow = zero.to_hbm(&mut device.pdma).await?;
+    rows.extend([zero]);
+    const { assert!(DEFAULT_MAX_TEXT * BYTES <= i32::MAX as usize) }
+    let offsets = (0..DEFAULT_MAX_TEXT).map(|row| (row.min(tokens) * BYTES) as i32);
+    let offsets = HostTensor::<i32, m![{ PromptRows }]>::from_vec(offsets);
+    let offsets = offsets.to_hbm(&mut device.pdma).await?;
+    let keys = RefinerKeys::SIZE * transformer::Span::SIZE;
+    let visible = (0..keys).map(|row| bf16::from_f32(if row < tokens { 1. } else { 0. }));
+    let visible =
+        HostTensor::<bf16, m![{ Symbol<RefinerKeys> }, { Symbol<transformer::Span> }]>::from_vec(
+            visible,
+        );
+    let visible = visible.to_hbm(&mut device.pdma).await?;
+    // The refiner repeats its initialized text envelope across three spans. A short prompt
+    // changes visibility inside that envelope while the key work extent stays full.
+    let bound = KeyCount::upload(device, keys).await?;
     let mut hidden = Hidden::alloc(device)?;
     let model = borrow::<Projection>(&weights.embeddings.condition_proj);
     let mut works = vec![
-        launch(
-            forward,
-            (&mut *device, &model, (&inputs.rows, &inputs.offsets)),
-        )
-        .output(&mut hidden)
-        .submit()
-        .accepted()?,
+        launch(forward, (&mut *device, &model, (&rows, &offsets)))
+            .output(&mut hidden)
+            .submit()
+            .accepted()?,
     ];
     for layer in &weights.token_refiner.blocks {
         let model = borrow::<Layer>(layer);
         let mut output = Hidden::alloc(device)?;
-        let args = (hidden, &inputs.visible, &inputs.bound);
+        let args = (hidden, &visible, &bound);
         works.push(
             launch(forward, (&mut *device, &model, args))
                 .output(&mut output)
@@ -116,45 +135,4 @@ pub(super) async fn refine(
     }
     let parts = HostTensor::<bf16, m![{ Chips }, TextRows, Width]>::from_vec(parts);
     Ok(parts.to_hbm(&mut device.pdma).await?)
-}
-
-/// Encoder rows of one prompt and the metadata its refinement reads.
-struct TextInputs {
-    rows: RowStorage<Encoded, bf16, Chips>,
-    offsets: Offsets,
-    visible: Visible,
-    bound: KeyCount,
-}
-
-impl TextInputs {
-    /// Borrows the `tokens` rows of `condition` in place, followed by a zero row for padding.
-    async fn upload(device: &mut Device, tokens: usize, condition: &Tensor) -> Result<Self, Error> {
-        const BYTES: usize = Encoded::SIZE * size_of::<bf16>();
-        let mut rows = (0..tokens)
-            .map(|row| alias(condition.buffer(), row * BYTES..(row + 1) * BYTES))
-            .collect::<io::Result<RowStorage<Encoded, bf16, Chips>>>()?;
-        let zero = HostTensor::<bf16, m![Encoded]>::zero();
-        let zero: EncodedRow = zero.to_hbm(&mut device.pdma).await?;
-        rows.extend([zero]);
-        const { assert!(DEFAULT_MAX_TEXT * BYTES <= i32::MAX as usize) }
-        let offsets = (0..DEFAULT_MAX_TEXT).map(|row| (row.min(tokens) * BYTES) as i32);
-        let offsets = HostTensor::<i32, m![{ PromptRows }]>::from_vec(offsets);
-        let offsets = offsets.to_hbm(&mut device.pdma).await?;
-        let keys = RefinerKeys::SIZE * transformer::Span::SIZE;
-        let visible = (0..keys).map(|row| bf16::from_f32(if row < tokens { 1. } else { 0. }));
-        let visible =
-            HostTensor::<bf16, m![{ Symbol<RefinerKeys> }, { Symbol<transformer::Span> }]>::from_vec(
-                visible,
-            );
-        let visible = visible.to_hbm(&mut device.pdma).await?;
-        // The refiner repeats its initialized text envelope across three spans. A short prompt
-        // changes visibility inside that envelope while the key work extent stays full.
-        let bound = KeyCount::upload(device, keys).await?;
-        Ok(Self {
-            rows,
-            offsets,
-            visible,
-            bound,
-        })
-    }
 }

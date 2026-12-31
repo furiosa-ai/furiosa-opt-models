@@ -21,14 +21,6 @@ use furiosa_opt_std::prelude::*;
 use std::sync::{Mutex, PoisonError};
 use tokio::sync::OnceCell;
 
-/// The longest prompt's packing, refused unless the compiled rows hold it.
-pub(super) fn longest() -> Result<Packing, Error> {
-    let capacity = Capacity::default();
-    let packing = capacity.pack(capacity.max_text())?;
-    layout::<JointRows, TextRows, AudioRows, VideoRows>(packing)?;
-    Ok(packing)
-}
-
 /// One prompt packed on the host: what every launch of its request reads, all derived from its
 /// `packing`, and its encoded rows.
 pub(crate) struct Prompt {
@@ -49,7 +41,7 @@ impl Prompt {
     ) -> Result<Self, Error> {
         Ok(Self {
             packing,
-            rows: layout(packing)?,
+            rows: Self::layout(packing)?,
             positions: Positions::new(packing, positions, theta)?,
             condition,
         })
@@ -63,10 +55,115 @@ impl Prompt {
         Ok(Request {
             packing: self.packing,
             rows: Rows::upload(device, &self.rows).await?,
-            joint: upload(device, &self.packing, &rotation).await?,
+            joint: Self::upload(device, &self.packing, &rotation).await?,
             condition: Mutex::new(Some(self.condition.clone())),
             text: OnceCell::new(),
         })
+    }
+
+    /// The longest prompt's packing, refused unless the compiled rows hold it.
+    pub(super) fn longest() -> Result<Packing, Error> {
+        let capacity = Capacity::default();
+        let packing = capacity.pack(capacity.max_text())?;
+        Self::layout::<JointRows, TextRows, AudioRows, VideoRows>(packing)?;
+        Ok(packing)
+    }
+
+    /// The row transfers of `packing`, refused unless the compiled local rows `R` and modality rows hold
+    /// them.
+    fn layout<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
+        packing: Packing,
+    ) -> Result<RowLayout<R, T, A, V>, Error> {
+        if packing.capacity().max_text() > DEFAULT_MAX_TEXT {
+            return Err(Error::Unsupported {
+                name: "text capacity".into(),
+                reason: format!(
+                    "joint execution supports maximum text capacity {DEFAULT_MAX_TEXT}"
+                ),
+            });
+        }
+        packing.capacity().check_rows::<R>()?;
+        packing.row_layout()
+    }
+
+    /// What the joint blocks read of a request, from its `packing` and `rotation`, 64 cosines then 64 sines a
+    /// joined row.
+    async fn upload(
+        device: &mut Device,
+        packing: &Packing,
+        rotation: &[bf16],
+    ) -> Result<block::Request, Error> {
+        let (local_rows, text_rows) = (packing.work_rows(), packing.text_rows());
+        let joined = CHIPS * local_rows;
+        assert!(
+            local_rows.is_multiple_of(RowTile::SIZE)
+                && (2 * RowTile::SIZE..=LocalCap::SIZE).contains(&local_rows)
+                && text_rows.is_multiple_of(Row::SIZE)
+                && rotation.len() >= joined * HEAD,
+            "the blocks take whole row tiles, whole text groups, and one angle row a joined row"
+        );
+        let token = |chip, row| {
+            if packing.token(chip, row).is_some() {
+                ONE
+            } else {
+                ZERO
+            }
+        };
+        let keep: Vec<bf16> = (0..CHIPS * LocalCap::SIZE)
+            .flat_map(|at| [token(at / LocalCap::SIZE, at % LocalCap::SIZE); Ones::SIZE])
+            .collect();
+        let visible: Vec<bf16> = (0..KeySpans::SIZE * KeySpan::SIZE * Ones::SIZE)
+            .map(|at| {
+                let block = KeySpan::SIZE / 32;
+                let span = at / (KeySpan::SIZE * Ones::SIZE);
+                let (slice, key) = (at / (block * Ones::SIZE) % 32, at % block);
+                let row = span * KeySpan::SIZE + slice * block + key;
+                if row < joined {
+                    token(row / local_rows, row % local_rows)
+                } else {
+                    ZERO
+                }
+            })
+            .collect();
+        let table = |half: usize, fill: bf16| -> Vec<bf16> {
+            let mut table = Vec::with_capacity(JoinedCap::SIZE * HEAD / 2);
+            for row in rotation.chunks_exact(HEAD).take(joined) {
+                table.extend_from_slice(&row[half * HEAD / 2..][..HEAD / 2]);
+            }
+            table.resize(JoinedCap::SIZE * HEAD / 2, fill);
+            table
+        };
+        let mut bias = vec![ZERO; ModRows::SIZE * Time::SIZE];
+        for lane in bias.iter_mut().skip(TIME).step_by(Time::SIZE) {
+            *lane = ONE;
+        }
+        Ok(block::Request {
+            cos: Self::replicate(device, &table(0, ONE)).await?,
+            sin: Self::replicate(device, &table(1, ZERO)).await?,
+            visible: Self::replicate(device, &visible).await?,
+            keep: Self::place(device, keep).await?,
+            time: Self::replicate(device, &bias).await?,
+            text_groups: Self::replicate(device, &[(text_rows / Row::SIZE) as i32]).await?,
+            local_rows: Self::replicate(device, &[local_rows as i32]).await?,
+            joined_rows: Self::replicate(device, &[joined as i32]).await?,
+        })
+    }
+
+    async fn place<D: MaterializableScalar, E: M>(
+        device: &mut Device,
+        data: Vec<D>,
+    ) -> Result<HbmTensor<D, Chip, E>, Error> {
+        Ok(HostTensor::<D, Pair<Chip, E>>::from_vec(data)
+            .to_hbm(&mut device.pdma)
+            .await?)
+    }
+
+    /// The same image on every chip.
+    async fn replicate<D: MaterializableScalar, E: M>(
+        device: &mut Device,
+        image: &[D],
+    ) -> Result<HbmTensor<D, Chip, E>, Error> {
+        Self::place(device, image.repeat(CHIPS)).await
     }
 }
 
@@ -142,106 +239,11 @@ pub(super) type Text = HbmTensor<bf16, Chips, m![TextRows, Width]>;
 /// Counts a request uploads one by one: 10 of rows and 3 of the joint blocks.
 const COUNTS: usize = 13;
 
-/// The row transfers of `packing`, refused unless the compiled local rows `R` and modality rows hold
-/// them.
-fn layout<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
-    packing: Packing,
-) -> Result<RowLayout<R, T, A, V>, Error> {
-    if packing.capacity().max_text() > DEFAULT_MAX_TEXT {
-        return Err(Error::Unsupported {
-            name: "text capacity".into(),
-            reason: format!("joint execution supports maximum text capacity {DEFAULT_MAX_TEXT}"),
-        });
-    }
-    packing.capacity().check_rows::<R>()?;
-    packing.row_layout()
-}
-
 const CHIPS: usize = ChipAxis::SIZE;
 const HEAD: usize = Head::SIZE;
 const TIME: usize = TimeFeatures::SIZE;
 const ZERO: bf16 = bf16::from_bits(0);
 const ONE: bf16 = bf16::from_bits(0x3f80);
-
-/// What the joint blocks read of a request, from its `packing` and `rotation`, 64 cosines then 64 sines a
-/// joined row.
-async fn upload(
-    device: &mut Device,
-    packing: &Packing,
-    rotation: &[bf16],
-) -> Result<block::Request, Error> {
-    let (local_rows, text_rows) = (packing.work_rows(), packing.text_rows());
-    let joined = CHIPS * local_rows;
-    assert!(
-        local_rows.is_multiple_of(RowTile::SIZE)
-            && (2 * RowTile::SIZE..=LocalCap::SIZE).contains(&local_rows)
-            && text_rows.is_multiple_of(Row::SIZE)
-            && rotation.len() >= joined * HEAD,
-        "the blocks take whole row tiles, whole text groups, and one angle row a joined row"
-    );
-    let token = |chip, row| {
-        if packing.token(chip, row).is_some() {
-            ONE
-        } else {
-            ZERO
-        }
-    };
-    let keep: Vec<bf16> = (0..CHIPS * LocalCap::SIZE)
-        .flat_map(|at| [token(at / LocalCap::SIZE, at % LocalCap::SIZE); Ones::SIZE])
-        .collect();
-    let visible: Vec<bf16> = (0..KeySpans::SIZE * KeySpan::SIZE * Ones::SIZE)
-        .map(|at| {
-            let block = KeySpan::SIZE / 32;
-            let span = at / (KeySpan::SIZE * Ones::SIZE);
-            let (slice, key) = (at / (block * Ones::SIZE) % 32, at % block);
-            let row = span * KeySpan::SIZE + slice * block + key;
-            if row < joined {
-                token(row / local_rows, row % local_rows)
-            } else {
-                ZERO
-            }
-        })
-        .collect();
-    let table = |half: usize, fill: bf16| -> Vec<bf16> {
-        let mut table = Vec::with_capacity(JoinedCap::SIZE * HEAD / 2);
-        for row in rotation.chunks_exact(HEAD).take(joined) {
-            table.extend_from_slice(&row[half * HEAD / 2..][..HEAD / 2]);
-        }
-        table.resize(JoinedCap::SIZE * HEAD / 2, fill);
-        table
-    };
-    let mut bias = vec![ZERO; ModRows::SIZE * Time::SIZE];
-    for lane in bias.iter_mut().skip(TIME).step_by(Time::SIZE) {
-        *lane = ONE;
-    }
-    Ok(block::Request {
-        cos: replicate(device, &table(0, ONE)).await?,
-        sin: replicate(device, &table(1, ZERO)).await?,
-        visible: replicate(device, &visible).await?,
-        keep: place(device, keep).await?,
-        time: replicate(device, &bias).await?,
-        text_groups: replicate(device, &[(text_rows / Row::SIZE) as i32]).await?,
-        local_rows: replicate(device, &[local_rows as i32]).await?,
-        joined_rows: replicate(device, &[joined as i32]).await?,
-    })
-}
-
-async fn place<D: MaterializableScalar, E: M>(
-    device: &mut Device,
-    data: Vec<D>,
-) -> Result<HbmTensor<D, Chip, E>, Error> {
-    Ok(HostTensor::<D, Pair<Chip, E>>::from_vec(data)
-        .to_hbm(&mut device.pdma)
-        .await?)
-}
-
-/// The same image on every chip.
-async fn replicate<D: MaterializableScalar, E: M>(
-    device: &mut Device,
-    image: &[D],
-) -> Result<HbmTensor<D, Chip, E>, Error> {
-    place(device, image.repeat(CHIPS)).await
-}
 
 #[cfg(test)]
 mod tests {
@@ -254,7 +256,7 @@ mod tests {
     #[tokio::test]
     async fn reserves_placement_bytes() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 4, pes: 8 });
-        let packing = longest()?;
+        let packing = Prompt::longest()?;
         let positions = vec![[0.0; 3]; packing.key_count()];
         let shape = vec![packing.text_tokens(), Condition::SIZE];
         let condition = Tensor::<crate::device::Dram>::empty(&device, shape, Dtype::Bf16)?;
@@ -272,7 +274,7 @@ mod tests {
     fn refuses_a_capacity_the_rows_are_not_compiled_for() {
         let source = Capacity::default().pack(77).unwrap();
         assert!(matches!(
-            layout::<Rows<9984>, Rows<128>, Rows<112>, Rows<9328>>(source),
+            Prompt::layout::<Rows<9984>, Rows<128>, Rows<112>, Rows<9328>>(source),
             Err(Error::InvalidInput(_))
         ));
     }
@@ -284,7 +286,7 @@ mod tests {
             .unwrap()
             .pack(1)
             .unwrap();
-        let error = layout::<Rows<10496>, Rows<128>, Rows<112>, Rows<9328>>(source)
+        let error = Prompt::layout::<Rows<10496>, Rows<128>, Rows<112>, Rows<9328>>(source)
             .err()
             .unwrap();
         assert!(matches!(error, Error::Unsupported { .. }));

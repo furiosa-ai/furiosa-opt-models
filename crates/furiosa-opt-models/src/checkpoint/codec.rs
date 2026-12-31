@@ -13,7 +13,7 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::tensor::{Dtype, TensorView, dtype};
+use crate::tensor::{Dtype, TensorView};
 
 const CHUNK_BYTES: usize = 1 << 20;
 
@@ -139,7 +139,7 @@ impl TensorView<'_> {
                 reason: format!("the leaf holds part of the axis {}", axis.symbol),
             });
         }
-        let to = dtype::<D>().map_err(|error| Error::Unsupported {
+        let to = Dtype::of::<D>().map_err(|error| Error::Unsupported {
             name: name.into(),
             reason: error.to_string(),
         })?;

@@ -1,6 +1,6 @@
 //! Typed views of the rows a device tensor stores.
 
-use super::{DeviceBuffer, Tensor, axis, dtype, share};
+use super::{DeviceBuffer, Dtype, Tensor, share};
 use crate::Error;
 use furiosa_opt_std::prelude::*;
 use std::{marker::PhantomData, ops::Range, sync::Arc};
@@ -55,6 +55,7 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
     pub(crate) fn into_buffer(self) -> HbmBuffer {
         self.buffer
     }
+
     /// The rows as a tensor of `D`'s dtype on the chips `Chip`; refuses a scalar no dtype stores.
     pub(crate) fn into_tensor<Chip: M>(self) -> Result<Tensor, Error> {
         let count = self.len();
@@ -62,12 +63,23 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
             1 => vec![count],
             width => vec![count, width],
         };
-        let element = axis(0, count).pair(Row::to_value());
+        let element = DeviceBuffer::axis(0, count).pair(Row::to_value());
         let buffer = DeviceBuffer {
             buffer: self.buffer,
             mapping: Arc::new((Chip::to_value(), element)),
         };
-        Tensor::mapped(buffer, shape, dtype::<D>()?)
+        Tensor::mapped(buffer, shape, Dtype::of::<D>()?)
+    }
+
+    /// The rows of a two-dimensional `tensor`, refused unless each is of the width `Row` maps.
+    pub(crate) fn of(tensor: &Tensor) -> Result<Self, Error> {
+        match tensor.shape() {
+            &[count, width] if width == Row::SIZE => Self::new(tensor.buffer(), 0..count),
+            shape => Err(Error::InvalidInput(format!(
+                "a tensor of shape {shape:?} does not hold rows of {} values",
+                Row::SIZE
+            ))),
+        }
     }
 }
 
@@ -110,11 +122,14 @@ mod tests {
         let buffer = HbmBuffer::alloc(&device, 32)?;
         let wide = Rows::<i32, m![Width]>::new(&buffer, 0..2)?.into_tensor::<m![1]>()?;
         assert_eq!((wide.shape(), wide.dtype()), (&[2, 4][..], Dtype::I32));
-        let element = axis(0, 2).pair(<m![Width]>::to_value());
+        let element = DeviceBuffer::axis(0, 2).pair(<m![Width]>::to_value());
         assert_eq!(wide.mapping(), (&Mapping::identity(), &element));
         let single = Rows::<i32, m![1]>::new(&buffer, 0..3)?.into_tensor::<m![1]>()?;
         assert_eq!(single.shape(), [3]);
-        assert_eq!(single.mapping(), (&Mapping::identity(), &axis(0, 3)));
+        assert_eq!(
+            single.mapping(),
+            (&Mapping::identity(), &DeviceBuffer::axis(0, 3))
+        );
         Ok(())
     }
 }

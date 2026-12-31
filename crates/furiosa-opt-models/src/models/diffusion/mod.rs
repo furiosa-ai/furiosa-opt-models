@@ -12,8 +12,8 @@
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::diffusion::minimax_h3 as config;
-use crate::models::{Model, Parameters, typed};
-use crate::registry;
+use crate::models::{Model, Parameters};
+use crate::registry::{self, Candidate};
 use crate::{Memory, Tensor, device, host};
 use furiosa_opt_std::prelude::Device;
 use minimax_h3::Placed;
@@ -34,7 +34,7 @@ impl Diffusion<host::Storage> {
     /// `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let source = checkpoint.view();
-        let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
+        let listed = Candidate::select(registry::DIFFUSIONS, source, &options)?;
         let inputs = config::check(source)?;
         let pipeline = Pipeline {
             spec: Spec {
@@ -156,7 +156,7 @@ pub struct Metadata<X = device::Dram> {
 
 impl Metadata<host::Dram> {
     fn pack(pipeline: &Arc<Parameters>, input: &Input) -> Result<Self, Error> {
-        let prompt = placed(pipeline)?.pack(input)?;
+        let prompt = Placed::of(pipeline)?.pack(input)?;
         Ok(Self {
             conditioning: Conditioning::Host(Arc::new(prompt)),
             pipeline: Arc::clone(pipeline),
@@ -251,7 +251,7 @@ impl Denoiser<device::Dram> {
         metadata: &Metadata,
     ) -> Result<Output, Error> {
         let request = metadata.request(&self.parameters)?;
-        placed(&self.parameters)?
+        Placed::of(&self.parameters)?
             .denoise(device, step, request)
             .await
     }
@@ -271,7 +271,7 @@ impl Embedder<device::Dram> {
         metadata: &Metadata,
     ) -> Result<(Tensor, Tensor), Error> {
         let request = metadata.request(&self.0)?;
-        placed(&self.0)?.embed(device, step, request).await
+        Placed::of(&self.0)?.embed(device, step, request).await
     }
 }
 
@@ -292,7 +292,7 @@ impl Layer<device::Dram> {
         metadata: &Metadata,
     ) -> Result<Tensor, Error> {
         let request = metadata.request(&self.parameters)?;
-        placed(&self.parameters)?
+        Placed::of(&self.parameters)?
             .block(device, self.index, hidden, time, request)
             .await
     }
@@ -313,7 +313,9 @@ impl Head<device::Dram> {
         metadata: &Metadata,
     ) -> Result<Output, Error> {
         let request = metadata.request(&self.0)?;
-        placed(&self.0)?.head(device, hidden, time, request).await
+        Placed::of(&self.0)?
+            .head(device, hidden, time, request)
+            .await
     }
 }
 
@@ -325,7 +327,7 @@ impl Text<device::Dram> {
     /// Encode 1D I32 prompt `tokens` (`[tokens]`) on `device` into BF16 rows `[tokens, width]` on
     /// `device`.
     pub async fn forward(&self, device: &mut Device, tokens: &Tensor) -> Result<Tensor, Error> {
-        placed(&self.0)?.encode(device, tokens).await
+        Placed::of(&self.0)?.encode(device, tokens).await
     }
 }
 
@@ -341,12 +343,12 @@ impl Vae<device::Dram> {
     pub async fn forward(&self, device: &mut Device, latents: &Tensor) -> Result<Tensor, Error> {
         match self.media {
             Media::Video => {
-                placed(&self.parameters)?
+                Placed::of(&self.parameters)?
                     .decode_video(device, latents)
                     .await
             }
             Media::Audio => {
-                placed(&self.parameters)?
+                Placed::of(&self.parameters)?
                     .decode_audio(device, latents)
                     .await
             }
@@ -364,11 +366,6 @@ enum Media {
 #[derive(Clone, Debug)]
 pub struct Pipeline {
     spec: Spec,
-}
-
-/// The placed pipeline of `parameters`, refused once a failed overwrite may have torn it.
-fn placed(parameters: &Parameters) -> Result<&Placed, Error> {
-    parameters.loaded().map(typed)
 }
 
 /// The metadata of a request in the memory it is in.

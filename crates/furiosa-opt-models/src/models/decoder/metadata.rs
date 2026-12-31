@@ -10,7 +10,7 @@
 //!   a work item of its own, so a row's values do not depend on how its prompt splits across calls.
 //! - Slots and chunk tables are pool byte offsets, selected rows blocked hidden-row byte offsets.
 
-use super::adapters::{self, Adapter, SLOTS};
+use super::adapters::{Adapter, SLOTS};
 use super::cache::{Spec, Table};
 use super::{Cache, Input, Keep, Limits, Mask, Position, Sequence};
 use crate::Error;
@@ -163,12 +163,12 @@ impl<'a> Packed<'a> {
         limits: &Limits,
         caches: &[&Cache],
     ) -> Result<Self, Error> {
-        check(sequences)?;
+        Self::check(sequences)?;
         let unsupported = |reason: &str| Error::Unsupported {
             name: "sequences".into(),
             reason: reason.into(),
         };
-        fit(&limits.cache, caches)?;
+        Cache::check_all(&limits.cache, caches)?;
         // A windowed cache's table is indexed by position as a whole one is; the read drops the
         // blocks below a row's window, so the host checks every cache alike.
         let blocks: Vec<usize> = (limits.cache.iter())
@@ -248,7 +248,22 @@ impl<'a> Packed<'a> {
             seq_blocks.push(tables);
         }
 
-        let spans = layout(sequences.iter().map(|sequence| sequence.len.get()));
+        // The one-row requests take the call's rows from row 0, then the others, each in request
+        // order, since a launch attends its one-row requests first.
+        let lens = || {
+            sequences
+                .iter()
+                .map(|sequence| sequence.len.get())
+                .enumerate()
+        };
+        let mut spans = vec![0..0; sequences.len()];
+        let mut start = 0;
+        for (request, len) in
+            (lens().filter(|&(_, len)| len == 1)).chain(lens().filter(|&(_, len)| len != 1))
+        {
+            spans[request] = start..start + len;
+            start += len;
+        }
         let count = spans.iter().map(|span| span.end).max().unwrap_or(0);
         if count > limits.rows {
             return Err(Error::invalid("call has more rows than compiled"));
@@ -330,7 +345,7 @@ impl<'a> Packed<'a> {
         batch_invariant: bool,
     ) -> Result<Metadata<host::Dram>, Error> {
         let live = self.rows.iter().map(|(_, filled)| filled.end).max();
-        let live = int(live.unwrap_or(0))?;
+        let live = Self::word(live.unwrap_or(0))?;
         let tokens = (vec![0; decoder::Capacity::SIZE], decoder::Capacity::SIZE);
         let mut arrays = vec![tokens, (vec![live], 1)];
         arrays.extend(self.operands::<
@@ -344,10 +359,10 @@ impl<'a> Packed<'a> {
             decoder::Windows<C>,
         >(0, batch_invariant)?);
         if !self.adapters.is_empty() {
-            arrays.extend(adapters::selections::<decoder::Capacity, Rank<1>>(
+            arrays.extend(Adapter::selections::<decoder::Capacity, Rank<1>>(
                 &self.slots,
             ));
-            arrays.extend(adapters::selections::<decoder::Capacity, Rank<2>>(
+            arrays.extend(Adapter::selections::<decoder::Capacity, Rank<2>>(
                 &self.slots,
             ));
         }
@@ -449,7 +464,7 @@ impl<'a> Packed<'a> {
         let items = ItemPacking::new::<KvHeads, G, Head, Waves, Reach>(&segments, &history, tiling);
         let items = (items.reads()).map(|(values, words)| (values.to_vec(), words));
         let mut selected = self.selected()?;
-        let count = int(selected.len())?;
+        let count = Self::word(selected.len())?;
         selected.resize(Capacity::SIZE, 0);
         let arrays: Vec<_> = [(positions, Capacity::SIZE), (slots, Reach::SIZE)]
             .into_iter()
@@ -477,14 +492,14 @@ impl<'a> Packed<'a> {
         }
         let stride = Blocks::<KvHeads, Head>::ROW_BYTES;
         let mut positions = (0..Capacity::SIZE)
-            .map(int)
+            .map(Self::word)
             .collect::<Result<Vec<_>, Error>>()?;
         let mut slots = vec![0; Reach::SIZE];
         for request in requests {
             for (row, position) in request.positions() {
                 let block = request.blocks[position / Block::SIZE] as usize;
-                positions[row] = int(position)?;
-                slots[row] = int((block * Block::SIZE + position % Block::SIZE) * stride)?;
+                positions[row] = Self::word(position)?;
+                slots[row] = Self::word((block * Block::SIZE + position % Block::SIZE) * stride)?;
             }
         }
         Ok([positions, slots])
@@ -504,15 +519,15 @@ impl<'a> Packed<'a> {
             let start = history.len();
             for (row, position) in request.positions() {
                 segments.push([
-                    int(row)?,
+                    Self::word(row)?,
                     1,
-                    int(position)?,
-                    int(start)?,
-                    int((position + 1).div_ceil(Block::SIZE))?,
+                    Self::word(position)?,
+                    Self::word(start)?,
+                    Self::word((position + 1).div_ceil(Block::SIZE))?,
                 ]);
             }
             for &id in request.blocks {
-                history.push(int(id as usize)?);
+                history.push(Self::word(id as usize)?);
             }
             let last = history[history.len() - 1];
             history.resize(start + request.blocks.len().next_multiple_of(RUN), last);
@@ -548,12 +563,12 @@ impl<'a> Packed<'a> {
                     "a prompt request's blocks exceed a chunk's table",
                 ));
             }
-            plan.q[at] = int(request.rows.len())?;
-            plan.h[at] = int(request.cached)?;
-            plan.start[at] = int(request.rows.start)?;
-            plan.lanes[at * tile..(at + 1) * tile].fill(int(request.cached)?);
+            plan.q[at] = Self::word(request.rows.len())?;
+            plan.h[at] = Self::word(request.cached)?;
+            plan.start[at] = Self::word(request.rows.start)?;
+            plan.lanes[at * tile..(at + 1) * tile].fill(Self::word(request.cached)?);
             for (entry, &id) in (plan.tables[at * entries..].iter_mut()).zip(request.blocks) {
-                *entry = int(id as usize * stride)?;
+                *entry = Self::word(id as usize * stride)?;
             }
             plan.count += 1;
         }
@@ -562,102 +577,80 @@ impl<'a> Packed<'a> {
 
     /// The blocked hidden-row byte offset of each row the call returns, in order.
     fn selected(&self) -> Result<Vec<i32>, Error> {
-        self.kept.iter().map(|&row| int(row * ROW_BYTES)).collect()
+        self.kept
+            .iter()
+            .map(|&row| Self::word(row * ROW_BYTES))
+            .collect()
     }
-}
 
-/// `value` as the I32 word a launch reads.
-fn int(value: usize) -> Result<i32, Error> {
-    i32::try_from(value).map_err(|_| Error::invalid("an operand exceeds I32"))
-}
-
-/// The call rows of requests of `lens` appended rows: the one-row requests' from row 0, then the
-/// others', each in request order, since a launch attends its one-row requests first.
-fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
-    let order = (lens.clone().enumerate().filter(|&(_, len)| len == 1))
-        .chain(lens.clone().enumerate().filter(|&(_, len)| len != 1));
-    let mut spans = vec![0..0; lens.count()];
-    let mut start = 0;
-    for (request, len) in order {
-        spans[request] = start..start + len;
-        start += len;
-    }
-    spans
-}
-
-/// Refuses an empty call, and a range or tensor that does not fit its sequence's length.
-fn check(sequences: &[Sequence]) -> Result<(), Error> {
-    if sequences.is_empty() {
-        return Err(Error::invalid("call has no requests"));
-    }
-    let mut tokens = 0usize;
-    for sequence in sequences {
-        let len = sequence.len.get();
-        tokens = (tokens.checked_add(len))
-            .ok_or_else(|| Error::invalid("call token count overflows usize"))?;
-        let within = |rows: &Range<usize>| rows.start <= rows.end && rows.end <= len;
-        if matches!(&sequence.keep, Keep::Range(rows) if !within(rows)) {
-            return Err(Error::invalid("kept rows lie outside the appended rows"));
+    /// Refuses an empty call, and a range or tensor that does not fit its sequence's length.
+    fn check(sequences: &[Sequence]) -> Result<(), Error> {
+        if sequences.is_empty() {
+            return Err(Error::invalid("call has no requests"));
         }
-        let unfit = |table: &Table| match table {
-            Table::Paged(_) => false,
-            Table::Recurrent { write, .. } => ![1, len].contains(&write.len()),
-        };
-        if sequence.cache.iter().any(unfit) {
-            return Err(Error::invalid(
-                "a recurrent table writes one state, or one for each appended token",
-            ));
-        }
-        match &sequence.mask {
-            Mask::Causal | Mask::Full => {}
-            Mask::Spans(visible) => {
-                if !visible.iter().all(within) {
-                    return Err(Error::invalid("mask spans lie outside the appended rows"));
+        let mut tokens = 0usize;
+        for sequence in sequences {
+            let len = sequence.len.get();
+            tokens = (tokens.checked_add(len))
+                .ok_or_else(|| Error::invalid("call token count overflows usize"))?;
+            let within = |rows: &Range<usize>| rows.start <= rows.end && rows.end <= len;
+            if matches!(&sequence.keep, Keep::Range(rows) if !within(rows)) {
+                return Err(Error::invalid("kept rows lie outside the appended rows"));
+            }
+            let unfit = |table: &Table| match table {
+                Table::Paged(_) => false,
+                Table::Recurrent { write, .. } => ![1, len].contains(&write.len()),
+            };
+            if sequence.cache.iter().any(unfit) {
+                return Err(Error::invalid(
+                    "a recurrent table writes one state, or one for each appended token",
+                ));
+            }
+            match &sequence.mask {
+                Mask::Causal | Mask::Full => {}
+                Mask::Spans(visible) => {
+                    if !visible.iter().all(within) {
+                        return Err(Error::invalid("mask spans lie outside the appended rows"));
+                    }
+                }
+                Mask::Custom(mask) => {
+                    if !matches!(mask.dtype(), Dtype::U8 | Dtype::Bool) {
+                        return Err(Error::invalid("custom mask must have BOOL or U8 dtype"));
+                    }
+                    if mask.shape() != [len, len] {
+                        return Err(Error::invalid(
+                            "custom mask shape must match sequence length",
+                        ));
+                    }
                 }
             }
-            Mask::Custom(mask) => {
-                if !matches!(mask.dtype(), Dtype::U8 | Dtype::Bool) {
-                    return Err(Error::invalid("custom mask must have BOOL or U8 dtype"));
+            if let Position::Explicit(positions) = &sequence.position {
+                if positions.dtype() != Dtype::I32 {
+                    return Err(Error::invalid("explicit positions must have I32 dtype"));
                 }
-                if mask.shape() != [len, len] {
-                    return Err(Error::invalid(
-                        "custom mask shape must match sequence length",
-                    ));
-                }
-            }
-        }
-        if let Position::Explicit(positions) = &sequence.position {
-            if positions.dtype() != Dtype::I32 {
-                return Err(Error::invalid("explicit positions must have I32 dtype"));
-            }
-            match positions.shape() {
-                &[count] if count == len => {}
-                &[sections, count] if sections > 0 && count == len => {}
-                [_] | [_, _] => {
-                    return Err(Error::invalid(
-                        "explicit position count does not match sequence length",
-                    ));
-                }
-                _ => {
-                    return Err(Error::invalid(
-                        "explicit positions must have shape [n] or [R, n]",
-                    ));
+                match positions.shape() {
+                    &[count] if count == len => {}
+                    &[sections, count] if sections > 0 && count == len => {}
+                    [_] | [_, _] => {
+                        return Err(Error::invalid(
+                            "explicit position count does not match sequence length",
+                        ));
+                    }
+                    _ => {
+                        return Err(Error::invalid(
+                            "explicit positions must have shape [n] or [R, n]",
+                        ));
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Refuses `caches` unless they hold one for each of `specs`, in order.
-pub(super) fn fit(specs: &[Spec], caches: &[&Cache]) -> Result<(), Error> {
-    if caches.len() != specs.len() {
-        return Err(Error::invalid("call holds a cache for each cache spec"));
+    /// `value` as the I32 word a launch reads.
+    fn word(value: usize) -> Result<i32, Error> {
+        i32::try_from(value).map_err(|_| Error::invalid("an operand exceeds I32"))
     }
-    if (caches.iter().zip(specs)).any(|(cache, spec)| cache.spec() != spec) {
-        return Err(Error::invalid("cache was allocated for another model"));
-    }
-    Ok(())
 }
 
 impl Input {
@@ -1068,7 +1061,7 @@ mod tests {
                 ..plain()
             })
         };
-        check(&[
+        Packed::check(&[
             writing(vec![0]),
             writing((0..7).collect()),
             keeping(0..7),
@@ -1110,10 +1103,10 @@ mod tests {
                 "explicit positions must have shape [n] or [R, n]",
             ),
         ] {
-            let error = check(&[sequence]).expect_err(message);
+            let error = Packed::check(&[sequence]).expect_err(message);
             assert!(matches!(&error, Error::InvalidInput(reason) if reason == message));
         }
-        let error = check(&[]).expect_err("an empty call");
+        let error = Packed::check(&[]).expect_err("an empty call");
         assert_eq!(error.to_string(), "call has no requests");
         Ok(())
     }

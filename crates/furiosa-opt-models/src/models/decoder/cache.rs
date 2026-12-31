@@ -253,6 +253,17 @@ impl Cache {
             .and_then(|views| views.downcast_mut::<V>())
             .unwrap_or_else(|| unreachable!("the cache holds views of the type just built")))
     }
+
+    /// Refuses `caches` unless they hold one for each of `specs`, in order.
+    pub(super) fn check_all(specs: &[Spec], caches: &[&Self]) -> Result<(), Error> {
+        if caches.len() != specs.len() {
+            return Err(Error::invalid("call holds a cache for each cache spec"));
+        }
+        if (caches.iter().zip(specs)).any(|(cache, spec)| cache.spec() != spec) {
+            return Err(Error::invalid("cache was allocated for another model"));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

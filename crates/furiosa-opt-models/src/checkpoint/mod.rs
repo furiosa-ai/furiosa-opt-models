@@ -444,6 +444,32 @@ impl<'a> View<'a> {
         let stored = self.tensors.get(name)?;
         Some((stored.dtype(), stored.shape()))
     }
+
+    /// The architectures the checkpoint names: those of its config's `architectures` and `_class_name`, then
+    /// the pipeline of its `model_index.json`.
+    pub(crate) fn architectures(self) -> Result<Vec<&'a str>, Error> {
+        let config = self.config();
+        let index = self.document(pipeline::INDEX);
+        let names: Vec<&str> = config["architectures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain([&config["_class_name"]])
+            .chain(index.map(|index| &index["_class_name"]))
+            .filter_map(Value::as_str)
+            .collect();
+        if names.is_empty() {
+            let name = match index {
+                Some(_) => "model_index.json:_class_name",
+                None => "config.json:architectures",
+            };
+            return Err(Error::InvalidData {
+                name: name.into(),
+                reason: "the config names no architecture".into(),
+            });
+        }
+        Ok(names)
+    }
 }
 
 /// A tree that parses itself from a checkpoint through a [`Loader`], without a device.

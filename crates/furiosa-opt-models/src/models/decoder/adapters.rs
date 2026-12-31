@@ -13,7 +13,7 @@
 use super::Metadata;
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, tree};
-use crate::models::{Parameters, WeightOps, viewed};
+use crate::models::{Parameters, WeightOps};
 use crate::tensor::{Dtype, Memory, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -137,75 +137,76 @@ impl TryFrom<&Checkpoint> for LoraConfig {
     }
 }
 
-fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
-    let LoraConfig { rank, scale } = LoraConfig::try_from(checkpoint)?;
-    let factor = |name: &str| {
-        FACTORS.iter().enumerate().find_map(|(at, factor)| {
-            let module = name.strip_suffix(factor)?.strip_suffix('.')?;
-            Some((module.to_string(), at))
-        })
-    };
-    let mut pairs: BTreeMap<String, [bool; 2]> = BTreeMap::new();
-    for (module, at) in checkpoint.tensors.keys().filter_map(|name| factor(name)) {
-        pairs.entry(module).or_default()[at] = true;
-    }
-    let missing: Vec<String> = pairs
-        .iter()
-        .flat_map(|(module, held)| {
-            FACTORS
-                .iter()
-                .zip(held)
-                .filter(|(_, held)| !**held)
-                .map(move |(factor, _)| format!("{module}.{factor}"))
-        })
-        .collect();
-    if !missing.is_empty() {
-        return Err(Error::missing(missing));
-    }
-    let mut tensors = checkpoint.tensors.clone();
-    for (name, stored) in &mut tensors {
-        let Some((_, at)) = factor(name) else {
-            continue;
+impl LoraConfig {
+    /// `checkpoint` with its factors in FP32, the second of each pair scaled as its config says.
+    fn scale(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
+        let Self { rank, scale } = Self::try_from(checkpoint)?;
+        let factor = |name: &str| {
+            FACTORS.iter().enumerate().find_map(|(at, factor)| {
+                let module = name.strip_suffix(factor)?.strip_suffix('.')?;
+                Some((module.to_string(), at))
+            })
         };
-        let invalid = |reason: String| Error::InvalidData {
-            name: name.clone(),
-            reason,
-        };
-        let shape = stored.shape();
-        if shape.len() != 2 {
-            return Err(invalid(format!("shape {shape:?}, not a matrix")));
+        let mut pairs: BTreeMap<String, [bool; 2]> = BTreeMap::new();
+        for (module, at) in checkpoint.tensors.keys().filter_map(|name| factor(name)) {
+            pairs.entry(module).or_default()[at] = true;
         }
-        if shape[at] != rank {
-            let reason = format!(
-                "shape {shape:?}, of rank {}, not the configured {rank}",
-                shape[at]
-            );
-            return Err(invalid(reason));
-        }
-        let values = stored
-            .view()
-            .floats()
-            .ok_or_else(|| invalid(format!("stored as {}, not a float", stored.dtype())))?;
-        let times = if at == 1 { scale } else { 1.0 };
-        let bytes = values
-            .into_iter()
-            .flat_map(|value| (times * value).to_le_bytes())
+        let missing: Vec<String> = pairs
+            .iter()
+            .flat_map(|(module, held)| {
+                FACTORS
+                    .iter()
+                    .zip(held)
+                    .filter(|(_, held)| !**held)
+                    .map(move |(factor, _)| format!("{module}.{factor}"))
+            })
             .collect();
-        *stored = Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::F32)?;
+        if !missing.is_empty() {
+            return Err(Error::missing(missing));
+        }
+        let mut tensors = checkpoint.tensors.clone();
+        for (name, stored) in &mut tensors {
+            let Some((_, at)) = factor(name) else {
+                continue;
+            };
+            let invalid = |reason: String| Error::InvalidData {
+                name: name.clone(),
+                reason,
+            };
+            let shape = stored.shape();
+            if shape.len() != 2 {
+                return Err(invalid(format!("shape {shape:?}, not a matrix")));
+            }
+            if shape[at] != rank {
+                let reason = format!(
+                    "shape {shape:?}, of rank {}, not the configured {rank}",
+                    shape[at]
+                );
+                return Err(invalid(reason));
+            }
+            let values = stored
+                .view()
+                .floats()
+                .ok_or_else(|| invalid(format!("stored as {}, not a float", stored.dtype())))?;
+            let times = if at == 1 { scale } else { 1.0 };
+            let bytes = values
+                .into_iter()
+                .flat_map(|value| (times * value).to_le_bytes())
+                .collect();
+            *stored = Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::F32)?;
+        }
+        Ok(Checkpoint {
+            tensors,
+            ..Default::default()
+        })
     }
-    Ok(Checkpoint {
-        tensors,
-        ..Default::default()
-    })
-}
 
-/// The prefix of an adapter's layers in a PEFT checkpoint.
-const LAYERS: &str = "base_model.model.model.layers";
-
-/// The scaled layers `checkpoint` stores; every key PEFT saves outside them is refused.
-fn stored<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
-    let source = scaled(checkpoint)?;
-    Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, Load::load))
+    /// The scaled layers `checkpoint` stores; every key PEFT saves outside them is refused.
+    fn load<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
+        const LAYERS: &str = "base_model.model.model.layers";
+        let source = Self::scale(checkpoint)?;
+        Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, Load::load))
+    }
 }
 
 /// A LoRA adapter in memory `X`, which requests of its model type run with once on a device.
@@ -247,9 +248,9 @@ impl WeightOps {
         T::In<host::Dram>: Send + Sync + 'static,
     {
         Self {
-            stage: |checkpoint, _| Ok(Box::new(tree::stage::<T>(&stored(checkpoint)?)?)),
+            stage: |checkpoint, _| Ok(Box::new(tree::stage::<T>(&LoraConfig::load(checkpoint)?)?)),
             load: |checkpoint, _, device| {
-                let loaded = tree::load::<T>(&stored(checkpoint)?, device)?;
+                let loaded = tree::load::<T>(&LoraConfig::load(checkpoint)?, device)?;
                 Ok(Box::new((loaded, Arc::new(()))))
             },
             update: None,
@@ -314,47 +315,50 @@ impl Adapter<device::Dram> {
             .map(|(tree, _)| tree)
             .ok_or_else(|| Error::invalid("an adapter was loaded for another model"))
     }
-}
 
-/// The adapter tree of each slot of a call that runs `adapters`, a slot past them holding the
-/// first; none when it runs none.
-pub(super) fn held<A: 'static>(adapters: &[Adapter]) -> Result<Option<[&A; SLOTS]>, Error> {
-    let trees = (adapters.iter().map(Adapter::of::<A>)).collect::<Result<Vec<_>, _>>()?;
-    let first = trees.first().copied();
-    Ok(first.map(|first| std::array::from_fn(|slot| trees.get(slot).copied().unwrap_or(first))))
-}
+    /// The adapter tree of each slot of a call that runs `adapters`, a slot past them holding the
+    /// first; none when it runs none.
+    pub(super) fn held<A: 'static>(adapters: &[Self]) -> Result<Option<[&A; SLOTS]>, Error> {
+        let trees = (adapters.iter().map(Self::of::<A>)).collect::<Result<Vec<_>, _>>()?;
+        let first = trees.first().copied();
+        Ok(
+            first
+                .map(|first| std::array::from_fn(|slot| trees.get(slot).copied().unwrap_or(first))),
+        )
+    }
 
-/// Each slot's selection of a call's rows as `[R, K]` BF16 values in I32 words, where `rows` hold
-/// the slot of each row's adapter: a row's `K` values are one when it runs with the slot's adapter
-/// and zero otherwise, and the rows past the call's are zero.
-pub(super) fn selections<R: AxisName, K: AxisName>(
-    rows: &[Option<usize>],
-) -> [(Vec<i32>, usize); SLOTS] {
-    const { assert!((R::SIZE * K::SIZE).is_multiple_of(2)) };
-    std::array::from_fn(|slot| {
-        let values: Vec<bf16> = (0..R::SIZE)
-            .flat_map(|row| {
-                let selected = rows.get(row).copied().flatten() == Some(slot);
-                std::iter::repeat_n(bf16::from_f32(f32::from(u8::from(selected))), K::SIZE)
-            })
-            .collect();
-        let words = Metadata::bf16_words(&values);
-        let capacity = words.len();
-        (words, capacity)
-    })
-}
+    /// Each slot's selection of a call's rows as `[R, K]` BF16 values in I32 words, where `rows` hold
+    /// the slot of each row's adapter: a row's `K` values are one when it runs with the slot's adapter
+    /// and zero otherwise, and the rows past the call's are zero.
+    pub(super) fn selections<R: AxisName, K: AxisName>(
+        rows: &[Option<usize>],
+    ) -> [(Vec<i32>, usize); SLOTS] {
+        const { assert!((R::SIZE * K::SIZE).is_multiple_of(2)) };
+        std::array::from_fn(|slot| {
+            let values: Vec<bf16> = (0..R::SIZE)
+                .flat_map(|row| {
+                    let selected = rows.get(row).copied().flatten() == Some(slot);
+                    std::iter::repeat_n(bf16::from_f32(f32::from(u8::from(selected))), K::SIZE)
+                })
+                .collect();
+            let words = Metadata::bf16_words(&values);
+            let capacity = words.len();
+            (words, capacity)
+        })
+    }
 
-/// The selections that [`selections`] packed, a slot's view of `K` rank columns each, which the
-/// next of `views` hold.
-pub(super) fn selected<R: AxisName, K: AxisName>(
-    views: &mut impl Iterator<Item = HbmBuffer>,
-) -> Result<[HbmTensor<bf16, m![1], m![R, K]>; SLOTS], Error> {
-    let views = (0..SLOTS)
-        .map(|_| Ok(alias(&viewed(views)?, ..)?))
-        .collect::<Result<Vec<_>, Error>>()?;
-    Ok(views
-        .try_into()
-        .unwrap_or_else(|_| unreachable!("a view a slot")))
+    /// The selections that [`Self::selections`] packed, a slot's view of `K` rank columns each, which the
+    /// next of `views` hold.
+    pub(super) fn selected<R: AxisName, K: AxisName>(
+        views: &mut impl Iterator<Item = HbmBuffer>,
+    ) -> Result<[HbmTensor<bf16, m![1], m![R, K]>; SLOTS], Error> {
+        let views = (0..SLOTS)
+            .map(|_| Ok(alias(&Metadata::next_view(views)?, ..)?))
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(views
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("a view a slot")))
+    }
 }
 
 #[cfg(test)]

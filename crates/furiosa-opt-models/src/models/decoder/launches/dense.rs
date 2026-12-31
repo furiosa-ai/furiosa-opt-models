@@ -3,9 +3,10 @@
 use super::{Call, Calls};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::decoder::adapters::{self, Adapter, SLOTS};
+use crate::models::decoder::adapters::{Adapter, SLOTS};
+use crate::models::decoder::metadata::Metadata;
 use crate::models::decoder::{AdapterLimits, Kind, Limits, cache};
-use crate::models::{Constants, WeightOps, submit, typed, viewed};
+use crate::models::{Constants, WeightOps, submit, typed};
 use crate::tensor::{Dtype, Rows, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
 use furiosa_opt_kernels::modules::attention::key_value;
@@ -128,7 +129,7 @@ impl Calls {
             forward: |weights, device, call| {
                 let (decoder, masks) = typed::<Placed<Scheduled<M>, C>>(weights);
                 let bound = &call.metadata.layout().adapters;
-                let Some(held) = adapters::held::<decoder::Adapter<C, N, Dram>>(bound)? else {
+                let Some(held) = Adapter::held::<decoder::Adapter<C, N, Dram>>(bound)? else {
                     return run::<Scheduled<M>, O, _, C, N>(decoder, masks, device, call, |_| {
                         Default::default()
                     });
@@ -138,8 +139,8 @@ impl Calls {
                 let others = views.len() - 2 * SLOTS;
                 let mut views = views.into_iter().skip(others);
                 let selections = (
-                    adapters::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
-                    adapters::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
+                    Adapter::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
+                    Adapter::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
                 );
                 let slot = |at| -> decoder::Layer<Held<'_, C>> {
                     let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
@@ -174,7 +175,7 @@ where
     for<'i, 'a, 's, 'b> D: Module<Args<'i, 'a, 's, 'b, C, [L; N], O>, Output = ()>,
 {
     let mut views = call.metadata.views()?.into_iter().skip(1);
-    let count = alias(&viewed(&mut views)?, ..)?;
+    let count = alias(&Metadata::next_view(&mut views)?, ..)?;
     let operands = operands::<C>(&mut views, masks)?;
     let mut input: decoder::Input<'_, C> =
         LanguageInput::new(alias(&call.tokens[0], ..)?, count, &operands);
@@ -206,7 +207,7 @@ fn operands<const C: Config>(
     views: &mut impl Iterator<Item = HbmBuffer>,
     masks: &Masks<decoder::Windows<C>>,
 ) -> Result<decoder::Operands<C>, Error> {
-    let mut next = || viewed(views).map_err(io::Error::other);
+    let mut next = || Metadata::next_view(views).map_err(io::Error::other);
     Ok(key_value::Operands {
         batch: key_value::Batch {
             positions: alias(&next()?, ..)?,
