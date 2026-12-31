@@ -1,13 +1,38 @@
 # Third-party Rust licenses
 
-This inventory is generated from the locked, non-development dependency graph of the `furiosa-opt-models` Python engine package with all package features enabled. Each dependency keeps its own license terms. Crate names, versions, and source references come from Cargo metadata for the locked graph.
+This inventory is generated from the locked, non-development dependency graph of the `furiosa-opt-models` Python engine package with all package features enabled. Each crate keeps its own license terms. Identical license bodies are shared; copyright lines moved from those bodies are listed with the crates they cover.
 
 ## Apache License 2.0 (`Apache-2.0`)
 
-- **powerfmt 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/powerfmt/0.2.1) (when published); [upstream](https://github.com/jhpratt/powerfmt)
+### License text variant 1
+
+#### Used by
+
+- **approx 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/approx/0.4.0); [upstream](https://github.com/brendanzab/approx)
+- **deranged 0.5.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/deranged/0.5.8); [upstream](https://github.com/jhpratt/deranged)
+- **furiosa-opt-python 0.1.0** — workspace
+- **is-macro 0.3.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/is-macro/0.3.8); [upstream](https://github.com/dudykr/ddbase.git)
+- **powerfmt 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/powerfmt/0.2.1); [upstream](https://github.com/jhpratt/powerfmt)
+- **static_assertions 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/static_assertions/1.1.0); [upstream](https://github.com/nvzqz/static-assertions-rs)
+- **unty 0.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unty/0.0.4); [upstream](https://github.com/bincode-org/unty)
+
+#### Copyright notices
+
+- Copyright 2023 Bincode
+  - **unty 0.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unty/0.0.4); [upstream](https://github.com/bincode-org/unty)
+- Copyright 2023 Jacob Pratt et al.
+  - **powerfmt 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/powerfmt/0.2.1); [upstream](https://github.com/jhpratt/powerfmt)
+- Copyright 2024 Jacob Pratt et al.
+  - **deranged 0.5.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/deranged/0.5.8); [upstream](https://github.com/jhpratt/deranged)
+- Copyright [yyyy] [name of copyright owner]
+  - **approx 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/approx/0.4.0); [upstream](https://github.com/brendanzab/approx)
+  - **furiosa-opt-python 0.1.0** — workspace
+  - **is-macro 0.3.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/is-macro/0.3.8); [upstream](https://github.com/dudykr/ddbase.git)
+  - **static_assertions 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/static_assertions/1.1.0); [upstream](https://github.com/nvzqz/static-assertions-rs)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 
                                  Apache License
@@ -18,38 +43,38 @@ This inventory is generated from the locked, non-development dependency graph of
 
    1. Definitions.
 
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+      "License" shall mean the terms and conditions for use, reproduction,
       and distribution as defined by Sections 1 through 9 of this document.
 
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+      "Licensor" shall mean the copyright owner or entity authorized by
       the copyright owner that is granting the License.
 
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+      "Legal Entity" shall mean the union of the acting entity and all
       other entities that control, are controlled by, or are under common
       control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
+      "control" means (i) the power, direct or indirect, to cause the
       direction or management of such entity, whether by contract or
       otherwise, or (ii) ownership of fifty percent (50%) or more of the
       outstanding shares, or (iii) beneficial ownership of such entity.
 
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+      "You" (or "Your") shall mean an individual or Legal Entity
       exercising permissions granted by this License.
 
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
+      "Source" form shall mean the preferred form for making modifications,
       including but not limited to software source code, documentation
       source, and configuration files.
 
-      &quot;Object&quot; form shall mean any form resulting from mechanical
+      "Object" form shall mean any form resulting from mechanical
       transformation or translation of a Source form, including but
       not limited to compiled object code, generated documentation,
       and conversions to other media types.
 
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
+      "Work" shall mean the work of authorship, whether in Source or
       Object form, made available under the License, as indicated by a
       copyright notice that is included in or attached to the work
       (an example is provided in the Appendix below).
 
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+      "Derivative Works" shall mean any work, whether in Source or Object
       form, that is based on (or derived from) the Work and for which the
       editorial revisions, annotations, elaborations, or other modifications
       represent, as a whole, an original work of authorship. For the purposes
@@ -57,21 +82,21 @@ This inventory is generated from the locked, non-development dependency graph of
       separable from, or merely link (or bind by name) to the interfaces of,
       the Work and Derivative Works thereof.
 
-      &quot;Contribution&quot; shall mean any work of authorship, including
+      "Contribution" shall mean any work of authorship, including
       the original version of the Work and any modifications or additions
       to that Work or Derivative Works thereof, that is intentionally
       submitted to Licensor for inclusion in the Work by the copyright owner
       or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+      the copyright owner. For the purposes of this definition, "submitted"
       means any form of electronic, verbal, or written communication sent
       to the Licensor or its representatives, including but not limited to
       communication on electronic mailing lists, source code control systems,
       and issue tracking systems that are managed by, or on behalf of, the
       Licensor for the purpose of discussing and improving the Work, but
       excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+      designated in writing by the copyright owner as "Not a Contribution."
 
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+      "Contributor" shall mean Licensor and any individual or Legal Entity
       on behalf of whom a Contribution has been received by Licensor and
       subsequently incorporated within the Work.
 
@@ -115,7 +140,7 @@ This inventory is generated from the locked, non-development dependency graph of
           excluding those notices that do not pertain to any part of
           the Derivative Works; and
 
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+      (d) If the Work includes a "NOTICE" text file as part of its
           distribution, then any Derivative Works that You distribute must
           include a readable copy of the attribution notices contained
           within such NOTICE file, excluding those notices that do not
@@ -154,7 +179,7 @@ This inventory is generated from the locked, non-development dependency graph of
 
    7. Disclaimer of Warranty. Unless required by applicable law or
       agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+      Contributor provides its Contributions) on an "AS IS" BASIS,
       WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
       implied, including, without limitation, any warranties or conditions
       of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -190,461 +215,53 @@ This inventory is generated from the locked, non-development dependency graph of
    APPENDIX: How to apply the Apache License to your work.
 
       To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-      replaced with your own identifying information. (Don&#x27;t include
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
       the brackets!)  The text should be enclosed in the appropriate
       comment syntax for the file format. We also recommend that a
       file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
+      same "printed page" as the copyright notice for easier
       identification within third-party archives.
 
-   Copyright 2023 Jacob Pratt et al.
 
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+   Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
    You may obtain a copy of the License at
 
        http://www.apache.org/licenses/LICENSE-2.0
 
    Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **deranged 0.5.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/deranged/0.5.8) (when published); [upstream](https://github.com/jhpratt/deranged)
-
-<details>
-<summary>License text</summary>
-<pre>
-
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      &quot;Object&quot; form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      &quot;Contribution&quot; shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-      replaced with your own identifying information. (Don&#x27;t include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright 2024 Jacob Pratt et al.
-
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **is-macro 0.3.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/is-macro/0.3.8) (when published); [upstream](https://github.com/dudykr/ddbase.git)
-
-<details>
-<summary>License text</summary>
-<pre>
-
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      &quot;Object&quot; form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      &quot;Contribution&quot; shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-      replaced with your own identifying information. (Don&#x27;t include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright [yyyy] [name of copyright owner]
-
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+   distributed under the License is distributed on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **furiosa-opt-python 0.1.0** — ``; [crates.io release](https://crates.io/crates/furiosa-opt-python/0.1.0) (when published)
-- **approx 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/approx/0.4.0) (when published); [upstream](https://github.com/brendanzab/approx)
-- **static_assertions 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/static_assertions/1.1.0) (when published); [upstream](https://github.com/nvzqz/static-assertions-rs)
+### License text variant 2
+
+#### Used by
+
+- **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
+- **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
+- **target-lexicon 0.13.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/target-lexicon/0.13.5); [upstream](https://github.com/bytecodealliance/target-lexicon)
+- **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
+- **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
+- **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
+
+#### Copyright notices
+
+- Copyright [yyyy] [name of copyright owner]
+  - **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
+  - **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
+  - **target-lexicon 0.13.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/target-lexicon/0.13.5); [upstream](https://github.com/bytecodealliance/target-lexicon)
+  - **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
+  - **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
+  - **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 
                                  Apache License
@@ -655,38 +272,38 @@ This inventory is generated from the locked, non-development dependency graph of
 
    1. Definitions.
 
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+      "License" shall mean the terms and conditions for use, reproduction,
       and distribution as defined by Sections 1 through 9 of this document.
 
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+      "Licensor" shall mean the copyright owner or entity authorized by
       the copyright owner that is granting the License.
 
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+      "Legal Entity" shall mean the union of the acting entity and all
       other entities that control, are controlled by, or are under common
       control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
+      "control" means (i) the power, direct or indirect, to cause the
       direction or management of such entity, whether by contract or
       otherwise, or (ii) ownership of fifty percent (50%) or more of the
       outstanding shares, or (iii) beneficial ownership of such entity.
 
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+      "You" (or "Your") shall mean an individual or Legal Entity
       exercising permissions granted by this License.
 
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
+      "Source" form shall mean the preferred form for making modifications,
       including but not limited to software source code, documentation
       source, and configuration files.
 
-      &quot;Object&quot; form shall mean any form resulting from mechanical
+      "Object" form shall mean any form resulting from mechanical
       transformation or translation of a Source form, including but
       not limited to compiled object code, generated documentation,
       and conversions to other media types.
 
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
+      "Work" shall mean the work of authorship, whether in Source or
       Object form, made available under the License, as indicated by a
       copyright notice that is included in or attached to the work
       (an example is provided in the Appendix below).
 
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+      "Derivative Works" shall mean any work, whether in Source or Object
       form, that is based on (or derived from) the Work and for which the
       editorial revisions, annotations, elaborations, or other modifications
       represent, as a whole, an original work of authorship. For the purposes
@@ -694,21 +311,21 @@ This inventory is generated from the locked, non-development dependency graph of
       separable from, or merely link (or bind by name) to the interfaces of,
       the Work and Derivative Works thereof.
 
-      &quot;Contribution&quot; shall mean any work of authorship, including
+      "Contribution" shall mean any work of authorship, including
       the original version of the Work and any modifications or additions
       to that Work or Derivative Works thereof, that is intentionally
       submitted to Licensor for inclusion in the Work by the copyright owner
       or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+      the copyright owner. For the purposes of this definition, "submitted"
       means any form of electronic, verbal, or written communication sent
       to the Licensor or its representatives, including but not limited to
       communication on electronic mailing lists, source code control systems,
       and issue tracking systems that are managed by, or on behalf of, the
       Licensor for the purpose of discussing and improving the Work, but
       excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+      designated in writing by the copyright owner as "Not a Contribution."
 
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+      "Contributor" shall mean Licensor and any individual or Legal Entity
       on behalf of whom a Contribution has been received by Licensor and
       subsequently incorporated within the Work.
 
@@ -752,7 +369,7 @@ This inventory is generated from the locked, non-development dependency graph of
           excluding those notices that do not pertain to any part of
           the Derivative Works; and
 
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+      (d) If the Work includes a "NOTICE" text file as part of its
           distribution, then any Derivative Works that You distribute must
           include a readable copy of the attribution notices contained
           within such NOTICE file, excluding those notices that do not
@@ -791,7 +408,7 @@ This inventory is generated from the locked, non-development dependency graph of
 
    7. Disclaimer of Warranty. Unless required by applicable law or
       agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+      Contributor provides its Contributions) on an "AS IS" BASIS,
       WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
       implied, including, without limitation, any warranties or conditions
       of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -827,241 +444,23 @@ This inventory is generated from the locked, non-development dependency graph of
    APPENDIX: How to apply the Apache License to your work.
 
       To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-      replaced with your own identifying information. (Don&#x27;t include
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
       the brackets!)  The text should be enclosed in the appropriate
       comment syntax for the file format. We also recommend that a
       file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
+      same "printed page" as the copyright notice for easier
       identification within third-party archives.
 
-   Copyright [yyyy] [name of copyright owner]
 
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+   Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
    You may obtain a copy of the License at
 
        http://www.apache.org/licenses/LICENSE-2.0
 
    Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1) (when published); [upstream](https://github.com/sunfishcode/linux-raw-sys)
-- **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4) (when published); [upstream](https://github.com/bytecodealliance/rustix)
-- **target-lexicon 0.13.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/target-lexicon/0.13.5) (when published); [upstream](https://github.com/bytecodealliance/target-lexicon)
-- **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1) (when published); [upstream](https://github.com/bytecodealliance/wasi)
-- **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12) (when published); [upstream](https://github.com/bytecodealliance/wasi-rs)
-- **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1) (when published); [upstream](https://github.com/bytecodealliance/wit-bindgen)
-
-<details>
-<summary>License text</summary>
-<pre>
-
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      &quot;Object&quot; form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      &quot;Contribution&quot; shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-      replaced with your own identifying information. (Don&#x27;t include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright [yyyy] [name of copyright owner]
-
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+   distributed under the License is distributed on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
@@ -1075,25 +474,51 @@ may redistribute such embedded portions in such Object form without complying
 with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
 
 In addition, if you combine or link compiled forms of this Software with
-software that is licensed under the GPLv2 (&quot;Combined Software&quot;) and if a
+software that is licensed under the GPLv2 ("Combined Software") and if a
 court of competent jurisdiction determines that the patent provision (Section
 3), the indemnity provision (Section 9) or other Section of the License
 conflicts with the conditions of the GPLv2, you may retroactively and
 prospectively choose to deem waived or otherwise exclude such Section(s) of
 the License, but only in their entirety and only with respect to the Combined
 Software.
-
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **unty 0.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unty/0.0.4) (when published); [upstream](https://github.com/bincode-org/unty)
+### License text variant 3
+
+#### Used by
+
+- **safetensors 0.4.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/safetensors/0.4.5); [upstream](https://github.com/huggingface/safetensors)
+- **windows-core 0.62.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-core/0.62.2); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-implement 0.60.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-implement/0.60.2); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-interface 0.59.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-interface/0.59.3); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-link 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-link/0.2.1); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-result 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-result/0.4.1); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-strings 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-strings/0.5.1); [upstream](https://github.com/microsoft/windows-rs)
+- **windows-sys 0.61.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.61.2); [upstream](https://github.com/microsoft/windows-rs)
+- **zerocopy 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy/0.8.56); [upstream](https://github.com/google/zerocopy)
+- **zerocopy-derive 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy-derive/0.8.56); [upstream](https://github.com/google/zerocopy)
+
+#### Copyright notices
+
+- Copyright (c) Microsoft Corporation.
+  - **windows-core 0.62.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-core/0.62.2); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-implement 0.60.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-implement/0.60.2); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-interface 0.59.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-interface/0.59.3); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-link 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-link/0.2.1); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-result 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-result/0.4.1); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-strings 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-strings/0.5.1); [upstream](https://github.com/microsoft/windows-rs)
+  - **windows-sys 0.61.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.61.2); [upstream](https://github.com/microsoft/windows-rs)
+- Copyright 2023 The Fuchsia Authors
+  - **zerocopy 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy/0.8.56); [upstream](https://github.com/google/zerocopy)
+  - **zerocopy-derive 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy-derive/0.8.56); [upstream](https://github.com/google/zerocopy)
+- Copyright [yyyy] [name of copyright owner]
+  - **safetensors 0.4.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/safetensors/0.4.5); [upstream](https://github.com/huggingface/safetensors)
 
 <details>
 <summary>License text</summary>
-<pre>
 
+<pre>
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -1102,38 +527,38 @@ Software.
 
    1. Definitions.
 
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+      "License" shall mean the terms and conditions for use, reproduction,
       and distribution as defined by Sections 1 through 9 of this document.
 
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+      "Licensor" shall mean the copyright owner or entity authorized by
       the copyright owner that is granting the License.
 
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+      "Legal Entity" shall mean the union of the acting entity and all
       other entities that control, are controlled by, or are under common
       control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
+      "control" means (i) the power, direct or indirect, to cause the
       direction or management of such entity, whether by contract or
       otherwise, or (ii) ownership of fifty percent (50%) or more of the
       outstanding shares, or (iii) beneficial ownership of such entity.
 
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+      "You" (or "Your") shall mean an individual or Legal Entity
       exercising permissions granted by this License.
 
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
+      "Source" form shall mean the preferred form for making modifications,
       including but not limited to software source code, documentation
       source, and configuration files.
 
-      &quot;Object&quot; form shall mean any form resulting from mechanical
+      "Object" form shall mean any form resulting from mechanical
       transformation or translation of a Source form, including but
       not limited to compiled object code, generated documentation,
       and conversions to other media types.
 
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
+      "Work" shall mean the work of authorship, whether in Source or
       Object form, made available under the License, as indicated by a
       copyright notice that is included in or attached to the work
       (an example is provided in the Appendix below).
 
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+      "Derivative Works" shall mean any work, whether in Source or Object
       form, that is based on (or derived from) the Work and for which the
       editorial revisions, annotations, elaborations, or other modifications
       represent, as a whole, an original work of authorship. For the purposes
@@ -1141,21 +566,21 @@ Software.
       separable from, or merely link (or bind by name) to the interfaces of,
       the Work and Derivative Works thereof.
 
-      &quot;Contribution&quot; shall mean any work of authorship, including
+      "Contribution" shall mean any work of authorship, including
       the original version of the Work and any modifications or additions
       to that Work or Derivative Works thereof, that is intentionally
       submitted to Licensor for inclusion in the Work by the copyright owner
       or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+      the copyright owner. For the purposes of this definition, "submitted"
       means any form of electronic, verbal, or written communication sent
       to the Licensor or its representatives, including but not limited to
       communication on electronic mailing lists, source code control systems,
       and issue tracking systems that are managed by, or on behalf of, the
       Licensor for the purpose of discussing and improving the Work, but
       excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+      designated in writing by the copyright owner as "Not a Contribution."
 
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+      "Contributor" shall mean Licensor and any individual or Legal Entity
       on behalf of whom a Contribution has been received by Licensor and
       subsequently incorporated within the Work.
 
@@ -1199,7 +624,7 @@ Software.
           excluding those notices that do not pertain to any part of
           the Derivative Works; and
 
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+      (d) If the Work includes a "NOTICE" text file as part of its
           distribution, then any Derivative Works that You distribute must
           include a readable copy of the attribution notices contained
           within such NOTICE file, excluding those notices that do not
@@ -1238,7 +663,7 @@ Software.
 
    7. Disclaimer of Warranty. Unless required by applicable law or
       agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+      Contributor provides its Contributions) on an "AS IS" BASIS,
       WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
       implied, including, without limitation, any warranties or conditions
       of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -1274,42 +699,53 @@ Software.
    APPENDIX: How to apply the Apache License to your work.
 
       To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-      replaced with your own identifying information. (Don&#x27;t include
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
       the brackets!)  The text should be enclosed in the appropriate
       comment syntax for the file format. We also recommend that a
       file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
+      same "printed page" as the copyright notice for easier
       identification within third-party archives.
 
-   Copyright 2023 Bincode
 
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+   Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
    You may obtain a copy of the License at
 
        http://www.apache.org/licenses/LICENSE-2.0
 
    Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+   distributed under the License is distributed on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **windows-core 0.62.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-core/0.62.2) (when published); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-implement 0.60.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-implement/0.60.2) (when published); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-interface 0.59.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-interface/0.59.3) (when published); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-link 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-link/0.2.1) (when published); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-result 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-result/0.4.1) (when published); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-strings 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-strings/0.5.1) (when published); [upstream](https://github.com/microsoft/windows-rs)
-- **windows-sys 0.61.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/windows-sys/0.61.2) (when published); [upstream](https://github.com/microsoft/windows-rs)
+### License text variant 4
+
+#### Used by
+
+- **serde_spanned 1.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_spanned/1.1.1); [upstream](https://github.com/toml-rs/toml)
+- **toml 1.1.6+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml/1.1.6+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+- **toml_datetime 1.1.1+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_datetime/1.1.1+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+- **toml_parser 1.1.3+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_parser/1.1.3+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+- **toml_writer 1.1.2+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_writer/1.1.2+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+- **winapi 0.3.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi/0.3.9); [upstream](https://github.com/retep998/winapi-rs)
+
+#### Copyright notices
+
+- Copyright {yyyy} {name of copyright owner}
+  - **serde_spanned 1.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_spanned/1.1.1); [upstream](https://github.com/toml-rs/toml)
+  - **toml 1.1.6+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml/1.1.6+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+  - **toml_datetime 1.1.1+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_datetime/1.1.1+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+  - **toml_parser 1.1.3+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_parser/1.1.3+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+  - **toml_writer 1.1.2+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_writer/1.1.2+spec-1.1.0); [upstream](https://github.com/toml-rs/toml)
+  - **winapi 0.3.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi/0.3.9); [upstream](https://github.com/retep998/winapi-rs)
 
 <details>
 <summary>License text</summary>
+
 <pre>
                                  Apache License
                            Version 2.0, January 2004
@@ -1319,38 +755,38 @@ Software.
 
    1. Definitions.
 
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+      "License" shall mean the terms and conditions for use, reproduction,
       and distribution as defined by Sections 1 through 9 of this document.
 
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+      "Licensor" shall mean the copyright owner or entity authorized by
       the copyright owner that is granting the License.
 
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+      "Legal Entity" shall mean the union of the acting entity and all
       other entities that control, are controlled by, or are under common
       control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
+      "control" means (i) the power, direct or indirect, to cause the
       direction or management of such entity, whether by contract or
       otherwise, or (ii) ownership of fifty percent (50%) or more of the
       outstanding shares, or (iii) beneficial ownership of such entity.
 
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+      "You" (or "Your") shall mean an individual or Legal Entity
       exercising permissions granted by this License.
 
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
+      "Source" form shall mean the preferred form for making modifications,
       including but not limited to software source code, documentation
       source, and configuration files.
 
-      &quot;Object&quot; form shall mean any form resulting from mechanical
+      "Object" form shall mean any form resulting from mechanical
       transformation or translation of a Source form, including but
       not limited to compiled object code, generated documentation,
       and conversions to other media types.
 
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
+      "Work" shall mean the work of authorship, whether in Source or
       Object form, made available under the License, as indicated by a
       copyright notice that is included in or attached to the work
       (an example is provided in the Appendix below).
 
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+      "Derivative Works" shall mean any work, whether in Source or Object
       form, that is based on (or derived from) the Work and for which the
       editorial revisions, annotations, elaborations, or other modifications
       represent, as a whole, an original work of authorship. For the purposes
@@ -1358,21 +794,21 @@ Software.
       separable from, or merely link (or bind by name) to the interfaces of,
       the Work and Derivative Works thereof.
 
-      &quot;Contribution&quot; shall mean any work of authorship, including
+      "Contribution" shall mean any work of authorship, including
       the original version of the Work and any modifications or additions
       to that Work or Derivative Works thereof, that is intentionally
       submitted to Licensor for inclusion in the Work by the copyright owner
       or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+      the copyright owner. For the purposes of this definition, "submitted"
       means any form of electronic, verbal, or written communication sent
       to the Licensor or its representatives, including but not limited to
       communication on electronic mailing lists, source code control systems,
       and issue tracking systems that are managed by, or on behalf of, the
       Licensor for the purpose of discussing and improving the Work, but
       excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+      designated in writing by the copyright owner as "Not a Contribution."
 
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+      "Contributor" shall mean Licensor and any individual or Legal Entity
       on behalf of whom a Contribution has been received by Licensor and
       subsequently incorporated within the Work.
 
@@ -1416,7 +852,7 @@ Software.
           excluding those notices that do not pertain to any part of
           the Derivative Works; and
 
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+      (d) If the Work includes a "NOTICE" text file as part of its
           distribution, then any Derivative Works that You distribute must
           include a readable copy of the attribution notices contained
           within such NOTICE file, excluding those notices that do not
@@ -1455,7 +891,7 @@ Software.
 
    7. Disclaimer of Warranty. Unless required by applicable law or
       agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+      Contributor provides its Contributions) on an "AS IS" BASIS,
       WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
       implied, including, without limitation, any warranties or conditions
       of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -1491,890 +927,221 @@ Software.
    APPENDIX: How to apply the Apache License to your work.
 
       To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-      replaced with your own identifying information. (Don&#x27;t include
+      boilerplate notice, with the fields enclosed by brackets "{}"
+      replaced with your own identifying information. (Don't include
       the brackets!)  The text should be enclosed in the appropriate
       comment syntax for the file format. We also recommend that a
       file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
+      same "printed page" as the copyright notice for easier
       identification within third-party archives.
 
-   Copyright (c) Microsoft Corporation.
 
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+   Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
    You may obtain a copy of the License at
 
        http://www.apache.org/licenses/LICENSE-2.0
 
    Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+   distributed under the License is distributed on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **zerocopy-derive 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy-derive/0.8.56) (when published); [upstream](https://github.com/google/zerocopy)
-- **zerocopy 0.8.56** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zerocopy/0.8.56) (when published); [upstream](https://github.com/google/zerocopy)
+### License text variant 5
+
+#### Used by
+
+- **ahash 0.8.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ahash/0.8.12); [upstream](https://github.com/tkaitchuck/ahash)
+- **arc-swap 1.9.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arc-swap/1.9.2); [upstream](https://github.com/vorner/arc-swap)
+- **arrayvec 0.7.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arrayvec/0.7.8); [upstream](https://github.com/bluss/arrayvec)
+- **ascii-canvas 4.0.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ascii-canvas/4.0.0); [upstream](https://github.com/lalrpop/ascii-canvas)
+- **autocfg 1.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/autocfg/1.5.1); [upstream](https://github.com/cuviper/autocfg)
+- **bitflags 1.3.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/1.3.2); [upstream](https://github.com/bitflags/bitflags)
+- **bitflags 2.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/2.13.1); [upstream](https://github.com/bitflags/bitflags)
+- **bumpalo 3.20.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bumpalo/3.20.3); [upstream](https://github.com/fitzgen/bumpalo)
+- **cc 1.4.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cc/1.4.4); [upstream](https://github.com/rust-lang/cc-rs)
+- **cfg-if 1.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg-if/1.0.4); [upstream](https://github.com/rust-lang/cfg-if)
+- **core-foundation-sys 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core-foundation-sys/0.8.7); [upstream](https://github.com/servo/core-foundation-rs)
+- **crossbeam-channel 0.5.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-channel/0.5.16); [upstream](https://github.com/crossbeam-rs/crossbeam)
+- **crossbeam-deque 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-deque/0.8.7); [upstream](https://github.com/crossbeam-rs/crossbeam)
+- **crossbeam-epoch 0.9.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-epoch/0.9.20); [upstream](https://github.com/crossbeam-rs/crossbeam)
+- **crossbeam-utils 0.8.22** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-utils/0.8.22); [upstream](https://github.com/crossbeam-rs/crossbeam)
+- **either 1.18.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/either/1.18.0); [upstream](https://github.com/rayon-rs/either)
+- **ena 0.14.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ena/0.14.4); [upstream](https://github.com/rust-lang/ena)
+- **equivalent 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/equivalent/1.0.2); [upstream](https://github.com/indexmap-rs/equivalent)
+- **errno 0.3.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/errno/0.3.14); [upstream](https://github.com/lambda-fairy/rust-errno)
+- **find-msvc-tools 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/find-msvc-tools/0.1.11); [upstream](https://github.com/rust-lang/cc-rs)
+- **fixedbitset 0.5.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/fixedbitset/0.5.7); [upstream](https://github.com/petgraph/fixedbitset)
+- **futures-core 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- **futures-executor 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- **futures-task 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- **futures-util 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- **getopts 0.2.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getopts/0.2.24); [upstream](https://github.com/rust-lang/getopts)
+- **hashbrown 0.14.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.14.5); [upstream](https://github.com/rust-lang/hashbrown)
+- **hashbrown 0.17.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.17.1); [upstream](https://github.com/rust-lang/hashbrown)
+- **heck 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/heck/0.5.0); [upstream](https://github.com/withoutboats/heck)
+- **iana-time-zone 0.1.65** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone/0.1.65); [upstream](https://github.com/strawlab/iana-time-zone)
+- **iana-time-zone-haiku 0.1.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone-haiku/0.1.2); [upstream](https://github.com/strawlab/iana-time-zone)
+- **indexmap 2.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indexmap/2.14.0); [upstream](https://github.com/indexmap-rs/indexmap)
+- **io-uring 0.6.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/io-uring/0.6.4); [upstream](https://github.com/tokio-rs/io-uring)
+- **itertools 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.11.0); [upstream](https://github.com/rust-itertools/itertools)
+- **itertools 0.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.14.0); [upstream](https://github.com/rust-itertools/itertools)
+- **itertools 0.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.15.0); [upstream](https://github.com/rust-itertools/itertools)
+- **js-sys 0.3.106** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/js-sys/0.3.106); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
+- **lalrpop 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
+- **lalrpop-util 0.20.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.20.2); [upstream](https://github.com/lalrpop/lalrpop)
+- **lalrpop-util 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
+- **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
+- **lock_api 0.4.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lock_api/0.4.14); [upstream](https://github.com/Amanieu/parking_lot)
+- **log 0.4.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/log/0.4.34); [upstream](https://github.com/rust-lang/log)
+- **maplit 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/maplit/1.0.2); [upstream](https://github.com/bluss/maplit)
+- **matrixmultiply 0.3.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/matrixmultiply/0.3.11); [upstream](https://github.com/bluss/matrixmultiply/)
+- **memmap2 0.9.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memmap2/0.9.11); [upstream](https://github.com/RazrFalcon/memmap2-rs)
+- **ndarray 0.15.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ndarray/0.15.6); [upstream](https://github.com/rust-ndarray/ndarray)
+- **num-bigint 0.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-bigint/0.4.8); [upstream](https://github.com/rust-num/num-bigint)
+- **num-complex 0.4.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-complex/0.4.6); [upstream](https://github.com/rust-num/num-complex)
+- **num-integer 0.1.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-integer/0.1.47); [upstream](https://github.com/rust-num/num-integer)
+- **num-traits 0.2.19** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-traits/0.2.19); [upstream](https://github.com/rust-num/num-traits)
+- **once_cell 1.21.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/once_cell/1.21.4); [upstream](https://github.com/matklad/once_cell)
+- **parking_lot 0.12.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot/0.12.5); [upstream](https://github.com/Amanieu/parking_lot)
+- **parking_lot_core 0.9.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot_core/0.9.12); [upstream](https://github.com/Amanieu/parking_lot)
+- **petgraph 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/petgraph/0.7.1); [upstream](https://github.com/petgraph/petgraph)
+- **pyo3-log 0.13.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-log/0.13.4); [upstream](https://github.com/vorner/pyo3-log)
+- **rawpointer 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rawpointer/0.2.1); [upstream](https://github.com/bluss/rawpointer/)
+- **rayon 1.12.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon/1.12.0); [upstream](https://github.com/rayon-rs/rayon)
+- **rayon-core 1.13.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon-core/1.13.0); [upstream](https://github.com/rayon-rs/rayon)
+- **regex 1.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex/1.13.1); [upstream](https://github.com/rust-lang/regex)
+- **regex-automata 0.4.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-automata/0.4.18); [upstream](https://github.com/rust-lang/regex)
+- **regex-syntax 0.8.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-syntax/0.8.11); [upstream](https://github.com/rust-lang/regex)
+- **rustc-hash 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/1.1.0); [upstream](https://github.com/rust-lang-nursery/rustc-hash)
+- **rustc_version 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc_version/0.4.1); [upstream](https://github.com/djc/rustc-version-rs)
+- **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
+- **scopeguard 1.2.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/scopeguard/1.2.0); [upstream](https://github.com/bluss/scopeguard)
+- **signal-hook-registry 1.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/signal-hook-registry/1.4.8); [upstream](https://github.com/vorner/signal-hook)
+- **smallvec 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smallvec/1.15.2); [upstream](https://github.com/servo/rust-smallvec)
+- **socket2 0.6.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/socket2/0.6.5); [upstream](https://github.com/rust-lang/socket2)
+- **string_cache 0.8.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/string_cache/0.8.9); [upstream](https://github.com/servo/string-cache)
+- **syn 1.0.109** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/1.0.109); [upstream](https://github.com/dtolnay/syn)
+- **term 1.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/term/1.2.1); [upstream](https://github.com/Stebalien/term)
+- **typenum 1.20.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typenum/1.20.1); [upstream](https://github.com/paholg/typenum)
+- **unicode-width 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-width/0.2.2); [upstream](https://github.com/unicode-rs/unicode-width)
+- **unicode-xid 0.2.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-xid/0.2.6); [upstream](https://github.com/unicode-rs/unicode-xid)
+- **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+- **unicode_names2_generator 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2_generator/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+- **version_check 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/version_check/0.9.5); [upstream](https://github.com/SergioBenitez/version_check)
+- **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
+- **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
+- **wasm-bindgen 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen)
+- **wasm-bindgen-macro 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro)
+- **wasm-bindgen-macro-support 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro-support/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support)
+- **wasm-bindgen-shared 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-shared/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
+- **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
+
+#### Copyright notices
+
+- Copyright (c) 2016 Alex Crichton
+  - **futures-core 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-executor 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-task 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-util 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- Copyright (c) 2017 The Tokio Authors
+  - **futures-core 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-executor 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-task 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+  - **futures-util 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34); [upstream](https://github.com/rust-lang/futures-rs)
+- Copyright 2014 Paho Lurie-Gregg
+  - **typenum 1.20.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typenum/1.20.1); [upstream](https://github.com/paholg/typenum)
+- Copyright 2019 quininer kel
+  - **io-uring 0.6.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/io-uring/0.6.4); [upstream](https://github.com/tokio-rs/io-uring)
+- Copyright 2020 Andrew Straw
+  - **iana-time-zone 0.1.65** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone/0.1.65); [upstream](https://github.com/strawlab/iana-time-zone)
+  - **iana-time-zone-haiku 0.1.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone-haiku/0.1.2); [upstream](https://github.com/strawlab/iana-time-zone)
+- Copyright [2015] [Dan Burkert]
+  - **memmap2 0.9.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memmap2/0.9.11); [upstream](https://github.com/RazrFalcon/memmap2-rs)
+- Copyright [yyyy] [name of copyright owner]
+  - **ahash 0.8.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ahash/0.8.12); [upstream](https://github.com/tkaitchuck/ahash)
+  - **arc-swap 1.9.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arc-swap/1.9.2); [upstream](https://github.com/vorner/arc-swap)
+  - **arrayvec 0.7.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arrayvec/0.7.8); [upstream](https://github.com/bluss/arrayvec)
+  - **ascii-canvas 4.0.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ascii-canvas/4.0.0); [upstream](https://github.com/lalrpop/ascii-canvas)
+  - **autocfg 1.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/autocfg/1.5.1); [upstream](https://github.com/cuviper/autocfg)
+  - **bitflags 1.3.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/1.3.2); [upstream](https://github.com/bitflags/bitflags)
+  - **bitflags 2.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/2.13.1); [upstream](https://github.com/bitflags/bitflags)
+  - **bumpalo 3.20.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bumpalo/3.20.3); [upstream](https://github.com/fitzgen/bumpalo)
+  - **cc 1.4.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cc/1.4.4); [upstream](https://github.com/rust-lang/cc-rs)
+  - **cfg-if 1.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg-if/1.0.4); [upstream](https://github.com/rust-lang/cfg-if)
+  - **core-foundation-sys 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core-foundation-sys/0.8.7); [upstream](https://github.com/servo/core-foundation-rs)
+  - **crossbeam-channel 0.5.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-channel/0.5.16); [upstream](https://github.com/crossbeam-rs/crossbeam)
+  - **crossbeam-deque 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-deque/0.8.7); [upstream](https://github.com/crossbeam-rs/crossbeam)
+  - **crossbeam-epoch 0.9.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-epoch/0.9.20); [upstream](https://github.com/crossbeam-rs/crossbeam)
+  - **crossbeam-utils 0.8.22** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-utils/0.8.22); [upstream](https://github.com/crossbeam-rs/crossbeam)
+  - **either 1.18.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/either/1.18.0); [upstream](https://github.com/rayon-rs/either)
+  - **ena 0.14.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ena/0.14.4); [upstream](https://github.com/rust-lang/ena)
+  - **equivalent 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/equivalent/1.0.2); [upstream](https://github.com/indexmap-rs/equivalent)
+  - **errno 0.3.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/errno/0.3.14); [upstream](https://github.com/lambda-fairy/rust-errno)
+  - **find-msvc-tools 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/find-msvc-tools/0.1.11); [upstream](https://github.com/rust-lang/cc-rs)
+  - **fixedbitset 0.5.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/fixedbitset/0.5.7); [upstream](https://github.com/petgraph/fixedbitset)
+  - **getopts 0.2.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getopts/0.2.24); [upstream](https://github.com/rust-lang/getopts)
+  - **hashbrown 0.14.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.14.5); [upstream](https://github.com/rust-lang/hashbrown)
+  - **hashbrown 0.17.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.17.1); [upstream](https://github.com/rust-lang/hashbrown)
+  - **heck 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/heck/0.5.0); [upstream](https://github.com/withoutboats/heck)
+  - **indexmap 2.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indexmap/2.14.0); [upstream](https://github.com/indexmap-rs/indexmap)
+  - **itertools 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.11.0); [upstream](https://github.com/rust-itertools/itertools)
+  - **itertools 0.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.14.0); [upstream](https://github.com/rust-itertools/itertools)
+  - **itertools 0.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.15.0); [upstream](https://github.com/rust-itertools/itertools)
+  - **js-sys 0.3.106** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/js-sys/0.3.106); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
+  - **lalrpop 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
+  - **lalrpop-util 0.20.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.20.2); [upstream](https://github.com/lalrpop/lalrpop)
+  - **lalrpop-util 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.22.2); [upstream](https://github.com/lalrpop/lalrpop)
+  - **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1); [upstream](https://github.com/sunfishcode/linux-raw-sys)
+  - **lock_api 0.4.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lock_api/0.4.14); [upstream](https://github.com/Amanieu/parking_lot)
+  - **log 0.4.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/log/0.4.34); [upstream](https://github.com/rust-lang/log)
+  - **maplit 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/maplit/1.0.2); [upstream](https://github.com/bluss/maplit)
+  - **matrixmultiply 0.3.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/matrixmultiply/0.3.11); [upstream](https://github.com/bluss/matrixmultiply/)
+  - **ndarray 0.15.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ndarray/0.15.6); [upstream](https://github.com/rust-ndarray/ndarray)
+  - **num-bigint 0.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-bigint/0.4.8); [upstream](https://github.com/rust-num/num-bigint)
+  - **num-complex 0.4.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-complex/0.4.6); [upstream](https://github.com/rust-num/num-complex)
+  - **num-integer 0.1.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-integer/0.1.47); [upstream](https://github.com/rust-num/num-integer)
+  - **num-traits 0.2.19** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-traits/0.2.19); [upstream](https://github.com/rust-num/num-traits)
+  - **once_cell 1.21.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/once_cell/1.21.4); [upstream](https://github.com/matklad/once_cell)
+  - **parking_lot 0.12.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot/0.12.5); [upstream](https://github.com/Amanieu/parking_lot)
+  - **parking_lot_core 0.9.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot_core/0.9.12); [upstream](https://github.com/Amanieu/parking_lot)
+  - **petgraph 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/petgraph/0.7.1); [upstream](https://github.com/petgraph/petgraph)
+  - **pyo3-log 0.13.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-log/0.13.4); [upstream](https://github.com/vorner/pyo3-log)
+  - **rawpointer 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rawpointer/0.2.1); [upstream](https://github.com/bluss/rawpointer/)
+  - **rayon 1.12.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon/1.12.0); [upstream](https://github.com/rayon-rs/rayon)
+  - **rayon-core 1.13.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon-core/1.13.0); [upstream](https://github.com/rayon-rs/rayon)
+  - **regex 1.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex/1.13.1); [upstream](https://github.com/rust-lang/regex)
+  - **regex-automata 0.4.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-automata/0.4.18); [upstream](https://github.com/rust-lang/regex)
+  - **regex-syntax 0.8.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-syntax/0.8.11); [upstream](https://github.com/rust-lang/regex)
+  - **rustc-hash 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/1.1.0); [upstream](https://github.com/rust-lang-nursery/rustc-hash)
+  - **rustc_version 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc_version/0.4.1); [upstream](https://github.com/djc/rustc-version-rs)
+  - **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4); [upstream](https://github.com/bytecodealliance/rustix)
+  - **scopeguard 1.2.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/scopeguard/1.2.0); [upstream](https://github.com/bluss/scopeguard)
+  - **signal-hook-registry 1.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/signal-hook-registry/1.4.8); [upstream](https://github.com/vorner/signal-hook)
+  - **smallvec 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smallvec/1.15.2); [upstream](https://github.com/servo/rust-smallvec)
+  - **socket2 0.6.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/socket2/0.6.5); [upstream](https://github.com/rust-lang/socket2)
+  - **string_cache 0.8.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/string_cache/0.8.9); [upstream](https://github.com/servo/string-cache)
+  - **syn 1.0.109** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/1.0.109); [upstream](https://github.com/dtolnay/syn)
+  - **term 1.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/term/1.2.1); [upstream](https://github.com/Stebalien/term)
+  - **unicode-width 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-width/0.2.2); [upstream](https://github.com/unicode-rs/unicode-width)
+  - **unicode-xid 0.2.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-xid/0.2.6); [upstream](https://github.com/unicode-rs/unicode-xid)
+  - **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+  - **unicode_names2_generator 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2_generator/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+  - **version_check 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/version_check/0.9.5); [upstream](https://github.com/SergioBenitez/version_check)
+  - **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1); [upstream](https://github.com/bytecodealliance/wasi)
+  - **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12); [upstream](https://github.com/bytecodealliance/wasi-rs)
+  - **wasm-bindgen 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen)
+  - **wasm-bindgen-macro 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro)
+  - **wasm-bindgen-macro-support 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro-support/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support)
+  - **wasm-bindgen-shared 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-shared/0.2.129); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
+  - **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1); [upstream](https://github.com/bytecodealliance/wit-bindgen)
 
 <details>
 <summary>License text</summary>
-<pre>
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
 
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      &quot;Object&quot; form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      &quot;Contribution&quot; shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-      replaced with your own identifying information. (Don&#x27;t include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright 2023 The Fuchsia Authors
-
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **safetensors 0.4.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/safetensors/0.4.5) (when published); [upstream](https://github.com/huggingface/safetensors)
-
-<details>
-<summary>License text</summary>
-<pre>
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      &quot;Object&quot; form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      &quot;Contribution&quot; shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-      replaced with your own identifying information. (Don&#x27;t include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright [yyyy] [name of copyright owner]
-
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **winapi 0.3.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi/0.3.9) (when published); [upstream](https://github.com/retep998/winapi-rs)
-
-<details>
-<summary>License text</summary>
-<pre>
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      &quot;Object&quot; form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      &quot;Contribution&quot; shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;{}&quot;
-      replaced with your own identifying information. (Don&#x27;t include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright {yyyy} {name of copyright owner}
-
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **serde_spanned 1.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_spanned/1.1.1) (when published); [upstream](https://github.com/toml-rs/toml)
-- **toml 1.1.6+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml/1.1.6+spec-1.1.0) (when published); [upstream](https://github.com/toml-rs/toml)
-- **toml_datetime 1.1.1+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_datetime/1.1.1+spec-1.1.0) (when published); [upstream](https://github.com/toml-rs/toml)
-- **toml_parser 1.1.3+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_parser/1.1.3+spec-1.1.0) (when published); [upstream](https://github.com/toml-rs/toml)
-- **toml_writer 1.1.2+spec-1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/toml_writer/1.1.2+spec-1.1.0) (when published); [upstream](https://github.com/toml-rs/toml)
-
-<details>
-<summary>License text</summary>
-<pre>
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      &quot;control&quot; means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      &quot;Source&quot; form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      &quot;Object&quot; form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      &quot;Work&quot; shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      &quot;Contribution&quot; shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets &quot;{}&quot;
-      replaced with your own identifying information. (Don&#x27;t include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same &quot;printed page&quot; as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright {yyyy} {name of copyright owner}
-
-   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **futures-core 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-core/0.3.34) (when published); [upstream](https://github.com/rust-lang/futures-rs)
-- **futures-executor 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-executor/0.3.34) (when published); [upstream](https://github.com/rust-lang/futures-rs)
-- **futures-task 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-task/0.3.34) (when published); [upstream](https://github.com/rust-lang/futures-rs)
-- **futures-util 0.3.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/futures-util/0.3.34) (when published); [upstream](https://github.com/rust-lang/futures-rs)
-
-<details>
-<summary>License text</summary>
 <pre>
                               Apache License
                         Version 2.0, January 2004
@@ -2384,38 +1151,38 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 1. Definitions.
 
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+   "License" shall mean the terms and conditions for use, reproduction,
    and distribution as defined by Sections 1 through 9 of this document.
 
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+   "Licensor" shall mean the copyright owner or entity authorized by
    the copyright owner that is granting the License.
 
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+   "Legal Entity" shall mean the union of the acting entity and all
    other entities that control, are controlled by, or are under common
    control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
+   "control" means (i) the power, direct or indirect, to cause the
    direction or management of such entity, whether by contract or
    otherwise, or (ii) ownership of fifty percent (50%) or more of the
    outstanding shares, or (iii) beneficial ownership of such entity.
 
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+   "You" (or "Your") shall mean an individual or Legal Entity
    exercising permissions granted by this License.
 
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
+   "Source" form shall mean the preferred form for making modifications,
    including but not limited to software source code, documentation
    source, and configuration files.
 
-   &quot;Object&quot; form shall mean any form resulting from mechanical
+   "Object" form shall mean any form resulting from mechanical
    transformation or translation of a Source form, including but
    not limited to compiled object code, generated documentation,
    and conversions to other media types.
 
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
+   "Work" shall mean the work of authorship, whether in Source or
    Object form, made available under the License, as indicated by a
    copyright notice that is included in or attached to the work
    (an example is provided in the Appendix below).
 
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+   "Derivative Works" shall mean any work, whether in Source or Object
    form, that is based on (or derived from) the Work and for which the
    editorial revisions, annotations, elaborations, or other modifications
    represent, as a whole, an original work of authorship. For the purposes
@@ -2423,21 +1190,21 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
    separable from, or merely link (or bind by name) to the interfaces of,
    the Work and Derivative Works thereof.
 
-   &quot;Contribution&quot; shall mean any work of authorship, including
+   "Contribution" shall mean any work of authorship, including
    the original version of the Work and any modifications or additions
    to that Work or Derivative Works thereof, that is intentionally
    submitted to Licensor for inclusion in the Work by the copyright owner
    or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+   the copyright owner. For the purposes of this definition, "submitted"
    means any form of electronic, verbal, or written communication sent
    to the Licensor or its representatives, including but not limited to
    communication on electronic mailing lists, source code control systems,
    and issue tracking systems that are managed by, or on behalf of, the
    Licensor for the purpose of discussing and improving the Work, but
    excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+   designated in writing by the copyright owner as "Not a Contribution."
 
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+   "Contributor" shall mean Licensor and any individual or Legal Entity
    on behalf of whom a Contribution has been received by Licensor and
    subsequently incorporated within the Work.
 
@@ -2481,7 +1248,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
        excluding those notices that do not pertain to any part of
        the Derivative Works; and
 
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+   (d) If the Work includes a "NOTICE" text file as part of its
        distribution, then any Derivative Works that You distribute must
        include a readable copy of the attribution notices contained
        within such NOTICE file, excluding those notices that do not
@@ -2520,7 +1287,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 7. Disclaimer of Warranty. Unless required by applicable law or
    agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+   Contributor provides its Contributions) on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
    implied, including, without limitation, any warranties or conditions
    of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -2556,37 +1323,45 @@ END OF TERMS AND CONDITIONS
 APPENDIX: How to apply the Apache License to your work.
 
    To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
    the brackets!)  The text should be enclosed in the appropriate
    comment syntax for the file format. We also recommend that a
    file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
+   same "printed page" as the copyright notice for easier
    identification within third-party archives.
 
-Copyright (c) 2016 Alex Crichton
-Copyright (c) 2017 The Tokio Authors
 
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
 	http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **typenum 1.20.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typenum/1.20.1) (when published); [upstream](https://github.com/paholg/typenum)
+### License text variant 6
+
+#### Used by
+
+- **bit-set 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-set/0.8.0); [upstream](https://github.com/contain-rs/bit-set)
+- **bit-vec 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-vec/0.8.0); [upstream](https://github.com/contain-rs/bit-vec)
+
+#### Copyright notices
+
+- Copyright [yyyy] [name of copyright owner]
+  - **bit-set 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-set/0.8.0); [upstream](https://github.com/contain-rs/bit-set)
+  - **bit-vec 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-vec/0.8.0); [upstream](https://github.com/contain-rs/bit-vec)
 
 <details>
 <summary>License text</summary>
+
 <pre>
                               Apache License
                         Version 2.0, January 2004
@@ -2596,38 +1371,38 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 1. Definitions.
 
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+   "License" shall mean the terms and conditions for use, reproduction,
    and distribution as defined by Sections 1 through 9 of this document.
 
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+   "Licensor" shall mean the copyright owner or entity authorized by
    the copyright owner that is granting the License.
 
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+   "Legal Entity" shall mean the union of the acting entity and all
    other entities that control, are controlled by, or are under common
    control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
+   "control" means (i) the power, direct or indirect, to cause the
    direction or management of such entity, whether by contract or
    otherwise, or (ii) ownership of fifty percent (50%) or more of the
    outstanding shares, or (iii) beneficial ownership of such entity.
 
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+   "You" (or "Your") shall mean an individual or Legal Entity
    exercising permissions granted by this License.
 
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
+   "Source" form shall mean the preferred form for making modifications,
    including but not limited to software source code, documentation
    source, and configuration files.
 
-   &quot;Object&quot; form shall mean any form resulting from mechanical
+   "Object" form shall mean any form resulting from mechanical
    transformation or translation of a Source form, including but
    not limited to compiled object code, generated documentation,
    and conversions to other media types.
 
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
+   "Work" shall mean the work of authorship, whether in Source or
    Object form, made available under the License, as indicated by a
    copyright notice that is included in or attached to the work
    (an example is provided in the Appendix below).
 
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+   "Derivative Works" shall mean any work, whether in Source or Object
    form, that is based on (or derived from) the Work and for which the
    editorial revisions, annotations, elaborations, or other modifications
    represent, as a whole, an original work of authorship. For the purposes
@@ -2635,21 +1410,21 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
    separable from, or merely link (or bind by name) to the interfaces of,
    the Work and Derivative Works thereof.
 
-   &quot;Contribution&quot; shall mean any work of authorship, including
+   "Contribution" shall mean any work of authorship, including
    the original version of the Work and any modifications or additions
    to that Work or Derivative Works thereof, that is intentionally
    submitted to Licensor for inclusion in the Work by the copyright owner
    or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+   the copyright owner. For the purposes of this definition, "submitted"
    means any form of electronic, verbal, or written communication sent
    to the Licensor or its representatives, including but not limited to
    communication on electronic mailing lists, source code control systems,
    and issue tracking systems that are managed by, or on behalf of, the
    Licensor for the purpose of discussing and improving the Work, but
    excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+   designated in writing by the copyright owner as "Not a Contribution."
 
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+   "Contributor" shall mean Licensor and any individual or Legal Entity
    on behalf of whom a Contribution has been received by Licensor and
    subsequently incorporated within the Work.
 
@@ -2693,7 +1468,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
        excluding those notices that do not pertain to any part of
        the Derivative Works; and
 
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+   (d) If the Work includes a "NOTICE" text file as part of its
        distribution, then any Derivative Works that You distribute must
        include a readable copy of the attribution notices contained
        within such NOTICE file, excluding those notices that do not
@@ -2732,7 +1507,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 7. Disclaimer of Warranty. Unless required by applicable law or
    agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+   Contributor provides its Contributions) on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
    implied, including, without limitation, any warranties or conditions
    of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -2768,1383 +1543,56 @@ END OF TERMS AND CONDITIONS
 APPENDIX: How to apply the Apache License to your work.
 
    To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
    the brackets!)  The text should be enclosed in the appropriate
    comment syntax for the file format. We also recommend that a
    file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
+   same "printed page" as the copyright notice for easier
    identification within third-party archives.
 
-Copyright 2014 Paho Lurie-Gregg
 
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **ppv-lite86 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ppv-lite86/0.2.21) (when published); [upstream](https://github.com/cryptocorrosion/cryptocorrosion)
-
-<details>
-<summary>License text</summary>
-<pre>
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   &quot;Object&quot; form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   &quot;Contribution&quot; shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-   To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
-   the brackets!)  The text should be enclosed in the appropriate
-   comment syntax for the file format. We also recommend that a
-   file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
-   identification within third-party archives.
-
-Copyright 2019 The CryptoCorrosion Contributors
-
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-   http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **io-uring 0.6.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/io-uring/0.6.4) (when published); [upstream](https://github.com/tokio-rs/io-uring)
-
-<details>
-<summary>License text</summary>
-<pre>
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   &quot;Object&quot; form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   &quot;Contribution&quot; shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-   To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
-   the brackets!)  The text should be enclosed in the appropriate
-   comment syntax for the file format. We also recommend that a
-   file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
-   identification within third-party archives.
-
-Copyright 2019 quininer kel
-
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **iana-time-zone-haiku 0.1.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone-haiku/0.1.2) (when published); [upstream](https://github.com/strawlab/iana-time-zone)
-- **iana-time-zone 0.1.65** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/iana-time-zone/0.1.65) (when published); [upstream](https://github.com/strawlab/iana-time-zone)
-
-<details>
-<summary>License text</summary>
-<pre>
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   &quot;Object&quot; form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   &quot;Contribution&quot; shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-   To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
-   the brackets!)  The text should be enclosed in the appropriate
-   comment syntax for the file format. We also recommend that a
-   file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
-   identification within third-party archives.
-
-Copyright 2020 Andrew Straw
-
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **memmap2 0.9.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memmap2/0.9.11) (when published); [upstream](https://github.com/RazrFalcon/memmap2-rs)
-
-<details>
-<summary>License text</summary>
-<pre>
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   &quot;Object&quot; form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   &quot;Contribution&quot; shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-   To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
-   the brackets!)  The text should be enclosed in the appropriate
-   comment syntax for the file format. We also recommend that a
-   file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
-   identification within third-party archives.
-
-Copyright [2015] [Dan Burkert]
-
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **ahash 0.8.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ahash/0.8.12) (when published); [upstream](https://github.com/tkaitchuck/ahash)
-- **arc-swap 1.9.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arc-swap/1.9.2) (when published); [upstream](https://github.com/vorner/arc-swap)
-- **arrayvec 0.7.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/arrayvec/0.7.8) (when published); [upstream](https://github.com/bluss/arrayvec)
-- **ascii-canvas 4.0.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ascii-canvas/4.0.0) (when published); [upstream](https://github.com/lalrpop/ascii-canvas)
-- **autocfg 1.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/autocfg/1.5.1) (when published); [upstream](https://github.com/cuviper/autocfg)
-- **bitflags 1.3.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/1.3.2) (when published); [upstream](https://github.com/bitflags/bitflags)
-- **bitflags 2.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bitflags/2.13.1) (when published); [upstream](https://github.com/bitflags/bitflags)
-- **bumpalo 3.20.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bumpalo/3.20.3) (when published); [upstream](https://github.com/fitzgen/bumpalo)
-- **cc 1.4.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cc/1.4.4) (when published); [upstream](https://github.com/rust-lang/cc-rs)
-- **cfg-if 1.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg-if/1.0.4) (when published); [upstream](https://github.com/rust-lang/cfg-if)
-- **core-foundation-sys 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core-foundation-sys/0.8.7) (when published); [upstream](https://github.com/servo/core-foundation-rs)
-- **crossbeam-channel 0.5.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-channel/0.5.16) (when published); [upstream](https://github.com/crossbeam-rs/crossbeam)
-- **crossbeam-deque 0.8.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-deque/0.8.7) (when published); [upstream](https://github.com/crossbeam-rs/crossbeam)
-- **crossbeam-epoch 0.9.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-epoch/0.9.20) (when published); [upstream](https://github.com/crossbeam-rs/crossbeam)
-- **crossbeam-utils 0.8.22** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crossbeam-utils/0.8.22) (when published); [upstream](https://github.com/crossbeam-rs/crossbeam)
-- **either 1.18.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/either/1.18.0) (when published); [upstream](https://github.com/rayon-rs/either)
-- **ena 0.14.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ena/0.14.4) (when published); [upstream](https://github.com/rust-lang/ena)
-- **equivalent 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/equivalent/1.0.2) (when published); [upstream](https://github.com/indexmap-rs/equivalent)
-- **errno 0.3.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/errno/0.3.14) (when published); [upstream](https://github.com/lambda-fairy/rust-errno)
-- **find-msvc-tools 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/find-msvc-tools/0.1.11) (when published); [upstream](https://github.com/rust-lang/cc-rs)
-- **fixedbitset 0.5.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/fixedbitset/0.5.7) (when published); [upstream](https://github.com/petgraph/fixedbitset)
-- **getopts 0.2.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getopts/0.2.24) (when published); [upstream](https://github.com/rust-lang/getopts)
-- **hashbrown 0.14.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.14.5) (when published); [upstream](https://github.com/rust-lang/hashbrown)
-- **hashbrown 0.17.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/hashbrown/0.17.1) (when published); [upstream](https://github.com/rust-lang/hashbrown)
-- **heck 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/heck/0.5.0) (when published); [upstream](https://github.com/withoutboats/heck)
-- **indexmap 2.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indexmap/2.14.0) (when published); [upstream](https://github.com/indexmap-rs/indexmap)
-- **itertools 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.11.0) (when published); [upstream](https://github.com/rust-itertools/itertools)
-- **itertools 0.14.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.14.0) (when published); [upstream](https://github.com/rust-itertools/itertools)
-- **itertools 0.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itertools/0.15.0) (when published); [upstream](https://github.com/rust-itertools/itertools)
-- **js-sys 0.3.106** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/js-sys/0.3.106) (when published); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
-- **lalrpop-util 0.20.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.20.2) (when published); [upstream](https://github.com/lalrpop/lalrpop)
-- **lalrpop-util 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop-util/0.22.2) (when published); [upstream](https://github.com/lalrpop/lalrpop)
-- **lalrpop 0.22.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lalrpop/0.22.2) (when published); [upstream](https://github.com/lalrpop/lalrpop)
-- **linux-raw-sys 0.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/linux-raw-sys/0.12.1) (when published); [upstream](https://github.com/sunfishcode/linux-raw-sys)
-- **lock_api 0.4.14** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lock_api/0.4.14) (when published); [upstream](https://github.com/Amanieu/parking_lot)
-- **log 0.4.34** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/log/0.4.34) (when published); [upstream](https://github.com/rust-lang/log)
-- **maplit 1.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/maplit/1.0.2) (when published); [upstream](https://github.com/bluss/maplit)
-- **matrixmultiply 0.3.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/matrixmultiply/0.3.11) (when published); [upstream](https://github.com/bluss/matrixmultiply/)
-- **ndarray 0.15.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ndarray/0.15.6) (when published); [upstream](https://github.com/rust-ndarray/ndarray)
-- **num-bigint 0.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-bigint/0.4.8) (when published); [upstream](https://github.com/rust-num/num-bigint)
-- **num-complex 0.4.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-complex/0.4.6) (when published); [upstream](https://github.com/rust-num/num-complex)
-- **num-integer 0.1.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-integer/0.1.47) (when published); [upstream](https://github.com/rust-num/num-integer)
-- **num-traits 0.2.19** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-traits/0.2.19) (when published); [upstream](https://github.com/rust-num/num-traits)
-- **once_cell 1.21.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/once_cell/1.21.4) (when published); [upstream](https://github.com/matklad/once_cell)
-- **parking_lot 0.12.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot/0.12.5) (when published); [upstream](https://github.com/Amanieu/parking_lot)
-- **parking_lot_core 0.9.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/parking_lot_core/0.9.12) (when published); [upstream](https://github.com/Amanieu/parking_lot)
-- **petgraph 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/petgraph/0.7.1) (when published); [upstream](https://github.com/petgraph/petgraph)
-- **pyo3-log 0.13.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-log/0.13.4) (when published); [upstream](https://github.com/vorner/pyo3-log)
-- **rawpointer 0.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rawpointer/0.2.1) (when published); [upstream](https://github.com/bluss/rawpointer/)
-- **rayon-core 1.13.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon-core/1.13.0) (when published); [upstream](https://github.com/rayon-rs/rayon)
-- **rayon 1.12.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rayon/1.12.0) (when published); [upstream](https://github.com/rayon-rs/rayon)
-- **regex-automata 0.4.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-automata/0.4.18) (when published); [upstream](https://github.com/rust-lang/regex)
-- **regex-syntax 0.8.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex-syntax/0.8.11) (when published); [upstream](https://github.com/rust-lang/regex)
-- **regex 1.13.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/regex/1.13.1) (when published); [upstream](https://github.com/rust-lang/regex)
-- **rustc-hash 1.1.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/1.1.0) (when published); [upstream](https://github.com/rust-lang-nursery/rustc-hash)
-- **rustc_version 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc_version/0.4.1) (when published); [upstream](https://github.com/djc/rustc-version-rs)
-- **rustix 1.1.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustix/1.1.4) (when published); [upstream](https://github.com/bytecodealliance/rustix)
-- **scopeguard 1.2.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/scopeguard/1.2.0) (when published); [upstream](https://github.com/bluss/scopeguard)
-- **signal-hook-registry 1.4.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/signal-hook-registry/1.4.8) (when published); [upstream](https://github.com/vorner/signal-hook)
-- **smallvec 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smallvec/1.15.2) (when published); [upstream](https://github.com/servo/rust-smallvec)
-- **socket2 0.6.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/socket2/0.6.5) (when published); [upstream](https://github.com/rust-lang/socket2)
-- **string_cache 0.8.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/string_cache/0.8.9) (when published); [upstream](https://github.com/servo/string-cache)
-- **syn 1.0.109** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/1.0.109) (when published); [upstream](https://github.com/dtolnay/syn)
-- **term 1.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/term/1.2.1) (when published); [upstream](https://github.com/Stebalien/term)
-- **unicode-width 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-width/0.2.2) (when published); [upstream](https://github.com/unicode-rs/unicode-width)
-- **unicode-xid 0.2.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-xid/0.2.6) (when published); [upstream](https://github.com/unicode-rs/unicode-xid)
-- **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0) (when published); [upstream](https://github.com/progval/unicode_names2)
-- **unicode_names2_generator 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2_generator/1.3.0) (when published); [upstream](https://github.com/progval/unicode_names2)
-- **version_check 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/version_check/0.9.5) (when published); [upstream](https://github.com/SergioBenitez/version_check)
-- **wasi 0.11.1+wasi-snapshot-preview1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1) (when published); [upstream](https://github.com/bytecodealliance/wasi)
-- **wasip2 1.0.4+wasi-0.2.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasip2/1.0.4+wasi-0.2.12) (when published); [upstream](https://github.com/bytecodealliance/wasi-rs)
-- **wasm-bindgen-macro-support 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro-support/0.2.129) (when published); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support)
-- **wasm-bindgen-macro 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-macro/0.2.129) (when published); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro)
-- **wasm-bindgen-shared 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen-shared/0.2.129) (when published); [upstream](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
-- **wasm-bindgen 0.2.129** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wasm-bindgen/0.2.129) (when published); [upstream](https://github.com/wasm-bindgen/wasm-bindgen)
-- **wit-bindgen 0.57.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/wit-bindgen/0.57.1) (when published); [upstream](https://github.com/bytecodealliance/wit-bindgen)
-
-<details>
-<summary>License text</summary>
-<pre>
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   &quot;Object&quot; form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   &quot;Contribution&quot; shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-   To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
-   the brackets!)  The text should be enclosed in the appropriate
-   comment syntax for the file format. We also recommend that a
-   file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
-   identification within third-party archives.
-
-Copyright [yyyy] [name of copyright owner]
-
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-
-</pre>
-</details>
-## Apache License 2.0 (`Apache-2.0`)
-
-- **bit-set 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-set/0.8.0) (when published); [upstream](https://github.com/contain-rs/bit-set)
-- **bit-vec 0.8.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bit-vec/0.8.0) (when published); [upstream](https://github.com/contain-rs/bit-vec)
-
-<details>
-<summary>License text</summary>
-<pre>
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   &quot;Object&quot; form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   &quot;Contribution&quot; shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
-
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-   To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
-   the brackets!)  The text should be enclosed in the appropriate
-   comment syntax for the file format. We also recommend that a
-   file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
-   identification within third-party archives.
-
-Copyright [yyyy] [name of copyright owner]
-
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
     http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **block-buffer 0.10.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/block-buffer/0.10.4) (when published); [upstream](https://github.com/RustCrypto/utils)
-- **cpufeatures 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cpufeatures/0.2.17) (when published); [upstream](https://github.com/RustCrypto/utils)
-- **crypto-common 0.1.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crypto-common/0.1.7) (when published); [upstream](https://github.com/RustCrypto/traits)
-- **digest 0.10.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/digest/0.10.7) (when published); [upstream](https://github.com/RustCrypto/traits)
-- **keccak 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/keccak/0.1.6) (when published); [upstream](https://github.com/RustCrypto/sponges/tree/master/keccak)
-- **sha3 0.10.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/sha3/0.10.9) (when published); [upstream](https://github.com/RustCrypto/hashes)
+### License text variant 7
+
+#### Used by
+
+- **block-buffer 0.10.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/block-buffer/0.10.4); [upstream](https://github.com/RustCrypto/utils)
+- **cpufeatures 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cpufeatures/0.2.17); [upstream](https://github.com/RustCrypto/utils)
+- **crypto-common 0.1.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crypto-common/0.1.7); [upstream](https://github.com/RustCrypto/traits)
+- **digest 0.10.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/digest/0.10.7); [upstream](https://github.com/RustCrypto/traits)
+- **keccak 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/keccak/0.1.6); [upstream](https://github.com/RustCrypto/sponges/tree/master/keccak)
+- **ppv-lite86 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ppv-lite86/0.2.21); [upstream](https://github.com/cryptocorrosion/cryptocorrosion)
+- **sha3 0.10.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/sha3/0.10.9); [upstream](https://github.com/RustCrypto/hashes)
+
+#### Copyright notices
+
+- Copyright 2019 The CryptoCorrosion Contributors
+  - **ppv-lite86 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ppv-lite86/0.2.21); [upstream](https://github.com/cryptocorrosion/cryptocorrosion)
+- Copyright [yyyy] [name of copyright owner]
+  - **block-buffer 0.10.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/block-buffer/0.10.4); [upstream](https://github.com/RustCrypto/utils)
+  - **cpufeatures 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cpufeatures/0.2.17); [upstream](https://github.com/RustCrypto/utils)
+  - **crypto-common 0.1.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crypto-common/0.1.7); [upstream](https://github.com/RustCrypto/traits)
+  - **digest 0.10.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/digest/0.10.7); [upstream](https://github.com/RustCrypto/traits)
+  - **keccak 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/keccak/0.1.6); [upstream](https://github.com/RustCrypto/sponges/tree/master/keccak)
+  - **sha3 0.10.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/sha3/0.10.9); [upstream](https://github.com/RustCrypto/hashes)
 
 <details>
 <summary>License text</summary>
+
 <pre>
                               Apache License
                         Version 2.0, January 2004
@@ -4154,38 +1602,38 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 1. Definitions.
 
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+   "License" shall mean the terms and conditions for use, reproduction,
    and distribution as defined by Sections 1 through 9 of this document.
 
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+   "Licensor" shall mean the copyright owner or entity authorized by
    the copyright owner that is granting the License.
 
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+   "Legal Entity" shall mean the union of the acting entity and all
    other entities that control, are controlled by, or are under common
    control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
+   "control" means (i) the power, direct or indirect, to cause the
    direction or management of such entity, whether by contract or
    otherwise, or (ii) ownership of fifty percent (50%) or more of the
    outstanding shares, or (iii) beneficial ownership of such entity.
 
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+   "You" (or "Your") shall mean an individual or Legal Entity
    exercising permissions granted by this License.
 
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
+   "Source" form shall mean the preferred form for making modifications,
    including but not limited to software source code, documentation
    source, and configuration files.
 
-   &quot;Object&quot; form shall mean any form resulting from mechanical
+   "Object" form shall mean any form resulting from mechanical
    transformation or translation of a Source form, including but
    not limited to compiled object code, generated documentation,
    and conversions to other media types.
 
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
+   "Work" shall mean the work of authorship, whether in Source or
    Object form, made available under the License, as indicated by a
    copyright notice that is included in or attached to the work
    (an example is provided in the Appendix below).
 
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+   "Derivative Works" shall mean any work, whether in Source or Object
    form, that is based on (or derived from) the Work and for which the
    editorial revisions, annotations, elaborations, or other modifications
    represent, as a whole, an original work of authorship. For the purposes
@@ -4193,21 +1641,21 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
    separable from, or merely link (or bind by name) to the interfaces of,
    the Work and Derivative Works thereof.
 
-   &quot;Contribution&quot; shall mean any work of authorship, including
+   "Contribution" shall mean any work of authorship, including
    the original version of the Work and any modifications or additions
    to that Work or Derivative Works thereof, that is intentionally
    submitted to Licensor for inclusion in the Work by the copyright owner
    or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+   the copyright owner. For the purposes of this definition, "submitted"
    means any form of electronic, verbal, or written communication sent
    to the Licensor or its representatives, including but not limited to
    communication on electronic mailing lists, source code control systems,
    and issue tracking systems that are managed by, or on behalf of, the
    Licensor for the purpose of discussing and improving the Work, but
    excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+   designated in writing by the copyright owner as "Not a Contribution."
 
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+   "Contributor" shall mean Licensor and any individual or Legal Entity
    on behalf of whom a Contribution has been received by Licensor and
    subsequently incorporated within the Work.
 
@@ -4251,7 +1699,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
        excluding those notices that do not pertain to any part of
        the Derivative Works; and
 
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+   (d) If the Work includes a "NOTICE" text file as part of its
        distribution, then any Derivative Works that You distribute must
        include a readable copy of the attribution notices contained
        within such NOTICE file, excluding those notices that do not
@@ -4290,7 +1738,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 7. Disclaimer of Warranty. Unless required by applicable law or
    agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+   Contributor provides its Contributions) on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
    implied, including, without limitation, any warranties or conditions
    of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -4326,37 +1774,39 @@ END OF TERMS AND CONDITIONS
 APPENDIX: How to apply the Apache License to your work.
 
    To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
    the brackets!)  The text should be enclosed in the appropriate
    comment syntax for the file format. We also recommend that a
    file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
+   same "printed page" as the copyright notice for easier
    identification within third-party archives.
 
-Copyright [yyyy] [name of copyright owner]
 
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
    http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **rand_core 0.6.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_core/0.6.4) (when published); [upstream](https://github.com/rust-random/rand)
-- **rand_core 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_core/0.9.5) (when published); [upstream](https://github.com/rust-random/rand)
+### License text variant 8
+
+#### Used by
+
+- **rand_core 0.6.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_core/0.6.4); [upstream](https://github.com/rust-random/rand)
+- **rand_core 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_core/0.9.5); [upstream](https://github.com/rust-random/rand)
 
 <details>
 <summary>License text</summary>
+
 <pre>
                               Apache License
                         Version 2.0, January 2004
@@ -4366,38 +1816,38 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 1. Definitions.
 
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+   "License" shall mean the terms and conditions for use, reproduction,
    and distribution as defined by Sections 1 through 9 of this document.
 
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+   "Licensor" shall mean the copyright owner or entity authorized by
    the copyright owner that is granting the License.
 
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+   "Legal Entity" shall mean the union of the acting entity and all
    other entities that control, are controlled by, or are under common
    control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
+   "control" means (i) the power, direct or indirect, to cause the
    direction or management of such entity, whether by contract or
    otherwise, or (ii) ownership of fifty percent (50%) or more of the
    outstanding shares, or (iii) beneficial ownership of such entity.
 
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+   "You" (or "Your") shall mean an individual or Legal Entity
    exercising permissions granted by this License.
 
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
+   "Source" form shall mean the preferred form for making modifications,
    including but not limited to software source code, documentation
    source, and configuration files.
 
-   &quot;Object&quot; form shall mean any form resulting from mechanical
+   "Object" form shall mean any form resulting from mechanical
    transformation or translation of a Source form, including but
    not limited to compiled object code, generated documentation,
    and conversions to other media types.
 
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
+   "Work" shall mean the work of authorship, whether in Source or
    Object form, made available under the License, as indicated by a
    copyright notice that is included in or attached to the work
    (an example is provided in the Appendix below).
 
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+   "Derivative Works" shall mean any work, whether in Source or Object
    form, that is based on (or derived from) the Work and for which the
    editorial revisions, annotations, elaborations, or other modifications
    represent, as a whole, an original work of authorship. For the purposes
@@ -4405,21 +1855,21 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
    separable from, or merely link (or bind by name) to the interfaces of,
    the Work and Derivative Works thereof.
 
-   &quot;Contribution&quot; shall mean any work of authorship, including
+   "Contribution" shall mean any work of authorship, including
    the original version of the Work and any modifications or additions
    to that Work or Derivative Works thereof, that is intentionally
    submitted to Licensor for inclusion in the Work by the copyright owner
    or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+   the copyright owner. For the purposes of this definition, "submitted"
    means any form of electronic, verbal, or written communication sent
    to the Licensor or its representatives, including but not limited to
    communication on electronic mailing lists, source code control systems,
    and issue tracking systems that are managed by, or on behalf of, the
    Licensor for the purpose of discussing and improving the Work, but
    excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+   designated in writing by the copyright owner as "Not a Contribution."
 
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+   "Contributor" shall mean Licensor and any individual or Legal Entity
    on behalf of whom a Contribution has been received by Licensor and
    subsequently incorporated within the Work.
 
@@ -4463,7 +1913,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
        excluding those notices that do not pertain to any part of
        the Derivative Works; and
 
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+   (d) If the Work includes a "NOTICE" text file as part of its
        distribution, then any Derivative Works that You distribute must
        include a readable copy of the attribution notices contained
        within such NOTICE file, excluding those notices that do not
@@ -4502,7 +1952,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 7. Disclaimer of Warranty. Unless required by applicable law or
    agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+   Contributor provides its Contributions) on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
    implied, including, without limitation, any warranties or conditions
    of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -4538,24 +1988,34 @@ END OF TERMS AND CONDITIONS
 APPENDIX: How to apply the Apache License to your work.
 
    To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
    the brackets!)  The text should be enclosed in the appropriate
    comment syntax for the file format. We also recommend that a
    file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
+   same "printed page" as the copyright notice for easier
    identification within third-party archives.
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **getrandom 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.2.17) (when published); [upstream](https://github.com/rust-random/getrandom)
-- **getrandom 0.3.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.3.4) (when published); [upstream](https://github.com/rust-random/getrandom)
-- **rand_chacha 0.3.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.3.1) (when published); [upstream](https://github.com/rust-random/rand)
+### License text variant 9
+
+#### Used by
+
+- **getrandom 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.2.17); [upstream](https://github.com/rust-random/getrandom)
+- **getrandom 0.3.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.3.4); [upstream](https://github.com/rust-random/getrandom)
+- **rand_chacha 0.3.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.3.1); [upstream](https://github.com/rust-random/rand)
+
+#### Copyright notices
+
+- Copyright [yyyy] [name of copyright owner]
+  - **getrandom 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.2.17); [upstream](https://github.com/rust-random/getrandom)
+  - **getrandom 0.3.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/getrandom/0.3.4); [upstream](https://github.com/rust-random/getrandom)
+  - **rand_chacha 0.3.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.3.1); [upstream](https://github.com/rust-random/rand)
 
 <details>
 <summary>License text</summary>
+
 <pre>
                               Apache License
                         Version 2.0, January 2004
@@ -4565,38 +2025,38 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 1. Definitions.
 
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+   "License" shall mean the terms and conditions for use, reproduction,
    and distribution as defined by Sections 1 through 9 of this document.
 
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+   "Licensor" shall mean the copyright owner or entity authorized by
    the copyright owner that is granting the License.
 
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+   "Legal Entity" shall mean the union of the acting entity and all
    other entities that control, are controlled by, or are under common
    control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
+   "control" means (i) the power, direct or indirect, to cause the
    direction or management of such entity, whether by contract or
    otherwise, or (ii) ownership of fifty percent (50%) or more of the
    outstanding shares, or (iii) beneficial ownership of such entity.
 
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+   "You" (or "Your") shall mean an individual or Legal Entity
    exercising permissions granted by this License.
 
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
+   "Source" form shall mean the preferred form for making modifications,
    including but not limited to software source code, documentation
    source, and configuration files.
 
-   &quot;Object&quot; form shall mean any form resulting from mechanical
+   "Object" form shall mean any form resulting from mechanical
    transformation or translation of a Source form, including but
    not limited to compiled object code, generated documentation,
    and conversions to other media types.
 
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
+   "Work" shall mean the work of authorship, whether in Source or
    Object form, made available under the License, as indicated by a
    copyright notice that is included in or attached to the work
    (an example is provided in the Appendix below).
 
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+   "Derivative Works" shall mean any work, whether in Source or Object
    form, that is based on (or derived from) the Work and for which the
    editorial revisions, annotations, elaborations, or other modifications
    represent, as a whole, an original work of authorship. For the purposes
@@ -4604,21 +2064,21 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
    separable from, or merely link (or bind by name) to the interfaces of,
    the Work and Derivative Works thereof.
 
-   &quot;Contribution&quot; shall mean any work of authorship, including
+   "Contribution" shall mean any work of authorship, including
    the original version of the Work and any modifications or additions
    to that Work or Derivative Works thereof, that is intentionally
    submitted to Licensor for inclusion in the Work by the copyright owner
    or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+   the copyright owner. For the purposes of this definition, "submitted"
    means any form of electronic, verbal, or written communication sent
    to the Licensor or its representatives, including but not limited to
    communication on electronic mailing lists, source code control systems,
    and issue tracking systems that are managed by, or on behalf of, the
    Licensor for the purpose of discussing and improving the Work, but
    excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+   designated in writing by the copyright owner as "Not a Contribution."
 
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+   "Contributor" shall mean Licensor and any individual or Legal Entity
    on behalf of whom a Contribution has been received by Licensor and
    subsequently incorporated within the Work.
 
@@ -4662,7 +2122,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
        excluding those notices that do not pertain to any part of
        the Derivative Works; and
 
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+   (d) If the Work includes a "NOTICE" text file as part of its
        distribution, then any Derivative Works that You distribute must
        include a readable copy of the attribution notices contained
        within such NOTICE file, excluding those notices that do not
@@ -4701,7 +2161,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 7. Disclaimer of Warranty. Unless required by applicable law or
    agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+   Contributor provides its Contributions) on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
    implied, including, without limitation, any warranties or conditions
    of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -4737,36 +2197,43 @@ END OF TERMS AND CONDITIONS
 APPENDIX: How to apply the Apache License to your work.
 
    To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
    the brackets!)  The text should be enclosed in the appropriate
    comment syntax for the file format. We also recommend that a
    file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
+   same "printed page" as the copyright notice for easier
    identification within third-party archives.
 
-Copyright [yyyy] [name of copyright owner]
 
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
 	https://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **bytemuck 1.25.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytemuck/1.25.2) (when published); [upstream](https://github.com/Lokathor/bytemuck)
+### License text variant 10
+
+#### Used by
+
+- **bytemuck 1.25.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytemuck/1.25.2); [upstream](https://github.com/Lokathor/bytemuck)
+
+#### Copyright notices
+
+- Copyright [yyyy] [name of copyright owner]
+  - **bytemuck 1.25.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytemuck/1.25.2); [upstream](https://github.com/Lokathor/bytemuck)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 Apache License
 Version 2.0, January 2004
@@ -4776,37 +2243,37 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
     1. Definitions.
 
-        &quot;License&quot; shall mean the terms and conditions for use, reproduction, and distribution as defined by Sections 1 through 9 of this document.
+        "License" shall mean the terms and conditions for use, reproduction, and distribution as defined by Sections 1 through 9 of this document.
 
-        &quot;Licensor&quot; shall mean the copyright owner or entity authorized by the copyright owner that is granting the License.
+        "Licensor" shall mean the copyright owner or entity authorized by the copyright owner that is granting the License.
 
-        &quot;Legal Entity&quot; shall mean the union of the acting entity and all other entities that control, are controlled by, or are under common control with that entity. For the purposes of this definition, &quot;control&quot; means (i) the power, direct or indirect, to cause the direction or management of such entity, whether by contract or otherwise, or (ii) ownership of fifty percent (50%) or more of the outstanding shares, or (iii) beneficial ownership of such entity.
+        "Legal Entity" shall mean the union of the acting entity and all other entities that control, are controlled by, or are under common control with that entity. For the purposes of this definition, "control" means (i) the power, direct or indirect, to cause the direction or management of such entity, whether by contract or otherwise, or (ii) ownership of fifty percent (50%) or more of the outstanding shares, or (iii) beneficial ownership of such entity.
 
-        &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity exercising permissions granted by this License.
+        "You" (or "Your") shall mean an individual or Legal Entity exercising permissions granted by this License.
 
-        &quot;Source&quot; form shall mean the preferred form for making modifications, including but not limited to software source code, documentation source, and configuration files.
+        "Source" form shall mean the preferred form for making modifications, including but not limited to software source code, documentation source, and configuration files.
 
-        &quot;Object&quot; form shall mean any form resulting from mechanical transformation or translation of a Source form, including but not limited to compiled object code, generated documentation, and conversions to other media types.
+        "Object" form shall mean any form resulting from mechanical transformation or translation of a Source form, including but not limited to compiled object code, generated documentation, and conversions to other media types.
 
-        &quot;Work&quot; shall mean the work of authorship, whether in Source or Object form, made available under the License, as indicated by a copyright notice that is included in or attached to the work (an example is provided in the Appendix below).
+        "Work" shall mean the work of authorship, whether in Source or Object form, made available under the License, as indicated by a copyright notice that is included in or attached to the work (an example is provided in the Appendix below).
 
-        &quot;Derivative Works&quot; shall mean any work, whether in Source or Object form, that is based on (or derived from) the Work and for which the editorial revisions, annotations, elaborations, or other modifications represent, as a whole, an original work of authorship. For the purposes of this License, Derivative Works shall not include works that remain separable from, or merely link (or bind by name) to the interfaces of, the Work and Derivative Works thereof.
+        "Derivative Works" shall mean any work, whether in Source or Object form, that is based on (or derived from) the Work and for which the editorial revisions, annotations, elaborations, or other modifications represent, as a whole, an original work of authorship. For the purposes of this License, Derivative Works shall not include works that remain separable from, or merely link (or bind by name) to the interfaces of, the Work and Derivative Works thereof.
 
-        &quot;Contribution&quot; shall mean any work of authorship, including the original version of the Work and any modifications or additions to that Work or Derivative Works thereof, that is intentionally submitted to Licensor for inclusion in the Work by the copyright owner or by an individual or Legal Entity authorized to submit on behalf of the copyright owner. For the purposes of this definition, &quot;submitted&quot; means any form of electronic, verbal, or written communication sent to the Licensor or its representatives, including but not limited to communication on electronic mailing lists, source code control systems, and issue tracking systems that are managed by, or on behalf of, the Licensor for the purpose of discussing and improving the Work, but excluding communication that is conspicuously marked or otherwise designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+        "Contribution" shall mean any work of authorship, including the original version of the Work and any modifications or additions to that Work or Derivative Works thereof, that is intentionally submitted to Licensor for inclusion in the Work by the copyright owner or by an individual or Legal Entity authorized to submit on behalf of the copyright owner. For the purposes of this definition, "submitted" means any form of electronic, verbal, or written communication sent to the Licensor or its representatives, including but not limited to communication on electronic mailing lists, source code control systems, and issue tracking systems that are managed by, or on behalf of, the Licensor for the purpose of discussing and improving the Work, but excluding communication that is conspicuously marked or otherwise designated in writing by the copyright owner as "Not a Contribution."
 
-        &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity on behalf of whom a Contribution has been received by Licensor and subsequently incorporated within the Work.
+        "Contributor" shall mean Licensor and any individual or Legal Entity on behalf of whom a Contribution has been received by Licensor and subsequently incorporated within the Work.
     2. Grant of Copyright License. Subject to the terms and conditions of this License, each Contributor hereby grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare Derivative Works of, publicly display, publicly perform, sublicense, and distribute the Work and such Derivative Works in Source or Object form.
     3. Grant of Patent License. Subject to the terms and conditions of this License, each Contributor hereby grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable (except as stated in this section) patent license to make, have made, use, offer to sell, sell, import, and otherwise transfer the Work, where such license applies only to those patent claims licensable by such Contributor that are necessarily infringed by their Contribution(s) alone or by combination of their Contribution(s) with the Work to which such Contribution(s) was submitted. If You institute patent litigation against any entity (including a cross-claim or counterclaim in a lawsuit) alleging that the Work or a Contribution incorporated within the Work constitutes direct or contributory patent infringement, then any patent licenses granted to You under this License for that Work shall terminate as of the date such litigation is filed.
     4. Redistribution. You may reproduce and distribute copies of the Work or Derivative Works thereof in any medium, with or without modifications, and in Source or Object form, provided that You meet the following conditions:
         (a) You must give any other recipients of the Work or Derivative Works a copy of this License; and
         (b) You must cause any modified files to carry prominent notices stating that You changed the files; and
         (c) You must retain, in the Source form of any Derivative Works that You distribute, all copyright, patent, trademark, and attribution notices from the Source form of the Work, excluding those notices that do not pertain to any part of the Derivative Works; and
-        (d) If the Work includes a &quot;NOTICE&quot; text file as part of its distribution, then any Derivative Works that You distribute must include a readable copy of the attribution notices contained within such NOTICE file, excluding those notices that do not pertain to any part of the Derivative Works, in at least one of the following places: within a NOTICE text file distributed as part of the Derivative Works; within the Source form or documentation, if provided along with the Derivative Works; or, within a display generated by the Derivative Works, if and wherever such third-party notices normally appear. The contents of the NOTICE file are for informational purposes only and do not modify the License. You may add Your own attribution notices within Derivative Works that You distribute, alongside or as an addendum to the NOTICE text from the Work, provided that such additional attribution notices cannot be construed as modifying the License.
+        (d) If the Work includes a "NOTICE" text file as part of its distribution, then any Derivative Works that You distribute must include a readable copy of the attribution notices contained within such NOTICE file, excluding those notices that do not pertain to any part of the Derivative Works, in at least one of the following places: within a NOTICE text file distributed as part of the Derivative Works; within the Source form or documentation, if provided along with the Derivative Works; or, within a display generated by the Derivative Works, if and wherever such third-party notices normally appear. The contents of the NOTICE file are for informational purposes only and do not modify the License. You may add Your own attribution notices within Derivative Works that You distribute, alongside or as an addendum to the NOTICE text from the Work, provided that such additional attribution notices cannot be construed as modifying the License.
 
         You may add Your own copyright statement to Your modifications and may provide additional or different license terms and conditions for use, reproduction, or distribution of Your modifications, or for any such Derivative Works as a whole, provided Your use, reproduction, and distribution of the Work otherwise complies with the conditions stated in this License.
     5. Submission of Contributions. Unless You explicitly state otherwise, any Contribution intentionally submitted for inclusion in the Work by You to the Licensor shall be under the terms and conditions of this License, without any additional terms or conditions. Notwithstanding the above, nothing herein shall supersede or modify the terms of any separate license agreement you may have executed with Licensor regarding such Contributions.
     6. Trademarks. This License does not grant permission to use the trade names, trademarks, service marks, or product names of the Licensor, except as required for reasonable and customary use in describing the origin of the Work and reproducing the content of the NOTICE file.
-    7. Disclaimer of Warranty. Unless required by applicable law or agreed to in writing, Licensor provides the Work (and each Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied, including, without limitation, any warranties or conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A PARTICULAR PURPOSE. You are solely responsible for determining the appropriateness of using or redistributing the Work and assume any risks associated with Your exercise of permissions under this License.
+    7. Disclaimer of Warranty. Unless required by applicable law or agreed to in writing, Licensor provides the Work (and each Contributor provides its Contributions) on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied, including, without limitation, any warranties or conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A PARTICULAR PURPOSE. You are solely responsible for determining the appropriateness of using or redistributing the Work and assume any risks associated with Your exercise of permissions under this License.
     8. Limitation of Liability. In no event and under no legal theory, whether in tort (including negligence), contract, or otherwise, unless required by applicable law (such as deliberate and grossly negligent acts) or agreed to in writing, shall any Contributor be liable to You for damages, including any direct, indirect, special, incidental, or consequential damages of any character arising as a result of this License or out of the use or inability to use the Work (including but not limited to damages for loss of goodwill, work stoppage, computer failure or malfunction, or any and all other commercial damages or losses), even if such Contributor has been advised of the possibility of such damages.
     9. Accepting Warranty or Additional Liability. While redistributing the Work or Derivative Works thereof, You may choose to offer, and charge a fee for, acceptance of support, warranty, indemnity, or other liability obligations and/or rights consistent with this License. However, in accepting such obligations, You may act only on Your own behalf and on Your sole responsibility, not on behalf of any other Contributor, and only if You agree to indemnify, defend, and hold each Contributor harmless for any liability incurred by, or claims asserted against, such Contributor by reason of your accepting any such warranty or additional liability.
 
@@ -4814,101 +2281,179 @@ END OF TERMS AND CONDITIONS
 
 APPENDIX: How to apply the Apache License to your work.
 
-To apply the Apache License to your work, attach the following boilerplate notice, with the fields enclosed by brackets &quot;[]&quot; replaced with your own identifying information. (Don&#x27;t include the brackets!) The text should be enclosed in the appropriate comment syntax for the file format. We also recommend that a file or class name and description of purpose be included on the same &quot;printed page&quot; as the copyright notice for easier identification within third-party archives.
+To apply the Apache License to your work, attach the following boilerplate notice, with the fields enclosed by brackets "[]" replaced with your own identifying information. (Don't include the brackets!) The text should be enclosed in the appropriate comment syntax for the file format. We also recommend that a file or class name and description of purpose be included on the same "printed page" as the copyright notice for easier identification within third-party archives.
 
-Copyright [yyyy] [name of copyright owner]
 
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
 http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **furiosa-mapping-macro 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-mapping-macro/0.9.0+g3b48f06f) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-mapping-types 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-mapping-types/0.9.0+g3b48f06f) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-mapping 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-mapping/0.9.0+g3b48f06f) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-abi 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-opt-abi/0.9.0+g3b48f06f) (when published)
-- **furiosa-opt-common-ir 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-opt-common-ir/0.9.0+g3b48f06f) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-ipc 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-opt-ipc/0.9.0+g3b48f06f) (when published)
-- **furiosa-opt-lower-types 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-opt-lower-types/0.9.0+g3b48f06f) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-lower 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-opt-lower/0.9.0+g3b48f06f) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-macro 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-opt-macro/0.9.0+g3b48f06f) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-rt 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-opt-rt/0.9.0+g3b48f06f) (when published)
-- **furiosa-opt-std 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev&#x3D;23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [crates.io release](https://crates.io/crates/furiosa-opt-std/0.9.0+g3b48f06f) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
-- **furiosa-opt-kernels 0.1.0** — ``; [crates.io release](https://crates.io/crates/furiosa-opt-kernels/0.1.0) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
-- **furiosa-opt-kernels-macros 0.1.0** — ``; [crates.io release](https://crates.io/crates/furiosa-opt-kernels-macros/0.1.0) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
-- **furiosa-opt-models 0.1.0** — ``; [crates.io release](https://crates.io/crates/furiosa-opt-models/0.1.0) (when published); [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
-- **abi_stable 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable/0.11.3) (when published); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-- **abi_stable_derive 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_derive/0.11.3) (when published); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-- **abi_stable_shared 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_shared/0.11.0) (when published); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-- **allocator-api2 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/allocator-api2/0.2.21) (when published); [upstream](https://github.com/zakarumych/allocator-api2)
-- **android_system_properties 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/android_system_properties/0.1.6) (when published); [upstream](https://github.com/nical/android_system_properties)
-- **anyhow 1.0.104** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/anyhow/1.0.104) (when published); [upstream](https://github.com/dtolnay/anyhow)
-- **as_derive_utils 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/as_derive_utils/0.11.0) (when published); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
-- **core_extensions 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions/1.5.4) (when published); [upstream](https://github.com/rodrimati1992/core_extensions)
-- **core_extensions_proc_macros 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions_proc_macros/1.5.4) (when published); [upstream](https://github.com/rodrimati1992/core_extensions)
-- **half 2.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/half/2.7.1) (when published); [upstream](https://github.com/VoidStarKat/half-rs)
-- **indoc 2.0.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indoc/2.0.7) (when published); [upstream](https://github.com/dtolnay/indoc)
-- **inventory 0.3.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/inventory/0.3.24) (when published); [upstream](https://github.com/dtolnay/inventory)
-- **itoa 1.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itoa/1.0.18) (when published); [upstream](https://github.com/dtolnay/itoa)
-- **lasso 0.7.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lasso/0.7.3) (when published); [upstream](https://github.com/Kixiron/lasso)
-- **libc 0.2.189** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libc/0.2.189) (when published); [upstream](https://github.com/rust-lang/libc)
-- **num-conv 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-conv/0.2.2) (when published); [upstream](https://github.com/jhpratt/num-conv)
-- **paste 1.0.15** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/paste/1.0.15) (when published); [upstream](https://github.com/dtolnay/paste)
-- **pin-project-lite 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pin-project-lite/0.2.17) (when published); [upstream](https://github.com/taiki-e/pin-project-lite)
-- **portable-atomic 1.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/portable-atomic/1.15.0) (when published); [upstream](https://github.com/taiki-e/portable-atomic)
-- **proc-macro2 1.0.107** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/proc-macro2/1.0.107) (when published); [upstream](https://github.com/dtolnay/proc-macro2)
-- **pyo3-build-config 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-build-config/0.27.2) (when published); [upstream](https://github.com/pyo3/pyo3)
-- **pyo3-ffi 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-ffi/0.27.2) (when published); [upstream](https://github.com/pyo3/pyo3)
-- **pyo3-macros-backend 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros-backend/0.27.2) (when published); [upstream](https://github.com/pyo3/pyo3)
-- **pyo3-macros 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros/0.27.2) (when published); [upstream](https://github.com/pyo3/pyo3)
-- **pyo3-stub-gen-derive 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen-derive/0.23.1) (when published); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
-- **pyo3-stub-gen 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen/0.23.1) (when published); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
-- **pyo3 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3/0.27.2) (when published); [upstream](https://github.com/pyo3/pyo3)
-- **quote 1.0.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/quote/1.0.47) (when published); [upstream](https://github.com/dtolnay/quote)
-- **r-efi 5.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/r-efi/5.3.0) (when published); [upstream](https://github.com/r-efi/r-efi)
-- **rand 0.8.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.8.8) (when published); [upstream](https://github.com/rust-random/rand)
-- **rand 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.9.5) (when published); [upstream](https://github.com/rust-random/rand)
-- **rand_chacha 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.9.0) (when published); [upstream](https://github.com/rust-random/rand)
-- **rustc-hash 2.1.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/2.1.3) (when published); [upstream](https://github.com/rust-lang/rustc-hash)
-- **rustversion 1.0.23** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustversion/1.0.23) (when published); [upstream](https://github.com/dtolnay/rustversion)
-- **semver 1.0.28** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/semver/1.0.28) (when published); [upstream](https://github.com/dtolnay/semver)
-- **serde 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde/1.0.229) (when published); [upstream](https://github.com/serde-rs/serde)
-- **serde_core 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_core/1.0.229) (when published); [upstream](https://github.com/serde-rs/serde)
-- **serde_derive 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_derive/1.0.229) (when published); [upstream](https://github.com/serde-rs/serde)
-- **serde_json 1.0.151** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_json/1.0.151) (when published); [upstream](https://github.com/serde-rs/json)
-- **serde_path_to_error 0.1.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_path_to_error/0.1.20) (when published); [upstream](https://github.com/dtolnay/path-to-error)
-- **shlex 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/shlex/2.0.1) (when published); [upstream](https://github.com/comex/rust-shlex)
-- **siphasher 1.0.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/siphasher/1.0.3) (when published); [upstream](https://github.com/jedisct1/rust-siphash)
-- **syn 2.0.119** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/2.0.119) (when published); [upstream](https://github.com/dtolnay/syn)
-- **syn 3.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/3.0.6) (when published); [upstream](https://github.com/dtolnay/syn)
-- **thiserror-impl 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror-impl/2.0.20) (when published); [upstream](https://github.com/dtolnay/thiserror)
-- **thiserror 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror/2.0.20) (when published); [upstream](https://github.com/dtolnay/thiserror)
-- **time-core 0.1.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time-core/0.1.9) (when published); [upstream](https://github.com/time-rs/time)
-- **time 0.3.55** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time/0.3.55) (when published); [upstream](https://github.com/time-rs/time)
-- **unic-char-property 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-property/0.9.0) (when published); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-char-range 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-range/0.9.0) (when published); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-common 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-common/0.9.0) (when published); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-emoji-char 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-emoji-char/0.9.0) (when published); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-ucd-ident 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-ident/0.9.0) (when published); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unic-ucd-version 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-version/0.9.0) (when published); [upstream](https://github.com/open-i18n/rust-unic/)
-- **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24) (when published); [upstream](https://github.com/dtolnay/unicode-ident)
-- **unindent 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unindent/0.2.4) (when published); [upstream](https://github.com/dtolnay/indoc)
-- **winapi-i686-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-i686-pc-windows-gnu/0.4.0) (when published); [upstream](https://github.com/retep998/winapi-rs)
-- **winapi-x86_64-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-x86_64-pc-windows-gnu/0.4.0) (when published); [upstream](https://github.com/retep998/winapi-rs)
+### License text variant 11
+
+#### Used by
+
+- **abi_stable 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+- **abi_stable_derive 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_derive/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+- **abi_stable_shared 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_shared/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+- **allocator-api2 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/allocator-api2/0.2.21); [upstream](https://github.com/zakarumych/allocator-api2)
+- **android_system_properties 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/android_system_properties/0.1.6); [upstream](https://github.com/nical/android_system_properties)
+- **anyhow 1.0.104** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/anyhow/1.0.104); [upstream](https://github.com/dtolnay/anyhow)
+- **as_derive_utils 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/as_derive_utils/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+- **core_extensions 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
+- **core_extensions_proc_macros 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions_proc_macros/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
+- **furiosa-mapping 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-mapping-macro 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-mapping-types 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-abi 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`
+- **furiosa-opt-common-ir 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-ipc 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`
+- **furiosa-opt-kernels 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+- **furiosa-opt-kernels-macros 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+- **furiosa-opt-lower 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-lower-types 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-macro 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **furiosa-opt-models 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+- **furiosa-opt-rt 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`
+- **furiosa-opt-std 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+- **half 2.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/half/2.7.1); [upstream](https://github.com/VoidStarKat/half-rs)
+- **indoc 2.0.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indoc/2.0.7); [upstream](https://github.com/dtolnay/indoc)
+- **inventory 0.3.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/inventory/0.3.24); [upstream](https://github.com/dtolnay/inventory)
+- **itoa 1.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itoa/1.0.18); [upstream](https://github.com/dtolnay/itoa)
+- **lasso 0.7.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lasso/0.7.3); [upstream](https://github.com/Kixiron/lasso)
+- **libc 0.2.189** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libc/0.2.189); [upstream](https://github.com/rust-lang/libc)
+- **num-conv 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-conv/0.2.2); [upstream](https://github.com/jhpratt/num-conv)
+- **paste 1.0.15** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/paste/1.0.15); [upstream](https://github.com/dtolnay/paste)
+- **pin-project-lite 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pin-project-lite/0.2.17); [upstream](https://github.com/taiki-e/pin-project-lite)
+- **portable-atomic 1.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/portable-atomic/1.15.0); [upstream](https://github.com/taiki-e/portable-atomic)
+- **proc-macro2 1.0.107** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/proc-macro2/1.0.107); [upstream](https://github.com/dtolnay/proc-macro2)
+- **pyo3 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-build-config 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-build-config/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-ffi 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-ffi/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-macros 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-macros-backend 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros-backend/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+- **pyo3-stub-gen 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
+- **pyo3-stub-gen-derive 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen-derive/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
+- **quote 1.0.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/quote/1.0.47); [upstream](https://github.com/dtolnay/quote)
+- **r-efi 5.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/r-efi/5.3.0); [upstream](https://github.com/r-efi/r-efi)
+- **rand 0.8.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.8.8); [upstream](https://github.com/rust-random/rand)
+- **rand 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.9.5); [upstream](https://github.com/rust-random/rand)
+- **rand_chacha 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.9.0); [upstream](https://github.com/rust-random/rand)
+- **rustc-hash 2.1.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/2.1.3); [upstream](https://github.com/rust-lang/rustc-hash)
+- **rustversion 1.0.23** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustversion/1.0.23); [upstream](https://github.com/dtolnay/rustversion)
+- **semver 1.0.28** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/semver/1.0.28); [upstream](https://github.com/dtolnay/semver)
+- **serde 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde/1.0.229); [upstream](https://github.com/serde-rs/serde)
+- **serde_core 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_core/1.0.229); [upstream](https://github.com/serde-rs/serde)
+- **serde_derive 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_derive/1.0.229); [upstream](https://github.com/serde-rs/serde)
+- **serde_json 1.0.151** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_json/1.0.151); [upstream](https://github.com/serde-rs/json)
+- **serde_path_to_error 0.1.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_path_to_error/0.1.20); [upstream](https://github.com/dtolnay/path-to-error)
+- **shlex 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/shlex/2.0.1); [upstream](https://github.com/comex/rust-shlex)
+- **siphasher 1.0.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/siphasher/1.0.3); [upstream](https://github.com/jedisct1/rust-siphash)
+- **syn 2.0.119** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/2.0.119); [upstream](https://github.com/dtolnay/syn)
+- **syn 3.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/3.0.6); [upstream](https://github.com/dtolnay/syn)
+- **thiserror 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
+- **thiserror-impl 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror-impl/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
+- **time 0.3.55** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time/0.3.55); [upstream](https://github.com/time-rs/time)
+- **time-core 0.1.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time-core/0.1.9); [upstream](https://github.com/time-rs/time)
+- **unic-char-property 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-property/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-char-range 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-range/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-common 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-common/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-emoji-char 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-emoji-char/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-ucd-ident 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-ident/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unic-ucd-version 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-version/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+- **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
+- **unindent 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unindent/0.2.4); [upstream](https://github.com/dtolnay/indoc)
+- **winapi-i686-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-i686-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
+- **winapi-x86_64-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-x86_64-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
+
+#### Copyright notices
+
+- Copyright [yyyy] [name of copyright owner]
+  - **abi_stable 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+  - **abi_stable_derive 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_derive/0.11.3); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+  - **abi_stable_shared 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/abi_stable_shared/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+  - **allocator-api2 0.2.21** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/allocator-api2/0.2.21); [upstream](https://github.com/zakarumych/allocator-api2)
+  - **android_system_properties 0.1.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/android_system_properties/0.1.6); [upstream](https://github.com/nical/android_system_properties)
+  - **anyhow 1.0.104** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/anyhow/1.0.104); [upstream](https://github.com/dtolnay/anyhow)
+  - **as_derive_utils 0.11.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/as_derive_utils/0.11.0); [upstream](https://github.com/rodrimati1992/abi_stable_crates/)
+  - **core_extensions 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
+  - **core_extensions_proc_macros 1.5.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/core_extensions_proc_macros/1.5.4); [upstream](https://github.com/rodrimati1992/core_extensions)
+  - **furiosa-mapping 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-mapping-macro 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-mapping-types 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-abi 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`
+  - **furiosa-opt-common-ir 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-ipc 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`
+  - **furiosa-opt-kernels 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+  - **furiosa-opt-kernels-macros 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+  - **furiosa-opt-lower 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-lower-types 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-macro 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **furiosa-opt-models 0.1.0** — workspace; [upstream](https://github.com/furiosa-ai/furiosa-opt-models)
+  - **furiosa-opt-rt 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`
+  - **furiosa-opt-std 0.9.0+g3b48f06f** — `git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4`; [upstream](https://github.com/furiosa-ai/furiosa-opt-preview)
+  - **half 2.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/half/2.7.1); [upstream](https://github.com/VoidStarKat/half-rs)
+  - **indoc 2.0.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/indoc/2.0.7); [upstream](https://github.com/dtolnay/indoc)
+  - **inventory 0.3.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/inventory/0.3.24); [upstream](https://github.com/dtolnay/inventory)
+  - **itoa 1.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/itoa/1.0.18); [upstream](https://github.com/dtolnay/itoa)
+  - **lasso 0.7.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/lasso/0.7.3); [upstream](https://github.com/Kixiron/lasso)
+  - **libc 0.2.189** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libc/0.2.189); [upstream](https://github.com/rust-lang/libc)
+  - **num-conv 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/num-conv/0.2.2); [upstream](https://github.com/jhpratt/num-conv)
+  - **paste 1.0.15** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/paste/1.0.15); [upstream](https://github.com/dtolnay/paste)
+  - **pin-project-lite 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pin-project-lite/0.2.17); [upstream](https://github.com/taiki-e/pin-project-lite)
+  - **portable-atomic 1.15.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/portable-atomic/1.15.0); [upstream](https://github.com/taiki-e/portable-atomic)
+  - **proc-macro2 1.0.107** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/proc-macro2/1.0.107); [upstream](https://github.com/dtolnay/proc-macro2)
+  - **pyo3 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-build-config 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-build-config/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-ffi 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-ffi/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-macros 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-macros-backend 0.27.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-macros-backend/0.27.2); [upstream](https://github.com/pyo3/pyo3)
+  - **pyo3-stub-gen 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
+  - **pyo3-stub-gen-derive 0.23.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pyo3-stub-gen-derive/0.23.1); [upstream](https://github.com/Jij-Inc/pyo3-stub-gen)
+  - **quote 1.0.47** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/quote/1.0.47); [upstream](https://github.com/dtolnay/quote)
+  - **r-efi 5.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/r-efi/5.3.0); [upstream](https://github.com/r-efi/r-efi)
+  - **rand 0.8.8** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.8.8); [upstream](https://github.com/rust-random/rand)
+  - **rand 0.9.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand/0.9.5); [upstream](https://github.com/rust-random/rand)
+  - **rand_chacha 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rand_chacha/0.9.0); [upstream](https://github.com/rust-random/rand)
+  - **rustc-hash 2.1.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustc-hash/2.1.3); [upstream](https://github.com/rust-lang/rustc-hash)
+  - **rustversion 1.0.23** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustversion/1.0.23); [upstream](https://github.com/dtolnay/rustversion)
+  - **semver 1.0.28** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/semver/1.0.28); [upstream](https://github.com/dtolnay/semver)
+  - **serde 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde/1.0.229); [upstream](https://github.com/serde-rs/serde)
+  - **serde_core 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_core/1.0.229); [upstream](https://github.com/serde-rs/serde)
+  - **serde_derive 1.0.229** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_derive/1.0.229); [upstream](https://github.com/serde-rs/serde)
+  - **serde_json 1.0.151** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_json/1.0.151); [upstream](https://github.com/serde-rs/json)
+  - **serde_path_to_error 0.1.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde_path_to_error/0.1.20); [upstream](https://github.com/dtolnay/path-to-error)
+  - **shlex 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/shlex/2.0.1); [upstream](https://github.com/comex/rust-shlex)
+  - **siphasher 1.0.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/siphasher/1.0.3); [upstream](https://github.com/jedisct1/rust-siphash)
+  - **syn 2.0.119** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/2.0.119); [upstream](https://github.com/dtolnay/syn)
+  - **syn 3.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/syn/3.0.6); [upstream](https://github.com/dtolnay/syn)
+  - **thiserror 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
+  - **thiserror-impl 2.0.20** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/thiserror-impl/2.0.20); [upstream](https://github.com/dtolnay/thiserror)
+  - **time 0.3.55** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time/0.3.55); [upstream](https://github.com/time-rs/time)
+  - **time-core 0.1.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/time-core/0.1.9); [upstream](https://github.com/time-rs/time)
+  - **unic-char-property 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-property/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-char-range 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-char-range/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-common 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-common/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-emoji-char 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-emoji-char/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-ucd-ident 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-ident/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unic-ucd-version 0.9.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unic-ucd-version/0.9.0); [upstream](https://github.com/open-i18n/rust-unic/)
+  - **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
+  - **unindent 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unindent/0.2.4); [upstream](https://github.com/dtolnay/indoc)
+  - **winapi-i686-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-i686-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
+  - **winapi-x86_64-pc-windows-gnu 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-x86_64-pc-windows-gnu/0.4.0); [upstream](https://github.com/retep998/winapi-rs)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 Apache License
 Version 2.0, January 2004
@@ -4918,25 +2463,25 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 1. Definitions.
 
-&quot;License&quot; shall mean the terms and conditions for use, reproduction, and distribution as defined by Sections 1 through 9 of this document.
+"License" shall mean the terms and conditions for use, reproduction, and distribution as defined by Sections 1 through 9 of this document.
 
-&quot;Licensor&quot; shall mean the copyright owner or entity authorized by the copyright owner that is granting the License.
+"Licensor" shall mean the copyright owner or entity authorized by the copyright owner that is granting the License.
 
-&quot;Legal Entity&quot; shall mean the union of the acting entity and all other entities that control, are controlled by, or are under common control with that entity. For the purposes of this definition, &quot;control&quot; means (i) the power, direct or indirect, to cause the direction or management of such entity, whether by contract or otherwise, or (ii) ownership of fifty percent (50%) or more of the outstanding shares, or (iii) beneficial ownership of such entity.
+"Legal Entity" shall mean the union of the acting entity and all other entities that control, are controlled by, or are under common control with that entity. For the purposes of this definition, "control" means (i) the power, direct or indirect, to cause the direction or management of such entity, whether by contract or otherwise, or (ii) ownership of fifty percent (50%) or more of the outstanding shares, or (iii) beneficial ownership of such entity.
 
-&quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity exercising permissions granted by this License.
+"You" (or "Your") shall mean an individual or Legal Entity exercising permissions granted by this License.
 
-&quot;Source&quot; form shall mean the preferred form for making modifications, including but not limited to software source code, documentation source, and configuration files.
+"Source" form shall mean the preferred form for making modifications, including but not limited to software source code, documentation source, and configuration files.
 
-&quot;Object&quot; form shall mean any form resulting from mechanical transformation or translation of a Source form, including but not limited to compiled object code, generated documentation, and conversions to other media types.
+"Object" form shall mean any form resulting from mechanical transformation or translation of a Source form, including but not limited to compiled object code, generated documentation, and conversions to other media types.
 
-&quot;Work&quot; shall mean the work of authorship, whether in Source or Object form, made available under the License, as indicated by a copyright notice that is included in or attached to the work (an example is provided in the Appendix below).
+"Work" shall mean the work of authorship, whether in Source or Object form, made available under the License, as indicated by a copyright notice that is included in or attached to the work (an example is provided in the Appendix below).
 
-&quot;Derivative Works&quot; shall mean any work, whether in Source or Object form, that is based on (or derived from) the Work and for which the editorial revisions, annotations, elaborations, or other modifications represent, as a whole, an original work of authorship. For the purposes of this License, Derivative Works shall not include works that remain separable from, or merely link (or bind by name) to the interfaces of, the Work and Derivative Works thereof.
+"Derivative Works" shall mean any work, whether in Source or Object form, that is based on (or derived from) the Work and for which the editorial revisions, annotations, elaborations, or other modifications represent, as a whole, an original work of authorship. For the purposes of this License, Derivative Works shall not include works that remain separable from, or merely link (or bind by name) to the interfaces of, the Work and Derivative Works thereof.
 
-&quot;Contribution&quot; shall mean any work of authorship, including the original version of the Work and any modifications or additions to that Work or Derivative Works thereof, that is intentionally submitted to Licensor for inclusion in the Work by the copyright owner or by an individual or Legal Entity authorized to submit on behalf of the copyright owner. For the purposes of this definition, &quot;submitted&quot; means any form of electronic, verbal, or written communication sent to the Licensor or its representatives, including but not limited to communication on electronic mailing lists, source code control systems, and issue tracking systems that are managed by, or on behalf of, the Licensor for the purpose of discussing and improving the Work, but excluding communication that is conspicuously marked or otherwise designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+"Contribution" shall mean any work of authorship, including the original version of the Work and any modifications or additions to that Work or Derivative Works thereof, that is intentionally submitted to Licensor for inclusion in the Work by the copyright owner or by an individual or Legal Entity authorized to submit on behalf of the copyright owner. For the purposes of this definition, "submitted" means any form of electronic, verbal, or written communication sent to the Licensor or its representatives, including but not limited to communication on electronic mailing lists, source code control systems, and issue tracking systems that are managed by, or on behalf of, the Licensor for the purpose of discussing and improving the Work, but excluding communication that is conspicuously marked or otherwise designated in writing by the copyright owner as "Not a Contribution."
 
-&quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity on behalf of whom a Contribution has been received by Licensor and subsequently incorporated within the Work.
+"Contributor" shall mean Licensor and any individual or Legal Entity on behalf of whom a Contribution has been received by Licensor and subsequently incorporated within the Work.
 
 2. Grant of Copyright License. Subject to the terms and conditions of this License, each Contributor hereby grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare Derivative Works of, publicly display, publicly perform, sublicense, and distribute the Work and such Derivative Works in Source or Object form.
 
@@ -4950,7 +2495,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
      (c) You must retain, in the Source form of any Derivative Works that You distribute, all copyright, patent, trademark, and attribution notices from the Source form of the Work, excluding those notices that do not pertain to any part of the Derivative Works; and
 
-     (d) If the Work includes a &quot;NOTICE&quot; text file as part of its distribution, then any Derivative Works that You distribute must include a readable copy of the attribution notices contained within such NOTICE file, excluding those notices that do not pertain to any part of the Derivative Works, in at least one of the following places: within a NOTICE text file distributed as part of the Derivative Works; within the Source form or documentation, if provided along with the Derivative Works; or, within a display generated by the Derivative Works, if and wherever such third-party notices normally appear. The contents of the NOTICE file are for informational purposes only and do not modify the License. You may add Your own attribution notices within Derivative Works that You distribute, alongside or as an addendum to the NOTICE text from the Work, provided that such additional attribution notices cannot be construed as modifying the License.
+     (d) If the Work includes a "NOTICE" text file as part of its distribution, then any Derivative Works that You distribute must include a readable copy of the attribution notices contained within such NOTICE file, excluding those notices that do not pertain to any part of the Derivative Works, in at least one of the following places: within a NOTICE text file distributed as part of the Derivative Works; within the Source form or documentation, if provided along with the Derivative Works; or, within a display generated by the Derivative Works, if and wherever such third-party notices normally appear. The contents of the NOTICE file are for informational purposes only and do not modify the License. You may add Your own attribution notices within Derivative Works that You distribute, alongside or as an addendum to the NOTICE text from the Work, provided that such additional attribution notices cannot be construed as modifying the License.
 
      You may add Your own copyright statement to Your modifications and may provide additional or different license terms and conditions for use, reproduction, or distribution of Your modifications, or for any such Derivative Works as a whole, provided Your use, reproduction, and distribution of the Work otherwise complies with the conditions stated in this License.
 
@@ -4958,7 +2503,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 6. Trademarks. This License does not grant permission to use the trade names, trademarks, service marks, or product names of the Licensor, except as required for reasonable and customary use in describing the origin of the Work and reproducing the content of the NOTICE file.
 
-7. Disclaimer of Warranty. Unless required by applicable law or agreed to in writing, Licensor provides the Work (and each Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied, including, without limitation, any warranties or conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A PARTICULAR PURPOSE. You are solely responsible for determining the appropriateness of using or redistributing the Work and assume any risks associated with Your exercise of permissions under this License.
+7. Disclaimer of Warranty. Unless required by applicable law or agreed to in writing, Licensor provides the Work (and each Contributor provides its Contributions) on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied, including, without limitation, any warranties or conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A PARTICULAR PURPOSE. You are solely responsible for determining the appropriateness of using or redistributing the Work and assume any risks associated with Your exercise of permissions under this License.
 
 8. Limitation of Liability. In no event and under no legal theory, whether in tort (including negligence), contract, or otherwise, unless required by applicable law (such as deliberate and grossly negligent acts) or agreed to in writing, shall any Contributor be liable to You for damages, including any direct, indirect, special, incidental, or consequential damages of any character arising as a result of this License or out of the use or inability to use the Work (including but not limited to damages for loss of goodwill, work stoppage, computer failure or malfunction, or any and all other commercial damages or losses), even if such Contributor has been advised of the possibility of such damages.
 
@@ -4968,47 +2513,55 @@ END OF TERMS AND CONDITIONS
 
 APPENDIX: How to apply the Apache License to your work.
 
-To apply the Apache License to your work, attach the following boilerplate notice, with the fields enclosed by brackets &quot;[]&quot; replaced with your own identifying information. (Don&#x27;t include the brackets!)  The text should be enclosed in the appropriate comment syntax for the file format. We also recommend that a file or class name and description of purpose be included on the same &quot;printed page&quot; as the copyright notice for easier identification within third-party archives.
+To apply the Apache License to your work, attach the following boilerplate notice, with the fields enclosed by brackets "[]" replaced with your own identifying information. (Don't include the brackets!)  The text should be enclosed in the appropriate comment syntax for the file format. We also recommend that a file or class name and description of purpose be included on the same "printed page" as the copyright notice for easier identification within third-party archives.
 
-Copyright [yyyy] [name of copyright owner]
 
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
 http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
 </pre>
 </details>
-## Apache License 2.0 (`Apache-2.0`)
 
-- **chrono 0.4.45** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45) (when published); [upstream](https://github.com/chronotope/chrono)
+### License text variant 12
+
+#### Used by
+
+- **chrono 0.4.45** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45); [upstream](https://github.com/chronotope/chrono)
+
+#### Copyright notices
+
+- Copyright (c) 2014, Kang Seonghoon.
+  - **chrono 0.4.45** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45); [upstream](https://github.com/chronotope/chrono)
+- Copyright [yyyy] [name of copyright owner]
+  - **chrono 0.4.45** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/chrono/0.4.45); [upstream](https://github.com/chronotope/chrono)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 Rust-chrono is dual-licensed under The MIT License [1] and
 Apache 2.0 License [2]. Copyright (c) 2014--2026, Kang Seonghoon and
 contributors.
 
-Nota Bene: This is same as the Rust Project&#x27;s own license.
+Nota Bene: This is same as the Rust Project's own license.
 
 
-[1]: &lt;http://opensource.org/licenses/MIT&gt;, which is reproduced below:
+[1]: <http://opensource.org/licenses/MIT>, which is reproduced below:
 
 ~~~~
 The MIT License (MIT)
 
-Copyright (c) 2014, Kang Seonghoon.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
+of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
@@ -5017,7 +2570,7 @@ furnished to do so, subject to the following conditions:
 The above copyright notice and this permission notice shall be included in
 all copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
@@ -5027,7 +2580,7 @@ THE SOFTWARE.
 ~~~~
 
 
-[2]: &lt;http://www.apache.org/licenses/LICENSE-2.0&gt;, which is reproduced below:
+[2]: <http://www.apache.org/licenses/LICENSE-2.0>, which is reproduced below:
 
 ~~~~
                               Apache License
@@ -5038,38 +2591,38 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 1. Definitions.
 
-   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+   "License" shall mean the terms and conditions for use, reproduction,
    and distribution as defined by Sections 1 through 9 of this document.
 
-   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+   "Licensor" shall mean the copyright owner or entity authorized by
    the copyright owner that is granting the License.
 
-   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+   "Legal Entity" shall mean the union of the acting entity and all
    other entities that control, are controlled by, or are under common
    control with that entity. For the purposes of this definition,
-   &quot;control&quot; means (i) the power, direct or indirect, to cause the
+   "control" means (i) the power, direct or indirect, to cause the
    direction or management of such entity, whether by contract or
    otherwise, or (ii) ownership of fifty percent (50%) or more of the
    outstanding shares, or (iii) beneficial ownership of such entity.
 
-   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+   "You" (or "Your") shall mean an individual or Legal Entity
    exercising permissions granted by this License.
 
-   &quot;Source&quot; form shall mean the preferred form for making modifications,
+   "Source" form shall mean the preferred form for making modifications,
    including but not limited to software source code, documentation
    source, and configuration files.
 
-   &quot;Object&quot; form shall mean any form resulting from mechanical
+   "Object" form shall mean any form resulting from mechanical
    transformation or translation of a Source form, including but
    not limited to compiled object code, generated documentation,
    and conversions to other media types.
 
-   &quot;Work&quot; shall mean the work of authorship, whether in Source or
+   "Work" shall mean the work of authorship, whether in Source or
    Object form, made available under the License, as indicated by a
    copyright notice that is included in or attached to the work
    (an example is provided in the Appendix below).
 
-   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+   "Derivative Works" shall mean any work, whether in Source or Object
    form, that is based on (or derived from) the Work and for which the
    editorial revisions, annotations, elaborations, or other modifications
    represent, as a whole, an original work of authorship. For the purposes
@@ -5077,21 +2630,21 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
    separable from, or merely link (or bind by name) to the interfaces of,
    the Work and Derivative Works thereof.
 
-   &quot;Contribution&quot; shall mean any work of authorship, including
+   "Contribution" shall mean any work of authorship, including
    the original version of the Work and any modifications or additions
    to that Work or Derivative Works thereof, that is intentionally
    submitted to Licensor for inclusion in the Work by the copyright owner
    or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+   the copyright owner. For the purposes of this definition, "submitted"
    means any form of electronic, verbal, or written communication sent
    to the Licensor or its representatives, including but not limited to
    communication on electronic mailing lists, source code control systems,
    and issue tracking systems that are managed by, or on behalf of, the
    Licensor for the purpose of discussing and improving the Work, but
    excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+   designated in writing by the copyright owner as "Not a Contribution."
 
-   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+   "Contributor" shall mean Licensor and any individual or Legal Entity
    on behalf of whom a Contribution has been received by Licensor and
    subsequently incorporated within the Work.
 
@@ -5135,7 +2688,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
        excluding those notices that do not pertain to any part of
        the Derivative Works; and
 
-   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+   (d) If the Work includes a "NOTICE" text file as part of its
        distribution, then any Derivative Works that You distribute must
        include a readable copy of the attribution notices contained
        within such NOTICE file, excluding those notices that do not
@@ -5174,7 +2727,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 7. Disclaimer of Warranty. Unless required by applicable law or
    agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+   Contributor provides its Contributions) on an "AS IS" BASIS,
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
    implied, including, without limitation, any warranties or conditions
    of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
@@ -5210,42 +2763,49 @@ END OF TERMS AND CONDITIONS
 APPENDIX: How to apply the Apache License to your work.
 
    To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
-   replaced with your own identifying information. (Don&#x27;t include
+   boilerplate notice, with the fields enclosed by brackets "[]"
+   replaced with your own identifying information. (Don't include
    the brackets!)  The text should be enclosed in the appropriate
    comment syntax for the file format. We also recommend that a
    file or class name and description of purpose be included on the
-   same &quot;printed page&quot; as the copyright notice for easier
+   same "printed page" as the copyright notice for easier
    identification within third-party archives.
 
-Copyright [yyyy] [name of copyright owner]
 
-Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
 	http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ~~~~
-
-
 </pre>
 </details>
-## BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
-- **numpy 0.27.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/numpy/0.27.1) (when published); [upstream](https://github.com/PyO3/rust-numpy)
+## BSD 2-Clause "Simplified" License (`BSD-2-Clause`)
+
+### License text variant 1
+
+#### Used by
+
+- **numpy 0.27.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/numpy/0.27.1); [upstream](https://github.com/PyO3/rust-numpy)
+
+#### Copyright notices
+
+- Copyright (c) 2017, Toshiki Teramura
+  - **numpy 0.27.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/numpy/0.27.1); [upstream](https://github.com/PyO3/rust-numpy)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 BSD 2-Clause License
 
-Copyright (c) 2017, Toshiki Teramura
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -5258,7 +2818,7 @@ modification, are permitted provided that the following conditions are met:
   this list of conditions and the following disclaimer in the documentation
   and/or other materials provided with the distribution.
 
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS &quot;AS IS&quot;
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
 AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
 IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
 DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
@@ -5268,15 +2828,20 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
 </pre>
 </details>
+
 ## Creative Commons Zero v1.0 Universal (`CC0-1.0`)
 
-- **tiny-keccak 2.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tiny-keccak/2.0.2) (when published)
+### License text variant 1
+
+#### Used by
+
+- **tiny-keccak 2.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tiny-keccak/2.0.2)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 Creative Commons Legal Code
 
@@ -5285,7 +2850,7 @@ CC0 1.0 Universal
     CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
     LEGAL SERVICES. DISTRIBUTION OF THIS DOCUMENT DOES NOT CREATE AN
     ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
-    INFORMATION ON AN &quot;AS-IS&quot; BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
+    INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
     REGARDING THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS
     PROVIDED HEREUNDER, AND DISCLAIMS LIABILITY FOR DAMAGES RESULTING FROM
     THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED
@@ -5295,12 +2860,12 @@ Statement of Purpose
 
 The laws of most jurisdictions throughout the world automatically confer
 exclusive Copyright and Related Rights (defined below) upon the creator
-and subsequent owner(s) (each and all, an &quot;owner&quot;) of an original work of
-authorship and/or a database (each, a &quot;Work&quot;).
+and subsequent owner(s) (each and all, an "owner") of an original work of
+authorship and/or a database (each, a "Work").
 
 Certain owners wish to permanently relinquish those rights to a Work for
 the purpose of contributing to a commons of creative, cultural and
-scientific works (&quot;Commons&quot;) that the public can reliably and without fear
+scientific works ("Commons") that the public can reliably and without fear
 of later claims of infringement build upon, modify, incorporate in other
 works, reuse and redistribute as freely as possible in any form whatsoever
 and for any purposes, including without limitation commercial purposes.
@@ -5311,21 +2876,21 @@ part through the use and efforts of others.
 
 For these and/or other purposes and motivations, and without any
 expectation of additional consideration or compensation, the person
-associating CC0 with a Work (the &quot;Affirmer&quot;), to the extent that he or she
+associating CC0 with a Work (the "Affirmer"), to the extent that he or she
 is an owner of Copyright and Related Rights in the Work, voluntarily
 elects to apply CC0 to the Work and publicly distribute the Work under its
 terms, with knowledge of his or her Copyright and Related Rights in the
 Work and the meaning and intended legal effect of CC0 on those rights.
 
 1. Copyright and Related Rights. A Work made available under CC0 may be
-protected by copyright and related or neighboring rights (&quot;Copyright and
-Related Rights&quot;). Copyright and Related Rights include, but are not
+protected by copyright and related or neighboring rights ("Copyright and
+Related Rights"). Copyright and Related Rights include, but are not
 limited to, the following:
 
   i. the right to reproduce, adapt, distribute, perform, display,
      communicate, and translate a Work;
  ii. moral rights retained by the original author(s) and/or performer(s);
-iii. publicity and privacy rights pertaining to a person&#x27;s image or
+iii. publicity and privacy rights pertaining to a person's image or
      likeness depicted in a Work;
  iv. rights protecting against unfair competition in regards to a Work,
      subject to the limitations in paragraph 4(a), below;
@@ -5343,40 +2908,40 @@ vii. other similar, equivalent or corresponding rights throughout the
 2. Waiver. To the greatest extent permitted by, but not in contravention
 of, applicable law, Affirmer hereby overtly, fully, permanently,
 irrevocably and unconditionally waives, abandons, and surrenders all of
-Affirmer&#x27;s Copyright and Related Rights and associated claims and causes
+Affirmer's Copyright and Related Rights and associated claims and causes
 of action, whether now known or unknown (including existing as well as
 future claims and causes of action), in the Work (i) in all territories
 worldwide, (ii) for the maximum duration provided by applicable law or
 treaty (including future time extensions), (iii) in any current or future
 medium and for any number of copies, and (iv) for any purpose whatsoever,
 including without limitation commercial, advertising or promotional
-purposes (the &quot;Waiver&quot;). Affirmer makes the Waiver for the benefit of each
-member of the public at large and to the detriment of Affirmer&#x27;s heirs and
+purposes (the "Waiver"). Affirmer makes the Waiver for the benefit of each
+member of the public at large and to the detriment of Affirmer's heirs and
 successors, fully intending that such Waiver shall not be subject to
 revocation, rescission, cancellation, termination, or any other legal or
 equitable action to disrupt the quiet enjoyment of the Work by the public
-as contemplated by Affirmer&#x27;s express Statement of Purpose.
+as contemplated by Affirmer's express Statement of Purpose.
 
 3. Public License Fallback. Should any part of the Waiver for any reason
 be judged legally invalid or ineffective under applicable law, then the
 Waiver shall be preserved to the maximum extent permitted taking into
-account Affirmer&#x27;s express Statement of Purpose. In addition, to the
+account Affirmer's express Statement of Purpose. In addition, to the
 extent the Waiver is so judged Affirmer hereby grants to each affected
 person a royalty-free, non transferable, non sublicensable, non exclusive,
-irrevocable and unconditional license to exercise Affirmer&#x27;s Copyright and
+irrevocable and unconditional license to exercise Affirmer's Copyright and
 Related Rights in the Work (i) in all territories worldwide, (ii) for the
 maximum duration provided by applicable law or treaty (including future
 time extensions), (iii) in any current or future medium and for any number
 of copies, and (iv) for any purpose whatsoever, including without
 limitation commercial, advertising or promotional purposes (the
-&quot;License&quot;). The License shall be deemed effective as of the date CC0 was
+"License"). The License shall be deemed effective as of the date CC0 was
 applied by Affirmer to the Work. Should any part of the License for any
 reason be judged legally invalid or ineffective under applicable law, such
 partial invalidity or ineffectiveness shall not invalidate the remainder
 of the License, and in such case Affirmer hereby affirms that he or she
 will not (i) exercise any of his or her remaining Copyright and Related
 Rights in the Work or (ii) assert any associated claims and causes of
-action with respect to the Work, in either case contrary to Affirmer&#x27;s
+action with respect to the Work, in either case contrary to Affirmer's
 express Statement of Purpose.
 
 4. Limitations and Disclaimers.
@@ -5392,50 +2957,235 @@ express Statement of Purpose.
     the greatest extent permissible under applicable law.
  c. Affirmer disclaims responsibility for clearing rights of other persons
     that may apply to the Work or any use thereof, including without
-    limitation any person&#x27;s Copyright and Related Rights in the Work.
+    limitation any person's Copyright and Related Rights in the Work.
     Further, Affirmer disclaims responsibility for obtaining any necessary
     consents, permissions or other rights required for any use of the
     Work.
  d. Affirmer understands and acknowledges that Creative Commons is not a
     party to this document and has no duty or obligation with respect to
     this CC0 or use of the Work.
-
 </pre>
 </details>
+
 ## ISC License (`ISC`)
 
-- **libloading 0.7.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libloading/0.7.4) (when published); [upstream](https://github.com/nagisa/rust_libloading/)
+### License text variant 1
+
+#### Used by
+
+- **libloading 0.7.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libloading/0.7.4); [upstream](https://github.com/nagisa/rust_libloading/)
+
+#### Copyright notices
+
+- Copyright © 2015, Simonas Kazlauskas
+  - **libloading 0.7.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libloading/0.7.4); [upstream](https://github.com/nagisa/rust_libloading/)
 
 <details>
 <summary>License text</summary>
+
 <pre>
-Copyright © 2015, Simonas Kazlauskas
 
 Permission to use, copy, modify, and/or distribute this software for any purpose with or without
 fee is hereby granted, provided that the above copyright notice and this permission notice appear
 in all copies.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot; AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
 SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
 AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
 NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
-
 </pre>
 </details>
+
 ## MIT License (`MIT`)
 
-- **cfg_aliases 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2) (when published); [upstream](https://github.com/katharostech/cfg_aliases)
+### License text variant 1
+
+#### Used by
+
+- **redox_syscall 0.5.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/redox_syscall/0.5.18); [upstream](https://gitlab.redox-os.org/redox-os/syscall)
+
+#### Copyright notices
+
+- Copyright (c) 2017 Redox OS Developers
+  - **redox_syscall 0.5.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/redox_syscall/0.5.18); [upstream](https://gitlab.redox-os.org/redox-os/syscall)
 
 <details>
 <summary>License text</summary>
+
+<pre>
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+</pre>
+</details>
+
+### License text variant 2
+
+#### Used by
+
+- **bytes 1.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytes/1.12.1); [upstream](https://github.com/tokio-rs/bytes)
+- **new_debug_unreachable 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/new_debug_unreachable/1.0.6); [upstream](https://github.com/mbrubeck/rust-debug-unreachable)
+- **ordered-float 5.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ordered-float/5.5.0); [upstream](https://github.com/reem/rust-ordered-float)
+- **slab 0.4.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/slab/0.4.12); [upstream](https://github.com/tokio-rs/slab)
+- **tracing 0.1.44** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing/0.1.44); [upstream](https://github.com/tokio-rs/tracing)
+- **tracing-attributes 0.1.31** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-attributes/0.1.31); [upstream](https://github.com/tokio-rs/tracing)
+- **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
+
+#### Copyright notices
+
+- Copyright (c) 2015 Jonathan Reem
+  - **new_debug_unreachable 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/new_debug_unreachable/1.0.6); [upstream](https://github.com/mbrubeck/rust-debug-unreachable)
+  - **ordered-float 5.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ordered-float/5.5.0); [upstream](https://github.com/reem/rust-ordered-float)
+- Copyright (c) 2018 Carl Lerche
+  - **bytes 1.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytes/1.12.1); [upstream](https://github.com/tokio-rs/bytes)
+- Copyright (c) 2019 Carl Lerche
+  - **slab 0.4.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/slab/0.4.12); [upstream](https://github.com/tokio-rs/slab)
+- Copyright (c) 2019 Tokio Contributors
+  - **tracing 0.1.44** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing/0.1.44); [upstream](https://github.com/tokio-rs/tracing)
+  - **tracing-attributes 0.1.31** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-attributes/0.1.31); [upstream](https://github.com/tokio-rs/tracing)
+  - **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
+
+<details>
+<summary>License text</summary>
+
+<pre>
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+</pre>
+</details>
+
+### License text variant 3
+
+#### Used by
+
+- **mio 1.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/mio/1.2.2); [upstream](https://github.com/tokio-rs/mio)
+- **pico-args 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pico-args/0.5.0); [upstream](https://github.com/RazrFalcon/pico-args)
+
+#### Copyright notices
+
+- Copyright (c) 2014 Carl Lerche and other MIO contributors
+  - **mio 1.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/mio/1.2.2); [upstream](https://github.com/tokio-rs/mio)
+- Copyright (c) 2019 Yevhenii Reizner
+  - **pico-args 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pico-args/0.5.0); [upstream](https://github.com/RazrFalcon/pico-args)
+
+<details>
+<summary>License text</summary>
+
+<pre>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+</pre>
+</details>
+
+### License text variant 4
+
+#### Used by
+
+- **memoffset 0.9.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memoffset/0.9.1); [upstream](https://github.com/Gilnaa/memoffset)
+
+#### Copyright notices
+
+- Copyright (c) 2017 Gilad Naaman
+  - **memoffset 0.9.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memoffset/0.9.1); [upstream](https://github.com/Gilnaa/memoffset)
+
+<details>
+<summary>License text</summary>
+
+<pre>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</pre>
+</details>
+
+### License text variant 5
+
+#### Used by
+
+- **cfg_aliases 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2); [upstream](https://github.com/katharostech/cfg_aliases)
+
+<details>
+<summary>License text</summary>
+
 <pre>
 # 3rd Party Notices
 
-The &#x60;cfg_aliases!&#x60; macro uses a lot of the code from [&#x60;tectonic_cfg_support::target_cfg!&#x60;] macro which is under the following license:
+The `cfg_aliases!` macro uses a lot of the code from [`tectonic_cfg_support::target_cfg!`] macro which is under the following license:
 
-[&#x60;tectonic_cfg_support::target_cfg!&#x60;]: https://github.com/tectonic-typesetting/tectonic/blob/f2439b936470ad27bdf92882064bc4702ee01899/cfg_support/src/lib.rs#L166
+[`tectonic_cfg_support::target_cfg!`]: https://github.com/tectonic-typesetting/tectonic/blob/f2439b936470ad27bdf92882064bc4702ee01899/cfg_support/src/lib.rs#L166
 
     tectonic_cfg_support is licensed under the MIT License.
 
@@ -5449,7 +3199,7 @@ The &#x60;cfg_aliases!&#x60; macro uses a lot of the code from [&#x60;tectonic_c
     The above copyright notice and this permission notice shall be included in all
     copies or substantial portions of the Software.
 
-    THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
     IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
     FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
     AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
@@ -5457,85 +3207,48 @@ The &#x60;cfg_aliases!&#x60; macro uses a lot of the code from [&#x60;tectonic_c
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 ---
-
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **mio 1.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/mio/1.2.2) (when published); [upstream](https://github.com/tokio-rs/mio)
+### License text variant 6
+
+#### Used by
+
+- **dashmap 6.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dashmap/6.2.1); [upstream](https://github.com/xacrimon/dashmap)
+- **dma-heap 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dma-heap/0.4.1); [upstream](https://github.com/mripard/dma-heap/)
+- **precomputed-hash 0.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/precomputed-hash/0.1.1); [upstream](https://github.com/emilio/precomputed-hash)
+- **smart-default 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smart-default/0.7.1); [upstream](https://github.com/idanarye/rust-smart-default)
+- **tokio 1.53.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio/1.53.1); [upstream](https://github.com/tokio-rs/tokio)
+- **tokio-macros 2.7.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2); [upstream](https://github.com/tokio-rs/tokio)
+- **typed-arena 2.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typed-arena/2.0.2); [upstream](https://github.com/SimonSapin/rust-typed-arena)
+
+#### Copyright notices
+
+- Copyright (c) 2017 Emilio Cobos Álvarez
+  - **precomputed-hash 0.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/precomputed-hash/0.1.1); [upstream](https://github.com/emilio/precomputed-hash)
+- Copyright (c) 2017 Idan Arye
+  - **smart-default 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smart-default/0.7.1); [upstream](https://github.com/idanarye/rust-smart-default)
+- Copyright (c) 2018 The typed-arena developers
+  - **typed-arena 2.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typed-arena/2.0.2); [upstream](https://github.com/SimonSapin/rust-typed-arena)
+- Copyright (c) 2019 Acrimon
+  - **dashmap 6.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dashmap/6.2.1); [upstream](https://github.com/xacrimon/dashmap)
+- Copyright (c) 2019 Yoshua Wuyts
+  - **tokio-macros 2.7.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2); [upstream](https://github.com/tokio-rs/tokio)
+- Copyright (c) 2020 Maxime Ripard
+  - **dma-heap 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dma-heap/0.4.1); [upstream](https://github.com/mripard/dma-heap/)
+- Copyright (c) Tokio Contributors
+  - **tokio 1.53.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio/1.53.1); [upstream](https://github.com/tokio-rs/tokio)
+  - **tokio-macros 2.7.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2); [upstream](https://github.com/tokio-rs/tokio)
 
 <details>
 <summary>License text</summary>
+
 <pre>
-Copyright (c) 2014 Carl Lerche and other MIO contributors
+MIT License
+
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **new_debug_unreachable 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/new_debug_unreachable/1.0.6) (when published); [upstream](https://github.com/mbrubeck/rust-debug-unreachable)
-- **ordered-float 5.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/ordered-float/5.5.0) (when published); [upstream](https://github.com/reem/rust-ordered-float)
-
-<details>
-<summary>License text</summary>
-<pre>
-Copyright (c) 2015 Jonathan Reem
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **memoffset 0.9.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memoffset/0.9.1) (when published); [upstream](https://github.com/Gilnaa/memoffset)
-
-<details>
-<summary>License text</summary>
-<pre>
-Copyright (c) 2017 Gilad Naaman
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
+of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
@@ -5544,7 +3257,7 @@ furnished to do so, subject to the following conditions:
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
@@ -5553,188 +3266,27 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **redox_syscall 0.5.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/redox_syscall/0.5.18) (when published); [upstream](https://gitlab.redox-os.org/redox-os/syscall)
+### License text variant 7
 
-<details>
-<summary>License text</summary>
-<pre>
-Copyright (c) 2017 Redox OS Developers
+#### Used by
 
-MIT License
+- **rustpython-parser-vendored 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-vendored/0.4.0); [upstream](https://github.com/RustPython/Parser)
 
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-&quot;Software&quot;), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
+#### Copyright notices
 
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **bytes 1.12.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bytes/1.12.1) (when published); [upstream](https://github.com/tokio-rs/bytes)
+- Copyright (c) 2022 Charles Marsh
+  - **rustpython-parser-vendored 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-vendored/0.4.0); [upstream](https://github.com/RustPython/Parser)
 
 <details>
 <summary>License text</summary>
-<pre>
-Copyright (c) 2018 Carl Lerche
 
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **slab 0.4.12** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/slab/0.4.12) (when published); [upstream](https://github.com/tokio-rs/slab)
-
-<details>
-<summary>License text</summary>
-<pre>
-Copyright (c) 2019 Carl Lerche
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **tracing-attributes 0.1.31** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-attributes/0.1.31) (when published); [upstream](https://github.com/tokio-rs/tracing)
-- **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36) (when published); [upstream](https://github.com/tokio-rs/tracing)
-- **tracing 0.1.44** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing/0.1.44) (when published); [upstream](https://github.com/tokio-rs/tracing)
-
-<details>
-<summary>License text</summary>
-<pre>
-Copyright (c) 2019 Tokio Contributors
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **pico-args 0.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/pico-args/0.5.0) (when published); [upstream](https://github.com/RazrFalcon/pico-args)
-
-<details>
-<summary>License text</summary>
-<pre>
-Copyright (c) 2019 Yevhenii Reizner
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **precomputed-hash 0.1.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/precomputed-hash/0.1.1) (when published); [upstream](https://github.com/emilio/precomputed-hash)
-
-<details>
-<summary>License text</summary>
 <pre>
 MIT License
 
-Copyright (c) 2017 Emilio Cobos Álvarez
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
+of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
@@ -5743,213 +3295,7 @@ furnished to do so, subject to the following conditions:
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **smart-default 0.7.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/smart-default/0.7.1) (when published); [upstream](https://github.com/idanarye/rust-smart-default)
-
-<details>
-<summary>License text</summary>
-<pre>
-MIT License
-
-Copyright (c) 2017 Idan Arye
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **typed-arena 2.0.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typed-arena/2.0.2) (when published); [upstream](https://github.com/SimonSapin/rust-typed-arena)
-
-<details>
-<summary>License text</summary>
-<pre>
-MIT License
-
-Copyright (c) 2018 The typed-arena developers
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **dashmap 6.2.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dashmap/6.2.1) (when published); [upstream](https://github.com/xacrimon/dashmap)
-
-<details>
-<summary>License text</summary>
-<pre>
-MIT License
-
-Copyright (c) 2019 Acrimon
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **tokio-macros 2.7.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio-macros/2.7.2) (when published); [upstream](https://github.com/tokio-rs/tokio)
-
-<details>
-<summary>License text</summary>
-<pre>
-MIT License
-
-Copyright (c) 2019 Yoshua Wuyts
-Copyright (c) Tokio Contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **cfg_aliases 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2) (when published); [upstream](https://github.com/katharostech/cfg_aliases)
-
-<details>
-<summary>License text</summary>
-<pre>
-MIT License
-
-Copyright (c) 2020 Katharos Technology
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the &quot;Software&quot;), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **dma-heap 0.4.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/dma-heap/0.4.1) (when published); [upstream](https://github.com/mripard/dma-heap/)
-
-<details>
-<summary>License text</summary>
-<pre>
-MIT License
-
-Copyright (c) 2020 Maxime Ripard
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **rustpython-parser-vendored 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-vendored/0.4.0) (when published); [upstream](https://github.com/RustPython/Parser)
-
-<details>
-<summary>License text</summary>
-<pre>
-MIT License
-
-Copyright (c) 2022 Charles Marsh
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
@@ -5958,25 +3304,35 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 end of terms and conditions
-
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **libm 0.2.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libm/0.2.16) (when published); [upstream](https://github.com/rust-lang/compiler-builtins)
-- **rustpython-ast 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-ast/0.4.0) (when published); [upstream](https://github.com/RustPython/Parser)
-- **rustpython-parser-core 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-core/0.4.0) (when published); [upstream](https://github.com/RustPython/Parser)
-- **rustpython-parser 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser/0.4.0) (when published); [upstream](https://github.com/RustPython/Parser)
+### License text variant 8
+
+#### Used by
+
+- **libm 0.2.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libm/0.2.16); [upstream](https://github.com/rust-lang/compiler-builtins)
+- **rustpython-ast 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-ast/0.4.0); [upstream](https://github.com/RustPython/Parser)
+- **rustpython-parser 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser/0.4.0); [upstream](https://github.com/RustPython/Parser)
+- **rustpython-parser-core 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-core/0.4.0); [upstream](https://github.com/RustPython/Parser)
+
+#### Copyright notices
+
+- Copyright (c) <year> <copyright holders>
+  - **libm 0.2.16** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/libm/0.2.16); [upstream](https://github.com/rust-lang/compiler-builtins)
+  - **rustpython-ast 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-ast/0.4.0); [upstream](https://github.com/RustPython/Parser)
+  - **rustpython-parser 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser/0.4.0); [upstream](https://github.com/RustPython/Parser)
+  - **rustpython-parser-core 0.4.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/rustpython-parser-core/0.4.0); [upstream](https://github.com/RustPython/Parser)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 MIT License
 
-Copyright (c) &lt;year&gt; &lt;copyright holders&gt;
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
-associated documentation files (the &quot;Software&quot;), to deal in the Software without restriction, including
+associated documentation files (the "Software"), to deal in the Software without restriction, including
 without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
 following conditions:
@@ -5984,55 +3340,53 @@ following conditions:
 The above copyright notice and this permission notice shall be included in all copies or substantial
 portions of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
 LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
 EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 USE OR OTHER DEALINGS IN THE SOFTWARE.
-
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **tokio 1.53.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tokio/1.53.1) (when published); [upstream](https://github.com/tokio-rs/tokio)
+### License text variant 9
+
+#### Used by
+
+- **cfg_aliases 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2); [upstream](https://github.com/katharostech/cfg_aliases)
+
+#### Copyright notices
+
+- Copyright (c) 2020 Katharos Technology
+  - **cfg_aliases 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/cfg_aliases/0.2.2); [upstream](https://github.com/katharostech/cfg_aliases)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 MIT License
 
-Copyright (c) Tokio Contributors
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **zmij 1.0.23** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zmij/1.0.23) (when published); [upstream](https://github.com/dtolnay/zmij)
+### License text variant 10
+
+#### Used by
+
+- **zmij 1.0.23** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/zmij/1.0.23); [upstream](https://github.com/dtolnay/zmij)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
-documentation files (the &quot;Software&quot;), to deal in the
+documentation files (the "Software"), to deal in the
 Software without restriction, including without
 limitation the rights to use, copy, modify, merge,
 publish, distribute, sublicense, and/or sell copies of
@@ -6044,7 +3398,7 @@ The above copyright notice and this permission notice
 shall be included in all copies or substantial portions
 of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
 ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
 TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
 PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
@@ -6053,19 +3407,22 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **winnow 1.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winnow/1.0.4) (when published); [upstream](https://github.com/winnow-rs/winnow)
+### License text variant 11
+
+#### Used by
+
+- **winnow 1.0.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winnow/1.0.4); [upstream](https://github.com/winnow-rs/winnow)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 Permission is hereby granted, free of charge, to any person obtaining
 a copy of this software and associated documentation files (the
-&quot;Software&quot;), to deal in the Software without restriction, including
+"Software"), to deal in the Software without restriction, including
 without limitation the rights to use, copy, modify, merge, publish,
 distribute, sublicense, and/or sell copies of the Software, and to
 permit persons to whom the Software is furnished to do so, subject to
@@ -6074,26 +3431,29 @@ the following conditions:
 The above copyright notice and this permission notice shall be
 included in all copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND,
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
 MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
 NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
 LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **serde-lite-derive 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde-lite-derive/0.5.1) (when published); [upstream](https://github.com/operutka/serde-lite)
-- **serde-lite 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde-lite/0.5.1) (when published); [upstream](https://github.com/operutka/serde-lite)
+### License text variant 12
+
+#### Used by
+
+- **serde-lite 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde-lite/0.5.1); [upstream](https://github.com/operutka/serde-lite)
+- **serde-lite-derive 0.5.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/serde-lite-derive/0.5.1); [upstream](https://github.com/operutka/serde-lite)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 Permission is hereby granted, free of charge, to any person obtaining a copy of
-this software and associated documentation files (the &quot;Software&quot;), to deal in
+this software and associated documentation files (the "Software"), to deal in
 the Software without restriction, including without limitation the rights to
 use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
 of the Software, and to permit persons to whom the Software is furnished to do
@@ -6102,29 +3462,100 @@ so, subject to the following conditions:
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36) (when published); [upstream](https://github.com/tokio-rs/tracing)
+### License text variant 13
+
+#### Used by
+
+- **aho-corasick 1.1.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/aho-corasick/1.1.5); [upstream](https://github.com/BurntSushi/aho-corasick)
+- **memchr 2.8.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memchr/2.8.3); [upstream](https://github.com/BurntSushi/memchr)
+- **nix 0.29.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/nix/0.29.0); [upstream](https://github.com/nix-rust/nix)
+- **same-file 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/same-file/1.0.6); [upstream](https://github.com/BurntSushi/same-file)
+- **walkdir 2.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/walkdir/2.5.0); [upstream](https://github.com/BurntSushi/walkdir)
+- **winapi-util 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-util/0.1.11); [upstream](https://github.com/BurntSushi/winapi-util)
+
+#### Copyright notices
+
+- Copyright (c) 2015 Andrew Gallant
+  - **aho-corasick 1.1.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/aho-corasick/1.1.5); [upstream](https://github.com/BurntSushi/aho-corasick)
+  - **memchr 2.8.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memchr/2.8.3); [upstream](https://github.com/BurntSushi/memchr)
+  - **walkdir 2.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/walkdir/2.5.0); [upstream](https://github.com/BurntSushi/walkdir)
+- Copyright (c) 2015 Carl Lerche + nix-rust Authors
+  - **nix 0.29.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/nix/0.29.0); [upstream](https://github.com/nix-rust/nix)
+- Copyright (c) 2017 Andrew Gallant
+  - **same-file 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/same-file/1.0.6); [upstream](https://github.com/BurntSushi/same-file)
+  - **winapi-util 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-util/0.1.11); [upstream](https://github.com/BurntSushi/winapi-util)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 The MIT License (MIT)
 
-Copyright (c) 2014 Mathijs van de Nes
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+</pre>
+</details>
+
+### License text variant 14
+
+#### Used by
+
+- **bincode 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode/2.0.1); [upstream](https://github.com/bincode-org/bincode)
+- **bincode_derive 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode_derive/2.0.1); [upstream](https://github.com/bincode-org/bincode)
+- **crunchy 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crunchy/0.2.4); [upstream](https://github.com/eira-fransham/crunchy)
+- **generic-array 0.14.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generic-array/0.14.7); [upstream](https://github.com/fizyk20/generic-array.git)
+- **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
+- **virtue 0.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/virtue/0.0.18); [upstream](https://github.com/bincode-org/virtue)
+
+#### Copyright notices
+
+- Copyright (c) 2014 Mathijs van de Nes
+  - **tracing-core 0.1.36** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tracing-core/0.1.36); [upstream](https://github.com/tokio-rs/tracing)
+- Copyright (c) 2014 Ty Overby
+  - **bincode 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode/2.0.1); [upstream](https://github.com/bincode-org/bincode)
+  - **bincode_derive 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode_derive/2.0.1); [upstream](https://github.com/bincode-org/bincode)
+- Copyright (c) 2015 Bartłomiej Kamiński
+  - **generic-array 0.14.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generic-array/0.14.7); [upstream](https://github.com/fizyk20/generic-array.git)
+- Copyright (c) 2021 Victor Koenders
+  - **virtue 0.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/virtue/0.0.18); [upstream](https://github.com/bincode-org/virtue)
+- Copyright 2017-2023 Eira Fransham.
+  - **crunchy 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crunchy/0.2.4); [upstream](https://github.com/eira-fransham/crunchy)
+
+<details>
+<summary>License text</summary>
+
+<pre>
+The MIT License (MIT)
+
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
@@ -6133,64 +3564,42 @@ furnished to do so, subject to the following conditions:
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **bincode 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode/2.0.1) (when published); [upstream](https://github.com/bincode-org/bincode)
-- **bincode_derive 2.0.1** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/bincode_derive/2.0.1) (when published); [upstream](https://github.com/bincode-org/bincode)
+### License text variant 15
+
+#### Used by
+
+- **phf 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+- **phf_codegen 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_codegen/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+- **phf_generator 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_generator/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+- **phf_shared 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_shared/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+
+#### Copyright notices
+
+- Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
+  - **phf 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+  - **phf_codegen 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_codegen/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+  - **phf_generator 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_generator/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
+  - **phf_shared 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_shared/0.11.3); [upstream](https://github.com/rust-phf/rust-phf)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 The MIT License (MIT)
 
-Copyright (c) 2014 Ty Overby
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **phf 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf/0.11.3) (when published); [upstream](https://github.com/rust-phf/rust-phf)
-- **phf_codegen 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_codegen/0.11.3) (when published); [upstream](https://github.com/rust-phf/rust-phf)
-- **phf_generator 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_generator/0.11.3) (when published); [upstream](https://github.com/rust-phf/rust-phf)
-- **phf_shared 0.11.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/phf_shared/0.11.3) (when published); [upstream](https://github.com/rust-phf/rust-phf)
-
-<details>
-<summary>License text</summary>
-<pre>
-The MIT License (MIT)
-
-Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
-this software and associated documentation files (the &quot;Software&quot;), to deal in
+this software and associated documentation files (the "Software"), to deal in
 the Software without restriction, including without limitation the rights to
 use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
 the Software, and to permit persons to whom the Software is furnished to do so,
@@ -6199,234 +3608,51 @@ subject to the following conditions:
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
 FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
 </pre>
 </details>
-## MIT License (`MIT`)
 
-- **aho-corasick 1.1.5** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/aho-corasick/1.1.5) (when published); [upstream](https://github.com/BurntSushi/aho-corasick)
-- **memchr 2.8.3** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/memchr/2.8.3) (when published); [upstream](https://github.com/BurntSushi/memchr)
-- **walkdir 2.5.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/walkdir/2.5.0) (when published); [upstream](https://github.com/BurntSushi/walkdir)
-
-<details>
-<summary>License text</summary>
-<pre>
-The MIT License (MIT)
-
-Copyright (c) 2015 Andrew Gallant
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **nix 0.29.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/nix/0.29.0) (when published); [upstream](https://github.com/nix-rust/nix)
-
-<details>
-<summary>License text</summary>
-<pre>
-The MIT License (MIT)
-
-Copyright (c) 2015 Carl Lerche + nix-rust Authors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **same-file 1.0.6** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/same-file/1.0.6) (when published); [upstream](https://github.com/BurntSushi/same-file)
-- **winapi-util 0.1.11** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/winapi-util/0.1.11) (when published); [upstream](https://github.com/BurntSushi/winapi-util)
-
-<details>
-<summary>License text</summary>
-<pre>
-The MIT License (MIT)
-
-Copyright (c) 2017 Andrew Gallant
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **crunchy 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/crunchy/0.2.4) (when published); [upstream](https://github.com/eira-fransham/crunchy)
-
-<details>
-<summary>License text</summary>
-<pre>
-The MIT License (MIT)
-
-Copyright 2017-2023 Eira Fransham.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **generic-array 0.14.7** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generic-array/0.14.7) (when published); [upstream](https://github.com/fizyk20/generic-array.git)
-
-<details>
-<summary>License text</summary>
-<pre>
-The MIT License (MIT)
-
-Copyright (c) 2015 Bartłomiej Kamiński
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-</pre>
-</details>
-## MIT License (`MIT`)
-
-- **virtue 0.0.18** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/virtue/0.0.18) (when published); [upstream](https://github.com/bincode-org/virtue)
-
-<details>
-<summary>License text</summary>
-<pre>
-The MIT License (MIT)
-
-Copyright (c) 2021 Victor Koenders
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-</pre>
-</details>
 ## Mozilla Public License 2.0 (`MPL-2.0`)
 
-- **generational-arena 0.2.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generational-arena/0.2.9) (when published); [upstream](https://github.com/fitzgen/generational-arena)
+### License text variant 1
+
+#### Used by
+
+- **generational-arena 0.2.9** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/generational-arena/0.2.9); [upstream](https://github.com/fitzgen/generational-arena)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 Mozilla Public License Version 2.0
-&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;&#x3D;
+==================================
 
 1. Definitions
 --------------
 
-1.1. &quot;Contributor&quot;
+1.1. "Contributor"
     means each individual or legal entity that creates, contributes to
     the creation of, or owns Covered Software.
 
-1.2. &quot;Contributor Version&quot;
+1.2. "Contributor Version"
     means the combination of the Contributions of others (if any) used
-    by a Contributor and that particular Contributor&#x27;s Contribution.
+    by a Contributor and that particular Contributor's Contribution.
 
-1.3. &quot;Contribution&quot;
+1.3. "Contribution"
     means Covered Software of a particular Contributor.
 
-1.4. &quot;Covered Software&quot;
+1.4. "Covered Software"
     means Source Code Form to which the initial Contributor has attached
     the notice in Exhibit A, the Executable Form of such Source Code
     Form, and Modifications of such Source Code Form, in each case
     including portions thereof.
 
-1.5. &quot;Incompatible With Secondary Licenses&quot;
+1.5. "Incompatible With Secondary Licenses"
     means
 
     (a) that the initial Contributor has attached the notice described
@@ -6436,22 +3662,22 @@ Mozilla Public License Version 2.0
         version 1.1 or earlier of the License, but not also under the
         terms of a Secondary License.
 
-1.6. &quot;Executable Form&quot;
+1.6. "Executable Form"
     means any form of the work other than Source Code Form.
 
-1.7. &quot;Larger Work&quot;
+1.7. "Larger Work"
     means a work that combines Covered Software with other material, in
     a separate file or files, that is not Covered Software.
 
-1.8. &quot;License&quot;
+1.8. "License"
     means this document.
 
-1.9. &quot;Licensable&quot;
+1.9. "Licensable"
     means having the right to grant, to the maximum extent possible,
     whether at the time of the initial grant or subsequently, any and
     all of the rights conveyed by this License.
 
-1.10. &quot;Modifications&quot;
+1.10. "Modifications"
     means any of the following:
 
     (a) any file in Source Code Form that results from an addition to,
@@ -6461,7 +3687,7 @@ Mozilla Public License Version 2.0
     (b) any new file in Source Code Form that contains any Covered
         Software.
 
-1.11. &quot;Patent Claims&quot; of a Contributor
+1.11. "Patent Claims" of a Contributor
     means any patent claim(s), including without limitation, method,
     process, and apparatus claims, in any patent Licensable by such
     Contributor that would be infringed, but for the grant of the
@@ -6469,20 +3695,20 @@ Mozilla Public License Version 2.0
     made, import, or transfer of either its Contributions or its
     Contributor Version.
 
-1.12. &quot;Secondary License&quot;
+1.12. "Secondary License"
     means either the GNU General Public License, Version 2.0, the GNU
     Lesser General Public License, Version 2.1, the GNU Affero General
     Public License, Version 3.0, or any later versions of those
     licenses.
 
-1.13. &quot;Source Code Form&quot;
+1.13. "Source Code Form"
     means the form of the work preferred for making modifications.
 
-1.14. &quot;You&quot; (or &quot;Your&quot;)
+1.14. "You" (or "Your")
     means an individual or a legal entity exercising rights under this
-    License. For legal entities, &quot;You&quot; includes any entity that
+    License. For legal entities, "You" includes any entity that
     controls, is controlled by, or is under common control with You. For
-    purposes of this definition, &quot;control&quot; means (a) the power, direct
+    purposes of this definition, "control" means (a) the power, direct
     or indirect, to cause the direction or management of such entity,
     whether by contract or otherwise, or (b) ownership of more than
     fifty percent (50%) of the outstanding shares or beneficial
@@ -6523,7 +3749,7 @@ Contributor:
 (a) for any code that a Contributor has removed from Covered Software;
     or
 
-(b) for infringements caused by: (i) Your and any other third party&#x27;s
+(b) for infringements caused by: (i) Your and any other third party's
     modifications of Covered Software, or (ii) the combination of its
     Contributions with other software (except as part of its Contributor
     Version); or
@@ -6569,7 +3795,7 @@ Modifications that You create or to which You contribute, must be under
 the terms of this License. You must inform recipients that the Source
 Code Form of the Covered Software is governed by the terms of this
 License, and how they can obtain a copy of this License. You may not
-attempt to alter or restrict the recipients&#x27; rights in the Source Code
+attempt to alter or restrict the recipients' rights in the Source Code
 Form.
 
 3.2. Distribution of Executable Form
@@ -6585,7 +3811,7 @@ If You distribute Covered Software in Executable Form then:
 (b) You may distribute such Executable Form under the terms of this
     License, or sublicense it under different terms, provided that the
     license for the Executable Form does not attempt to limit or alter
-    the recipients&#x27; rights in the Source Code Form under this License.
+    the recipients' rights in the Source Code Form under this License.
 
 3.3. Distribution of a Larger Work
 
@@ -6668,7 +3894,7 @@ prior to termination shall survive termination.
 *  6. Disclaimer of Warranty                                           *
 *  -------------------------                                           *
 *                                                                      *
-*  Covered Software is provided under this License on an &quot;as is&quot;       *
+*  Covered Software is provided under this License on an "as is"       *
 *  basis, without warranty of any kind, either expressed, implied, or  *
 *  statutory, including, without limitation, warranties that the       *
 *  Covered Software is free of defects, merchantable, fit for a        *
@@ -6697,7 +3923,7 @@ prior to termination shall survive termination.
 *  and all other commercial damages or losses, even if such party      *
 *  shall have been informed of the possibility of such damages. This   *
 *  limitation of liability shall not apply to liability for death or   *
-*  personal injury resulting from such party&#x27;s negligence to the       *
+*  personal injury resulting from such party's negligence to the       *
 *  extent applicable law prohibits such limitation. Some               *
 *  jurisdictions do not allow the exclusion or limitation of           *
 *  incidental or consequential damages, so this exclusion and          *
@@ -6712,7 +3938,7 @@ Any litigation relating to this License may be brought only in the
 courts of a jurisdiction where the defendant maintains its principal
 place of business and such litigation shall be governed by laws of that
 jurisdiction, without reference to its conflict-of-law provisions.
-Nothing in this Section shall prevent a party&#x27;s ability to bring
+Nothing in this Section shall prevent a party's ability to bring
 cross-claims or counter-claims.
 
 9. Miscellaneous
@@ -6771,26 +3997,76 @@ for such a notice.
 
 You may add additional accurate notices of copyright ownership.
 
-Exhibit B - &quot;Incompatible With Secondary Licenses&quot; Notice
+Exhibit B - "Incompatible With Secondary Licenses" Notice
 ---------------------------------------------------------
 
-  This Source Code Form is &quot;Incompatible With Secondary Licenses&quot;, as
+  This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
-
 </pre>
 </details>
-## Unicode License v3 (`Unicode-3.0`)
 
-- **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24) (when published); [upstream](https://github.com/dtolnay/unicode-ident)
+## Unicode License Agreement - Data Files and Software (2016) (`Unicode-DFS-2016`)
+
+### License text variant 1
+
+#### Used by
+
+- **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
+
+#### Copyright notices
+
+- Copyright © 1991-2016 Unicode, Inc. All rights reserved. Distributed under the Terms of Use in http://www.unicode.org/copyright.html.
+  - **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0); [upstream](https://github.com/progval/unicode_names2)
 
 <details>
 <summary>License text</summary>
+
+<pre>
+UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE
+
+Unicode Data Files include all data files under the directories http://www.unicode.org/Public/, http://www.unicode.org/reports/, http://www.unicode.org/cldr/data/, http://source.icu-project.org/repos/icu/, and http://www.unicode.org/utility/trac/browser/.
+
+Unicode Data Files do not include PDF online code charts under the directory http://www.unicode.org/Public/.
+
+Software includes any source code published in the Unicode Standard or under the directories http://www.unicode.org/Public/, http://www.unicode.org/reports/, http://www.unicode.org/cldr/data/, http://source.icu-project.org/repos/icu/, and http://www.unicode.org/utility/trac/browser/.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING UNICODE INC.'S DATA FILES ("DATA FILES"), AND/OR SOFTWARE ("SOFTWARE"), YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+COPYRIGHT AND PERMISSION NOTICE
+
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of the Unicode data files and any associated documentation (the "Data Files") or Unicode software and any associated documentation (the "Software") to deal in the Data Files or Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, and/or sell copies of the Data Files or Software, and to permit persons to whom the Data Files or Software are furnished to do so, provided that either
+
+     (a) this copyright and permission notice appear with all copies of the Data Files or Software, or
+     (b) this copyright and permission notice appear in associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD PARTY RIGHTS. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall not be used in advertising or otherwise to promote the sale, use or other dealings in these Data Files or Software without prior written authorization of the copyright holder.
+</pre>
+</details>
+
+## Unicode License v3 (`Unicode-3.0`)
+
+### License text variant 1
+
+#### Used by
+
+- **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
+
+#### Copyright notices
+
+- Copyright © 1991-2023 Unicode, Inc.
+  - **unicode-ident 1.0.24** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode-ident/1.0.24); [upstream](https://github.com/dtolnay/unicode-ident)
+
+<details>
+<summary>License text</summary>
+
 <pre>
 UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE
 
-Copyright © 1991-2023 Unicode, Inc.
 
 NOTICE TO USER: Carefully read the following legal agreement. BY
 DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
@@ -6799,8 +4075,8 @@ TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
 DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
 
 Permission is hereby granted, free of charge, to any person obtaining a
-copy of data files and any associated documentation (the &quot;Data Files&quot;) or
-software and any associated documentation (the &quot;Software&quot;) to deal in the
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
 Data Files or Software without restriction, including without limitation
 the rights to use, copy, modify, merge, publish, distribute, and/or sell
 copies of the Data Files or Software, and to permit persons to whom the
@@ -6809,7 +4085,7 @@ this copyright and permission notice appear with all copies of the Data
 Files or Software, or (b) this copyright and permission notice appear in
 associated Documentation.
 
-THE DATA FILES AND SOFTWARE ARE PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
 KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
 MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
 THIRD PARTY RIGHTS.
@@ -6825,53 +4101,35 @@ Except as contained in this notice, the name of a copyright holder shall
 not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
-
 </pre>
 </details>
-## Unicode License Agreement - Data Files and Software (2016) (`Unicode-DFS-2016`)
 
-- **unicode_names2 1.3.0** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/unicode_names2/1.3.0) (when published); [upstream](https://github.com/progval/unicode_names2)
-
-<details>
-<summary>License text</summary>
-<pre>
-UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE
-
-Unicode Data Files include all data files under the directories http://www.unicode.org/Public/, http://www.unicode.org/reports/, http://www.unicode.org/cldr/data/, http://source.icu-project.org/repos/icu/, and http://www.unicode.org/utility/trac/browser/.
-
-Unicode Data Files do not include PDF online code charts under the directory http://www.unicode.org/Public/.
-
-Software includes any source code published in the Unicode Standard or under the directories http://www.unicode.org/Public/, http://www.unicode.org/reports/, http://www.unicode.org/cldr/data/, http://source.icu-project.org/repos/icu/, and http://www.unicode.org/utility/trac/browser/.
-
-NOTICE TO USER: Carefully read the following legal agreement. BY DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING UNICODE INC.&#x27;S DATA FILES (&quot;DATA FILES&quot;), AND/OR SOFTWARE (&quot;SOFTWARE&quot;), YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
-
-COPYRIGHT AND PERMISSION NOTICE
-
-Copyright © 1991-2016 Unicode, Inc. All rights reserved. Distributed under the Terms of Use in http://www.unicode.org/copyright.html.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of the Unicode data files and any associated documentation (the &quot;Data Files&quot;) or Unicode software and any associated documentation (the &quot;Software&quot;) to deal in the Data Files or Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, and/or sell copies of the Data Files or Software, and to permit persons to whom the Data Files or Software are furnished to do so, provided that either
-
-     (a) this copyright and permission notice appear with all copies of the Data Files or Software, or
-     (b) this copyright and permission notice appear in associated Documentation.
-
-THE DATA FILES AND SOFTWARE ARE PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD PARTY RIGHTS. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA FILES OR SOFTWARE.
-
-Except as contained in this notice, the name of a copyright holder shall not be used in advertising or otherwise to promote the sale, use or other dealings in these Data Files or Software without prior written authorization of the copyright holder.
-
-</pre>
-</details>
 ## zlib License (`Zlib`)
 
-- **const_panic 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/const_panic/0.2.17) (when published); [upstream](https://github.com/rodrimati1992/const_panic/)
-- **tstr 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr/0.2.4) (when published); [upstream](https://github.com/rodrimati1992/tstr_crates/)
-- **tstr_proc_macros 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr_proc_macros/0.2.2) (when published); [upstream](https://github.com/rodrimati1992/tstr_crates/)
+### License text variant 1
+
+#### Used by
+
+- **const_panic 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/const_panic/0.2.17); [upstream](https://github.com/rodrimati1992/const_panic/)
+- **tstr 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr/0.2.4); [upstream](https://github.com/rodrimati1992/tstr_crates/)
+- **tstr_proc_macros 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr_proc_macros/0.2.2); [upstream](https://github.com/rodrimati1992/tstr_crates/)
+- **typewit 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typewit/1.15.2); [upstream](https://github.com/rodrimati1992/typewit/)
+
+#### Copyright notices
+
+- Copyright (c) 2021 Matias Rodriguez.
+  - **const_panic 0.2.17** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/const_panic/0.2.17); [upstream](https://github.com/rodrimati1992/const_panic/)
+  - **tstr 0.2.4** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr/0.2.4); [upstream](https://github.com/rodrimati1992/tstr_crates/)
+  - **tstr_proc_macros 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/tstr_proc_macros/0.2.2); [upstream](https://github.com/rodrimati1992/tstr_crates/)
+- Copyright (c) 2023 Matias Rodriguez.
+  - **typewit 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typewit/1.15.2); [upstream](https://github.com/rodrimati1992/typewit/)
 
 <details>
 <summary>License text</summary>
-<pre>
-Copyright (c) 2021 Matias Rodriguez.
 
-This software is provided &#x27;as-is&#x27;, without any express or implied
+<pre>
+
+This software is provided 'as-is', without any express or implied
 warranty. In no event will the authors be held liable for any damages
 arising from the use of this software.
 
@@ -6888,42 +4146,20 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 </pre>
 </details>
-## zlib License (`Zlib`)
 
-- **typewit 1.15.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/typewit/1.15.2) (when published); [upstream](https://github.com/rodrimati1992/typewit/)
+### License text variant 2
 
-<details>
-<summary>License text</summary>
-<pre>
-Copyright (c) 2023 Matias Rodriguez.
+#### Used by
 
-This software is provided &#x27;as-is&#x27;, without any express or implied
-warranty. In no event will the authors be held liable for any damages
-arising from the use of this software.
-
-Permission is granted to anyone to use this software for any purpose,
-including commercial applications, and to alter it and redistribute it
-freely, subject to the following restrictions:
-
-1. The origin of this software must not be misrepresented; you must not
-   claim that you wrote the original software. If you use this software
-   in a product, an acknowledgment in the product documentation would be
-   appreciated but is not required.
-2. Altered source versions must be plainly marked as such, and must not be
-   misrepresented as being the original software.
-3. This notice may not be removed or altered from any source distribution.
-</pre>
-</details>
-## zlib License (`Zlib`)
-
-- **repr_offset 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/repr_offset/0.2.2) (when published); [upstream](https://github.com/rodrimati1992/repr_offset_crates/)
+- **repr_offset 0.2.2** — `registry+https://github.com/rust-lang/crates.io-index`; [crates.io release](https://crates.io/crates/repr_offset/0.2.2); [upstream](https://github.com/rodrimati1992/repr_offset_crates/)
 
 <details>
 <summary>License text</summary>
+
 <pre>
 zlib License
 
-This software is provided &#x27;as-is&#x27;, without any express or implied warranty.  In no event will the authors be held liable for any damages arising from the use of this software.
+This software is provided 'as-is', without any express or implied warranty.  In no event will the authors be held liable for any damages arising from the use of this software.
 
 Permission is granted to anyone to use this software for any purpose, including commercial applications, and to alter it and redistribute it freely, subject to the following restrictions:
 
@@ -6932,6 +4168,5 @@ Permission is granted to anyone to use this software for any purpose, including 
      2. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original software.
 
      3. This notice may not be removed or altered from any source distribution.
-
 </pre>
 </details>

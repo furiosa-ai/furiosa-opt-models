@@ -1,43 +1,58 @@
-# License checks and distribution scope
+# Licensing and distribution
 
-The repository's original source code is licensed under Apache-2.0, which permits proprietary modifications and commercial redistribution subject to its license, attribution, and patent terms. CI checks repository code and the dependency environments used by its build and test workflows; it does not clear every item in a deployed product for commercial distribution.
+This repository's source is licensed under Apache-2.0. That permits proprietary changes and
+commercial distribution under Apache-2.0's terms. Third-party components keep their own licenses;
+an approved license does not remove its notice, attribution, source, or relinking conditions.
 
-## Rust dependencies
+## Third-party license policy
 
-`cargo-deny` checks all workspace features and target-specific dependencies, including build, development, and test dependencies. It rejects unknown license expressions and unapproved sources. `deny.toml` is the single license policy source for Rust, Python, and Go checks. An allowed license permits the intended commercial use under its own terms; the allowlist does not fulfill attribution, notice, or source obligations.
+The project accepts licenses that permit commercial use and closed-source product changes, subject
+to each license's conditions. Common permissive licenses such as Apache-2.0, MIT, BSD, ISC, and
+Unicode licenses generally require retaining notices or attribution. Other licenses can be
+compatible with a proprietary product while placing obligations on the covered component:
 
-The engine wheel includes `LICENSE`, `NOTICE`, and a generated `THIRD-PARTY-LICENSES.md`; each plugin wheel includes `LICENSE` and `NOTICE`. Root license and notice files are the source of truth, and CI checks that packaged copies match them. The generated Rust inventory records runtime and build dependencies and includes their license texts; it excludes dev and test dependencies, which `cargo-deny` still checks.
+- **MPL-2.0** keeps source obligations at the covered-file level. Preserve notices and make any
+  modified MPL-covered files available under MPL-2.0 when distributing them; unrelated product
+  source may remain proprietary.
+- **LGPL** permits proprietary combined works when its conditions are met. Distribution requires
+  the applicable notices and component source, plus a replaceable library or the relinking materials
+  required by the exact LGPL version.
+- **GPL with the GCC Runtime Library Exception** permits proprietary applications to use the
+  covered runtime when the exception's conditions are met. If the runtime is redistributed, retain
+  its notices and provide the corresponding source as required by its license.
+- **Attribution and data licenses** can require credit, license links, or notices of changes without
+  requiring unrelated product source to be published.
 
-MPL-2.0 permits commercial distribution of larger proprietary works, but requires preserving its notices and making MPL-covered source available to recipients. If an MPL-covered file is modified, that file and its modifications must remain available under MPL-2.0. Unrelated product source can remain proprietary; MPL-2.0 does not relicense surrounding code.
+Unknown terms, licenses that restrict the intended commercial use, and licenses whose conditions
+cannot be met remain blocked pending resolution. The accepted-license policy and the collected
+third-party notices are separate: the first determines whether terms are acceptable; the second
+preserves the information and materials those terms require.
 
-The allowlist and artifact inventory serve separate purposes: the allowlist accepts license terms, while the inventory preserves attribution and license text for included code. A permitted license can still require notices, attribution, or covered-file source disclosure.
+## What the automated audit covers
 
-## Python dependencies
+CI checks the Rust dependency graph, repository Python package declarations, and resolved Python
+dependency profiles used to build and test the plugins. It records license evidence for bundled
+native components separately from their Python wrappers, and inventories the npm packages bundled
+by the development-only `basedpyright` tool. That Node.js bundle is not repository source or a
+product runtime dependency; it is included in the development dependency audit and rejected from
+product profiles.
 
-The direct metadata check discovers every repository `pyproject.toml` and checks runtime requirements, optional extras, build-system requirements, and development groups. It reads PyPI SPDX license expressions without downloading wheels. `AND` requires every term to be approved; `OR` requires at least one approved alternative. Unknown, invalid, or disallowed expressions fail CI. The installed-environment check also accepts a legacy `License` value from the installed distribution or its exact PyPI release only when the entire value parses as a valid SPDX expression; it still requires the distribution to retain any required license and notice material. Arbitrary prose in legacy metadata remains unresolved. For exact releases whose metadata has no SPDX expression, `python-license-clarifications.toml` records manually reviewed license evidence with source URLs and SHA-256 fingerprints; CI verifies that evidence.
+The engine wheel includes a generated Rust third-party license inventory. Python wheels retain the
+repository `LICENSE` and `NOTICE`, and the engine wheel also retains its Rust inventory. CI artifacts
+record exact dependency and license evidence for the tested profiles. They are audit evidence, not
+customer release bundles, and their resolved transitive versions are not product lockfiles.
 
-Installed-environment scans check resolved package closures used by CI. The root development group, locked wheel-build group, and test suite environments are audited in `development` scope: all packages and license evidence are reported, unknown or stale evidence fails, and known licenses outside the product allowlist remain visible without being treated as customer-redistribution clearance. Product runtime and deployment profiles use `product` scope and fail on unresolved or unapproved terms. The plugin-wheel matrix derives CPython minor versions from each plugin's declared `requires-python` range, then narrows each extra to the upstream packages' declared Python support. The pinned vLLM-Omni extra supports Python 3.11–3.13 because its upstream wheel requires Python below 3.14; vLLM base, diffusion, and suffix profiles continue through Python 3.14. For every supported version it audits the base wheel profile and each customer-installable runtime extra in a separate environment: vLLM `diffusion`, `omni`, and `suffix`, and SGLang `diffusion`. A separate deployment profile installs the pinned upstream vLLM `empty` or SGLang `srt_empty` profile together with the plugin and all runtime extras. This provides evidence for the combined install path and checks that it remains free of CUDA, NVIDIA, and Intel runtimes. A separate development-scope test profile at CPython 3.11 installs the test extra and all runtime extras. The scanner checks each installed package's exact version and license expression or exact source-reviewed clarification against `deny.toml`; unresolved licenses fail closed in both scopes. It verifies every upstream `License-File` metadata entry remains in that distribution's `.dist-info` directory, lists packages without that metadata, and fails when required license text is absent from both the installed distribution and an exact source-reviewed clarification. A missing upstream-declared `License-File` remains a failure even if a source copy is available.
+An on-premises release must carry equivalent notices and any required component source,
+replacement, or relinking materials for the exact artifacts it distributes. Clearance is blocked
+when a required material is missing or unverified. Hosted services do not by themselves trigger
+network-source obligations for these licenses, but distributed or modified third-party components
+must still meet their terms. Neither CI reports nor this policy establish blanket legal clearance
+for every composed deployment.
 
-Each plugin/profile/Python matrix entry uploads a JSON dependency/license report and a ZIP containing the non-empty contents of each installed `License-File` entry, discovered license/notice files, separately detected licenses for bundled components, and any exact source-reviewed license text needed for that resolved environment. CI validates package and component references against the retained archive and keeps both artifacts for 90 days as audit evidence; they are not customer release bundles. Plugin extras and the framework install recipe are specified for the scan, but their resolved transitive package versions are not locked in `uv.lock`; a release that resolves different packages must repeat the audit and retain its own report and notices. Runtime and deployment profiles cover every supported CPython minor version; the development/test profile uses CPython 3.11.
+## Separate rights and terms
 
-The Python installer retains wheel `License-File` contents under package `.dist-info` directories, and the closure scan verifies files declared by installed package metadata. For exact packages whose upstream wheel omits license text, a source-reviewed clarification can add the verified upstream license text to the audit bundle; it cannot replace a missing metadata-declared file or invent package-specific notices. An on-premises product bundle must preserve installed and source-reviewed license texts; if it strips package metadata, its release process must assemble equivalent notices from the resolved package artifacts.
-
-The scan also inventories native libraries bundled inside serving wheels when the upstream wheel provides a component license inventory. Each bundled component is checked separately from its Python wrapper's license. Missing component license text or an incomplete component inventory fails the deployment profile. If an on-premises release distributes an LGPL component, it must preserve its notices, provide the corresponding component source, and include any relinking materials required by that version of the LGPL. Hosted services must comply with the component's license terms; LGPL does not require publishing unrelated service source solely because the service is offered over a network.
-
-The development closure also inventories npm packages embedded in `nodejs-wheel-binaries`, a transitive tool dependency of basedpyright. It checks every named npm package's license expression against `deny.toml`, records its package manifest and available license-file hashes, and retains available texts in the development audit artifact. This includes the legacy `licenses` declaration in `qrcode-terminal`; its `Apache 2.0` spelling is normalized to SPDX `Apache-2.0`. `spdx-exceptions` is CC-BY-3.0, which requires attribution, a license link, and notice of changes if modified. The audit records exact missing license files for `@npmcli/agent`, `@sigstore/verify`, and `spdx-exceptions`; these are pinned exceptions in this development-only inventory, not permission to redistribute the Node.js tool bundle. `spdx-license-ids` has no license file, but its CC0-1.0 terms require no notice. The Python wheel does not contain Node.js's aggregate license inventory, so the audit rejects this tool in product profiles and excludes Node.js/npm from product artifacts.
-
-The wheel-only profiles audit the repository's plugin package closure. The deployment profile separately resolves the pinned serving framework and plugin together on Linux x86_64 for each declared Python version: it builds vLLM {{ vllm_version }} from source with `VLLM_TARGET_DEVICE=empty` and CPU PyTorch, or installs SGLang {{ sglang_version }} from source with `srt_empty`. The report records the exact resolved package versions and retained license texts from that install. These resolution snapshots are CI evidence rather than lockfiles; an on-prem bundle must generate and review a release-specific SBOM and preserve the same license materials. Hosted service deployments must comply with the framework's terms even when its packages are not distributed to customers. A deployment profile fails on unresolved/disallowed license terms or if vendor runtime packages appear; such a failure blocks clearance until the install profile or obligations are addressed.
-
-The pinned serving-framework deployment profiles include component licenses that need more than ordinary notices. These terms do not require publishing independent proprietary product changes: LGPL permits a proprietary combined work when its component conditions are met, MPL-2.0 keeps source obligations at the covered-file level, and the GCC Runtime Library Exception permits proprietary application code to use the covered runtime. An on-prem bundle must preserve exact notices and provide source for covered components; LGPL components also require a replaceable library or the applicable relinking materials. The current audit ZIP records resolved package versions, license evidence, and missing-source status, but it does not provide or verify component source, replacement, or relinking materials. It is not a customer source bundle, and on-prem clearance remains blocked until a release artifact supplies and verifies those materials. Hosted service use does not trigger network-source obligations for unrelated product code, although any distributed or modified components must still comply with their terms.
-
-## Go dependencies
-
-When Go modules are present, CI discovers every `go.mod`, requires its adjacent non-empty `go.sum`, and runs `go-licenses` against each module's `./...` package graph with test imports included. The read-only scan derives its accepted SPDX names from `deny.toml` and fails on unknown or unapproved licenses. It audits dependencies referenced by repository Go code and tests; test-only dependencies are not thereby considered shipped. A distributed Go artifact needs its own release inventory and any required notices or source offers.
-
-## What these checks do not cover
-
-The checks do not establish copyright ownership, confirm contributor authority or agreements, or audit model checkpoint terms, vendor SDK/runtime/firmware/driver terms, or trademark rights. Resolve those separately for the exact release contents and deployment.
-
-Model checkpoints are downloaded separately and are not included in this repository or its wheels. A checkpoint's model card and license govern its use. The supported model list does not grant rights to redistribute or commercially use checkpoint weights; MiniMax H3 weights, for example, have separate terms.
-
-The NPU compiler, SDK, runtime, firmware, and driver have separate vendor terms. Apache-2.0 also does not grant rights to FuriosaAI trademarks or logos. The tracked media inventory consists of the documentation favicon, logo, and stack diagrams; no model checkpoint weights are tracked in this repository.
+These checks do not establish copyright ownership, contributor authority, or rights in third-party
+model checkpoints, proprietary SDKs, runtimes, firmware, drivers, or trademarks. Model weights are
+downloaded separately and are not included in this repository or its wheels; each checkpoint's
+terms govern its use and redistribution. The tracked documentation media also has its own copyright
+and trademark boundaries. Review those exact contents and terms for each release.

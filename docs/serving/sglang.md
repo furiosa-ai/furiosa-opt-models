@@ -19,7 +19,6 @@ The platform accepts these values:
 | `--load-format` | `auto`, `safetensors` |
 | `--device` | Unset or `cpu` (framework tensors stay on the host; the model runs on RNGD) |
 | `--attention-backend`, `--prefill-attention-backend`, `--decode-attention-backend` | Unset or `torch_native` (furiosa-opt-models runs attention) |
-| `--grammar-backend` | Unset or `none`; structured output is not yet implemented, so other backends are refused |
 | `startup_weight_load_mode` | `serial` |
 | `disaggregation_mode` | `null` |
 | Attention data, expert, context parallelism (`attn_dp_size`, `ep_size`, `dcp_size`, `attn_cp_size`) and `nnodes` | 1 |

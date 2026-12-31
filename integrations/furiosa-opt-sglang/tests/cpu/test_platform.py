@@ -4,7 +4,6 @@ import json
 from collections.abc import Callable
 from itertools import chain
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from integrations.conftest import INVENTORY
@@ -101,11 +100,6 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
                 when="unsupported",
             ),
         ),
-        pytest.param(
-            ["--grammar-backend", "xgrammar"],
-            "grammar_backend",
-            marks=pytest.mark.feature("Structured outputs", when="unsupported"),
-        ),
         (["--load-format", "dummy"], "load_format"),
         (["--enable-unified-cache-external-linker"], "enable_unified_cache_external_linker"),
         (["--ple-offload-embedding"], "ple_offload_embedding"),
@@ -139,33 +133,6 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert error.value.option == option
-
-
-def test_leaves_grammar_backend_at_framework_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unset grammar backend stays unset for SGLang's own resolution pipeline."""
-    import sglang.srt.arg_groups.model_override_base as model_overrides
-    from sglang.srt.configs.model_config import AttentionArch
-
-    config = SimpleNamespace(
-        attention_arch=AttentionArch.MHA,
-        hf_config=SimpleNamespace(model_type="qwen3", quantization_config={}),
-        is_generation=True,
-    )
-    monkeypatch.setattr(model_overrides, "model_config_of", lambda _: config)
-    monkeypatch.setattr("furiosa_opt_sglang.decoder.config.options", lambda *args, **kwargs: {})
-    monkeypatch.setattr("furiosa_opt_sglang.decoder.config.verify_checkpoint", lambda *args: None)
-    arguments = prepare_server_args(
-        [
-            "--model-path",
-            "Qwen/Qwen3-1.7B",
-            "--revision",
-            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
-        ]
-    )
-
-    arguments.resolve_once()
-
-    assert arguments.grammar_backend is None
 
 
 def sidecar(directory: Path) -> None:

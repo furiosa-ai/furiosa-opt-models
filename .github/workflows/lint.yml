@@ -44,28 +44,6 @@ jobs:
           uv run --locked --only-group dev python scripts/audit_python_environment.py
           --label development --scope development
 
-      - name: Discover Go modules for license audit
-        id: go-modules
-        run: python3 scripts/check_go_licenses.py --discover --github-output "$GITHUB_OUTPUT"
-
-      - name: Set up Go
-        if: steps.go-modules.outputs.has_modules == 'true'
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ steps.go-modules.outputs.go_version }}
-          cache: false
-
-      - name: Install go-licenses
-        if: steps.go-modules.outputs.has_modules == 'true'
-        run: |
-          mkdir -p "$RUNNER_TEMP/go-licenses/bin"
-          GOBIN="$RUNNER_TEMP/go-licenses/bin" go install github.com/google/go-licenses/v2@v2.0.1
-          echo "$RUNNER_TEMP/go-licenses/bin" >> "$GITHUB_PATH"
-
-      - name: Audit Go dependency licenses
-        if: steps.go-modules.outputs.has_modules == 'true'
-        run: python3 scripts/check_go_licenses.py --check
-
       - name: Format Rust
         run: cargo fmt --all --check
 

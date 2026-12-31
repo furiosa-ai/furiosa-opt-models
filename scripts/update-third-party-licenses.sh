@@ -36,20 +36,10 @@ cargo about generate \
     --all-features \
     --locked \
     --fail \
-    "$root/.github/licenses/rust-third-party.hbs" \
-    --output-file "$tmp/THIRD-PARTY-LICENSES.md"
-
-# Upstream license files sometimes use CRLF and end lines with padding spaces. Normalize their
-# presentation in the generated Markdown while preserving all license text and wording.
-python3 - "$tmp/THIRD-PARTY-LICENSES.md" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-text = path.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-text = "\n".join(line.rstrip(" \t") for line in text.splitlines()) + "\n"
-path.write_text(text, encoding="utf-8", newline="")
-PY
+    --format json \
+    --output-file "$tmp/cargo-about.json"
+python3 "$root/scripts/render_rust_license_report.py" \
+    "$tmp/cargo-about.json" "$tmp/THIRD-PARTY-LICENSES.md"
 
 if [[ "$check" == true ]]; then
     cmp "$tmp/THIRD-PARTY-LICENSES.md" "$engine/THIRD-PARTY-LICENSES.md"

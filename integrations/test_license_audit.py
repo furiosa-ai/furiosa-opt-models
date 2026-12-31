@@ -68,6 +68,57 @@ def test_development_only_node_bundle_is_rejected_only_in_product_scope(
     assert unclassified[2] == "Unresolved"
 
 
+def test_rust_license_report_deduplicates_text_and_keeps_attributions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shared license terms appear once while each crate's copyright notice remains visible."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    from render_rust_license_report import render
+
+    body = "Permission is hereby granted, free of charge, to any person obtaining a copy."
+    report = {
+        "licenses": [
+            {
+                "name": "MIT License",
+                "id": "MIT",
+                "text": f"Copyright 2022 Example One\n\n{body}\n",
+                "used_by": [
+                    {
+                        "crate": {
+                            "name": "first-crate",
+                            "version": "1.0.0",
+                            "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        }
+                    }
+                ],
+            },
+            {
+                "name": "MIT License",
+                "id": "MIT",
+                "text": f"Copyright 2025 Example Two\n\n{body}\n",
+                "used_by": [
+                    {
+                        "crate": {
+                            "name": "second-crate",
+                            "version": "2.0.0",
+                            "source": "registry+https://github.com/rust-lang/crates.io-index",
+                        }
+                    }
+                ],
+            },
+        ]
+    }
+
+    markdown = render(report)
+
+    assert markdown.count("## MIT License (`MIT`)") == 1
+    assert markdown.count(body) == 1
+    assert "Copyright 2022 Example One" in markdown
+    assert "Copyright 2025 Example Two" in markdown
+    assert "first-crate 1.0.0" in markdown
+    assert "second-crate 2.0.0" in markdown
+
+
 def test_omni_matrix_stays_within_upstream_python_support(monkeypatch: pytest.MonkeyPatch) -> None:
     """The vLLM-Omni profiles stop at the upstream package's Python 3.13 limit."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
