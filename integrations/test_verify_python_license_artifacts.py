@@ -6,7 +6,6 @@ import zipfile
 from pathlib import Path
 
 import pytest
-
 from scripts.verify_python_license_artifacts import verify_artifacts
 
 pytestmark = pytest.mark.cpu
