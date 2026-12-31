@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from furiosa_opt_sglang.config import Contract, one_of
+from furiosa_opt_sglang.config import Contract
 
 # The hierarchical cache's options: a host tier of the engine cache's pages, which the engine
 # moves. SGLang resolves the memory fraction to none for an explicit size; its auto-sizing reads
@@ -16,17 +16,17 @@ HOST_TIER: Final = (
     ),
     Contract(
         "hicache_host_memory_mode",
-        one_of("cache"),
+        Contract.one_of("cache"),
         "keeps host pages as a cache tier; omit --hicache-host-memory-mode",
     ),
     Contract(
         "hicache_io_backend",
-        one_of("kernel"),
+        Contract.one_of("kernel"),
         "moves host pages through the engine; omit --hicache-io-backend",
     ),
     Contract(
         "hicache_mem_layout",
-        one_of("page_first"),
+        Contract.one_of("page_first"),
         "keeps host pages in the engine's layout; omit --hicache-mem-layout",
     ),
     Contract.absent(
@@ -55,12 +55,12 @@ RECURRENT: Final = (
     Contract.off("enable_linear_replayssm_spec"),
     Contract(
         "mamba_radix_cache_strategy",
-        one_of("auto", "no_buffer"),
+        Contract.one_of("auto", "no_buffer"),
         "requires mamba_radix_cache_strategy in ('auto', 'no_buffer')",
     ),
     Contract(
         "mamba_ssm_dtype",
-        one_of(None, "float32"),
+        Contract.one_of(None, "float32"),
         "requires mamba_ssm_dtype in (None, 'float32')",
     ),
 )

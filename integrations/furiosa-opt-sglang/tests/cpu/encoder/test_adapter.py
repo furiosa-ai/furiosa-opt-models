@@ -7,7 +7,7 @@ import torch
 from sglang.srt.managers.schedule_batch import Modality
 from sglang.srt.multimodal.encoder_preprocessing import get_encoder_preprocessed_items
 
-from furiosa_opt_sglang.encoder.inputs import adapter_for, split
+from furiosa_opt_sglang.encoder.inputs import check, split
 
 # Two media items each, as Transformers' processors batch and pad them.
 IMAGES = {
@@ -102,4 +102,4 @@ def test_refuses_misaligned_padding(
 
 def test_refuses_an_unregistered_architecture() -> None:
     with pytest.raises(NotImplementedError, match="no SGLang encoder input adapter"):
-        _ = adapter_for(["Qwen3VLForConditionalGeneration"])
+        check(["Qwen3VLForConditionalGeneration"])

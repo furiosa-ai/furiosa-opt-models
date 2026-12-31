@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final, assert_never
 
-from furiosa_opt_sglang.config import Contract, one_of, refuse
+from furiosa_opt_sglang.config import Contract, refuse
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -40,8 +40,8 @@ GENERATION: Final = (
 # Plain greedy decoding, the token a decoder call selects on the device.
 SAMPLING: Final = (
     # SGLang turns a zero temperature into top_k 1.
-    Contract("top_k", one_of(1), f"requires temperature 0 or top_k 1: {GREEDY}"),
-    Contract("repetition_penalty", one_of(1), GREEDY),
+    Contract("top_k", Contract.one_of(1), f"requires temperature 0 or top_k 1: {GREEDY}"),
+    Contract("repetition_penalty", Contract.one_of(1), GREEDY),
     Contract.off("frequency_penalty", GREEDY),
     Contract.off("presence_penalty", GREEDY),
     Contract.off("min_new_tokens", GREEDY),

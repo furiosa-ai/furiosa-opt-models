@@ -32,7 +32,7 @@ class Contract:
     @classmethod
     def equal(cls, option: str, value: object) -> Self:
         """`option` served only at `value`."""
-        return cls(option, one_of(value), f"requires {option}={value}")
+        return cls(option, cls.one_of(value), f"requires {option}={value}")
 
     @classmethod
     def off(cls, option: str, requirement: str | None = None) -> Self:
@@ -42,12 +42,12 @@ class Contract:
     @classmethod
     def absent(cls, option: str, requirement: str | None = None) -> Self:
         """An option refused whenever it is given, even empty."""
-        return cls(option, one_of(None), requirement or f"does not support {option}")
+        return cls(option, cls.one_of(None), requirement or f"does not support {option}")
 
-
-def one_of(*served: object) -> Callable[[object], bool]:
-    """Whether a value is one of `served`."""
-    return lambda value: value in served
+    @staticmethod
+    def one_of(*served: object) -> Callable[[object], bool]:
+        """Whether a value is one of `served`."""
+        return lambda value: value in served
 
 
 def refuse(contracts: Iterable[Contract], source: object) -> None:
@@ -74,13 +74,17 @@ PER_TOKEN: Final = "naive-quantized"
 # The operator's choice of the options the platform pins or the engine replaces; SGLang's own
 # defaults for them stand.
 REQUESTED: Final = (
-    Contract("dtype", one_of("auto", "bfloat16"), "requires bfloat16 weights"),
-    Contract("load_format", one_of("auto", "safetensors"), "loads safetensors checkpoints"),
-    Contract("device", one_of(None, "cpu"), "keeps framework tensors on the host; omit --device"),
+    Contract("dtype", Contract.one_of("auto", "bfloat16"), "requires bfloat16 weights"),
+    Contract(
+        "load_format", Contract.one_of("auto", "safetensors"), "loads safetensors checkpoints"
+    ),
+    Contract(
+        "device", Contract.one_of(None, "cpu"), "keeps framework tensors on the host; omit --device"
+    ),
     *(
         Contract(
             option,
-            one_of(None, "torch_native"),
+            Contract.one_of(None, "torch_native"),
             f"runs attention in the engine; omit --{option.replace('_', '-')}",
         )
         for option in (
@@ -141,19 +145,15 @@ SERVED: Final = (
     Contract.equal("startup_weight_load_mode", "serial"),
     Contract(
         "kv_cache_dtype",
-        one_of(*CACHE_DTYPES),
+        Contract.one_of(*CACHE_DTYPES),
         "names the engine a cache dtype only for --kv-cache-dtype auto, bf16, bfloat16, fp8 or "
         + "fp8_e4m3",
     ),
 )
 
 
-def requested(server_args: ServerArgs) -> SimpleNamespace:
-    """The options as the operator passed them, which SGLang snapshots before it resolves any."""
-    return SimpleNamespace(**server_args._raw_input)
-
-
 def refuse_unserved(server_args: ServerArgs) -> None:
     """Refuse the first server option the plugin serves for no model."""
-    refuse(REQUESTED, requested(server_args))
+    # SGLang snapshots the options as the operator passed them before it resolves any.
+    refuse(REQUESTED, SimpleNamespace(**server_args._raw_input))
     refuse(SERVED, server_args)

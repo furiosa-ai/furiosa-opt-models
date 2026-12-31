@@ -1,6 +1,6 @@
 """A decoder over one paged group of full-history attention, which SGLang's token pool pages as one
-pool. Its weights are `Active` on the device, or asleep: `Staged` in host memory under
-`--enable-weights-cpu-backup` and `Stored` in the checkpoint's files otherwise."""
+pool. Its weights are `placed` on the device, or asleep: `staged` in host memory under
+`--enable-weights-cpu-backup` and in the checkpoint's files alone otherwise."""
 
 from __future__ import annotations
 
@@ -20,38 +20,20 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
-class Stored:
-    """Weights in the checkpoint's files alone."""
-
-
-@dataclass(frozen=True, slots=True)
-class Staged:
-    """Weights that host memory keeps, whatever later happens to the files."""
-
-    model: Root[engine.host.Dram]
-
-
-@dataclass(frozen=True, slots=True)
-class Active:
-    """Weights on the device, and the state that sleeping leaves them in."""
-
-    model: Root[engine.device.Dram]
-    beneath: Stored | Staged
-
-
-@dataclass(frozen=True, slots=True)
 class Decoder:
-    """The engine root on a checkpoint's files, where its weights are, the options and checkpoint
-    it opens from, the device it runs on, the vocabulary its token IDs index, and the spec of its
-    one paged cache."""
+    """The engine root on a checkpoint's files, the options and checkpoint it opens from, the
+    device it runs on, the vocabulary its token IDs index, the spec of its one paged cache, and its
+    weights off the files."""
 
     model: Root[engine.host.Storage]
-    weights: Stored | Staged | Active
     options: Options
     checkpoint: Location
     device: engine.Device
     vocabulary: int
     cache: engine.decoder.cache.Spec.Paged
+    # The weights host memory keeps, whatever later happens to the files.
+    staged: Root[engine.host.Dram] | None = None
+    placed: Root[engine.device.Dram] | None = None
 
     @classmethod
     def load(
@@ -72,8 +54,8 @@ class Decoder:
             case [
                 engine.decoder.cache.Spec.Paged(window=engine.decoder.cache.Window.Full()) as cache
             ]:
-                weights = Staged(model.to_host()) if staged else Stored()
-                decoder = cls(model, weights, options, checkpoint, device, vocabulary, cache)
+                host = model.to_host() if staged else None
+                decoder = cls(model, options, checkpoint, device, vocabulary, cache, host)
                 return decoder.wake() if staged else decoder.reload(model)
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention cache")
@@ -82,40 +64,30 @@ class Decoder:
         """This decoder's root on its checkpoint's files as they are now."""
         return type(self.model)(self.checkpoint.open(), **self.options)
 
-    @property
-    def beneath(self) -> Stored | Staged:
-        """Where the weights are once they leave the device."""
-        return self.weights.beneath if isinstance(self.weights, Active) else self.weights
-
     def sleep(self) -> Decoder:
         """This decoder without weights on the device; those host memory keeps stay."""
-        return replace(self, weights=self.beneath)
+        return replace(self, placed=None)
 
     def wake(self) -> Decoder:
         """This decoder with the weights host memory keeps, else its files', on the device."""
-        match self.weights:
-            case Stored():
-                return self.reload(self.reopen())
-            case Staged(model) as staged:
-                return replace(self, weights=Active(model.to_device(self.device), staged))
-            case Active():
-                return self
+        if self.placed is not None:
+            return self
+        if self.staged is None:
+            return self.reload(self.reopen())
+        return replace(self, placed=self.staged.to_device(self.device))
 
     def reload(self, source: Root[engine.host.Storage]) -> Decoder:
         """This decoder with the weights of `source` on the device, by way of host memory where it
         keeps weights there. The caller drops an active one first, whose memory the load takes."""
-        match self.beneath:
-            case Staged():
-                return replace(self, weights=Staged(source.to_host())).wake()
-            case Stored() as stored:
-                return replace(self, weights=Active(source.to_device(self.device), stored))
+        staged = None if self.staged is None else source.to_host()
+        return replace(self, staged=staged, placed=(staged or source).to_device(self.device))
 
     @property
     def active(self) -> Root[engine.device.Dram]:
         """The root on the device, which a decoder without weights there refuses."""
-        if not isinstance(self.weights, Active):
+        if self.placed is None:
             raise RuntimeError(RELEASED)
-        return self.weights.model
+        return self.placed
 
     @property
     def rows(self) -> int:

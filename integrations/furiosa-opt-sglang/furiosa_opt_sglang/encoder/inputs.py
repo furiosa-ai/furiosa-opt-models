@@ -1,4 +1,6 @@
-"""Translate a processor's media features into SGLang's encoder items and engine encoder inputs."""
+"""Translate a processor's media features into SGLang's encoder items and engine encoder inputs:
+patch rows that carry position IDs, -1 where a row is padding, and audio frames beside their
+validity mask."""
 
 from __future__ import annotations
 
@@ -12,7 +14,7 @@ import torch
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.bindings import POSITIONED, POSITIONED_TYPE
+from furiosa_opt_sglang.bindings import POSITIONED
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -46,59 +48,47 @@ class Item:
     grid: torch.Tensor
 
 
-class Positioned:
-    """A processor whose patch rows carry position IDs, -1 where a row is padding."""
-
-    architectures = (POSITIONED,)
-    model_types = (POSITIONED_TYPE,)
-
-    async def preprocess(
-        self, preprocessor: EncoderPreprocessor, items: Sequence[object], modality: Modality
-    ) -> EncoderResult | None:
-        """The items' processor output as SGLang reads it, or None to leave them to SGLang.
-
-        SGLang's own preprocessing assumes conventional grids and token formulas."""
-        match modality:
-            case Modality.IMAGE:
-                inputs = await preprocessor._process_image_items(items, None)
-            case Modality.VIDEO:
-                inputs = await _process_videos(preprocessor, items)
-            case Modality.AUDIO:
-                inputs = await preprocessor._process_audio_items(items, None)
-            case _:
-                return None
-        return split(inputs, modality)
-
-    def prepare_vision(
-        self,
-        item: MultimodalDataItem,
-        modality: Literal["image", "video"],
-        width: int,
-        device: engine.Device,
-    ) -> engine.encoder.Image:
-        positions = getattr(item, f"{modality}_position_ids").reshape(-1, COORDINATES)
-        live = _live(positions)
-        rows = item.feature.reshape(-1, width)[live]
-        return engine.encoder.Image(upload(rows, device), positions[live].tolist())
-
-    def prepare_audio(
-        self, item: MultimodalDataItem, width: int, device: engine.Device
-    ) -> engine.encoder.Clip:
-        rows = item.feature.reshape(-1, width)[item.feature_attention_mask.flatten().bool()]
-        return engine.encoder.Clip(upload(rows, device))
+def check(architectures: Sequence[str]) -> None:
+    """Refuse a checkpoint none of whose `architectures` has a processor these functions read."""
+    if POSITIONED not in architectures:
+        raise NotImplementedError(
+            "no SGLang encoder input adapter is registered for architectures "
+            + f"{tuple(architectures)}"
+        )
 
 
-ADAPTERS: Final = (Positioned(),)
+async def preprocess(
+    preprocessor: EncoderPreprocessor, items: Sequence[object], modality: Modality
+) -> EncoderResult | None:
+    """The items' processor output as SGLang reads it, or None to leave them to SGLang.
+
+    SGLang's own preprocessing assumes conventional grids and token formulas."""
+    match modality:
+        case Modality.IMAGE:
+            inputs = await preprocessor._process_image_items(items, None)
+        case Modality.VIDEO:
+            inputs = await _process_videos(preprocessor, items)
+        case Modality.AUDIO:
+            inputs = await preprocessor._process_audio_items(items, None)
+        case _:
+            return None
+    return split(inputs, modality)
 
 
-def adapter_for(architectures: Sequence[str]) -> Positioned:
-    """The processor adapter of one of the checkpoint's `architectures`."""
-    for adapter in ADAPTERS:
-        if not set(adapter.architectures).isdisjoint(architectures):
-            return adapter
-    raise NotImplementedError(
-        f"no SGLang encoder input adapter is registered for architectures {tuple(architectures)}"
-    )
+def prepare_vision(
+    item: MultimodalDataItem, modality: Literal["image", "video"], width: int, device: engine.Device
+) -> engine.encoder.Image:
+    positions = getattr(item, f"{modality}_position_ids").reshape(-1, COORDINATES)
+    live = (positions != -1).any(dim=-1)
+    rows = item.feature.reshape(-1, width)[live]
+    return engine.encoder.Image(upload(rows, device), positions[live].tolist())
+
+
+def prepare_audio(
+    item: MultimodalDataItem, width: int, device: engine.Device
+) -> engine.encoder.Clip:
+    rows = item.feature.reshape(-1, width)[item.feature_attention_mask.flatten().bool()]
+    return engine.encoder.Clip(upload(rows, device))
 
 
 def split(inputs: Mapping[str, object], modality: Modality) -> EncoderResult:
@@ -151,7 +141,7 @@ def _visual(
     *frames, patches = features.shape[1:-1]
     grid = torch.tensor([[*(frames or [1]), 1, patches]])
     return [
-        Item(rows.flatten(end_dim=-2), {name: xy}, int(_live(xy).sum()), grid)
+        Item(rows.flatten(end_dim=-2), {name: xy}, int((xy != -1).any(dim=-1).sum()), grid)
         for rows, xy in zip(features, positions.flatten(1, -2), strict=True)
     ]
 
@@ -205,7 +195,3 @@ def _sample_video(video: VideoDecoderWrapper, processor: object) -> torch.Tensor
 
 def upload(rows: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
     return engine.Tensor.from_dlpack(rows.to(torch.bfloat16)).to_device(device)
-
-
-def _live(positions: torch.Tensor) -> torch.Tensor:
-    return ~(positions == -1).all(dim=-1)

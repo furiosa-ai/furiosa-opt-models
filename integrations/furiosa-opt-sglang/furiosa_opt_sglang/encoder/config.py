@@ -7,9 +7,10 @@ from typing import TYPE_CHECKING, Final, TypeVar
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import refusing
+from furiosa_opt_sglang.bindings import POSITIONED
 from furiosa_opt_sglang.checkpoint import Source
-from furiosa_opt_sglang.config import Contract, one_of
-from furiosa_opt_sglang.encoder.inputs import adapter_for
+from furiosa_opt_sglang.config import Contract
+from furiosa_opt_sglang.encoder.inputs import check
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,10 +47,10 @@ def stored(
 ENCODER_ONLY: Final = (
     Contract(
         "tp_size",
-        one_of(1),
+        Contract.one_of(1),
         "loads the encoder-only model on one chip, which requires tp_size=1",
     ),
-    Contract("kv_cache_dtype", one_of("auto"), UNCACHED),
+    Contract("kv_cache_dtype", Contract.one_of("auto"), UNCACHED),
     Contract.off("enable_deterministic_inference", "applies to decoder attention only"),
     Contract.off("enable_hierarchical_cache", UNCACHED),
     Contract.absent(
@@ -60,10 +61,10 @@ ENCODER_ONLY: Final = (
 
 
 def verify(model_config: ModelConfig) -> None:
-    """Refuse `model_config` unless an adapter reads its processor and the engine serves its
+    """Refuse `model_config` unless the plugin reads its processor and the engine serves its
     encoders, from its config alone."""
     with refusing("model_path"):
-        _ = adapter_for(model_config.hf_config.architectures or ())
+        check(model_config.hf_config.architectures or ())
         # The encoder reads no weight the language model's quantization covers.
         _ = stored(Source.of(model_config).stored())
 
@@ -77,7 +78,7 @@ def allow(original: Callable[..., object], server_args: ServerArgs) -> object:
         return original(server_args)
     model_config = model_config_of(server_args)
     try:
-        adapter = adapter_for(model_config.hf_config.architectures or ())
+        check(model_config.hf_config.architectures or ())
     except NotImplementedError:
         return original(server_args)
 
@@ -86,12 +87,9 @@ def allow(original: Callable[..., object], server_args: ServerArgs) -> object:
     except ValueError as error:
         # SGLang 0.5.22 raises this ValueError last in handle_encoder_disaggregation, after all
         # flag and transfer checks, and exposes no allowlist hook.
-        if any(
-            str(error).startswith(
-                f"Model type {arch} is not supported for encoder disaggregation. "
-                + "Supported architectures: "
-            )
-            for arch in adapter.architectures
+        if str(error).startswith(
+            f"Model type {POSITIONED} is not supported for encoder disaggregation. "
+            + "Supported architectures: "
         ):
             return None
         raise

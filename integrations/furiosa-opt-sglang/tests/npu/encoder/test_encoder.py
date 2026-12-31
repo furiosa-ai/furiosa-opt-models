@@ -12,7 +12,6 @@ import torch
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 from tests.integrations.device import Device
 
-from furiosa_opt_sglang.encoder.inputs import adapter_for
 from furiosa_opt_sglang.encoder.runner import Media
 
 pytestmark = pytest.mark.checkpoint(id="unsloth/gemma-4-12b-it-NVFP4")
@@ -21,12 +20,10 @@ pytestmark = pytest.mark.checkpoint(id="unsloth/gemma-4-12b-it-NVFP4")
 @pytest.mark.feature(name="Disaggregated encoder and encoder caches")
 def test_encoder_matches_transformers(checkpoint: Path) -> None:
     """The adapter filters padding and returns live BF16 rows matching Transformers' embedders."""
-    from transformers import AutoConfig
 
     import furiosa_opt_models as engine
 
     directory = str(checkpoint)
-    config = AutoConfig.from_pretrained(directory)
 
     def run() -> tuple[
         list[tuple[torch.Tensor, torch.Tensor]],
@@ -40,8 +37,7 @@ def test_encoder_matches_transformers(checkpoint: Path) -> None:
         device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
         vision = vision_storage.to_device(device)
         audio = audio_storage.to_device(device)
-        adapter = adapter_for(config.architectures or ())
-        model = Media(vision, audio, device, adapter)
+        model = Media(vision, audio, device)
 
         generator = torch.Generator().manual_seed(0)
         vision_width = vision.spec.input

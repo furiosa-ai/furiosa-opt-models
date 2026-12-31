@@ -31,7 +31,7 @@ from sglang.srt.utils.torch_memory_saver_adapter import _TorchMemorySaverAdapter
 from typing_extensions import override
 
 from furiosa_opt_sglang.decoder.cache import Cache
-from furiosa_opt_sglang.decoder.model import Decoder, Stored
+from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
 
 if TYPE_CHECKING:
@@ -78,7 +78,7 @@ class Module(torch.nn.Module):
                 self.decoder = self.decoder.sleep()
                 self.asleep = True
                 # Woken from the files, the weights may no longer be those the cached rows hold.
-                stale = isinstance(self.decoder.weights, Stored) and self.pool.storage is not None
+                stale = self.decoder.staged is None and self.pool.storage is not None
                 if stale and not flush():
                     raise RuntimeError("SGLang kept requests while releasing the weights")
             case _:

@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Literal, Self, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
 from furiosa_opt_sglang import Refused
-from furiosa_opt_sglang.config import Contract, one_of, refuse, requested
+from furiosa_opt_sglang.config import Contract, refuse
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 
 # One chain of drafts a request, which the target verifies within the step that proposed it.
 SPECULATION: Final = (
-    Contract("dp_size", one_of(1), "requires dp_size=1 with speculative decoding"),
+    Contract("dp_size", Contract.one_of(1), "requires dp_size=1 with speculative decoding"),
     # The speculative worker and a draft model hold device memory the memory saver does not release.
     Contract.off(
         "enable_memory_saver",
@@ -37,7 +38,7 @@ SPECULATION: Final = (
     Contract.equal("speculative_accept_threshold_single", 1.0),
     Contract.equal("speculative_accept_threshold_acc", 1.0),
     *(
-        Contract(option, one_of(False), f"requires {option}=false")
+        Contract(option, Contract.one_of(False), f"requires {option}=false")
         for option in ("speculative_use_rejection_sampling", "speculative_use_block_verification")
     ),
     Contract.absent(
@@ -56,16 +57,18 @@ ALGORITHMS: Final[Mapping[Algorithm, tuple[Contract, ...]]] = {
     ),
     # `verify_draft` refuses a quantization other than the draft checkpoint's own.
     "STANDALONE": (
-        Contract("speculative_eagle_topk", one_of(None, 1), "requires speculative_eagle_topk=1"),
+        Contract(
+            "speculative_eagle_topk", Contract.one_of(None, 1), "requires speculative_eagle_topk=1"
+        ),
         Contract(
             "speculative_draft_kv_cache_dtype",
-            one_of(None, "auto", "bf16", "bfloat16", "fp8_e4m3"),
+            Contract.one_of(None, "auto", "bf16", "bfloat16", "fp8_e4m3"),
             "uses the target KV-cache dtype when unset; supports auto, bf16, bfloat16 or fp8_e4m3 "
             + "for the draft",
         ),
         Contract(
             "speculative_draft_load_format",
-            one_of(None, "auto", "safetensors"),
+            Contract.one_of(None, "auto", "safetensors"),
             "loads auto or safetensors draft checkpoints",
         ),
         Contract.absent(
@@ -80,7 +83,7 @@ ALGORITHMS: Final[Mapping[Algorithm, tuple[Contract, ...]]] = {
 ATTENTION: Final = (
     Contract(
         "speculative_attention_mode",
-        one_of(None, "prefill"),
+        Contract.one_of(None, "prefill"),
         "uses the engine's draft and verification attention path",
     ),
     Contract.absent(
@@ -89,7 +92,7 @@ ATTENTION: Final = (
 )
 
 DRAFT: Final = tuple(
-    Contract(option, one_of(*served), "uses the engine's draft model implementation")
+    Contract(option, Contract.one_of(*served), "uses the engine's draft model implementation")
     for option, *served in (
         ("speculative_moe_runner_backend", None),
         ("speculative_moe_a2a_backend", None),
@@ -103,10 +106,12 @@ def refuse_unserved(server_args: ServerArgs) -> None:
     """Refuse SGLang's own attention and draft paths where the operator asks for one under
     speculative decoding."""
     algorithm = server_args.speculative_algorithm
-    if algorithm is not None:
-        refuse(ATTENTION, requested(server_args))
+    if algorithm is None:
+        return
+    given = SimpleNamespace(**server_args._raw_input)
+    refuse(ATTENTION, given)
     if algorithm == "STANDALONE":
-        refuse(DRAFT, requested(server_args))
+        refuse(DRAFT, given)
 
 
 # A chip or PE index, which no bool or float stands for.

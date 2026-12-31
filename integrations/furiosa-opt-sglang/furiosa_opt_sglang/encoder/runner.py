@@ -1,5 +1,5 @@
 """A model's media encoder alone, as SGLang's encoder-only service runs it: SGLang keeps
-preprocessing, caching and transport, and the engine embeds each item an adapter prepares."""
+preprocessing, caching and transport, and the engine embeds each item `inputs` prepares."""
 
 from __future__ import annotations
 
@@ -11,9 +11,10 @@ from typing import TYPE_CHECKING, Literal, final
 import torch
 
 import furiosa_opt_models as engine
+from furiosa_opt_sglang.bindings import POSITIONED_TYPE
 from furiosa_opt_sglang.checkpoint import Source
+from furiosa_opt_sglang.encoder import inputs
 from furiosa_opt_sglang.encoder.config import stored
-from furiosa_opt_sglang.encoder.inputs import ADAPTERS, adapter_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -24,18 +25,17 @@ if TYPE_CHECKING:
     from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
-    from furiosa_opt_sglang.encoder.inputs import EncoderResult, Positioned
+    from furiosa_opt_sglang.encoder.inputs import EncoderResult
 
 
 @final
 @dataclass(frozen=True, slots=True, eq=False)
 class Media:
-    """SGLang's encoder model: the loaded media encoders and the adapter of their processor."""
+    """SGLang's encoder model: the loaded media encoders on their device."""
 
     vision: engine.Vision[engine.device.Dram] | None
     audio: engine.Audio[engine.device.Dram] | None
     device: engine.Device
-    adapter: Positioned
     # SGLang reads only the dtype of a parameter; encoder weights live on the NPU.
     parameter: torch.Tensor = field(default_factory=lambda: torch.empty((), dtype=torch.bfloat16))
 
@@ -52,7 +52,7 @@ class Media:
         if self.audio is None:
             raise NotImplementedError("the loaded encoder has no audio capability")
         spec = self.audio.spec
-        clips = [self.adapter.prepare_audio(item, spec.input, self.device) for item in items]
+        clips = [inputs.prepare_audio(item, spec.input, self.device) for item in items]
         return download(self.audio.forward(self.device, clips), spec.output, self.device)
 
     def embed(
@@ -61,9 +61,7 @@ class Media:
         if self.vision is None:
             raise NotImplementedError("the loaded encoder has no vision capability")
         spec = self.vision.spec
-        images = [
-            self.adapter.prepare_vision(item, modality, spec.input, self.device) for item in items
-        ]
+        images = [inputs.prepare_vision(item, modality, spec.input, self.device) for item in items]
         # The engine returns one tensor per item; SGLang checks the flattened row count against the
         # preprocessing token counts.
         metadata = self.vision.metadata(images).to_device(self.device)
@@ -101,7 +99,7 @@ def load(
         return original(
             model_config=model_config, load_config=load_config, device_config=device_config
         )
-    adapter = adapter_for(model_config.hf_config.architectures or ())
+    inputs.check(model_config.hf_config.architectures or ())
     source = Source.of(model_config, load_config.download_dir)
     vision, audio = stored(source.fetch().open())
     device = engine.Device(
@@ -111,7 +109,6 @@ def load(
         None if vision is None else vision.to_device(device),
         None if audio is None else audio.to_device(device),
         device,
-        adapter,
     )
 
 
@@ -121,10 +118,9 @@ async def preprocess(
     items: Sequence[object],
     modality: Modality,
 ) -> EncoderResult:
-    """Use registered adapter preprocessing before SGLang's generic path."""
-    for adapter in ADAPTERS:
-        if preprocessor.model_type in adapter.model_types:
-            result = await adapter.preprocess(preprocessor, items, modality)
-            if result is not None:
-                return result
+    """Preprocess what the plugin reads itself before SGLang's generic path."""
+    if preprocessor.model_type == POSITIONED_TYPE:
+        result = await inputs.preprocess(preprocessor, items, modality)
+        if result is not None:
+            return result
     return await original(preprocessor, items, modality)

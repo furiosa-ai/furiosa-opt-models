@@ -12,7 +12,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from typing_extensions import override
 
 from furiosa_opt_sglang import Refused
-from furiosa_opt_sglang.config import Contract, one_of, refuse
+from furiosa_opt_sglang.config import Contract, refuse
 
 from . import bindings
 from .inputs import COMPONENTS, FPS, FRAMES, HEIGHT, REVISION, WIDTH
@@ -27,10 +27,10 @@ STORED: Final = "takes only the weights of its pinned checkpoint, which the engi
 
 SERVED: Final = (
     *(
-        Contract(option, one_of(1), "requires one SGLang control worker")
+        Contract(option, Contract.one_of(1), "requires one SGLang control worker")
         for option in ("num_gpus", "dp_size", "nnodes")
     ),
-    Contract("batching_max_size", one_of(1), "serves one active request at a time"),
+    Contract("batching_max_size", Contract.one_of(1), "serves one active request at a time"),
     *(
         Contract.off(option, "runs without SGLang's compilation and Cache-DiT")
         for option in ("enable_torch_compile", "regional_compile")
@@ -41,7 +41,7 @@ SERVED: Final = (
         Contract.absent(option, f"selects its checkpoint through model_path alone; omit {option}")
         for option in ("model_variant", "model_subfolder")
     ),
-    Contract("revision", one_of(None, REVISION), f"requires revision={REVISION}"),
+    Contract("revision", Contract.one_of(None, REVISION), f"requires revision={REVISION}"),
 )
 
 # Weights and kernels of SGLang's own modules, which the engine's components replace.
@@ -63,7 +63,7 @@ UNSHARDED: Final = (
         )
     ),
     *(
-        Contract(option, one_of(None, 1), f"requires {option}=1")
+        Contract(option, Contract.one_of(None, 1), f"requires {option}=1")
         for option in ("tp_size", "sp_degree", "ring_degree", "ulysses_degree")
     ),
 )
@@ -78,7 +78,7 @@ COMPONENT_OPTIONS: Final = (
 )
 
 REQUEST: Final = (
-    Contract("num_outputs_per_prompt", one_of(1), "serves one output per prompt"),
+    Contract("num_outputs_per_prompt", Contract.one_of(1), "serves one output per prompt"),
     Contract("quality", lambda value: value != "high", "serves no quality='high'"),
     *(
         Contract.off(option, "caches no step by SGLang's Cache-DiT or Spectrum")
