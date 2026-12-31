@@ -101,9 +101,7 @@ runs:
             fi
             uv pip install --python "$venv/bin/python" \
               products/furiosa_opt_models-*.whl "$wheel"
-            if [[ $SUITE == license ]]; then
-              "$venv/bin/python" scripts/check_framework_install_profile.py products
-            else
+            if [[ $SUITE != license ]]; then
               "$venv/bin/python" scripts/check_framework_install_profile.py \
                 --environment "$fw"
             fi

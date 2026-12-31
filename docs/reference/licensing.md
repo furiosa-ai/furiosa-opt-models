@@ -28,14 +28,23 @@ cannot be met remain blocked pending resolution. The accepted-license policy and
 third-party notices are separate: the first determines whether terms are acceptable; the second
 preserves the information and materials those terms require.
 
+These descriptions explain the licenses' terms and do not imply that CI currently accepts them.
+The CI allowlists do not include LGPL or GPL with the GCC Runtime Library Exception, so a dependency
+using either license currently fails the audit. CI can allow these terms only after the required
+source and any LGPL relinking materials are collected and verified, and the relevant product
+profile explicitly gates that support.
+
 ## What the automated audit covers
 
 CI checks the Rust dependency graph, repository Python package declarations, and resolved Python
-dependency profiles used to build and test the plugins. It records license evidence for bundled
-native components separately from their Python wrappers, and inventories the npm packages bundled
-by the development-only `basedpyright` tool. That Node.js bundle is not repository source or a
-product runtime dependency; it is included in the development dependency audit and rejected from
-product profiles.
+dependency profiles used to build and test the plugins. A finite scanner inventories selected
+native or embedded components in NumPy, SciPy, SoundFile, SymPy, OpenCV, ONNX Runtime, and Apache
+TVM FFI distributions; it does not discover native components in arbitrary Python wheels. PyTorch
+receives an aggregate SPDX expression check and an exact check of its SLEEF BSL-1.0 license text,
+not a component-level native inventory. CI also inventories the npm packages bundled by the
+development-only `basedpyright` tool. That Node.js bundle is not repository source or a product
+runtime dependency; it is included in the development dependency audit and rejected from product
+profiles.
 
 The engine wheel includes a generated Rust third-party license inventory. Python wheels retain the
 repository `LICENSE` and `NOTICE`, and the engine wheel also retains its Rust inventory. CI artifacts
