@@ -23,7 +23,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.inputs import State
-from furiosa_opt_vllm.decoder.model import Active, Decoder
+from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
@@ -125,7 +125,7 @@ def test_proposes_greedy_drafts(
         )
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert isinstance(drafter.decoder.weights, Active)
+    assert drafter.decoder.placed is not None
     drafter.allocate(256, state.requests)
     match AutoTokenizer.from_pretrained(
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]

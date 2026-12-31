@@ -25,7 +25,7 @@ from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.encoder.config import stored
-from furiosa_opt_vllm.encoder.inputs import adapter_for
+from furiosa_opt_vllm.encoder.inputs import check, prepare_audio, prepare_vision
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,19 +36,33 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
     from vllm.v1.outputs import ModelRunnerOutput
 
-    from furiosa_opt_vllm.encoder.inputs import Positioned
-
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Media:
-    """Loaded media encoders, processor adapter, and host rows vLLM has not freed."""
+    """Loaded media encoders, and host rows vLLM has not freed."""
 
     vision: engine.Vision[engine.device.Dram] | None
     audio: engine.Audio[engine.device.Dram] | None
     device: engine.Device
-    adapter: Positioned
     # Host rows by hash are both the processed-hash set and the connector's source.
     transfers: dict[str, torch.Tensor] = field(default_factory=dict)
+
+    def embed_vision(
+        self, features: Sequence[MultiModalFeatureSpec]
+    ) -> list[engine.Tensor[engine.device.Dram]]:
+        if self.vision is None:
+            raise NotImplementedError("the loaded encoder has no vision capability")
+        images = [prepare_vision(feature, self.device) for feature in features]
+        metadata = self.vision.metadata(images).to_device(self.device)
+        return self.vision.forward(self.device, images, metadata)
+
+    def embed_audio(
+        self, features: Sequence[MultiModalFeatureSpec]
+    ) -> list[engine.Tensor[engine.device.Dram]]:
+        if self.audio is None:
+            raise NotImplementedError("the loaded encoder has no audio capability")
+        clips = [prepare_audio(feature, self.device) for feature in features]
+        return self.audio.forward(self.device, clips)
 
 
 @final
@@ -65,7 +79,7 @@ class Encoder:
         if load_dummy_weights:
             raise ValueError("the engine loads only checkpoint weights")
         model = self.vllm_config.model_config
-        adapter = adapter_for(model.architectures)
+        check(model.architectures)
         source = Source.of(model, self.vllm_config.load_config.download_dir)
         vision, audio = stored(source.fetch().open())
         # Rank 0's chip holds the encoder.
@@ -75,7 +89,6 @@ class Encoder:
             vision.to_device(device) if vision is not None else None,
             audio.to_device(device) if audio is not None else None,
             device,
-            adapter,
         )
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
@@ -125,10 +138,10 @@ def step(
         if len(audio) + len(vision) < len(scheduled):
             unserved = {feature.modality for feature in scheduled} - {"audio", "image", "video"}
             raise NotImplementedError(f"the media encoder embeds no {', '.join(sorted(unserved))}")
-        for items, embed in ((vision, _embed_vision), (audio, _embed_audio)):
+        for items, embed in ((vision, model.embed_vision), (audio, model.embed_audio)):
             if not items:
                 continue
-            host_rows = download(embed(model, items), items, model.device)
+            host_rows = download(embed(items), items, model.device)
             # vLLM's helper requires torch tensors, so run it after the required host transfer.
             sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(items))
             # The upstream check above establishes one 2D output per feature.
@@ -138,25 +151,6 @@ def step(
                     model.transfers, feature.identifier
                 )
         return make_empty_encoder_model_runner_output(scheduler)
-
-
-def _embed_vision(
-    model: Media, features: Sequence[MultiModalFeatureSpec]
-) -> list[engine.Tensor[engine.device.Dram]]:
-    if model.vision is None:
-        raise NotImplementedError("the loaded encoder has no vision capability")
-    images = [model.adapter.prepare_vision(feature, model.device) for feature in features]
-    metadata = model.vision.metadata(images).to_device(model.device)
-    return model.vision.forward(model.device, images, metadata)
-
-
-def _embed_audio(
-    model: Media, features: Sequence[MultiModalFeatureSpec]
-) -> list[engine.Tensor[engine.device.Dram]]:
-    if model.audio is None:
-        raise NotImplementedError("the loaded encoder has no audio capability")
-    clips = [model.adapter.prepare_audio(feature, model.device) for feature in features]
-    return model.audio.forward(model.device, clips)
 
 
 def download(

@@ -1,7 +1,7 @@
 """The decoder a server runs: an engine root, and where its weights lie.
 
-They are `Stored` in the checkpoint's files, `Staged` in host memory, from which level 1 of sleep
-mode wakes, or `Active` on the device.
+They lie in the checkpoint's files, and may be `staged` in host memory, from which level 1 of sleep
+mode wakes, and `placed` on the device.
 """
 
 from __future__ import annotations
@@ -24,38 +24,20 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
-class Stored:
-    """The weights lie in the checkpoint's files alone."""
-
-
-@dataclass(frozen=True, slots=True)
-class Staged:
-    """The weights last loaded lie in host memory, whatever later happens to the files."""
-
-    model: Root[engine.host.Dram]
-
-
-@dataclass(frozen=True, slots=True)
-class Active:
-    """The weights lie on the device, and where else they lie while it holds them."""
-
-    model: Root[engine.device.Dram]
-    beneath: Stored | Staged
-
-
-@dataclass(frozen=True, slots=True)
 class Decoder:
-    """An engine root on its checkpoint's files, where its weights lie, the options and checkpoint
-    it opens from, the device it runs on and the vocabulary its token IDs index."""
+    """An engine root on its checkpoint's files, the options and checkpoint it opens from, the
+    device it runs on, the vocabulary its token IDs index, and its weights off the files."""
 
     model: Root[engine.host.Storage]
-    weights: Stored | Staged | Active
     # Whether a load keeps the weights in host memory too, as sleep mode wakes from there.
     stages: bool
     options: Options
     checkpoint: Location
     device: engine.Device
     vocabulary: int
+    # The weights last loaded, in host memory, whatever later happens to the files.
+    staged: Root[engine.host.Dram] | None = None
+    placed: Root[engine.device.Dram] | None = None
 
     @classmethod
     def load(cls, config: VllmConfig) -> Decoder:
@@ -73,7 +55,6 @@ class Decoder:
         chips = [current_platform.device_id_to_physical_device_id(rank) for rank in ranks]
         return cls(
             model,
-            Stored(),
             settings.enable_sleep_mode,
             loads,
             location,
@@ -84,26 +65,23 @@ class Decoder:
     @property
     def active(self) -> Root[engine.device.Dram]:
         """The root on the device, which runs calls."""
-        if not isinstance(self.weights, Active):
+        if self.placed is None:
             raise RuntimeError(
                 "no weights are on the device: wake them up, or reload them after a failed reload"
             )
-        return self.weights.model
+        return self.placed
 
     def sleep(self, *, keep: bool) -> Decoder:
         """This decoder without weights on the device, and with its staged ones only if `keep`."""
-        beneath = self.weights.beneath if isinstance(self.weights, Active) else self.weights
-        return replace(self, weights=beneath if keep else Stored())
+        return replace(self, staged=self.staged if keep else None, placed=None)
 
     def wake(self) -> Decoder:
         """This decoder awake with its staged weights, or its files' when it keeps none."""
-        match self.weights:
-            case Active():
-                return self
-            case Staged(model) as staged:
-                return replace(self, weights=Active(model.to_device(self.device), staged))
-            case Stored():
-                return self.reload(self.reopen())
+        if self.placed is not None:
+            return self
+        if self.staged is None:
+            return self.reload(self.reopen())
+        return replace(self, placed=self.staged.to_device(self.device))
 
     def reopen(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
@@ -112,7 +90,5 @@ class Decoder:
     def reload(self, source: Root[engine.host.Storage]) -> Decoder:
         """This decoder awake with the weights of `source`. The device must have room for them, so
         a served decoder sleeps first."""
-        if not self.stages:
-            return replace(self, weights=Active(source.to_device(self.device), Stored()))
-        host = source.to_host()
-        return replace(self, weights=Active(host.to_device(self.device), Staged(host)))
+        staged = source.to_host() if self.stages else None
+        return replace(self, staged=staged, placed=(staged or source).to_device(self.device))

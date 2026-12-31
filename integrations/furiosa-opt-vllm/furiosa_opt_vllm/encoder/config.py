@@ -9,7 +9,7 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, refusing
 from furiosa_opt_vllm.checkpoint import Source
 from furiosa_opt_vllm.decoder.config.online import online_quantization
-from furiosa_opt_vllm.encoder.inputs import adapter_for
+from furiosa_opt_vllm.encoder.inputs import check
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -39,11 +39,11 @@ def stored(
 
 
 def verify(config: VllmConfig) -> None:
-    """Refuse `config` unless an adapter reads its processor and the engine serves its encoders, on
+    """Refuse `config` unless the plugin reads its processor and the engine serves its encoders, on
     the one chip and with the BF16 weights they run with."""
     # The architecture decides before verification may access or download weights.
     with refusing("model"):
-        _ = adapter_for(config.model_config.architectures)
+        check(config.model_config.architectures)
     if config.parallel_config.tensor_parallel_size != 1:
         raise Refused(
             "tensor_parallel_size",

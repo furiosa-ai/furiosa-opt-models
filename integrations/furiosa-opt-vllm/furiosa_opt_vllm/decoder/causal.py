@@ -32,22 +32,6 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import KVConnectorOutput, LogprobsLists, SamplingMaskLists
 
 
-@dataclass(frozen=True, slots=True)
-class Argmax:
-    """The device argmax token of each completed request's sampled rows, in position order: one
-    row, and one more per scheduled draft."""
-
-    values: Mapping[str, list[Token]]
-
-
-@dataclass(frozen=True, slots=True)
-class Logits:
-    """The vocabulary scores `[vocab]` of each completed request's sampled rows, in position
-    order: one row, and one more per scheduled draft."""
-
-    values: Mapping[str, list[torch.Tensor]]
-
-
 @final
 @dataclass(eq=False, slots=True)
 class Collected(AsyncModelRunnerOutput):
@@ -84,8 +68,11 @@ class Causal(Runner):
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         super().__init__(vllm_config)
-        # The step `execute_model` ran and `sample_tokens` has not sampled.
-        self.pending: tuple[Step, Argmax | Logits] | None = None
+        # The step `execute_model` ran and `sample_tokens` has not sampled, and the device argmax of
+        # each completed request's sampled rows, in position order: one row, and one more per
+        # scheduled draft. None where vLLM's sampler draws, which a step of unfinished prompts has
+        # no rows for.
+        self.pending: tuple[Step, Mapping[str, list[Token]] | None] | None = None
         # Greedy steps whose output vLLM may not have collected, oldest first.
         self.issued: list[Collected] = []
 
@@ -137,14 +124,14 @@ class Causal(Runner):
             # Every completed row's token stays on the device.
             for row, req_id in enumerate(selecting):
                 sampled.setdefault(req_id, []).append(Token(output, row))
-        self.pending = step, Argmax(sampled) if unmodified else Logits({})
+        self.pending = step, sampled if unmodified else None
 
     def sample_tokens(
         self, grammar: GrammarOutput | None
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         if self.pending is None:
             raise RuntimeError("execute_model must precede sampling")
-        (step, outputs), self.pending = self.pending, None
+        (step, argmax), self.pending = self.pending, None
         state, scheduler, device = step.state, step.scheduler, step.decoder.device
         # As vLLM's runners do, the connector finishes the step's transfers once it is sampled.
         ready = self.ready
@@ -152,19 +139,19 @@ class Causal(Runner):
         transferred = ready.connector.post_forward(scheduler.finished_req_ids)
         ids = list(state.batch.req_ids)
         logprobs = masks = None
-        match outputs, selection:
-            case Argmax(values=values), Speculation():
-                drawn = selection.accept(values, state.batch, device)
-            case Argmax(values=values), _:
+        match argmax, selection:
+            case None, _:
+                drawn, logprobs, masks = draw(selection, state, {}, scheduler, grammar)
+            case _, Speculation():
+                drawn = selection.accept(argmax, state.batch, device)
+            case _:
                 # A request's one sampled row selects its next token, which the next call may take
                 # on the device.
-                tokens = {req_id: row for req_id, (row,) in values.items()}
+                tokens = {req_id: row for req_id, (row,) in argmax.items()}
                 state.selecting.update(tokens)
                 collected = Collected(state, device, ids, tokens, transferred)
                 self.issued.append(collected)
                 return collected
-            case Logits(values=values), _:
-                drawn, logprobs, masks = draw(selection, state, values, scheduler, grammar)
         sampled = {req_id: drawn.get(req_id, []) for req_id in ids}
         output = state.report(sampled, logprobs, masks)
         output.kv_connector_output = transferred

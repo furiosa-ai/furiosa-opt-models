@@ -277,21 +277,6 @@ def resends(scheduler: SchedulerOutput) -> set[str]:
     return new | scheduler.scheduled_cached_reqs.resumed_req_ids
 
 
-def prompt_prefix(ids: Sequence[str], slots: int | None) -> int:
-    """Length of the prefix whose multi-row runs fit the decoder's prompt slots."""
-    if slots is None or len(ids) < 2 * (slots + 1):
-        return len(ids)
-    start = 0
-    for _, run in groupby(ids):
-        count = sum(1 for _ in run)
-        if count > 1:
-            if slots == 0:
-                return start
-            slots -= 1
-        start += count
-    return start
-
-
 @dataclass(frozen=True, slots=True)
 class Rows:
     """One call's rows in order: the request ID and the position of each. A request's rows are
@@ -299,20 +284,6 @@ class Rows:
 
     ids: Sequence[str]
     positions: Sequence[int]
-
-
-def plan_calls(
-    scheduled: Mapping[str, range], rows: int, prompt_slots: int | None
-) -> Iterator[Rows]:
-    """The calls that run each request's `scheduled` positions in order, each within a decoder's
-    `rows` and `prompt_slots`."""
-    pending = [(req_id, at) for req_id, positions in scheduled.items() for at in positions]
-    start = 0
-    while start < len(pending):
-        ids = [req_id for req_id, _ in pending[start : start + rows]]
-        end = start + prompt_prefix(ids, prompt_slots)
-        yield Rows(ids[: end - start], [position for _, position in pending[start:end]])
-        start = end
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,7 +309,25 @@ class Step:
             req_id: range(computed[req_id], computed[req_id] + count)
             for req_id, count in self.scheduler.num_scheduled_tokens.items()
         }
-        return plan_calls(scheduled, limits.rows, limits.prompt_slots)
+        return self.plan(scheduled, limits.rows, limits.prompt_slots)
+
+    @staticmethod
+    def plan(scheduled: Mapping[str, range], rows: int, prompt_slots: int | None) -> Iterator[Rows]:
+        """The calls that run each request's `scheduled` positions in order, each within a decoder's
+        `rows` and `prompt_slots`, which a request of several rows takes one of."""
+        pending = [(req_id, at) for req_id, positions in scheduled.items() for at in positions]
+        start = 0
+        while start < len(pending):
+            ids = [req_id for req_id, _ in pending[start : start + rows]]
+            end, slots = start, len(ids) if prompt_slots is None else prompt_slots
+            for _, run in groupby(ids):
+                count = sum(1 for _ in run)
+                slots -= count > 1
+                if slots < 0:
+                    break
+                end += count
+            yield Rows(ids[: end - start], [position for _, position in pending[start:end]])
+            start = end
 
     def completes(self, rows: Rows) -> list[bool]:
         """Whether each of `rows` is past its request's known tokens but the last, so that it

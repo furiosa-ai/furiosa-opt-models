@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
     from furiosa_opt_vllm.decoder.model import Decoder
 
@@ -79,20 +79,12 @@ def allocate(
         raise ValueError("vLLM's cache groups differ from the loaded model's")
     if assigned.num_blocks <= 0:
         raise ValueError("the scheduler must allocate at least one cache block")
-    if any(
-        layer_spec(group, name) != expected[name] for group in groups for name in group.layer_names
-    ):
-        raise ValueError("vLLM's cache spec differs from the loaded model's")
+    for group in groups:
+        spec = group.kv_cache_spec
+        layers = spec.kv_cache_specs if isinstance(spec, UniformTypeKVCacheSpecs) else {}
+        if any(layers.get(name, spec) != expected[name] for name in group.layer_names):
+            raise ValueError("vLLM's cache spec differs from the loaded model's")
     return [engine.decoder.Cache(cache, decoder.device, assigned.num_blocks) for cache in caches]
-
-
-def layer_spec(group: KVCacheGroupSpec, layer: str) -> KVCacheSpec:
-    """The cache spec vLLM assigned to `layer` within `group`."""
-    match group.kv_cache_spec:
-        case UniformTypeKVCacheSpecs(kv_cache_specs=specs):
-            return specs[layer]
-        case shared:
-            return shared
 
 
 def budget(device: engine.Device, utilization: float) -> int:

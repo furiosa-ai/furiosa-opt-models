@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import islice
 from time import monotonic
-from typing import TYPE_CHECKING, Protocol, final
+from typing import TYPE_CHECKING, final
 
 from typing_extensions import override
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
@@ -141,20 +141,11 @@ class Host(OffloadingWorker):
         ]
 
 
-class _Transfer(Protocol):
-    """A submitted copy as a job follows it: `done` tells without waiting whether it ended, `wait`
-    waits for its end, and both raise a failed copy."""
-
-    def done(self) -> bool: ...
-
-    def wait(self) -> None: ...
-
-
 @dataclass(frozen=True, slots=True)
 class Job:
     """A submitted store or load: its copies, their bytes and when they were submitted."""
 
-    transfers: tuple[_Transfer, ...]
+    transfers: tuple[engine.Submitted, ...]
     size: int
     started: float
 
@@ -184,12 +175,12 @@ class Jobs:
     def __init__(self) -> None:
         self.running: dict[int, Job] = {}
 
-    def submit(self, job_id: int, transfers: Iterable[_Transfer], size: int) -> None:
+    def submit(self, job_id: int, transfers: Iterable[engine.Submitted], size: int) -> None:
         """Run job `job_id`, whose copies move `size` bytes: `transfers` submits each copy as it
         is read, and the job keeps it at once. A copy that fails to submit raises once the copies
         submitted before it ended."""
         started = monotonic()
-        submitted: list[_Transfer] = []
+        submitted: list[engine.Submitted] = []
         try:
             for transfer in transfers:
                 submitted.append(transfer)

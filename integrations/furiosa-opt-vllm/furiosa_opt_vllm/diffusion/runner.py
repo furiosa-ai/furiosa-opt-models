@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import Callable, Generator, Iterable, Mapping
@@ -9,12 +10,11 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import copy
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Final, TypeAlias, final
+from typing import TYPE_CHECKING, Final, TypeAlias, final
 
 import safetensors
 import safetensors.torch
 import torch
-from pydantic import BaseModel, ConfigDict
 from safetensors.torch import load_file
 from torch import nn
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
@@ -96,13 +96,6 @@ def upload(values: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.
 
 def download(values: engine.Tensor[engine.device.Dram], device: engine.Device) -> torch.Tensor:
     return torch.from_dlpack(values.to_host(device))
-
-
-class Config(BaseModel):
-    """The part of a component's `config.json` that names the checkpoint code building it."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-    auto_map: dict[str, str] = {}
 
 
 class Adapter(nn.Module):
@@ -267,8 +260,9 @@ def construct(od_config: OmniDiffusionConfig, directory: Path, names: Iterable[s
     with ExitStack() as stack:
         for name in names:
             path = directory / name
-            config = Config.model_validate_json((path / "config.json").read_bytes())
-            reference = config.auto_map.get("AutoModel")
+            # A component that names checkpoint code is built by it.
+            config = json.loads((path / "config.json").read_bytes())
+            reference = config.get("auto_map", {}).get("AutoModel")
             if reference is None:
                 continue
             if not od_config.trust_remote_code:

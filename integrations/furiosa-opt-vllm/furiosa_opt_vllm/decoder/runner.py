@@ -42,11 +42,6 @@ if TYPE_CHECKING:
 Tag: TypeAlias = Literal["weights", "kv_cache"]
 
 
-@dataclass(frozen=True, slots=True)
-class Init:
-    """A runner before `load_model`."""
-
-
 @dataclass(slots=True)
 class Loaded:
     """A runner once `load_model` loaded its decoder, what selects its tokens, with a draft model if
@@ -82,14 +77,14 @@ class Runner(ABC):
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         self.vllm_config: VllmConfig = vllm_config
-        self.stage: Init | Loaded | Ready = Init()
+        self.stage: Loaded | Ready | None = None
         # The memory sleep mode released.
         self.asleep: set[Tag] = set()
 
     @property
     def loaded(self) -> Loaded:
         match self.stage:
-            case Init():
+            case None:
                 raise RuntimeError("load_model must precede every use of the model")
             case Loaded() as loaded:
                 return loaded
