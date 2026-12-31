@@ -1,67 +1,66 @@
-# Licensing and distribution
+# Commercial use and release guide
 
-This repository's source is licensed under Apache-2.0. That permits proprietary changes and
-commercial distribution under Apache-2.0's terms. Third-party components keep their own licenses;
-an approved license does not remove its notice, attribution, source, or relinking conditions.
+Use this page as the repository's source of truth for commercial use and redistribution. Apply the
+rules to the exact code, dependencies, models, and binaries in each delivery. The repository source
+is licensed under Apache-2.0; third-party components keep their own terms.
 
-## Third-party license policy
+## Private modifications
 
-The project accepts licenses that permit commercial use and closed-source product changes, subject
-to each license's conditions. Common permissive licenses such as Apache-2.0, MIT, BSD, ISC, and
-Unicode licenses generally require retaining notices or attribution. Other licenses can be
-compatible with a proprietary product while placing obligations on the covered component:
+You may modify and use this repository commercially under Apache-2.0. Keeping those changes
+private does not by itself require publishing them. This permission covers the repository's code,
+not separately licensed dependencies, model weights, proprietary SDKs, runtimes, firmware, or
+drivers; check their terms for your intended use.
 
-- **MPL-2.0** keeps source obligations at the covered-file level. Preserve notices and make any
-  modified MPL-covered files available under MPL-2.0 when distributing them; unrelated product
-  source may remain proprietary.
-- **LGPL** permits proprietary combined works when its conditions are met. Distribution requires
-  the applicable notices and component source, plus a replaceable library or the relinking materials
-  required by the exact LGPL version.
-- **GPL with the GCC Runtime Library Exception** permits proprietary applications to use the
-  covered runtime when the exception's conditions are met. If the runtime is redistributed, retain
-  its notices and provide the corresponding source as required by its license.
-- **Attribution and data licenses** can require credit, license links, or notices of changes without
-  requiring unrelated product source to be published.
+## Hosted service
 
-Unknown terms, licenses that restrict the intended commercial use, and licenses whose conditions
-cannot be met remain blocked pending resolution. The accepted-license policy and the collected
-third-party notices are separate: the first determines whether terms are acceptable; the second
-preserves the information and materials those terms require.
+Providing a hosted service without giving customers copies of the software does not by itself
+require publishing source under Apache-2.0 or MPL-2.0. This does not clear separately licensed
+models, SDKs, runtimes, or other service inputs. If you provide customers a container, package,
+agent, or other copy of software, treat those contents as a distribution and follow the on-premises
+release steps below.
 
-These descriptions explain the licenses' terms and do not imply that CI currently accepts them.
-The CI allowlists do not include LGPL or GPL with the GCC Runtime Library Exception, so a dependency
-using either license currently fails the audit. CI can allow these terms only after the required
-source and any LGPL relinking materials are collected and verified, and the relevant product
-profile explicitly gates that support.
+## On-premises or binary distribution
 
-## What the automated audit covers
+Before shipment, audit the exact release artifacts and the dependencies they contain. Produce a
+release-specific dependency inventory or SBOM, review every resolved license and bundled
+component, and prepare all required notices and source materials. The CI report is evidence for
+the profiles it tested; it is not a customer notice bundle, release lockfile, or blanket clearance
+for a different build.
 
-CI checks the Rust dependency graph, repository Python package declarations, and resolved Python
-dependency profiles used to build and test the plugins. A finite scanner inventories selected
-native or embedded components in NumPy, SciPy, SoundFile, SymPy, OpenCV, ONNX Runtime, and Apache
-TVM FFI distributions; it does not discover native components in arbitrary Python wheels. PyTorch
-receives an aggregate SPDX expression check and an exact check of its SLEEF BSL-1.0 license text,
-not a component-level native inventory. CI also inventories the npm packages bundled by the
-development-only `basedpyright` tool. That Node.js bundle is not repository source or a product
-runtime dependency; it is included in the development dependency audit and rejected from product
-profiles.
+For this repository's Apache-2.0 code, provide recipients a copy of [LICENSE](../../LICENSE),
+preserve relevant copyright, attribution, patent, and trademark notices, and include a readable
+copy of [NOTICE](../../NOTICE). Mark files you modified with prominent change notices. Keep each
+third-party license and notice with the component that requires it. Do not ship until the exact
+artifact has all required notices, source, and relinking materials.
 
-The engine wheel includes a generated Rust third-party license inventory. Python wheels retain the
-repository `LICENSE` and `NOTICE`, and the engine wheel also retains its Rust inventory. CI artifacts
-record exact dependency and license evidence for the tested profiles. They are audit evidence, not
-customer release bundles, and their resolved transitive versions are not product lockfiles.
+### Component obligations
 
-An on-premises release must carry equivalent notices and any required component source,
-replacement, or relinking materials for the exact artifacts it distributes. Clearance is blocked
-when a required material is missing or unverified. Hosted services do not by themselves trigger
-network-source obligations for these licenses, but distributed or modified third-party components
-must still meet their terms. Neither CI reports nor this policy establish blanket legal clearance
-for every composed deployment.
+- **MPL-2.0:** Preserve the component's notices. When distributing its executable form, make the
+  corresponding Source Code Form available under MPL-2.0 and tell recipients how to obtain it, even
+  when you did not modify the component. Make source for modified MPL-covered files available under
+  MPL-2.0 as well. The rest of a Larger Work can remain closed source if you meet the license's
+  requirements for the covered software.
+- **LGPL and GPL with the GCC Runtime Library Exception:** These licenses can permit proprietary
+  products when their conditions are met, but the current CI policy blocks both. Do not treat them
+  as approved for a release. CI can accept them only after the required component source and, for
+  LGPL, relinking materials are supported and verified, and the product profile explicitly gates
+  that support.
+- **Other third-party terms:** Retain the notices, attribution, source, and other materials required
+  by each component's exact license. Unknown or unverified terms block shipment until resolved.
 
-## Separate rights and terms
+## Audit coverage and limits
 
-These checks do not establish copyright ownership, contributor authority, or rights in third-party
-model checkpoints, proprietary SDKs, runtimes, firmware, drivers, or trademarks. Model weights are
-downloaded separately and are not included in this repository or its wheels; each checkpoint's
-terms govern its use and redistribution. The tracked documentation media also has its own copyright
-and trademark boundaries. Review those exact contents and terms for each release.
+CI checks the Rust dependency graph, repository Python declarations, and resolved Python profiles
+used to build and test the plugins. A finite scanner covers selected native or embedded components
+in NumPy, SciPy, SoundFile, SymPy, OpenCV, ONNX Runtime, and Apache TVM FFI; it does not discover
+native components in arbitrary Python wheels. PyTorch receives an aggregate SPDX expression check
+and an exact check of its SLEEF BSL-1.0 license text, not a component-level native inventory. CI
+also inventories npm packages bundled by the development-only `basedpyright` tool. The engine wheel
+retains a generated Rust license inventory, and Python wheels retain the repository `LICENSE` and
+`NOTICE`.
+
+The resolved transitive versions in CI are evidence for tested profiles, not a release-specific
+lockfile. Re-run the inventory and license review for the exact artifacts you ship. CI does not
+establish copyright ownership, contributor authority, or rights to third-party model checkpoints,
+proprietary SDKs, runtimes, firmware, drivers, or trademarks. Check those rights and terms
+separately for each release.
