@@ -119,7 +119,7 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
             let (rows, branch) = layer(device, live, (this, heads), hidden, None, &global, cache);
             hidden = close(device, live, this, rows, &branch);
         }
-        let normed = last.0.forward(&mut *device, &hidden);
+        let normed = last.forward(&mut *device, &hidden);
         let tokens = head.stage(&mut *device).forward(&mut *device, &normed);
         Store.forward(device, &tokens)
     }

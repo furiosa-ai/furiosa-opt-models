@@ -17,7 +17,6 @@ use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::DotProduct as Attend;
 use crate::modules::identity::{First, Identity};
 use crate::modules::normalization::RmsNorm;
-use crate::modules::normalization::head::UnitDivision;
 use crate::modules::vision::Registers;
 use crate::modules::{attention, feedforward};
 use crate::tensor::Parameter;
@@ -170,8 +169,8 @@ pub type Attention<C = Chips, X = Dram> = attention::Attention<
     attention::Positioned<
         attention::NormalizedQkv<
             qkv::Projection<C, X>,
-            UnitDivision<HeadWidth, EPSILON>,
-            UnitDivision<HeadWidth, EPSILON>,
+            RmsNorm<HeadWidth, EPSILON, C, ()>,
+            RmsNorm<HeadWidth, EPSILON, C, ()>,
         >,
         First,
     >,

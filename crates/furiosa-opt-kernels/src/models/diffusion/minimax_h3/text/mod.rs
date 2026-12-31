@@ -21,7 +21,7 @@ use crate::modules::collective::AllReduce;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
 use crate::modules::language::Backbone;
-use crate::modules::normalization::{PerRow, RmsNorm};
+use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::{attention, language, linear, transformer};
@@ -67,8 +67,8 @@ pub type Attention<X = Dram> = attention::Attention<
                     Heads<KvWidth, KvHeads, X>,
                     Heads<KvWidth, KvHeads, X>,
                 >,
-                PerRow<Norm<Head, X>>,
-                PerRow<Norm<Head, X>>,
+                Norm<Head, X>,
+                Norm<Head, X>,
             >,
         >,
         Rotary<Head, Head, bf16, Chips>,

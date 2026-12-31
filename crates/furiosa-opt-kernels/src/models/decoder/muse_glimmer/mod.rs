@@ -20,7 +20,7 @@ use crate::modules::identity::First;
 use crate::modules::indexing::Scatter;
 use crate::modules::language::{Argmax, Embedding, Greedy};
 use crate::modules::linear::Affine;
-use crate::modules::normalization::{PerRow, Rms, RmsNorm};
+use crate::modules::normalization::{Rms, RmsNorm};
 use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::transformer::SandwichNorm;
@@ -219,14 +219,7 @@ type Layer<Position> = SandwichNorm<
 pub type Model = language::Decoder<
     NormalizedEmbedding<Together<Embedding<Vocabulary, Hidden, Chip, Table>>, Rms<(), Scalar>>,
     Layers<[Layer<Each<Rotary<Head>>>; SLIDING], [Layer<First>; FULL]>,
-    PerRow<
-        RmsNorm<
-            Hidden,
-            EPSILON,
-            Chip,
-            Parameter<m![Hidden], Chip, HbmTensor<bf16, Chip, m![Hidden]>>,
-        >,
-    >,
+    RmsNorm<Hidden, EPSILON, Chip, Parameter<m![Hidden], Chip, HbmTensor<bf16, Chip, m![Hidden]>>>,
     Together<
         Greedy<
             Hidden,

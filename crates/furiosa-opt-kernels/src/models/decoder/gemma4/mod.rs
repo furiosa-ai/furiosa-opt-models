@@ -20,7 +20,7 @@ use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::Scatter;
 use crate::modules::language::{self, Embedding, Greedy};
 use crate::modules::linear::Linear;
-use crate::modules::normalization::{PerRow, RmsNorm, UnitRmsNorm};
+use crate::modules::normalization::{RmsNorm, UnitRmsNorm};
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::SandwichNorm;
 use crate::primitives::{Transport, contramap};
@@ -48,7 +48,7 @@ pub struct Gemma4ForCausalLM<Tree = Model>(pub Tree);
 pub type Model = language::Decoder<
     ScaledEmbedding<Together<Embedding<Vocabulary, Hidden>>, Scale>,
     Layers<[SlidingLayer; SLIDING], [FullLayer; FULL]>,
-    PerRow<RmsNorm<Hidden>>,
+    RmsNorm<Hidden>,
     Together<Greedy<Hidden, Vocabulary>>,
 >;
 
@@ -73,8 +73,8 @@ pub type FullLayer = Layer<
         full::Heads,
         full::KvWidth,
         full::Head,
-        PerRow<RmsNorm<full::Head>>,
-        ByKey<Heads<full::Heads, full::KvWidth, full::Head, PerRow<UnitRmsNorm<full::Head>>>>,
+        RmsNorm<full::Head>,
+        ByKey<Heads<full::Heads, full::KvWidth, full::Head, UnitRmsNorm<full::Head>>>,
     >,
     Each<Rotary<full::Head, full::Rotated>>,
     Attend<full::Heads, full::Groups, full::Head>,
@@ -97,7 +97,7 @@ pub type Layer<Qkv, Position, Attend, Output> = ScaledLayer<
             Multiply,
             Quantized<Intermediate, Hidden>,
         >,
-        PerRow<RmsNorm<Hidden>>,
+        RmsNorm<Hidden>,
         Add,
     >,
     Scale,

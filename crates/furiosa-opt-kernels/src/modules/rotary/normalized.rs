@@ -7,7 +7,6 @@ use crate::functional::normalization::Spread;
 use crate::functional::normalization::panels::ProjectedHeads;
 use crate::functional::rotary::normalized_heads::{NormalizedHeads, Table};
 use crate::functional::rotary::{Rotation, rotate};
-use crate::modules::normalization::head::DeferredHeadNorm;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
@@ -15,8 +14,14 @@ use furiosa_opt_std::prelude::*;
 impl<'a, Head, QueryHeads, KvHeads, R, T, Chips, QNorm, KNorm>
     Module<(
         (
-            DeferredHeadNorm<ProjectedHeads<R, QueryHeads, Head, T, Chips>, R, T, QNorm>,
-            DeferredHeadNorm<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T, KNorm>,
+            (
+                Live<ProjectedHeads<R, QueryHeads, Head, T, Chips>, R, T>,
+                QNorm,
+            ),
+            (
+                Live<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T>,
+                KNorm,
+            ),
         ),
         &'a Table<R, Head, Chips>,
     )> for Rotary<Head, Head, bf16, Chips>
@@ -38,26 +43,32 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        ((query, key), table): (
+        (((query, query_norm), (key, key_norm)), table): (
             (
-                DeferredHeadNorm<ProjectedHeads<R, QueryHeads, Head, T, Chips>, R, T, QNorm>,
-                DeferredHeadNorm<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T, KNorm>,
+                (
+                    Live<ProjectedHeads<R, QueryHeads, Head, T, Chips>, R, T>,
+                    QNorm,
+                ),
+                (
+                    Live<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T>,
+                    KNorm,
+                ),
             ),
             &'a Table<R, Head, Chips>,
         ),
     ) -> Self::Output {
-        let work = query.work();
+        let work = query.with(());
         let mut rotated_q = HbmTensor::<bf16, Chips, m![R, QueryHeads, Head]>::new();
         let mut rotated_k = HbmTensor::<bf16, Chips, m![R, KvHeads, Head]>::new();
         for panel in 0..work.blocks() {
             let q = query.value().normalize(
                 device,
-                |device, rows| query.norm().forward(device, rows),
+                |device, rows| query_norm.forward(device, rows),
                 panel,
             );
             let k = NormalizedHeads::normalize(
                 device,
-                |device, rows| key.norm().forward(device, rows),
+                |device, rows| key_norm.forward(device, rows),
                 key.value(),
                 panel,
             );

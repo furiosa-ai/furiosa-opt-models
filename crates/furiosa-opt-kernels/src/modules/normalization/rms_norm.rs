@@ -1,13 +1,13 @@
 //! Norms by a root mean square, over rows on chip or in HBM.
 
 use crate::Module;
+use crate::functional::attention::full::heads::tiles::Major;
 use crate::functional::linear::panels::FeaturePanels;
 use crate::functional::normalization;
 use crate::functional::normalization::panels::Rows;
 use crate::functional::normalization::rms_norm::EPSILON;
 use crate::functional::normalization::rms_norm::kernel::{Parts, Wholes};
 use crate::functional::normalization::{Chunk, Epsilon, Spread, rms_norm};
-use crate::modules::normalization::head::DeferredHeadNorm;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Parameter;
 use crate::tensor::layout::Single;
@@ -81,10 +81,6 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M> UnitRmsNorm<Width, EPSILON
     }
 }
 
-/// The learned norm a unit norm runs.
-type Unit<Width, const EPSILON: usize, Chips, T> =
-    RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>;
-
 /// Typed RMS contract with runtime epsilon, FP32 statistics and source-dtype output.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
@@ -105,9 +101,9 @@ impl<Weight, Epsilon> Rms<Weight, Epsilon> {
 impl<I, Width: AxisName, const EPSILON: usize, Chips: M, T> crate::Module<I>
     for UnitRmsNorm<Width, EPSILON, Chips, T>
 where
-    Unit<Width, EPSILON, Chips, T>: crate::Module<I>,
+    RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>: crate::Module<I>,
 {
-    type Output = <Unit<Width, EPSILON, Chips, T> as crate::Module<I>>::Output;
+    type Output = <RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>> as crate::Module<I>>::Output;
 
     fn forward(&self, device: &mut Device, input: I) -> Self::Output {
         Module::forward(&self.0, device, input)
@@ -126,34 +122,6 @@ impl<D: Scalar, Source: Scalar, Width: AxisName, Count: AxisName, Chips: M + 'st
         _: &HbmTensor<Source, Chips, m![Count, Width]>,
     ) -> Self::Output {
         todo!("NPU RMS normalization with FP32 statistics and source-dtype output")
-    }
-}
-
-/// Read BF16 rows into the normalizer's ordinary feature slices, then store its BF16 result.
-/// This selects that kernel for short row sets, such as a decoder's query or key heads, without
-/// requiring the whole row tiles of the HBM streaming implementation. The child owns the
-/// normalizer's unchanged parameters; loading, borrowing and residency retain their names.
-#[derive(DeviceSend, Transfer)]
-pub struct PerRow<Norm>(pub Norm);
-
-impl<R: AxisName, W: AxisName, C: M, Norm> Module<&HbmTensor<bf16, C, m![R, W]>> for PerRow<Norm>
-where
-    Norm: for<'x> Module<&'x Spread<W, R, C>, Output = Spread<W, R, C>>,
-{
-    type Output = HbmTensor<bf16, C, m![R, W]>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<bf16, C, m![R, W]>) -> Self::Output {
-        let input = contramap::<Spread<W, R, C>, { Transport::Tdma }, (), _>(device, input);
-        let output = self.0.forward(&mut *device, &input);
-        contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &output)
-    }
-}
-
-impl<X, R: AxisName, T: AxisName, Norm: Clone> Module<Live<X, R, T>> for PerRow<Norm> {
-    type Output = DeferredHeadNorm<X, R, T, Norm>;
-
-    fn forward(&self, _: &mut Device, input: Live<X, R, T>) -> Self::Output {
-        DeferredHeadNorm::new(input, self.0.clone())
     }
 }
 
@@ -215,6 +183,32 @@ where
             input.value(),
             &input.with(()),
         ))
+    }
+}
+
+/// Rows not on chip yet keep this norm beside them: their next stage applies it panel by panel.
+impl<X, R: AxisName, T: AxisName, Width: AxisName, const EPSILON: usize, Chips: M, P: Clone>
+    Module<Live<X, R, T>> for RmsNorm<Width, EPSILON, Chips, P>
+{
+    type Output = (Live<X, R, T>, Self);
+
+    fn forward(&self, _: &mut Device, input: Live<X, R, T>) -> Self::Output {
+        (input, self.clone())
+    }
+}
+
+/// Head-major rows, each head of `Head` features divided by its own root mean square.
+impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: usize>
+    Module<&Major<Count, Width, Head, Chips>> for RmsNorm<Head, EPSILON, Chips, ()>
+{
+    type Output = Major<Count, Width, Head, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &Major<Count, Width, Head, Chips>,
+    ) -> Self::Output {
+        rms_norm(device, (input, F32::<EPSILON>))
     }
 }
 

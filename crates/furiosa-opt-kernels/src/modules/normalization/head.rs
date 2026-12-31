@@ -7,7 +7,6 @@ use crate::functional::attention::full::heads::tiles::Major;
 use crate::functional::normalization::{self, rms_norm};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -29,23 +28,6 @@ pub struct HeadNorm<
     pub head: PhantomData<(Head, Chips, Rotated)>,
 }
 
-/// Head-major RMS normalization with a fixed epsilon and no stored gain.
-#[derive(DeviceSend, Transfer)]
-pub struct UnitDivision<Head: AxisName, const EPSILON: usize>(pub PhantomData<fn() -> Head>);
-
-impl<Head: AxisName, const EPSILON: usize> Clone for UnitDivision<Head, EPSILON> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Head: AxisName, const EPSILON: usize> core::marker::Copy for UnitDivision<Head, EPSILON> {}
-
-/// [`HeadNorm`] over rows that come in no whole norm tile, such as one decoded row: a typed
-/// contract without a kernel.
-#[derive(DeviceSend)]
-pub struct Untiled<Head: AxisName>(pub HeadNorm<Head>);
-
 impl<Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<f32, Count, Width>>
     for HeadNorm<Head>
 {
@@ -54,17 +36,6 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<f32, Count, 
     fn forward(&self, _: &mut Device, _: &Rows<f32, Count, Width>) -> Self::Output {
         const { assert!(Head::SIZE > 0 && Width::SIZE % Head::SIZE == 0) };
         todo!("NPU per-head RMS normalization with shared head-width weight and FP32 statistics")
-    }
-}
-
-impl<D: Scalar, Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<D, Count, Width>>
-    for Untiled<Head>
-{
-    type Output = Rows<D, Count, Width>;
-
-    fn forward(&self, _: &mut Device, _: &Rows<D, Count, Width>) -> Self::Output {
-        const { assert!(Head::SIZE > 0 && Width::SIZE % Head::SIZE == 0) };
-        todo!("NPU per-head RMS normalization of rows that come in no whole norm tile")
     }
 }
 
@@ -153,43 +124,5 @@ where
         input: &Major<Count, Width, Head, Chips>,
     ) -> Self::Output {
         rms_norm(device, (input, self.weight.borrow(), self.epsilon.borrow()))
-    }
-}
-
-impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: usize>
-    crate::Module<&Major<Count, Width, Head, Chips>> for UnitDivision<Head, EPSILON>
-{
-    type Output = Major<Count, Width, Head, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &Major<Count, Width, Head, Chips>,
-    ) -> Self::Output {
-        rms_norm(device, (input, F32::<EPSILON>))
-    }
-}
-
-/// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
-pub struct DeferredHeadNorm<X, R: AxisName, T: AxisName, Norm> {
-    rows: Live<X, R, T>,
-    norm: Norm,
-}
-
-impl<X, R: AxisName, T: AxisName, Norm> DeferredHeadNorm<X, R, T, Norm> {
-    pub(crate) fn new(rows: Live<X, R, T>, norm: Norm) -> Self {
-        Self { rows, norm }
-    }
-
-    pub(crate) fn work(&self) -> Live<(), R, T> {
-        self.rows.with(())
-    }
-
-    pub(crate) fn value(&self) -> &X {
-        self.rows.value()
-    }
-
-    pub(crate) fn norm(&self) -> &Norm {
-        &self.norm
     }
 }

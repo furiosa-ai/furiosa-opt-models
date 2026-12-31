@@ -33,7 +33,7 @@ use crate::modules::elementwise::Scale;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Backbone, Normalized, Readout};
 use crate::modules::linear::Linear;
-use crate::modules::normalization::{PerRow, RmsNorm};
+use crate::modules::normalization::RmsNorm;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::{Interleave, Unzip};
@@ -309,7 +309,7 @@ fn full_layer(
         let heads = turn(device, heads, &context.turns, wave);
         place::<Queries, _>(device, &heads, &mut asked, wave);
         let heads = whole(device, &keys, wave);
-        let turned = normalize(device, &heads, &key.norm.0);
+        let turned = normalize(device, &heads, &key.norm);
         let turned = turn(device, turned, &context.turns, wave);
         place::<full::Heads, _>(device, &turned, &mut kept.0, wave);
         let heads = normalize_unit(device, &heads);
@@ -370,17 +370,14 @@ where
     let branch = linear(device, (live, &staged, &output.affine.weight, landed));
     let branch = unstage::<Width, Hidden>(device, live, &branch);
     let rows = spread(device, live, &branch);
-    let branch = layer
-        .post_attention_layernorm
-        .0
-        .forward(&mut *device, &rows);
+    let branch = layer.post_attention_layernorm.forward(&mut *device, &rows);
     let hidden = add(device, &hidden, &branch);
 
     let Together(gate) = &layer.mlp.gate_proj;
     let Together(up) = &layer.mlp.up_proj;
     let Together(down) = &layer.mlp.down_proj;
     let first = gate.land(device);
-    let normed = (layer.pre_feedforward_layernorm.0).forward(&mut *device, &hidden);
+    let normed = (layer.pre_feedforward_layernorm).forward(&mut *device, &hidden);
     let rows = quantize(device, (live, &normed, &gate.extra.1, PhantomData::<Batch>));
     let rows: Rows<Hidden> = Store.forward(&mut *device, (&rows, live));
     let staged = coded::Part::stage(device, live, &rows);
@@ -401,7 +398,6 @@ where
     let branch = spread(device, live, &branch);
     let branch = layer
         .post_feedforward_layernorm
-        .0
         .forward(&mut *device, &branch);
     add_scaled(device, live, &hidden, &branch, scale)
 }
@@ -438,10 +434,10 @@ fn eight<W: AxisName>(
 fn normed(
     device: &mut Device,
     live: Live<(), Batch>,
-    norm: &PerRow<RmsNorm<Hidden>>,
+    norm: &RmsNorm<Hidden>,
     rows: &Spread<Hidden>,
 ) -> Rows<Hidden> {
-    let normed = norm.0.forward(&mut *device, rows);
+    let normed = norm.forward(&mut *device, rows);
     Store.forward(device, (&normed, live))
 }
 
