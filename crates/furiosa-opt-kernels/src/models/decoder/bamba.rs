@@ -56,12 +56,13 @@ pub struct Body<B>(pub B);
 
 pub type Block<M> = transformer::PreNorm<M, Mlp, Norm, Add>;
 
-pub type Attention = attention::Cached<
-    attention::Projection<Linear<Width, Width>, Linear<Width, KvWidth>>,
-    PrefixRotary<AttentionHead, Rotated>,
-    Scatter,
-    Gather,
-    dot_product::Attention<PhantomData<AttentionHeads>, Scalar<f32>>,
+pub type Attention = attention::Attention<
+    attention::Positioned<
+        attention::Projection<Linear<Width, Width>, Linear<Width, KvWidth>>,
+        PrefixRotary<AttentionHead, Rotated>,
+    >,
+    attention::KeyValue<Scatter, Gather>,
+    dot_product::DotProduct<PhantomData<AttentionHeads>, Scalar<f32>>,
     Linear<Width, Width>,
 >;
 

@@ -25,7 +25,7 @@ use crate::models::decoder::launch::{
 use crate::models::decoder::{
     Capacity, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryWidth, Reach,
 };
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Convert;
 use crate::modules::indexing::Scatter;
 use crate::modules::rotary::Rotary;
@@ -413,7 +413,7 @@ type PaddedTiles<const C: Config> = m![{ Symbol<TilesPlusOne<Capacity, Wide<C>>>
 type ResidualHbm<const C: Config> =
     HbmTensor<f32, Chip, m![{ Symbol<Capacity> }, { Symbol<Hidden<C>> }]>;
 
-type PagedAttn<const C: Config> = Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>;
+type PagedAttn<const C: Config> = DotProduct<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>;
 
 /// Both clusters hold a copy.
 type EachCluster = m![2];

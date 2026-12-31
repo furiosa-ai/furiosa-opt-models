@@ -4,9 +4,9 @@ use super::NormalizedEncoder;
 use crate::Module;
 use crate::functional::activation;
 use crate::functional::attention::table::Offset;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product;
 use crate::modules::elementwise::Add;
-use crate::modules::identity::First;
+use crate::modules::identity::{First, Identity};
 use crate::modules::language::Lookup;
 use crate::modules::language::{self, FeatureHead, Readout};
 use crate::modules::linear::Coefficients;
@@ -108,10 +108,12 @@ pub type Embeddings<Vocabulary, Positions, Width> = language::ConditionedEmbeddi
 >;
 
 pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
-    attention::Full<
+    attention::Attention<
         attention::Positioned<attention::Projection<Linear<Width, Width>>, First>,
-        Attention<PhantomData<Heads>, Scalar<f32>>,
+        Identity,
+        dot_product::DotProduct<PhantomData<Heads>, Scalar<f32>>,
         Linear<Width, Width>,
+        "out_proj",
     >,
     feedforward::Mlp<Linear<Width, Intermediate>, Activation, Linear<Intermediate, Width>>,
     Norm<Width>,

@@ -7,18 +7,13 @@ use crate::functional::attention::gqa::paged::{Pages, Query, Read};
 use crate::functional::attention::gqa::{Attended, History, Paged, Window};
 use crate::functional::attention::scaled_dot_product_attention;
 use crate::functional::elementwise::cast::CastTo;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::live::Live;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
-
-/// Grouped-query attention of `KvHeads` KV heads of `Groups` query heads of `Head` channels over
-/// the windows of each row's paged history, every score multiplied by the FP32 of bits `SCALE`.
-pub(crate) type Windowed<KvHeads, Groups, Head, const SCALE: usize> =
-    Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>;
 
 impl<
     'a,
@@ -30,7 +25,7 @@ impl<
     S,
     const SCALE: usize,
 > Module<History<'a, Rows, KvHeads, Groups, Head, Windows, S>>
-    for Windowed<KvHeads, Groups, Head, SCALE>
+    for DotProduct<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>
 where
     S: Window<Rows, KvHeads, Head>,
 {
@@ -59,7 +54,7 @@ impl<
         &Query<Queries, Head, Chip>,
         &Blocks<Heads, Head, Block, D, Chip>,
         &Read<Windows, Chip>,
-    )> for Windowed<Heads, Groups, Head, SCALE>
+    )> for DotProduct<PhantomData<(Heads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>
 where
     D: CastTo<bf16>,
 {
@@ -95,7 +90,7 @@ impl<
         &Live<attention::Heads<Rows, Heads, Groups, Head>, Rows>,
         &Blocks<Heads, Head>,
         &Pages<Rows, Windows>,
-    )> for Windowed<Heads, Groups, Head, SCALE>
+    )> for DotProduct<PhantomData<(Heads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>
 {
     type Output = Live<Attended<Rows, Heads, Groups, Head>, Rows>;
 

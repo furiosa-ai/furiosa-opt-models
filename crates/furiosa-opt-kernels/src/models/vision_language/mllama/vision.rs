@@ -5,9 +5,8 @@ use crate::Module;
 use crate::functional::convolution::image::Grid;
 use crate::functional::shape::Sum;
 use crate::modules::activation::{Gelu, Tanh};
-use crate::modules::diffusion::GatedAdd;
 use crate::modules::elementwise::Add;
-use crate::modules::identity::First;
+use crate::modules::identity::{First, Identity};
 use crate::modules::linear::Affine;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::vision::Patch;
@@ -86,10 +85,12 @@ impl<R: AxisName> Module<&HbmTensor<bf16, m![1], m![R, VisionWidth]>> for Norm {
 
 pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 
-type Attention = attention::Full<
+type Attention = attention::Attention<
     attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, First>,
-    crate::modules::attention::dot_product::Attention<PhantomData<VisionHeads>, Scalar<f32>>,
+    Identity,
+    crate::modules::attention::dot_product::DotProduct<PhantomData<VisionHeads>, Scalar<f32>>,
     Linear<VisionWidth, VisionWidth, 0>,
+    "out_proj",
 >;
 
 type Linear<I, O, const B: usize = 1> =
@@ -103,7 +104,7 @@ type Mlp = feedforward::Mlp<
 
 type Global = transformer::PreNorm<Attention, Mlp, Norm, SumGate>;
 
-type SumGate = Weighted<Scalar<f32>, Tanh, GatedAdd>;
+type SumGate = Weighted<Scalar<f32>, Tanh, Add>;
 
 /// Tiled RGB inputs in tile, channel, row, column order.
 pub type Pixels = HbmTensor<bf16, m![1], m![Tiles, Channels, Height, Width]>;

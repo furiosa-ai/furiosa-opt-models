@@ -8,7 +8,7 @@ use crate::functional::attention::{Strategy, geometry};
 use crate::models::decoder::mixtral::{RowHead, TopKRouter};
 use crate::models::decoder::{HeadNorm, ProjectedHeads};
 use crate::modules::activation::Silu;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::{Reduce, TopK};
@@ -26,7 +26,12 @@ use std::marker::PhantomData;
 pub type OlmoeForCausalLM = language::Decoder<
     Embedding<Vocabulary, Hidden>,
     [PreNorm<
-        attention::Cached<Qkv, Rotary<Head>, Scatter, (), Attend, Linear<QueryWidth, Hidden>>,
+        attention::Attention<
+            attention::Positioned<Qkv, Rotary<Head>>,
+            attention::KeyValue<Scatter, ()>,
+            Attend,
+            Linear<QueryWidth, Hidden>,
+        >,
         feedforward::Routed<Router, ExpertMlp, Reduce>,
         Norm,
         Add,
@@ -51,7 +56,7 @@ type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
 type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, Head]>;
 
-type Attend = Attention<
+type Attend = DotProduct<
     PhantomData<(Heads, Groups, Head)>,
     F32<{ geometry::scale(Head::SIZE) }>,
     { Strategy::Windows },

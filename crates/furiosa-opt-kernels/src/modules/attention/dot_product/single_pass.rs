@@ -5,7 +5,7 @@ use crate::functional::attention::flash::single_pass::Visibility;
 use crate::functional::attention::flash::{KeyCount, Queries, Tokens};
 use crate::functional::attention::scaled_dot_product_attention;
 use crate::functional::attention::{Flash, Strategy};
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::tensor::live::Live;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -25,7 +25,7 @@ impl<
         &Tokens<Spans, Pairs, Chips>,
         (&V, &KeyCount<Spans, Chips>),
     )>
-    for Attention<
+    for DotProduct<
         std::marker::PhantomData<Heads>,
         F32<BITS>,
         { Strategy::Items },
@@ -67,7 +67,7 @@ impl<
         &Tokens<Spans, Pairs, Chips>,
         (&V, &KeyCount<Spans, Chips>),
     )>
-    for Attention<
+    for DotProduct<
         std::marker::PhantomData<Heads>,
         F32<BITS>,
         { Strategy::Items },

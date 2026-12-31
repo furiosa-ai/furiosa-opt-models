@@ -36,7 +36,6 @@ const MODULES: &str = "src/modules/";
 /// The modules that one model takes so far: a schedule or a checkpoint's loader names them here, or
 /// they hold a weight format that any model may be stored in.
 const ONE_MODEL: &[&str] = &[
-    "src/modules/attention/items.rs",
     "src/modules/convolution/transpose.rs",
     "src/modules/diffusion/block.rs",
     "src/modules/linear/joint.rs",

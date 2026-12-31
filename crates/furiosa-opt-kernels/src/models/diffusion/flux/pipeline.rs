@@ -5,6 +5,7 @@ use crate::functional::attention::table::Offset;
 use crate::functional::convolution::Double;
 use crate::functional::convolution::image::ChannelLast;
 use crate::functional::convolution::image::{ChannelFirst, Grid, Image, Vector};
+use crate::functional::elementwise::lerp::Weight;
 use crate::functional::rotary::Phases;
 use crate::functional::shape::Sum;
 use crate::functional::shape::reshape;
@@ -264,7 +265,7 @@ pub type Condition<T = Text, P = Patches> = (super::Encoded<T>, super::Phases<P,
 
 /// Prediction conditions and classifier-free scale paired with a sigma update.
 pub type Step<const GUIDED: bool, const N: usize> =
-    (([predict::Context<GUIDED>; N], guidance::Factor), Timestep);
+    (([predict::Context<GUIDED>; N], Weight), Timestep);
 
 /// Rotary base for the three coordinate axes.
 pub const THETA: f32 = 10000.0;

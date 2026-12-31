@@ -101,21 +101,17 @@ pub type Layer<Width, KvWidth, Heads, F> = transformer::CrossLayer<
     Add,
 >;
 
-type Attention<Width, KvWidth, Heads> = attention::Cached<
-    attention::Projection<Linear<Width, KvWidth>>,
-    First,
-    Scatter,
-    Gather,
-    dot_product::Attention<PhantomData<Heads>, Scalar<f32>>,
+type Attention<Width, KvWidth, Heads> = attention::Attention<
+    attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, First>,
+    attention::KeyValue<Scatter, Gather>,
+    dot_product::DotProduct<PhantomData<Heads>, Scalar<f32>>,
     Linear<KvWidth, Width>,
 >;
 
-type CrossAttention<Width, KvWidth, Heads> = attention::Cross<
+type CrossAttention<Width, KvWidth, Heads> = attention::Attention<
     Linear<Width, KvWidth>,
-    KeyValueProjection<Width, KvWidth>,
-    Scatter,
-    Gather,
-    dot_product::Attention<PhantomData<Heads>, Scalar<f32>>,
+    attention::Stored<KeyValueProjection<Width, KvWidth>, Scatter, Gather>,
+    dot_product::DotProduct<PhantomData<Heads>, Scalar<f32>>,
     Linear<KvWidth, Width>,
 >;
 

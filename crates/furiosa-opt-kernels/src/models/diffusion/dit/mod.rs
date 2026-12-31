@@ -4,8 +4,9 @@ use crate::Module;
 use crate::functional::convolution::image::{Grid, Image};
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product;
-use crate::modules::diffusion::{self, AdaptiveNorm, GatedAdd};
+use crate::modules::diffusion::{self, AdaptiveNorm};
 use crate::modules::elementwise::Add;
+use crate::modules::identity::Identity;
 use crate::modules::image::Unpatch;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
@@ -60,7 +61,7 @@ pub type Layer = diffusion::Adaptive<
     Attention,
     Mlp<Hidden, Width<4608>, Hidden, NewGelu>,
     AdaptiveNorm,
-    GatedAdd,
+    Add,
 >;
 
 /// Conditioning, activation, linear projection and split into adaptive modulation parameters.
@@ -107,10 +108,12 @@ type Mlp<In, Intermediate, Out, A> =
 
 pub type Linear<In, Out> = Coefficients<f32, In, Out, 1>;
 
-type Attention = attention::Full<
+type Attention = attention::Attention<
     attention::Projection<Linear<Hidden, Hidden>>,
-    dot_product::Attention<PhantomData<Heads>, Scalar<f32>>,
+    Identity,
+    dot_product::DotProduct<PhantomData<Heads>, Scalar<f32>>,
     Linear<Hidden, Hidden>,
+    "out_proj",
 >;
 
 type Head = diffusion::Head<

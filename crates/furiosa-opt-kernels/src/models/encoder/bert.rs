@@ -2,9 +2,9 @@
 
 use crate::Module;
 use crate::modules::activation::{Gelu, Tanh};
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Convert as Cast};
-use crate::modules::identity::First;
+use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::Gather;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
@@ -109,10 +109,12 @@ pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<bf16, m![1], m![Vocabul
 pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, Scalar<f32>>;
 
 pub type Layer<Width, Intermediate, Heads> = PostNorm<
-    attention::Full<
+    attention::Attention<
         attention::Positioned<attention::Projection<Linear<Width, Width>>, First>,
-        Attention<PhantomData<Heads>, Scalar<f32>>,
+        Identity,
+        DotProduct<PhantomData<Heads>, Scalar<f32>>,
         Linear<Width, Width>,
+        "out_proj",
     >,
     feedforward::Mlp<Linear<Width, Intermediate>, Gelu, Linear<Intermediate, Width>>,
     Norm<Width>,
@@ -256,7 +258,14 @@ pub(super) type BertBody<Embedding, Attention, Mlp, Norm, Add, const DEPTH: usiz
 /// Source: vLLM `vllm/model_executor/models/bert.py`.
 pub type BertModel<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, Pool, const DEPTH: usize> =
     language::Pooler<
-        BertBody<Embedding, attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add, DEPTH>,
+        BertBody<
+            Embedding,
+            attention::Attention<Qkv, Identity, Attend, Project, "out_proj">,
+            Mlp,
+            Norm,
+            Add,
+            DEPTH,
+        >,
         Pool,
     >;
 
@@ -275,7 +284,14 @@ pub type BertForMaskedLM<
     Vocabulary,
     const DEPTH: usize,
 > = language::Readout<
-    BertBody<Embedding, attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add, DEPTH>,
+    BertBody<
+        Embedding,
+        attention::Attention<Qkv, Identity, Attend, Project, "out_proj">,
+        Mlp,
+        Norm,
+        Add,
+        DEPTH,
+    >,
     PredictionHead<Projection, Activation, HeadNorm, Vocabulary>,
 >;
 
@@ -315,7 +331,14 @@ pub type BertForTokenClassification<
     Classify,
     const DEPTH: usize,
 > = language::Readout<
-    BertBody<Embedding, attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add, DEPTH>,
+    BertBody<
+        Embedding,
+        attention::Attention<Qkv, Identity, Attend, Project, "out_proj">,
+        Mlp,
+        Norm,
+        Add,
+        DEPTH,
+    >,
     Classify,
 >;
 

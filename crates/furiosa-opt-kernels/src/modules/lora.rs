@@ -20,7 +20,6 @@ use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 /// The rank a term holds for each module it adapts: an adapter of a lower rank is zero-padded, and
 /// a contraction part holds at least 32 inputs (`functional::linear::tiling`).
@@ -76,15 +75,6 @@ impl<T> GateUp<T> {
     }
 }
 
-/// The windows of `Window` rows of `All` rows.
-#[derive(Clone, Debug)]
-struct Windows<All, Window>(PhantomData<(All, Window)>);
-
-impl<All: AxisName, Window: AxisName> AxisName for Windows<All, Window> {
-    const NAME: Ident = Ident::new("Windows");
-    const SIZE: usize = All::SIZE / Window::SIZE;
-}
-
 impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
     Adapters<'a, Term<A, B>, HbmTensor<bf16, Chip, m![All, K]>, N>
 {
@@ -120,7 +110,6 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
                 Output = (),
             >,
     {
-        type Spans<All, Window> = Symbol<Windows<All, Window>>;
         let rows = Live::<(), Window>::all().subrange(0, live.rows());
         #[unroll]
         for slot in 0..N {
@@ -131,12 +120,12 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
             let selection: HbmTensor<bf16, Chip, m![Window, K]> = unsafe {
                 self.selections[slot]
                     .view()
-                    .reshape::<Chip, m![{ Spans<All, Window> }, Window, K]>()
-                    .tile::<m![{ Spans<All, Window> }], 1, m![
-                        { Spans<All, Window> } = 1 # ({ Spans<All, Window> }),
-                        Window,
+                    .tile::<m![All / ({ Symbol<Window> })], 1, m![
+                        All / ({ Symbol<Window> }) = 1 # (All / ({ Symbol<Window> })),
+                        All % ({ Symbol<Window> }),
                         K
                     ]>(start / Window::SIZE)
+                    .relabel::<Chip, m![Window, K]>()
                     .alias()
             };
             let selected = crate::Module::forward(&Multiply, &mut *device, (&shrunk, &selection));

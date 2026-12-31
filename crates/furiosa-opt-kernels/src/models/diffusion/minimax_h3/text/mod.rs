@@ -19,6 +19,7 @@ use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::activation::Silu;
 use crate::modules::collective::AllReduce;
 use crate::modules::elementwise::Add;
+use crate::modules::identity::Identity;
 use crate::modules::language::Backbone;
 use crate::modules::normalization::{PerRow, RmsNorm};
 use crate::modules::rotary::Rotary;
@@ -57,7 +58,7 @@ pub type Embedding<X = Dram> = language::Embedding<
 pub type Layer<X = Dram> = transformer::PreNorm<Attention<X>, Mlp<X>, Norm<Hidden, X>, Add>;
 
 /// Separate Q/K/V projections, per-head Q/K gains, rotary positions, and causal self-attention.
-pub type Attention<X = Dram> = attention::Full<
+pub type Attention<X = Dram> = attention::Attention<
     attention::Positioned<
         DeferredQkv<
             attention::NormalizedQkv<
@@ -72,8 +73,10 @@ pub type Attention<X = Dram> = attention::Full<
         >,
         Rotary<Head, Head, bf16, Chips>,
     >,
+    Identity,
     Causal<Chips, request::ChunkRows, Local<KvHeads>, Groups, Head, SCALE>,
     Summed<Affine<Local<QueryWidth>, Hidden, QueryWidth, Hidden, X>>,
+    "out_proj",
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.

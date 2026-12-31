@@ -10,9 +10,9 @@ pub use crate::functional::attention::flash::{Head, KeyCount, Span, Visible};
 use crate::functional::attention::{Flash, Strategy, full, geometry};
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::activation::SwiGlu;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Add;
-use crate::modules::identity::First;
+use crate::modules::identity::{First, Identity};
 use crate::modules::linear::Linear;
 use crate::modules::linear::joint::Projection;
 use crate::modules::normalization::{RmsNorm, head};
@@ -79,7 +79,7 @@ pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Dram> =
 /// Every chip refines the same text with all heads; no inter-chip gather or exchange is needed.
 ///
 /// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
-pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Full<
+pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Attention<
     attention::Positioned<
         attention::NormalizedQkv<
             Projection<Dense<W, full::Joint<A>, X>, Head, Unrotated>,
@@ -88,8 +88,10 @@ pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Full<
         >,
         First,
     >,
-    Attention<PhantomData<Heads<A>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
+    Identity,
+    DotProduct<PhantomData<Heads<A>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
     Dense<A, W, X>,
+    "out_proj",
 >;
 
 /// Replicated ordinary dense matrices for the text-only refiner.

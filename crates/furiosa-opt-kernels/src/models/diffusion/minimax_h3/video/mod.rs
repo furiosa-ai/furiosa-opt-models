@@ -14,8 +14,8 @@ use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::single;
 use crate::functional::embedding::scatter::{RegisterShape, Run};
 use crate::modules::activation::SwiGlu;
-use crate::modules::attention::dot_product::Attention as Attend;
-use crate::modules::identity::First;
+use crate::modules::attention::dot_product::DotProduct as Attend;
+use crate::modules::identity::{First, Identity};
 use crate::modules::normalization::RmsNorm;
 use crate::modules::normalization::head::UnitDivision;
 use crate::modules::vision::Registers;
@@ -166,7 +166,7 @@ pub type Layer<C = Chips, X = Dram> = VideoLayer<Attention<C, X>, Mlp<C, X>, Nor
 pub type LayerState = ();
 
 /// Per-head projections, unit-gain Q/K normalization, one-span attention and output projection.
-pub type Attention<C = Chips, X = Dram> = attention::Full<
+pub type Attention<C = Chips, X = Dram> = attention::Attention<
     attention::Positioned<
         attention::NormalizedQkv<
             qkv::Projection<C, X>,
@@ -175,8 +175,10 @@ pub type Attention<C = Chips, X = Dram> = attention::Full<
         >,
         First,
     >,
+    Identity,
     Attend<PhantomData<Heads>, F32<SCALE>>,
     Linear<AttentionWidth, Hidden, C, X>,
+    "out_proj",
 >;
 
 /// Packed gate/up projection, BF16 SiLU then product, and the BF16 down projection.

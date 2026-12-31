@@ -28,8 +28,8 @@ use crate::models::decoder::{
     Capacity, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryWidth, Reach,
 };
 use crate::modules::activation::Silu;
-use crate::modules::attention::dot_product::Attention;
-use crate::modules::attention::{Cached, Projection};
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::attention::{self, Projection};
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::{Gather, Scatter};
@@ -138,12 +138,10 @@ type Ffn<const C: Config, X = Dram> =
 /// A layer whose heads `Qkv` projects, its weights stored as the slices multiply them.
 pub(in crate::models::decoder) type Layer<const C: Config, Qkv, const EPSILON: usize, X = Dram> =
     PreNorm<
-        Cached<
-            Qkv,
-            Rotary<Head, Head, bf16>,
-            Scatter,
-            Gather,
-            Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
+        attention::Attention<
+            attention::Positioned<Qkv, Rotary<Head, Head, bf16>>,
+            attention::KeyValue<Scatter, Gather>,
+            DotProduct<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
             OWeight<C, X>,
         >,
         Ffn<C, X>,
@@ -177,7 +175,7 @@ pub(in crate::models::decoder) type Shared<const C: Config> = m![
 
 type Codes<Dst, Scales> = Scaled<Dst, Scales, { Quantization::Fp8Channel }>;
 
-type PagedAttn<const C: Config> = Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>;
+type PagedAttn<const C: Config> = DotProduct<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>;
 
 axes![OutGroups = 8];
 

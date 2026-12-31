@@ -332,7 +332,7 @@ mod tests {
     use crate::functional::attention::gqa::{Cache, Pages};
     use crate::functional::attention::table::{BlockIndex, PADDING_BIAS};
     use crate::functional::attention::{HISTORY_WAVES, Heads, Strategy, WAVES};
-    use crate::modules::attention::dot_product::Attention;
+    use crate::modules::attention::dot_product::DotProduct;
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::live::Rows;
     use crate::tensor::live::tests::count;
@@ -366,7 +366,7 @@ mod tests {
         attended: &mut Queries<R, H, G>,
     ) {
         let context = work.read::<R>();
-        let attention = Attention {
+        let attention: DotProduct<_, _> = DotProduct {
             heads: PhantomData::<(H, G, Head)>,
             scale: items::SCALE,
         };
@@ -399,7 +399,7 @@ mod tests {
         pool: &mut items::Pool,
         attended: &mut Queries<R, KvHeads, G>,
     ) {
-        let attention = Attention::<
+        let attention = DotProduct::<
             PhantomData<(KvHeads, G, Head)>,
             F32<SCALE>,
             { Strategy::Windows },

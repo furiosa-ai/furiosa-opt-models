@@ -19,7 +19,7 @@ use crate::functional::normalization::Spread;
 use crate::functional::rotary::{rotate, turn::Turns};
 use crate::functional::shape::Tiles;
 use crate::models::decoder::{self, dense, launch};
-use crate::modules::attention::items::PagedItems;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::collective;
 use crate::modules::indexing::{Scatter, Store};
 use crate::modules::language::Embedding;
@@ -37,6 +37,7 @@ use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::layout::{Flat, Tile};
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram};
+use crate::tensor::scalar::F32;
 use crate::tensor::view;
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
@@ -2576,10 +2577,11 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
     );
 
     let o_rep = if causal_rows == 0 {
-        let out = PagedItems::<LocalKvHeads, Groups, Head, SCALE>::default().forward(
-            device,
-            (&first_fill(&heads.query), &cache, (items, shape), l),
-        );
+        let out = DotProduct::<PhantomData<(LocalKvHeads, Groups, Head)>, F32<SCALE>>::default()
+            .forward(
+                device,
+                (&first_fill(&heads.query), &cache, (items, shape), l),
+            );
         let attn_dm = dma::<AttnOutDmT<bf16, T>, _>(device, (&out, 0usize));
         let o_inv_dm = dma::<AttnInvDmT<T>, _>(device, &Depth::layer(&stack.o_inv, l));
         let o_inv_vrf = register::<AttnInvVrfT<T>, _>(device, &o_inv_dm);

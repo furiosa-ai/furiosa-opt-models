@@ -205,7 +205,8 @@ impl<
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::modules::attention::dot_product::windowed::Windowed;
+    use crate::functional::attention::Strategy;
+    use crate::modules::attention::dot_product::DotProduct;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -226,7 +227,7 @@ mod tests {
     #[device(chip = 1)]
     fn forward<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize>(
         device: &mut Device,
-        attention: &Windowed<H, G, D, SCALE>,
+        attention: &DotProduct<PhantomData<(H, G, D)>, F32<SCALE>, { Strategy::Windows }>,
         query: &Query<Queries, D>,
         cache: &Blocks<H, D>,
         read: &Read<Windows>,
@@ -305,7 +306,7 @@ mod tests {
                 forward,
                 (
                     &mut *device,
-                    &Windowed::<H, G, D, SCALE>::default(),
+                    &DotProduct::<PhantomData<(H, G, D)>, F32<SCALE>, { Strategy::Windows }>::default(),
                     &query,
                     &cache,
                     &read,

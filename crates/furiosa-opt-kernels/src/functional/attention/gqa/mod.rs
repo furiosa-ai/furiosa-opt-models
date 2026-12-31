@@ -560,24 +560,27 @@ mod tests {
     use super::shard::Partition;
     use super::{Cache, Chip, KeyValue, Live, Paged};
     use crate::Module;
+    use crate::functional::attention::Strategy;
     use crate::functional::attention::geometry::QueryGroups;
     use crate::functional::attention::table::{
         BlockCounts, BlockIndex, PADDING_BIAS, TEST_TOKENS, block_counts,
     };
     use crate::functional::attention::tests::{Blocks, Chunks, Head, KvHeads};
     use crate::functional::normalization::tests::random;
-    use crate::modules::attention::dot_product::windowed::Windowed;
+    use crate::modules::attention::dot_product::DotProduct;
     use crate::primitives::{Transport, contramap};
     use crate::tensor::cache::Block;
     use crate::tensor::layout::{Eight, Single, Sixteen};
     use crate::tensor::live::Rows;
     use crate::tensor::live::tests::count;
+    use crate::tensor::scalar::F32;
     use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::f32::consts::FRAC_1_SQRT_2;
     use std::iter::repeat_n;
+    use std::marker::PhantomData;
 
     axes![Groups = 2];
 
@@ -600,7 +603,11 @@ mod tests {
     #[device(chip = 1)]
     fn attend_rows<const SCALE: usize>(
         device: &mut Device,
-        attention: &Windowed<KvHeads, Groups, Head, SCALE>,
+        attention: &DotProduct<
+            PhantomData<(KvHeads, Groups, Head)>,
+            F32<SCALE>,
+            { Strategy::Windows },
+        >,
         query: &Query<Eight>,
         source: &Source<Eight>,
         bias: &Bias<Eight>,
@@ -628,8 +635,12 @@ mod tests {
             contramap::<super::Heads<Single, KvHeads, Groups, Head>, { Transport::Tdma }, (), _>(
                 device, query,
             );
-        let attended = Windowed::<KvHeads, Groups, Head, INVERSE_ROOT>::default()
-            .forward(&mut *device, (&query, source, bias, rest, Live::all()));
+        let attended = DotProduct::<
+            PhantomData<(KvHeads, Groups, Head)>,
+            F32<INVERSE_ROOT>,
+            { Strategy::Windows },
+        >::default()
+        .forward(&mut *device, (&query, source, bias, rest, Live::all()));
         contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), output.view_mut()));
     }
 
@@ -794,7 +805,11 @@ mod tests {
             attend_rows,
             (
                 &mut device,
-                &Windowed::<KvHeads, Groups, Head, INVERSE_ROOT>::default(),
+                &DotProduct::<
+                    PhantomData<(KvHeads, Groups, Head)>,
+                    F32<INVERSE_ROOT>,
+                    { Strategy::Windows },
+                >::default(),
                 &query,
                 &window_hbm,
                 &bias_hbm,
@@ -928,7 +943,11 @@ mod tests {
             attend_rows,
             (
                 &mut device,
-                &Windowed::<KvHeads, Groups, Head, INVERSE_ROOT>::default(),
+                &DotProduct::<
+                    PhantomData<(KvHeads, Groups, Head)>,
+                    F32<INVERSE_ROOT>,
+                    { Strategy::Windows },
+                >::default(),
                 &query,
                 &chunk,
                 &bias,
@@ -1003,7 +1022,12 @@ mod tests {
             table,
             lengths,
         };
-        let attended = Windowed::<KvHeads, PrefixGroups, Head, INVERSE_ROOT>::default().forward(
+        let attended = DotProduct::<
+            PhantomData<(KvHeads, PrefixGroups, Head)>,
+            F32<INVERSE_ROOT>,
+            { Strategy::Windows },
+        >::default()
+        .forward(
             &mut *device,
             (&query, &history, bias, rest, Live::<(), Count>::read(live)),
         );
@@ -1423,7 +1447,11 @@ mod tests {
             attend_rows,
             (
                 &mut device,
-                &Windowed::<KvHeads, Groups, Head, INVERSE_ROOT>::default(),
+                &DotProduct::<
+                    PhantomData<(KvHeads, Groups, Head)>,
+                    F32<INVERSE_ROOT>,
+                    { Strategy::Windows },
+                >::default(),
                 &query,
                 &window_hbm,
                 &bias_hbm,
@@ -1536,7 +1564,11 @@ mod tests {
             attend_rows,
             (
                 &mut device,
-                &Windowed::<KvHeads, Groups, Head, SCALE>::default(),
+                &DotProduct::<
+                    PhantomData<(KvHeads, Groups, Head)>,
+                    F32<SCALE>,
+                    { Strategy::Windows },
+                >::default(),
                 &query,
                 &chunk,
                 &bias,

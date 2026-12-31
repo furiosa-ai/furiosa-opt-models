@@ -2,6 +2,7 @@
 use super::{Channels, Columns, Height, IN_CHANNELS, OUT_CHANNELS, SAMPLE_SIZE};
 use crate::Module;
 use crate::functional::convolution::Double;
+use crate::functional::elementwise::lerp::Weight;
 use crate::models::diffusion::autoencoder_kl;
 use crate::modules::diffusion::{self, Values, guidance};
 use crate::modules::elementwise::{Denormalize, Scale};
@@ -76,14 +77,14 @@ pub struct Timestep {
 /// Reverses latent scaling, decodes RGB, and clips pixels to [0, 1].
 #[derive(DeviceSend)]
 pub struct Decode {
-    pub scale: Scale<guidance::Factor>,
+    pub scale: Scale<Weight>,
     pub decoder: Decoder,
     pub denormalize: Denormalize,
 }
 
 impl<I, S, D, O> Module<I> for Decode
 where
-    Scale<guidance::Factor>: Module<I, Output = S>,
+    Scale<Weight>: Module<I, Output = S>,
     Decoder: for<'a> Module<&'a S, Output = D>,
     Denormalize: for<'d> Module<&'d D, Output = O>,
 {
@@ -134,6 +135,6 @@ pub type PixelShape = m![
 pub type Pixels = HbmTensor<f32, m![1], PixelShape>;
 
 /// Paired prediction times, classifier-free scale, and DDIM update timestep.
-pub type Step = (([Scalar<f32>; 2], guidance::Factor), Timestep);
+pub type Step = (([Scalar<f32>; 2], Weight), Timestep);
 
 axes![Training = 1000];

@@ -1,5 +1,6 @@
 //! Encoder families and the layers they share.
 
+use crate::modules::identity::Identity;
 use crate::modules::{attention, language, transformer};
 
 pub mod bert;
@@ -19,7 +20,12 @@ pub(super) type NormalizedEncoder<
 > = language::Normalized<
     language::Backbone<
         Embedding,
-        [transformer::PreNorm<attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add>; DEPTH],
+        [transformer::PreNorm<
+            attention::Attention<Qkv, Identity, Attend, Project, "out_proj">,
+            Mlp,
+            Norm,
+            Add,
+        >; DEPTH],
     >,
     Norm,
 >;

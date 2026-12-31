@@ -2,19 +2,15 @@
 //! them and returns the history, an attend child attends over it and an output child projects it.
 
 use crate::Module;
+use crate::modules::identity::Identity;
 use crate::tensor::memory::Transfer;
-pub use cache::{Cached, KeyValue};
-pub use cross::Cross;
-pub use full::{Full, Unprojected};
+pub use cache::KeyValue;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 pub use positioned::Positioned;
-pub use stored::{Source, Stored};
+pub use stored::Stored;
 
 pub(crate) mod cache;
-mod cross;
 pub mod dot_product;
-mod full;
-pub mod items;
 pub mod key_value;
 mod positioned;
 mod stored;
@@ -128,15 +124,17 @@ where
     }
 }
 
-/// Projects Q/K/V, stores them in the cache, attends over the history and projects the result.
+/// Projects Q/K/V, stores them in the cache, attends over the history and projects the result by
+/// what a checkpoint stores as `OUTPUT`; an [`Identity`] cache leaves this call's Q/K/V alone.
 #[derive(DeviceSend, Transfer)]
-pub struct Attention<Qkv, Cache, Attend, Project> {
+pub struct Attention<Qkv, Cache, Attend, Project, const OUTPUT: &'static str = "o_proj"> {
     #[transfer(flatten)]
     pub qkv: Qkv,
     #[transfer(flatten)]
     pub cache: Cache,
     #[transfer(flatten)]
     pub attend: Attend,
+    #[transfer(name = OUTPUT)]
     pub o_proj: Project,
 }
 
@@ -158,6 +156,43 @@ where
             .cache
             .forward(&mut *device, ((projected, context), cache));
         let hidden = history.forward(&mut *device, (&query, &self.attend));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Without a cache, attention reads this call's keys and values alone; `context` holds what
+/// positions the projections and what the attend reads beside them.
+impl<'e, X, P: Copy, R: Copy, Q, K, V, Y, Z, Qkv, Attend, Project, const OUTPUT: &'static str>
+    Module<(&X, &'e Context<P, (), R>)> for Attention<Qkv, Identity, Attend, Project, OUTPUT>
+where
+    Qkv: for<'x> Module<(&'x X, P), Output = (Q, K, V)>,
+    Attend: for<'b> Module<(&'b Q, &'b K, &'b V, R), Output = Y>,
+    Project: for<'x> Module<&'x Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(&self, device: &mut Device, (input, context): (&X, &'e Context<P, (), R>)) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, (input, context.positions));
+        let hidden = self
+            .attend
+            .forward(&mut *device, (&query, &keys, &values, context.read));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Without a cache or a context, the attend reads Q/K/V alone.
+impl<X, Q, K, V, Y, Z, Qkv, Attend, Project, const OUTPUT: &'static str> Module<&X>
+    for Attention<Qkv, Identity, Attend, Project, OUTPUT>
+where
+    Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
+    Attend: for<'b> Module<(&'b Q, &'b K, &'b V), Output = Y>,
+    Project: for<'x> Module<&'x Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(&self, device: &mut Device, input: &X) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, input);
+        let hidden = self.attend.forward(&mut *device, (&query, &keys, &values));
         self.o_proj.forward(device, &hidden)
     }
 }
@@ -253,7 +288,7 @@ mod tests {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let (q, k, v, out) = (Cell::new(0), Cell::new(100), Cell::new(1000), Cell::new(5));
-        let attention = Attention {
+        let attention: Attention<_, _, _, _> = Attention {
             qkv: Projection {
                 q_proj: Accumulate(1, &q),
                 k_proj: Accumulate(2, &k),
@@ -280,7 +315,7 @@ mod tests {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let (q, k, v, out) = (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
-        let attention = Attention {
+        let attention: Attention<_, _, _, _> = Attention {
             qkv: Positioned {
                 projection: Projection {
                     q_proj: Accumulate(1, &q),

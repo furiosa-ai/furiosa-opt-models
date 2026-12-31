@@ -5,8 +5,7 @@ use crate::functional::attention::table::{KeyValue, Read, Selection};
 use crate::functional::embedding::gather::RowStorage;
 use crate::models::decoder;
 use crate::modules::activation::{Silu, Tanh};
-use crate::modules::attention::dot_product::Attention;
-use crate::modules::diffusion::GatedAdd;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Convert, Multiply, RowScale};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::Scatter;
@@ -127,15 +126,19 @@ type Embedding = Lookup<HbmTensor<bf16, m![1], m![Embeddings, Hidden]>>;
 
 pub type Layer = transformer::PreNorm<SelfAttention, Mlp, Norm, Add>;
 
-type SelfAttention =
-    attention::Cached<Projection, SplitHalf<Head>, Scatter, (), Attend, Linear<Hidden, Hidden>>;
+type SelfAttention = attention::Attention<
+    attention::Positioned<Projection, SplitHalf<Head>>,
+    attention::KeyValue<Scatter, ()>,
+    Attend,
+    Linear<Hidden, Hidden>,
+>;
 
 type Projection =
     attention::Projection<Linear<Hidden, Hidden>, Linear<Hidden, KvWidth>, Linear<Hidden, KvWidth>>;
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
 
-pub type Attend = Attention<PhantomData<Heads>, Scalar<f32>>;
+pub type Attend = DotProduct<PhantomData<Heads>, Scalar<f32>>;
 
 pub type Mlp = Glu<
     Linear<Hidden, Intermediate>,
@@ -148,12 +151,16 @@ pub type Mlp = Glu<
 pub type Norm = Rms<HbmTensor<bf16, m![1], m![Hidden]>, Scalar<f32>>;
 
 pub type CrossLayer = GatedLayer<
-    transformer::PreNorm<CrossAttention, Mlp, Norm, Gated<Scalar<f32>, Tanh, RowScale, GatedAdd>>,
+    transformer::PreNorm<CrossAttention, Mlp, Norm, Gated<Scalar<f32>, Tanh, RowScale, Add>>,
 >;
 
 /// Normalized text queries attending to cached projected image keys and values.
-pub type CrossAttention =
-    attention::Cross<Query, CrossKeyValue, Scatter, (), Attend, Linear<Hidden, Hidden>>;
+pub type CrossAttention = attention::Attention<
+    Query,
+    attention::Stored<CrossKeyValue, Scatter, ()>,
+    Attend,
+    Linear<Hidden, Hidden>,
+>;
 
 /// Projects image features into normalized cross-attention keys and values.
 #[derive(DeviceSend)]

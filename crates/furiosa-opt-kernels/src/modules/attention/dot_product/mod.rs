@@ -11,16 +11,17 @@ use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
+mod items;
 mod paged;
 mod single;
 mod single_pass;
-pub(crate) mod windowed;
+mod windowed;
 
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
 /// heads grouped over key/value heads, a decode's history attended as `STRATEGY` says.
 /// Bidirectional flash calls select their mass channels and maximum update with `FLASH`.
 #[derive(DeviceSend, Transfer)]
-pub struct Attention<
+pub struct DotProduct<
     Heads = usize,
     Scale = f64,
     const STRATEGY: Strategy = { Strategy::Items },
@@ -34,7 +35,7 @@ pub struct Attention<
 
 /// The attention a kernel compiles whole: its heads a type and its scale a compile-time FP32.
 impl<Heads, const BITS: usize, const STRATEGY: Strategy, const FLASH: Flash> Default
-    for Attention<PhantomData<Heads>, F32<BITS>, STRATEGY, FLASH>
+    for DotProduct<PhantomData<Heads>, F32<BITS>, STRATEGY, FLASH>
 {
     fn default() -> Self {
         Self {
@@ -58,7 +59,7 @@ impl<
         &Rows<D, Keys, KvWidth>,
         &Rows<D, Keys, KvWidth>,
         Bias,
-    )> for Attention<PhantomData<Heads>, Scale>
+    )> for DotProduct<PhantomData<Heads>, Scale>
 {
     type Output = Rows<D, Queries, Width>;
 
@@ -93,7 +94,7 @@ impl<
         &Rows<D, Queries, Width>,
         &Rows<D, Keys, KvWidth>,
         &Rows<D, Keys, KvWidth>,
-    )> for Attention<PhantomData<Heads>, Scale>
+    )> for DotProduct<PhantomData<Heads>, Scale>
 {
     type Output = Rows<D, Queries, Width>;
 
@@ -128,7 +129,7 @@ impl<
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
-    )> for Attention<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, FLASH>
+    )> for DotProduct<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, FLASH>
 where
     Self: for<'a> Module<
             (
@@ -207,7 +208,7 @@ impl<
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &'c mut (&'v flash::Visible<K, Chips>, &'n flash::KeyCount<K, Chips>),
-    )> for Attention<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, FLASH>
+    )> for DotProduct<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, FLASH>
 where
     Self: for<'a> Module<
             (
@@ -236,7 +237,7 @@ where
 }
 
 impl<D: Scalar, W: AxisName, R: AxisName, H: AxisName>
-    Module<&(Rows<D, R, W>, Rows<D, R, W>, Rows<D, R, W>)> for Attention<PhantomData<H>, Scale>
+    Module<&(Rows<D, R, W>, Rows<D, R, W>, Rows<D, R, W>)> for DotProduct<PhantomData<H>, Scale>
 {
     type Output = Rows<D, R, W>;
 
@@ -255,7 +256,7 @@ impl<'k, 'v, D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
         &&'k RowStorage<K, D>,
         &&'v RowStorage<K, D>,
         &Read<'_>,
-    )> for Attention<PhantomData<H>, Scale>
+    )> for DotProduct<PhantomData<H>, Scale>
 {
     type Output = Rows<D, Q, W>;
 
@@ -287,7 +288,7 @@ impl<'k, 'v, D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
 
 impl<D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
     Module<(&Rows<D, Q, W>, &KeyValue<RowStorage<K, D>>, &Read<'_>)>
-    for Attention<PhantomData<H>, Scale>
+    for DotProduct<PhantomData<H>, Scale>
 {
     type Output = Rows<D, Q, W>;
 

@@ -96,7 +96,7 @@ mod tests {
     use crate::functional::attention::flash::{KeyCount, Span as KeySpan, Visible};
     use crate::functional::attention::{Flash, Rows, Strategy};
     use crate::functional::normalization::tests::random;
-    use crate::modules::attention::dot_product::Attention;
+    use crate::modules::attention::dot_product::DotProduct;
     use crate::modules::linear::Linear;
     use crate::modules::linear::joint::Projection;
     use crate::modules::normalization::head::HeadNorm;
@@ -318,7 +318,7 @@ mod tests {
         live: &KeyCount<Three>,
     ) -> Rows<bf16, Envelope, PairWidth> {
         Module::forward(
-            &Attention::<
+            &DotProduct::<
                 PhantomData<Two>,
                 F32<INVERSE_ROOT>,
                 { Strategy::Items },
@@ -439,7 +439,7 @@ mod envelope_tests {
     use crate::functional::attention::{Flash, Strategy};
     use crate::functional::collective::Shard;
     use crate::functional::shape::packed;
-    use crate::modules::attention::dot_product::Attention;
+    use crate::modules::attention::dot_product::DotProduct;
     use crate::tensor::scalar::F32;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -618,7 +618,7 @@ mod envelope_tests {
         let bound = KeyCount::<Spans, Chips>::upload(&mut device, KEY_BOUND)
             .await
             .unwrap();
-        let single_pass = Attention::<
+        let single_pass = DotProduct::<
             PhantomData<Heads>,
             F32<SCALE>,
             { Strategy::Items },

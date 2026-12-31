@@ -79,10 +79,12 @@ type Vector<W> = HbmTensor<f32, m![1], m![W]>;
 
 pub type Layer<W, I, H, A> = transformer::PreNorm<Attention<W, H>, Mlp<W, I, A>, Norm<W>, Add>;
 
-type Attention<W, H> = attention::Full<
+type Attention<W, H> = attention::Attention<
     attention::Projection<Linear<W, W>>,
-    dot_product::Attention<PhantomData<H>, Scalar<f32>>,
+    Identity,
+    dot_product::DotProduct<PhantomData<H>, Scalar<f32>>,
     Linear<W, W>,
+    "out_proj",
 >;
 
 pub type Linear<I, O, const B: usize = 1> = Coefficients<f32, I, O, B>;

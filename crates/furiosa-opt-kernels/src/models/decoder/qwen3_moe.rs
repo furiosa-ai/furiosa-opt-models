@@ -9,7 +9,7 @@ use crate::functional::attention::{Strategy, geometry};
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{NormalizedRouter, RowHead};
 use crate::modules::activation::Silu;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::{Reduce, TopK};
@@ -36,11 +36,16 @@ pub type Qwen3MoeForCausalLM<
 > = language::Decoder<
     Embedding<V, H>,
     [PreNorm<
-        attention::Cached<
-            attention::NormalizedQkv<Qkv<H, Q, K>, RmsNorm<Head, EPSILON>, RmsNorm<Head, EPSILON>>,
-            Rotary<Head>,
-            Scatter,
-            (),
+        attention::Attention<
+            attention::Positioned<
+                attention::NormalizedQkv<
+                    Qkv<H, Q, K>,
+                    RmsNorm<Head, EPSILON>,
+                    RmsNorm<Head, EPSILON>,
+                >,
+                Rotary<Head>,
+            >,
+            attention::KeyValue<Scatter, ()>,
             Attend<Q, K>,
             Linear<QueryWidth<Q>, H>,
         >,
@@ -73,7 +78,7 @@ type Projection<H, Width, Count> = ProjectedHeads<Linear<H, Width>, m![Count, He
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
-type Attend<Q, K> = Attention<
+type Attend<Q, K> = DotProduct<
     PhantomData<(K, Groups<Q, K>, Head)>,
     F32<{ geometry::scale(Head::SIZE) }>,
     { Strategy::Windows },

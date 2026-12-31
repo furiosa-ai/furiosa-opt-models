@@ -1,9 +1,11 @@
 //! Elementwise layers: sums, products, scales, casts and ranges.
 
 use crate::Module;
+use crate::functional::convolution::image::Vector;
 use crate::functional::elementwise::cast::CastTo;
 use crate::functional::elementwise::{Rows, add, addcmul, cast, mul};
 use crate::functional::normalization::Spread;
+use crate::tensor::layout::Single;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::{F32, Repeated};
@@ -101,6 +103,74 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
         ),
     ) -> Self::Output {
         lhs.with(self.forward(device, (lhs.value(), rhs.value())))
+    }
+}
+
+/// Add the second term multiplied by a broadcast gate per channel.
+impl<W: AxisName, R: AxisName>
+    Module<(
+        &HbmTensor<f32, m![1], m![R, W]>,
+        &HbmTensor<f32, m![1], m![R, W]>,
+        &Vector<W>,
+    )> for Add
+{
+    type Output = HbmTensor<f32, m![1], m![R, W]>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (
+            &HbmTensor<f32, m![1], m![R, W]>,
+            &HbmTensor<f32, m![1], m![R, W]>,
+            &Vector<W>,
+        ),
+    ) -> Self::Output {
+        todo!("NPU residual addition with a broadcast per-channel gate")
+    }
+}
+
+impl<D: Scalar, W: AxisName, R: AxisName>
+    Module<(
+        &HbmTensor<D, m![1], m![R, W]>,
+        &HbmTensor<D, m![1], m![R, W]>,
+        &HbmTensor<f32, m![1], m![1]>,
+    )> for Add
+{
+    type Output = HbmTensor<D, m![1], m![R, W]>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (
+            &HbmTensor<D, m![1], m![R, W]>,
+            &HbmTensor<D, m![1], m![R, W]>,
+            &HbmTensor<f32, m![1], m![1]>,
+        ),
+    ) -> Self::Output {
+        todo!("NPU residual addition with a broadcast scalar gate")
+    }
+}
+
+/// `x + gate * branch` per row of an FP32 residual and a BF16 branch, FP32 inside and out.
+impl<W: AxisName, R: AxisName, Chips: M>
+    Module<(
+        &HbmTensor<f32, Chips, m![R, W]>,
+        &HbmTensor<bf16, Chips, m![R, W]>,
+        &HbmTensor<f32, Chips, m![Single, W]>,
+    )> for Add
+{
+    type Output = HbmTensor<f32, Chips, m![R, W]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, branch, gate): (
+            &HbmTensor<f32, Chips, m![R, W]>,
+            &HbmTensor<bf16, Chips, m![R, W]>,
+            &HbmTensor<f32, Chips, m![Single, W]>,
+        ),
+    ) -> Self::Output {
+        addcmul(device, (input, branch, gate))
     }
 }
 

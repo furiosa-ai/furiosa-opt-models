@@ -17,7 +17,7 @@ pub use crate::functional::attention::full::paged::{
 pub use crate::functional::attention::table::{BlockIndex, FIELDS, PADDING_BIAS};
 #[doc(inline)]
 pub use crate::functional::linear::affine::{COLUMNS, Columns};
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Multiply;
 #[doc(inline)]
 use crate::modules::feedforward::glu::Glu;
@@ -319,7 +319,7 @@ pub type NormalizedHeads<Projection, Count, Head, Norm> =
 /// Grouped-query attention of `Heads` key/value heads of `Head`, `Groups` query heads each, its
 /// scores multiplied by `SCALE` (FP32 bits), over the windows of history a call pages.
 pub type Attend<Heads, Groups, Head, const SCALE: usize> =
-    Attention<PhantomData<(Heads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>;
+    DotProduct<PhantomData<(Heads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>;
 
 /// The `Activation` of the gate projection times the up projection, both of leaf `GateUp`,
 /// projected back by `Down`.

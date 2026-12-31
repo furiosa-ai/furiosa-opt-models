@@ -7,10 +7,10 @@
 
 use crate::Module;
 use crate::models::encoder::NormalizedEncoder;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
-use crate::modules::identity::First;
+use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::Store;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
@@ -127,10 +127,12 @@ where
 pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<f32, m![1], m![Vocabulary, Width]>>;
 
 type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
-    attention::Full<
+    attention::Attention<
         attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, First>,
-        Attention<PhantomData<Heads>, Scalar<f32>>,
+        Identity,
+        DotProduct<PhantomData<Heads>, Scalar<f32>>,
         Linear<KvWidth, Width>,
+        "out_proj",
     >,
     F,
     Norm<Width>,

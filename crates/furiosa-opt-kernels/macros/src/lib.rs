@@ -7,8 +7,8 @@ use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{ToTokens, format_ident, quote};
 use syn::punctuated::Punctuated;
 use syn::{
-    Attribute, Data, DeriveInput, Error, Field, GenericParam, Generics, Index, Member, Result,
-    Token, Type, TypeParam, TypeParamBound, WherePredicate, parse_macro_input, parse_quote,
+    Attribute, Data, DeriveInput, Error, Expr, Field, GenericParam, Generics, Index, Member,
+    Result, Token, Type, TypeParam, TypeParamBound, WherePredicate, parse_macro_input, parse_quote,
 };
 
 /// Derives `Transfer` for a weight tree, and `AutoLoad`, whose `build` makes the tree from its
@@ -18,6 +18,7 @@ use syn::{
 ///   `Memory` is the memory of the tree's leaves: `Dram`, or `(Depth<N>, Dram)` for a stack.
 /// - `build` asks for a child under its field's name. `#[transfer(flatten)]` on a field, or on the
 ///   struct for all of them, asks for it under its parent's; so are the fields of a tuple struct.
+///   `#[transfer(name = NAME)]` asks for it under the string constant `NAME`.
 /// - A struct marked `#[transfer(manual)]` has `build` as its own function and no `AutoLoad`, so a
 ///   loader can read it in another way.
 /// - A `PhantomData` holds nothing, nor does a field marked `#[transfer(skip)]`, which is rebuilt
@@ -36,6 +37,7 @@ pub fn transfer(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 struct Options {
     flatten: bool,
     manual: bool,
+    name: Option<Expr>,
     skip: bool,
 }
 
@@ -48,10 +50,12 @@ impl Options {
                     options.flatten = true;
                 } else if meta.path.is_ident("manual") {
                     options.manual = true;
+                } else if meta.path.is_ident("name") {
+                    options.name = Some(meta.value()?.parse()?);
                 } else if meta.path.is_ident("skip") {
                     options.skip = true;
                 } else {
-                    return Err(meta.error("expected `flatten`, `manual` or `skip`"));
+                    return Err(meta.error("expected `flatten`, `manual`, `name` or `skip`"));
                 }
                 Ok(())
             })?;
@@ -65,7 +69,7 @@ struct Child<'a> {
     member: Member,
     ty: &'a Type,
     /// The segment it is visited under, empty for its parent's.
-    name: String,
+    name: TokenStream,
 }
 
 struct Tree<'a> {
@@ -107,9 +111,10 @@ impl<'a> Tree<'a> {
             children.push(Child {
                 member,
                 ty: &field.ty,
-                name: match all.flatten || options.flatten {
-                    true => String::new(),
-                    false => name,
+                name: match (all.flatten || options.flatten, options.name) {
+                    (true, _) => quote!(""),
+                    (false, Some(name)) => name.to_token_stream(),
+                    (false, None) => name.to_token_stream(),
                 },
             });
         }
@@ -398,12 +403,13 @@ fn replace(
 mod tests {
     use super::{Tree, parse_quote};
 
-    /// A field is visited under its name, a flattened one under its parent's, and a marker not at
+    /// A field is visited under its name or the one it is given, a flattened one under its parent's, and a marker not at
     /// all; only an unbounded parameter that a field holds is a child.
     #[test]
     fn visits_the_fields_that_hold_weights() {
         let input = parse_quote! {
-            struct Layer<Norm, Add, Shape, Width: AxisName, X: Memory> {
+            struct Layer<Norm, Add, Shape, Width: AxisName, X: Memory, const NAME: &'static str> {
+                #[transfer(name = NAME)]
                 norm: Norm,
                 #[transfer(flatten)]
                 add: Add,
@@ -415,9 +421,9 @@ mod tests {
         let names: Vec<_> = tree
             .children
             .iter()
-            .map(|child| child.name.as_str())
+            .map(|child| child.name.to_string())
             .collect();
-        assert_eq!(names, ["norm", "", "weight"]);
+        assert_eq!(names, ["NAME", "\"\"", "\"weight\""]);
         assert_eq!(tree.owned, ["Norm", "Add"]);
         assert!(tree.memory.is_some_and(|memory| memory == "X"));
     }

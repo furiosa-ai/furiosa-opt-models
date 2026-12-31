@@ -22,8 +22,8 @@ use crate::functional::normalization::rms_norm;
 use crate::models::decoder::launch::{self, HiddenHbm, Launch, Norm, SCALE};
 use crate::models::decoder::{self, Capacity, Head, KvHeads, Reach, channel_scaled, dense};
 use crate::modules::activation::Silu;
-use crate::modules::attention::dot_product::Attention;
-use crate::modules::attention::{Cached, Projection};
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::attention::{self, Projection};
 use crate::modules::elementwise::{Add, Convert, Multiply};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::{Gather, Scatter};
@@ -100,12 +100,10 @@ pub type ChannelScaled =
 /// A slice multiplies few inputs for many outputs, so that a row lands in few slices and fills
 /// little of their registers.
 pub type BlockScaled<X = Dram> = PreNorm<
-    Cached<
-        Projection<Query<X>, Key<X>, Key<X>>,
-        Rotary<Head, Head, bf16>,
-        Scatter,
-        Gather,
-        Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
+    attention::Attention<
+        attention::Positioned<Projection<Query<X>, Key<X>, Key<X>>, Rotary<Head, Head, bf16>>,
+        attention::KeyValue<Scatter, Gather>,
+        DotProduct<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
         Output<X>,
     >,
     Glu<Gate<X>, Silu, Gate<X>, Multiply, Down<X>>,
@@ -427,7 +425,7 @@ type WideTiles = m![{ Symbol<Capacity> } / ({ Symbol<Wide> })];
 
 type ResidualHbm = HbmTensor<f32, Chip, m![{ Symbol<Capacity> }, Hidden]>;
 
-type PagedAttn = Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>;
+type PagedAttn = DotProduct<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>;
 
 /// Both clusters hold a copy.
 type EachCluster = m![2];

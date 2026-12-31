@@ -1,29 +1,9 @@
-//! Cache stages over a source's keys and values: projected on every call, or stored once and
-//! read back.
+//! The cache stage over a source's keys and values, stored once and read back, and the
+//! cross-attention built on it: queries projected from the input attend over the source.
 
-use super::History;
+use super::{Attention, History};
 use crate::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
-
-/// Projects keys and values from the source on every call, without a cache.
-#[derive(DeviceSend)]
-pub struct Source<Projection>(pub Projection);
-
-impl<'x, Q, E, C, K, V, Projection> Module<((Q, (&'x E, C)), ())> for Source<Projection>
-where
-    Projection: Module<&'x E, Output = (K, V)>,
-{
-    type Output = (Q, History<K, V, C>);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((query, (source, context)), ()): ((Q, (&'x E, C)), ()),
-    ) -> Self::Output {
-        let (keys, values) = self.0.forward(device, source);
-        (query, History(keys, values, context))
-    }
-}
 
 /// Projects and stores the source's keys and values once; later calls read them back.
 #[derive(DeviceSend)]
@@ -102,6 +82,20 @@ impl<'s, 'c, 'x, Q, D, K, V, R, Projection, Write, Read>
     ) -> Self::Output {
         let (keys, values): &'c (K, V) = memory;
         (query, History(keys, values, &*read))
+    }
+}
+
+/// A stored attention reads this call's access of its layer's memory from the env: a write of the
+/// source rows or a read, beside what its attend reads, or a borrowed reader its parent reads.
+impl<'x, X, E, S, Qkv, Projection, Write, Read, Attend, Project, Out> Module<(&'x X, E, S)>
+    for Attention<Qkv, Stored<Projection, Write, Read>, Attend, Project>
+where
+    Self: Module<((&'x X, E), S), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, (input, env, state): (&'x X, E, S)) -> Out {
+        self.forward(device, ((input, env), state))
     }
 }
 

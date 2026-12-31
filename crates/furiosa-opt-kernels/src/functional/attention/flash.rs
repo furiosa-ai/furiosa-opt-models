@@ -1139,7 +1139,7 @@ mod tests {
     use crate::Module;
     use crate::functional::attention::{Flash, Strategy};
     use crate::functional::normalization::tests::random;
-    use crate::modules::attention::dot_product::Attention;
+    use crate::modules::attention::dot_product::DotProduct;
     use crate::primitives::{Transport, contramap};
     use crate::tensor::layout::Single;
     use crate::tensor::live::Live;
@@ -1176,7 +1176,7 @@ mod tests {
         keys: &KeyCount<Spans>,
         output: &mut Queries<Rows, Pairs>,
     ) {
-        let result = Attention::<
+        let result = DotProduct::<
             PhantomData<Heads<Pairs>>,
             F32<INVERSE_ROOT>,
             { Strategy::Items },
@@ -1200,7 +1200,7 @@ mod tests {
     ) -> Queries<R, Seven> {
         let rows = Live::<(), R>::all()
             .subrange(start.extent::<m![R]>(), Live::<(), R>::read(queries).rows());
-        let op = Attention::<
+        let op = DotProduct::<
             PhantomData<Heads<Seven>>,
             F32<INVERSE_ROOT>,
             { Strategy::Items },
@@ -1341,7 +1341,7 @@ mod tests {
     ) -> Queries<R, Seven> {
         let rows = Live::<(), R>::all()
             .subrange(start.extent::<m![R]>(), Live::<(), R>::read(queries).rows());
-        Attention::<
+        DotProduct::<
             PhantomData<Heads<Seven>>,
             F32<INVERSE_ROOT>,
             { Strategy::Items },

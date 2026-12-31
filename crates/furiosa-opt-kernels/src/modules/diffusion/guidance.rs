@@ -1,17 +1,12 @@
 //! Classifier-free guidance over complete predictions or the channels preceding learned
 //! variance.
 
+use super::Values;
 use crate::Module;
 use crate::functional::elementwise::{lerp, lerp::Weight};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
-
-/// FP32 values of a sample or a prediction.
-type Values<S> = HbmTensor<f32, m![1], S>;
-
-/// The guidance scale, padded to eight cells.
-pub type Factor = Weight;
 
 #[derive(DeviceSend)]
 pub struct Combine<Prediction, Sample>(PhantomData<(Prediction, Sample)>);
@@ -30,7 +25,7 @@ impl<Prediction, Sample> Default for Combine<Prediction, Sample> {
     }
 }
 
-impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
+impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Weight>>
     Module<(&[Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
 {
     type Output = Values<Sample>;
@@ -56,7 +51,7 @@ impl<Sample: M, G> Module<([Values<Sample>; 1], G)> for Combine<Sample, Sample> 
     }
 }
 
-impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
+impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Weight>>
     Module<([Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
 {
     type Output = Values<Sample>;
@@ -73,7 +68,8 @@ impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
 #[derive(DeviceSend)]
 pub struct Context<P: M> {
     pub predictions: [Values<P>; 2],
-    pub scale: Factor,
+    /// The guidance scale.
+    pub scale: Weight,
 }
 
 /// The predictions and the scale a launch's context holds.

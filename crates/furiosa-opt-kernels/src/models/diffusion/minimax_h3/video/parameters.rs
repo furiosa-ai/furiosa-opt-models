@@ -2,7 +2,7 @@
 
 use super::{EPSILON, Hidden};
 use crate::Module;
-use crate::modules::diffusion::GatedAdd;
+use crate::modules::elementwise::Add;
 use crate::modules::linear::{Affine, Unrounded};
 use crate::modules::normalization::LayerNorm;
 use crate::tensor::layout::Single;
@@ -106,7 +106,7 @@ where
         device: &mut Device,
         (input, branch): (&super::Residual<C>, &super::Normalized<C>),
     ) -> Self::Output {
-        GatedAdd.forward(device, (input, branch, self.weight.borrow()))
+        Add.forward(device, (input, branch, self.weight.borrow()))
     }
 }
 

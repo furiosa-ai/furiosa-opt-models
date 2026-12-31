@@ -2,7 +2,7 @@
 //! feed-forward.
 
 use crate::Module;
-use crate::modules::diffusion::Modulated;
+use crate::modules::attention::Context;
 use crate::modules::identity::First;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
@@ -83,10 +83,12 @@ where
             .extra
             .forward(&mut *device, (updated, (&left, condition, extra)));
         let right = text.gate.forward(&mut *device, (&right, &context, &rg1));
-        let left = Modulated(&image.norms[1], &image.feedforward, &image.gate)
-            .forward(&mut *device, (&left, (&ln2, &lg2)));
-        let right = Modulated(&text.norms[1], &text.feedforward, &text.gate)
-            .forward(device, (&right, (&rn2, &rg2)));
+        let normalized = image.norms[1].forward(&mut *device, (&left, &ln2));
+        let fed = image.feedforward.forward(&mut *device, &normalized);
+        let left = image.gate.forward(&mut *device, (&left, &fed, &lg2));
+        let normalized = text.norms[1].forward(&mut *device, (&right, &rn2));
+        let fed = text.feedforward.forward(&mut *device, &normalized);
+        let right = text.gate.forward(device, (&right, &fed, &rg2));
         (left, right)
     }
 }
@@ -168,77 +170,58 @@ where
             ((updated, (&left, condition, extra)), env, extra_state),
         );
         let right = text.gate.forward(&mut *device, (&right, &context, &rg1));
-        let left = Modulated(&image.norms[1], &image.feedforward, &image.gate)
-            .forward(&mut *device, (&left, (&ln2, &lg2)));
-        let right = Modulated(&text.norms[1], &text.feedforward, &text.gate)
-            .forward(device, (&right, (&rn2, &rg2)));
+        let normalized = image.norms[1].forward(&mut *device, (&left, &ln2));
+        let fed = image.feedforward.forward(&mut *device, &normalized);
+        let left = image.gate.forward(&mut *device, (&left, &fed, &lg2));
+        let normalized = text.norms[1].forward(&mut *device, (&right, &rn2));
+        let fed = text.feedforward.forward(&mut *device, &normalized);
+        let right = text.gate.forward(device, (&right, &fed, &rg2));
         (left, right)
     }
 }
 
 /// A modulated gated residual whose branch joins attention and feed-forward outputs, projected.
 #[derive(DeviceSend)]
-pub struct Single<Modulation, Norm, Attention, FeedForward, Join, Projection, Gate> {
+pub struct Single<Modulation, Norm, Qkv, Attend, FeedForward, Join, Projection, Gate> {
     pub modulation: Modulation,
     pub norm: Norm,
-    pub attention: Attention,
+    pub qkv: Qkv,
+    pub attend: Attend,
     pub feedforward: FeedForward,
     pub join: Join,
     pub projection: Projection,
     pub gate: Gate,
 }
 
-impl<'e, X, E, M, G, A, F, J, Modulation, Norm, Attention, FeedForward, Join, Projection, Gate, Env>
-    Module<(X, (&'e E, Env))>
-    for Single<Modulation, Norm, Attention, FeedForward, Join, Projection, Gate>
-where
-    Modulation: Module<&'e E, Output = (M, G)>,
-    Norm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
-    Attention: for<'a> Module<(&'a X, Env), Output = A>,
-    FeedForward: for<'x> Module<&'x X, Output = F>,
-    Join: for<'a, 'b> Module<(&'a A, &'b F), Output = J>,
-    Projection: for<'x> Module<&'x J, Output = X>,
-    Gate: for<'a, 'b, 'c> Module<(&'a X, &'b X, &'c G), Output = X>,
-{
-    type Output = X;
-
-    fn forward(&self, device: &mut Device, (hidden, (condition, env)): (X, (&'e E, Env))) -> X {
-        let (modulation, gate) = self.modulation.forward(&mut *device, condition);
-        let normalized = self.norm.forward(&mut *device, (&hidden, &modulation));
-        let attended = self.attention.forward(&mut *device, (&normalized, env));
-        let fed = self.feedforward.forward(&mut *device, &normalized);
-        let joined = self.join.forward(&mut *device, (&attended, &fed));
-        let projected = self.projection.forward(&mut *device, &joined);
-        self.gate.forward(device, (&hidden, &projected, &gate))
-    }
-}
-
-/// The env holds the condition, then the attention's context; the state holds the attention's slot.
 impl<
-    's,
     'e,
     X,
     E,
     M,
     G,
+    P: Copy,
+    R: Copy,
+    Q,
+    K,
+    V,
     A,
     F,
     J,
-    AttentionState,
     Modulation,
     Norm,
-    Attention,
+    Qkv,
+    Attend,
     FeedForward,
     Join,
     Projection,
     Gate,
-    Env,
-> Module<(X, (&'e E, Env), &'s mut AttentionState)>
-    for Single<Modulation, Norm, Attention, FeedForward, Join, Projection, Gate>
+> Module<(X, (&'e E, &'e Context<P, (), R>))>
+    for Single<Modulation, Norm, Qkv, Attend, FeedForward, Join, Projection, Gate>
 where
     Modulation: Module<&'e E, Output = (M, G)>,
     Norm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
-    Attention: for<'a> Module<(&'a X, Env, &'s mut AttentionState), Output = A>,
+    Qkv: for<'x> Module<(&'x X, P), Output = (Q, K, V)>,
+    Attend: for<'b> Module<(&'b Q, &'b K, &'b V, R), Output = A>,
     FeedForward: for<'x> Module<&'x X, Output = F>,
     Join: for<'a, 'b> Module<(&'a A, &'b F), Output = J>,
     Projection: for<'x> Module<&'x J, Output = X>,
@@ -249,13 +232,13 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (hidden, (condition, env), attention): (X, (&'e E, Env), &'s mut AttentionState),
+        (hidden, (condition, context)): (X, (&'e E, &'e Context<P, (), R>)),
     ) -> X {
         let (modulation, gate) = self.modulation.forward(&mut *device, condition);
         let normalized = self.norm.forward(&mut *device, (&hidden, &modulation));
-        let attended = self
-            .attention
-            .forward(&mut *device, (&normalized, env, attention));
+        let (query, keys, values) =
+            (self.qkv).forward(&mut *device, (&normalized, context.positions));
+        let attended = (self.attend).forward(&mut *device, (&query, &keys, &values, context.read));
         let fed = self.feedforward.forward(&mut *device, &normalized);
         let joined = self.join.forward(&mut *device, (&attended, &fed));
         let projected = self.projection.forward(&mut *device, &joined);

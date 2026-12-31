@@ -8,8 +8,9 @@ use crate::functional::convolution::image;
 use crate::functional::rotary;
 use crate::functional::shape::Sum;
 use crate::modules::activation::{NewGelu, Silu};
-use crate::modules::attention::dot_product::Attention;
-use crate::modules::diffusion::{AdaptiveNorm, GatedAdd};
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::diffusion::AdaptiveNorm;
+use crate::modules::elementwise::Add;
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::head::HeadNorm;
 use crate::modules::rotary::Adjacent;
@@ -131,13 +132,13 @@ type Dual<I, T> = stream::Dual<
         Modulation<Width<18432>, Split<Width<9216>, Width<9216>>>,
         AdaptiveNorm,
         FeedForward,
-        GatedAdd,
+        Add,
     >,
     stream::Stream<
         Modulation<Width<18432>, Split<Width<9216>, Width<9216>>>,
         AdaptiveNorm,
         FeedForward,
-        GatedAdd,
+        Add,
     >,
     joint::Joint<
         Projection,
@@ -198,7 +199,7 @@ impl<A: AxisName, B: AxisName> Module<(&Qkv<A>, &Qkv<B>)> for JoinQkv {
     }
 }
 
-type Attend = Attention<PhantomData<Heads>, Scalar<f32>>;
+type Attend = DotProduct<PhantomData<Heads>, Scalar<f32>>;
 
 /// Projects QKV from hidden rows and applies joint rotary positions to the projected triple.
 #[derive(Clone, DeviceSend)]
@@ -243,11 +244,12 @@ where
 type Single = stream::Single<
     Modulation<Width<9216>, Split<Width<6144>, Width<3072>>>,
     AdaptiveNorm,
-    attention::Unprojected<PositionedQkv<Projection, Adjacent<Head>>, Attend>,
+    PositionedQkv<Projection, Adjacent<Head>>,
+    Attend,
     ActivatedUp<Linear<Width<3072>, Width<12288>>, NewGelu>,
     Columns<Width<15360>>,
     Linear<Width<15360>, Width<3072>>,
-    GatedAdd,
+    Add,
 >;
 
 /// Joins text and image hidden rows, in that order, for joint-stream layers.

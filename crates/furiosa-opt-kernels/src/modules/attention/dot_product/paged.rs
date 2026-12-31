@@ -5,7 +5,7 @@ use crate::functional::attention;
 use crate::functional::attention::full::paged::{Cache, Context, Retained, Rows};
 use crate::functional::attention::gqa::Attended;
 use crate::functional::attention::scaled_dot_product_attention;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, Layer};
 use crate::tensor::live::Live;
@@ -30,7 +30,7 @@ impl<
         &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
         &mut H,
         &mut Rows<Reach, Heads, Groups, Head>,
-    )> for Attention<PhantomData<(Heads, Groups, Head)>, Scale>
+    )> for DotProduct<PhantomData<(Heads, Groups, Head)>, Scale>
 where
     H: FnMut(&mut Device),
 {
@@ -72,7 +72,7 @@ impl<
         &Rows<Reach, Heads, Groups, Head>,
         Retained<'a, Reach, Heads, Head>,
         &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-    )> for Attention<PhantomData<(Heads, Groups, Head)>, Scale>
+    )> for DotProduct<PhantomData<(Heads, Groups, Head)>, Scale>
 {
     type Output = Rows<Reach, Heads, Groups, Head>;
 
@@ -114,7 +114,7 @@ impl<
         &Live<attention::Heads<R, Heads, Groups, Head>, R>,
         Layer<&Blocks<Heads, Head>>,
         &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
-    )> for Attention<PhantomData<(Heads, Groups, Head)>, Scale>
+    )> for DotProduct<PhantomData<(Heads, Groups, Head)>, Scale>
 {
     type Output = Live<Attended<R, Heads, Groups, Head>, R>;
 
@@ -158,7 +158,7 @@ impl<
         ),
         &'c Context<'w, Sequences, Heads, Groups, Head, Waves, W, Cap>,
         usize,
-    )> for Attention<PhantomData<(Heads, Groups, Head)>, crate::tensor::scalar::F32<SCALE>>
+    )> for DotProduct<PhantomData<(Heads, Groups, Head)>, crate::tensor::scalar::F32<SCALE>>
 {
     type Output = Rows<Reach, Heads, Groups, Head>;
 

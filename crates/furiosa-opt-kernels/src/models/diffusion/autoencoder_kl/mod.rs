@@ -6,9 +6,10 @@
 use crate::functional::convolution::image::Image;
 use crate::functional::convolution::{Bias, Spatial};
 use crate::modules::activation::Silu;
-use crate::modules::attention::{Full, dot_product};
+use crate::modules::attention::{self, dot_product};
 use crate::modules::convolution::{Convolution, Upsample};
 use crate::modules::elementwise::Add;
+use crate::modules::identity::Identity;
 use crate::modules::linear::Coefficients;
 use crate::modules::{language, residual};
 use crate::primitives::{Transport, contramap};
@@ -112,7 +113,7 @@ pub type Stack<C, G, const N: usize> = stage::Stack<Residual<C, C, G>, Residual<
 pub type Attention<C, G> = VaeAttention<
     Norm<C, G>,
     modules::attention::Projection<Linear<C>>,
-    dot_product::Attention<PhantomData<Point>, Scalar<f32>>,
+    dot_product::DotProduct<PhantomData<Point>, Scalar<f32>>,
     Linear<C>,
     Add,
     Flatten,
@@ -332,7 +333,11 @@ where
 pub(crate) type VaeAttention<Norm, Qkv, Attend, Project, Add, Flatten = (), Restore = ()> =
     residual::Residual<
         Norm,
-        stage::Reshaped<Flatten, SpatialAttention<Full<Qkv, Attend, Project>>, Restore>,
+        stage::Reshaped<
+            Flatten,
+            SpatialAttention<attention::Attention<Qkv, Identity, Attend, Project, "out_proj">>,
+            Restore,
+        >,
         Add,
     >;
 

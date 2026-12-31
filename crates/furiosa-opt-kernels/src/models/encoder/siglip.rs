@@ -5,7 +5,7 @@ use super::clip::vision::{Body, Layer, Mlp, Norm, Patches, RowNorm};
 use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::modules::activation::NewGelu;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
 use crate::modules::indexing::Gather;
@@ -89,7 +89,7 @@ pub type VisionHead<D, I, A> = AttentionPool<
     Linear<D, D>,
     Linear<D, D>,
     Linear<D, D>,
-    Attention<PhantomData<A>, Scalar<f32>>,
+    DotProduct<PhantomData<A>, Scalar<f32>>,
     Linear<D, D>,
     Residual<Norm<D>, Mlp<D, I, NewGelu>, Add>,
 >;

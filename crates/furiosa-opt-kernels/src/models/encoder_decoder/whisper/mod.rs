@@ -9,10 +9,10 @@ use super::CrossDecoder;
 use crate::Module;
 use crate::functional::convolution::{Bias, Temporal};
 use crate::modules::activation::Gelu;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::convolution::Convolution;
 use crate::modules::elementwise::{Add, Scale};
-use crate::modules::identity::First;
+use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
@@ -83,7 +83,7 @@ where
 type Embedding<Count, Width> = Lookup<HbmTensor<f32, m![1], m![Count, Width]>>;
 
 type EncoderLayer<W, I, H, A> = transformer::PreNorm<
-    attention::Full<Projection<W>, Attend<H>, Linear<W, W>>,
+    attention::Attention<Projection<W>, Identity, Attend<H>, Linear<W, W>, "out_proj">,
     Mlp<W, I, A>,
     Norm<W>,
     Add,
@@ -115,7 +115,7 @@ where
 pub type Linear<In, Out, const BIAS: usize = 1> =
     Affine<HbmTensor<f32, m![1], m![Out, In]>, [HbmTensor<f32, m![1], m![Out]>; BIAS]>;
 
-type Attend<Heads> = Attention<PhantomData<Heads>, Scalar<f32>>;
+type Attend<Heads> = DotProduct<PhantomData<Heads>, Scalar<f32>>;
 
 pub type Mlp<W, I, A> = feedforward::Mlp<Linear<W, I>, A, Linear<I, W>>;
 
@@ -140,11 +140,19 @@ pub type DecoderBody<V, W, P, I, H, A, const N: usize> = decoder::Body<
 type DecoderLayer<W, I, H, A> =
     transformer::CrossLayer<SelfAttention<W, H>, CrossAttention<W, H>, Mlp<W, I, A>, Norm<W>, Add>;
 
-type SelfAttention<W, H> =
-    attention::Cached<Projection<W>, First, Scatter, Gather, Attend<H>, Linear<W, W>>;
+type SelfAttention<W, H> = attention::Attention<
+    attention::Positioned<Projection<W>, First>,
+    attention::KeyValue<Scatter, Gather>,
+    Attend<H>,
+    Linear<W, W>,
+>;
 
-type CrossAttention<W, H> =
-    attention::Cross<Query<W>, SourceKeyValue<W>, Scatter, Gather, Attend<H>, Linear<W, W>>;
+type CrossAttention<W, H> = attention::Attention<
+    Query<W>,
+    attention::Stored<SourceKeyValue<W>, Scatter, Gather>,
+    Attend<H>,
+    Linear<W, W>,
+>;
 
 /// Projects encoded spectrogram frames into cross-attention keys and values.
 #[derive(DeviceSend)]
@@ -206,7 +214,13 @@ pub type WhisperForConditionalGeneration<
         language::Backbone<
             EncoderSpectrogram,
             [transformer::PreNorm<
-                attention::Full<EncoderQkv, EncoderAttend, EncoderProject>,
+                attention::Attention<
+                    EncoderQkv,
+                    Identity,
+                    EncoderAttend,
+                    EncoderProject,
+                    "out_proj",
+                >,
                 EncoderMlp,
                 EncoderNorm,
                 EncoderAdd,
@@ -217,12 +231,15 @@ pub type WhisperForConditionalGeneration<
     CrossDecoder<
         Embedding,
         transformer::CrossLayer<
-            attention::Cached<Qkv, Position, Write, Read, Attend, Project>,
-            attention::Cross<
+            attention::Attention<
+                attention::Positioned<Qkv, Position>,
+                attention::KeyValue<Write, Read>,
+                Attend,
+                Project,
+            >,
+            attention::Attention<
                 CrossQuery,
-                CrossKeyValue,
-                CrossWrite,
-                CrossRead,
+                attention::Stored<CrossKeyValue, CrossWrite, CrossRead>,
                 CrossAttend,
                 CrossProject,
             >,

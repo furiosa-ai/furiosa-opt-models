@@ -23,15 +23,16 @@ pub type Model =
 
 /// Pre-normalized causal attention followed by a gated feed-forward residual.
 pub(super) type Layer = PreNorm<
-    attention::Cached<
-        attention::Projection<
-            Projection<QueryWidth, Queries>,
-            Projection<KvWidth, Heads>,
-            Projection<KvWidth, Heads>,
+    attention::Attention<
+        attention::Positioned<
+            attention::Projection<
+                Projection<QueryWidth, Queries>,
+                Projection<KvWidth, Heads>,
+                Projection<KvWidth, Heads>,
+            >,
+            Rotary<Head>,
         >,
-        Rotary<Head>,
-        Scatter,
-        (),
+        attention::KeyValue<Scatter, ()>,
         Attend,
         Linear<QueryWidth, Hidden>,
     >,

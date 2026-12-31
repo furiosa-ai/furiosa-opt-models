@@ -24,7 +24,7 @@ use crate::models::decoder::{
 };
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::NormalizedQkv;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Add;
 use crate::modules::feedforward::Mlp;
 use crate::modules::indexing::{Gather, Scatter};
@@ -71,12 +71,13 @@ pub type CatalogBody<const C: Config, L, const N: usize, const E: usize> = langu
 /// the family takes them as projected; `E` is its norms' epsilon, as FP32 bits.
 pub type Layer<const C: Config, Query, Key, Value, Output, GateUp, Down, H, const E: usize> =
     PreNorm<
-        attention::Cached<
-            NormalizedQkv<attention::Projection<Query, Key, Value>, H, H>,
-            Rotary<Head>,
-            Scatter,
-            Gather,
-            Attention<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
+        attention::Attention<
+            attention::Positioned<
+                NormalizedQkv<attention::Projection<Query, Key, Value>, H, H>,
+                Rotary<Head>,
+            >,
+            attention::KeyValue<Scatter, Gather>,
+            DotProduct<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
             Output,
         >,
         Mlp<GateUp, SwiGlu, Down>,

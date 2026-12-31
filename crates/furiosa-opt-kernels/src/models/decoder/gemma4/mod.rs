@@ -12,8 +12,8 @@ use crate::models::decoder;
 use crate::models::decoder::rows::{Capacity, Each, Every, Together};
 use crate::models::decoder::{ProjectedHeads, rows};
 use crate::modules::activation::NewGelu;
-use crate::modules::attention::dot_product::Attention;
-use crate::modules::attention::{Cached, Projection};
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::attention::{self, Projection};
 use crate::modules::elementwise;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
@@ -84,7 +84,12 @@ pub type FullLayer = Layer<
 /// A layer: each branch normed before and after it, and the rows scaled by its `layer_scalar`.
 pub type Layer<Qkv, Position, Attend, Output> = ScaledLayer<
     SandwichNorm<
-        Cached<Qkv, Position, Each<Scatter>, (), Attend, Output>,
+        attention::Attention<
+            attention::Positioned<Qkv, Position>,
+            attention::KeyValue<Each<Scatter>, ()>,
+            Attend,
+            Output,
+        >,
         Glu<
             Quantized<Hidden, Intermediate>,
             NewGelu,
@@ -315,7 +320,7 @@ type Qkv<Width, KvHeads, KvWidth, Head, Key, Value> = Projection<
 
 /// Attention whose normalized queries and keys need no score multiplier.
 type Attend<Heads, Groups, Head> =
-    Each<Attention<PhantomData<(Heads, Groups, Head)>, F32<{ UNSCALED }>, { Strategy::Windows }>>;
+    Each<DotProduct<PhantomData<(Heads, Groups, Head)>, F32<{ UNSCALED }>, { Strategy::Windows }>>;
 
 /// Normalized queries and keys make scores need no multiplier.
 const UNSCALED: usize = 1.0_f32.to_bits() as usize;

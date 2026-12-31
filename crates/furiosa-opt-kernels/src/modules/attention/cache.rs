@@ -6,7 +6,7 @@
 //!   before attention and the other rows once attention no longer reads them; a family's schedule
 //!   calls the phases in that order.
 
-use super::{Attention, Context, History, Paged, Positioned};
+use super::{Attention, Context, History, Paged};
 use crate::Module;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -125,9 +125,6 @@ where
         self.forward(device, ((projected, (*write, *read)), cache))
     }
 }
-
-/// Attention over this call's positioned keys and values together with the cached history.
-pub type Cached<Q, P, W, R, A, O> = Attention<Positioned<Q, P>, KeyValue<W, R>, A, O>;
 
 /// A cached attention reads its call's context and the mask its history read applies from the env.
 impl<

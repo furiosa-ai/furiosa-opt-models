@@ -7,12 +7,14 @@ use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::functional::attention::full::paged::{
     Items, Packing, ReachRows, Tiling, Waves, WideTime64,
 };
-use furiosa_opt_kernels::modules::attention::items::PagedItems;
+use furiosa_opt_kernels::modules::attention::dot_product::DotProduct;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks, KeyValue};
+use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_kernels::tests::open;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, HostBufferSlice, launch};
 use std::f32::consts::FRAC_1_SQRT_2;
+use std::marker::PhantomData;
 
 axes![Row = 64, KvHeads = 8, Groups = 2, Head = 128];
 
@@ -45,7 +47,7 @@ fn attend(
     cache: &Cache,
     items: &Work,
 ) -> HbmTensor<bf16, m![1], Queries> {
-    PagedItems::<KvHeads, Groups, Head, { SCALE.to_bits() as usize }>::default()
+    DotProduct::<PhantomData<(KvHeads, Groups, Head)>, F32<{ SCALE.to_bits() as usize }>>::default()
         .forward(device, (query, cache, items))
 }
 

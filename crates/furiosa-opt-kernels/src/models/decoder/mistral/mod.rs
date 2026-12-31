@@ -28,11 +28,9 @@ pub type MistralForCausalLM<
 > = language::Decoder<
     Embedding<Vocabulary, Hidden>,
     [PreNorm<
-        attention::Cached<
-            Qkv<D>,
-            Rotary<Head, Head, D>,
-            Scatter,
-            (),
+        attention::Attention<
+            attention::Positioned<Qkv<D>, Rotary<Head, Head, D>>,
+            attention::KeyValue<Scatter, ()>,
             decoder::Attend<Heads, Groups, Head, SCALE>,
             Scaled<QueryWidth, Hidden>,
         >,

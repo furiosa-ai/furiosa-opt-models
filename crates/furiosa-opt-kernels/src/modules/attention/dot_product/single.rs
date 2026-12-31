@@ -7,7 +7,7 @@ use crate::functional::attention::single::{
     Head, Major, Quad, Rotation, Rows, Tokens, TokensView, Trips, Visible,
 };
 use crate::functional::rotary::rotate;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -20,7 +20,7 @@ impl<Trips: AxisName, Heads: AxisName, Chips: M, const SCALE: usize>
             TokensView<'_, Trips, Chips>,
         ),
         &Visible<Chips>,
-    )> for Attention<PhantomData<Heads>, F32<SCALE>>
+    )> for DotProduct<PhantomData<Heads>, F32<SCALE>>
 {
     type Output = Tokens<Trips, Chips>;
 
@@ -48,7 +48,7 @@ impl<W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
         &Major<W, Chips>,
         &Major<W, Chips>,
         (&Rotation<Chips>, &Visible<Chips>),
-    )> for Attention<PhantomData<Heads>, F32<BITS>>
+    )> for DotProduct<PhantomData<Heads>, F32<BITS>>
 {
     type Output = Major<W, Chips>;
 
@@ -97,7 +97,7 @@ impl<'c, 'o, W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
         &Major<W, Chips>,
         &Major<W, Chips>,
         &'c mut (&'o Rotation<Chips>, &'o Visible<Chips>),
-    )> for Attention<PhantomData<Heads>, F32<BITS>>
+    )> for DotProduct<PhantomData<Heads>, F32<BITS>>
 {
     type Output = Major<W, Chips>;
 

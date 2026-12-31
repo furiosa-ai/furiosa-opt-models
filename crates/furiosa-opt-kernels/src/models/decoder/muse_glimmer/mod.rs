@@ -12,7 +12,7 @@ use crate::functional::rotary::Rotation;
 use crate::models::decoder::rows;
 use crate::models::decoder::rows::{Capacity, Each, Every, Together};
 use crate::modules::activation::Silu;
-use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::attention::{NormalizedQkv, Projection};
 use crate::modules::elementwise::{Add, Multiply, Scale};
 use crate::modules::feedforward::glu::Glu;
@@ -175,21 +175,22 @@ where
 /// A layer whose heads turn by `Position`.
 type Layer<Position> = SandwichNorm<
     GatedAttention<
-        attention::Cached<
-            NormalizedQkv<
-                Projection<
-                    Heads<Queries, QueryWidth>,
-                    Heads<KvHeads, KvWidth>,
-                    Heads<KvHeads, KvWidth>,
+        attention::Attention<
+            attention::Positioned<
+                NormalizedQkv<
+                    Projection<
+                        Heads<Queries, QueryWidth>,
+                        Heads<KvHeads, KvWidth>,
+                        Heads<KvHeads, KvWidth>,
+                    >,
+                    ScaledQueryNorm<Rms<(), Scalar>, Scale<Scalar>>,
+                    Rms<(), Scalar>,
                 >,
-                ScaledQueryNorm<Rms<(), Scalar>, Scale<Scalar>>,
-                Rms<(), Scalar>,
+                Position,
             >,
-            Position,
-            Each<Scatter>,
-            (),
+            attention::KeyValue<Each<Scatter>, ()>,
             Each<
-                Attention<
+                DotProduct<
                     PhantomData<(KvHeads, QueryGroups<16>, Head)>,
                     F32<{ geometry::scale(Head::SIZE) }>,
                     { Strategy::Windows },
