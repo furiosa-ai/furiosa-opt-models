@@ -444,12 +444,15 @@ mod tests {
             captured: captured_tx,
         };
         let engine = crate::service::test_support::engine(config, Arc::new(executor));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = HttpServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..HttpServerConfig::default()
+        };
+        let (listener, app, metrics) = HttpServer::bind(&engine, http).await.unwrap();
         let address = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
-        let serving = HttpServer::new(engine.clone(), HttpServerConfig::default());
         let signal = shutdown.clone().cancelled_owned();
-        let server = tokio::spawn(async move { serving.serve_http(Some(listener), signal).await });
+        let server = tokio::spawn(async move { run_http(listener, app, metrics, signal).await });
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
