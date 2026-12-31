@@ -16,9 +16,9 @@
 
 use super::{
     Agreed, AgreedTop, Attended, ChannelMajor, Cluster, Copies, Groups, Head, Key, KeyCount,
-    KeyRegister, OnlineSoftmax as Softmax, Peak, Queries, Query, QuerySlices, Rows, START,
-    Scattered, Score, Scores, Seen, Slices, Span, Tail, TailRows, Tokens, Top, Unit, Visible,
-    Weights, Whole, absorb, accumulate, average, calculate, clear, decay, keep, maximum, transpose,
+    KeyRegister, Keyed, OnlineSoftmax as Softmax, Peak, Queries, Query, QuerySlices, Rowed, Rows,
+    START, Scattered, Score, Scores, Seen, Slices, Span, Tail, TailRows, Tokens, Top, Unit,
+    Visible, Weights, Whole,
 };
 use crate::functional::attention::ScaledDotProductAttention;
 use crate::primitives::contract::Nest;
@@ -86,7 +86,7 @@ impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Visible<Spans, Chip
         _: usize,
         transposed: &mut Transposed<Chips>,
     ) {
-        transpose::<{ Head::SIZE }, _, _, _, _, _, _>(device, value, transposed);
+        Keyed::transpose::<{ Head::SIZE }, _, _, _>(device, value, transposed);
     }
 }
 
@@ -104,8 +104,8 @@ impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Scattered<'_, Spans
         span: usize,
         transposed: &mut Transposed<Chips>,
     ) {
-        let (kept, seen) = keep::<{ Span::SIZE }, _, _, _, _>(device, value, self.0, span);
-        visible_values(device, (&kept, &seen), transposed);
+        let (kept, seen) = Keyed::keep::<{ Span::SIZE }, _, _>(device, value, self.0, span);
+        Trip::visible_values(device, (&kept, &seen), transposed);
     }
 }
 
@@ -157,7 +157,7 @@ impl<
             device,
             (Fill::<{ bf16::from_f32(1.0).to_bits() as u32 }>, ones),
         );
-        let landed = land::<Whole, _, _, _, _>(device, (query, key, value), start, 0);
+        let landed = Landed::of::<Whole, _, _, _>(device, (query, key, value), start, 0);
         let mut ready = {
             let Landed {
                 rows,
@@ -167,8 +167,8 @@ impl<
                 values,
             } = landed;
             let scored = {
-                let score = load_score::<{ Tu::Main }, _>(device, keys);
-                calculate(device, score, &rows)
+                let score = Trip::load_score::<{ Tu::Main }>(device, keys);
+                Rowed::calculate(device, score, &rows)
             };
             {
                 let first = first;
@@ -191,7 +191,7 @@ impl<
                     device,
                     (ready, &mut transposed),
                     (pair, |device: &mut Device| {
-                        land::<Whole, _, _, _, _>(
+                        Landed::of::<Whole, _, _, _>(
                             device,
                             (query, key, value),
                             from + (next - from) * wraps,
@@ -211,7 +211,7 @@ impl<
                 device,
                 (ready, &mut transposed),
                 (pair, |device: &mut Device| {
-                    land::<Whole, _, _, _, _>(device, (query, key, value), from, pair + 1)
+                    Landed::of::<Whole, _, _, _>(device, (query, key, value), from, pair + 1)
                 }),
                 |device: &mut Device, attended: &Attended<Chips>| {
                     Whole::store(device, attended, (&mut *output, from), pair)
@@ -228,7 +228,7 @@ impl<
                 device,
                 (ready, &mut transposed),
                 (last, |device: &mut Device| {
-                    land::<Tail, _, _, _, _>(device, (query, key, value), at, 0)
+                    Landed::of::<Tail, _, _, _>(device, (query, key, value), at, 0)
                 }),
                 store_last,
             );
@@ -240,7 +240,7 @@ impl<
                     device,
                     (ready, &mut transposed),
                     (unit, |device: &mut Device| {
-                        land::<Tail, _, _, _, _>(device, (query, key, value), at, next)
+                        Landed::of::<Tail, _, _, _>(device, (query, key, value), at, next)
                     }),
                     |device: &mut Device, attended: &Attended<Chips>| {
                         Tail::store(device, attended, (&mut *output, at), unit)
@@ -252,7 +252,7 @@ impl<
                 device,
                 (ready, &mut transposed),
                 (last, |device: &mut Device| {
-                    land::<Whole, _, _, _, _>(device, (query, key, value), from, last)
+                    Landed::of::<Whole, _, _, _>(device, (query, key, value), from, last)
                 }),
                 store_last,
             );
@@ -305,13 +305,13 @@ impl<
             later,
             values,
         } = ready;
-        let score = load_score::<{ Tu::Main }, _>(device, later);
+        let score = Trip::load_score::<{ Tu::Main }>(device, later);
         let mut held = Peak::<Chips>::new();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             (Fill::<{ START.to_bits() }>, held.view_mut()),
         );
-        let previous = maximum(device, &held);
+        let previous = Rowed::maximum(device, &held);
         let mut sum = Product::<Chips>::new();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
@@ -368,20 +368,20 @@ impl<
             landed,
         );
         let following = following(device);
-        let top = raise(device, &scored, previous, scale);
-        let next = calculate(device, score, &rows);
+        let top = Trip::raise(device, &scored, previous, scale);
+        let next = Rowed::calculate(device, score, &rows);
         drop(rows);
-        let (weights, softmax) = weigh(device, softmax, (scored, top), scale);
-        let vreg = register(device, &*transposed);
-        let product = multiply(device, weights, vreg);
+        let (weights, softmax) = Trip::weigh(device, softmax, (scored, top), scale);
+        let vreg = Trip::register(device, &*transposed);
+        let product = Trip::multiply(device, weights, vreg);
         let cleared = {
             let (kept, seen) =
-                keep::<{ Span::SIZE }, _, _, _, _>(device, &values, visible.keys(), live - 1);
+                Keyed::keep::<{ Span::SIZE }, _, _>(device, &values, visible.keys(), live - 1);
             let mut transposed = Transposed::<Chips>::new();
-            visible_values(device, (&kept, &seen), &mut transposed);
+            Trip::visible_values(device, (&kept, &seen), &mut transposed);
             transposed
         };
-        let (softmax, previous, retired) = absorb(device, softmax, product);
+        let (softmax, previous, retired) = Rowed::absorb(device, softmax, product);
         let scored = next;
         // The last span, while Main scores the next unit's first span.
         let Landed {
@@ -391,17 +391,17 @@ impl<
             later,
             values,
         } = following;
-        let top = raise(device, &scored, previous, scale);
+        let top = Trip::raise(device, &scored, previous, scale);
         let next = {
-            let score = load_score::<{ Tu::Main }, _>(device, keys);
-            calculate(device, score, &rows)
+            let score = Trip::load_score::<{ Tu::Main }>(device, keys);
+            Rowed::calculate(device, score, &rows)
         };
-        let (weights, softmax) = weigh(device, softmax, (scored, top), scale);
+        let (weights, softmax) = Trip::weigh(device, softmax, (scored, top), scale);
         let vreg = {
             let cleared = cleared;
-            register(device, &cleared)
+            Trip::register(device, &cleared)
         };
-        let product = multiply(device, weights, vreg);
+        let product = Trip::multiply(device, weights, vreg);
         {
             let first = first;
             visible.stage(device, &first, 0, transposed);
@@ -411,12 +411,12 @@ impl<
                 max: (held, top),
                 sum,
             } = softmax;
-            let raised = maximum(device, &top);
-            let factor = decay::<16, _, _, _, _>(device, &held, &raised);
+            let raised = Rowed::maximum(device, &top);
+            let factor = Rowed::decay::<16, _>(device, &held, &raised);
             drop((held, top, raised));
-            let next = accumulate(device, &sum, &product, &factor);
+            let next = Rowed::accumulate(device, &sum, &product, &factor);
             drop((factor, product));
-            let finished = average::<Head, { Head::SIZE }, _, _, _, _, _, _>(device, &next);
+            let finished = Rowed::average::<Head, { Head::SIZE }, _, _, _>(device, &next);
             (finished, sum)
         };
         // Retired sums keep their original allocation lifetimes through the unit's store.
@@ -510,15 +510,15 @@ impl<
         let (visible, span, transposed) = staged;
         let scale = const { f32::from_bits(SCALE as u32) };
         // Sub raises the maximum first, so the pass starts as soon as the last trip's sum is in.
-        let top = raise(device, &scored, previous, scale);
-        let next = calculate(device, score, rows);
-        let (weights, softmax) = weigh(device, softmax, (scored, top), scale);
-        let vreg = register(device, &*transposed);
-        let product = multiply(device, weights, vreg);
+        let top = Trip::raise(device, &scored, previous, scale);
+        let next = Rowed::calculate(device, score, rows);
+        let (weights, softmax) = Trip::weigh(device, softmax, (scored, top), scale);
+        let vreg = Trip::register(device, &*transposed);
+        let product = Trip::multiply(device, weights, vreg);
         visible.stage(device, &values, span, transposed);
-        let (softmax, previous, _sum) = absorb(device, softmax, product);
+        let (softmax, previous, _sum) = Rowed::absorb(device, softmax, product);
         let results = Trip {
-            score: load_score::<{ Tu::Main }, _>(device, next_keys),
+            score: Trip::load_score::<{ Tu::Main }>(device, next_keys),
             scored: next,
             previous,
             values: next_values,
@@ -528,46 +528,52 @@ impl<
     }
 }
 
-/// Unit `unit` of the query rows from row `from`, its queries and its first two spans in flight.
-fn land<U: Unit<Pairs>, Chips: M, Q: AxisName, Spans: AxisName, Pairs: AxisName>(
-    device: &mut Device,
-    (query, key, value): (
-        &Queries<Q, Pairs, Chips>,
-        &Tokens<Spans, Pairs, Chips>,
-        &Tokens<Spans, Pairs, Chips>,
-    ),
-    from: usize,
-    unit: usize,
-) -> Landed<Chips> {
-    Landed {
-        rows: U::queries(device, query, from, unit),
-        keys: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, 0),
-        first: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, 0),
-        later: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-            device,
-            key,
-            unit,
-            1.min(Spans::SIZE - 1),
+impl<Chips: M> Landed<Chips> {
+    /// Unit `unit` of the query rows from row `from`, its queries and its first two spans in flight.
+    #[inline(always)]
+    fn of<U: Unit<Pairs>, Q: AxisName, Spans: AxisName, Pairs: AxisName>(
+        device: &mut Device,
+        (query, key, value): (
+            &Queries<Q, Pairs, Chips>,
+            &Tokens<Spans, Pairs, Chips>,
+            &Tokens<Spans, Pairs, Chips>,
         ),
-        values: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-            device,
-            value,
-            unit,
-            1.min(Spans::SIZE - 1),
-        ),
+        from: usize,
+        unit: usize,
+    ) -> Landed<Chips> {
+        Landed {
+            rows: U::queries(device, query, from, unit),
+            keys: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, 0),
+            first: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, 0),
+            later: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                device,
+                key,
+                unit,
+                1.min(Spans::SIZE - 1),
+            ),
+            values: U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                device,
+                value,
+                unit,
+                1.min(Spans::SIZE - 1),
+            ),
+        }
     }
 }
 
-/// `key` into the register file by `T`: a load by Main holds Sub too, while Sub can load under a
-/// running product.
-fn load_score<const T: Tu, Chips: M>(device: &mut Device, key: Key<Chips>) -> Score<Chips> {
-    Score(direct::<
-        T,
-        KeyRegister<Chips>,
-        Packets<m![Span % 8, Span % 64 / 16, Head / 16, Span % 16 / 8], m![Head % 16]>,
-        _,
-        _,
-    >(device, key.view()))
+impl<Chips: M> Trip<Chips> {
+    /// `key` into the register file by `T`: a load by Main holds Sub too, while Sub can load under a
+    /// running product.
+    #[inline(always)]
+    fn load_score<const T: Tu>(device: &mut Device, key: Key<Chips>) -> Score<Chips> {
+        Score(direct::<
+            T,
+            KeyRegister<Chips>,
+            Packets<m![Span % 8, Span % 64 / 16, Head / 16, Span % 16 / 8], m![Head % 16]>,
+            _,
+            _,
+        >(device, key.view()))
+    }
 }
 
 /// Bidirectional attention of the live query rows in one pass over the keys `visible` admits.
@@ -627,150 +633,157 @@ impl<
     }
 }
 
-/// `held` raised to each row's scaled scores over its group's key slices in one pass; rounding
-/// a product by a positive scale keeps the order, so scaling first keeps the maximum.
-fn raise<Chips: M, K: AxisName, const KEYS: usize>(
-    device: &mut Device,
-    scores: &Scores<Chips, Groups, Rows, 512, K, KEYS>,
-    held: AgreedTop<Chips>,
-    scale: f32,
-) -> Peak<Chips> {
-    // A group's key slices hold the same running maximum; only the slice axis is renamed.
-    let held: Top<Chips, Groups, Rows, 512, K, KEYS> = held.relabel();
-    let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> = reduce(
-        device,
-        Reduce::<
-            { ReduceOp::Max },
-            DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]>,
-            Along<
-                K,
-                Packets<
-                    m![Rows % 512, K % { KEYS } / 8],
-                    m![K % 8],
-                    m![K % 8],
-                    m![Rows % 512, K % { KEYS } / 16],
-                    m![K % 16],
-                >,
-                m![Rows % 512],
-                Turned<m![Rows % 512 / 2], m![Rows % 2]>,
-                Everywhere,
-            >,
-            { Tu::Sub },
-        >::on(|x| x.narrow().mul(scale), |m| m.pad().max(&held)),
-        scores.view(),
-    );
-    // Every key slice of a group received the same maximum.
-    raised.relabel()
-}
-
-fn weigh<Chips: M, K: AxisName, const KEYS: usize>(
-    device: &mut Device,
-    softmax: OnlineSoftmax<Chips>,
-    (scores, top): (Scores<Chips, Groups, Rows, 512, K, KEYS>, Peak<Chips>),
-    scale: f32,
-) -> (
-    Weights<Chips, Groups, Rows, 512, K, KEYS>,
-    OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
-) {
-    let values = {
-        // A group's key slices hold the same maximum; only the slice axis is renamed.
-        let peak = top
-            .view()
-            .relabel::<Chips, Cluster, Slices<Groups, K, KEYS>, m![Rows % 512]>();
-        let operand: Top<Chips, Groups, Rows, 512, K, KEYS> =
-            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device, peak,
-            );
-        zip_with(
+impl<Chips: M> Trip<Chips> {
+    /// `held` raised to each row's scaled scores over its group's key slices in one pass; rounding
+    /// a product by a positive scale keeps the order, so scaling first keeps the maximum.
+    #[inline(always)]
+    fn raise<K: AxisName, const KEYS: usize>(
+        device: &mut Device,
+        scores: &Scores<Chips, Groups, Rows, 512, K, KEYS>,
+        held: AgreedTop<Chips>,
+        scale: f32,
+    ) -> Peak<Chips> {
+        // A group's key slices hold the same running maximum; only the slice axis is renamed.
+        let held: Top<Chips, Groups, Rows, 512, K, KEYS> = held.relabel();
+        let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> = reduce(
             device,
-            ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(
-                |x, (operand, scale): (_, f32)| x.mul_add(-scale, operand).neg_exp(),
-            ),
-            (scores.view(), (&operand, scale)),
-        )
-    };
-    (
-        Weights { values },
-        Softmax {
-            max: (softmax.max, top),
-            sum: softmax.sum,
-        },
-    )
-}
-
-fn register<Chips: M, K: AxisName, const KEYS: usize>(
-    device: &mut Device,
-    value: &Transposed<Chips, K, KEYS>,
-) -> ValueRegister<Chips, K, KEYS> {
-    contramap::<
-        ValueRegister<Chips, K, KEYS>,
-        { Transport::Direct(Tu::Main) },
-        Packets<m![Channel % 8, K % { KEYS } / 16, Channel / 8], m![K % 16]>,
-        _,
-    >(device, value.view())
-}
-
-/// Kept values channel-major into `transposed`, whose mass channels take the keys' visibility in
-/// place of ones.
-fn visible_values<Chips: M, K: AxisName, const KEYS: usize>(
-    device: &mut Device,
-    (kept, seen): (
-        &Key<Chips, Groups, Head, K, KEYS>,
-        &Seen<Chips, Groups, K, KEYS>,
-    ),
-    transposed: &mut Transposed<Chips, K, KEYS>,
-) {
-    transpose::<{ Head::SIZE }, _, _, _, _, _, _>(device, kept, &mut *transposed);
-    let mass = transposed
-        .view_mut()
-        .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, K % { KEYS }]>(Head::SIZE);
-    // SAFETY: the visibility is written to every mass channel.
-    let mass = unsafe {
-        mass.reshape::<Chips, Cluster, Slices<Groups, K, KEYS>, m![[8] #{!} Channel, K % { KEYS }]>(
-        )
-    };
-    contramap::<
-        DmTensor<bf16, Chips, Cluster, Slices<Groups, K, KEYS>, m![[8], K % { KEYS }]>,
-        { Transport::Direct(Tu::Sub) },
-        Packets<m![8, K % { KEYS } / 16], m![K % 16]>,
-        _,
-    >(device, (seen.view(), mass));
-}
-
-/// Every row's weighted values and mass against the slice's keys, summed over the group's key
-/// slices onto the row's own slice.
-fn multiply<Chips: M, K: AxisName, const KEYS: usize>(
-    device: &mut Device,
-    weights: Weights<Chips, Groups, Rows, 512, K, KEYS>,
-    value: ValueRegister<Chips, K, KEYS>,
-) -> Product<Chips> {
-    let weights = weights.values;
-    // Each weight packet meets every channel group of the register, so the weights stream once.
-    type Fetch<K, const KEYS: usize> = m![Rows % 16 / 2, Rows % 512 / 16, K % { KEYS } / 16];
-    type Steps<K, const KEYS: usize> = m![{ Fetch<K, KEYS> }, Channel / 8];
-    type Sums = m![Rows % 16 / 2, Rows % 512 / 16, Channel / 8];
-    let mut product = Product::<Chips>::new();
-    contract(
-        &mut *device,
-        Contract::<
-            DmTensor<f32, _, _, QuerySlices, m![1]>,
-            { Transport::Direct(Tu::Main) },
-            Nest<
-                Packets<
-                    m![{ Fetch<K, KEYS> }, Rows % 2],
-                    m![K % 16],
-                    m![K % 16],
-                    Fetch<K, KEYS>,
-                    m![Rows % 2, K % 16],
+            Reduce::<
+                { ReduceOp::Max },
+                DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]>,
+                Along<
+                    K,
+                    Packets<
+                        m![Rows % 512, K % { KEYS } / 8],
+                        m![K % 8],
+                        m![K % 8],
+                        m![Rows % 512, K % { KEYS } / 16],
+                        m![K % 16],
+                    >,
+                    m![Rows % 512],
+                    Turned<m![Rows % 512 / 2], m![Rows % 2]>,
+                    Everywhere,
                 >,
-                Packets<Steps<K, KEYS>, m![Rows % 2, K % 16]>,
-                Packets<Sums, m![Rows % 2]>,
-                Packets<m![{ Sums }, Rows % 2], m![Channel % 8]>,
-            >,
-        >::then(LaneMode::Interleaved, |x| {
-            x.reduce_slices::<{ ReduceOp::Sum }, _, m![Rows % 16 / 2, Channel / 8, Rows % 2]>()
-        }),
-        (weights.view(), &value, product.view_mut()),
-    );
-    product
+                { Tu::Sub },
+            >::on(|x| x.narrow().mul(scale), |m| m.pad().max(&held)),
+            scores.view(),
+        );
+        // Every key slice of a group received the same maximum.
+        raised.relabel()
+    }
+
+    #[inline(always)]
+    fn weigh<K: AxisName, const KEYS: usize>(
+        device: &mut Device,
+        softmax: OnlineSoftmax<Chips>,
+        (scores, top): (Scores<Chips, Groups, Rows, 512, K, KEYS>, Peak<Chips>),
+        scale: f32,
+    ) -> (
+        Weights<Chips, Groups, Rows, 512, K, KEYS>,
+        OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
+    ) {
+        let values = {
+            // A group's key slices hold the same maximum; only the slice axis is renamed.
+            let peak = top
+                .view()
+                .relabel::<Chips, Cluster, Slices<Groups, K, KEYS>, m![Rows % 512]>();
+            let operand: Top<Chips, Groups, Rows, 512, K, KEYS> =
+                contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                    device, peak,
+                );
+            zip_with(
+                device,
+                ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(
+                    |x, (operand, scale): (_, f32)| x.mul_add(-scale, operand).neg_exp(),
+                ),
+                (scores.view(), (&operand, scale)),
+            )
+        };
+        (
+            Weights { values },
+            Softmax {
+                max: (softmax.max, top),
+                sum: softmax.sum,
+            },
+        )
+    }
+
+    #[inline(always)]
+    fn register<K: AxisName, const KEYS: usize>(
+        device: &mut Device,
+        value: &Transposed<Chips, K, KEYS>,
+    ) -> ValueRegister<Chips, K, KEYS> {
+        contramap::<
+            ValueRegister<Chips, K, KEYS>,
+            { Transport::Direct(Tu::Main) },
+            Packets<m![Channel % 8, K % { KEYS } / 16, Channel / 8], m![K % 16]>,
+            _,
+        >(device, value.view())
+    }
+
+    /// Kept values channel-major into `transposed`, whose mass channels take the keys' visibility in
+    /// place of ones.
+    #[inline(always)]
+    fn visible_values<K: AxisName, const KEYS: usize>(
+        device: &mut Device,
+        (kept, seen): (
+            &Key<Chips, Groups, Head, K, KEYS>,
+            &Seen<Chips, Groups, K, KEYS>,
+        ),
+        transposed: &mut Transposed<Chips, K, KEYS>,
+    ) {
+        Keyed::transpose::<{ Head::SIZE }, _, _, _>(device, kept, &mut *transposed);
+        let mass = transposed
+            .view_mut()
+            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, K % { KEYS }]>(Head::SIZE);
+        // SAFETY: the visibility is written to every mass channel.
+        let mass = unsafe {
+            mass.reshape::<Chips, Cluster, Slices<Groups, K, KEYS>, m![[8] #{!} Channel, K % { KEYS }]>(
+        )
+        };
+        contramap::<
+            DmTensor<bf16, Chips, Cluster, Slices<Groups, K, KEYS>, m![[8], K % { KEYS }]>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![8, K % { KEYS } / 16], m![K % 16]>,
+            _,
+        >(device, (seen.view(), mass));
+    }
+
+    /// Every row's weighted values and mass against the slice's keys, summed over the group's key
+    /// slices onto the row's own slice.
+    #[inline(always)]
+    fn multiply<K: AxisName, const KEYS: usize>(
+        device: &mut Device,
+        weights: Weights<Chips, Groups, Rows, 512, K, KEYS>,
+        value: ValueRegister<Chips, K, KEYS>,
+    ) -> Product<Chips> {
+        let weights = weights.values;
+        // Each weight packet meets every channel group of the register, so the weights stream once.
+        type Fetch<K, const KEYS: usize> = m![Rows % 16 / 2, Rows % 512 / 16, K % { KEYS } / 16];
+        type Steps<K, const KEYS: usize> = m![{ Fetch<K, KEYS> }, Channel / 8];
+        type Sums = m![Rows % 16 / 2, Rows % 512 / 16, Channel / 8];
+        let mut product = Product::<Chips>::new();
+        contract(
+            &mut *device,
+            Contract::<
+                DmTensor<f32, _, _, QuerySlices, m![1]>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Packets<
+                        m![{ Fetch<K, KEYS> }, Rows % 2],
+                        m![K % 16],
+                        m![K % 16],
+                        Fetch<K, KEYS>,
+                        m![Rows % 2, K % 16],
+                    >,
+                    Packets<Steps<K, KEYS>, m![Rows % 2, K % 16]>,
+                    Packets<Sums, m![Rows % 2]>,
+                    Packets<m![{ Sums }, Rows % 2], m![Channel % 8]>,
+                >,
+            >::then(LaneMode::Interleaved, |x| {
+                x.reduce_slices::<{ ReduceOp::Sum }, _, m![Rows % 16 / 2, Channel / 8, Rows % 2]>()
+            }),
+            (weights.view(), &value, product.view_mut()),
+        );
+        product
+    }
 }

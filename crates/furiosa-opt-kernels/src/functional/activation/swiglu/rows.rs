@@ -65,7 +65,7 @@ impl<I: AxisName, R: AxisName, Chips: M> Swiglu
     fn execute(self, device: &mut Device) {
         let (input, output) = self;
         let tiles = <Ts<R, RowBlock<R>> as M>::SIZE;
-        let rows = tiled::<I, R, RowBlock<R>, Chips>(input);
+        let rows = GateTile::<R, RowBlock<R>>::tiled::<I, Chips>(input);
         // Gate and up halves of the two tiles in flight.
         let (mut gate, mut up): (
             Part<I, R, RowBlock<R>, Chips>,
@@ -77,28 +77,28 @@ impl<I: AxisName, R: AxisName, Chips: M> Swiglu
         ) = (DmTensor::new(), DmTensor::new());
         let mut kept: Part<I, R, RowBlock<R>, Chips> = DmTensor::new();
         let mut held: Part<I, R, RowBlock<R>, Chips> = DmTensor::new();
-        load(device, &rows, 0, (&mut gate, &mut up));
+        GateTile::load(device, &rows, 0, (&mut gate, &mut up));
         if const { <Ts<R, RowBlock<R>> as M>::SIZE > 1 } {
-            load(device, &rows, 1, (&mut next_gate, &mut next_up));
+            GateTile::load(device, &rows, 1, (&mut next_gate, &mut next_up));
         }
         // Tile t computes while tile t + 1 is written and tile t - 1 is stored.
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
-            multiply(device, (&gate, &up), &mut kept);
-            load(device, &rows, (at + 2).min(tiles - 1), (&mut gate, &mut up));
-            store(device, &kept, output, at);
-            multiply(device, (&next_gate, &next_up), &mut held);
-            load(
+            GateTile::multiply(device, (&gate, &up), &mut kept);
+            GateTile::load(device, &rows, (at + 2).min(tiles - 1), (&mut gate, &mut up));
+            GateTile::store(device, &kept, output, at);
+            GateTile::multiply(device, (&next_gate, &next_up), &mut held);
+            GateTile::load(
                 device,
                 &rows,
                 (at + 3).min(tiles - 1),
                 (&mut next_gate, &mut next_up),
             );
-            store(device, &held, output, at + 1);
+            GateTile::store(device, &held, output, at + 1);
         }
         if const { <Ts<R, RowBlock<R>> as M>::SIZE % 2 == 1 } {
-            multiply(device, (&gate, &up), &mut kept);
-            store(device, &kept, output, tiles - 1);
+            GateTile::multiply(device, (&gate, &up), &mut kept);
+            GateTile::store(device, &kept, output, tiles - 1);
         }
     }
 }
@@ -124,16 +124,16 @@ impl<I: AxisName, R: AxisName, Chips: M, Capacity: AxisName> Swiglu
             );
         }
         let tiles = live.rows().div_ceil(<T<R, Rows<BAND>> as M>::SIZE);
-        let rows = tiled::<I, R, Rows<BAND>, Chips>(input);
+        let rows = GateTile::<R, Rows<BAND>>::tiled::<I, Chips>(input);
         let (mut gate, mut up): (Part<I, R, Rows<BAND>, Chips>, Part<I, R, Rows<BAND>, Chips>) =
             (DmTensor::new(), DmTensor::new());
         let mut kept: Part<I, R, Rows<BAND>, Chips> = DmTensor::new();
         // Tile t computes while tile t + 1 is written.
-        load(device, &rows, 0, (&mut gate, &mut up));
+        GateTile::load(device, &rows, 0, (&mut gate, &mut up));
         for at in 0..tiles {
-            multiply(device, (&gate, &up), &mut kept);
-            load(device, &rows, (at + 1).min(tiles - 1), (&mut gate, &mut up));
-            store(device, &kept, output, at);
+            GateTile::multiply(device, (&gate, &up), &mut kept);
+            GateTile::load(device, &rows, (at + 1).min(tiles - 1), (&mut gate, &mut up));
+            GateTile::store(device, &kept, output, at);
         }
     }
 }
@@ -173,88 +173,113 @@ impl<I: AxisName, R: AxisName, B: AxisName, Chips: M> Swiglu
         ) = (DmTensor::new(), DmTensor::new());
         let mut kept: Part<I, R, RowBlock<R>, Chips> = DmTensor::new();
         let mut held: Part<I, R, RowBlock<R>, Chips> = DmTensor::new();
-        load::<I, R, RowBlock<R>, Chips>(device, &rows, 0, (&mut gate, &mut up));
+        GateTile::<R, RowBlock<R>>::load::<I, Chips>(device, &rows, 0, (&mut gate, &mut up));
         if tiles > 1 {
-            load::<I, R, RowBlock<R>, Chips>(device, &rows, 1, (&mut next_gate, &mut next_up));
+            GateTile::<R, RowBlock<R>>::load::<I, Chips>(
+                device,
+                &rows,
+                1,
+                (&mut next_gate, &mut next_up),
+            );
         }
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
-            multiply::<I, R, RowBlock<R>, Chips>(device, (&gate, &up), &mut kept);
+            GateTile::<R, RowBlock<R>>::multiply::<I, Chips>(device, (&gate, &up), &mut kept);
             if at + 2 < tiles {
-                load::<I, R, RowBlock<R>, Chips>(device, &rows, at + 2, (&mut gate, &mut up));
+                GateTile::<R, RowBlock<R>>::load::<I, Chips>(
+                    device,
+                    &rows,
+                    at + 2,
+                    (&mut gate, &mut up),
+                );
             }
-            store::<I, R, RowBlock<R>, Chips>(device, &kept, output, at);
-            multiply::<I, R, RowBlock<R>, Chips>(device, (&next_gate, &next_up), &mut held);
+            GateTile::<R, RowBlock<R>>::store::<I, Chips>(device, &kept, output, at);
+            GateTile::<R, RowBlock<R>>::multiply::<I, Chips>(
+                device,
+                (&next_gate, &next_up),
+                &mut held,
+            );
             if at + 3 < tiles {
-                load::<I, R, RowBlock<R>, Chips>(
+                GateTile::<R, RowBlock<R>>::load::<I, Chips>(
                     device,
                     &rows,
                     at + 3,
                     (&mut next_gate, &mut next_up),
                 );
             }
-            store::<I, R, RowBlock<R>, Chips>(device, &held, output, at + 1);
+            GateTile::<R, RowBlock<R>>::store::<I, Chips>(device, &held, output, at + 1);
         }
         if tiles % 2 == 1 {
-            multiply::<I, R, RowBlock<R>, Chips>(device, (&gate, &up), &mut kept);
-            store::<I, R, RowBlock<R>, Chips>(device, &kept, output, tiles - 1);
+            GateTile::<R, RowBlock<R>>::multiply::<I, Chips>(device, (&gate, &up), &mut kept);
+            GateTile::<R, RowBlock<R>>::store::<I, Chips>(device, &kept, output, tiles - 1);
         }
         input.interval()
     }
 }
 
-/// The packed gate/up rows of `input` as their tiles.
-fn tiled<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
-    input: &HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
-) -> Tiled<'_, I, R, U, Chips> {
-    input
-        .view()
-        .relabel::<Chips, m![{ Ts<R, U> }, { T<R, U> }, Term, I]>()
-}
+impl<R: AxisName, U: AxisName> GateTile<R, U> {
+    /// The packed gate/up rows of `input` as their tiles.
+    #[inline(always)]
+    fn tiled<I: AxisName, Chips: M>(
+        input: &HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
+    ) -> Tiled<'_, I, R, U, Chips> {
+        input
+            .view()
+            .relabel::<Chips, m![{ Ts<R, U> }, { T<R, U> }, Term, I]>()
+    }
 
-/// Writes the gate and up halves of tile `at` of `rows` to `gate` and `up`.
-fn load<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
-    device: &mut Device,
-    rows: &Tiled<'_, I, R, U, Chips>,
-    at: usize,
-    (gate, up): (&mut Part<I, R, U, Chips>, &mut Part<I, R, U, Chips>),
-) {
-    const { assert!(I::SIZE.is_multiple_of(64 * 512 / U::SIZE)) };
-    let tile = rows
+    /// Writes the gate and up halves of tile `at` of `rows` to `gate` and `up`.
+    #[inline(always)]
+    fn load<I: AxisName, Chips: M>(
+        device: &mut Device,
+        rows: &Tiled<'_, I, R, U, Chips>,
+        at: usize,
+        (gate, up): (&mut Part<I, R, U, Chips>, &mut Part<I, R, U, Chips>),
+    ) {
+        const { assert!(I::SIZE.is_multiple_of(64 * 512 / U::SIZE)) };
+        let tile = rows
         .tile::<m![{ Ts<R, U> }], 1, m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term, I]>(
             at,
         );
-    contramap::<_, { Transport::Tdma }, (), _>(device, (tile.tile::<m![Term], 1, m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term = 1 # 2, I]>(
+        contramap::<_, { Transport::Tdma }, (), _>(device, (tile.tile::<m![Term], 1, m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term = 1 # 2, I]>(
         0,
     ), gate.view_mut()));
-    contramap::<_, { Transport::Tdma }, (), _>(device, (tile.tile::<m![Term], 1, m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term = 1 # 2, I]>(
+        contramap::<_, { Transport::Tdma }, (), _>(device, (tile.tile::<m![Term], 1, m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term = 1 # 2, I]>(
         1,
     ), up.view_mut()));
-}
+    }
 
-/// `bf16(bf16(silu(gate)) * up)` of one tile's halves into `product`.
-fn multiply<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
-    device: &mut Device,
-    (gate, up): (&Part<I, R, U, Chips>, &Part<I, R, U, Chips>),
-    product: &mut Part<I, R, U, Chips>,
-) {
-    let activated = Eights::<I, m![I % ({ F<I, R, U> }) / 8]>::silu(&mut *device, gate);
-    zip_with(device, ZipWith::<Part<I, R, U, Chips>, Interleave<m![I % ({ F<I, R, U> }) / 64], m![I % 64 / 8]>>::on(
-        |pair, ()| pair.zip_mul(),
-    ), (activated.view(), up.view(), (), product.view_mut()));
-}
+    /// `bf16(bf16(silu(gate)) * up)` of one tile's halves into `product`.
+    #[inline(always)]
+    fn multiply<I: AxisName, Chips: M>(
+        device: &mut Device,
+        (gate, up): (&Part<I, R, U, Chips>, &Part<I, R, U, Chips>),
+        product: &mut Part<I, R, U, Chips>,
+    ) {
+        let activated = Eights::<I, m![I % ({ F<I, R, U> }) / 8]>::silu(&mut *device, gate);
+        zip_with(
+            device,
+            ZipWith::<
+                Part<I, R, U, Chips>,
+                Interleave<m![I % ({ F<I, R, U> }) / 64], m![I % 64 / 8]>,
+            >::on(|pair, ()| pair.zip_mul()),
+            (activated.view(), up.view(), (), product.view_mut()),
+        );
+    }
 
-/// Stores `product` as tile `at` of `output`.
-fn store<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
-    device: &mut Device,
-    product: &Part<I, R, U, Chips>,
-    output: &mut HbmTensor<bf16, Chips, m![R, I]>,
-    at: usize,
-) {
-    let rows = output
-        .view_mut()
-        .relabel::<Chips, m![{ Ts<R, U> }, { T<R, U> }, I]>();
-    contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), rows.tile::<m![{ Ts<R, U> }], 1, m![{ Ts<R, U> } = 1 #{!} ({ Ts<R, U> }), { T<R, U> }, I]>(
+    /// Stores `product` as tile `at` of `output`.
+    #[inline(always)]
+    fn store<I: AxisName, Chips: M>(
+        device: &mut Device,
+        product: &Part<I, R, U, Chips>,
+        output: &mut HbmTensor<bf16, Chips, m![R, I]>,
+        at: usize,
+    ) {
+        let rows = output
+            .view_mut()
+            .relabel::<Chips, m![{ Ts<R, U> }, { T<R, U> }, I]>();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), rows.tile::<m![{ Ts<R, U> }], 1, m![{ Ts<R, U> } = 1 #{!} ({ Ts<R, U> }), { T<R, U> }, I]>(
             at,
         )));
+    }
 }

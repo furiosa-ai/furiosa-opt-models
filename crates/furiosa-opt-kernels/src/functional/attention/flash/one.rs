@@ -1,7 +1,5 @@
 use super::super::single::{Channel, Head, Quad, Rows, Tokens, TokensView, Visible};
-use super::{
-    Cluster, Duo, OnlineSoftmax, Seen, Span, SpanStep, clear, finish_trip, register, visible_values,
-};
+use super::{Cluster, Duo, Keyed, OnlineSoftmax, Seen, Span, SpanStep};
 use crate::functional::attention::ScaledDotProductAttention;
 use crate::tensor::scalar::F32;
 
@@ -41,8 +39,8 @@ impl<Chips: M> Sweep<Chips> {
         values: &Key<Chips>,
         transposed: &mut ChannelMajor<Chips>,
     ) {
-        let kept = clear(device, values, &self.seen);
-        visible_values::<{ Head::SIZE }, _, _, _, _, _, _>(device, (&kept, &self.seen), transposed);
+        let kept = Keyed::clear(device, values, &self.seen);
+        Keyed::visible_values::<{ Head::SIZE }, _, _, _>(device, (&kept, &self.seen), transposed);
     }
 
     /// A trip of one span from `ready`, its values staged: weighed from the softmax's start, so
@@ -65,12 +63,12 @@ impl<Chips: M> Sweep<Chips> {
         } = ready;
         drop(rows);
         let (softmax, previous) = OnlineSoftmax::start(device);
-        finish_trip::<Head, { Head::SIZE }, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>(
+        SpanStep::<Head>::finish::<{ Head::SIZE }, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>(
             device,
             (softmax, (scored, previous), self.scale),
             (
                 |device: &mut Device, transposed: &ChannelMajor<Chips>| {
-                    register(device, transposed)
+                    Keyed::register(device, transposed)
                 },
                 (),
             ),

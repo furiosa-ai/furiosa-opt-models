@@ -9,9 +9,8 @@ use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Attended, Copies, Groups, Head, Key, Landed, Query, Ready, Score, Seen, Softmax, Span, Sweep,
-    Transposed, Trip, Unit, Visibility, absorb, accumulate, average, calculate, clear, decay,
-    load_score, maximum, multiply, raise, register, visible_values, weigh,
+    Attended, Copies, Groups, Head, Key, Keyed, Landed, Query, Ready, Rowed, Score, Seen, Softmax,
+    Span, Sweep, Transposed, Trip, Unit, Visibility,
 };
 
 axes![HalfSpan = 1024];
@@ -47,15 +46,15 @@ impl<
             values,
             softmax,
         } = trip;
-        let top = raise(device, &scored, previous, scale);
-        let next = calculate(device, score, &rows);
-        let (weights, softmax) = weigh(device, softmax, (scored, top), scale);
-        let vreg = register(device, &*transposed);
-        let product = multiply(device, weights, vreg);
+        let top = Trip::raise(device, &scored, previous, scale);
+        let next = Rowed::calculate(device, score, &rows);
+        let (weights, softmax) = Trip::weigh(device, softmax, (scored, top), scale);
+        let vreg = Trip::register(device, &*transposed);
+        let product = Trip::multiply(device, weights, vreg);
         visible.stage(device, &values, live - 2, transposed);
         drop(values);
-        let score = load_half(device, half.0);
-        let (softmax, previous, _sum) = absorb(device, softmax, product);
+        let score = Trip::load_half(device, half.0);
+        let (softmax, previous, _sum) = Rowed::absorb(device, softmax, product);
         let (scored, values) = (next, half.1);
         let seen: Seen<Chips, Groups, HalfSpan, 32> = {
             let seen = visible
@@ -82,28 +81,28 @@ impl<
             later,
             values: next_values,
         } = following(device);
-        let top = raise(device, &scored, previous, scale);
-        let next = calculate(device, score, &rows);
+        let top = Trip::raise(device, &scored, previous, scale);
+        let next = Rowed::calculate(device, score, &rows);
         drop(rows);
-        let (weights, softmax) = weigh(device, softmax, (scored, top), scale);
-        let vreg = register(device, &*transposed);
-        let product = multiply(device, weights, vreg);
-        let score = load_score::<{ Tu::Sub }, _>(device, keys);
+        let (weights, softmax) = Trip::weigh(device, softmax, (scored, top), scale);
+        let vreg = Trip::register(device, &*transposed);
+        let product = Trip::multiply(device, weights, vreg);
+        let score = Trip::load_score::<{ Tu::Sub }>(device, keys);
         let cleared = {
-            let kept = clear(device, &values, &seen);
+            let kept = Keyed::clear(device, &values, &seen);
             let mut half_transposed = Transposed::<Chips, HalfSpan, 32>::new();
-            visible_values(device, (&kept, &seen), &mut half_transposed);
+            Trip::visible_values(device, (&kept, &seen), &mut half_transposed);
             half_transposed
         };
         drop(values);
-        let (softmax, previous, retired) = absorb(device, softmax, product);
+        let (softmax, previous, retired) = Rowed::absorb(device, softmax, product);
         let (scored, rows, values) = (next, next_rows, next_values);
-        let top = raise(device, &scored, previous, scale);
-        let next = calculate(device, score, &rows);
-        let (weights, softmax) = weigh(device, softmax, (scored, top), scale);
-        let vreg = register(device, &cleared);
+        let top = Trip::raise(device, &scored, previous, scale);
+        let next = Rowed::calculate(device, score, &rows);
+        let (weights, softmax) = Trip::weigh(device, softmax, (scored, top), scale);
+        let vreg = Trip::register(device, &cleared);
         drop(cleared);
-        let product = multiply(device, weights, vreg);
+        let product = Trip::multiply(device, weights, vreg);
         {
             let first = first;
             visible.stage(device, &first, 0, transposed);
@@ -113,12 +112,12 @@ impl<
                 max: (held, top),
                 sum,
             } = softmax;
-            let raised = maximum(device, &top);
-            let factor = decay::<16, _, _, _, _>(device, &held, &raised);
+            let raised = Rowed::maximum(device, &top);
+            let factor = Rowed::decay::<16, _>(device, &held, &raised);
             drop((held, top, raised));
-            let next = accumulate(device, &sum, &product, &factor);
+            let next = Rowed::accumulate(device, &sum, &product, &factor);
             drop((factor, product));
-            let finished = average::<Head, { Head::SIZE }, _, _, _, _, _, _>(device, &next);
+            let finished = Rowed::average::<Head, { Head::SIZE }, _, _, _>(device, &next);
             (finished, sum)
         };
         let _sums = (sum, retired);
@@ -132,14 +131,17 @@ impl<
     }
 }
 
-fn load_half<Chips: M>(
-    device: &mut Device,
-    key: Key<Chips, Groups, Head, HalfSpan, 32>,
-) -> Score<Chips, Groups, Head, HalfSpan, 32> {
-    Score(contramap::<
-        TrfTensor<_, _, _, _, _, _>,
-        { Transport::Direct(Tu::Sub) },
-        (),
-        _,
-    >(device, key.view()))
+impl<Chips: M> Trip<Chips> {
+    #[inline(always)]
+    fn load_half(
+        device: &mut Device,
+        key: Key<Chips, Groups, Head, HalfSpan, 32>,
+    ) -> Score<Chips, Groups, Head, HalfSpan, 32> {
+        Score(contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            { Transport::Direct(Tu::Sub) },
+            (),
+            _,
+        >(device, key.view()))
+    }
 }
