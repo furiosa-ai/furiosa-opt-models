@@ -4,8 +4,7 @@ use super::{Flat, Registers, Rows, Window};
 use crate::functional::normalization::{
     Cluster, Element, FeatureSlices, Operand, Spread, Tile, TileRows,
 };
-use crate::primitives::contramap::Fill;
-use crate::primitives::hardware::ve::{Own, Packets, Sink};
+use crate::primitives::order::Own;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::layout::Single;
@@ -15,26 +14,6 @@ type Elements<E> = m![{ Symbol<Flat<E>> }];
 
 /// The FP32 vectors of the features the add keeps in its registers: the gate and the residual.
 const VECTORS: usize = 2;
-
-/// `left + right` in FP32, rounded once to BF16, the terms read interleaved in `Time`
-/// packets of `Run` runs, stored into `sink`.
-pub(crate) fn add_interleaved<Time: M, Run: M, Chip: M, Cluster: M, Slice: M, Element: M, Out>(
-    device: &mut Device,
-    left: &DmTensor<bf16, Chip, Cluster, Slice, Element>,
-    right: &DmTensor<bf16, Chip, Cluster, Slice, Element>,
-    sink: Out,
-) -> Out::Output
-where
-    Out: Sink<bf16, Chip, Cluster, Slice, Element>,
-{
-    zip_with(
-        device,
-        ZipWith::<DmTensor<bf16, Chip, Cluster, Slice, Element>, Interleave<Time, Run>>::eights(
-            |pair, ()| pair.zip_add(),
-        ),
-        (left.view(), right.view(), (), sink),
-    )
-}
 
 /// FP32 partial sums in any common DM layout, streamed together without a VRF-sized
 /// operand or a BF16 rounding. Flattening changes only local axis names.
@@ -197,21 +176,6 @@ pub fn addcmul<W: AxisName, R: AxisName, Chips: M>(
     output
 }
 
-/// A zeroed data memory tensor, such as the start of a tiled reduction.
-pub(crate) fn zero<
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Elem: M,
->(
-    device: &mut Device,
-) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
-    contramap::<DmTensor<D, Chips, Cluster, Slice, Elem>, { Transport::Direct(Tu::Sub) }, (), _>(
-        device, Fill::<0>,
-    )
-}
-
 /// `left + right` on `UNIT` in any common layout: FP32 inside, rounded once, both terms streamed
 /// from data memory.
 pub(crate) fn add_tile<
@@ -250,51 +214,6 @@ where
     );
     // SAFETY: inverse of the local flattening above.
     unsafe { output.reshape() }
-}
-
-/// `left + right` in FP32, not rounded: the second term waits in registers.
-pub(crate) fn add_held<
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Elem: M + 'static,
-    Y: M,
->(
-    device: &mut Device,
-    left: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-    right: &VrfTensor<f32, Chips, Cluster, Slice, Y>,
-) -> DmTensor<f32, Chips, Cluster, Slice, Elem> {
-    const { assert!(Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8)) };
-    map(
-        device,
-        Map::<DmTensor<f32, _, _, _, _>, Packets<m![{ Elem } / 8], m![{ Elem } % 8]>>::on(|x| {
-            x.narrow().add(right).widen()
-        }),
-        left.view(),
-    )
-}
-
-/// `left + right + carried` in FP32, rounded once: the third term waits in registers.
-pub(crate) fn add_carried<Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>(
-    device: &mut Device,
-    left: &DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-    right: &DmTensor<bf16, Chips, Cluster, Slice, Elem>,
-    carried: &VrfTensor<f32, Chips, Cluster, Slice, Y>,
-) -> DmTensor<bf16, Chips, Cluster, Slice, Elem> {
-    const {
-        assert!(
-            Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
-            "a sum takes a positive multiple of 8 elements a slice"
-        );
-    }
-    zip_with(
-        device,
-        ZipWith::<DmTensor<bf16, _, _, _, _>, Interleave<m![{ Elem } / 8]>>::eights(
-            |pair, carried| pair.narrow().zip_add().widen().plus(carried),
-        ),
-        (left.view(), right.view(), carried),
-    )
 }
 
 #[cfg(test)]

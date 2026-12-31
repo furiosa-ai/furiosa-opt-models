@@ -18,7 +18,6 @@ pub mod nvfp4;
 mod owners;
 pub mod panels;
 pub(crate) mod projection;
-pub(crate) mod register;
 pub mod restore;
 pub(crate) mod rows;
 pub mod sharded;

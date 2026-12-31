@@ -4,12 +4,9 @@
 use crate::primitives::hardware::engine::SLICES;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::layout::Flat;
-pub use accumulate::{accumulate_sum, accumulate_tile};
-pub(crate) use add::zero;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub mod accumulate;
 pub mod add;
 pub mod cast;
 pub mod clamp;

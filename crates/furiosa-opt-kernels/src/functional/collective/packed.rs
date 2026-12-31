@@ -1,11 +1,11 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
 use crate::functional::collective::{ChipMap, rounds};
-use crate::functional::elementwise::add::add_interleaved;
 use crate::functional::elementwise::cast::cast_codes;
 use crate::functional::linear::panels::Count;
 use crate::primitives::order::Packets;
-use crate::primitives::{Transport, contramap};
+use crate::primitives::zip_with::Interleave;
+use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::live::{Live, Rows};
 use furiosa_opt_std::prelude::*;
 
@@ -93,13 +93,13 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
             device,
             residual.tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass),
         );
-        let added: Packed<bf16, W, N> =
-            add_interleaved::<m![Tile % 4], m![W % 128 / 8], _, _, _, _, _>(
-                device,
-                &residual,
-                &rounded,
-                (),
-            );
+        let added: Packed<bf16, W, N> = zip_with(
+            device,
+            ZipWith::<Packed<bf16, W, N>, Interleave<m![Tile % 4], m![W % 128 / 8]>>::eights(
+                |pair, ()| pair.zip_add(),
+            ),
+            (residual.view(), rounded.view(), ()),
+        );
         let target = output
             .view_mut()
             .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>();

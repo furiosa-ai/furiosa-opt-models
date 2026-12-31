@@ -31,8 +31,6 @@ pub(crate) type ChannelScaled<In, Out, X = Dram> = Scaled<
 >;
 
 pub(crate) mod block;
-pub(crate) mod channels;
-pub(crate) mod descale;
 pub(crate) mod rows;
 
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.

@@ -11,30 +11,32 @@ use super::nemo::{
 use super::paged::{self, CONFIG, Dense, MistralForCausalLM};
 use super::{Groups, Head, Hidden, Queries};
 use crate::functional::activation::swiglu::swiglu;
-use crate::functional::attention::full::paged::causal::{
-    land_positions, load_heads, resident, share_heads, streamed,
-};
+use crate::functional::attention::full::Pieces;
 use crate::functional::attention::full::paged::{causal, read_items_shape};
-use crate::functional::elementwise::add::{add_carried, add_tile};
-use crate::functional::elementwise::{accumulate_sum, accumulate_tile};
+use crate::functional::elementwise::add::add_tile;
 use crate::functional::normalization::Spread;
-use crate::functional::normalization::moments::{inv_norm, square_sum};
-use crate::functional::quantization::{encode, encode_by_product, encode_chunks};
-use crate::functional::rotary::turn::{
-    load_first_turns, load_turns, store_cluster, store_queries, turn,
-};
+use crate::functional::rotary::turn::{Turns, turn};
+use crate::functional::shape::Tiles;
 use crate::models::decoder::{self, dense, launch};
 use crate::modules::attention::items::PagedItems;
 use crate::modules::collective;
 use crate::modules::indexing::{Scatter, Store};
 use crate::modules::language::Embedding;
-use crate::primitives::contramap::{AllGather, Fill, Permute};
-use crate::primitives::{Command, Contract, Contramap, Transport, contract, contramap};
-use crate::tensor::cache::Layer;
-use crate::tensor::layout::Tile;
+use crate::primitives::contract::Nest;
+use crate::primitives::contramap::{AllGather, Columns, Fill, Permute};
+use crate::primitives::order::{Lanes as _, Packets, Routed};
+use crate::primitives::reduce::{Along, Everywhere};
+use crate::primitives::tag::{self, Guard};
+use crate::primitives::zip_with::Interleave;
+use crate::primitives::{
+    Command, Contract, Contramap, Entry, Map, Reduce, Transport, ZipWith, contract, contramap,
+    flat_map, map, reduce, zip_with,
+};
+use crate::tensor::cache::{Block, KeyValue, Layer};
+use crate::tensor::layout::{Flat, Tile};
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram};
-use crate::tensor::quantization::Quantization;
+use crate::tensor::view;
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -45,7 +47,11 @@ axes![
     Narrow64 = 64,
     Narrow32 = 32,
     Narrow16 = 16,
-    LocalQHeads = 16
+    LocalQHeads = 16,
+    OneFill = 1,
+    FillPair = 2,
+    // The query heads that a slice projects.
+    SliceQueries = 2
 ];
 
 /// One as BF16, whose sums beside the values are the softmax mass.
@@ -426,9 +432,6 @@ type Coded = Halves<f8e4m3, m![{ HalfParts }, Wide, Hidden % 80]>;
 /// The sums of one chip's half of the features: its own, and the other chip's.
 type Sums = Halves<bf16, m![{ DownBlocks }, Wide / 8, Wide % 8, Hidden % 640]>;
 
-/// Both chips' heads, by pair of fills.
-type SharedSpill = causal::SharedSpill<Chips, MaxRows, LocalKvHeads, Groups, Head>;
-
 /// The query, key and value rows of a launch.
 struct HeadRows<R: AxisName> {
     query: QHbm<R>,
@@ -455,19 +458,82 @@ impl<R: AxisName> HeadRows<R> {
         at: usize,
         (turned, plain): (&QkvProjDm<T>, &QkvProjDm<T>),
     ) -> Self {
-        store_queries(device, turned, &mut self.query, at);
+        type All<R, T> = Symbol<Tiles<R, T>>;
+        let into = self
+            .query
+            .view_mut()
+            .relabel::<Chips, m![{ All<R, T> }, T, { QkvCluster }, { QkvBlocks }, SliceQueries, Head]>()
+            .tile::<All<R, T>, 1, m![
+                { All<R, T> } = 1 #{!} ({ All<R, T> }),
+                T,
+                { QkvCluster },
+                { QkvBlocks },
+                SliceQueries,
+                Head
+            ]>(at);
+        // The first two of a slice's three heads are queries.
+        // SAFETY: the selected heads are the first two of three.
+        let from = unsafe {
+            turned
+                .view()
+                .tile::<m![QkvHeads % 3], 2, m![T % 8, QkvHeads % 3 = 2 # 3, Head]>(0)
+                .reshape::<Chips, QkvCluster, QkvRed<T>, m![T % 8, SliceQueries # 3, Head]>()
+        };
+        contramap::<_, { Transport::Tdma }, (), _>(device, (from, into));
+        // The last one is a key in the first cluster and a value in the second.
+        let last = |device: &mut Device, from: &QkvProjDm<T>, to: &mut KvHbm<R>, cluster: usize| {
+            let into = to
+                .view_mut()
+                .relabel::<Chips, m![{ All<R, T> }, T, { QkvBlocks }, Head]>()
+                .tile::<All<R, T>, 1, m![
+                    { All<R, T> } = 1 #{!} ({ All<R, T> }),
+                    T,
+                    { QkvBlocks },
+                    Head
+                ]>(at);
+            let from = from
+                .view()
+                .cluster_tile::<QkvCluster, 1, FromTwo<QkvCluster>>(cluster)
+                .tile::<m![QkvHeads % 3], 1, m![T % 8, QkvHeads % 3 = 1 # 3, Head]>(2);
+            contramap::<_, { Transport::Tdma }, (), _>(device, (from, into));
+        };
         if work.cache_write {
-            store_cluster::<0, _, _, _, _, _, _, _, _, _>(device, turned, &mut self.key, at);
-            store_cluster::<1, _, _, _, _, _, _, _, _, _>(device, plain, &mut self.value, at);
+            last(device, turned, &mut self.key, 0);
+            last(device, plain, &mut self.value, 1);
         }
         self
     }
 }
 
-// ---- causal attention of a prompt chunk ----
+/// This chip's attended rows as the output projection's codes: fills of 256 rows, by half head.
+type HeadSpill = HbmTensor<
+    f8e4m3,
+    Chips,
+    m![
+        MaxRows / 256,
+        { Symbol<LocalKvHeads> },
+        Groups,
+        Head / 64,
+        MaxRows % 256,
+        Head % 64
+    ],
+>;
 
-/// A chunk's attended rows as the output projection's codes: this chip's heads, or the other's.
-type HeadSpill = causal::HeadSpill<Chips, MaxRows, LocalKvHeads, Groups, Head>;
+/// Both chips' heads, by pair of fills.
+type SharedSpill = HbmTensor<f8e4m3, Chips, m![MaxRows / 512, { Chips }, { PairHeads }]>;
+
+/// The heads that one chip attended of a pair of fills.
+type PairHeads = m![
+    MaxRows % 512 / 256,
+    { Symbol<LocalKvHeads> },
+    Groups,
+    Head / 64,
+    MaxRows % 256,
+    Head % 64
+];
+
+/// The bits of the lowest finite FP32 that BF16 holds, the score of a hidden key.
+const LOWEST: u32 = 0xff7f_0000;
 
 /// What every span of a chunk's attention reads.
 #[derive(Clone, Copy)]
@@ -478,6 +544,28 @@ struct Chunk<'a> {
     /// Live rows of the chunk, and the cached rows before it.
     rows: usize,
     history: usize,
+}
+
+impl Chunk<'_> {
+    /// The blocks of span `at` of `Keys` keys, read in place.
+    fn span<Keys: AxisName>(
+        &self,
+        at: usize,
+    ) -> HbmTensor<i32, Chips, m![{ Symbol<Keys> } / Block]> {
+        type Spans<Keys> = m![{ Symbol<Pieces<causal::Reach<AttnWindows>, Keys>> }];
+        // SAFETY: nothing writes the table.
+        unsafe {
+            self.pages
+                .blocks
+                .view()
+                .relabel::<Chips, m![{ Spans<Keys> }, { Symbol<Keys> } / Block]>()
+                .tile::<Spans<Keys>, 1, m![
+                    { Spans<Keys> } = 1 # ({ Spans<Keys> }),
+                    { Symbol<Keys> } / Block
+                ]>(at)
+                .alias()
+        }
+    }
 }
 
 /// A chunk's attended rows as the output projection's codes.
@@ -500,187 +588,1753 @@ impl Attended {
     }
 }
 
-type StreamedProduct = streamed::Product<Chips, LocalKvHeads, Groups, Head>;
-type StreamedProducts = streamed::Products<Chips, MaxRows, LocalKvHeads, Groups, Head>;
+/// The packets of a slice's rows of one fill, fetched two by two.
+type FillPackets = Packets<
+    m![{ RowElem<Wide> }, Hidden % 80 / 8],
+    m![Hidden % 8],
+    m![Hidden % 8],
+    m![{ RowElem<Wide> }, Hidden % 80 / 16],
+    m![Hidden % 16],
+>;
 
-/// What a chunk without history keeps in data memory between spans.
-struct Streamed {
-    queries: streamed::Queried<Chips, MaxRows, LocalKvHeads, Groups, Head>,
-    keys: streamed::Key<Chips, LocalKvHeads, Head>,
-    values: streamed::Values<Chips, LocalKvHeads, Head>,
-    excess: streamed::Excess<Chips, LocalKvHeads>,
-    peaks: streamed::Peaks<Chips, MaxRows, LocalKvHeads, Groups>,
-    held: StreamedProducts,
-}
+/// A chunk without history: a block of queries waits in registers while keys and values stream
+/// past it, which visits half as many pairs above the diagonal.
+///
+/// A slice holds four rows of one key-value head.
+mod streamed {
+    use super::LocalKvHeads as KvHeads;
+    use super::*;
 
-impl Streamed {
-    /// Adds the span in data memory to block `block`, then hands its products to `settle`.
-    fn visit(
-        &mut self,
-        device: &mut Device,
-        (span, block, limit): (usize, usize, usize),
-        keep: bool,
-        mut settle: impl FnMut(&mut Device, &StreamedProduct, &mut StreamedProducts),
-    ) {
-        use streamed::*;
-        let scale = f32::from_bits(SCALE as u32);
-        let hidden = hide_beyond::<Groups, _, _>(device, &self.excess, limit);
-        let resident = register_queries(device, &self.queries, block);
-        let raw = score(device, &self.keys, &resident);
-        let peak = visible_peaks(device, scale, (&raw, &hidden));
-        if span == 0 {
-            let top = load_peaks(device, &peak);
-            if keep {
-                keep_peak(device, &peak, &mut self.peaks, block);
-            }
-            let weights = exponents(device, scale, &raw, &hidden, &top);
-            let weights = register_weights(device, &weights);
-            let product = weigh(device, &self.values, &weights);
-            settle(device, &product, &mut self.held);
-        } else {
-            let before = held_peak(device, &self.peaks, block);
-            let raised = raise_peak(device, &peak, &before);
-            let top = load_peaks(device, &raised);
-            let kept = decay_peak(device, &self.peaks, block, &top);
-            if keep {
-                keep_peak(device, &raised, &mut self.peaks, block);
-            }
-            let share = share_operand(device, &kept);
-            let weights = exponents(device, scale, &raw, &hidden, &top);
-            let weights = register_weights(device, &weights);
-            let product = weigh(device, &self.values, &weights);
-            let decayed = decay_product(device, &self.held, block, &share);
-            let sum = add_products(device, &decayed, &product);
-            settle(device, &sum, &mut self.held);
+    axes![
+        Blocks = 4,
+        Queries = 512,
+        Keys = 512,
+        Limits = 3,
+        // A head's channels, then 32 of ones, whose products carry the softmax mass.
+        Channels = 160
+    ];
+
+    /// The planes of [`Excess`]: every key is visible, or those up to each row's own.
+    const NONE: usize = 0;
+    const DIAGONAL: usize = 1;
+
+    const HIDDEN: Guard = Guard::set(0);
+
+    type Cluster = m![KvHeads / 2];
+    type Slices = m![KvHeads % 2, Queries / 4];
+    type KeySlices = m![KvHeads % 2, Keys / 4];
+    /// The rows of a block that a slice holds, as a contraction leaves them.
+    type Rows = m![Queries % 2, Groups, Queries % 4 / 2];
+
+    type Landed = DmTensor<f8e4m3, Chips, Cluster, KeySlices, m![Keys % 4, KeyValue, Head]>;
+    type Key = DmTensor<bf16, Chips, Cluster, KeySlices, m![Head / 8, Keys % 4, Head % 8]>;
+    type Values = DmTensor<bf16, Chips, Cluster, KeySlices, m![Keys % 4, Channels]>;
+    type Scores = DmTensor<f32, Chips, Cluster, Slices, m![{ Rows }, Keys]>;
+    type Tags = VrfTensor<i4, Chips, Cluster, Slices, m![{ Rows }, Keys]>;
+    type Peak = DmTensor<f32, Chips, Cluster, Slices, m![{ Rows }, 1 # 2]>;
+    type Top = VrfTensor<f32, Chips, Cluster, Slices, m![{ Rows }, 1 # 2]>;
+    type Weights = DmTensor<bf16, Chips, Cluster, Slices, m![{ Rows }, Keys]>;
+    type Product = DmTensor<f32, Chips, Cluster, Slices, m![Queries % 4, Groups, Channels]>;
+    type Products =
+        DmTensor<f32, Chips, Cluster, Slices, m![Blocks, Queries % 4, Groups, Channels]>;
+    /// How far each key is past each row's bound.
+    type Excess = DmTensor<i32, Chips, Cluster, Slices, m![Limits, Queries % 4, Keys]>;
+    type Spaced = DmTensor<i32, Chips, Cluster, KeySlices, m![Keys % 4]>;
+    type Spread = DmTensor<i32, Chips, Cluster, KeySlices, m![Keys % 4, Head]>;
+
+    /// What stays in data memory between spans.
+    struct State {
+        queries: DmTensor<
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![Blocks, Queries % 2, Groups, Queries % 4 / 2, Head],
+        >,
+        keys: Key,
+        values: Values,
+        excess: Excess,
+        peaks: DmTensor<f32, Chips, Cluster, Slices, m![Blocks, { Rows }, 1 # 2]>,
+        products: Products,
+    }
+
+    impl State {
+        fn load_queries(&mut self, device: &mut Device, chunk: &Chunk<'_>, block: usize) {
+            let from = chunk
+                .query
+                .view()
+                .relabel::<Chips, m![Blocks, Queries, KvHeads, Groups, Head]>()
+                .tile::<m![Blocks], 1, m![Blocks = 1 # Blocks, Queries, KvHeads, Groups, Head]>(
+                    block,
+                );
+            let into = self.queries.view_mut().tile::<m![Blocks], 1, m![
+                Blocks = 1 #{!} Blocks,
+                Queries % 2,
+                Groups,
+                Queries % 4 / 2,
+                Head
+            ]>(block);
+            contramap::<_, { Transport::Tdma }, (), _>(device, (from, into));
         }
+
+        fn decode_keys(&mut self, device: &mut Device, landed: &Landed) {
+            map(
+                device,
+                Map::<DmTensor<bf16, _, _, _, m![Keys % 4, Head]>>::cast(),
+                (tokens(landed, 0), self.keys.view_mut()),
+            );
+        }
+
+        fn decode_values(&mut self, device: &mut Device, landed: &Landed) {
+            map(
+                device,
+                Map::<DmTensor<bf16, _, _, _, m![Keys % 4, Head]>>::cast(),
+                (tokens(landed, 1), channels(&mut self.values)),
+            );
+        }
+
+        /// Keeps the peaks of a block as its running ones.
+        fn keep(&mut self, device: &mut Device, peak: &Peak, block: usize) {
+            let into = self
+                .peaks
+                .view_mut()
+                .tile::<m![Blocks], 1, m![Blocks = 1 #{!} Blocks, { Rows }, 1 # 2]>(block);
+            contramap::<
+                DmTensor<_, _, _, _, m![{ Rows }, 1 # 2]>,
+                { Transport::Direct(Tu::Main) },
+                (),
+                _,
+            >(device, (peak.view(), into));
+        }
+
+        /// Sums the span's values and ones by `exp(scale * score - top)` of the keys each row sees.
+        fn weigh(
+            &self,
+            device: &mut Device,
+            scale: f32,
+            (raw, hidden, top): (&Scores, &Tags, &Top),
+        ) -> Product {
+            type Order = m![Channels / 32, Keys / 4, Keys % 4];
+            let weights = zip_with(
+                device,
+                ZipWith::<Weights>::eights(|x, (hidden, top)| {
+                    let seen = x
+                        .tagged(hidden)
+                        .select(HIDDEN.into(), const { f32::from_bits(LOWEST) });
+                    seen.narrow().mul_add(-scale, top).neg_exp().widen()
+                }),
+                (raw.view(), (hidden, top)),
+            );
+            let weights = register::<
+                TrfTensor<
+                    bf16,
+                    Chips,
+                    Cluster,
+                    Slices,
+                    m![Queries % 2, Groups],
+                    m![Queries % 4 / 2, Keys],
+                >,
+                _,
+            >(device, weights.view());
+            contract(
+                device,
+                Contract::<
+                    Product,
+                    { Transport::Switch(Tu::Main) },
+                    Nest<
+                        Routed<
+                            Order,
+                            Packets<
+                                m![{ Order }, Channels % 32 / 16],
+                                m![Channels % 16],
+                                m![Channels % 16],
+                                m![Channels / 32, Keys % 4],
+                                m![Channels % 32],
+                            >,
+                        >,
+                        Packets<m![{ Order }, Queries % 4 / 2], m![Channels % 32]>,
+                        Packets<m![Channels / 32, Queries % 4 / 2], m![Channels % 32]>,
+                        Packets<
+                            m![
+                                Channels / 32,
+                                Queries % 4 / 2,
+                                Queries % 2,
+                                Groups,
+                                Channels % 32 / 8
+                            ],
+                            m![Channels % 8],
+                        >,
+                    >,
+                >::new(LaneMode::Sequential),
+                (
+                    (
+                        self.values.view(),
+                        SwitchConfig::Broadcast01 {
+                            slice1: Keys::SIZE / 4,
+                            slice0: 1,
+                            time0: 4,
+                        },
+                    ),
+                    &weights,
+                    (),
+                ),
+            )
+        }
+
+        /// Adds the span in data memory to block `block`, then hands its products to `settle`.
+        fn visit(
+            &mut self,
+            device: &mut Device,
+            (span, block, limit): (usize, usize, usize),
+            keep: bool,
+            mut settle: impl FnMut(&mut Device, &Product, &mut Products),
+        ) {
+            let scale = f32::from_bits(SCALE as u32);
+            let hidden: Tags = map(
+                device,
+                Map::<VrfTensor<i4, _, _, _, _>>::tags([
+                    Cmp::Greater(0i32),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]),
+                self.excess
+                    .view()
+                    .tile::<m![Limits], 1, m![Limits = 1 # Limits, Queries % 4, Keys]>(limit),
+            );
+            let queries = register::<
+                TrfTensor<
+                    bf16,
+                    Chips,
+                    Cluster,
+                    Slices,
+                    m![Queries % 2, Groups],
+                    m![Queries % 4 / 2, Head],
+                >,
+                _,
+            >(
+                device,
+                self.queries.view().tile::<m![Blocks], 1, m![
+                    Blocks = 1 # Blocks,
+                    Queries % 2,
+                    Groups,
+                    Queries % 4 / 2,
+                    Head
+                ]>(block),
+            );
+            let raw: Scores = contract(
+                device,
+                Contract::<
+                    DmTensor<f32, _, _, _, _>,
+                    { Transport::Switch(Tu::Main) },
+                    Nest<
+                        Routed<
+                            m![Keys / 4, Head / 8],
+                            Packets<
+                                m![Keys / 4, Head / 8, Keys % 4 / 2],
+                                m![Keys % 2, Head % 8],
+                                m![Keys % 2, Head % 8],
+                                m![Head / 8],
+                                m![Keys % 4, Head % 8],
+                            >,
+                        >,
+                        Packets<m![Keys / 4, Head / 8, Queries % 4 / 2], m![Keys % 4, Head % 8]>,
+                        Packets<m![Keys / 4, Queries % 4 / 2], m![Keys % 4]>,
+                        Packets<
+                            m![Keys / 4, Queries % 4 / 2, Queries % 2, Groups],
+                            m![Keys % 4 # 8],
+                            m![Keys % 4],
+                        >,
+                    >,
+                >::new(LaneMode::Sequential),
+                (
+                    (
+                        self.keys.view(),
+                        SwitchConfig::Broadcast01 {
+                            slice1: Keys::SIZE / 4,
+                            slice0: 1,
+                            time0: Head::SIZE / 8,
+                        },
+                    ),
+                    &queries,
+                    (),
+                ),
+            );
+            let peak: Peak = reduce(
+                device,
+                Reduce::<
+                    { ReduceOp::Max },
+                    DmTensor<f32, _, _, _, _>,
+                    Along<Keys, Packets<m![{ Rows }, Keys / 8], m![Keys % 8]>, Rows, m![1 # 2]>,
+                >::untagged(
+                    |x| {
+                        x.tagged(&hidden)
+                            .select(HIDDEN.into(), const { f32::from_bits(LOWEST) })
+                            .narrow()
+                            .mul(scale)
+                    },
+                    |peak| peak.pad(),
+                ),
+                raw.view(),
+            );
+            if span == 0 {
+                let top = register::<Top, _>(device, peak.view());
+                if keep {
+                    self.keep(device, &peak, block);
+                }
+                let product = self.weigh(device, scale, (&raw, &hidden, &top));
+                settle(device, &product, &mut self.products);
+            } else {
+                type Of = m![Blocks = 1 # Blocks, { Rows }, 1 # 2];
+                let before =
+                    register::<Top, _>(device, self.peaks.view().tile::<m![Blocks], 1, Of>(block));
+                let raised = zip_with(
+                    device,
+                    ZipWith::<Peak>::eights(|x, before| x.plain().max(before)),
+                    (peak.view(), &before),
+                );
+                let top = register::<Top, _>(device, raised.view());
+                // What the block summed so far shrinks as its peak rises.
+                let kept = zip_with(
+                    device,
+                    ZipWith::<Peak>::on(|x, top| x.sub(top).exp()),
+                    (self.peaks.view().tile::<m![Blocks], 1, Of>(block), &top),
+                );
+                if keep {
+                    self.keep(device, &raised, block);
+                }
+                let share = register::<
+                    VrfTensor<f32, Chips, Cluster, Slices, m![Queries % 4, Groups, 1 # 8]>,
+                    _,
+                >(device, kept.view());
+                let product = self.weigh(device, scale, (&raw, &hidden, &top));
+                let decayed = zip_with(
+                    device,
+                    ZipWith::<Product>::on(|x, share| x.mul(share)),
+                    (
+                        self.products.view().tile::<m![Blocks], 1, m![
+                            Blocks = 1 # Blocks,
+                            Queries % 4,
+                            Groups,
+                            Channels
+                        ]>(block),
+                        &share,
+                    ),
+                );
+                let sum = add_products(device, &decayed, &product);
+                settle(device, &sum, &mut self.products);
+            }
+        }
+    }
+
+    /// The keys, or the values, of a span.
+    fn tokens(
+        landed: &Landed,
+        kv: usize,
+    ) -> DmTensorView<'_, f8e4m3, Chips, Cluster, KeySlices, m![Keys % 4, KeyValue = 1 # 2, Head]>
+    {
+        landed
+            .view()
+            .tile::<m![KeyValue], 1, m![Keys % 4, KeyValue = 1 # 2, Head]>(kv)
+    }
+
+    /// The channels of the values, without the ones after them.
+    fn channels(
+        values: &mut Values,
+    ) -> DmTensorViewMut<'_, bf16, Chips, Cluster, KeySlices, m![Keys % 4, Head #{!} Channels]>
+    {
+        // SAFETY: a head's channels precede the ones.
+        unsafe {
+            values
+                .view_mut()
+                .reshape::<Chips, Cluster, KeySlices, m![Keys % 4, Head #{!} Channels]>()
+        }
+    }
+
+    /// Loads the keys and values of span `span`.
+    fn load_span(device: &mut Device, chunk: &Chunk<'_>, span: usize) -> Landed {
+        let landed: DmTensor<
+            f8e4m3,
+            Chips,
+            Cluster,
+            m![KvHeads % 2, Keys / 16, Block / 4],
+            m![Block % 4, KeyValue, Head],
+        > = flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+            device,
+            (Entry::from_layer(chunk.cache), &chunk.span::<Keys>(span)),
+        );
+        // SAFETY: a block's 16 tokens are 4 slices x 4 tokens in `KeySlices`.
+        unsafe { landed.reshape() }
+    }
+
+    /// How far each key is past the last live one, over its value channels, given positions `LAST`
+    /// ahead.
+    fn spread_dead<const LAST: i32>(device: &mut Device, shifted: &Spaced, grid: &mut Spread) {
+        let distance = map(
+            device,
+            Map::<
+                VrfTensor<i32, Chips, Cluster, KeySlices, m![Keys % 4, 1 # 8]>,
+                Packets<m![Keys % 4], m![1 # 8]>,
+            >::words(|x| x.sub_sat(LAST)),
+            shifted.view(),
+        );
+        let mut zeros = Spread::new();
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            (Fill::<0>, zeros.view_mut()),
+        );
+        zip_with(
+            device,
+            ZipWith::<DmTensor<i32, _, _, _, m![Keys % 4, Head]>>::words(|x, distance| {
+                x.add_sat(distance)
+            }),
+            (zeros.view(), &distance, grid.view_mut()),
+        );
+    }
+
+    /// Attends the chunk: span `s` ends block `s`, whose diagonal it holds, and adds to every later
+    /// block. `beside` runs once the first span is on its way.
+    pub(super) fn attend<const ROWS: usize, Beside>(
+        device: &mut Device,
+        chunk: Chunk<'_>,
+        inv: &HbmTensor<f32, Chips, ScaleScalar>,
+        beside: impl FnOnce(&mut Device) -> Beside,
+    ) -> (Attended, Beside) {
+        const WIDTH: usize = Keys::SIZE;
+        const LAST: i32 = WIDTH as i32 - 1;
+        const LAST_ODD: i32 = WIDTH as i32 - 2;
+        type Plane = m![Limits = 1 #{!} Limits, Queries % 4, Keys];
+        let positions = &chunk.pages.positions;
+        let blocks = chunk
+            .rows
+            .div_ceil(WIDTH)
+            .min(const { ROWS.div_ceil(WIDTH) });
+        let partial = chunk.rows % WIDTH;
+        let mut out = Attended::new();
+
+        let mut state = State {
+            queries: DmTensor::new(),
+            keys: DmTensor::new(),
+            excess: DmTensor::new(),
+            peaks: DmTensor::new(),
+            products: DmTensor::new(),
+            values: contramap::<Values, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                Fill::<{ ONE.to_bits() as u32 }>,
+            ),
+        };
+        let inv = dma::<DmTensor<f32, Chips, Cluster, Slices, ScaleScalar>, _>(device, inv);
+        let spaced = dma::<Spaced, _>(device, window::<Keys, WIDTH>(positions, 0));
+        let placed = dma::<DmTensor<i32, Chips, Cluster, Slices, m![Queries % 4]>, _>(
+            device,
+            window::<Queries, WIDTH>(positions, 0),
+        );
+        let mut landed = load_span(device, &chunk, 0);
+        state.load_queries(device, &chunk, 0);
+        let beside = beside(device);
+        let mut spread = DmTensor::<i32, Chips, Cluster, Slices, m![Keys]>::new();
+        contramap::<
+            DmTensor<_, _, _, Slices, m![1]>,
+            { Transport::Switch(Tu::Main) },
+            Packets<m![Keys / 4], m![Keys % 4 # 8], m![Keys % 4], m![1], m![Keys % 4]>,
+            _,
+        >(
+            device,
+            (
+                spaced.view(),
+                SwitchConfig::Broadcast01 {
+                    slice1: Keys::SIZE / 4,
+                    slice0: 1,
+                    time0: 1,
+                },
+                spread.view_mut(),
+            ),
+        );
+        zip_with(
+            device,
+            ZipWith::<DmTensor<i32, _, _, _, m![Queries % 4, Keys]>>::words(|x, width| {
+                x.sub_sat(width)
+            }),
+            (
+                spread.view(),
+                LAST,
+                state.excess.view_mut().tile::<m![Limits], 1, Plane>(NONE),
+            ),
+        );
+        let bound = map(
+            device,
+            Map::<
+                VrfTensor<i32, Chips, Cluster, Slices, m![Queries % 4, 1 # 8]>,
+                Packets<m![Queries % 4], m![1 # 8]>,
+            >::words(|x| x.add(0)),
+            placed.view(),
+        );
+        zip_with(
+            device,
+            ZipWith::<DmTensor<i32, _, _, _, m![Queries % 4, Keys]>>::words(|x, rows| {
+                x.sub_sat(rows)
+            }),
+            (
+                spread.view(),
+                &bound,
+                state
+                    .excess
+                    .view_mut()
+                    .tile::<m![Limits], 1, Plane>(DIAGONAL),
+            ),
+        );
+
+        let finish = |device: &mut Device, product: &Product, own: &mut HeadSpill, block: usize| {
+            store_heads::<
+                Blocks,
+                Queries,
+                Channels,
+                _,
+                _,
+                _,
+                _,
+                m![Groups, Head / 64, Queries % 4, Head % 64],
+            >(device, product, &inv, own, block);
+        };
+        for span in 0..(blocks - 1).min(const { ROWS.div_ceil(WIDTH) - 1 }) {
+            state.decode_keys(device, &landed);
+            state.decode_values(device, &landed);
+            state.visit(
+                device,
+                (span, span, DIAGONAL),
+                false,
+                |device, product, _| {
+                    finish(device, product, &mut out.own, span);
+                },
+            );
+            share_heads(device, &out.own, &mut out.all, span);
+            for at in 0..(blocks - 1 - span).min(const { ROWS.div_ceil(WIDTH) - 1 }) {
+                let block = span + 1 + at;
+                if span == 0 {
+                    state.load_queries(device, &chunk, block);
+                }
+                state.visit(
+                    device,
+                    (span, block, NONE),
+                    true,
+                    |device, product, held| {
+                        keep_product(device, product, held, block);
+                    },
+                );
+            }
+            // A load by index holds the command stream until `beside` has landed, so it comes last.
+            landed = load_span(device, &chunk, span + 1);
+        }
+        let last = blocks - 1;
+        state.decode_keys(device, &landed);
+        if partial == 0 {
+            state.decode_values(device, &landed);
+        } else {
+            // Keys after the last live row hold whatever the cache held.
+            let at = WIDTH - partial;
+            let odd = at % 2;
+            let shifted = dma::<Spaced, _>(device, window::<Keys, WIDTH>(positions, at - odd));
+            let mut grid = Spread::new();
+            if odd == 0 {
+                spread_dead::<LAST>(device, &shifted, &mut grid);
+            } else {
+                spread_dead::<LAST_ODD>(device, &shifted, &mut grid);
+            }
+            let dead = map(
+                device,
+                Map::<VrfTensor<i4, Chips, Cluster, KeySlices, m![Keys % 4, Head]>>::tags([
+                    Cmp::Greater(0i32),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]),
+                grid.view(),
+            );
+            zip_with(
+                device,
+                ZipWith::<DmTensor<bf16, _, _, _, m![Keys % 4, Head]>>::eights(|x, dead| {
+                    x.tagged(dead).and(tag::imm(HIDDEN, 0.0f32))
+                }),
+                (tokens(&landed, 1), &dead, channels(&mut state.values)),
+            );
+        }
+        state.visit(
+            device,
+            (last, last, DIAGONAL),
+            false,
+            |device, product, _| {
+                finish(device, product, &mut out.own, last);
+            },
+        );
+        share_heads(device, &out.own, &mut out.tail, last);
+        (out, beside)
     }
 }
 
-type SpanKeys = resident::Key<Chips, LocalKvHeads, Head>;
-type SpanValues = resident::Value<Chips, LocalKvHeads, Head>;
-type BlockQueries = resident::Query<Chips, LocalKvHeads, Groups, Head>;
-type SpanTags = resident::Tags<Chips, LocalKvHeads>;
+/// A chunk with history: a span of keys and values waits in registers while blocks of queries stream
+/// past it, which loads each key once for every query of the chunk.
+///
+/// A slice holds 64 keys of two key-value heads, one head in registers at a time.
+mod resident {
+    use super::LocalKvHeads as KvHeads;
+    use super::*;
 
-/// The running state of every query block between spans of 2048 keys.
-struct Running {
-    peaks: resident::Bases<Chips, MaxRows, LocalKvHeads, Groups>,
-    products: resident::Products<Chips, MaxRows, LocalKvHeads, Groups, Head>,
+    axes![
+        Blocks = 2,
+        Queries = 1024,
+        Keys = 2048,
+        // A head's channels, then 16 of ones, whose sums are the softmax mass.
+        Channels = 144
+    ];
+
+    /// The largest weight, so that a base sampled from a few keys cannot overflow the sums.
+    const CEILING: f32 = 2.5e30;
+
+    /// The levels of the slice tree that the slices of one span of keys fill.
+    const KEY_LEVELS: usize = 5;
+
+    const HIDDEN: Guard = Guard::set(0);
+    const CLEARED: Guard = Guard::clear(0);
+    const SECOND_CLEARED: Guard = Guard::clear(1);
+
+    /// Gives every slice of a span the rows that its row slices hold.
+    const SPREAD: SwitchConfig = SwitchConfig::Broadcast01 {
+        slice1: Keys::SIZE / 64,
+        slice0: 1,
+        time0: 8,
+    };
+
+    type Cluster = m![KvHeads / 2];
+    type Slices = m![Queries / 128, Keys / 64];
+    type RowSlices = m![Queries / 128, Queries % 128 / 16, Groups];
+
+    type Landed = DmTensor<
+        f8e4m3,
+        Chips,
+        Cluster,
+        m![8, Keys / 64],
+        m![Keys % 64 / Block, Block, KeyValue, KvHeads % 2, Head],
+    >;
+    type Key = DmTensor<bf16, Chips, Cluster, Slices, m![KvHeads % 2, Keys % 64, Head]>;
+    type Values = DmTensor<bf16, Chips, Cluster, Slices, m![KvHeads % 2, Channels, Keys % 64]>;
+    type KeyRegister = TrfTensor<
+        bf16,
+        Chips,
+        Cluster,
+        Slices,
+        m![Keys % 8],
+        m![Keys % 64 / 16, Head / 16, Keys % 16 / 8, Head % 16],
+    >;
+    type ValueRegister = TrfTensor<
+        bf16,
+        Chips,
+        Cluster,
+        Slices,
+        m![Channels % 8],
+        m![Channels / 16, Keys % 64 / 16, Channels % 16 / 8, Keys % 16],
+    >;
+    type Query = DmTensor<bf16, Chips, Cluster, RowSlices, m![Queries % 16, Head]>;
+    type Scores = DmTensor<bf16, Chips, Cluster, Slices, m![Groups, Queries % 128, Keys % 64]>;
+    type Excess = DmTensor<i32, Chips, Cluster, Slices, m![Queries % 128, Keys % 64]>;
+    type Tags = VrfTensor<i4, Chips, Cluster, Slices, m![Queries % 128, Keys % 64]>;
+    type Peak = DmTensor<f32, Chips, Cluster, Slices, m![Groups, Queries % 128, 1 # 2]>;
+    type Base = VrfTensor<f32, Chips, Cluster, Slices, m![Groups, Queries % 128, 1 # 2]>;
+    type Weights =
+        DmTensor<bf16, Chips, Cluster, Slices, m![KvHeads % 2, Groups, Queries % 128, Keys % 64]>;
+    type Product =
+        DmTensor<f32, Chips, Cluster, RowSlices, m![KvHeads % 2, Queries % 16, Channels]>;
+    type Products =
+        DmTensor<f32, Chips, Cluster, RowSlices, m![Blocks, KvHeads % 2, Queries % 16, Channels]>;
+
+    /// The keys and values of a span.
+    struct Span {
+        keys: Key,
+        values: Values,
+    }
+
+    impl Span {
+        /// Loads the keys and values of span `at` as the cache holds them.
+        fn load(device: &mut Device, chunk: &Chunk<'_>, at: usize, landed: &mut Landed) {
+            flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+                device,
+                (
+                    Entry::from_layer(chunk.cache),
+                    &chunk.span::<Keys>(at),
+                    landed.view_mut(),
+                ),
+            );
+        }
+
+        /// Casts a loaded span to BF16; what was never written reads as zero.
+        fn decode(&mut self, device: &mut Device, landed: &Landed) {
+            let turned = contramap::<
+                DmTensor<f8e4m3, Chips, Cluster, Slices, m![KvHeads % 2, Head, Keys % 64]>,
+                { Transport::Te(Tu::Main) },
+                Columns<f8e4m3, m![KvHeads % 2], m![Head], m![Keys % 64]>,
+                _,
+            >(device, tokens(landed, 1));
+            zip_with(
+                device,
+                ZipWith::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Keys % 64, Head]>>::eights(
+                    |x, ()| {
+                        x.compared([
+                            Cmp::Less(f32::INFINITY),
+                            Cmp::Greater(f32::NEG_INFINITY),
+                            Cmp::False,
+                            Cmp::False,
+                        ])
+                        .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
+                    },
+                ),
+                (tokens(landed, 0), (), self.keys.view_mut()),
+            );
+            // SAFETY: a head's channels precede the ones.
+            let channels = unsafe {
+                self.values.view_mut().reshape::<Chips, Cluster, Slices, m![
+                    KvHeads % 2,
+                    Head #{!} Channels,
+                    Keys % 64
+                ]>()
+            };
+            zip_with(
+                device,
+                ZipWith::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Head, Keys % 64]>>::eights(
+                    |x, ()| {
+                        x.compared([
+                            Cmp::Less(f32::INFINITY),
+                            Cmp::Greater(f32::NEG_INFINITY),
+                            Cmp::False,
+                            Cmp::False,
+                        ])
+                        .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
+                    },
+                ),
+                (turned.view(), (), channels),
+            );
+        }
+
+        fn register_keys(&self, device: &mut Device, head: usize) -> KeyRegister {
+            let keys = self.keys.view();
+            register(
+                device,
+                keys.tile::<m![KvHeads % 2], 1, m![KvHeads % 2 = 1 # 2, Keys % 64, Head]>(head),
+            )
+        }
+
+        fn register_values(&self, device: &mut Device, head: usize) -> ValueRegister {
+            let values = self.values.view();
+            register(
+                device,
+                values
+                    .tile::<m![KvHeads % 2], 1, m![KvHeads % 2 = 1 # 2, Channels, Keys % 64]>(head),
+            )
+        }
+    }
+
+    /// The running state of every query block between spans.
+    struct Running {
+        peaks: DmTensor<
+            f32,
+            Chips,
+            Cluster,
+            Slices,
+            m![Blocks, KvHeads % 2, Groups, Queries % 128, 1 # 2],
+        >,
+        products: Products,
+    }
+
+    impl Running {
+        /// Keeps the peaks of a block's head as the base of its later spans.
+        fn keep(&mut self, device: &mut Device, peak: &Peak, (block, head): (usize, usize)) {
+            let into = self
+                .peaks
+                .view_mut()
+                .tile::<m![Blocks], 1, m![
+                    Blocks = 1 #{!} Blocks,
+                    KvHeads % 2,
+                    Groups,
+                    Queries % 128,
+                    1 # 2
+                ]>(block)
+                .tile::<m![KvHeads % 2], 1, m![
+                    Blocks = 1 #{!} Blocks,
+                    KvHeads % 2 = 1 #{!} 2,
+                    Groups,
+                    Queries % 128,
+                    1 # 2
+                ]>(head);
+            contramap::<
+                DmTensor<_, _, _, _, m![Groups, Queries % 128, 1 # 2]>,
+                { Transport::Direct(Tu::Main) },
+                (),
+                _,
+            >(device, (peak.view(), into));
+        }
+
+        /// The base that a block's head kept.
+        fn base(&self, device: &mut Device, (block, head): (usize, usize)) -> Base {
+            let from = self
+                .peaks
+                .view()
+                .tile::<m![Blocks], 1, m![
+                    Blocks = 1 # Blocks,
+                    KvHeads % 2,
+                    Groups,
+                    Queries % 128,
+                    1 # 2
+                ]>(block)
+                .tile::<m![KvHeads % 2], 1, m![
+                    Blocks = 1 # Blocks,
+                    KvHeads % 2 = 1 # 2,
+                    Groups,
+                    Queries % 128,
+                    1 # 2
+                ]>(head);
+            register(device, from)
+        }
+
+        /// Adds a later span's products to those of the block before it.
+        fn add(&self, device: &mut Device, block: usize, product: &Product) -> Product {
+            let before = contramap::<Product, { Transport::Direct(Tu::Main) }, (), _>(
+                device,
+                self.products.view().tile::<m![Blocks], 1, m![
+                    Blocks = 1 # Blocks,
+                    KvHeads % 2,
+                    Queries % 16,
+                    Channels
+                ]>(block),
+            );
+            add_products(device, &before, product)
+        }
+    }
+
+    /// The positions of a span's keys and a block's rows, from the smaller of their starts.
+    struct Limits {
+        keys: DmTensor<i32, Chips, Cluster, Slices, m![Keys % 64]>,
+        rows: DmTensor<i32, Chips, Cluster, Slices, m![Queries % 128]>,
+        /// Whether each starts one after the even position it was loaded from.
+        odd: (bool, bool),
+    }
+
+    impl Limits {
+        #[inline]
+        fn land(device: &mut Device, pages: &AttnPages, (keys, rows): (usize, usize)) -> Self {
+            let base = keys.min(rows);
+            let (keys, rows) = (keys - base, rows - base);
+            Self {
+                keys: dma(
+                    device,
+                    window::<Keys, { Keys::SIZE }>(&pages.positions, keys - keys % 2),
+                ),
+                rows: dma(
+                    device,
+                    window::<Queries, { Queries::SIZE }>(&pages.positions, rows - rows % 2),
+                ),
+                odd: (keys % 2 == 1, rows % 2 == 1),
+            }
+        }
+
+        /// Tags the keys after each row.
+        #[inline]
+        fn tag(&self, device: &mut Device, zeros: &Excess) -> Tags {
+            let (mut keys, mut rows) = (DmTensor::new(), DmTensor::new());
+            shift(device, &self.keys, self.odd.0, &mut keys);
+            let keys = register::<VrfTensor<i32, Chips, Cluster, Slices, m![Keys % 64]>, _>(
+                device,
+                keys.view(),
+            );
+            shift(device, &self.rows, self.odd.1, &mut rows);
+            let bound = register::<
+                VrfTensor<i32, Chips, Cluster, Slices, m![Queries % 128, 1 # 8]>,
+                _,
+            >(device, rows.view());
+            let grid = zip_with(
+                device,
+                ZipWith::<Excess>::words(|x, keys| x.add(keys)),
+                (zeros.view(), &keys),
+            );
+            let excess = zip_with(
+                device,
+                ZipWith::<Excess>::words(|x, rows| x.sub_sat(rows)),
+                (grid.view(), &bound),
+            );
+            map(
+                device,
+                Map::<Tags>::tags([Cmp::Greater(0i32), Cmp::False, Cmp::False, Cmp::False]),
+                excess.view(),
+            )
+        }
+    }
+
+    /// A row pair, once for each quarter of the keys, in every slice that holds keys.
+    type Stream = m![
+        Queries % 16 / 2,
+        Keys % 64 / 16,
+        Queries % 128 / 16,
+        Groups,
+        Head / 16
+    ];
+    type Sums = m![
+        Queries % 16 / 2,
+        Keys % 64 / 16,
+        Queries % 128 / 16,
+        Groups,
+        Keys % 16 / 8
+    ];
+
+    /// The product of every query of a block with the keys in registers, stored in `Dst`.
+    type Scoring<Dst> = Contract<
+        Dst,
+        { Transport::Switch(Tu::Main) },
+        Nest<
+            Routed<
+                Stream,
+                Packets<
+                    m![{ Stream }, Queries % 2],
+                    m![Head % 16],
+                    m![Head % 16],
+                    m![Queries % 16 / 2, Keys % 64 / 16, Head / 16],
+                    m![Queries % 2, Head % 16],
+                >,
+            >,
+            Packets<m![{ Stream }, Keys % 16 / 8], m![Queries % 2, Head % 16]>,
+            Packets<Sums, m![Queries % 2]>,
+            Packets<m![{ Sums }, Queries % 2], m![Keys % 8]>,
+        >,
+    >;
+
+    /// One query block over one span.
+    struct Visit<'a> {
+        span: &'a Span,
+        /// The block's rows by head.
+        queries: [Query; 2],
+        at: usize,
+        block: usize,
+        /// Whether this is the block's last span.
+        ends: bool,
+    }
+
+    impl Visit<'_> {
+        fn run(
+            &self,
+            device: &mut Device,
+            chunk: &Chunk<'_>,
+            running: &mut Running,
+            mut settle: impl FnMut(&mut Device, &Product, &mut Products),
+        ) {
+            let start = chunk.history + self.block * Queries::SIZE;
+            let keys = self.at * Keys::SIZE;
+            // Whether every key of the span is before the block's first row.
+            let whole = keys + Keys::SIZE <= start;
+            if self.at == 0 {
+                if whole {
+                    let product = self.attend_sampled(device, running);
+                    settle(device, &product, &mut running.products);
+                } else {
+                    let limits = Limits::land(device, chunk.pages, (keys, start));
+                    let product = self.attend_first(device, &limits, running);
+                    settle(device, &product, &mut running.products);
+                }
+            } else {
+                if whole {
+                    let product = self.attend_whole(device, running);
+                    let sum = running.add(device, self.block, &product);
+                    settle(device, &sum, &mut running.products);
+                } else {
+                    let limits = Limits::land(device, chunk.pages, (keys, start));
+                    let product = self.attend_later(device, &limits, running);
+                    let sum = running.add(device, self.block, &product);
+                    settle(device, &sum, &mut running.products);
+                }
+            }
+        }
+
+        /// A block's first span, all of whose keys it sees: a sample of them sets the softmax base.
+        #[inline]
+        fn attend_sampled(&self, device: &mut Device, running: &mut Running) -> Product {
+            type Sampled =
+                DmTensor<bf16, Chips, Cluster, Slices, m![Groups, Queries % 128, Keys % 16]>;
+            type Stream = m![Queries % 16 / 2, Queries % 128 / 16, Groups, Head / 16];
+            type Sums = m![Queries % 16 / 2, Queries % 128 / 16, Groups, Keys % 16 / 8];
+            let scale = f32::from_bits(SCALE as u32);
+            let mut weights = Weights::new();
+            let mut product = Product::new();
+            #[unroll]
+            for head in 0..2 {
+                // The first sixteen keys that a slice holds.
+                let sample = register::<
+                    TrfTensor<
+                        bf16,
+                        Chips,
+                        Cluster,
+                        Slices,
+                        m![Keys % 8],
+                        m![Head / 16, Keys % 16 / 8, Head % 16],
+                    >,
+                    _,
+                >(
+                    device,
+                    self.span
+                        .keys
+                        .view()
+                        .tile::<m![KvHeads % 2], 1, m![KvHeads % 2 = 1 # 2, Keys % 64, Head]>(head)
+                        .tile::<m![Keys % 64 / 16], 1, m![
+                            KvHeads % 2 = 1 # 2,
+                            Keys % 64 / 16 = 1 # 4,
+                            Keys % 16,
+                            Head
+                        ]>(0),
+                );
+                let raw = contract(
+                    device,
+                    Contract::<
+                        Sampled,
+                        { Transport::Switch(Tu::Main) },
+                        Nest<
+                            Routed<
+                                Stream,
+                                Packets<
+                                    m![{ Stream }, Queries % 2],
+                                    m![Head % 16],
+                                    m![Head % 16],
+                                    m![Queries % 16 / 2, Head / 16],
+                                    m![Queries % 2, Head % 16],
+                                >,
+                            >,
+                            Packets<m![{ Stream }, Keys % 16 / 8], m![Queries % 2, Head % 16]>,
+                            Packets<Sums, m![Queries % 2]>,
+                            Packets<m![{ Sums }, Queries % 2], m![Keys % 8]>,
+                        >,
+                    >::then(LaneMode::Interleaved, |x| {
+                        x.plain().narrow().mul(scale).widen()
+                    }),
+                    ((self.queries[head].view(), SPREAD), &sample, ()),
+                );
+                let values = self.span.register_values(device, head);
+                let key = self.span.register_keys(device, head);
+                let peak = reduce(
+                    device,
+                    Reduce::<
+                        { ReduceOp::Max },
+                        Peak,
+                        Along<
+                            Keys,
+                            Packets<m![Groups, Queries % 128, Keys % 16 / 8], m![Keys % 8]>,
+                            m![Groups, Queries % 128],
+                            m![1 # 2],
+                        >,
+                    >::on(|x| x.narrow(), |x| x.pad()),
+                    raw.view(),
+                );
+                let peak = span_peak(device, &peak);
+                if !self.ends {
+                    running.keep(device, &peak, (self.block, head));
+                }
+                let base = register::<Base, _>(device, peak.view());
+                let operands = (&self.queries[head], &key, &base);
+                score_visible(device, scale, operands, (&mut weights, head));
+                weigh(device, (&weights, head), values, &mut product);
+            }
+            product
+        }
+
+        /// A block's later span, all of whose keys it sees.
+        #[inline]
+        fn attend_whole(&self, device: &mut Device, running: &Running) -> Product {
+            let Self {
+                span,
+                queries,
+                block,
+                ..
+            } = self;
+            let scale = f32::from_bits(SCALE as u32);
+            let mut weights = Weights::new();
+            let mut product = Product::new();
+            let key = span.register_keys(device, 0);
+            let base = running.base(device, (*block, 0));
+            let values = span.register_values(device, 0);
+            let operands = (&queries[0], &key, &base);
+            score_visible(device, scale, operands, (&mut weights, 0));
+            let key = span.register_keys(device, 1);
+            weigh(device, (&weights, 0), values, &mut product);
+            let base = running.base(device, (*block, 1));
+            let values = span.register_values(device, 1);
+            let operands = (&queries[1], &key, &base);
+            score_visible(device, scale, operands, (&mut weights, 1));
+            weigh(device, (&weights, 1), values, &mut product);
+            product
+        }
+
+        /// A block's first span when it holds keys the block must not see.
+        #[inline]
+        fn attend_first(
+            &self,
+            device: &mut Device,
+            limits: &Limits,
+            running: &mut Running,
+        ) -> Product {
+            let Self { span, queries, .. } = self;
+            let scale = f32::from_bits(SCALE as u32);
+            let mut weights = Weights::new();
+            let mut product = Product::new();
+            let key = span.register_keys(device, 0);
+            let values = span.register_values(device, 0);
+            let zeros = register::<Excess, _>(device, Fill::<0>);
+            let raw = score(device, scale, &queries[0], &key);
+            let tags = limits.tag(device, &zeros);
+            let key = span.register_keys(device, 1);
+            let mut exponentiate =
+                |device: &mut Device, raw: &Scores, weights: &mut Weights, head: usize| {
+                    let peak = visible_peak(device, raw, &tags);
+                    let peak = span_peak(device, &peak);
+                    visible_exponents(device, (raw, &tags, &peak), (weights, head));
+                    if !self.ends {
+                        running.keep(device, &peak, (self.block, head));
+                    }
+                };
+            exponentiate(device, &raw, &mut weights, 0);
+            weigh(device, (&weights, 0), values, &mut product);
+            let values = span.register_values(device, 1);
+            let raw = score(device, scale, &queries[1], &key);
+            exponentiate(device, &raw, &mut weights, 1);
+            weigh(device, (&weights, 1), values, &mut product);
+            product
+        }
+
+        /// A block's later span when it holds keys the block must not see.
+        #[inline]
+        fn attend_later(&self, device: &mut Device, limits: &Limits, running: &Running) -> Product {
+            let Self {
+                span,
+                queries,
+                block,
+                ..
+            } = self;
+            let scale = f32::from_bits(SCALE as u32);
+            let mut weights = Weights::new();
+            let mut product = Product::new();
+            let key = span.register_keys(device, 0);
+            let base = running.base(device, (*block, 0));
+            let values = span.register_values(device, 0);
+            let zeros = register::<Excess, _>(device, Fill::<0>);
+            let raw = score_hidden(device, scale, (&queries[0], &key, &base));
+            let tags = limits.tag(device, &zeros);
+            let key = span.register_keys(device, 1);
+            clear_hidden(device, (&raw, &tags), (&mut weights, 0));
+            weigh(device, (&weights, 0), values, &mut product);
+            let base = running.base(device, (*block, 1));
+            let values = span.register_values(device, 1);
+            let raw = score_hidden(device, scale, (&queries[1], &key, &base));
+            clear_hidden(device, (&raw, &tags), (&mut weights, 1));
+            weigh(device, (&weights, 1), values, &mut product);
+            product
+        }
+    }
+
+    /// Copies positions, each one later where `odd`.
+    #[inline]
+    fn shift<E: M>(
+        device: &mut Device,
+        positions: &DmTensor<i32, Chips, Cluster, Slices, E>,
+        odd: bool,
+        moved: &mut DmTensor<i32, Chips, Cluster, Slices, E>,
+    ) {
+        if odd {
+            zip_with(
+                device,
+                ZipWith::<DmTensor<i32, _, _, _, E>>::words(|x, ()| x.add(1)),
+                (positions.view(), (), moved.view_mut()),
+            );
+        } else {
+            contramap::<DmTensor<_, _, _, _, E>, { Transport::Direct(Tu::Main) }, (), _>(
+                device,
+                (positions.view(), moved.view_mut()),
+            );
+        }
+    }
+
+    /// The keys, or the values, of a span.
+    fn tokens(
+        landed: &Landed,
+        kv: usize,
+    ) -> DmTensorView<
+        '_,
+        f8e4m3,
+        Chips,
+        Cluster,
+        Slices,
+        m![Keys % 64, KeyValue = 1 # 2, KvHeads % 2, Head],
+    > {
+        // SAFETY: the blocks of a slice's 64 keys lie together.
+        unsafe {
+            landed
+                .view()
+                .reshape::<Chips, Cluster, Slices, m![Keys % 64, KeyValue, KvHeads % 2, Head]>()
+        }
+        .tile::<m![KeyValue], 1, m![Keys % 64, KeyValue = 1 # 2, KvHeads % 2, Head]>(kv)
+    }
+
+    fn score(device: &mut Device, scale: f32, query: &Query, key: &KeyRegister) -> Scores {
+        contract(
+            device,
+            Scoring::<Scores>::then(LaneMode::Interleaved, |x| {
+                x.plain().narrow().mul(scale).widen()
+            }),
+            ((query.view(), SPREAD), key, ()),
+        )
+    }
+
+    /// Writes `exp(scale * score - base)` as the weights of head `head`, all of whose keys are
+    /// visible.
+    fn score_visible(
+        device: &mut Device,
+        scale: f32,
+        (query, key, base): (&Query, &KeyRegister, &Base),
+        (weights, head): (&mut Weights, usize),
+    ) {
+        contract(
+            device,
+            Scoring::<Weights>::then(LaneMode::Interleaved, |x| {
+                let weights = x.plain().narrow().mul_add(-scale, base).neg_exp().widen();
+                weights.min(CEILING)
+            }),
+            ((query.view(), SPREAD), key, head_mut(weights, head)),
+        );
+    }
+
+    /// `exp(scale * score - base)` of every key, before [`clear_hidden`] zeroes those a query must not
+    /// see.
+    fn score_hidden(
+        device: &mut Device,
+        scale: f32,
+        (query, key, base): (&Query, &KeyRegister, &Base),
+    ) -> Scores {
+        contract(
+            device,
+            Scoring::<Scores>::then(LaneMode::Interleaved, |x| {
+                let weights = x.plain().narrow().mul_add(-scale, base).neg_exp().widen();
+                weights.min(CEILING)
+            }),
+            ((query.view(), SPREAD), key, ()),
+        )
+    }
+
+    /// Largest of the slices' peaks, in every slice of the span.
+    fn span_peak(device: &mut Device, local: &Peak) -> Peak {
+        reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Max },
+                Peak,
+                reduce::Slices<Packets<m![Groups, Queries % 128 / 4], m![Queries % 4, 1 # 2]>>,
+            >::new()
+            .within(reduce::Span(KEY_LEVELS)),
+            local.view(),
+        )
+    }
+
+    /// Largest score of each query over the keys it sees in a slice.
+    fn visible_peak(device: &mut Device, scores: &Scores, tags: &Tags) -> Peak {
+        let mut local = Peak::new();
+        #[unroll]
+        for at in 0..4 {
+            let into = local
+                .view_mut()
+                .tile::<m![Groups], 1, m![Groups = 1 #{!} 4, Queries % 128, 1 # 2]>(at);
+            reduce(
+                device,
+                Reduce::<
+                    { ReduceOp::Max },
+                    Peak,
+                    Along<
+                        Keys,
+                        Packets<m![Queries % 128, Keys % 64 / 8], m![Keys % 8]>,
+                        m![Queries % 128],
+                        m![1 # 2],
+                    >,
+                >::untagged(
+                    |x| {
+                        x.tagged(tags)
+                            .select(HIDDEN.into(), f32::from_bits(LOWEST))
+                            .narrow()
+                    },
+                    |m| m.pad(),
+                ),
+                (group(scores, at), into),
+            );
+        }
+        local
+    }
+
+    /// Writes `exp(score - peak)` of the keys each query sees as the weights of head `head`.
+    fn visible_exponents(
+        device: &mut Device,
+        (scores, tags, peak): (&Scores, &Tags, &Peak),
+        (weights, head): (&mut Weights, usize),
+    ) {
+        let top_of = |device: &mut Device, at: usize| {
+            register::<VrfTensor<f32, Chips, Cluster, Slices, m![Queries % 128, 1 # 2]>, _>(
+                device,
+                peak.view()
+                    .tile::<m![Groups], 1, m![Groups = 1 # 4, Queries % 128, 1 # 2]>(at),
+            )
+        };
+        let tops = [
+            top_of(device, 0),
+            top_of(device, 1),
+            top_of(device, 2),
+            top_of(device, 3),
+        ];
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "device unrolling requires indexed loops"
+        )]
+        #[unroll]
+        for at in 0..4 {
+            zip_with(
+                device,
+                ZipWith::<DmTensor<bf16, Chips, Cluster, Slices, m![Queries % 128, Keys % 64]>>::eights(
+                    |x, (tags, top)| {
+                        x.tagged(tags)
+                            .select(HIDDEN.into(), f32::from_bits(LOWEST))
+                            .narrow()
+                            .sub(top)
+                            .exp()
+                            .widen()
+                            .min(CEILING)
+                    },
+                ),
+                (
+                    group(scores, at),
+                    (tags, &tops[at]),
+                    group_mut(weights, (head, at)),
+                ),
+            );
+        }
+    }
+
+    /// Writes the weights of head `head` with those of hidden keys zeroed.
+    fn clear_hidden(
+        device: &mut Device,
+        (raw, tags): (&Scores, &Tags),
+        (weights, head): (&mut Weights, usize),
+    ) {
+        #[unroll]
+        for at in 0..4 {
+            zip_with(
+                device,
+                ZipWith::<DmTensor<bf16, Chips, Cluster, Slices, m![Queries % 128, Keys % 64]>>::eights(
+                    |x, tags| x.tagged(tags).select(HIDDEN.into(), 0.0f32),
+                ),
+                (group(raw, at), tags, group_mut(weights, (head, at))),
+            );
+        }
+    }
+
+    /// Sums a span's values and ones by the weights of head `head`.
+    fn weigh(
+        device: &mut Device,
+        (weights, head): (&Weights, usize),
+        values: ValueRegister,
+        product: &mut Product,
+    ) {
+        type Fetch = m![
+            Queries % 16,
+            Channels / 16,
+            Queries % 128 / 16,
+            Groups / 2,
+            Keys % 64 / 16
+        ];
+        type Totals = m![
+            Queries % 16,
+            Channels / 16,
+            Queries % 128 / 16,
+            Groups / 2,
+            Channels % 16 / 8
+        ];
+        let weights = weights.view().tile::<m![KvHeads % 2], 1, m![
+            KvHeads % 2 = 1 # 2,
+            Groups,
+            Queries % 128,
+            Keys % 64
+        ]>(head);
+        let product = product
+            .view_mut()
+            .tile::<m![KvHeads % 2], 1, m![KvHeads % 2 = 1 #{!} 2, Queries % 16, Channels]>(head);
+        contract(
+            device,
+            Contract::<
+                Product,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Packets<
+                        m![{ Fetch }, Groups % 2],
+                        m![Keys % 16],
+                        m![Keys % 16],
+                        Fetch,
+                        m![Groups % 2, Keys % 16],
+                    >,
+                    Packets<m![{ Fetch }, Channels % 16 / 8], m![Groups % 2, Keys % 16]>,
+                    Packets<Totals, m![Groups % 2]>,
+                    Packets<m![{ Totals }, Groups % 2], m![Channels % 8]>,
+                >,
+            >::then(LaneMode::Interleaved, |x| {
+                x.reduce_slices::<{ ReduceOp::Sum }, _, m![Queries % 16, Channels / 8]>()
+            }),
+            (weights, &values, product),
+        );
+    }
+
+    fn head_mut(
+        weights: &mut Weights,
+        head: usize,
+    ) -> DmTensorViewMut<
+        '_,
+        bf16,
+        Chips,
+        Cluster,
+        Slices,
+        m![KvHeads % 2 = 1 #{!} 2, Groups, Queries % 128, Keys % 64],
+    > {
+        weights.view_mut().tile::<m![KvHeads % 2], 1, m![
+            KvHeads % 2 = 1 #{!} 2,
+            Groups,
+            Queries % 128,
+            Keys % 64
+        ]>(head)
+    }
+
+    fn group(
+        scores: &Scores,
+        at: usize,
+    ) -> DmTensorView<'_, bf16, Chips, Cluster, Slices, m![Groups = 1 # 4, Queries % 128, Keys % 64]>
+    {
+        scores
+            .view()
+            .tile::<m![Groups], 1, m![Groups = 1 # 4, Queries % 128, Keys % 64]>(at)
+    }
+
+    fn group_mut(
+        weights: &mut Weights,
+        (head, group): (usize, usize),
+    ) -> DmTensorViewMut<
+        '_,
+        bf16,
+        Chips,
+        Cluster,
+        Slices,
+        m![KvHeads % 2 = 1 #{!} 2, Groups = 1 #{!} 4, Queries % 128, Keys % 64],
+    > {
+        head_mut(weights, head).tile::<m![Groups], 1, m![
+            KvHeads % 2 = 1 #{!} 2,
+            Groups = 1 #{!} 4,
+            Queries % 128,
+            Keys % 64
+        ]>(group)
+    }
+
+    /// Loads a block's rows by head.
+    #[inline]
+    fn load_queries(device: &mut Device, chunk: &Chunk<'_>, block: usize) -> [Query; 2] {
+        let load = |device: &mut Device, head: usize| {
+            dma::<Query, _>(
+                device,
+                chunk
+                    .query
+                    .view()
+                    .tile::<m![MaxRows], { Queries::SIZE }, m![
+                        MaxRows = 1024 # MaxRows,
+                        KvHeads,
+                        Groups,
+                        Head
+                    ]>(block * Queries::SIZE)
+                    .relabel::<Chips, m![Queries # MaxRows, KvHeads, Groups, Head]>()
+                    .tile::<m![KvHeads % 2], 1, m![
+                        Queries # MaxRows,
+                        KvHeads / 2,
+                        KvHeads % 2 = 1 # 2,
+                        Groups,
+                        Head
+                    ]>(head),
+            )
+        };
+        [load(device, 0), load(device, 1)]
+    }
+
+    /// Attends the chunk, every block over each span up to the one that holds its last row.
+    pub(super) fn attend<const ROWS: usize>(
+        device: &mut Device,
+        chunk: Chunk<'_>,
+        inv: &HbmTensor<f32, Chips, ScaleScalar>,
+    ) -> Attended {
+        const SPAN: usize = Keys::SIZE;
+        const BLOCK: usize = Queries::SIZE;
+        let Chunk { rows, history, .. } = chunk;
+        let pairs = rows.div_ceil(2 * Wide::SIZE);
+        let blocks = rows.div_ceil(BLOCK).min(const { ROWS.div_ceil(BLOCK) });
+        let spans = (history + rows)
+            .div_ceil(SPAN)
+            .min(causal::Reach::<AttnWindows>::SIZE / SPAN);
+        let ahead = history.div_ceil(BLOCK);
+        let mut out = Attended::new();
+
+        let inv = dma::<DmTensor<f32, Chips, Cluster, RowSlices, ScaleScalar>, _>(device, inv);
+        let mut landed = Landed::new();
+        Span::load(device, &chunk, 0, &mut landed);
+        let mut loaded = Span {
+            keys: Key::new(),
+            values: register(device, Fill::<{ ONE.to_bits() as u32 }>),
+        };
+        let mut running = Running {
+            peaks: DmTensor::new(),
+            products: DmTensor::new(),
+        };
+
+        let finish = |device: &mut Device, product: &Product, own: &mut HeadSpill, block: usize| {
+            store_heads::<
+                Blocks,
+                Queries,
+                Channels,
+                _,
+                _,
+                _,
+                _,
+                m![KvHeads % 2, Head / 64, Queries % 16, Head % 64],
+            >(device, product, &inv, own, block);
+        };
+        let ends = |block: usize| ((block + ahead) / (SPAN / BLOCK)).min(spans - 1);
+        let from = |span: usize| {
+            let reach = span * (SPAN / BLOCK);
+            reach - reach.min(ahead)
+        };
+
+        for span in 0..spans - 1 {
+            for at in 0..(blocks - from(span)).min(const { ROWS.div_ceil(BLOCK) }) {
+                let block = from(span) + at;
+                if at == 0 {
+                    loaded.decode(device, &landed);
+                }
+                let queries = load_queries(device, &chunk, block);
+                if at == 0 {
+                    Span::load(device, &chunk, span + 1, &mut landed);
+                }
+                let visit = Visit {
+                    span: &loaded,
+                    queries,
+                    at: span,
+                    block,
+                    ends: ends(block) == span,
+                };
+                visit.run(device, &chunk, &mut running, |device, product, held| {
+                    if ends(block) == span {
+                        finish(device, product, &mut out.own, block);
+                    } else {
+                        keep_product(device, product, held, block);
+                    }
+                });
+            }
+        }
+        let span = spans - 1;
+        let ended = from(span);
+        for block in 0..ended.min(const { ROWS.div_ceil(BLOCK) - 1 }) {
+            share_heads(device, &out.own, &mut out.all, 2 * block);
+            share_heads(device, &out.own, &mut out.all, 2 * block + 1);
+        }
+        let mut last = |device: &mut Device, block: usize, first: bool, out: &mut Attended| {
+            if first {
+                loaded.decode(device, &landed);
+            }
+            let visit = Visit {
+                span: &loaded,
+                queries: load_queries(device, &chunk, block),
+                at: span,
+                block,
+                ends: true,
+            };
+            visit.run(device, &chunk, &mut running, |device, product, _| {
+                finish(device, product, &mut out.own, block);
+            });
+        };
+        for at in 0..(blocks - 1 - ended).min(const { ROWS.div_ceil(BLOCK) - 1 }) {
+            let block = ended + at;
+            last(device, block, at == 0, &mut out);
+            share_heads(device, &out.own, &mut out.all, 2 * block);
+            share_heads(device, &out.own, &mut out.all, 2 * block + 1);
+        }
+        let block = blocks - 1;
+        last(device, block, block == ended, &mut out);
+        if const { ROWS > 2 * Wide::SIZE } {
+            share_heads(device, &out.own, &mut out.all, 2 * block);
+        }
+        share_heads(device, &out.own, &mut out.tail, pairs - 1);
+        out
+    }
 }
 
-/// One query block over one resident span.
-struct Visit {
-    span: usize,
+/// The `N` positions from `at`, by `X`.
+fn window<X: AxisName, const N: usize>(
+    table: &causal::PositionTable<AttnWindows, Chips>,
+    at: usize,
+) -> HbmTensorView<'_, i32, Chips, m![{ Symbol<X> } # ({ Symbol<causal::Reach<AttnWindows>> })]> {
+    type All = m![{ Symbol<causal::Reach<AttnWindows>> }];
+    view::relabel(
+        table
+            .view()
+            .tile::<All, N, m![{ All } = { N } # ({ All })]>(at),
+    )
+}
+
+/// Sum of two unnormalized products.
+fn add_products<C: M, S: M, R1: M + 'static, R2: M + 'static, Channels: AxisName>(
+    device: &mut Device,
+    earlier: &DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+    product: &DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+) -> DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]> {
+    zip_with(
+        device,
+        ZipWith::<
+            DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+            Interleave<m![{ R1 }, { R2 }], m![Channels / 8]>,
+        >::eights(|pair, ()| pair.zip_add()),
+        (earlier.view(), product.view(), ()),
+    )
+}
+
+/// Keeps a block's unnormalized products as its running ones.
+fn keep_product<C: M, S: M, Blocks: AxisName, R1: M, R2: M, Channels: AxisName>(
+    device: &mut Device,
+    product: &DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+    sums: &mut DmTensor<f32, Chips, C, S, m![Blocks, { R1 }, { R2 }, Channels]>,
     block: usize,
-    history: usize,
-    /// Whether this is the block's last span.
-    ends: bool,
+) {
+    let into = sums
+        .view_mut()
+        .tile::<m![Blocks], 1, m![Blocks = 1 #{!} Blocks, { R1 }, { R2 }, Channels]>(block);
+    contramap::<
+        DmTensor<_, _, _, _, m![{ R1 }, { R2 }, Channels]>,
+        { Transport::Direct(Tu::Main) },
+        (),
+        _,
+    >(device, (product.view(), into));
 }
 
-impl Visit {
-    fn run(
-        self,
-        device: &mut Device,
-        operands: SpanOperands<'_>,
-        pages: &AttnPages,
-        running: &mut Running,
-        mut settle: impl FnMut(&mut Device, &SpanProduct, &mut SpanProducts),
-    ) {
-        use resident::*;
-        let Self {
-            span,
-            block,
-            history,
-            ends,
-        } = self;
-        let start = history + block * resident::Queries::SIZE;
-        let keys = span * resident::Keys::SIZE;
-        // Whether every key of the span is before the block's first row.
-        let whole = keys + resident::Keys::SIZE <= start;
-        if span == 0 {
-            if whole {
-                let product = attend_sampled(device, operands, (block, ends), running);
-                settle(device, &product, &mut running.products);
-            } else {
-                let limits = Limits::land(device, pages, (keys, start));
-                let product = attend_first(device, operands, &limits, (block, ends), running);
-                settle(device, &product, &mut running.products);
-            }
-        } else {
-            if whole {
-                let product = attend_whole(device, operands, block, running);
-                let before = held_product(device, &running.products, block);
-                let sum = add_products(device, &before, &product);
-                settle(device, &sum, &mut running.products);
-            } else {
-                let limits = Limits::land(device, pages, (keys, start));
-                let product = attend_later(device, operands, &limits, block, running);
-                let before = held_product(device, &running.products, block);
-                let sum = add_products(device, &before, &product);
-                settle(device, &sum, &mut running.products);
-            }
-        }
+/// Divides a block's products by their softmax mass and stores them as codes under `inv`, the rows of
+/// each half head side by side as `Grouped`.
+fn store_heads<
+    Blocks: AxisName,
+    Queries: AxisName,
+    Channels: AxisName,
+    C: M,
+    S: M,
+    R1: M + 'static,
+    R2: M + 'static,
+    Grouped: M,
+>(
+    device: &mut Device,
+    product: &DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+    inv: &DmTensor<f32, Chips, C, S, ScaleScalar>,
+    own: &mut HeadSpill,
+    block: usize,
+) {
+    let ones = product
+        .view()
+        .tile::<m![Channels], 8, m![{ R1 }, { R2 }, Channels = 8 # Channels]>(Head::SIZE);
+    // SAFETY: every ones channel carries the row's softmax mass.
+    let mass = unsafe { ones.reshape::<Chips, C, S, m![{ R1 }, { R2 }, [1 # 8] # Channels]>() };
+    let mass = register::<VrfTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, 1 # 8]>, _>(device, mass);
+    let inv = register::<VrfTensor<f32, Chips, C, S, ScaleScalar>, _>(device, inv);
+    // SAFETY: a head's channels precede the ones.
+    let values = unsafe {
+        product
+            .view()
+            .reshape::<Chips, C, S, m![{ R1 }, { R2 }, Head # Channels]>()
+    };
+    let coded = zip_with(
+        device,
+        ZipWith::<DmTensor<f8e4m3, Chips, C, S, m![{ R1 }, { R2 }, Head]>>::on(|x, (inv, mass)| {
+            x.mul(inv).div(mass)
+        }),
+        (values, (&inv, &mass)),
+    );
+    let grouped = contramap::<
+        DmTensor<f8e4m3, Chips, C, S, Grouped>,
+        { Transport::Direct(Tu::Main) },
+        (),
+        _,
+    >(device, coded.view());
+    let into = own
+        .view_mut()
+        .relabel::<Chips, m![
+            Blocks,
+            Queries / 256,
+            { Symbol<LocalKvHeads> },
+            Groups,
+            Head / 64,
+            Queries % 256,
+            Head % 64
+        ]>()
+        .tile::<m![Blocks], 1, m![
+            Blocks = 1 #{!} Blocks,
+            Queries / 256,
+            { Symbol<LocalKvHeads> },
+            Groups,
+            Head / 64,
+            Queries % 256,
+            Head % 64
+        ]>(block);
+    contramap::<_, { Transport::Tdma }, (), _>(device, (grouped.view(), into));
+}
+
+/// Copies pair `at` of this chip's heads to both chips with one broadcast.
+fn share_heads(device: &mut Device, own: &HeadSpill, all: &mut SharedSpill, at: usize) {
+    type Pairs = m![MaxRows / 512];
+    // SAFETY: every chip receives both halves, and pairs are disjoint.
+    let into = unsafe {
+        all.view_mut()
+            .reshape::<Broadcast<2>, m![{ Pairs }, { Chips }, { PairHeads }]>()
     }
+    .tile::<Pairs, 1, m![{ Pairs } = 1 #{!} ({ Pairs }), { Chips }, { PairHeads }]>(at);
+    let from = own
+        .view()
+        .relabel::<Chips, m![{ Pairs }, { PairHeads }]>()
+        .tile::<Pairs, 1, m![{ Pairs } = 1 # ({ Pairs }), { PairHeads }]>(at);
+    contramap::<_, { Transport::Pdma }, (), _>(device, (from, into));
 }
 
-type SpanProducts = resident::Products<Chips, MaxRows, LocalKvHeads, Groups, Head>;
-
-/// The positions of a span's keys and a block's rows, from the smaller of their starts.
-struct Limits {
-    keys: resident::KeyPos<Chips, LocalKvHeads>,
-    rows: resident::RowPos<Chips, LocalKvHeads>,
-    /// Whether each starts one after the even position it was loaded from.
-    odd: (bool, bool),
+/// Loads the first `T` rows of fill `fill` of every head, by half head.
+fn load_heads<T: AxisName>(device: &mut Device, all: &SharedSpill, fill: usize) -> ORepDm<T> {
+    type Pairs = m![MaxRows / 512];
+    type Part<T> = Symbol<Tiles<Wide, T>>;
+    type Rows<T> = m![Queries % 16, Head / 64, { Part<T> }, T, Head % 64];
+    // SAFETY: `Queries` is the chip's half, then its key-value heads and their groups.
+    let pairs = unsafe {
+        all.view()
+            .reshape::<Chips, m![{ Pairs }, Queries / 16, FillPair, { Rows<T> }]>()
+    };
+    dma(
+        device,
+        pairs
+            .tile::<Pairs, 1, m![{ Pairs } = 1 # ({ Pairs }), Queries / 16, FillPair, { Rows<T> }]>(
+                fill / 2,
+            )
+            .tile::<m![FillPair], 1, m![
+                { Pairs } = 1 # ({ Pairs }),
+                Queries / 16,
+                FillPair = 1 # 2,
+                { Rows<T> }
+            ]>(fill % 2)
+            .tile::<Part<T>, 1, m![
+                { Pairs } = 1 # ({ Pairs }),
+                Queries / 16,
+                FillPair = 1 # 2,
+                Queries % 16,
+                Head / 64,
+                { Part<T> } = 1 # ({ Part<T> }),
+                T,
+                Head % 64
+            ]>(0),
+    )
 }
-
-impl Limits {
-    #[inline]
-    fn land(device: &mut Device, pages: &AttnPages, (keys, rows): (usize, usize)) -> Self {
-        let base = keys.min(rows);
-        let (keys, rows) = (keys - base, rows - base);
-        Self {
-            keys: land_positions::<resident::Keys, _, _, _, _, _>(
-                device,
-                &pages.positions,
-                keys - keys % 2,
-            ),
-            rows: land_positions::<resident::Queries, _, _, _, _, _>(
-                device,
-                &pages.positions,
-                rows - rows % 2,
-            ),
-            odd: (keys % 2 == 1, rows % 2 == 1),
-        }
-    }
-
-    /// Tags the keys after each row.
-    #[inline]
-    fn tag(
-        &self,
-        device: &mut Device,
-        zeros: &resident::ExcessI32<Chips, LocalKvHeads>,
-    ) -> SpanTags {
-        use resident::*;
-        let (mut keys, mut rows) = (DmTensor::new(), DmTensor::new());
-        if self.odd.0 {
-            shift_positions::<1, _, _, _, _>(device, &self.keys, &mut keys);
-        } else {
-            shift_positions::<0, _, _, _, _>(device, &self.keys, &mut keys);
-        }
-        let keys = position_operand(device, &keys);
-        if self.odd.1 {
-            shift_positions::<1, _, _, _, _>(device, &self.rows, &mut rows);
-        } else {
-            shift_positions::<0, _, _, _, _>(device, &self.rows, &mut rows);
-        }
-        let bound = bound_rows(device, &rows);
-        let grid = key_grid(device, zeros, &keys);
-        let excess = past_bound(device, &grid, &bound);
-        hidden_tags(device, &excess)
-    }
-}
-
-type SpanOperands<'a> = (&'a SpanKeys, &'a SpanValues, &'a [BlockQueries; 2]);
-type SpanProduct = resident::Output<Chips, LocalKvHeads, Groups, Head>;
 
 /// Moves tensors by `Tdma` into the layout the caller names or infers.
 fn dma<Dst, Args>(device: &mut Device, args: Args) -> Dst
@@ -716,16 +2370,60 @@ fn fill_mut<D: MaterializableScalar, C: M, S: M, E: M>(
         .tile::<m![Fills], 1, m![Fills = 1 #{!} Fills, { E }]>(f)
 }
 
+/// Fill `f` of the running residual in FP32.
+fn register_fill(
+    device: &mut Device,
+    residual: &RowsAllDm<bf16, Wide>,
+    f: usize,
+) -> NormVrfT<Wide> {
+    contramap::<NormVrfT<Wide>, { Transport::Direct(Tu::Sub) }, FillPackets, _>(
+        device,
+        fill_of(residual, f),
+    )
+}
+
+/// Adds fill `f` of `x` to that of the residual.
+fn add_fill(
+    device: &mut Device,
+    residual: &mut RowsAllDm<bf16, Wide>,
+    f: usize,
+    x: &RowsAllDm<bf16, Wide>,
+) {
+    let before = register_fill(device, residual, f);
+    map(
+        device,
+        Map::<
+            DmTensor<bf16, _, _, _, m![Fills = 1 #{!} Fills, { RowElem<Wide> }, Hidden % 80]>,
+            FillPackets,
+        >::on(|x| x.plus(&before)),
+        (fill_of(x, f), fill_mut(residual, f)),
+    );
+}
+
+/// Adds fill `f` of `x` and of `y` to that of the residual, rounded once.
+fn add_fills(
+    device: &mut Device,
+    residual: &mut RowsAllDm<bf16, Wide>,
+    f: usize,
+    (x, y): (&RowsAllDm<bf16, Wide>, &RowsAllDm<bf16, Wide>),
+) {
+    let before = register_fill(device, residual, f);
+    zip_with(
+        device,
+        ZipWith::<
+            DmTensor<bf16, _, _, _, m![Fills = 1 #{!} Fills, { RowElem<Wide> }, Hidden % 80]>,
+            Interleave<m![{ RowElem<Wide> }, Hidden % 80 / 8]>,
+        >::eights(|pair, before| pair.narrow().zip_add().widen().plus(before)),
+        (fill_of(x, f), fill_of(y, f), &before, fill_mut(residual, f)),
+    );
+}
+
 /// Fills a register file from DM on `Sub`.
 fn register<Dst, Args>(device: &mut Device, args: Args) -> Dst
 where
     Contramap<Dst, { Transport::Direct(Tu::Sub) }>: Command<Args, Output = Dst>,
 {
     contramap::<Dst, { Transport::Direct(Tu::Sub) }, (), _>(device, args)
-}
-
-fn local_sq_tile<T: AxisName>(device: &mut Device, res: &NormDmT<bf16, T>) -> RedDmT<T> {
-    square_sum::<Hidden, _, _, _, _, _, _>(device, res)
 }
 
 fn rms_norm_encode<T: AxisName>(
@@ -736,19 +2434,87 @@ fn rms_norm_encode<T: AxisName>(
 ) -> NormDmT<f8e4m3, T> {
     let gain_dm = dma::<GainDmT<T>, _>(device, gain_hbm);
     let inv_dm = dma::<RedScaleDmT<T>, _>(device, inv_hbm);
-    let local_sq = local_sq_tile::<T>(device, res);
+    let local_sq = reduce(
+        device,
+        Reduce::<
+            { ReduceOp::Sum },
+            RedDmT<T>,
+            Along<
+                Hidden,
+                Packets<m![{ RowElem<T> }, Hidden % 80 / 8], m![Hidden % 8]>,
+                RowElem<T>,
+                m![1 # 8],
+                Everywhere,
+            >,
+        >::on(|x| x.narrow().square(), |sum| sum.pad()),
+        res.view(),
+    );
     let peer_sq = contramap::<RedDmT<T>, { Transport::Tdma }, Permute<PEER>, _>(device, &local_sq);
     let inv_vrf = register::<RedScaleVrfT<T>, _>(device, &inv_dm);
     let total_sq = add_tile::<{ Tu::Main }, _, _, _, _, _>(device, local_sq.view(), peer_sq.view());
-    let inv_bcast: BcastDmT<T> = inv_norm::<{ Hidden::SIZE }, _, _, _, _, _, _>(
+    type Sums<T> = m![{ Symbol<Flat<m![{ RowElem<T> }, 1 # 8]>> }];
+    // SAFETY: flattening keeps every sum in its slice and drops the padding between them.
+    let sums = unsafe {
+        total_sq
+            .view()
+            .reshape::<Chips, RowCluster<T>, m![{ RowSlices<T> }, 1 # 32], Sums<T>>()
+    };
+    let inv_rms = reduce(
         device,
-        &total_sq,
-        &inv_vrf,
-        f32::from_bits(EPSILON as u32),
+        Reduce::<
+            { ReduceOp::Sum },
+            DmTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 32], Sums<T>>,
+            reduce::Slices<Packets<m![{ Sums<T> } / 8], m![{ Sums<T> } % 8]>>,
+        >::before(|x| {
+            x.narrow()
+                .mul(const { 1.0 / Hidden::SIZE as f32 })
+                .add(f32::from_bits(EPSILON as u32))
+                .sqrt()
+                .rdiv(&inv_vrf)
+                .widen()
+        }),
+        sums,
     );
+    // SAFETY: the inverse of the flattening above.
+    let inv_bcast: BcastDmT<T> = unsafe { inv_rms.reshape() };
     let gain_vrf = register::<GainVrfT<T>, _>(device, &gain_dm);
     let inv_rms_vrf = register::<InvRmsVrfT<T>, _>(device, &inv_bcast);
-    encode_by_product(device, res, &inv_rms_vrf, &gain_vrf)
+    zip_with(
+        device,
+        ZipWith::<NormDmT<f8e4m3, T>>::eights(|x, (inv_rms, gain)| {
+            x.plain().narrow().mul(inv_rms).mul1(gain).widen()
+        }),
+        (res.view(), (&inv_rms_vrf, &gain_vrf)),
+    )
+}
+
+/// Codes of the MLP product under the down projection's reciprocal scale, whose rows lie together in
+/// each part that a slice of the down projection reads.
+fn encode_product<const UNIT: Tu, T: AxisName>(
+    device: &mut Device,
+    product: &MlpOutDm<T>,
+    inv: &MlpScaleVrf<T>,
+) -> MlpProdDm<T>
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
+    type Features = Symbol<LocalIntermediate>;
+    map(
+        device,
+        Map::<
+            MlpProdDm<T>,
+            Packets<
+                m![{ Features } % 896 / 112, T % 8, { Features } % 112 / 8],
+                m![{ Features } % 112 % 8],
+            >,
+            UNIT,
+        >::fours(|x| x.mul(inv)),
+        product.view().relabel::<Chips, MlpCluster, MlpRed<T>, m![
+            T % 8,
+            { Features } % 896 / 112,
+            { Features } % 112
+        ]>(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -782,8 +2548,18 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
         Contract::<QkvProjDm<T>, { Transport::Direct(Tu::Main) }>::new(),
         (&qkv_trf, &qkv_w, &qkv_sc),
     );
-    let low = load_first_turns::<T, QkvCluster, QkvRed<T>, _, _, _>(device, rot_low);
-    let high = load_first_turns::<T, QkvCluster, QkvRed<T>, _, _, _>(device, rot_high);
+    let turns = |device: &mut Device, rows: &RotRows| {
+        type All<T> = Symbol<Tiles<MaxRows, T>>;
+        dma::<Turns<Chips, QkvCluster, QkvRed<T>, Symbol<OneFill>, T, Head>, _>(
+            device,
+            rows.view()
+                .relabel::<Chips, m![{ All<T> }, T, Head]>()
+                .tile::<All<T>, 1, m![{ All<T> } = 1 # ({ All<T> }), T, Head]>(0)
+                .relabel::<Chips, m![OneFill # ({ All<T> }), T, Head]>(),
+        )
+    };
+    let low = turns(device, rot_low);
+    let high = turns(device, rot_high);
     let o_sc_dm = dma::<OScaleDm<T>, _>(device, &Depth::layer(&stack.o_scale, l));
     let o_w = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
     let turned = turn(device, &qkv_dm, (&low, &high), 0);
@@ -801,8 +2577,19 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
         let attn_dm = dma::<AttnOutDmT<bf16, T>, _>(device, (&out, 0usize));
         let o_inv_dm = dma::<AttnInvDmT<T>, _>(device, &Depth::layer(&stack.o_inv, l));
         let o_inv_vrf = register::<AttnInvVrfT<T>, _>(device, &o_inv_dm);
-        let attn_fp8 = encode::<{ Tu::Main }, { Quantization::Fp8Tensor }, _, _, _, _, _, _>(
-            device, &attn_dm, &o_inv_vrf,
+        let attn_fp8 = map(
+            device,
+            Map::<
+                AttnOutDmT<f8e4m3, T>,
+                Packets<
+                    m![{ RowElem<T> }, Head % 64 / 8],
+                    m![Head % 8],
+                    m![Head % 8],
+                    m![{ RowElem<T> }, Head % 64 / 16],
+                    m![Head % 16],
+                >,
+            >::on(|x| x.fp(|x| x.mul(&o_inv_vrf))),
+            attn_dm.view(),
         );
         let o_spill = gather::<OSpillTile<T>, _>(device, &attn_fp8);
         dma::<ORepDm<T>, _>(device, &o_spill)
@@ -819,11 +2606,11 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
         };
         let inv = Depth::layer(&stack.o_inv, l);
         let attended = if history == 0 {
-            attend_streamed::<{ Wide::SIZE }, _>(device, chunk, &inv, |_| ()).0
+            streamed::attend::<{ Wide::SIZE }, _>(device, chunk, &inv, |_| ()).0
         } else {
-            attend_resident::<{ Wide::SIZE }>(device, chunk, &inv)
+            resident::attend::<{ Wide::SIZE }>(device, chunk, &inv)
         };
-        load_heads::<Queries, T, OCluster, OSlices, _, _, _, _, _>(device, &attended.tail, 0)
+        load_heads::<T>(device, &attended.tail, 0)
     };
     let o_sc = register::<OScaleVrf<T>, _>(device, &o_sc_dm);
     let o_trf = register::<OTrf<T>, _>(device, &o_rep);
@@ -872,8 +2659,7 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
     let down_w = dma::<DownWeightDm, _>(device, &down_hbm);
     let sw = swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &g, &u);
     let down_inv_vrf = register::<MlpScaleVrf<T>, _>(device, &down_inv_dm);
-    let q: MlpProdDm<T> =
-        encode_chunks::<{ Tu::Main }, _, _, _, _, _, _, _, _>(device, &sw, &down_inv_vrf);
+    let q: MlpProdDm<T> = encode_product::<{ Tu::Main }, T>(device, &sw, &down_inv_vrf);
     let down_spill = dma::<MlpDownSpillTile<T>, _>(device, &q);
 
     let down_rep = dma::<DownRepDm<T>, _>(device, &down_spill);
@@ -890,7 +2676,13 @@ fn run_tile_layer<'c, T: AxisName, const L: usize>(
     let s0 = dma::<NormDmT<bf16, T>, _>(device, &down_own);
     let s1 = land_half::<T>(device, &down_peer);
     let prev_vrf = register::<NormVrfT<T>, _>(device, &res1);
-    let res2 = add_carried(device, &s0, &s1, &prev_vrf);
+    let res2 = zip_with(
+        device,
+        ZipWith::<NormDmT<bf16, T>, Interleave<m![{ RowElem<T> }, Hidden % 80 / 8]>>::eights(
+            |pair, before| pair.narrow().zip_add().widen().plus(before),
+        ),
+        (s0.view(), s1.view(), &prev_vrf),
+    );
 
     let (res2, next_coded) = if l + 1 < L {
         let r = res2;
@@ -1133,128 +2925,6 @@ fn send_sums(device: &mut Device, y: &DownOutDm<Wide>) -> Sums {
     Sums { own, peer }
 }
 
-/// Attends a chunk without history: spans of 512 keys stream past blocks of 512 rows.
-///
-/// Span `s` ends block `s`, whose diagonal it holds, and adds to every later block.
-fn attend_streamed<const ROWS: usize, Beside>(
-    device: &mut Device,
-    chunk: Chunk<'_>,
-    inv: &HbmTensor<f32, Chips, ScaleScalar>,
-    beside: impl FnOnce(&mut Device) -> Beside,
-) -> (Attended, Beside) {
-    use streamed::*;
-    type Kv = LocalKvHeads;
-    const WIDTH: usize = streamed::Keys::<LocalKvHeads>::SIZE;
-    const LAST: i32 = WIDTH as i32 - 1;
-    const LAST_ODD: i32 = WIDTH as i32 - 2;
-    let Chunk {
-        query,
-        cache,
-        pages,
-        rows,
-        ..
-    } = chunk;
-    let blocks = rows.div_ceil(WIDTH).min(const { ROWS.div_ceil(WIDTH) });
-    let partial = rows % WIDTH;
-    let mut out = Attended::new();
-
-    let mut state = Streamed {
-        queries: DmTensor::new(),
-        keys: DmTensor::new(),
-        excess: DmTensor::new(),
-        peaks: DmTensor::new(),
-        held: DmTensor::new(),
-        values: contramap::<streamed::Values<Chips, Kv, Head>, { Transport::Direct(Tu::Sub) }, (), _>(
-            &mut *device,
-            Fill::<{ ONE.to_bits() as u32 }>,
-        ),
-    };
-    let inv = dma::<DmTensor<f32, Chips, Cluster<Kv>, Slices<Kv>, ScaleScalar>, _>(device, inv);
-    let spaced: Spaced<Chips, Kv> =
-        land_positions::<streamed::Keys<Kv>, _, _, _, _, _>(device, &pages.positions, 0);
-    let placed: Placed<Chips, Kv> =
-        land_positions::<streamed::Queries<Kv>, _, _, _, _, _>(device, &pages.positions, 0);
-    let mut landed = land_span(device, (&pages.blocks, cache), 0);
-    land_queries(device, query, &mut state.queries, 0);
-    let beside = beside(device);
-    let mut positions = Positions::<Chips, Kv>::new();
-    spread_positions(device, &spaced, &mut positions);
-    limit_none(device, &positions, &mut state.excess);
-    let bound = bound_rows::<0, _, _>(device, &placed);
-    limit_at(device, &positions, &bound, &mut state.excess, DIAGONAL);
-
-    let finish =
-        |device: &mut Device, product: &StreamedProduct, own: &mut HeadSpill, block: usize| {
-            let mass = mass(device, product);
-            let inv = register::<VrfTensor<f32, Chips, Cluster<Kv>, Slices<Kv>, ScaleScalar>, _>(
-                device, &inv,
-            );
-            let coded = divide_coded(device, product, &mass, &inv);
-            let rows = regroup_rows(device, &coded);
-            store_rows(device, &rows, own, block);
-        };
-    for span in 0..(blocks - 1).min(const { ROWS.div_ceil(WIDTH) - 1 }) {
-        decode_keys(device, &landed, &mut state.keys);
-        decode_values(device, &landed, &mut state.values);
-        state.visit(
-            device,
-            (span, span, DIAGONAL),
-            false,
-            |device, product, _| {
-                finish(device, product, &mut out.own, span);
-            },
-        );
-        share_heads(device, &out.own, &mut out.all, span);
-        for at in 0..(blocks - 1 - span).min(const { ROWS.div_ceil(WIDTH) - 1 }) {
-            let block = span + 1 + at;
-            if span == 0 {
-                land_queries(device, query, &mut state.queries, block);
-            }
-            state.visit(
-                device,
-                (span, block, NONE),
-                true,
-                |device, product, held| {
-                    keep_product(device, product, held, block);
-                },
-            );
-        }
-        // A load by index holds the command stream until `beside` has landed, so it comes last.
-        landed = land_span(device, (&pages.blocks, cache), span + 1);
-    }
-    let last = blocks - 1;
-    decode_keys(device, &landed, &mut state.keys);
-    if partial == 0 {
-        decode_values(device, &landed, &mut state.values);
-    } else {
-        // Keys after the last live row hold whatever the cache held.
-        let at = WIDTH - partial;
-        let odd = at % 2;
-        let shifted: Spaced<Chips, Kv> =
-            land_positions::<streamed::Keys<Kv>, _, _, _, _, _>(device, &pages.positions, at - odd);
-        let mut grid = Channelled::<Chips, Kv, Head>::new();
-        if odd == 0 {
-            let distance = dead_distance::<LAST, _, _>(device, &shifted);
-            dead_grid(device, &distance, &mut grid);
-        } else {
-            let distance = dead_distance::<LAST_ODD, _, _>(device, &shifted);
-            dead_grid(device, &distance, &mut grid);
-        }
-        let dead = dead_tags(device, &grid);
-        decode_live_values(device, &landed, &mut state.values, &dead);
-    }
-    state.visit(
-        device,
-        (last, last, DIAGONAL),
-        false,
-        |device, product, _| {
-            finish(device, product, &mut out.own, last);
-        },
-    );
-    share_heads(device, &out.own, &mut out.tail, last);
-    (out, beside)
-}
-
 /// Projects a chunk's attended rows and adds them to the residual.
 #[inline]
 fn project_heads(
@@ -1277,16 +2947,14 @@ fn project_heads(
      -> Option<ORepDm<Wide>> {
         let trf = register::<OTrf<Wide>, _>(device, heads);
         if f >= 2 {
-            accumulate_tile(device, &mut residual, f - 2, &landed);
+            add_fill(device, &mut residual, f - 2, &landed);
         }
         let y = contract(
             device,
             Contract::<OProjDm<Wide>>::new(),
             (&trf, weight, &scale),
         );
-        let next = coming.map(|(from, at)| {
-            load_heads::<Queries, Wide, OCluster, OSlices, _, _, _, _, _>(device, from, at)
-        });
+        let next = coming.map(|(from, at)| load_heads::<Wide>(device, from, at));
         let into = stored.view_mut().tile::<m![Fills], 1, m![
             Fills = 1 #{!} Fills,
             { OCluster },
@@ -1312,8 +2980,7 @@ fn project_heads(
     };
     if pairs > 1 {
         let all = &attended.all;
-        let mut next =
-            load_heads::<Queries, Wide, OCluster, OSlices, _, _, _, _, _>(device, all, 0);
+        let mut next = load_heads::<Wide>(device, all, 0);
         for p in 0..pairs - 1 {
             #[unroll]
             for h in 0..2 {
@@ -1325,300 +2992,13 @@ fn project_heads(
         }
     }
     let tail = &attended.tail;
-    let next =
-        load_heads::<Queries, Wide, OCluster, OSlices, _, _, _, _, _>(device, tail, last - 1);
+    let next = load_heads::<Wide>(device, tail, last - 1);
     if let Some(next) = step(device, last - 1, &next, Some((tail, last))) {
         let _ = step(device, last, &next, None);
     }
-    accumulate_tile(device, &mut residual, last - 1, &landed);
-    accumulate_tile(device, &mut residual, last, &landed);
+    add_fill(device, &mut residual, last - 1, &landed);
+    add_fill(device, &mut residual, last, &landed);
     residual
-}
-
-/// Attends a chunk with history: blocks of 1024 rows stream past spans of 2048 resident keys.
-fn attend_resident<const ROWS: usize>(
-    device: &mut Device,
-    chunk: Chunk<'_>,
-    inv: &HbmTensor<f32, Chips, ScaleScalar>,
-) -> Attended {
-    use resident::*;
-    type Kv = LocalKvHeads;
-    const SPAN: usize = resident::Keys::SIZE;
-    const BLOCK: usize = resident::Queries::SIZE;
-    let Chunk {
-        query,
-        cache,
-        pages,
-        rows,
-        history,
-    } = chunk;
-    let pairs = rows.div_ceil(2 * Wide::SIZE);
-    let blocks = rows.div_ceil(BLOCK).min(const { ROWS.div_ceil(BLOCK) });
-    let spans = (history + rows)
-        .div_ceil(SPAN)
-        .min(causal::Reach::<AttnWindows>::SIZE / SPAN);
-    let ahead = history.div_ceil(BLOCK);
-    let mut out = Attended::new();
-
-    let inv =
-        dma::<DmTensor<f32, Chips, Cluster<Kv>, QuerySlices<Groups>, ScaleScalar>, _>(device, inv);
-    let mut landed = Landed::<Chips, Kv, Head>::new();
-    land_span(device, (&pages.blocks, cache), 0, &mut landed);
-    let mut keys = SpanKeys::new();
-    let mut values = contramap::<SpanValues, { Transport::Direct(Tu::Sub) }, (), _>(
-        &mut *device,
-        Fill::<{ ONE.to_bits() as u32 }>,
-    );
-    let mut running = Running {
-        peaks: DmTensor::new(),
-        products: DmTensor::new(),
-    };
-
-    let finish = |device: &mut Device, product: &SpanProduct, own: &mut HeadSpill, block: usize| {
-        let mass = mass(device, product);
-        let inv = register::<VrfTensor<f32, Chips, Cluster<Kv>, QuerySlices<Groups>, ScaleScalar>, _>(
-            device, &inv,
-        );
-        let coded = divide_coded(device, product, &mass, &inv);
-        let rows = regroup_rows(device, &coded);
-        store_rows(device, &rows, own, block);
-    };
-    let decode = |device: &mut Device, landed: &_, keys: &mut SpanKeys, values: &mut SpanValues| {
-        let turned = transpose_values(device, landed);
-        decode_keys(device, landed, keys);
-        decode_values(device, &turned, values);
-    };
-    let ends = |block: usize| ((block + ahead) / (SPAN / BLOCK)).min(spans - 1);
-    let from = |span: usize| {
-        let reach = span * (SPAN / BLOCK);
-        reach - reach.min(ahead)
-    };
-
-    for span in 0..spans - 1 {
-        for at in 0..(blocks - from(span)).min(const { ROWS.div_ceil(BLOCK) }) {
-            let block = from(span) + at;
-            if at == 0 {
-                decode(device, &landed, &mut keys, &mut values);
-            }
-            let queries = land_block(device, query, block);
-            if at == 0 {
-                land_span(device, (&pages.blocks, cache), span + 1, &mut landed);
-            }
-            let at = Visit {
-                span,
-                block,
-                history,
-                ends: ends(block) == span,
-            };
-            at.run(
-                device,
-                (&keys, &values, &queries),
-                pages,
-                &mut running,
-                |device, product, held| {
-                    if ends(block) == span {
-                        finish(device, product, &mut out.own, block);
-                    } else {
-                        keep_product(device, product, held, block);
-                    }
-                },
-            );
-        }
-    }
-    let span = spans - 1;
-    let ended = from(span);
-    for block in 0..ended.min(const { ROWS.div_ceil(BLOCK) - 1 }) {
-        share_heads(device, &out.own, &mut out.all, 2 * block);
-        share_heads(device, &out.own, &mut out.all, 2 * block + 1);
-    }
-    let mut last = |device: &mut Device, block: usize, first: bool, out: &mut Attended| {
-        if first {
-            decode(device, &landed, &mut keys, &mut values);
-        }
-        let queries = land_block(device, query, block);
-        let at = Visit {
-            span,
-            block,
-            history,
-            ends: true,
-        };
-        at.run(
-            device,
-            (&keys, &values, &queries),
-            pages,
-            &mut running,
-            |device, product, _| {
-                finish(device, product, &mut out.own, block);
-            },
-        );
-    };
-    for at in 0..(blocks - 1 - ended).min(const { ROWS.div_ceil(BLOCK) - 1 }) {
-        let block = ended + at;
-        last(device, block, at == 0, &mut out);
-        share_heads(device, &out.own, &mut out.all, 2 * block);
-        share_heads(device, &out.own, &mut out.all, 2 * block + 1);
-    }
-    let block = blocks - 1;
-    last(device, block, block == ended, &mut out);
-    if const { ROWS > 2 * Wide::SIZE } {
-        share_heads(device, &out.own, &mut out.all, 2 * block);
-    }
-    share_heads(device, &out.own, &mut out.tail, pairs - 1);
-    out
-}
-
-#[inline]
-fn land_block(
-    device: &mut Device,
-    query: &HbmTensor<bf16, Chips, m![MaxRows, { Symbol<LocalKvHeads> }, Groups, Head]>,
-    block: usize,
-) -> [BlockQueries; 2] {
-    [
-        resident::land_queries(device, query, block, 0),
-        resident::land_queries(device, query, block, 1),
-    ]
-}
-
-/// A block's first span, all of whose keys it sees: a sample of them sets the softmax base.
-#[inline]
-fn attend_sampled(
-    device: &mut Device,
-    (keys, values, queries): SpanOperands<'_>,
-    (block, last): (usize, bool),
-    running: &mut Running,
-) -> SpanProduct {
-    use resident::*;
-    let scale = f32::from_bits(SCALE as u32);
-    let mut weights = Weights::<Chips, LocalKvHeads, Groups>::new();
-    let mut product = SpanProduct::new();
-    #[expect(
-        clippy::needless_range_loop,
-        reason = "device unrolling requires indexed loops"
-    )]
-    #[unroll]
-    for head in 0..2 {
-        let sample = register_sample(device, keys, head);
-        let raw = sample_score(device, scale, (&queries[head], &sample));
-        let value = register_values(device, values, head);
-        let key = register_keys(device, keys, head);
-        let peak = sample_peak(device, &raw);
-        let peak = span_peak(device, &peak);
-        if !last {
-            keep_peak(device, &peak, &mut running.peaks, (block, head));
-        }
-        let base = load_peaks(device, &peak);
-        score_exponents(
-            device,
-            scale,
-            &queries[head],
-            &key,
-            &base,
-            &mut weights,
-            head,
-        );
-        weigh(device, (&weights, head), value, &mut product);
-    }
-    product
-}
-
-/// A block's later span, all of whose keys it sees.
-#[inline]
-fn attend_whole(
-    device: &mut Device,
-    (keys, values, queries): SpanOperands<'_>,
-    block: usize,
-    running: &Running,
-) -> SpanProduct {
-    use resident::*;
-    let scale = f32::from_bits(SCALE as u32);
-    let mut weights = Weights::<Chips, LocalKvHeads, Groups>::new();
-    let mut product = SpanProduct::new();
-    let key = register_keys(device, keys, 0);
-    let base = held_peak(device, &running.peaks, (block, 0));
-    let value = register_values(device, values, 0);
-    score_exponents(device, scale, &queries[0], &key, &base, &mut weights, 0);
-    let key = register_keys(device, keys, 1);
-    weigh(device, (&weights, 0), value, &mut product);
-    let base = held_peak(device, &running.peaks, (block, 1));
-    let value = register_values(device, values, 1);
-    score_exponents(device, scale, &queries[1], &key, &base, &mut weights, 1);
-    weigh(device, (&weights, 1), value, &mut product);
-    product
-}
-
-/// A block's first span when it holds keys the block must not see.
-#[inline]
-fn attend_first(
-    device: &mut Device,
-    (keys, values, queries): SpanOperands<'_>,
-    limits: &Limits,
-    (block, last): (usize, bool),
-    running: &mut Running,
-) -> SpanProduct {
-    use resident::*;
-    let scale = f32::from_bits(SCALE as u32);
-    let mut weights = Weights::<Chips, LocalKvHeads, Groups>::new();
-    let mut product = SpanProduct::new();
-    let key = register_keys(device, keys, 0);
-    let value = register_values(device, values, 0);
-    let zeros = contramap::<ExcessI32<Chips, LocalKvHeads>, { Transport::Direct(Tu::Sub) }, (), _>(
-        &mut *device,
-        Fill::<0>,
-    );
-    let raw = score(device, scale, &queries[0], &key);
-    let tags = limits.tag(device, &zeros);
-    let key = register_keys(device, keys, 1);
-    let mut exponentiate = |device: &mut Device,
-                            raw: &Scores<_, _, _>,
-                            weights: &mut Weights<_, _, _>,
-                            head: usize| {
-        let peak = visible_peak(device, raw, &tags);
-        let peak = span_peak(device, &peak);
-        visible_exponents(device, (raw, &tags, &peak), (weights, head));
-        if !last {
-            keep_peak(device, &peak, &mut running.peaks, (block, head));
-        }
-    };
-    exponentiate(device, &raw, &mut weights, 0);
-    weigh(device, (&weights, 0), value, &mut product);
-    let value = register_values(device, values, 1);
-    let raw = score(device, scale, &queries[1], &key);
-    exponentiate(device, &raw, &mut weights, 1);
-    weigh(device, (&weights, 1), value, &mut product);
-    product
-}
-
-/// A block's later span when it holds keys the block must not see.
-#[inline]
-fn attend_later(
-    device: &mut Device,
-    (keys, values, queries): SpanOperands<'_>,
-    limits: &Limits,
-    block: usize,
-    running: &Running,
-) -> SpanProduct {
-    use resident::*;
-    let scale = f32::from_bits(SCALE as u32);
-    let mut weights = Weights::<Chips, LocalKvHeads, Groups>::new();
-    let mut product = SpanProduct::new();
-    let key = register_keys(device, keys, 0);
-    let base = held_peak(device, &running.peaks, (block, 0));
-    let value = register_values(device, values, 0);
-    let zeros = contramap::<ExcessI32<Chips, LocalKvHeads>, { Transport::Direct(Tu::Sub) }, (), _>(
-        &mut *device,
-        Fill::<0>,
-    );
-    let raw = score_shifted(device, scale, &queries[0], &key, &base);
-    let tags = limits.tag(device, &zeros);
-    let key = register_keys(device, keys, 1);
-    clear_hidden(device, (&raw, &tags), (&mut weights, 0));
-    weigh(device, (&weights, 0), value, &mut product);
-    let base = held_peak(device, &running.peaks, (block, 1));
-    let value = register_values(device, values, 1);
-    let raw = score_shifted(device, scale, &queries[1], &key, &base);
-    clear_hidden(device, (&raw, &tags), (&mut weights, 1));
-    weigh(device, (&weights, 1), value, &mut product);
-    product
 }
 
 /// Runs fills `1..2 * pairs` of a projection, each beside the exchange of a later fill.
@@ -1701,8 +3081,14 @@ fn run_prefill<'c, const L: usize>(
         let mut heads = HeadRows::<MaxRows>::new();
         let first = send_coded(device, &coded, 0);
         let second = send_coded(device, &coded, 1);
-        let low = load_turns::<Fills, Wide, _, QkvCluster, QkvRed<Wide>, _, _>(device, rot_low);
-        let high = load_turns::<Fills, Wide, _, QkvCluster, QkvRed<Wide>, _, _>(device, rot_high);
+        let turns = |device: &mut Device, rows: &RotRows| {
+            dma::<Turns<Chips, QkvCluster, QkvRed<Wide>, Symbol<Fills>, Wide, Head>, _>(
+                device,
+                rows.view().relabel::<Chips, m![Fills, Wide, Head]>(),
+            )
+        };
+        let low = turns(device, rot_low);
+        let high = turns(device, rot_high);
         let turns = (&low, &high);
         let next: QkvRepDm<Wide> = land_hidden(device, &first);
         let trf = register::<QkvTrf<Wide>, _>(device, &next);
@@ -1783,7 +3169,7 @@ fn run_prefill<'c, const L: usize>(
             let weight = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
             let attended;
             (attended, (gate_w, up_w)) =
-                attend_streamed::<{ MaxRows::SIZE }, _>(device, chunk, &inv, |device| {
+                streamed::attend::<{ MaxRows::SIZE }, _>(device, chunk, &inv, |device| {
                     (
                         dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.gate_codes, l)),
                         dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.up_codes, l)),
@@ -1791,7 +3177,7 @@ fn run_prefill<'c, const L: usize>(
                 });
             residual = project_heads(device, &attended, (&weight, &scale), pairs, residual);
         } else {
-            let attended = attend_resident::<{ MaxRows::SIZE }>(device, chunk, &inv);
+            let attended = resident::attend::<{ MaxRows::SIZE }>(device, chunk, &inv);
             let weight = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
             gate_w = dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.gate_codes, l));
             up_w = dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.up_codes, l));
@@ -1894,14 +3280,14 @@ fn run_prefill<'c, const L: usize>(
                 }
                 sums = send_sums(device, &y);
                 if p > 0 {
-                    accumulate_sum(device, &mut residual, 2 * p + h - 2, (&landed.0, &landed.1));
+                    add_fills(device, &mut residual, 2 * p + h - 2, (&landed.0, &landed.1));
                 }
             }
         }
         land(device, &sums.own, &mut landed.0, last);
         land(device, &sums.peer, &mut landed.1, last);
-        accumulate_sum(device, &mut residual, last - 1, (&landed.0, &landed.1));
-        accumulate_sum(device, &mut residual, last, (&landed.0, &landed.1));
+        add_fills(device, &mut residual, last - 1, (&landed.0, &landed.1));
+        add_fills(device, &mut residual, last, (&landed.0, &landed.1));
         (residual, coded) = encode_all::<MaxRows>(
             device,
             residual,
@@ -1929,10 +3315,10 @@ fn activate<T: AxisName>(
 ) -> MlpDownSpillFull {
     let coded: MlpProdDm<T> = if work.sub_activation {
         let product = swiglu::<{ Tu::Sub }, _, _, _, _, _>(device, gate, up);
-        encode_chunks::<{ Tu::Sub }, _, _, _, _, _, _, _, _>(device, &product, inv)
+        encode_product::<{ Tu::Sub }, T>(device, &product, inv)
     } else {
         let product = swiglu::<{ Tu::Main }, _, _, _, _, _>(device, gate, up);
-        encode_chunks::<{ Tu::Main }, _, _, _, _, _, _, _, _>(device, &product, inv)
+        encode_product::<{ Tu::Main }, T>(device, &product, inv)
     };
     dma::<MlpDownSpillFull, _>(device, (products, fill, &coded))
 }

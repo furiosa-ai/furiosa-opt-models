@@ -1,11 +1,9 @@
 //! What a causal prompt chunk reads besides the cache: its counts, block offsets and positions.
 
 use crate::primitives::contramap::upload;
-use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::Block;
 use crate::tensor::scalar::Index;
-use crate::tensor::view;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 use std::io;
@@ -79,36 +77,6 @@ impl<W: AxisName, Chips: M + 'static> CausalChunkPages<W, Chips> {
     }
 }
 
-/// Loads positions `at..at + X` into the slices `Dst` names by `X`.
-pub fn land_positions<X: AxisName, W: AxisName, Chips: M + 'static, C: M, S: M, E: M>(
-    device: &mut Device,
-    table: &PositionTable<W, Chips>,
-    at: usize,
-) -> DmTensor<i32, Chips, C, S, E> {
-    const { assert!(matches!(X::SIZE, 256 | 512 | 1024 | 2048)) };
-    if const { X::SIZE == 256 } {
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            window::<W, Chips, X, 256>(table, at),
-        )
-    } else if const { X::SIZE == 512 } {
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            window::<W, Chips, X, 512>(table, at),
-        )
-    } else if const { X::SIZE == 1024 } {
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            window::<W, Chips, X, 1024>(table, at),
-        )
-    } else {
-        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            window::<W, Chips, X, 2048>(table, at),
-        )
-    }
-}
-
 /// Places `words` on every chip.
 async fn land<Chips: M, E: M>(
     device: &mut Device,
@@ -117,15 +85,4 @@ async fn land<Chips: M, E: M>(
     upload(device, &HostTensor::<i32, E>::from_vec(words))
         .await
         .map_err(io::Error::other)
-}
-
-fn window<W: AxisName, Chips: M + 'static, X: AxisName, const N: usize>(
-    table: &PositionTable<W, Chips>,
-    at: usize,
-) -> HbmTensorView<'_, i32, Chips, m![{ Symbol<X> } # ({ Symbol<Reach<W>> })]> {
-    type P<W> = m![{ Symbol<Reach<W>> }];
-    let window = table
-        .view()
-        .tile::<P<W>, N, m![{ P<W> } = { N } # ({ P<W> })]>(at);
-    view::relabel(window)
 }

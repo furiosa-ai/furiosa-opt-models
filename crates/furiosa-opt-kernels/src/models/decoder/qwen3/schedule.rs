@@ -11,17 +11,18 @@ use super::{
     ChannelScaled, Dense, EPSILON, QWEN3_8B, Qwen3ForCausalLM, Qwen3ForSequenceClassification,
     Qwen3Model,
 };
-use crate::functional::linear::fp8;
-use crate::functional::linear::fp8::channels::contract_channels;
 use crate::models::decoder::dense::{
-    DownRowsTile, DownTiles, DownWeight, Gain, GateUpSource, GateWeight, KeyWeight, OutputWeight,
-    QuerySource, QueryWeight, Stored, gate_up_tile, land,
+    Coded, DownRowsTile, DownTiles, DownWeight, Gain, GateUpSource, GateWeight, KeyWeight,
+    OutputWeight, QuerySource, QueryWeight, Stored, gate_up_tile, land,
 };
 use crate::models::decoder::launch::{self, Norm};
 use crate::models::decoder::{
     self, Config, Head, Hidden, Intermediate, KvHeads, channel_scaled, dense,
 };
 use crate::modules::attention::NormalizedQkv;
+use crate::primitives::contract::Nest;
+use crate::primitives::hardware::engine::VRF;
+use crate::primitives::order::{Looked, Packets, Turned};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::Chip;
 use crate::tensor::layout::AxisFactor;
@@ -318,8 +319,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Stored<C>
 type ScaleRow = m![1 # 8];
 
 impl<const C: Config> Stored<C> for ChannelScaled<C> {
-    type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static> =
-        fp8::channels::Tile<Chip, Cl, S, Out, In>;
+    type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static> = Coded<Cl, S, Out, In>;
 
     #[inline]
     fn norms(&self) -> [&Gain<C>; 2] {
@@ -422,6 +422,8 @@ impl<const C: Config> Stored<C> for ChannelScaled<C> {
         land(device, tiles)
     }
 
+    /// The codes multiply as they stream, at the rate of BF16 weights. A slice's FP32 sum takes its
+    /// output's scale before the slices add up, so no coefficient rounds; the output rounds once.
     #[inline]
     fn multiply<Cl, S, To, Lane, Group, Out, In>(
         device: &mut Device,
@@ -437,6 +439,49 @@ impl<const C: Config> Stored<C> for ChannelScaled<C> {
         Out: M + 'static,
         In: AxisFactor + 'static,
     {
-        contract_channels(device, rows, weight)
+        const {
+            assert!(
+                Out::SIZE * 8 * size_of::<f32>() <= VRF - 1024,
+                "the scales of a slice's outputs fit the register beside its cache"
+            );
+        }
+        let scales: VrfTensor<f32, Chip, Cl, S, Pair<Out, m![1 # 8]>> =
+            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                &weight.scales,
+            );
+        contract(
+            device,
+            Contract::<
+                DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Looked<
+                        bf16,
+                        Packets<
+                            m![{ Out }, { In } / 16],
+                            m![{ In } % 16],
+                            m![{ In } % 16],
+                            m![{ Out }, { In } / 32],
+                            m![{ In } % 32],
+                        >,
+                    >,
+                    Packets<m![{ Out }, { In } / 32, { Group }], m![{ In } % 32]>,
+                    Packets<m![{ Out }, { Group }], m![1]>,
+                    Packets<
+                        m![{ Out }, { Group }],
+                        Lane,
+                        Turned<m![{ Out } / 4, { Lane }], m![{ Out } % 4]>,
+                    >,
+                >,
+            >::then(LaneMode::Interleaved, |x| {
+                x.plain()
+                    .narrow()
+                    .mul(&scales)
+                    .widen()
+                    .reduce_slices::<{ ReduceOp::Sum }, _, Out>()
+            }),
+            (weight.codes.view(), rows, ()),
+        )
     }
 }

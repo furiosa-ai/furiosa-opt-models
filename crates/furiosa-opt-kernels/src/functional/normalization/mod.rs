@@ -12,7 +12,6 @@ pub(crate) use rms_norm::{rms_norm, rms_norm_parts};
 pub(crate) mod adaptive;
 pub(crate) mod gain;
 pub(crate) mod layer_norm;
-pub mod moments;
 pub mod panels;
 pub(crate) mod rms_norm;
 pub(crate) mod tiling;

@@ -16,8 +16,6 @@ use super::{
 };
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::paged;
-use crate::functional::elementwise::add::add_held;
-use crate::functional::linear::nvfp4::blocks::{Inputs, contract_blocks};
 use crate::functional::linear::nvfp4::tiled::Weights;
 use crate::functional::linear::restore;
 use crate::functional::normalization::rms_norm_parts;
@@ -31,15 +29,53 @@ use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::contract::Nest;
+use crate::primitives::hardware::engine::VRF;
+use crate::primitives::order::{Looked, Packets, Turned};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
+use crate::tensor::layout::Flat;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use crate::tensor::scalar::F32;
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+/// Rows that the lanes of a register hold.
+const LANES: usize = 8;
+
+/// Bytes of block scales a pass holds, beside a register file's cache.
+const SCALES: usize = VRF - 1024;
+
+/// Inputs under one block scale.
+const BLOCK: usize = 16;
+
+/// Outputs whose block scales fit the register together.
+#[derive(Clone, Debug)]
+struct Pass<Out, Chunk>(PhantomData<fn() -> (Out, Chunk)>);
+
+impl<Out: M + 'static, Chunk: M + 'static> AxisName for Pass<Out, Chunk> {
+    const NAME: Ident = Ident::new("Pass");
+    const SIZE: usize = {
+        let mut passes = 1;
+        while !Out::SIZE.is_multiple_of(passes * LANES)
+            || Out::SIZE / passes * (Chunk::SIZE / BLOCK) * size_of::<f32>() > SCALES
+        {
+            passes += 1;
+            assert!(passes <= Out::SIZE, "a pass takes whole packets of outputs");
+        }
+        Out::SIZE / passes
+    };
+}
+
+/// `Chunk` of the inputs `In`, those a slice multiplies.
+type Inputs<In, Chunk> = m![In % ({ Chunk })];
+type Passes<Out, Chunk> = m![{ Out } / ({ Symbol<Pass<Out, Chunk>> })];
+type Outs<Out, Chunk> = m![{ Out } % ({ Symbol<Pass<Out, Chunk>> })];
+
+/// A pass's block scales.
+type Scales<Out, In, Chunk> = m![{ Outs<Out, Chunk> }, { Inputs<In, Chunk> } / 16];
 
 axes![
     Rows8 = 8,
@@ -589,7 +625,7 @@ fn forward(
             let middle = {
                 let added =
                     contramap::<AddedRows<R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &o);
-                add_held(device, &x, &added)
+                dense::add(device, &x, &added)
             };
 
             // # Gated feed-forward, an output tile at a time
@@ -659,7 +695,7 @@ fn forward(
             x = {
                 let added =
                     contramap::<AddedRows<R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &down);
-                add_held(device, &middle, &added)
+                dense::add(device, &middle, &added)
             };
         }
         let x: Act<R> = Convert::<bf16>::new().forward(device, &x);
@@ -779,7 +815,7 @@ fn forward(
             let middle = {
                 let added =
                     contramap::<AddedRows<R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &o);
-                add_held(device, &x, &added)
+                dense::add(device, &x, &added)
             };
 
             // # Gated feed-forward, an output tile at a time
@@ -870,7 +906,7 @@ fn forward(
             x = {
                 let added =
                     contramap::<AddedRows<R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &down);
-                add_held(device, &middle, &added)
+                dense::add(device, &middle, &added)
             };
         }
         let x: Act<R> = Convert::<bf16>::new().forward(device, &x);
@@ -1015,7 +1051,7 @@ fn forward(
                     let added = contramap::<AddedRows<Wide>, { Transport::Direct(Tu::Sub) }, (), _>(
                         device, &o,
                     );
-                    add_held(device, &residual, &added)
+                    dense::add(device, &residual, &added)
                 };
                 middle =
                     contramap::<ResidualHbm, { Transport::Tdma }, (), _>(device, (middle, t, &m));
@@ -1044,7 +1080,7 @@ fn forward(
             let m = {
                 let added =
                     contramap::<AddedRows<Wide>, { Transport::Direct(Tu::Sub) }, (), _>(device, &o);
-                add_held(device, &residual, &added)
+                dense::add(device, &residual, &added)
             };
             middle = contramap::<ResidualHbm, { Transport::Tdma }, (), _>(
                 device,
@@ -1247,7 +1283,7 @@ fn forward(
                     let added = contramap::<AddedRows<Wide>, { Transport::Direct(Tu::Sub) }, (), _>(
                         device, &rows,
                     );
-                    add_held(device, &residual, &added)
+                    dense::add(device, &residual, &added)
                 };
                 register = contramap::<DownTrf<Wide>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &rows,
@@ -1284,7 +1320,7 @@ fn forward(
                 let added = contramap::<AddedRows<Wide>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &rows,
                 );
-                add_held(device, &residual, &added)
+                dense::add(device, &residual, &added)
             };
             let normed = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
                 device, &sum, &gain,
@@ -1370,7 +1406,13 @@ fn stage_gate_up(
     )
 }
 
-/// Eight rows by a weight tile as it is stored, times its tensor scale `factor`.
+/// Eight rows by a weight tile as it is stored, times its tensor scale `factor`: the codes multiply as
+/// they stream.
+///
+/// - A block's FP32 partial takes its scale, then the tensor's, and the row's blocks sum, so no
+///   coefficient rounds; the output rounds once.
+/// - The vector engine meets one partial a row and block where a restoration meets the block's 16
+///   codes, so up to eight rows cost less than restoring the weight alone.
 #[inline]
 fn multiply<C: M, S: M, DstS: M, Lane: M, Group: M, Out: M + 'static, In: AxisName, Chunk>(
     device: &mut Device,
@@ -1392,11 +1434,106 @@ where
         OfValue,
         _,
     >(&mut *device, factor);
-    contract_blocks(
-        device,
-        rows,
-        (weight.codes.view(), weight.scales.view(), &factor),
-    )
+    const {
+        assert!(
+            Lane::SIZE == LANES && Group::SIZE == 1 && Chunk::SIZE.is_multiple_of(2 * BLOCK),
+            "a block contraction takes one group of eight rows and whole packets of codes"
+        );
+    }
+    let mut output: DmTensor<bf16, Chip, C, DstS, m![{ Lane }, { Out }]> = DmTensor::new();
+    let codes = (weight.codes.view()).relabel::<Chip, C, S, m![
+        { Passes<Out, Chunk> },
+        { Outs<Out, Chunk> },
+        { Inputs<In, Chunk> }
+    ]>();
+    let scales = (weight.scales.view()).relabel::<Chip, C, S, m![
+        { Passes<Out, Chunk> },
+        { Outs<Out, Chunk> },
+        { Inputs<In, Chunk> } / 16
+    ]>();
+    #[unroll]
+    for pass in 0..<Passes<Out, Chunk> as M>::SIZE {
+        let scales = scales.clone().tile::<Passes<Out, Chunk>, 1, m![
+            { Passes<Out, Chunk> } = 1 # ({ Passes<Out, Chunk> }),
+            { Scales<Out, In, Chunk> }
+        ]>(pass);
+        let scales = scales.relabel::<Chip, C, S, m![
+            1 # ({ Passes<Out, Chunk> }),
+            { Symbol<Flat<Scales<Out, In, Chunk>>> }
+        ]>();
+        let scales: VrfTensor<f32, Chip, C, S, Symbol<Flat<Scales<Out, In, Chunk>>>> =
+            contramap::<
+                VrfTensor<_, _, _, _, _>,
+                { Transport::Direct(Tu::Sub) },
+                Packets<
+                    m![{ Symbol<Flat<Scales<Out, In, Chunk>>> } / 8],
+                    m![{ Symbol<Flat<Scales<Out, In, Chunk>>> } % 8],
+                >,
+                _,
+            >(device, scales);
+        // SAFETY: inverse of the flattening above.
+        let scales: VrfTensor<f32, Chip, C, S, Scales<Out, In, Chunk>> =
+            unsafe { scales.reshape() };
+        contract(
+            &mut *device,
+            Contract::<
+                DmTensor<bf16, Chip, C, DstS, m![1]>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Looked<
+                        bf16,
+                        Packets<
+                            m![{ Outs<Out, Chunk> }, { Inputs<In, Chunk> } / 16],
+                            m![{ Inputs<In, Chunk> } % 16],
+                            m![{ Inputs<In, Chunk> } % 16],
+                            m![{ Outs<Out, Chunk> }, { Inputs<In, Chunk> } / 32],
+                            m![{ Inputs<In, Chunk> } % 32],
+                        >,
+                    >,
+                    Packets<
+                        m![{ Outs<Out, Chunk> }, { Inputs<In, Chunk> } / 16, { Group }],
+                        m![{ Inputs<In, Chunk> } % 16],
+                    >,
+                    Packets<m![{ Outs<Out, Chunk> }, { Inputs<In, Chunk> } / 16, { Group }], m![1]>,
+                    Packets<
+                        m![{ Outs<Out, Chunk> }, { Inputs<In, Chunk> } / 16, { Group }],
+                        Lane,
+                        Turned<
+                            m![{ Outs<Out, Chunk> } / 4, { Lane }],
+                            m![{ Outs<Out, Chunk> } % 4],
+                        >,
+                    >,
+                >,
+            >::then(LaneMode::Interleaved, |x| {
+                x.plain()
+                    .narrow()
+                    .mul(&scales)
+                    .mul1(&factor)
+                    .reduce::<
+                        { ReduceOp::Sum },
+                        In,
+                        m![{ m![{ Outs<Out, Chunk> }, { Group }] }, { Lane } / 4],
+                        m![{ Lane } % 4],
+                    >()
+                    .widen()
+                    .reduce_slices::<{ ReduceOp::Sum }, _, Outs<Out, Chunk>>()
+            }),
+            (
+                codes.clone().tile::<Passes<Out, Chunk>, 1, m![
+                    { Passes<Out, Chunk> } = 1 # ({ Passes<Out, Chunk> }),
+                    { Outs<Out, Chunk> },
+                    { Inputs<In, Chunk> }
+                ]>(pass),
+                rows,
+                output.view_mut().tile::<Passes<Out, Chunk>, 1, m![
+                    { Lane },
+                    { Passes<Out, Chunk> } = 1 #{!} ({ Passes<Out, Chunk> }),
+                    { Outs<Out, Chunk> }
+                ]>(pass),
+            ),
+        );
+    }
+    output
 }
 
 /// Weight tile `weight` in BF16, its tensor scale the `entry`-th of `factors`.

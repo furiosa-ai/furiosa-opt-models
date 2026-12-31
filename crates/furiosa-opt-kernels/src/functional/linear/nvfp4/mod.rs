@@ -11,7 +11,6 @@ use crate::tensor::quantization::{GroupScales, ScalePoint, Scaled, TensorScale};
 use crate::tensor::{Chip, quantization};
 use furiosa_opt_std::prelude::*;
 
-pub(crate) mod blocks;
 pub(crate) mod panels;
 pub(crate) mod rows;
 pub mod tiled;

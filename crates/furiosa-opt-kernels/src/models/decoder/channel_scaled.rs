@@ -17,11 +17,8 @@ use crate::Module;
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::paged;
 use crate::functional::elementwise::add::add_tile;
-use crate::functional::linear::fp8::descale::{descale, descale_part};
 use crate::functional::normalization::{rms_norm, rms_norm_parts};
-use crate::functional::quantization::{
-    encode, magnitude, magnitude_of_parts, quantize, scale_amax,
-};
+use crate::functional::quantization::quantize;
 use crate::functional::rotary::rotate;
 use crate::models::decoder::launch::{
     ClQ, HeadGainDm, HiddenHbm, Launch, Norm, RotHbm, SCALE, normalize,
@@ -39,20 +36,25 @@ use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::primitives::contract::Operand;
 use crate::primitives::contramap::ClusterSwap;
-use crate::primitives::hardware::ve::Packets;
-use crate::primitives::reduce::Slices;
+use crate::primitives::order::{Dense, Lanes, Packets, Turned};
+use crate::primitives::reduce::{Along, Slices};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
-    Command, Contract, Contramap, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
+    Command, Contract, Contramap, Map, Reduce, Transport, ZipWith, contract, contramap, map,
+    reduce, zip_with,
 };
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
-use crate::tensor::layout::only_axis;
+use crate::tensor::layout::{FetchWidth, Flat, SizeOf, only_axis};
 use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::tensor::quantization::{Quantization, Scaled, WeightShape};
-use crate::tensor::scalar::F32;
+use crate::tensor::scalar::{F32, Finite};
+use crate::tensor::view;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+/// The least scale of a row, so that a row of zeros divides.
+const LEAST_SCALE: f32 = 1.0 / (f8e4m3::LARGEST * 512.0);
 
 axes![Rows8 = 8, Rows32 = 32, Rows64 = 64, Rows128 = 128];
 
@@ -934,11 +936,17 @@ mod wave {
         ],
     >;
 
-    pub(super) type InParts<const C: Config, D> = OutRows<
+    pub(super) type InParts<const C: Config> = m![{ Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 16) / ({ Symbol<Intermediate<C>> } / 64)];
+
+    /// The outputs of a part.
+    pub(super) type InPart<const C: Config> =
+        m![{ Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 64)];
+
+    pub(super) type InPartRows<const C: Config, D> = OutRows<
         C,
         D,
         m![
-            { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 16) / ({ Symbol<Intermediate<C>> } / 64),
+            { InParts<C> },
             { PartRows<C> }
         ],
     >;
@@ -1011,6 +1019,9 @@ mod wave {
         { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 64)
     ];
 }
+
+/// A slice's sums, of `Lane` rows in each of `RowGroups`.
+type Sums<X, C, S, Out, RowGroups, Lane> = DmTensor<f32, X, C, S, Pair<Out, Pair<RowGroups, Lane>>>;
 
 /// The output projection's weights, which a layer's attention loads once its last history read is
 /// in flight: the scores that follow need no transfer.
@@ -1246,8 +1257,7 @@ pub(in crate::models::decoder) fn forward<
             // The gated product of a tile, its rows scaled across both clusters.
             let (codes, scales) = {
                 let product = swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up);
-                let max: SliceMax<C, R> =
-                    magnitude::<{ Tu::Main }, Intermediate<C>, _, _, _, _, _>(device, &product);
+                let max: SliceMax<C, R> = largest::<Intermediate<C>, _, _, _, _>(device, &product);
                 let max =
                     contramap::<TileMax<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(device, &max);
                 let max = max_slices::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max);
@@ -1256,7 +1266,7 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let max: TileScales<R> =
                     max_clusters::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max, &peer);
-                let scales = scale_amax::<{ Tu::Main }, _, _, _, _>(device, &max);
+                let scales = scale::<{ Tu::Main }, _, _, _>(device, &max);
                 let everywhere = contramap::<SliceScales<R>, { Transport::Switch(Tu::Sub) }, (), _>(
                     device, &scales,
                 );
@@ -1266,9 +1276,7 @@ pub(in crate::models::decoder) fn forward<
                     (),
                     _,
                 >(device, &everywhere);
-                let codes = encode::<{ Tu::Main }, { Quantization::Fp8Channel }, _, _, _, _, _, _>(
-                    device, &product, &factors,
-                );
+                let codes = encode::<{ Tu::Main }, _, _, _, _, _>(device, &product, &factors);
                 (codes, everywhere)
             };
 
@@ -1500,8 +1508,7 @@ pub(in crate::models::decoder) fn forward<
             // The gated product of a tile, its rows scaled across both clusters.
             let (codes, scales) = {
                 let product = swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up);
-                let max: SliceMax<C, R> =
-                    magnitude::<{ Tu::Main }, Intermediate<C>, _, _, _, _, _>(device, &product);
+                let max: SliceMax<C, R> = largest::<Intermediate<C>, _, _, _, _>(device, &product);
                 let max =
                     contramap::<TileMax<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(device, &max);
                 let max = max_slices::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max);
@@ -1510,7 +1517,7 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let max: TileScales<R> =
                     max_clusters::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max, &peer);
-                let scales = scale_amax::<{ Tu::Main }, _, _, _, _>(device, &max);
+                let scales = scale::<{ Tu::Main }, _, _, _>(device, &max);
                 let everywhere = contramap::<SliceScales<R>, { Transport::Switch(Tu::Sub) }, (), _>(
                     device, &scales,
                 );
@@ -1520,9 +1527,7 @@ pub(in crate::models::decoder) fn forward<
                     (),
                     _,
                 >(device, &everywhere);
-                let codes = encode::<{ Tu::Main }, { Quantization::Fp8Channel }, _, _, _, _, _, _>(
-                    device, &product, &factors,
-                );
+                let codes = encode::<{ Tu::Main }, _, _, _, _, _>(device, &product, &factors);
                 (codes, everywhere)
             };
 
@@ -1754,8 +1759,7 @@ pub(in crate::models::decoder) fn forward<
             // The gated product of a tile, its rows scaled across both clusters.
             let (codes, scales) = {
                 let product = swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up);
-                let max: SliceMax<C, R> =
-                    magnitude::<{ Tu::Main }, Intermediate<C>, _, _, _, _, _>(device, &product);
+                let max: SliceMax<C, R> = largest::<Intermediate<C>, _, _, _, _>(device, &product);
                 let max =
                     contramap::<TileMax<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(device, &max);
                 let max = max_slices::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max);
@@ -1764,7 +1768,7 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let max: TileScales<R> =
                     max_clusters::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max, &peer);
-                let scales = scale_amax::<{ Tu::Main }, _, _, _, _>(device, &max);
+                let scales = scale::<{ Tu::Main }, _, _, _>(device, &max);
                 let everywhere = contramap::<SliceScales<R>, { Transport::Switch(Tu::Sub) }, (), _>(
                     device, &scales,
                 );
@@ -1774,9 +1778,7 @@ pub(in crate::models::decoder) fn forward<
                     (),
                     _,
                 >(device, &everywhere);
-                let codes = encode::<{ Tu::Main }, { Quantization::Fp8Channel }, _, _, _, _, _, _>(
-                    device, &product, &factors,
-                );
+                let codes = encode::<{ Tu::Main }, _, _, _, _, _>(device, &product, &factors);
                 (codes, everywhere)
             };
 
@@ -1978,8 +1980,7 @@ pub(in crate::models::decoder) fn forward<
             // The gated product of a tile, its rows scaled across both clusters.
             let (codes, scales) = {
                 let product = swiglu::<{ Tu::Main }, _, _, _, _, _>(device, &gate, &up);
-                let max: SliceMax<C, R> =
-                    magnitude::<{ Tu::Main }, Intermediate<C>, _, _, _, _, _>(device, &product);
+                let max: SliceMax<C, R> = largest::<Intermediate<C>, _, _, _, _>(device, &product);
                 let max =
                     contramap::<TileMax<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(device, &max);
                 let max = max_slices::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max);
@@ -1988,7 +1989,7 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let max: TileScales<R> =
                     max_clusters::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max, &peer);
-                let scales = scale_amax::<{ Tu::Main }, _, _, _, _>(device, &max);
+                let scales = scale::<{ Tu::Main }, _, _, _>(device, &max);
                 let everywhere = contramap::<SliceScales<R>, { Transport::Switch(Tu::Sub) }, (), _>(
                     device, &scales,
                 );
@@ -1998,9 +1999,7 @@ pub(in crate::models::decoder) fn forward<
                     (),
                     _,
                 >(device, &everywhere);
-                let codes = encode::<{ Tu::Main }, { Quantization::Fp8Channel }, _, _, _, _, _, _>(
-                    device, &product, &factors,
-                );
+                let codes = encode::<{ Tu::Main }, _, _, _, _, _>(device, &product, &factors);
                 (codes, scales)
             };
 
@@ -2071,8 +2070,7 @@ pub(in crate::models::decoder) fn forward<
                      up: &InterOut<C, R>|
          -> (InterCodes<C, R>, TileScales<R>) {
             let product = swiglu::<{ Tu::Main }, _, _, _, _, _>(device, gate, up);
-            let max: SliceMax<C, R> =
-                magnitude::<{ Tu::Main }, Intermediate<C>, _, _, _, _, _>(device, &product);
+            let max: SliceMax<C, R> = largest::<Intermediate<C>, _, _, _, _>(device, &product);
             let max =
                 contramap::<TileMax<C, R>, { Transport::Switch(Tu::Sub) }, (), _>(device, &max);
             let max = max_slices::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max);
@@ -2080,7 +2078,7 @@ pub(in crate::models::decoder) fn forward<
                 contramap::<ClusterMax<C, R>, { Transport::Tdma }, ClusterSwap, _>(device, &max);
             let max: TileScales<R> =
                 max_clusters::<{ Tu::Main }, Intermediate<C>, _, _, _, _>(device, &max, &peer);
-            let scales = scale_amax::<{ Tu::Main }, _, _, _, _>(device, &max);
+            let scales = scale::<{ Tu::Main }, _, _, _>(device, &max);
             let everywhere =
                 contramap::<SliceScales<R>, { Transport::Switch(Tu::Sub) }, (), _>(device, &scales);
             let factors = contramap::<
@@ -2089,9 +2087,7 @@ pub(in crate::models::decoder) fn forward<
                 (),
                 _,
             >(device, &everywhere);
-            let codes = encode::<{ Tu::Main }, { Quantization::Fp8Channel }, _, _, _, _, _, _>(
-                device, &product, &factors,
-            );
+            let codes = encode::<{ Tu::Main }, _, _, _, _, _>(device, &product, &factors);
             (codes, scales)
         };
 
@@ -2825,7 +2821,8 @@ pub(in crate::models::decoder) fn forward<
 
                 let query = |device: &mut Device, (sums, by): (&QSums<C>, &ByRow), half: usize| {
                     let out = half_of(device, &q_scales, half);
-                    let q: QHalf<C> = descale(device, (sums, by, &out));
+                    let q = DmTensor::<bf16, _, _, _, m![1, { Row16 }, Head]>::new();
+                    let q: QHalf<C> = descale(device, q, 0, (sums, by, &out)).relabel();
                     normalize_aside::<_, _, EPSILON>(device, q, &q_gain)
                 };
                 let halves = |device: &mut Device,
@@ -2833,7 +2830,8 @@ pub(in crate::models::decoder) fn forward<
                               scales: &KvScales| {
                     let out =
                         contramap::<KvByOut, { Transport::Direct(Tu::Sub) }, (), _>(device, scales);
-                    let halves: KvHalves = descale(device, (sums, by, &out));
+                    let halves = DmTensor::<bf16, _, _, _, m![1, { Row16 }, Head % 64]>::new();
+                    let halves: KvHalves = descale(device, halves, 0, (sums, by, &out)).relabel();
                     contramap::<KvWhole, { Transport::Switch(Tu::Sub) }, (), _>(device, &halves)
                 };
                 // A wave's rotations, for the queries' slices and for the keys'.
@@ -3147,17 +3145,39 @@ pub(in crate::models::decoder) fn forward<
                              (sums, by): (&InterSums<C>, &ByRow),
                              scales: &OutScales<C>| {
                     let out = half_of(device, scales, half);
-                    descale_part(device, values, half, (sums, by, &out))
+                    descale(device, values, half, (sums, by, &out))
                 };
                 let store = |device: &mut Device,
                              (mut codes_hbm, mut scales_hbm): (PartsHbm<C>, RowScalesHbm),
                              wave: usize,
                              (gate, up): (InterValues<C>, InterValues<C>)|
                  -> (PartsHbm<C>, RowScalesHbm) {
-                    let (gate, up): (InParts<C, bf16>, InParts<C, bf16>) =
+                    let (gate, up): (InPartRows<C, bf16>, InPartRows<C, bf16>) =
                         (gate.relabel(), up.relabel());
                     let product = swiglu::<{ Tu::Sub }, _, _, _, _, _>(device, &gate, &up);
-                    let max: OutMax<C> = magnitude_of_parts(device, &product);
+                    // A slice's outputs lie in parts, each part's rows in one run.
+                    let max = reduce(
+                        device,
+                        Reduce::<
+                            { ReduceOp::Max },
+                            OutMax<C>,
+                            Along<
+                                Intermediate<C>,
+                                Packets<
+                                    m![
+                                        { Row16 },
+                                        { InParts<C> },
+                                        { InPart<C> } / 8
+                                    ],
+                                    m![{ InPart<C> } % 8],
+                                >,
+                                Row16,
+                                Dense,
+                            >,
+                            { Tu::Sub },
+                        >::on(|x| x.abs().narrow(), |largest| largest.pad()),
+                        product.view(),
+                    );
                     let max = contramap::<GroupMax<C>, { Transport::Switch(Tu::Sub) }, (), _>(
                         device, &max,
                     );
@@ -3167,7 +3187,7 @@ pub(in crate::models::decoder) fn forward<
                     let max: WaveMax = max_clusters::<{ Tu::Sub }, Intermediate<C>, _, _, _, _>(
                         device, &max, &peer,
                     );
-                    let scales = scale_amax::<{ Tu::Sub }, _, _, _, _>(device, &max);
+                    let scales = scale::<{ Tu::Sub }, _, _, _>(device, &max);
                     let everywhere = contramap::<ScalesDm, { Transport::Switch(Tu::Sub) }, (), _>(
                         device, &scales,
                     );
@@ -3175,9 +3195,7 @@ pub(in crate::models::decoder) fn forward<
                         device,
                         &everywhere,
                     );
-                    let codes = encode::<{ Tu::Sub }, { Quantization::Fp8Channel }, _, _, _, _, _, _>(
-                        device, &product, &factors,
-                    );
+                    let codes = encode::<{ Tu::Sub }, _, _, _, _, _>(device, &product, &factors);
                     let stored = contramap::<StoredMax, { Transport::Switch(Tu::Sub) }, (), _>(
                         device, &scales,
                     );
@@ -3496,6 +3514,129 @@ fn half_of<Cluster: M, Slice: M, Half: M + 'static, Rest: M>(
     }
     .tile::<Half, 1, m![{ Half } = 1 # 2, { Rest }]>(half);
     contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(device, halves)
+}
+
+/// Each row's largest magnitude along axis `A` of the values of a slice.
+fn largest<A: AxisName, C: M, S: M, Rows: M, K: M>(
+    device: &mut Device,
+    values: &DmTensor<bf16, Chip, C, S, Pair<Rows, K>>,
+) -> DmTensor<f32, Chip, C, S, Rows> {
+    const {
+        assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
+        assert!(Rows::SIZE > 0 && Rows::SIZE.is_multiple_of(2));
+    }
+    reduce(
+        device,
+        Reduce::<
+            { ReduceOp::Max },
+            DmTensor<f32, Chip, C, S, Rows>,
+            Along<A, Packets<m![{ Rows }, { K } / 8], m![{ K } % 8]>, Rows, Dense>,
+        >::on(|x| x.abs().narrow(), |largest| largest.pad()),
+        values.view(),
+    )
+}
+
+/// The scale of each largest magnitude, which takes it to the largest finite code, floored.
+fn scale<const UNIT: Tu, C: M, S: M, Rows: M + 'static>(
+    device: &mut Device,
+    maxima: &DmTensor<f32, Chip, C, S, Rows>,
+) -> DmTensor<f32, Chip, C, S, Rows>
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
+    type Rowwise<Rows> = m![{ Symbol<Flat<Rows>> }];
+    const { assert!(Rows::SIZE > 0 && Rows::SIZE.is_multiple_of(8)) };
+    let scales = map(
+        device,
+        Map::<
+            DmTensor<f32, Chip, C, S, Rowwise<Rows>>,
+            Packets<m![{ Rowwise<Rows> } / 8], m![{ Rowwise<Rows> } % 8]>,
+            UNIT,
+        >::on(|largest| {
+            (largest.fp(|largest| largest.div(f8e4m3::LARGEST))).max(LEAST_SCALE)
+        }),
+        view::flatten(maxima.view()),
+    );
+    view::unflatten(scales)
+}
+
+/// Codes of the rows under the scales that a register holds.
+fn encode<const UNIT: Tu, C: M, S: M, Rows: M, K: M + 'static, V: M>(
+    device: &mut Device,
+    values: &DmTensor<bf16, Chip, C, S, Pair<Rows, K>>,
+    scales: &VrfTensor<f32, Chip, C, S, V>,
+) -> DmTensor<f8e4m3, Chip, C, S, Pair<Rows, K>>
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
+    type Order<Rows, K> = Packets<
+        m![{ Rows }, { K } / 8],
+        m![{ K } % 8],
+        m![{ K } % 8],
+        m![{ Rows }, { K } / ({ Symbol<FetchWidth<bf16, K>> })],
+        m![{ K } % ({ Symbol<FetchWidth<bf16, K>> })],
+    >;
+    const { assert!(K::SIZE >= 8 && K::SIZE.is_multiple_of(8)) };
+    map(
+        device,
+        Map::<DmTensor<f8e4m3, Chip, C, S, Pair<Rows, K>>, Order<Rows, K>, UNIT>::on(|x| {
+            x.fp(|x| x.div(scales))
+        }),
+        values.view(),
+    )
+}
+
+/// Sums of codes as values, each times its row's and its output's scale, in place `slot`.
+fn descale<X, C, S, ScaleC, ScaleS, RowScale, OutScale, Out, RowGroups, Lane, Slots, Elem>(
+    device: &mut Device,
+    mut dst: DmTensor<bf16, X, C, S, Pair<Slots, Elem>>,
+    slot: usize,
+    (sums, rows, outputs): (
+        &Sums<X, C, S, Out, RowGroups, Lane>,
+        &VrfTensor<f32, X, ScaleC, ScaleS, RowScale>,
+        &VrfTensor<f32, X, ScaleC, ScaleS, OutScale>,
+    ),
+) -> DmTensor<bf16, X, C, S, Pair<Slots, Elem>>
+where
+    X: M,
+    C: M,
+    S: M,
+    ScaleC: M,
+    ScaleS: M,
+    RowScale: M,
+    OutScale: M,
+    Out: M + 'static,
+    RowGroups: M + 'static,
+    Lane: M + 'static,
+    Slots: M + 'static,
+    Elem: M + 'static,
+{
+    const {
+        assert!(
+            C::SIZE == ScaleC::SIZE && S::SIZE == ScaleS::SIZE,
+            "sums and their scales lie on the same slices"
+        );
+    }
+    // SAFETY: as many clusters and slices, under the names the scales have.
+    let (sums, places) = (
+        unsafe { (sums.view()).reshape::<X, ScaleC, ScaleS, Pair<Out, Pair<RowGroups, Lane>>>() },
+        unsafe { (dst.view_mut()).reshape::<X, ScaleC, ScaleS, Pair<Slots, Elem>>() },
+    );
+    let place = places.tile::<Slots, 1, m![1 #{!} ({ Symbol<SizeOf<Slots>> }), { Elem }]>(slot);
+    map(
+        device,
+        Map::<
+            DmTensor<bf16, X, ScaleC, ScaleS, m![1]>,
+            Packets<
+                m![{ Out }, { RowGroups }],
+                Lane,
+                Turned<m![{ Out } / 4, { RowGroups }, { Lane }], m![{ Out } % 4]>,
+            >,
+            { Tu::Sub },
+        >::on(|x| x.narrow().mul(outputs).mul1(rows).widen()),
+        (sums, place),
+    );
+    dst
 }
 
 /// The largest of each row's maxima over the slices that hold parts of `Over`.

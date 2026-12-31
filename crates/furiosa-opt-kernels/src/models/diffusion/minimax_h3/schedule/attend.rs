@@ -15,7 +15,6 @@ use furiosa_opt_std::prelude::*;
 
 use super::super::block::mapping::*;
 use super::{SCALE, at, at_mut};
-use crate::functional::elementwise::zero;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::{Columns, Fill};
 use crate::primitives::hardware::ve::{Packets, Routed};
@@ -403,7 +402,7 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
             let next = self.values(device, (0, 0));
             let previous =
                 contramap::<PeakRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, &floor);
-            let sums: Sums = zero(device);
+            let sums = contramap::<Sums, { Transport::Direct(Tu::Sub) }, (), _>(device, Fill::<0>);
             let peak = reduce(
                 device,
                 Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::before(

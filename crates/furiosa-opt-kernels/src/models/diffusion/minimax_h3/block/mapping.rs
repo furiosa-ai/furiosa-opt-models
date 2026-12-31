@@ -6,7 +6,6 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::functional::linear::register::RowRegister;
 use crate::models::diffusion::minimax_h3::geometry::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS};
 use crate::primitives::zip_with::Interleave;
 
@@ -66,6 +65,16 @@ axes![
 ];
 
 pub type Chip = m![ChipAxis];
+/// `Lane` by `Groups` rows of `In % Chunk` inputs, input quads outermost.
+pub(crate) type RowRegister<X, C, S, Lane, Groups, In, Chunk> = TrfTensor<
+    bf16,
+    X,
+    C,
+    S,
+    Lane,
+    m![In % ({ Chunk }) / 4, { Groups } / 4, { Groups } % 4, In % 4],
+>;
+
 pub(crate) type Dram<E> = HbmTensor<bf16, Chip, E>;
 pub(crate) type ModCluster = m![LocalMod % 2688 / 1344];
 

@@ -18,8 +18,6 @@ use crate::Module;
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::head::Scale;
 use crate::functional::attention::full::paged;
-use crate::functional::elementwise::add::add_held;
-use crate::functional::linear::fp8;
 use crate::functional::normalization::rms_norm_parts;
 use crate::models::decoder::launch::{
     ClQ, HeadGainDm, HeadNorm, HiddenHbm, Launch, LayerWork, SCALE, normalize,
@@ -31,12 +29,13 @@ use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Convert;
 use crate::modules::indexing::Scatter;
 use crate::modules::rotary::Rotary;
-use crate::primitives::{Transport, contramap};
+use crate::primitives::order::Packets;
+use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
 use crate::tensor::layout::AxisFactor;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
-use crate::tensor::quantization::Scaled;
+use crate::tensor::quantization::{Quantization, Scaled};
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -537,6 +536,13 @@ pub(in crate::models::decoder) type DownRowsTile<const C: Config, Row> = m![
     { Row }
 ];
 
+/// `Out` outputs of `In` inputs in each slice as codes, and one scale an output beside them.
+pub(in crate::models::decoder) type Coded<Cl, S, Out, In> = Scaled<
+    DmTensor<f8e4m3, Chip, Cl, S, Pair<Out, In>>,
+    DmTensor<f32, Chip, Cl, S, Pair<Out, m![1 # 8]>>,
+    { Quantization::Fp8Channel },
+>;
+
 /// How a size's projections divide over the slices of a cluster.
 const fn share(config: Config, part: Part) -> usize {
     // Memory moves bursts of 256 bytes, and reads a slice the rest of one that it takes a part of:
@@ -687,7 +693,7 @@ pub(in crate::models::decoder) fn forward<
             let middle = {
                 let added =
                     contramap::<AddedRows<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &o);
-                add_held(device, &x, &added)
+                add(device, &x, &added)
             };
 
             // # Gated feed-forward, an output tile at a time
@@ -765,7 +771,7 @@ pub(in crate::models::decoder) fn forward<
                 let added = contramap::<AddedRows<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &down,
                 );
-                add_held(device, &middle, &added)
+                add(device, &middle, &added)
             };
         }
         let x: Act<C, R> = Convert::<bf16>::new().forward(device, &x);
@@ -852,7 +858,7 @@ pub(in crate::models::decoder) fn forward<
             let middle = {
                 let added =
                     contramap::<AddedRows<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &o);
-                add_held(device, &x, &added)
+                add(device, &x, &added)
             };
 
             // # Gated feed-forward, an output tile at a time
@@ -930,7 +936,7 @@ pub(in crate::models::decoder) fn forward<
                 let added = contramap::<AddedRows<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &down,
                 );
-                add_held(device, &middle, &added)
+                add(device, &middle, &added)
             };
         }
         let x: Act<C, R> = Convert::<bf16>::new().forward(device, &x);
@@ -1071,7 +1077,7 @@ pub(in crate::models::decoder) fn forward<
                         contramap::<AddedRows<C, Wide<C>>, { Transport::Direct(Tu::Sub) }, (), _>(
                             device, &o,
                         );
-                    add_held(device, &residual, &added)
+                    add(device, &residual, &added)
                 };
                 middle = contramap::<ResidualHbm<C>, { Transport::Tdma }, (), _>(
                     device,
@@ -1098,7 +1104,7 @@ pub(in crate::models::decoder) fn forward<
                 let added = contramap::<AddedRows<C, Wide<C>>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &o,
                 );
-                add_held(device, &residual, &added)
+                add(device, &residual, &added)
             };
             middle = contramap::<ResidualHbm<C>, { Transport::Tdma }, (), _>(
                 device,
@@ -1309,7 +1315,7 @@ pub(in crate::models::decoder) fn forward<
                         contramap::<AddedRows<C, Wide<C>>, { Transport::Direct(Tu::Sub) }, (), _>(
                             device, &rows,
                         );
-                    add_held(device, &residual, &added)
+                    add(device, &residual, &added)
                 };
                 register = contramap::<DownTrf<C, Wide<C>>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &rows,
@@ -1350,7 +1356,7 @@ pub(in crate::models::decoder) fn forward<
                 let added = contramap::<AddedRows<C, Wide<C>>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &rows,
                 );
-                add_held(device, &residual, &added)
+                add(device, &residual, &added)
             };
             let normed = rms_norm_parts::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _, _>(
                 device, &sum, &gain,
@@ -1445,6 +1451,23 @@ pub(in crate::models::decoder) fn gate_up_tile<'w, const C: Config, D: Scalar, R
         .tile::<InterTiles<C>, 1, GateUpTile<C, Row>>(tile)
 }
 
+/// The FP32 rows of a residual and what a block adds to them, not rounded: that waits in registers.
+#[inline]
+pub(in crate::models::decoder) fn add<C: M, S: M, Elem: M + 'static, Added: M>(
+    device: &mut Device,
+    residual: &DmTensor<f32, Chip, C, S, Elem>,
+    added: &VrfTensor<f32, Chip, C, S, Added>,
+) -> DmTensor<f32, Chip, C, S, Elem> {
+    const { assert!(Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8)) };
+    map(
+        device,
+        Map::<DmTensor<f32, _, _, _, _>, Packets<m![{ Elem } / 8], m![{ Elem } % 8]>>::fours(|x| {
+            x.add(added)
+        }),
+        residual.view(),
+    )
+}
+
 /// The codes and the scales of a weight, each output's scale in every slice that holds it.
 #[inline]
 pub(in crate::models::decoder) fn land<
@@ -1460,7 +1483,7 @@ pub(in crate::models::decoder) fn land<
         HbmTensorView<'_, f8e4m3, Chip, Codes>,
         HbmTensorView<'_, f32, Chip, Scales>,
     ),
-) -> fp8::channels::Tile<Chip, Cl, S, Out, In> {
+) -> Coded<Cl, S, Out, In> {
     Scaled {
         codes: contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, codes),
         scales: contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, scales),
