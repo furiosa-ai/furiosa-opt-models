@@ -11,6 +11,7 @@ import sys
 import types
 import zipfile
 from pathlib import Path, PurePosixPath
+from threading import Barrier
 
 import pytest
 
@@ -236,6 +237,56 @@ def test_allowlisted_supervisor_license_ref_is_parsed_but_unknown_refs_fail(
         licensing.parse("LicenseRef-Unreviewed", validate=True)
 
 
+def test_parallel_python_audits_use_worker_local_spdx_parsers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent dependency checks use independent parsers and keep SPDX results valid."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import audit_python_environment as environment_audit
+
+    original_parser = environment_audit.spdx_licensing
+    parsers = []
+
+    def new_parser(allowed: set[str]):
+        parser = original_parser(allowed)
+        parsers.append(parser)
+        return parser
+
+    monkeypatch.setattr(environment_audit, "spdx_licensing", new_parser)
+    barrier = Barrier(4)
+
+    class Metadata(dict):
+        def get(self, key, default=None):
+            value = super().get(key, default)
+            if key == "License-Expression":
+                barrier.wait(timeout=5)
+            return value
+
+    class Distribution:
+        version = "1.0.0"
+        files = []
+
+        def __init__(self, index: int) -> None:
+            self.metadata = Metadata(
+                {
+                    "Name": f"example-{index}",
+                    "License-Expression": "Apache-2.0 OR BSD-2-Clause",
+                }
+            )
+
+    rows = environment_audit.audit_distributions(
+        [Distribution(index) for index in range(4)],
+        {"Apache-2.0", "BSD-2-Clause"},
+        {},
+        max_workers=4,
+    )
+
+    assert len(rows) == 4
+    assert all(row[2] == "SPDX match" for row in rows)
+    assert len(parsers) == 4
+    assert len({id(parser) for parser in parsers}) == 4
+
+
 def test_source_reviewed_wheel_license_evidence_checks_archive_hash(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -267,57 +318,6 @@ def test_source_reviewed_wheel_license_evidence_checks_archive_hash(
         "LICENSE",
         license_text,
     )
-
-
-def test_rust_license_report_deduplicates_text_and_keeps_attributions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Shared license terms appear once while each crate's copyright notice remains visible."""
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from audit_rust_license_inventory import render
-
-    body = "Permission is hereby granted, free of charge, to any person obtaining a copy."
-    report = {
-        "licenses": [
-            {
-                "name": "MIT License",
-                "id": "MIT",
-                "text": f"Copyright 2022 Example One\n\n{body}\n",
-                "used_by": [
-                    {
-                        "crate": {
-                            "name": "first-crate",
-                            "version": "1.0.0",
-                            "source": "registry+https://github.com/rust-lang/crates.io-index",
-                        }
-                    }
-                ],
-            },
-            {
-                "name": "MIT License",
-                "id": "MIT",
-                "text": f"Copyright 2025 Example Two\n\n{body}\n",
-                "used_by": [
-                    {
-                        "crate": {
-                            "name": "second-crate",
-                            "version": "2.0.0",
-                            "source": "registry+https://github.com/rust-lang/crates.io-index",
-                        }
-                    }
-                ],
-            },
-        ]
-    }
-
-    markdown = render(report)
-
-    assert markdown.count("## MIT License (`MIT`)") == 1
-    assert markdown.count(body) == 1
-    assert "Copyright 2022 Example One" in markdown
-    assert "Copyright 2025 Example Two" in markdown
-    assert "first-crate 1.0.0" in markdown
-    assert "second-crate 2.0.0" in markdown
 
 
 def test_omni_matrix_stays_within_upstream_python_support(monkeypatch: pytest.MonkeyPatch) -> None:

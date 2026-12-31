@@ -35,24 +35,53 @@ with prominent change notices. Keep each third-party license and notice with the
 requires it. Do not ship until the exact artifact has all required notices, source, and relinking
 materials.
 
-### Component obligations
+### Obligations by observed license family
 
-- **MPL-2.0:** Preserve the component's notices. When distributing its executable form, make the
-  corresponding Source Code Form available under MPL-2.0 and tell recipients how to obtain it, even
-  when you did not modify the component. Make source for modified MPL-covered files available under
-  MPL-2.0 as well. The rest of a Larger Work can remain closed source if you meet the license's
-  requirements for the covered software.
-- **LGPL:** Proprietary product code may remain closed. Preserve notices and provide the exact
-  LGPL-covered component source, including changes. For dynamically linked components, keep the
-  library replaceable and provide the source and installation/relinking instructions required by
-  the exact LGPL version. If LGPL code is statically incorporated, also provide the relinkable
+The checked-in Rust inventory currently records Apache-2.0, BSD-2-Clause, CC0-1.0, ISC, MIT,
+MPL-2.0, Unicode-DFS-2016, Unicode-3.0, and Zlib. Python audit reports vary by framework and
+profile; they identify resolved packages and scanned components for that exact environment. The
+allowlist in `deny.toml` is policy, not proof that a license is present in a release.
+Other allowed identifiers, including Artistic-2.0, BlueOak-1.0.0, and CDLA-Permissive-2.0, are not
+shown by the checked-in Rust inventory or Python source-review records; consult the exact profile
+report before deciding whether their terms apply to a release.
+
+- **Apache-2.0:** For distributed components, include the license and preserve relevant copyright,
+  patent, trademark, and attribution notices. If the source includes a NOTICE, reproduce its
+  applicable attributions in a NOTICE file, source, or accompanying documentation. Prominently mark
+  modified files. Apache-2.0 grants no general trademark permission and does not require publishing
+  source for a binary distribution.
+- **MIT, BSD, ISC, Zlib, PSF-2.0, and Unicode licenses:** Reproduce the exact copyright, license
+  conditions, and disclaimers in the distribution or its accompanying materials. BSD-3-Clause
+  prohibits using contributors' names to endorse a product; Zlib requires marking altered source
+  and not misrepresenting it as the original. PSF and Unicode terms also restrict using their names
+  to endorse or promote products without permission.
+- **CC0-1.0:** It imposes no attribution condition. Keep any separate terms in a combined
+  expression; the release inventory should still identify the component and exact license text.
+- **CC-BY-3.0:** It is allowed by policy but is not listed in the checked-in Rust inventory or
+  source-reviewed Python records. If the exact release report includes it, credit the creator, name
+  the work, link the license, and indicate changes; do not imply endorsement.
+- **BSL-1.0:** The Python artifact audit checks the bundled SLEEF license text. For binary
+  redistribution, provide the copyright notice, license conditions, and disclaimer in accompanying
+  materials as required by the license. BSL-1.0 does not require source publication or application
+  relinking.
+- **MPL-2.0:** Preserve notices. When distributing executable form, make the corresponding Source
+  Code Form available under MPL-2.0 and tell recipients how to obtain it, even if the component is
+  unmodified. Also provide source for modified covered files. Unrelated parts of a Larger Work may
+  remain closed if the MPL requirements for covered files are met.
+- **LGPL:** Proprietary product code may remain closed when the exact LGPL obligations are met.
+  Preserve notices and provide the covered component source, including changes. For dynamic
+  linking, keep the library replaceable and provide the source and installation or relinking
+  instructions required by that LGPL version. For static incorporation, provide the relinkable
   application object files or equivalent materials required by that version.
-- **GPL with the GCC Runtime Library Exception:** The exception permits proprietary applications
-  to use covered GCC runtime libraries without licensing the application under GPL. Preserve the
-  GPL and exception notices and provide the corresponding runtime library source when distributing
-  the runtime. The exception does not cover unrelated GPL components.
-- **Other third-party terms:** Retain the notices, attribution, source, and other materials required
-  by each component's exact license. Unknown or unverified terms block shipment until resolved.
+- **GPL-3.0 with GCC Runtime Library Exception:** Preserve the GPL and exception notices and provide
+  source for the distributed GCC runtime library. The exception permits proprietary application
+  code to remain closed when using a covered runtime; it does not extend to unrelated GPL
+  components.
+
+For SPDX expressions joined with `AND`, meet each license's conditions; for `OR`, identify the
+alternative used. An exception in `WITH` applies only to its paired license. Other terms allowed by
+`deny.toml` are not evidence of release contents; review the exact profile report and packaged
+license before shipment when a release includes an unlisted license family.
 
 ## Audit coverage and limits
 

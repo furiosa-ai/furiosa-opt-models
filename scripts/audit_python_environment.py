@@ -14,8 +14,10 @@ import sys
 import tarfile
 import tomllib
 import zipfile
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
+from threading import local
 
 from audit_embedded_npm import audit_npm_payload
 from audit_python_bundle_components import audit_bundled_components
@@ -158,6 +160,27 @@ def audit_distribution(
         if metadata_context:
             detail += f"; {metadata_context}"
     return name, version, status, detail
+
+
+def audit_distributions(
+    distributions_to_audit: Iterable[importlib.metadata.Distribution],
+    allowed: set[str],
+    clarifications: dict[tuple[str, str], dict[str, str]],
+    *,
+    max_workers: int = 12,
+) -> list[tuple[str, str, str, str]]:
+    """Audit packages concurrently with a parser private to each worker thread."""
+    worker_state = local()
+
+    def audit(package: importlib.metadata.Distribution) -> tuple[str, str, str, str]:
+        licensing = getattr(worker_state, "licensing", None)
+        if licensing is None:
+            licensing = spdx_licensing(allowed)
+            worker_state.licensing = licensing
+        return audit_distribution(package, allowed, clarifications, licensing)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as workers:
+        return list(workers.map(audit, distributions_to_audit))
 
 
 def license_material(
@@ -414,7 +437,6 @@ def main() -> int:
 
     policy = tomllib.loads((ROOT / "deny.toml").read_text())
     allowed = set(policy["licenses"]["allow"])
-    licensing = spdx_licensing(allowed)
     clarifications = load_clarifications()
     internal_projects = set()
     internal_project_licenses = {}
@@ -438,17 +460,16 @@ def main() -> int:
             duplicates.append((name, distribution.version))
         packages[key] = distribution
 
-    with ThreadPoolExecutor(max_workers=12) as workers:
-        rows = list(
-            workers.map(
-                lambda package: audit_distribution(package, allowed, clarifications, licensing),
-                (
-                    package
-                    for package in installed_distributions
-                    if normalized(package.metadata["Name"]) not in internal_projects
-                ),
-            )
-        )
+    rows = audit_distributions(
+        (
+            package
+            for package in installed_distributions
+            if normalized(package.metadata["Name"]) not in internal_projects
+        ),
+        allowed,
+        clarifications,
+    )
+    licensing = spdx_licensing(allowed)
     embedded_components, npm_errors = audit_npm_payload(
         installed_distributions,
         allowed,
