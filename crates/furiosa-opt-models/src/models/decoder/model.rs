@@ -135,25 +135,24 @@ impl<const K: Kind> Model<K, device::Dram> {
         caches: &mut [impl BorrowMut<Cache>],
     ) -> Result<Tensor, Error> {
         let Decoding { spec, listed, .. } = &self.kind;
-        let layout = metadata.layout();
         let held: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
         Cache::check_all(&spec.cache, &held)?;
         if !held
             .iter()
             .map(|cache| cache.count())
-            .eq(layout.counts.iter().copied())
+            .eq(metadata.counts.iter().copied())
         {
             return Err(Error::InvalidInput(
                 "the metadata was packed on caches of other sizes".into(),
             ));
         }
-        if spec.adapters.is_none() && layout.launches.iter().any(|own| !own.adapters.is_empty()) {
+        if spec.adapters.is_none() && metadata.launches.iter().any(|own| !own.adapters.is_empty()) {
             return Err(Error::Unsupported {
                 name: "metadata".into(),
                 reason: "adapters are not served".into(),
             });
         }
-        let ids = input.ids(&layout.spans)?.buffer();
+        let ids = input.ids(&metadata.sequences)?.buffer();
         let parameters = self.parameters.loaded()?;
         let mut run = |caches: &mut [&mut Cache]| {
             (listed.program.forward)(parameters, device, ids, metadata, caches)

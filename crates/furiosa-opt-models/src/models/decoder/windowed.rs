@@ -6,6 +6,7 @@ use super::metadata::{Metadata, Packed, Plan};
 use super::{Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
+use crate::models::packed::PackedArrays;
 use crate::models::{parameters, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
@@ -74,7 +75,7 @@ fn bind<W: AxisName, R: AxisName>(
     views: &mut dyn Iterator<Item = HbmBuffer>,
 ) -> Result<Reads<W, R>, Error> {
     let mut views = views;
-    let mut next = || Metadata::next_view(&mut views);
+    let mut next = || PackedArrays::next_view(&mut views);
     Ok(Reads {
         slots: alias(&next()?, ..)?,
         blocks: alias(&next()?, ..)?,
@@ -111,8 +112,8 @@ fn rotation<Rotated: AxisName, R: AxisName>(
 ) -> Result<Rotation<Rotated, Chip, R>, Error> {
     let mut views = views;
     Ok(Rotation {
-        low: alias(&Metadata::next_view(&mut views)?, ..)?,
-        high: alias(&Metadata::next_view(&mut views)?, ..)?,
+        low: alias(&PackedArrays::next_view(&mut views)?, ..)?,
+        high: alias(&PackedArrays::next_view(&mut views)?, ..)?,
     })
 }
 
@@ -228,7 +229,7 @@ where
     metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
         let rows = rows::Input {
             tokens: alias(tokens, ..)?,
-            live: alias(&Metadata::next_view(&mut views)?, ..)?,
+            live: alias(&PackedArrays::next_view(&mut views)?, ..)?,
             rotation: rotations(views)?,
             sliding: bind(views)?,
             full: bind(views)?,
@@ -320,7 +321,8 @@ impl Entry {
                         rotation,
                         |rows, mut views| {
                             let mut longest = || {
-                                alias(&Metadata::next_view(&mut views)?, ..).map_err(Error::from)
+                                alias(&PackedArrays::next_view(&mut views)?, ..)
+                                    .map_err(Error::from)
                             };
                             Ok(Input {
                                 rows,
@@ -408,8 +410,8 @@ impl Entry {
                             Ok(Input {
                                 rows,
                                 longest: (
-                                    alias(&Metadata::next_view(&mut views)?, ..)?,
-                                    alias(&Metadata::next_view(&mut views)?, ..)?,
+                                    alias(&PackedArrays::next_view(&mut views)?, ..)?,
+                                    alias(&PackedArrays::next_view(&mut views)?, ..)?,
                                 ),
                             })
                         },

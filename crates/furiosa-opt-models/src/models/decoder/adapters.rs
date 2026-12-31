@@ -13,6 +13,7 @@
 use super::Metadata;
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, tree};
+use crate::models::packed::PackedArrays;
 use crate::models::{Parameters, parameters};
 use crate::tensor::{Dtype, Memory, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
@@ -353,7 +354,7 @@ impl Adapter<device::Dram> {
         views: &mut impl Iterator<Item = HbmBuffer>,
     ) -> Result<[HbmTensor<bf16, m![1], m![R, K]>; SLOTS], Error> {
         let views = (0..SLOTS)
-            .map(|_| Ok(alias(&Metadata::next_view(views)?, ..)?))
+            .map(|_| Ok(alias(&PackedArrays::next_view(views)?, ..)?))
             .collect::<Result<Vec<_>, Error>>()?;
         Ok(views
             .try_into()

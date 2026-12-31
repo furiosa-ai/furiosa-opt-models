@@ -18,30 +18,63 @@ use super::adapters::{Adapter, SLOTS};
 use super::cache::{Spec, Table};
 use super::{Cache, Input, Keep, Limits, Mask, Position, Sequence};
 use crate::Error;
-use crate::models;
-use crate::tensor::{Dtype, Rows, Tensor, block_on, copy_buffers, device, host};
+use crate::models::packed::{PackedArrays, Place, ToDevice};
+use crate::tensor::{Dtype, Memory, Rows, Running, Tensor, block_on, copy_buffers, device, host};
 use furiosa_opt_kernels::models::decoder::{
     self, ChunkPacking, Config, FIELDS, Head, ItemPacking, KvHeads, Rank, Tiling,
 };
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
-use furiosa_opt_std::prelude::*;
-use std::{collections::HashSet, iter, ops::Range};
+use furiosa_opt_std::prelude::{self, *};
+use furiosa_opt_std::runtime::Prepared;
+use std::{collections::HashSet, iter, ops::Range, sync::Arc};
 
 /// The metadata of one call in memory `X`: what its rows are, which its launches read beside their
 /// token IDs.
-pub type Metadata<X = device::Dram> = models::Metadata<Layout, X>;
-
-/// The rows a call's launches read its input into and return, opaque to callers.
-#[derive(Debug)]
-pub struct Layout {
+#[derive(Clone, Debug)]
+pub struct Metadata<X: Memory = device::Dram> {
+    arrays: PackedArrays<X>,
     /// The launches, in the order they run.
-    pub(super) launches: Vec<Launch>,
+    pub(super) launches: Arc<[Launch]>,
     /// Each sequence's rows of the flat input.
-    pub(super) spans: Vec<Range<usize>>,
-    /// Rows the call returns.
-    pub(super) kept: usize,
+    pub(super) sequences: Arc<[Range<usize>]>,
     /// Entries of each cache the call was packed on.
-    pub(super) counts: Vec<usize>,
+    pub(super) counts: Arc<[usize]>,
+}
+
+impl Metadata<host::Dram> {
+    /// Prepares a copy to every chip of `device` in one transfer: `.await` runs it, `.submit()`
+    /// only starts it, and [`Prepared::output`] writes it into metadata placed before.
+    pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a, Self>> {
+        Place::to_device(self, device)
+    }
+
+    /// This call's metadata over `arrays` on a device.
+    fn with(&self, arrays: PackedArrays) -> Metadata {
+        Metadata {
+            arrays,
+            launches: Arc::clone(&self.launches),
+            sequences: Arc::clone(&self.sequences),
+            counts: Arc::clone(&self.counts),
+        }
+    }
+}
+
+impl Place for Metadata<host::Dram> {
+    type Placed = Metadata;
+
+    fn empty(device: &Device, host: &Self) -> Result<Metadata, Error> {
+        Ok(host.with(Place::empty(device, &host.arrays)?))
+    }
+
+    fn fill(
+        &self,
+        device: &mut Device,
+        placed: &mut Metadata,
+    ) -> Result<Running<()>, prelude::Error> {
+        let copy = self.arrays.fill(device, &mut placed.arrays)?;
+        *placed = self.with(placed.arrays.clone());
+        Ok(copy)
+    }
 }
 
 /// One launch of a call.
@@ -69,39 +102,37 @@ pub(crate) struct Plan {
     pub(super) kept: Vec<(usize, usize)>,
 }
 
-impl Layout {
-    /// The rows the call keeps, each a `Row` of `T`, out of what each launch wrote.
+impl Launch {
+    /// The rows a call of `launches` keeps, each a `Row` of `T`, out of what each launch wrote.
     fn gather<T: Scalar, Row: M>(
-        &self,
+        launches: &[Self],
         device: &mut Device,
         written: Vec<HbmBuffer>,
     ) -> Result<Tensor, Error> {
         // No output names the cache writes of a last launch that returns no row, so wait for them.
-        if let Some((launch, last)) = self.launches.iter().zip(&written).last()
+        if let Some((launch, last)) = launches.iter().zip(&written).last()
             && launch.kept.is_empty()
         {
             block_on(last.ready())?;
         }
-        if self.kept == 0 {
+        let kept: usize = launches.iter().map(|launch| launch.kept.len()).sum();
+        if kept == 0 {
             drop(written);
             // The runtime allocates whole words of eight bytes, also for a call that keeps no row.
             let empty = HbmBuffer::alloc(&*device, size_of::<u64>())?;
             return Rows::<T, Row>::new(&empty, 0..0)?.into_tensor::<m![1]>();
         }
         let returning =
-            || (self.launches.iter().zip(&written)).filter(|(launch, _)| !launch.kept.is_empty());
+            || (launches.iter().zip(&written)).filter(|(launch, _)| !launch.kept.is_empty());
         // A lone launch that leads with the kept rows returns them in place, sparing a copy.
         if returning().count() == 1
             && let Some((launch, rows)) = returning().next()
             && launch.kept.iter().all(|(from, to)| from == to)
         {
-            return Rows::<T, Row>::new(rows, 0..self.kept)?.into_tensor::<m![1]>();
+            return Rows::<T, Row>::new(rows, 0..kept)?.into_tensor::<m![1]>();
         }
         let row = Rows::<T, Row>::bytes();
-        let output = HbmBuffer::alloc(
-            &*device,
-            (self.kept * row).next_multiple_of(size_of::<u64>()),
-        )?;
+        let output = HbmBuffer::alloc(&*device, (kept * row).next_multiple_of(size_of::<u64>()))?;
         let (mut sources, mut targets) = (Vec::new(), Vec::new());
         for (launch, rows) in returning() {
             for run in (launch.kept).chunk_by(|a, b| (a.0 + 1, a.1 + 1) == *b) {
@@ -113,11 +144,16 @@ impl Layout {
         if !sources.is_empty() {
             copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
         }
-        Rows::<T, Row>::new(&output, 0..self.kept)?.into_tensor::<m![1]>()
+        Rows::<T, Row>::new(&output, 0..kept)?.into_tensor::<m![1]>()
     }
 }
 
 impl Metadata {
+    /// Uninitialized memory of `device` that holds what `host` packs.
+    pub fn empty(device: &Device, host: &Metadata<host::Dram>) -> Result<Self, Error> {
+        Place::empty(device, host)
+    }
+
     /// Runs the launches in turn on the call's token IDs and returns the kept rows, each a `Row` of `T`.
     /// `submit` launches one over its token IDs, its adapters and the views of its other arrays, and
     /// returns its output.
@@ -132,28 +168,26 @@ impl Metadata {
             &mut dyn Iterator<Item = HbmBuffer>,
         ) -> Result<HbmBuffer, Error>,
     ) -> Result<Tensor, Error> {
-        let layout = self.layout();
         let tokens = self.tokens(device, ids)?;
-        let mut views = self.views()?.into_iter();
-        let written = (layout.launches.iter().zip(&tokens))
+        let mut views = self.arrays.unpack()?.into_iter();
+        let written = (self.launches.iter().zip(&tokens))
             .map(|(launch, tokens)| {
-                Self::next_view(&mut views)?;
+                PackedArrays::next_view(&mut views)?;
                 let mut own = views.by_ref().take(launch.arrays.len() - 1);
                 submit(&mut *device, tokens, &launch.adapters, &mut own)
             })
             .collect::<Result<_, Error>>()?;
-        layout.gather::<T, Row>(device, written)
+        Launch::gather::<T, Row>(&self.launches, device, written)
     }
 
     /// The token IDs of each launch's rows, out of `ids`, which holds those of the call's sequences in
     /// turn; rows past a launch's hold token 0.
     fn tokens(&self, device: &mut Device, ids: &HbmBuffer) -> Result<Vec<HbmBuffer>, Error> {
-        let launches = &self.layout().launches;
         let row = Rows::<i32, m![1]>::bytes();
         let bytes = |rows: &Range<usize>| rows.start * row..rows.end * row;
-        let views = self.views()?;
+        let views = self.arrays.unpack()?;
         let (mut tokens, mut sources, mut targets) = (Vec::new(), Vec::new(), Vec::new());
-        for launch in launches {
+        for launch in self.launches.iter() {
             let own = &views[launch.arrays.start];
             // A lone run of the envelope's rows is read in place, sparing a copy.
             if let [(read, _)] = &launch.rows[..]
@@ -475,13 +509,12 @@ impl<'a> Packed<'a> {
                 start..end
             })
             .collect();
-        let layout = Layout {
-            launches,
-            spans,
-            kept,
+        Ok(Metadata {
+            arrays: PackedArrays::pack(&arrays)?,
+            launches: launches.into(),
+            sequences: spans,
             counts: caches.iter().map(|cache| cache.count()).collect(),
-        };
-        Metadata::pack(&arrays, layout)
+        })
     }
 
     /// The distinct adapters the part runs, in slot order.
@@ -1295,15 +1328,14 @@ mod tests {
                 })
                 .collect())
         })?;
-        let layout = packed.layout();
-        assert_eq!(layout.launches.len(), 3);
-        assert_eq!(layout.kept, 4);
-        assert_eq!(layout.launches[0].rows, vec![(0..2, 0..2)]);
-        assert_eq!(layout.launches[0].kept, vec![(0, 0), (1, 1)]);
-        assert_eq!(layout.launches[1].rows, vec![(2..3, 0..1)]);
-        assert_eq!(layout.launches[1].kept, vec![(0, 2)]);
-        assert_eq!(layout.launches[2].rows, vec![(3..5, 0..2)]);
-        assert_eq!(layout.launches[2].kept, vec![(1, 3)]);
+        let launches = &packed.launches;
+        assert_eq!(launches.len(), 3);
+        assert_eq!(launches[0].rows, vec![(0..2, 0..2)]);
+        assert_eq!(launches[0].kept, vec![(0, 0), (1, 1)]);
+        assert_eq!(launches[1].rows, vec![(2..3, 0..1)]);
+        assert_eq!(launches[1].kept, vec![(0, 2)]);
+        assert_eq!(launches[2].rows, vec![(3..5, 0..2)]);
+        assert_eq!(launches[2].kept, vec![(1, 3)]);
         Ok(())
     }
 
@@ -1465,22 +1497,16 @@ mod tests {
         Ok(())
     }
 
-    fn layout(kept: &[&[(usize, usize)]]) -> Layout {
-        let launches = kept
-            .iter()
+    /// Launches that return the rows `kept`.
+    fn returning(kept: &[&[(usize, usize)]]) -> Vec<Launch> {
+        (kept.iter())
             .map(|rows| Launch {
                 arrays: 0..0,
                 rows: Vec::new(),
                 kept: rows.to_vec(),
                 adapters: Vec::new(),
             })
-            .collect();
-        Layout {
-            launches,
-            spans: Vec::new(),
-            kept: kept.iter().map(|rows| rows.len()).sum(),
-            counts: Vec::new(),
-        }
+            .collect()
     }
 
     /// Keeping no row releases the launch envelope even while its empty result stays alive;
@@ -1493,14 +1519,15 @@ mod tests {
 
         let available = device.memory().usage().available;
         let place = HbmBuffer::alloc(&device, bytes)?;
-        let useful = layout(&[&[(0, 0)]]).gather::<i32, m![1]>(&mut device, vec![place])?;
+        let useful =
+            Launch::gather::<i32, m![1]>(&returning(&[&[(0, 0)]]), &mut device, vec![place])?;
         assert_eq!(useful.shape(), [1]);
         assert!(available - device.memory().usage().available >= bytes);
         drop(useful);
 
         let available = device.memory().usage().available;
         let place = HbmBuffer::alloc(&device, bytes)?;
-        let empty = layout(&[&[]]).gather::<i32, m![1]>(&mut device, vec![place])?;
+        let empty = Launch::gather::<i32, m![1]>(&returning(&[&[]]), &mut device, vec![place])?;
         assert_eq!(empty.shape(), [0]);
         assert!(available - device.memory().usage().available < bytes);
 
@@ -1512,8 +1539,11 @@ mod tests {
         let a = upload(&mut device, &[10, 20, 99]).await?;
         let b = upload(&mut device, &[88]).await?;
         let c = upload(&mut device, &[30, 40, 50]).await?;
-        let joined = layout(&[&[(0, 0), (1, 1)], &[], &[(0, 2), (1, 3), (2, 4)]])
-            .gather::<i32, m![1]>(&mut device, vec![a, b, c])?;
+        let joined = Launch::gather::<i32, m![1]>(
+            &returning(&[&[(0, 0), (1, 1)], &[], &[(0, 2), (1, 3), (2, 4)]]),
+            &mut device,
+            vec![a, b, c],
+        )?;
         assert_eq!(joined.shape(), [5]);
         let host = joined.to_host(&mut device).await?;
         let values: Vec<i32> = host
@@ -1526,8 +1556,11 @@ mod tests {
         assert_eq!(values, [10, 20, 30, 40, 50]);
 
         let reordered = upload(&mut device, &[70, 60, 80]).await?;
-        let scattered = layout(&[&[(1, 0), (0, 1), (2, 2)]])
-            .gather::<i32, m![1]>(&mut device, vec![reordered])?;
+        let scattered = Launch::gather::<i32, m![1]>(
+            &returning(&[&[(1, 0), (0, 1), (2, 2)]]),
+            &mut device,
+            vec![reordered],
+        )?;
         let host = scattered.to_host(&mut device).await?;
         let values: Vec<i32> = host
             .bytes()?

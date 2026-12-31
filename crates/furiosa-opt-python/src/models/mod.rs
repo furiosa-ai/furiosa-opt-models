@@ -8,7 +8,7 @@
 
 use crate::Error;
 use crate::checkpoint::named_tensors;
-use crate::tensor::{Context, Device, Submitted};
+use crate::tensor::{Context, Device};
 use furiosa_opt_models as models;
 use furiosa_opt_std::prelude;
 use pyo3::exceptions::PyTypeError;
@@ -219,7 +219,7 @@ macro_rules! metadata {
                 packed: &Metadata,
             ) -> Result<Self, $crate::Error> {
                 let packed = packed.0.staged("packed")?;
-                let placed = furiosa_opt_models::Metadata::empty(&device.lock(py)?.device, packed)?;
+                let placed = $held::Metadata::empty(&device.lock(py)?.device, packed)?;
                 Ok(Self($crate::models::InMemory::Device($crate::models::Shared::new(placed))))
             }
 
@@ -244,11 +244,23 @@ macro_rules! metadata {
 
                 let packed = self.0.staged("metadata")?;
                 if let Some(out) = out {
-                    let copy = device.refill_metadata(py, packed, out.0.placed("out")?)?;
-                    return copy.into_py_any(py);
+                    let placed = out.0.placed("out")?;
+                    let copy = device.transfer(py, async |device| {
+                        let mut placed = placed.write();
+                        let copy = packed.to_device(device).output(&mut *placed);
+                        Ok::<_, $crate::Error>(copy.submit())
+                    })?;
+                    return $crate::tensor::Submitted::new(py, copy)?.into_py_any(py);
                 }
-                let placed = device.place_metadata(py, packed)?;
-                Self($crate::models::InMemory::Device(placed)).into_py_any(py)
+                let (placed, copy) = device.transfer(py, async |device| {
+                    let mut placed = $held::Metadata::empty(device, packed)?;
+                    let copy = packed.to_device(device).output(&mut placed).submit();
+                    Ok::<_, $crate::Error>((placed, copy))
+                })?;
+                // A copy that already failed raises here; a later failure raises where a result is read.
+                $crate::tensor::Submitted::new(py, copy)?;
+                Self($crate::models::InMemory::Device($crate::models::Shared::new(placed)))
+                    .into_py_any(py)
             }
         }
     };
@@ -516,41 +528,6 @@ impl<K: Clone + Send + Sync>
 }
 
 impl Device {
-    /// Submits the copy of the `packed` metadata of a call and returns the placed one, which the device
-    /// fills before a call reads it.
-    fn place_metadata<L: Send + Sync + 'static>(
-        &self,
-        py: Python<'_>,
-        packed: &models::Metadata<L, models::host::Dram>,
-    ) -> Result<Shared<models::Metadata<L>>, Error> {
-        let (placed, copy) = self.transfer(py, async |device| {
-            let mut placed = models::Metadata::<L>::empty(device, packed)?;
-            let copy = packed.to_device(device).output(&mut placed).submit();
-            Ok::<_, Error>((placed, copy))
-        })?;
-        // A copy that already failed raises here; a later failure raises where a result is read.
-        Submitted::new(py, copy)?;
-        Ok(Shared::new(placed))
-    }
-
-    /// Submits the copy of the `packed` metadata of a call into `placed`, which lies on this device.
-    fn refill_metadata<L: Send + Sync + 'static>(
-        &self,
-        py: Python<'_>,
-        packed: &models::Metadata<L, models::host::Dram>,
-        placed: &Shared<models::Metadata<L>>,
-    ) -> Result<Submitted, Error> {
-        let copy = self.transfer(py, async |device| {
-            Ok::<_, Error>(
-                packed
-                    .to_device(device)
-                    .output(&mut *placed.write())
-                    .submit(),
-            )
-        })?;
-        Ok(Submitted::new(py, copy)?)
-    }
-
     /// What `call` returns of the launches it submits, which the device's runtime drives.
     fn launch<T: Send>(
         &self,

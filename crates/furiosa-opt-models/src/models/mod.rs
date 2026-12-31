@@ -12,17 +12,16 @@
 //! - [`Parameters`] are a root's in one memory, their type erased: the [`parameters::Ops`] of the
 //!   model move them between memories, and they refuse writes to shared or torn ones.
 //! - [`Options`] is what every root takes when it opens.
-//! - [`Metadata`] is what a call reads beside its input: a root packs it on the host without the
-//!   device, so a framework prepares a call while the one before it runs.
+//! - The `Metadata` of a kind is what its call reads beside the input: a root packs it on the host
+//!   without the device, so a framework prepares a call while the one before it runs.
 
 pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
-mod metadata;
 mod model;
+mod packed;
 mod parameters;
 
-pub use metadata::Metadata;
 pub use model::Model;
 pub use parameters::HostTensors;
 #[cfg(test)]

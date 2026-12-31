@@ -4,6 +4,7 @@ use super::metadata::{Batch, Metadata};
 use super::{Clip, Image, Options};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer, View, tree};
+use crate::models::packed::PackedArrays;
 use crate::models::{parameters, submit, typed};
 use crate::registry::Entry;
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
@@ -160,23 +161,22 @@ where
         + Module<VisionInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
     let (encoder, _) = typed::<(E, Arc<()>)>(parameters);
-    let layout = metadata.layout();
     let patches = (images.iter())
         .map(|image| Rows::<bf16, Symbol<E::Patch>>::of(&image.patches))
         .collect::<Result<Vec<_>, _>>()?;
-    if !(patches.iter().map(Rows::len)).eq(layout.counts.iter().copied()) {
+    if !(patches.iter().map(Rows::len)).eq(metadata.images.iter().copied()) {
         return Err(Error::InvalidInput(
             "the metadata was packed for other images".into(),
         ));
     }
-    let mut views = metadata.views()?.into_iter();
+    let mut views = metadata.arrays.unpack()?.into_iter();
     let counts = patches.iter().map(Rows::len);
-    let mut output = Outputs::<Symbol<E::Text>>::new(device, counts, &layout.batches)?;
-    for batch in &layout.batches {
+    let mut output = Outputs::<Symbol<E::Text>>::new(device, counts, &metadata.launches)?;
+    for batch in metadata.launches.iter() {
         let items = runs(&patches, batch)?;
         let offsets = [
-            Metadata::next_view(&mut views)?,
-            Metadata::next_view(&mut views)?,
+            PackedArrays::next_view(&mut views)?,
+            PackedArrays::next_view(&mut views)?,
         ];
         let rows = if batch.rows <= E::SmallRows::SIZE {
             embed_patches::<E, E::SmallRows>(encoder, device, &items, &offsets)?

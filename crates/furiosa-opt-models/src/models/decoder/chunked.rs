@@ -5,6 +5,7 @@ use super::metadata::{Metadata, Packed, Plan, Request};
 use super::{Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
+use crate::models::packed::PackedArrays;
 use crate::models::{parameters, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
@@ -227,7 +228,7 @@ where
     let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
     metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
         // A launch's operands, in the order `Work::stage` lists them.
-        let mut next = || Metadata::next_view(&mut views).map_err(io::Error::other);
+        let mut next = || PackedArrays::next_view(&mut views).map_err(io::Error::other);
         let input = Input {
             tokens: alias(tokens, ..)?,
             live: alias(&next()?, ..)?,

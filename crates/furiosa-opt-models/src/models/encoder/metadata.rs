@@ -3,25 +3,48 @@
 
 use super::Image;
 use crate::Error;
-use crate::models;
-use crate::tensor::{Rows, device, host};
+use crate::models::packed::{PackedArrays, Place, ToDevice};
+use crate::tensor::{Memory, Rows, Running, device, host};
 use furiosa_opt_kernels::modules::multimodal::{self, Coordinate};
-use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::prelude::{self, *};
+use furiosa_opt_std::runtime::Prepared;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// The metadata of one call of a vision encoder in memory `X`: the launches that embed its images,
 /// and each patch's place in the position table.
-pub type Metadata<X = device::Dram> = models::Metadata<Layout, X>;
-
-/// The launches of a call and the rows each reads, opaque to callers.
-#[derive(Debug)]
-pub struct Layout {
+#[derive(Clone, Debug)]
+pub struct Metadata<X: Memory = device::Dram> {
+    pub(super) arrays: PackedArrays<X>,
     /// The rows of each image.
-    pub(super) counts: Vec<usize>,
-    pub(super) batches: Vec<Batch>,
+    pub(super) images: Arc<[usize]>,
+    /// The launches, in the order they run.
+    pub(super) launches: Arc<[Batch]>,
+}
+
+impl Metadata {
+    /// Uninitialized memory of `device` that holds what `host` packs.
+    pub fn empty(device: &Device, host: &Metadata<host::Dram>) -> Result<Self, Error> {
+        Place::empty(device, host)
+    }
 }
 
 impl Metadata<host::Dram> {
+    /// Prepares a copy to every chip of `device` in one transfer: `.await` runs it, `.submit()`
+    /// only starts it, and [`Prepared::output`] writes it into metadata placed before.
+    pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a, Self>> {
+        Place::to_device(self, device)
+    }
+
+    /// This call's metadata over `arrays` on a device.
+    fn with(&self, arrays: PackedArrays) -> Metadata {
+        Metadata {
+            arrays,
+            images: Arc::clone(&self.images),
+            launches: Arc::clone(&self.launches),
+        }
+    }
+
     /// Packs `images` into launches of `E`; refuses patches of another width and a position past its
     /// table.
     pub(super) fn images<E: multimodal::Vision>(images: &[Image]) -> Result<Self, Error> {
@@ -53,7 +76,29 @@ impl Metadata<host::Dram> {
                 arrays.push((offsets, envelope));
             }
         }
-        Metadata::pack(&arrays, Layout { counts, batches })
+        Ok(Self {
+            arrays: PackedArrays::pack(&arrays)?,
+            images: counts.into(),
+            launches: batches.into(),
+        })
+    }
+}
+
+impl Place for Metadata<host::Dram> {
+    type Placed = Metadata;
+
+    fn empty(device: &Device, host: &Self) -> Result<Metadata, Error> {
+        Ok(host.with(Place::empty(device, &host.arrays)?))
+    }
+
+    fn fill(
+        &self,
+        device: &mut Device,
+        placed: &mut Metadata,
+    ) -> Result<Running<()>, prelude::Error> {
+        let copy = self.arrays.fill(device, &mut placed.arrays)?;
+        *placed = self.with(placed.arrays.clone());
+        Ok(copy)
     }
 }
 
