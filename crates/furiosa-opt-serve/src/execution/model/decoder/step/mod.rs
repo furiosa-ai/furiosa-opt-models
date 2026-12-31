@@ -10,7 +10,7 @@ use super::batch::{
     CompletedSequence, DecoderBatch, DecoderBatchResult, DecoderProfile, DecoderStepError,
     reject_after_growth,
 };
-use super::{DecoderInstance, decoder_output_name, record_decoder_phase};
+use super::{DecoderForwardError, DecoderInstance, decoder_output_name, record_decoder_phase};
 use crate::{ServeError, cpu::CpuWorkLimiter, execution::cache::PagedCache};
 use complete::{read_output, submit};
 use furiosa_opt_models::decoder;
@@ -224,7 +224,15 @@ impl DecoderInstance {
         let submitted_at = Instant::now();
         let output = match submit(self, device, &input, &metadata) {
             Ok(output) => output,
-            Err(cause) => {
+            Err(DecoderForwardError::Rejected(cause)) => {
+                return Err(reject_after_growth(
+                    batch,
+                    plan.calls.iter().map(|call| call.page_counts.as_slice()),
+                    &request_cache,
+                    cause,
+                ));
+            }
+            Err(DecoderForwardError::Model(cause)) => {
                 return Err(forward_failure(
                     batch,
                     plan.calls.iter().map(|call| call.page_counts.as_slice()),

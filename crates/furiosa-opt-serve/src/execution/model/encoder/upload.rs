@@ -5,7 +5,7 @@ use furiosa_opt_models::{
     host,
 };
 use furiosa_opt_std::prelude::{Device, bf16};
-use std::{io, sync::Arc};
+use std::io;
 
 use crate::cpu::CpuWorkLimiter;
 
@@ -45,18 +45,9 @@ pub(super) async fn upload_audio_frames(
             "audio input requires nonempty 640-sample frames",
         ));
     }
-    Clip::new(
-        upload_bf16(
-            device,
-            values,
-            vec![values.len() / WIDTH, WIDTH],
-            cpu_workers,
-            cancel,
-            deadline,
-        )
-        .await?,
-    )
-    .map_err(io::Error::other)
+    let shape = vec![values.len() / WIDTH, WIDTH];
+    Clip::new(upload_bf16(device, values, shape, cpu_workers, cancel, deadline).await?)
+        .map_err(io::Error::other)
 }
 
 async fn upload_bf16(

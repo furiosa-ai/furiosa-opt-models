@@ -6,7 +6,7 @@ use super::super::{
     cache_layout::CacheLayout,
 };
 use super::{CacheBudget, DecoderGroupInstance};
-use crate::{ServeError, checkpoint::CheckpointSnapshot};
+use crate::{ServeError, checkpoint::CheckpointSnapshot, cpu::CpuWorkLimiter};
 use furiosa_opt_models::decoder;
 use furiosa_opt_std::prelude::{Device, Placement};
 
@@ -254,6 +254,7 @@ impl DecoderGroupInstance {
         &mut self,
         history: &[u32],
         count: usize,
+        cpu_workers: CpuWorkLimiter,
         cancel: &tokio_util::sync::CancellationToken,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<u32>, DraftProposalError> {
@@ -300,7 +301,11 @@ impl DecoderGroupInstance {
                     .with_lifecycle(cancel.clone(), deadline),
             ])
             .map_err(|e| ServeError::Internal(e.cause().to_string()))?;
-            let result = match draft.decoder.run_step(device, batch, Vec::new()).await {
+            let result = match draft
+                .decoder
+                .run_step(device, batch, Vec::new(), cpu_workers.clone())
+                .await
+            {
                 Ok(result) => result,
                 Err(crate::execution::model::DecoderStepError::Rejected { cause, .. }) => {
                     return Err(DraftProposalError::Rejected(cause));

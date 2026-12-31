@@ -14,6 +14,7 @@ pub(crate) use batch::{
 pub(crate) use group::{
     CacheBudget, DecoderGroupInstance, DecoderGroupLoadPlan, DraftProposalError, draft_plan,
 };
+pub(crate) use load::DecoderForwardError;
 pub(super) use load::DecoderRoot;
 pub use load::{DecoderInstance, DecoderLoadPlan};
 

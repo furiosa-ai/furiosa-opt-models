@@ -117,7 +117,7 @@ impl H3PipelineInstance {
             let (full, probe) = state
                 .evaluate(probe, config, cpu_workers, context, cancel)
                 .await?;
-            if full {
+            let probe = if full {
                 state.previous = None;
                 state.residual = None;
                 for layer in rest {
@@ -151,6 +151,7 @@ impl H3PipelineInstance {
                     .await
                     .map_err(io::Error::other)?;
                 state.residual = Some(residual);
+                probe
             } else {
                 let residual = state
                     .residual
@@ -199,7 +200,8 @@ impl H3PipelineInstance {
                     .output(&mut hidden)
                     .await
                     .map_err(io::Error::other)?;
-            }
+                probe
+            };
             let output = expert
                 .head()
                 .forward(device, &hidden, &time, metadata)

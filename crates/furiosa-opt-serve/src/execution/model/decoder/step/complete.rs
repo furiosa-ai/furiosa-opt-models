@@ -1,7 +1,7 @@
 //! Drain accepted decoder work, validate host output, and preserve failure certainty.
 
 use super::super::batch::{DecoderOutput, DecoderProfile, DecoderRows};
-use super::super::{DecoderInstance, record_decoder_phase};
+use super::super::{DecoderForwardError, DecoderInstance, record_decoder_phase};
 use super::prepare::StepPlan;
 use crate::{ServeError, cpu::CpuWorkLimiter};
 use furiosa_opt_models::decoder;
@@ -14,7 +14,7 @@ pub(super) fn submit(
     device: &mut Device,
     input: &decoder::Input,
     metadata: &decoder::Metadata,
-) -> Result<furiosa_opt_models::Tensor, ServeError> {
+) -> Result<furiosa_opt_models::Tensor, DecoderForwardError> {
     let started = Instant::now();
     let result = instance.forward(device, input, metadata);
     record_decoder_phase(

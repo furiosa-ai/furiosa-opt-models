@@ -93,7 +93,7 @@ fn completed(reason: FinishReason) -> Arc<Probe> {
 
 async fn call(engine: ServingEngine, body: Value) -> Result<Response, ServeError> {
     responses(
-        State(engine),
+        State(Arc::new(engine)),
         Ok(Json(serde_json::from_value(body).unwrap())),
     )
     .await

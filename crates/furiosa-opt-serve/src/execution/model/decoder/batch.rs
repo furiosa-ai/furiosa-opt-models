@@ -318,7 +318,7 @@ pub enum DecoderStepError {
 
 impl DecoderStepError {
     /// Whether the loaded group must be discarded before more work can run.
-    pub(super) const fn retires_group(&self) -> bool {
+    pub(crate) const fn retires_group(&self) -> bool {
         matches!(self, Self::CacheInvalidated(_) | Self::FailedAfterAccept(_))
     }
 }

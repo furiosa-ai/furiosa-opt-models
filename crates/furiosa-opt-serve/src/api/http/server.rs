@@ -1,7 +1,7 @@
 //! The HTTP server binds the listener, authenticates requests, and records transport metrics.
 
 use std::{
-    future::Future,
+    future::{Future, IntoFuture},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -108,7 +108,9 @@ async fn run_http(
     metrics: PrometheusHandle,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
-    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .into_future();
     tokio::pin!(server);
     let mut upkeep = tokio::time::interval(Duration::from_secs(10));
     loop {

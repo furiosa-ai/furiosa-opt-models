@@ -3,8 +3,6 @@
 mod load;
 mod upload;
 
-use std::sync::Arc;
-
 pub(crate) use load::{LoadedEncoder, MediaEncoderLoadPlan};
 
 use furiosa_opt_models::Tensor;

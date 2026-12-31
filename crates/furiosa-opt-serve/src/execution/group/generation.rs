@@ -250,7 +250,13 @@ pub(super) async fn execute_step(
             let proposed = if state.speculation.is_model() {
                 match state
                     .group
-                    .propose_draft(&history, count, &sequence.cancel, sequence.deadline)
+                    .propose_draft(
+                        &history,
+                        count,
+                        state.cpu_workers.clone(),
+                        &sequence.cancel,
+                        sequence.deadline,
+                    )
                     .await
                 {
                     Ok(proposed) => proposed,

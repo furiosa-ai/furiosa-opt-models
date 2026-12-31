@@ -8,6 +8,11 @@ use crate::{
 use furiosa_opt_models::{Checkpoint, Tensor, decoder, host};
 use furiosa_opt_std::prelude::Device;
 
+pub(crate) enum DecoderForwardError {
+    Rejected(ServeError),
+    Model(furiosa_opt_models::Error),
+}
+
 /// A root's output kind remains fixed across its storage, host and device memories.
 pub(crate) enum DecoderRoot<X> {
     Tokens(furiosa_opt_models::CausalLM<X>),
@@ -128,12 +133,12 @@ impl DecoderRoot<furiosa_opt_models::device::Dram> {
         input: &decoder::Input,
         metadata: &decoder::Metadata,
         cache: &mut [decoder::Cache],
-    ) -> Result<Tensor, ServeError> {
-        Ok(match self {
-            Self::Tokens(model) => model.forward(device, input, metadata, cache)?,
-            Self::Hidden(model) => model.forward(device, input, metadata, cache)?,
-            Self::Scores(model) => model.forward(device, input, metadata, cache)?,
-        })
+    ) -> Result<Tensor, furiosa_opt_models::Error> {
+        match self {
+            Self::Tokens(model) => model.forward(device, input, metadata, cache),
+            Self::Hidden(model) => model.forward(device, input, metadata, cache),
+            Self::Scores(model) => model.forward(device, input, metadata, cache),
+        }
     }
 }
 
@@ -380,10 +385,14 @@ impl DecoderInstance {
         device: &mut Device,
         input: &decoder::Input,
         metadata: &decoder::Metadata,
-    ) -> Result<Tensor, ServeError> {
-        self.decoder
+    ) -> Result<Tensor, DecoderForwardError> {
+        let model = self
+            .decoder
             .model
-            .active()?
+            .active()
+            .map_err(DecoderForwardError::Rejected)?;
+        model
             .forward(device, input, metadata, &mut self.cache)
+            .map_err(DecoderForwardError::Model)
     }
 }
