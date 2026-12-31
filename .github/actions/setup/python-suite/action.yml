@@ -27,7 +27,10 @@ runs:
   using: composite
   steps:
     - name: Install Rust 1.92.0 for the SGLang source profile
-      if: ${{ contains(inputs.framework, 'sglang') && (inputs.suite != 'license' || inputs.license-profile == 'deployment') }}
+      if: >-
+        ${{ contains(inputs.framework, 'sglang') &&
+        (inputs.suite != 'license' || inputs.license-profile == 'test' ||
+        inputs.license-profile == 'deployment') }}
       uses: dtolnay/rust-toolchain@master
       with:
         toolchain: 1.92.0
@@ -69,7 +72,7 @@ runs:
             local wheel
             wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
             [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${fw}-*.whl." >&2; exit 1; }
-            if [[ $SUITE != license || $LICENSE_PROFILE == deployment ]]; then
+            if [[ $SUITE != license || $LICENSE_PROFILE == test || $LICENSE_PROFILE == deployment ]]; then
               local framework_version
               framework_version=$("$venv/bin/python" - "$fw" <<'PY'
         import pathlib, sys, tomllib
@@ -101,10 +104,6 @@ runs:
             fi
             uv pip install --python "$venv/bin/python" \
               products/furiosa_opt_models-*.whl "$wheel"
-            if [[ $SUITE != license ]]; then
-              "$venv/bin/python" scripts/check_framework_install_profile.py \
-                --environment "$fw"
-            fi
             if [[ $SUITE == license ]]; then
               license_extras=$("$venv/bin/python" - "$fw" "$LICENSE_PROFILE" <<'PY'
         import pathlib, sys, tomllib
@@ -206,13 +205,12 @@ runs:
           (( failed == 0 )) || exit 1
         fi
 
-        for fw in "${frameworks[@]}"; do
-          audit_scope=development
-          if [[ $SUITE == license && $LICENSE_PROFILE != test ]]; then
+        if [[ $SUITE == license ]]; then
+          for fw in "${frameworks[@]}"; do
             audit_scope=product
-          fi
-          audit_args=(--environment "$PWD/.venv-$fw" --label "$fw-test-profile")
-          if [[ $SUITE == license ]]; then
+            if [[ $LICENSE_PROFILE == test ]]; then
+              audit_scope=development
+            fi
             audit_dir="$RUNNER_TEMP/python-license-audit/$fw-$LICENSE_PROFILE-py$PYTHON_VERSION"
             mkdir -p "$audit_dir"
             audit_args=(
@@ -223,22 +221,20 @@ runs:
               --json-output "$audit_dir/dependencies.json"
               --notices-output "$audit_dir/THIRD-PARTY-NOTICES.zip"
             )
-          else
-            audit_args+=(--scope "$audit_scope")
-          fi
-          audit_status=0
-          uv run --locked --only-group dev \
-            python scripts/audit_python_environment.py "${audit_args[@]}" || audit_status=$?
-          profile_status=0
-          if [[ $SUITE == license && $LICENSE_PROFILE == deployment ]]; then
-            "$PWD/.venv-$fw/bin/python" scripts/check_framework_install_profile.py \
-              --environment "$fw" || profile_status=$?
-          elif [[ $SUITE == license && $LICENSE_PROFILE != test ]]; then
-            "$PWD/.venv-$fw/bin/python" scripts/check_framework_install_profile.py \
-              --product-environment "$fw" || profile_status=$?
-          fi
-          if (( audit_status != 0 || profile_status != 0 )); then
-            exit 1
-          fi
-        done
+            audit_status=0
+            uv run --locked --only-group dev \
+              python scripts/audit_python_environment.py "${audit_args[@]}" || audit_status=$?
+            profile_status=0
+            if [[ $LICENSE_PROFILE == deployment || $LICENSE_PROFILE == test ]]; then
+              "$PWD/.venv-$fw/bin/python" scripts/check_framework_install_profile.py \
+                --environment "$fw" || profile_status=$?
+            else
+              "$PWD/.venv-$fw/bin/python" scripts/check_framework_install_profile.py \
+                --product-environment "$fw" || profile_status=$?
+            fi
+            if (( audit_status != 0 || profile_status != 0 )); then
+              exit 1
+            fi
+          done
+        fi
         echo "completed=true" >> "$GITHUB_OUTPUT"
