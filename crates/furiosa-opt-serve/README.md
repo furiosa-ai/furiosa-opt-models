@@ -1,6 +1,6 @@
 # furiosa-opt-serve
 
-`furiosa-opt-serve` is a reference frontend for furiosa-opt-models's Rust APIs, supplied as a Rust library and a CLI binary. Use the library to build your own frontend over `ServeEngine`, or run the binary's HTTP server. vLLM and SGLang call the same model APIs through their Python adapters.
+`furiosa-opt-serve` is a reference serving engine for furiosa-opt-models's Rust APIs, supplied as a Rust library and a CLI binary. Use the library to build your own frontend over `ServeEngine`, or run the binary's HTTP server. vLLM and SGLang call the same model APIs through their Python adapters.
 
 Its public `ServeEngine` API owns model discovery, task dispatch, admission, scheduling, local data-parallel routing, and lifecycle. HTTP and CLI adapters call that API directly.
 
