@@ -70,6 +70,22 @@ def test_development_only_node_bundle_is_rejected_only_in_product_scope(
     assert unclassified[2] == "Unresolved"
 
 
+def test_soundfile_environment_clarification_loads_the_pinned_wheel_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 0.14.0 environment clarification is unique and keeps its exact wheel evidence."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import audit_python_license_metadata as metadata
+
+    clarification = metadata.load_clarifications()[("soundfile", "0.14.0")]
+
+    assert clarification["expression"] == "BSD-3-Clause"
+    assert clarification["evidence-file"] == "soundfile-0.14.0.dist-info/LICENSE"
+    assert clarification["artifact-url"].endswith(
+        "soundfile-0.14.0-py2.py3-none-manylinux_2_28_x86_64.whl"
+    )
+
+
 def test_source_reviewed_wheel_license_evidence_checks_archive_hash(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

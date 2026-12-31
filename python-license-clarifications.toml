@@ -182,14 +182,6 @@ evidence-url = "https://raw.githubusercontent.com/bastibe/python-soundfile/0.13.
 evidence-sha256 = "0dd2e411fed553ba891845077e5a32c5b726d1bbc46ff31a2118ae1ccf816752"
 
 [[clarification]]
-name = "soundfile"
-version = "0.14.0"
-expression = "BSD-3-Clause"
-scope = "environment"
-evidence-url = "https://raw.githubusercontent.com/bastibe/python-soundfile/0.14.0/LICENSE"
-evidence-sha256 = "0dd2e411fed553ba891845077e5a32c5b726d1bbc46ff31a2118ae1ccf816752"
-
-[[clarification]]
 name = "sentencepiece"
 version = "0.2.1"
 expression = "Apache-2.0"
