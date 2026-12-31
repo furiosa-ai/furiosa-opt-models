@@ -121,6 +121,7 @@ jobs:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     env:
+      CARGO_TARGET_DIR: /tmp/rust-target
       RUST_TEST_ARCHIVE: /tmp/rust.tar.zst
     # Budgets: warm allows adding several new kernels; cold compiles every kernel on a compiler bump.
     timeout-minutes: ${{ needs.compiler.outputs.cold-rust == 'true' && 90 || 35 }}
@@ -171,7 +172,7 @@ jobs:
         if: inputs.suites
         timeout-minutes: ${{ needs.compiler.outputs.cold-rust == 'true' && 75 || 25 }}
         run: |
-          df -hT "$GITHUB_WORKSPACE" /tmp
+          df -hT "$GITHUB_WORKSPACE" "$CARGO_TARGET_DIR" /tmp
           while sleep 30 >/dev/null 2>&1; do echo "building the Rust test archive"; done &
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
@@ -197,7 +198,7 @@ jobs:
       - name: Upload Rust reference
         if: inputs.reference
         uses: actions/upload-artifact@v4
-        with: {name: rust-reference, path: target/doc, overwrite: true, if-no-files-found: error, retention-days: 1}
+        with: {name: rust-reference, path: '${{ env.CARGO_TARGET_DIR }}/doc', overwrite: true, if-no-files-found: error, retention-days: 1}
 
       - name: Check generated Python stubs
         if: inputs.suites
