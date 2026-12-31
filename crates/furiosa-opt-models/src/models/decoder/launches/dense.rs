@@ -1,12 +1,13 @@
 //! Decoders that run a call as one launch over one view of every layer's cache blocks.
 
-use super::{Call, Calls};
+use super::{Call, Check, Entry};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::adapters::{Adapter, SLOTS};
 use crate::models::decoder::metadata::Metadata;
 use crate::models::decoder::{AdapterLimits, Kind, Limits, cache};
 use crate::models::{Constants, WeightOps, submit, typed};
+use crate::registry::Candidate;
 use crate::tensor::{Dtype, Rows, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
@@ -71,10 +72,14 @@ impl Kept for decoder::Scores {
     }
 }
 
-impl Calls {
-    /// The calls of a decoder of dimensions `C` and `N` layers: the kernel `D` runs one as a launch
-    /// that writes `O`.
-    pub(crate) const fn dense<D, O, const C: Config, const N: usize>() -> Self
+impl Entry {
+    /// A decoder of dimensions `C` and `N` layers: the kernel `D` runs a call as a launch that writes
+    /// `O`.
+    pub(crate) const fn dense<D, O, const C: Config, const N: usize>(
+        architecture: &'static str,
+        size: &'static str,
+        check: Check,
+    ) -> Self
     where
         D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
         <D as Transfer>::In<host::Storage>: Load + 'static,
@@ -86,8 +91,14 @@ impl Calls {
             Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], O>, Output = ()>,
     {
         Self {
+            candidate: Candidate {
+                architecture,
+                size,
+                chips: <D as Module<Args<C, [decoder::Layer<()>; N], O>>>::TOPOLOGY.chips as usize,
+                scope: "",
+                check,
+            },
             kind: O::KIND,
-            chips: <D as Module<Args<C, [decoder::Layer<()>; N], O>>>::TOPOLOGY.chips as usize,
             kv_cache: Dtype::Bf16,
             limits: limits::<C, N, 0>,
             adapter: None,
@@ -100,9 +111,13 @@ impl Calls {
         }
     }
 
-    /// [`Calls::dense`] calls that may also run adapters: every projection of a layer adds the terms of
+    /// [`Entry::dense`] whose calls may also run adapters: every projection of a layer adds the terms of
     /// the adapter its row names, in the kernel `D` gives for them.
-    pub(crate) const fn adapted<D, O, const C: Config, const N: usize>() -> Self
+    pub(crate) const fn adapted<D, O, const C: Config, const N: usize>(
+        architecture: &'static str,
+        size: &'static str,
+        check: Check,
+    ) -> Self
     where
         D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
         <D as Transfer>::In<host::Storage>: Load + 'static,
@@ -152,7 +167,7 @@ impl Calls {
                 };
                 run::<D::Adapted, O, _, C, N>(decoder.adapting(), masks, device, call, slot)
             },
-            ..Self::dense::<D, O, C, N>()
+            ..Self::dense::<D, O, C, N>(architecture, size, check)
         }
     }
 }

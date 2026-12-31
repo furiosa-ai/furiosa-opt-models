@@ -2,12 +2,13 @@
 //!
 //! Each row brings its own cache slot and history: the blocks of the positions it attends.
 
-use super::{Call, Calls};
+use super::{Call, Check, Entry};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::metadata::{Metadata, Packed, Plan};
 use crate::models::decoder::{Kind, Limits, cache};
 use crate::models::{WeightOps, submit, typed};
+use crate::registry::Candidate;
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Layers};
@@ -255,9 +256,13 @@ fn passes<R: AxisName, Own: AxisName, Global: AxisName>(launch: &Plan) -> [(Vec<
     })
 }
 
-impl Calls {
-    /// The calls of Muse Glimmer, which rotates its sliding layers alone, launched by the kernel `K`.
-    pub(crate) const fn windowed_muse<K>() -> Self
+impl Entry {
+    /// Muse Glimmer, which rotates its sliding layers alone, launched by the kernel `K`.
+    pub(crate) const fn windowed_muse<K>(
+        architecture: &'static str,
+        size: &'static str,
+        check: Check,
+    ) -> Self
     where
         K: Transfer<In<Dram> = K> + DeviceSend + Send + Sync + 'static,
         K::In<host::Storage>: Load + 'static,
@@ -272,8 +277,14 @@ impl Calls {
             WINDOW,
         };
         Self {
+            candidate: Candidate {
+                architecture,
+                size,
+                chips: Chip::SIZE,
+                scope: "",
+                check,
+            },
             kind: Kind::Tokens,
-            chips: Chip::SIZE,
             kv_cache: Dtype::Bf16,
             adapter: None,
             limits: |_| {
@@ -311,8 +322,12 @@ impl Calls {
         }
     }
 
-    /// The calls of Gemma 4, which rotates each group by its own base, launched by the kernel `K`.
-    pub(crate) const fn windowed_gemma<K>() -> Self
+    /// Gemma 4, which rotates each group by its own base, launched by the kernel `K`.
+    pub(crate) const fn windowed_gemma<K>(
+        architecture: &'static str,
+        size: &'static str,
+        check: Check,
+    ) -> Self
     where
         K: Transfer<In<Dram> = K> + DeviceSend + Send + Sync + 'static,
         K::In<host::Storage>: Load + 'static,
@@ -324,8 +339,14 @@ impl Calls {
             sliding,
         };
         Self {
+            candidate: Candidate {
+                architecture,
+                size,
+                chips: Chip::SIZE,
+                scope: "",
+                check,
+            },
             kind: Kind::Tokens,
-            chips: Chip::SIZE,
             kv_cache: Dtype::Bf16,
             adapter: None,
             limits: |_| {

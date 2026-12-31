@@ -1,10 +1,10 @@
 //! The registry: the implementations of each kind of model, by the architecture a checkpoint names.
 //!
 //! - A [`Candidate`] implements one architecture at one size: `check` refuses a checkpoint it does
-//!   not serve as the options ask, from its config and tensor names alone, and `calls` moves
-//!   its weights and runs it. Each kind of root has a table of its own.
-//! - [`Candidate::select`] picks the one candidate of a table that serves a checkpoint. An architecture the
-//!   table does not list is `Unsupported`.
+//!   not serve as the options ask, from its config and tensor names alone. Each kind of root has a
+//!   table of its own, whose entries hold beside their candidate what moves its weights and runs it.
+//! - [`Candidate::select`] picks the one entry of a table that serves a checkpoint. An architecture
+//!   the table does not list is `Unsupported`.
 
 mod decoder;
 mod diffusion;
@@ -18,9 +18,9 @@ use crate::Error;
 use crate::checkpoint::View;
 use crate::models::Options;
 
-/// One implementation of an architecture, opened by `Options` and run by its `Calls`.
+/// One implementation of an architecture, opened by `Options`: what a table's entry is chosen by.
 #[derive(Debug)]
-pub(crate) struct Candidate<Options, Calls> {
+pub(crate) struct Candidate<Options> {
     pub(crate) architecture: &'static str,
     /// The size, as the hub spells it.
     pub(crate) size: &'static str,
@@ -28,18 +28,23 @@ pub(crate) struct Candidate<Options, Calls> {
     /// The prefix a checkpoint it serves stores its tensors under.
     pub(crate) scope: &'static str,
     /// Refuses a checkpoint that the candidate does not serve as the options ask.
-    check: fn(View<'_>, &Options) -> Result<(), Error>,
-    pub(crate) calls: Calls,
+    pub(crate) check: fn(View<'_>, &Options) -> Result<(), Error>,
 }
 
-impl<Asked: AsRef<Options>, Calls> Candidate<Asked, Calls> {
-    /// The one of `candidates` that serves `source` as `asked`. Its architecture is the one the options
+impl<Options> AsRef<Self> for Candidate<Options> {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+impl<Asked: AsRef<Options>> Candidate<Asked> {
+    /// The one of `entries` that serves `source` as `asked`. Its architecture is the one the options
     /// name, else the first of those the checkpoint names that the table lists.
-    pub(crate) fn select(
-        candidates: &'static [Self],
+    pub(crate) fn select<Entry: AsRef<Self>>(
+        entries: &'static [Entry],
         source: View<'_>,
         asked: &Asked,
-    ) -> Result<&'static Self, Error> {
+    ) -> Result<&'static Entry, Error> {
         let options: &Options = asked.as_ref();
         if options.chips == Some(0) {
             return Err(Error::InvalidInput(
@@ -50,8 +55,11 @@ impl<Asked: AsRef<Options>, Calls> Candidate<Asked, Calls> {
             Some(name) => vec![name.as_str()],
             None => source.architectures()?,
         };
-        let mut listed = (names.iter())
-            .filter(|&&name| candidates.iter().any(|other| other.architecture == name));
+        let mut listed = (names.iter()).filter(|&&name| {
+            entries
+                .iter()
+                .any(|entry| entry.as_ref().architecture == name)
+        });
         let Some(&name) = listed.next() else {
             return Err(Error::Unsupported {
                 name: names.join(", "),
@@ -59,9 +67,9 @@ impl<Asked: AsRef<Options>, Calls> Candidate<Asked, Calls> {
             });
         };
         let (mut served, mut refused) = (Vec::new(), Vec::new());
-        for candidate in candidates.iter().filter(|other| other.architecture == name) {
-            match (candidate.check)(source, asked) {
-                Ok(()) => served.push(candidate),
+        for entry in (entries.iter()).filter(|entry| entry.as_ref().architecture == name) {
+            match (entry.as_ref().check)(source, asked) {
+                Ok(()) => served.push(entry),
                 Err(refusal) => refused.push(refusal),
             }
         }
@@ -69,7 +77,7 @@ impl<Asked: AsRef<Options>, Calls> Candidate<Asked, Calls> {
             name: name.into(),
             reason,
         };
-        let candidate = match served.as_slice() {
+        let entry = match served.as_slice() {
             &[chosen] => chosen,
             [] if refused.len() == 1 => return Err(refused.remove(0)),
             [] => {
@@ -80,13 +88,14 @@ impl<Asked: AsRef<Options>, Calls> Candidate<Asked, Calls> {
                 )));
             }
             several => {
-                let sizes: Vec<_> = several.iter().map(|chosen| chosen.size).collect();
+                let sizes: Vec<_> = several.iter().map(|chosen| chosen.as_ref().size).collect();
                 return Err(invalid(format!(
                     "implementations of sizes {} all serve the checkpoint",
                     sizes.join("; ")
                 )));
             }
         };
+        let candidate = entry.as_ref();
         match options.chips {
             Some(chips) if chips != candidate.chips => Err(Error::Unsupported {
                 name: "chips".into(),
@@ -95,7 +104,7 @@ impl<Asked: AsRef<Options>, Calls> Candidate<Asked, Calls> {
                     candidate.size, candidate.chips
                 ),
             }),
-            _ => Ok(candidate),
+            _ => Ok(entry),
         }
     }
 }
@@ -117,14 +126,13 @@ mod tests {
         }
     }
 
-    static SIZES: [Candidate<Options, ()>; 3] = [
+    static SIZES: [Candidate<Options>; 3] = [
         Candidate {
             architecture: "Causal",
             size: "small",
             chips: 2,
             scope: "",
             check: |source, _| sized(source, "small"),
-            calls: (),
         },
         Candidate {
             architecture: "Causal",
@@ -132,7 +140,6 @@ mod tests {
             chips: 2,
             scope: "",
             check: |source, _| sized(source, "large"),
-            calls: (),
         },
         Candidate {
             architecture: "Lone",
@@ -140,7 +147,6 @@ mod tests {
             chips: 1,
             scope: "",
             check: |source, _| sized(source, "small"),
-            calls: (),
         },
     ];
 

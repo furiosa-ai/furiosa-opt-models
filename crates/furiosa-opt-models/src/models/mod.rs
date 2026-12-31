@@ -26,7 +26,7 @@ pub use model::Model;
 pub use parameters::HostTensors;
 #[cfg(test)]
 use parameters::SHARED;
-pub(crate) use parameters::{Constants, Erased, Parameters, UpdateOps, WeightOps, typed};
+pub(crate) use parameters::{Constants, Erased, Parameters, WeightOps, typed};
 
 use crate::Error;
 use furiosa_opt_kernels::Module;

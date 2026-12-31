@@ -41,21 +41,17 @@ pub(crate) struct WeightOps {
     pub(crate) load: fn(&Checkpoint, &dyn Any, &mut Device) -> Result<Erased, Error>,
     pub(crate) upload: fn(&dyn Any, &dyn Any, &mut Device) -> Result<Erased, Error>,
     pub(crate) download: fn(&dyn Any, &mut Device) -> Result<Erased, Error>,
-    /// None for weights that take no update.
-    pub(crate) update: Option<UpdateOps>,
-}
-
-/// How the weights of one model take new values of some of their leaves.
-#[derive(Debug)]
-pub(crate) struct UpdateOps {
-    /// The leaves of an update, refused before any weight changes unless each is one of the model's.
-    pub(crate) delta: fn(View<'_>, &dyn Any) -> Result<Box<dyn Any>, Error>,
-    /// Host weights that share every leaf the delta lacks.
-    pub(crate) restage: fn(&dyn Any, &dyn Any) -> Result<Erased, Error>,
-    /// Device weights that alias every leaf the delta lacks.
-    pub(crate) replace: fn(&dyn Any, &dyn Any, &mut Device) -> Result<Erased, Error>,
-    /// Writes the delta in place; a failure may leave only some of it written.
-    pub(crate) overwrite: fn(&mut dyn Any, &dyn Any, &mut Device) -> Result<(), Error>,
+    /// How the weights take new values of some of their leaves; none for weights that take no update.
+    pub(crate) update: Option<(
+        // The leaves of an update, refused before any weight changes unless each is the model's.
+        fn(View<'_>, &dyn Any) -> Result<Box<dyn Any>, Error>,
+        // Host weights that share every leaf the update lacks.
+        fn(&dyn Any, &dyn Any) -> Result<Erased, Error>,
+        // Device weights that alias every leaf the update lacks.
+        fn(&dyn Any, &dyn Any, &mut Device) -> Result<Erased, Error>,
+        // Writes the leaves in place; a failure may leave only some of them written.
+        fn(&mut dyn Any, &dyn Any, &mut Device) -> Result<(), Error>,
+    )>,
 }
 
 /// What a tree is read by: the prefix it is stored under and how its load quantizes it.
@@ -92,29 +88,29 @@ impl WeightOps {
                 let (loaded, _) = typed::<(M, Arc<C>)>(weights);
                 Ok(Box::new(tree::download::<M>(loaded, device)?))
             },
-            update: Some(UpdateOps {
-                delta: |updates, opening| {
+            update: Some((
+                |updates, opening| {
                     let &(prefix, quantization) = typed::<Opening>(opening);
                     let delta: M::In<host::Storage> =
                         Loader::delta(updates.quantized(quantization)?).load_at(prefix)?;
                     Ok(Box::new(delta))
                 },
-                restage: |staged, delta| {
+                |staged, delta| {
                     let staged = tree::replace_host::<M>(typed(staged), typed(delta))?;
                     Ok(Box::new(staged))
                 },
-                replace: |weights, delta, device| {
+                |weights, delta, device| {
                     let (loaded, constants) = typed::<(M, Arc<C>)>(weights);
                     let loaded = tree::replace::<M>(loaded, typed(delta), device)?;
                     Ok(Box::new((loaded, Arc::clone(constants))))
                 },
-                overwrite: |weights, delta, device| {
+                |weights, delta, device| {
                     let Some((loaded, _)) = weights.downcast_mut::<(M, Arc<C>)>() else {
                         unreachable!("a model's weights keep their type")
                     };
                     tree::overwrite::<M>(loaded, typed(delta), device)
                 },
-            }),
+            )),
         }
     }
 }
@@ -155,11 +151,12 @@ impl<X: Memory> Parameters<X> {
         })
     }
 
-    fn updates(&self) -> Result<&'static UpdateOps, Error> {
-        (self.ops.update.as_ref()).ok_or_else(|| Error::Unsupported {
+    /// The refusal of an update by weights that take none.
+    fn fixed() -> Error {
+        Error::Unsupported {
             name: "updates".into(),
             reason: "the weights take none".into(),
-        })
+        }
     }
 }
 
@@ -192,9 +189,9 @@ impl Parameters<host::Dram> {
     }
 
     pub(crate) fn replace(&self, updates: HostTensors<'_>) -> Result<Self, Error> {
-        let ops = self.updates()?;
-        let delta = updates.read(|source| (ops.delta)(source, &*self.opening))?;
-        Ok(self.with((ops.restage)(&*self.weights, &*delta)?))
+        let (read, restage, ..) = self.ops.update.ok_or_else(Self::fixed)?;
+        let delta = updates.read(|source| read(source, &*self.opening))?;
+        Ok(self.with(restage(&*self.weights, &*delta)?))
     }
 }
 
@@ -216,9 +213,10 @@ impl Parameters {
         device: &mut Device,
         updates: HostTensors<'_>,
     ) -> Result<Self, Error> {
-        let (loaded, ops) = (self.loaded()?, self.updates()?);
-        let delta = updates.read(|source| (ops.delta)(source, &*self.opening))?;
-        let mut replaced = self.placed((ops.replace)(loaded, &*delta, device)?);
+        let loaded = self.loaded()?;
+        let (read, _, replace, _) = self.ops.update.ok_or_else(Self::fixed)?;
+        let delta = updates.read(|source| read(source, &*self.opening))?;
+        let mut replaced = self.placed(replace(loaded, &*delta, device)?);
         replaced.weights.ownership = Arc::clone(&self.weights.ownership);
         Ok(replaced)
     }
@@ -229,15 +227,15 @@ impl Parameters {
         updates: HostTensors<'_>,
     ) -> Result<(), Error> {
         self.loaded()?;
-        let ops = self.updates()?;
+        let (read, .., overwrite) = self.ops.update.ok_or_else(Self::fixed)?;
         let held = &mut self.weights;
         if Arc::strong_count(&held.ownership) > 1 {
             return Err(Error::invalid(SHARED));
         }
-        let delta = updates.read(|source| (ops.delta)(source, &*self.opening))?;
+        let delta = updates.read(|source| read(source, &*self.opening))?;
         // A rejected delta leaves weights intact, but a failed write or unwind can tear them.
         held.poisoned = true;
-        (ops.overwrite)(&mut *held.weights, &*delta, device)?;
+        overwrite(&mut *held.weights, &*delta, device)?;
         held.poisoned = false;
         Ok(())
     }

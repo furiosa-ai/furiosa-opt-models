@@ -1,10 +1,11 @@
-//! The calls of each encoder type: the launches that embed the media of a call.
+//! The encoders the registry lists: the launches of each that embed the media of a call.
 
 use super::metadata::{Batch, Metadata};
-use super::{Clip, Image};
+use super::{Clip, Image, Options};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer, tree};
 use crate::models::{WeightOps, submit, typed};
+use crate::registry::Candidate;
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::modules::multimodal;
@@ -16,9 +17,11 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// What the calls of one vision encoder take and return, and the functions of its type that run them.
+/// One vision encoder: what the registry chooses it by, what its calls take and return, and the
+/// functions of its type that run them.
 #[derive(Debug)]
-pub(crate) struct VisionCalls {
+pub(crate) struct VisionEntry {
+    pub(super) candidate: Candidate<Options>,
     /// Values of an input row.
     pub(super) input: usize,
     /// Values of an output row.
@@ -32,13 +35,26 @@ pub(crate) struct VisionCalls {
         fn(&dyn Any, &mut Device, &[Image], &Metadata) -> Result<Vec<Tensor>, Error>,
 }
 
-/// [`VisionCalls`] of one audio encoder, whose calls read no metadata.
+/// As [`VisionEntry`], one audio encoder, whose calls read no metadata.
 #[derive(Debug)]
-pub(crate) struct AudioCalls {
+pub(crate) struct AudioEntry {
+    pub(super) candidate: Candidate<Options>,
     pub(super) input: usize,
     pub(super) output: usize,
     pub(super) ops: &'static WeightOps,
     pub(super) forward: fn(&dyn Any, &mut Device, &[Clip]) -> Result<Vec<Tensor>, Error>,
+}
+
+impl AsRef<Candidate<Options>> for VisionEntry {
+    fn as_ref(&self) -> &Candidate<Options> {
+        &self.candidate
+    }
+}
+
+impl AsRef<Candidate<Options>> for AudioEntry {
+    fn as_ref(&self) -> &Candidate<Options> {
+        &self.candidate
+    }
 }
 
 type LaunchTensor<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
@@ -62,9 +78,9 @@ type AudioInput<'x, 's, E, R> = (
     &'s mut <E as multimodal::Audio>::AudioState,
 );
 
-impl VisionCalls {
-    /// The calls of the vision path of `E`.
-    pub(crate) const fn new<E>() -> Self
+impl VisionEntry {
+    /// The vision path of `E`, chosen as `candidate`.
+    pub(crate) const fn new<E>(candidate: Candidate<Options>) -> Self
     where
         E: multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
         E::In<host::Storage>: Load + 'static,
@@ -79,6 +95,7 @@ impl VisionCalls {
             assert!(E::SmallRows::SIZE <= E::LargeRows::SIZE);
         }
         Self {
+            candidate,
             input: E::Patch::SIZE,
             output: E::Text::SIZE,
             ops: const { &WeightOps::tree::<E, ()>() },
@@ -88,9 +105,9 @@ impl VisionCalls {
     }
 }
 
-impl AudioCalls {
-    /// The calls of the audio path of `E`.
-    pub(crate) const fn new<E>() -> Self
+impl AudioEntry {
+    /// The audio path of `E`, chosen as `candidate`.
+    pub(crate) const fn new<E>(candidate: Candidate<Options>) -> Self
     where
         E: multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,
         E::In<host::Storage>: Load + 'static,
@@ -105,6 +122,7 @@ impl AudioCalls {
             assert!(E::SmallRows::SIZE <= E::LargeRows::SIZE);
         }
         Self {
+            candidate,
             input: E::Samples::SIZE,
             output: E::Text::SIZE,
             ops: const { &WeightOps::tree::<E, ()>() },

@@ -1,8 +1,9 @@
-//! The calls of each decoder type: what they return and may hold, and the launches of one.
+//! The decoders the registry lists: what the calls of each return and may hold, and the launches of
+//! one.
 //!
-//! - [`Calls`] names no decoder type; the registry keeps one beside each decoder it lists. The modules
-//!   below make them, each named for how a launch attends: [`dense`] runs a call as one launch,
-//!   [`windowed`] and [`chunked`] split its rows over several.
+//! - An [`Entry`] names no decoder type. The modules below make them, each named for how a launch
+//!   attends: [`dense`] runs a call as one launch, [`windowed`] and [`chunked`] split its rows over
+//!   several.
 //! - The host packs every launch of a call beforehand, and a launch reads every operand from the
 //!   placed metadata.
 //! - A request's rows run in position order, so a later launch reads the keys and values that an
@@ -19,20 +20,21 @@ pub(super) use dense::limits;
 use super::adapters::Adapter;
 use super::cache::Cache;
 use super::metadata::{Metadata, Packed};
-use super::{Kind, Limits};
+use super::{Kind, Limits, Options};
 use crate::Error;
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{Checkpoint, View};
 use crate::models::WeightOps;
+use crate::registry::Candidate;
 use crate::tensor::{Dtype, Rows, Tensor, copy_buffers, host};
 use furiosa_opt_std::prelude::*;
 use std::any::Any;
 
-/// What the calls of one decoder return and may hold, and the functions of its type that run them.
+/// One decoder: what the registry chooses it by, what its calls return and may hold, and the
+/// functions of its type that run them.
 #[derive(Debug)]
-pub(crate) struct Calls {
+pub(crate) struct Entry {
+    pub(crate) candidate: Candidate<Options>,
     pub(crate) kind: Kind,
-    /// Chips a launch runs on.
-    pub(crate) chips: usize,
     /// The element type of the cached keys and values.
     pub(crate) kv_cache: Dtype,
     /// What a call may hold, batch-invariant or not.
@@ -46,6 +48,23 @@ pub(crate) struct Calls {
     /// Runs a call on its loaded weights and returns once the device accepted its launches.
     pub(super) forward: fn(&dyn Any, &mut Device, Call<'_>) -> Result<Tensor, Error>,
 }
+
+impl AsRef<Candidate<Options>> for Entry {
+    fn as_ref(&self) -> &Candidate<Options> {
+        &self.candidate
+    }
+}
+
+impl Entry {
+    /// This decoder, for checkpoints that store its tensors under `scope` and not at their root.
+    pub(crate) const fn scoped(mut self, scope: &'static str) -> Self {
+        self.candidate.scope = scope;
+        self
+    }
+}
+
+/// Refuses a checkpoint that a decoder does not serve as the options ask.
+type Check = fn(View<'_>, &Options) -> Result<(), Error>;
 
 /// What one launch reads and writes beside the decoder's parameters.
 pub(crate) struct Call<'a> {

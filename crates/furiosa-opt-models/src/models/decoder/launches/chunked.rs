@@ -1,12 +1,13 @@
 //! Decoders whose launches each attend one prompt chunk, or rows that each attend alone over their
 //! history: Mistral-NeMo, on two chips.
 
-use super::{Call, Calls};
+use super::{Call, Check, Entry};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::decoder::metadata::{Metadata, Packed, Plan, Request};
 use crate::models::decoder::{Kind, Limits, cache};
 use crate::models::{WeightOps, submit, typed};
+use crate::registry::Candidate;
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::mistral::Head;
@@ -159,9 +160,13 @@ fn items<'a>(
     pack(&segments, &ids, tiling)
 }
 
-impl Calls {
-    /// The calls of Mistral-NeMo, launched by the kernel `K`.
-    pub(crate) const fn chunked<K>() -> Self
+impl Entry {
+    /// Mistral-NeMo, launched by the kernel `K`.
+    pub(crate) const fn chunked<K>(
+        architecture: &'static str,
+        size: &'static str,
+        check: Check,
+    ) -> Self
     where
         K: Transfer<In<Dram> = K> + DeviceSend + Send + Sync + 'static,
         K::In<host::Storage>: Load + 'static,
@@ -169,8 +174,14 @@ impl Calls {
         for<'i, 'c> K: Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
     {
         Self {
+            candidate: Candidate {
+                architecture,
+                size,
+                chips: <K as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize,
+                scope: "",
+                check,
+            },
             kind: Kind::Tokens,
-            chips: <K as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize,
             kv_cache: Dtype::F8E4M3,
             limits: |_| Limits {
                 window: WINDOW,

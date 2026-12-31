@@ -10,7 +10,7 @@ use super::request::{Prompt, Request};
 use super::{AudioRows, VideoRows, audio, denoiser, video};
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
 use crate::models::diffusion::{Input, Latent, Output, Step};
-use crate::models::{Erased, Parameters, UpdateOps, WeightOps, typed};
+use crate::models::{Erased, Parameters, WeightOps, typed};
 use crate::tensor::alias;
 use crate::{Dtype, Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
@@ -57,24 +57,24 @@ impl Placed {
             let placed: &Self = typed(placed);
             Ok(Box::new(placed.components.to_host(device)?))
         },
-        update: Some(UpdateOps {
-            delta: |updates, inputs| Ok(Box::new(Trees::update(updates, typed(inputs))?)),
-            restage: |host, delta| {
+        update: Some((
+            |updates, inputs| Ok(Box::new(Trees::update(updates, typed(inputs))?)),
+            |host, delta| {
                 let host: &Trees<host::Dram> = typed(host);
                 Ok(Box::new(host.replace(typed(delta))?))
             },
-            replace: |placed, delta, device| {
+            |placed, delta, device| {
                 let placed: &Self = typed(placed);
                 let components = placed.components.replace(typed(delta), device)?;
                 Ok(Box::new(Self::new(components)))
             },
-            overwrite: |placed, delta, device| {
+            |placed, delta, device| {
                 let Some(placed) = placed.downcast_mut::<Self>() else {
                     unreachable!("a model's weights keep their type")
                 };
                 placed.components.overwrite(typed(delta), device)
             },
-        }),
+        )),
     };
 
     /// The placed pipeline of `parameters`, refused once a failed overwrite may have torn it.
