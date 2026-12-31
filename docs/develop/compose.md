@@ -38,7 +38,7 @@ The shape of the API follows from four choices.
 
 ## Kinds of module
 
-| Kind | Location | Examples |
+| Kind | Where | Examples |
 |---|---|---|
 | Primitive | [`primitives/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/primitives/mod.rs) | `contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`, with `Fill`, `upload` and `Sink` |
 | Function | [`functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) | `gelu_tanh`, `clamp`, `topk`, `add` |
