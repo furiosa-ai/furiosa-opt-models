@@ -25,7 +25,9 @@ test = [
     "pytest-timeout>=2",
     "pytest-xdist>=3",
     "av>=15.1",
-    # SGLang imports this unconditionally but leaves it out of platform-neutral dependencies.
+]
+npu = [
+    # SGLang NPU tests import runtime modules backed by Triton.
     "triton==3.2.0",
 ]
 diffusion = [
