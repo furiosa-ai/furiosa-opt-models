@@ -37,7 +37,8 @@ impl Component {
     /// Where the index of `source` places the component `name`, refused unless it is of `class`.
     pub(crate) fn read(source: View<'_>, name: &str, class: &str) -> Result<Self, Error> {
         let key = format!("{INDEX}:{name}");
-        let value = object(source, INDEX)?
+        let value = source
+            .object(INDEX)?
             .get(name)
             .filter(|v| !v.is_null())
             .ok_or_else(|| Error::Missing(vec![key.clone()]))?;
@@ -65,7 +66,8 @@ impl Component {
         };
         single_entry(folder, &key)?;
         let config_name = format!("{folder}/config.json");
-        let subfolder = object(source, &config_name)?
+        let subfolder = source
+            .object(&config_name)?
             .get("source_path")
             .map(|value| {
                 let name = format!("{config_name}:source_path");
@@ -104,17 +106,6 @@ fn single_entry(entry: &str, name: &str) -> Result<(), Error> {
         ));
     }
     Ok(())
-}
-
-/// The document `name` of `source`, refused unless it is an object.
-pub(crate) fn object<'a>(source: View<'a>, name: &str) -> Result<&'a Value, Error> {
-    let document = source
-        .document(name)
-        .ok_or_else(|| Error::Missing(vec![name.to_owned()]))?;
-    if !document.is_object() {
-        return Err(invalid(name, "expected a configuration object"));
-    }
-    Ok(document)
 }
 
 fn invalid(name: &str, reason: impl Into<String>) -> Error {

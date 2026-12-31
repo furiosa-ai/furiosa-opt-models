@@ -11,7 +11,6 @@ use furiosa_opt_kernels::tensor::quantization::{
 };
 use furiosa_opt_std::prelude::*;
 
-use super::online::QuantizedSource;
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target, padded};
 use crate::checkpoint::tree::Leaf;
@@ -57,7 +56,7 @@ where
         type Scales<W> = <<W as Leaf>::Element as ChannelMatrix>::Scales;
         loader.strict(|l| {
             let (codes, scales) = l.leaf(|l| {
-                let (codes, scales) = QuantizedSource::load::<In<W>, Out<W>>(l)?.readers();
+                let (codes, scales) = l.quantized::<In<W>, Out<W>>()?;
                 Ok((
                     codes.replicated::<W::Chip, m![{ W::Chip }, { Matrix<W> }]>(),
                     scales
@@ -109,12 +108,12 @@ where
         let parts = names
             .iter()
             .map(|name| {
-                let load = QuantizedSource::load::<In, ProjectionPart<Out, N>>;
-                children.ask(l.field(name, name, load))
+                let part = l.field(name, name, |l| l.quantized::<In, ProjectionPart<Out, N>>());
+                children.ask(part)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
-        let (codes, scales) = parts.into_iter().map(QuantizedSource::readers).unzip();
+        let (codes, scales) = parts.into_iter().unzip();
         Ok((
             concatenated(codes).replicated::<Chips, m![{ Chips }, { m![Out, In] }]>(),
             concatenated(scales)
@@ -129,19 +128,6 @@ where
     })
 }
 
-fn block_scales<In: AxisName, Out: AxisName, C: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<f32, m![{ C }, { BlockScales<In, Out> }]>, Error> {
-    let scope = loader.name();
-    let names = stored::SPELLINGS.map(|spelling| match scope.as_str() {
-        "" => spelling.to_string(),
-        scope => format!("{scope}.{spelling}"),
-    });
-    let grid = stored::grid::<m![In], m![Out]>(loader, names)?;
-    let scales = grid.map(|grid| stored::pairs::<In, Out>(&grid));
-    Ok(scales.replicated::<C, _>())
-}
-
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, W, S> Load
     for Scaled<W, S, { Quantization::FP8_BLOCK }>
 where
@@ -152,8 +138,18 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let codes = children.ask(l.field("codes", "weight", W::load))?;
-            let scales =
-                children.ask(l.field("scales", "", |l| l.leaf(block_scales::<In, Out, Chips>)))?;
+            let scales = children.ask(l.field("scales", "", |l| {
+                l.leaf(|l| {
+                    let scope = l.name();
+                    let names = stored::SPELLINGS.map(|spelling| match scope.as_str() {
+                        "" => spelling.to_string(),
+                        scope => format!("{scope}.{spelling}"),
+                    });
+                    let grid = stored::grid::<m![In], m![Out]>(l, names)?;
+                    let scales = grid.map(|grid| stored::pairs::<In, Out>(&grid));
+                    Ok(scales.replicated::<Chips, _>())
+                })
+            }))?;
             let (codes, scales) = children.node(codes.zip(scales))?;
             Ok(Self {
                 codes,
@@ -166,62 +162,6 @@ where
 
 // Scaled in a device layout
 
-fn exact_folded_reader<In: M + 'static, Out: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>, Error> {
-    let (codes, rows) = stored::folded::<In, Out>(loader)?;
-    let name = loader.name();
-    let exact: RawReader<f8e4m3> = Reader::new(move || {
-        let rows = rows.read()?;
-        let exact = |(index, code): (usize, f8e4m3)| {
-            let value = f64::from(code.to_f32()) * f64::from(rows[index / In::SIZE]);
-            let folded = f8e4m3::from_f32(value as f32);
-            (f64::from(folded.to_f32()) == value).then_some(folded)
-        };
-        codes.read()?
-            .into_iter()
-            .enumerate()
-            .map(exact)
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| Error::InvalidData {
-                name: name.clone(),
-                reason: "a row's block scale does not fold into its E4M3 codes exactly, and the form holds no row scales".into(),
-            })
-    });
-    Ok(exact.replicated::<Chip, _>())
-}
-
-fn cancelled_folded_reader<In: M + 'static, Heads: AxisName, Head: AxisName>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<f8e4m3, m![{ Chip }, { m![{ m![Heads, Head] }, { In }] }]>, Error> {
-    let (codes, rows) = stored::folded::<In, m![Heads, Head]>(loader)?;
-    let name = loader.name();
-    let shared = Reader::new(move || {
-        let shared = |head: &[f32]| head.iter().all(|&row| row == head[0]);
-        match rows.read()?.chunks_exact(Head::SIZE).all(shared) {
-            true => codes.read(),
-            false => Err(Error::InvalidData {
-                name: name.clone(),
-                reason: "the rows of a head hold different block scales".into(),
-            }),
-        }
-    });
-    Ok(shared.replicated::<Chip, _>())
-}
-
-fn folded_pair_reader<In: M + 'static, Out: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<
-    (
-        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
-        HostReader<f32, m![{ Chip }, { Out }]>,
-    ),
-    Error,
-> {
-    let (codes, rows) = stored::folded::<In, Out>(loader)?;
-    Ok((codes.replicated::<Chip, _>(), rows.replicated::<Chip, _>()))
-}
-
 impl<In: M + 'static, Out: M + 'static, W> Load
     for Scaled<W, (), { Quantization::FP8_BLOCK }, WeightShape<In, Out>>
 where
@@ -229,7 +169,33 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         Ok(Self {
-            codes: loader.leaf(exact_folded_reader::<In, Out>)?,
+            codes: loader.leaf(|l| {
+                let (codes, rows) = stored::folded::<In, Out>(l)?;
+                let name = l.name();
+                let exact: RawReader<f8e4m3> = Reader::new(move || {
+                    let rows = rows.read()?;
+                    let exact = |(index, code): (usize, f8e4m3)| {
+                        let value = f64::from(code.to_f32()) * f64::from(rows[index / In::SIZE]);
+                        let folded = f8e4m3::from_f32(value as f32);
+                        (f64::from(folded.to_f32()) == value).then_some(folded)
+                    };
+                    codes
+                        .read()?
+                        .into_iter()
+                        .enumerate()
+                        .map(exact)
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| Error::InvalidData {
+                            name: name.clone(),
+                            reason: concat!(
+                                "a row's block scale does not fold into its E4M3 codes exactly, ",
+                                "and the form holds no row scales",
+                            )
+                            .into(),
+                        })
+                });
+                Ok(exact.replicated::<Chip, _>())
+            })?,
             scales: (),
             extra: PhantomData,
         })
@@ -243,7 +209,21 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         Ok(Self {
-            codes: loader.leaf(cancelled_folded_reader::<In, Heads, Head>)?,
+            codes: loader.leaf(|l| {
+                let (codes, rows) = stored::folded::<In, m![Heads, Head]>(l)?;
+                let name = l.name();
+                let shared = Reader::new(move || {
+                    let shared = |head: &[f32]| head.iter().all(|&row| row == head[0]);
+                    match rows.read()?.chunks_exact(Head::SIZE).all(shared) {
+                        true => codes.read(),
+                        false => Err(Error::InvalidData {
+                            name: name.clone(),
+                            reason: "the rows of a head hold different block scales".into(),
+                        }),
+                    }
+                });
+                Ok(shared.replicated::<Chip, _>())
+            })?,
             scales: Cancelled,
             extra: PhantomData,
         })
@@ -260,7 +240,10 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = loader.leaf(folded_pair_reader::<In, Out>)?;
+        let (codes, scales) = loader.leaf(|l| {
+            let (codes, rows) = stored::folded::<In, Out>(l)?;
+            Ok((codes.replicated::<Chip, _>(), rows.replicated::<Chip, _>()))
+        })?;
         Ok(Self {
             codes,
             scales,

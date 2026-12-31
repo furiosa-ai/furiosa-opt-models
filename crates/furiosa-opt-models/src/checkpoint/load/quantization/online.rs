@@ -6,6 +6,7 @@ use furiosa_opt_kernels::tensor::quantization::Quantization;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
+use crate::checkpoint::load::RawReader;
 use crate::checkpoint::{Children, Loader, Reader};
 
 /// How a load quantizes the projections a checkpoint stores in BF16.
@@ -36,9 +37,7 @@ impl TryFrom<Quantization> for Online {
 const FUSED: [&[&str]; 2] = [&["q_proj", "k_proj", "v_proj"], &["gate_proj", "up_proj"]];
 
 /// The largest finite E4M3 value.
-fn largest_code() -> f32 {
-    f8e4m3::from_f32(f32::MAX).to_f32()
-}
+const LARGEST: f32 = 448.0;
 
 const NOT_FINITE: &str = "holds a value that is not finite, so it has no scale";
 
@@ -68,13 +67,16 @@ impl Finite {
 
     /// The E4M3 codes of the rows under `scales`: each value times the reciprocal of its row's scale,
     /// saturated, to nearest even; a row of scale zero has zero codes.
+    #[expect(
+        clippy::manual_clamp,
+        reason = "a product that is no number saturates too"
+    )]
     pub(crate) fn codes(&self, scales: &[f32]) -> Vec<f8e4m3> {
-        let largest = largest_code();
         let rows = self.values.chunks_exact(self.inputs).zip(scales);
         rows.flat_map(|(row, &scale)| {
             let reciprocal = if scale == 0.0 { 0.0 } else { 1.0 / scale };
             row.iter()
-                .map(move |value| f8e4m3::from_f32((value * reciprocal).min(largest).max(-largest)))
+                .map(move |value| f8e4m3::from_f32((value * reciprocal).min(LARGEST).max(-LARGEST)))
         })
         .collect()
     }
@@ -84,10 +86,8 @@ impl Finite {
     pub(crate) fn scales(&self, quantization: Online, fused: f32) -> Vec<f32> {
         let rows = self.values.chunks_exact(self.inputs);
         match quantization {
-            Online::Tensor => vec![self.largest().max(fused) / largest_code(); rows.len()],
-            Online::Channel => rows
-                .map(|row| Self::magnitude(row) / largest_code())
-                .collect(),
+            Online::Tensor => vec![self.largest().max(fused) / LARGEST; rows.len()],
+            Online::Channel => rows.map(|row| Self::magnitude(row) / LARGEST).collect(),
         }
     }
 
@@ -98,101 +98,52 @@ impl Finite {
     }
 }
 
-/// Where the E4M3 codes and FP32 row scales of a channel-scaled projection come from.
-pub(super) enum QuantizedSource {
-    /// The checkpoint stores both.
-    Stored {
-        codes: Reader<Vec<f8e4m3>>,
-        scales: Reader<Vec<f32>>,
-    },
-    /// The load computes both from the BF16 weight the checkpoint stores.
-    Online(OnlineQuantizer),
-}
-
-/// A BF16 weight, how a load quantizes it, and the largest magnitudes of the weights fused with it.
-#[derive(Clone)]
-pub(super) struct OnlineQuantizer {
-    quantization: Online,
-    weight: Reader<Finite>,
-    fused: Arc<[Reader<f32>]>,
-}
-
-impl OnlineQuantizer {
-    fn read(&self) -> Result<(Finite, Vec<f32>), Error> {
-        // One sibling's values at a time, and none while the weight's own are held.
-        let mut largest = 0.0f32;
-        for sibling in &*self.fused {
-            largest = largest.max(sibling.read()?);
-        }
-        let weight = self.weight.read()?;
-        let scales = weight.scales(self.quantization, largest);
-        Ok((weight, scales))
-    }
-}
-
-impl QuantizedSource {
-    /// The `[Out, In]` projection at `loader`'s current position.
-    pub(crate) fn load<In: AxisName, Out: AxisName>(
-        loader: &mut Loader<'_>,
-    ) -> Result<Self, Error> {
-        if let Some(quantization) = loader.source().quantization() {
-            return loader
-                .field("weight", "weight", |l| {
-                    let weight = l.unquantized::<In, Out>()?;
-                    Ok(Self::Online(OnlineQuantizer {
-                        quantization,
-                        weight,
-                        fused: Vec::new().into(),
-                    }))
-                })
-                .and_then(|online| online.fused(loader));
-        }
-        let mut children = Children::default();
-        let codes = children.ask(loader.field("weight", "weight", |l| {
-            l.host::<f8e4m3, m![Out, In], m![Out, In]>()
-        }))?;
-        let scales = children.ask(loader.field("weight_scale", "weight_scale", |l| {
-            l.host::<f32, m![Out], m![Out]>()
-        }))?;
-        let (codes, scales) = children.node(codes.zip(scales))?;
-        Ok(Self::Stored {
-            codes: codes.map(|host| host.into_vec()),
-            scales: scales.map(|host| host.into_vec()),
-        })
-    }
-
-    /// This source with the weights fused with the one `loader` is at.
-    fn fused(self, loader: &mut Loader<'_>) -> Result<Self, Error> {
-        Ok(match self {
-            Self::Online(online) if online.quantization == Online::Tensor => {
-                Self::Online(OnlineQuantizer {
-                    fused: loader.fused()?.into(),
-                    ..online
-                })
-            }
-            source => source,
-        })
-    }
-
-    /// Readers of the codes and of the row scales, neither of which holds the other's values.
-    pub(crate) fn readers(self) -> (Reader<Vec<f8e4m3>>, Reader<Vec<f32>>) {
-        match self {
-            Self::Stored { codes, scales } => (codes, scales),
-            Self::Online(online) => {
-                let scaled = online.clone();
-                (
-                    Reader::new(move || {
-                        let (weight, scales) = online.read()?;
-                        Ok(weight.codes(&scales))
-                    }),
-                    Reader::new(move || Ok(scaled.read()?.1)),
-                )
-            }
-        }
-    }
-}
-
 impl Loader<'_> {
+    /// Readers of the E4M3 codes and of the FP32 row scales of the `[Out, In]` projection here, neither
+    /// of which holds the other's values: those the checkpoint stores, or those the load computes from
+    /// the BF16 weight it stores.
+    pub(super) fn quantized<In: AxisName, Out: AxisName>(
+        &mut self,
+    ) -> Result<(RawReader<f8e4m3>, RawReader<f32>), Error> {
+        let Some(quantization) = self.source().quantization() else {
+            let mut children = Children::default();
+            let codes = children.ask(self.field("weight", "weight", |l| {
+                l.host::<f8e4m3, m![Out, In], m![Out, In]>()
+            }))?;
+            let scales = children.ask(self.field("weight_scale", "weight_scale", |l| {
+                l.host::<f32, m![Out], m![Out]>()
+            }))?;
+            let (codes, scales) = children.node(codes.zip(scales))?;
+            return Ok((
+                codes.map(HostTensor::into_vec),
+                scales.map(HostTensor::into_vec),
+            ));
+        };
+        let weight = self.field("weight", "weight", |l| l.unquantized::<In, Out>())?;
+        let fused: Arc<[Reader<f32>]> = match quantization {
+            Online::Tensor => self.fused()?.into(),
+            Online::Channel => Arc::default(),
+        };
+        let read = move || {
+            // One sibling's values at a time, and none while the weight's own are held.
+            let mut largest = 0.0f32;
+            for sibling in &*fused {
+                largest = largest.max(sibling.read()?);
+            }
+            let weight = weight.read()?;
+            let scales = weight.scales(quantization, largest);
+            Ok::<_, Error>((weight, scales))
+        };
+        let scaled = read.clone();
+        Ok((
+            Reader::new(move || {
+                let (weight, scales) = read()?;
+                Ok(weight.codes(&scales))
+            }),
+            Reader::new(move || Ok(scaled()?.1)),
+        ))
+    }
+
     fn unquantized<In: AxisName, Out: AxisName>(&mut self) -> Result<Reader<Finite>, Error> {
         let (name, (dtype, _)) = self.header()?;
         if !dtype.is_float() {

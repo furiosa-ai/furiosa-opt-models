@@ -4,7 +4,7 @@ use super::launches::{Call, Calls};
 use super::metadata::{Metadata, Packed};
 use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
-use crate::checkpoint::config::common::{classifier::Tokens, language, quantization};
+use crate::checkpoint::config::common::{classifier::Tokens, quantization::QuantConfig};
 use crate::checkpoint::{Checkpoint, View};
 use crate::models::{self, HostTensors, Parameters};
 use crate::registry::{self, Candidate};
@@ -72,7 +72,7 @@ impl<const K: Kind> Model<K, host::Storage> {
         let spec = Spec {
             architecture: listed.architecture,
             size: listed.size,
-            precision: quantization::precision(source)?,
+            precision: QuantConfig::precision(source)?,
             kv_cache: calls.kv_cache,
             chips: listed.chips,
             window,
@@ -94,7 +94,7 @@ impl<const K: Kind> Model<K, host::Storage> {
             batch_invariant: options.batch_invariant,
         };
         let parameters = Parameters::new(
-            language::nested(checkpoint.clone())?,
+            checkpoint.clone().unnest_language()?,
             (listed.scope, options.quantization),
             calls.ops,
         );

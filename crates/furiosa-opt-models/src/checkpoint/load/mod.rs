@@ -9,7 +9,6 @@
 
 use super::{Load, Loader, Reader};
 use crate::Error;
-use crate::checkpoint::codec::lay_out;
 use crate::checkpoint::tree::Source;
 use crate::tensor::{Dtype, TensorView};
 use furiosa_opt_kernels::tensor::memory::AutoLoad;
@@ -51,7 +50,7 @@ impl<D: MaterializableScalar, E: M + 'static> HostReader<D, E> {
     /// The bytes of one layer of a leaf of `Element` cells on each chip of `Chip`, in turn.
     fn image<Chip: M + 'static, Element: M + 'static>(self) -> Reader<HostBuffer> {
         let layout = Chip::to_value().pair(Source::<D, Chip, Element>::layer());
-        self.map(move |host| lay_out(host, &layout))
+        self.map(move |host| TensorView::lay_out(host, &layout))
     }
 }
 

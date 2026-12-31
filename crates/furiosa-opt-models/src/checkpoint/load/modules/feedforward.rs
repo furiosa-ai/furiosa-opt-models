@@ -21,39 +21,6 @@ impl<Up: Load, Activation: Load, Down: Load> Load for Mlp<Up, Activation, Down> 
 
 // Mlp around SwiGlu
 
-fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
-    loader: &mut Loader<'_>,
-    names: [&'static str; N],
-) -> Result<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>, Error> {
-    let mut children = Children::default();
-    let parts = names
-        .iter()
-        .map(|name| {
-            let item = loader.field(name, name, |l| {
-                l.field("weight", "weight", |l| {
-                    type Rows<Out, const N: usize> = Symbol<ProjectionPart<Out, N>>;
-                    l.host::<bf16, m![{ Rows<Out, N> }, In], m![{ Chips }, { Rows<Out, N> }, In]>()
-                })
-            });
-            children.ask(item)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
-    let share = ProjectionPart::<Out, N>::SIZE * In::SIZE;
-    Ok(Reader::new(move || {
-        let parts = parts
-            .iter()
-            .map(|reader| Ok(reader.read()?.into_vec()))
-            .collect::<Result<Vec<Vec<bf16>>, Error>>()?;
-        let rows: Vec<bf16> = (0..Chips::SIZE)
-            .flat_map(|chip| parts.iter().map(move |part| &part[chip * share..][..share]))
-            .flatten()
-            .copied()
-            .collect();
-        Ok(HostTensor::from_vec(rows))
-    }))
-}
-
 fn load_bf16_projections<In, Out, Chips, T, const N: usize>(
     loader: &mut Loader<'_>,
     names: [&'static str; N],
@@ -65,7 +32,35 @@ where
     T: Target<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>,
 {
     loader
-        .leaf(|l| joined_bf16::<In, Out, Chips, N>(l, names))
+        .leaf(|l| {
+            let mut children = Children::default();
+            let parts = names
+                .iter()
+                .map(|name| {
+                    let item = l.field(name, name, |l| {
+                        l.field("weight", "weight", |l| {
+                    type Rows<Out, const N: usize> = Symbol<ProjectionPart<Out, N>>;
+                    l.host::<bf16, m![{ Rows<Out, N> }, In], m![{ Chips }, { Rows<Out, N> }, In]>()
+                })
+                    });
+                    children.ask(item)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
+            let share = ProjectionPart::<Out, N>::SIZE * In::SIZE;
+            Ok(Reader::new(move || {
+                let parts = parts
+                    .iter()
+                    .map(|reader| Ok(reader.read()?.into_vec()))
+                    .collect::<Result<Vec<Vec<bf16>>, Error>>()?;
+                let rows: Vec<bf16> = (0..Chips::SIZE)
+                    .flat_map(|chip| parts.iter().map(move |part| &part[chip * share..][..share]))
+                    .flatten()
+                    .copied()
+                    .collect();
+                Ok(HostTensor::from_vec(rows))
+            }))
+        })
         .map(|weight| Linear {
             affine: Affine::new(weight, ()),
             shape: PhantomData,

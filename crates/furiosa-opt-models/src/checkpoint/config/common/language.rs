@@ -28,22 +28,24 @@ pub(crate) fn language(document: &Value) -> Result<Cow<'_, Value>, Refusal> {
     Ok(Cow::Owned(Value::Object(text)))
 }
 
-/// `checkpoint` with its [`language`] fields as its config: untied where a nested one declares no
-/// tying, as its class defaults.
-pub(crate) fn nested(mut checkpoint: Checkpoint) -> Result<Checkpoint, Error> {
-    const NAME: &str = "config.json";
-    let Some(config) = checkpoint.configs.get_mut(NAME) else {
-        return Ok(checkpoint);
-    };
-    let text = match language(config).map_err(|refusal| refusal.at(NAME))? {
-        Cow::Borrowed(_) => return Ok(checkpoint),
-        Cow::Owned(mut text) => {
-            if let Some(fields) = text.as_object_mut() {
-                fields.entry("tie_word_embeddings").or_insert(false.into());
+impl Checkpoint {
+    /// This checkpoint with its [`language`] fields as its config: untied where a nested one declares no
+    /// tying, as its class defaults.
+    pub(crate) fn unnest_language(mut self) -> Result<Self, Error> {
+        const NAME: &str = "config.json";
+        let Some(config) = self.configs.get_mut(NAME) else {
+            return Ok(self);
+        };
+        let text = match language(config).map_err(|refusal| refusal.at(NAME))? {
+            Cow::Borrowed(_) => return Ok(self),
+            Cow::Owned(mut text) => {
+                if let Some(fields) = text.as_object_mut() {
+                    fields.entry("tie_word_embeddings").or_insert(false.into());
+                }
+                text
             }
-            text
-        }
-    };
-    *config = text;
-    Ok(checkpoint)
+        };
+        *config = text;
+        Ok(self)
+    }
 }

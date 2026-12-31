@@ -60,8 +60,7 @@ impl<VM: Load, VN: Load, VP: Load, AM: Load, AN: Load, AP: Load> Load
 
 // BlockWeights
 
-/// Features of a block's joined query, key and value rows, and of its joined gate and up ones.
-type Joined = Rows<{ 3 * Attended::SIZE }>;
+/// Features of a block's joined gate and up rows.
 type Gated = Rows<{ 2 * Expanded::SIZE }>;
 
 /// A leaf in the layout `E` its kernel reads.
@@ -97,26 +96,6 @@ fn joined<A: M + 'static, B: M + 'static, E: M + 'static, T: Target<Packed<E>>>(
         Ok(Reader::new(move || {
             Ok(pack(&first.read()?, &second.read()?))
         }))
-    })
-}
-
-/// The gains of the query and the key norm, and whether they bound the scores.
-fn head_norms<G: Target<Packed<HeadNormLayout>>, B: Target<HostReader<i32, m![{ Chip }, 1]>>>(
-    loader: &mut Loader<'_>,
-) -> Result<(G, B), Error> {
-    loader.leaf(|l| {
-        let mut children = Children::default();
-        let query = children.ask(stored::<m![HeadWidth]>(l, "attn.q_norm.weight"))?;
-        let key = children.ask(stored::<m![HeadWidth]>(l, "attn.k_norm.weight"))?;
-        let (query, key) = children.node(query.zip(key))?;
-        let (gains, bounded) = ((query.clone(), key.clone()), (query, key));
-        Ok((
-            Reader::new(move || Ok(images::pack_head_norms(&gains.0.read()?, &gains.1.read()?))),
-            Reader::new(move || {
-                let bounded = bounds_scores(&bounded.0.read()?, &bounded.1.read()?);
-                Ok(HostTensor::from_vec(vec![i32::from(bounded); Chip::SIZE]))
-            }),
-        ))
     })
 }
 
@@ -159,12 +138,29 @@ where
                 "norm1.weight",
                 images::pack_norm,
             ))?;
-            let qkv_proj = children.ask(packed::<m![Joined, Width], _, _>(
-                l,
-                "attn.qkv_proj.weight",
-                images::pack_qkv,
+            let qkv_proj = children.ask(packed::<
+                m![{ Symbol<Rows<{ 3 * Attended::SIZE }>> }, Width],
+                _,
+                _,
+            >(
+                l, "attn.qkv_proj.weight", images::pack_qkv
             ))?;
-            let head_norms = children.ask(head_norms(l))?;
+            let head_norms = children.ask(l.leaf(|l| {
+                let mut children = Children::default();
+                let query = children.ask(stored::<m![HeadWidth]>(l, "attn.q_norm.weight"))?;
+                let key = children.ask(stored::<m![HeadWidth]>(l, "attn.k_norm.weight"))?;
+                let (query, key) = children.node(query.zip(key))?;
+                let (gains, bounded) = ((query.clone(), key.clone()), (query, key));
+                Ok((
+                    Reader::new(move || {
+                        Ok(images::pack_head_norms(&gains.0.read()?, &gains.1.read()?))
+                    }),
+                    Reader::new(move || {
+                        let bounded = bounds_scores(&bounded.0.read()?, &bounded.1.read()?);
+                        Ok(HostTensor::from_vec(vec![i32::from(bounded); Chip::SIZE]))
+                    }),
+                ))
+            }))?;
             let out_proj = children.ask(packed::<m![Width, Attended], _, _>(
                 l,
                 "attn.out_proj.weight",
@@ -176,9 +172,16 @@ where
                 images::pack_norm,
             ))?;
             let up = "mlp.fc1.weight";
-            let gate_proj =
-                children.ask(halves::<m![Gated, Width], _, _>(l, up, images::pack_gate))?;
-            let up_proj = children.ask(halves::<m![Gated, Width], _, _>(l, up, images::pack_up))?;
+            let gate_proj = children.ask(halves::<m![Gated, Width], _, _>(
+                l,
+                up,
+                images::pack_wide::<false>,
+            ))?;
+            let up_proj = children.ask(halves::<m![Gated, Width], _, _>(
+                l,
+                up,
+                images::pack_wide::<true>,
+            ))?;
             let down_proj = children.ask(halves::<m![Width, Expanded], _, _>(
                 l,
                 "mlp.fc2.weight",

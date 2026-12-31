@@ -39,39 +39,67 @@ impl Loader<'_> {
     }
 }
 
-fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, Chips: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<RawReader<bf16>, Error> {
-    let (inputs, taps) = (In::SIZE, Tap::SIZE);
-    let normed = loader.normed(&[Out::SIZE, inputs, taps])?;
-    Ok(normed.map(move |normed| {
-        let at = |index: usize| {
-            let (out, tap, input) = (
-                index / (taps * inputs),
-                index / inputs % taps,
-                index % inputs,
-            );
-            bf16::from_f32(normed[(out * inputs + input) * taps + tap] as f32)
-        };
-        let coefficients: Vec<bf16> = (0..normed.len()).map(at).collect();
-        coefficients.repeat(Chips::SIZE)
-    }))
+// Convolution
+
+impl<In: AxisName, Out: AxisName, Tap: AxisName, Chips: M + 'static, T, B, const D: usize, P> Load
+    for Convolution<Coefficients<In, Out, Tap, Chips, T>, B, 1, D, P>
+where
+    T: Target<RawReader<bf16>>,
+    B: Load,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let mut children = Children::default();
+            let weight = children.ask(l.field("weight", "", |l| {
+                l.leaf(|l| {
+                    let (inputs, taps) = (In::SIZE, Tap::SIZE);
+                    let normed = l.normed(&[Out::SIZE, inputs, taps])?;
+                    Ok(normed.map(move |normed| {
+                        let at = |index: usize| {
+                            let (out, tap, input) = (
+                                index / (taps * inputs),
+                                index / inputs % taps,
+                                index % inputs,
+                            );
+                            bf16::from_f32(normed[(out * inputs + input) * taps + tap] as f32)
+                        };
+                        let coefficients: Vec<bf16> = (0..normed.len()).map(at).collect();
+                        coefficients.repeat(Chips::SIZE)
+                    }))
+                })
+            }))?;
+            let bias = children.ask(l.field("bias", "bias", B::load))?;
+            let (weight, bias) = children.node(weight.zip(bias))?;
+            Ok(Self {
+                weight,
+                bias,
+                pads: PhantomData,
+            })
+        })
+    }
 }
 
-fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<(RawReader<bf16>, RawReader<f32>), Error> {
+// ConvolutionTranspose
+
+impl<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M + 'static, T, B, P> Load
+    for ConvolutionTranspose<TransposeCoefficients<In, Out, STRIDE, Chips, T>, B, STRIDE, P>
+where
+    (T, B): Target<(RawReader<bf16>, RawReader<f32>)>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let (weight, bias) = l.leaf(|l| {
     const THREE: usize = 3;
     let (inputs, outputs) = (In::SIZE, Out::SIZE);
-    let direction = loader.field("weight_v", "weight_v", |l| l.name());
-    let stored = loader
+    let direction = l.field("weight_v", "weight_v", |l| l.name());
+    let stored = l
         .source()
         .header(&direction)
         .map(|(_, shape)| shape.to_vec());
     let kernel = match stored.as_deref() {
         Some(&[i, o, kernel]) if i == inputs && o == outputs && kernel >= STRIDE => kernel,
         Some(shape) => {
-            loader.read(&direction);
+            l.read(&direction);
             return Err(Error::InvalidData {
                 name: direction,
                 reason: format!(
@@ -82,8 +110,8 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M +
         None => 0,
     };
     let mut children = Children::default();
-    let weight = children.ask(loader.normed(&[inputs, outputs, kernel]))?;
-    let bias = children.ask(loader.field("bias", "bias", |l| l.floats(&[outputs])))?;
+    let weight = children.ask(l.normed(&[inputs, outputs, kernel]))?;
+    let bias = children.ask(l.field("bias", "bias", |l| l.floats(&[outputs])))?;
     let (weight, bias) = children.node(weight.zip(bias))?;
     let padding = (kernel - STRIDE) / 2;
     let phased = weight.map(move |weight| {
@@ -107,43 +135,7 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M +
     });
     let bias = bias.map(|bias| bias.repeat(STRIDE * Chips::SIZE));
     Ok((phased, bias))
-}
-
-// Convolution
-
-impl<In: AxisName, Out: AxisName, Tap: AxisName, Chips: M + 'static, T, B, const D: usize, P> Load
-    for Convolution<Coefficients<In, Out, Tap, Chips, T>, B, 1, D, P>
-where
-    T: Target<RawReader<bf16>>,
-    B: Load,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "", |l| {
-                l.leaf(dense_coefficients::<In, Out, Tap, Chips>)
-            }))?;
-            let bias = children.ask(l.field("bias", "bias", B::load))?;
-            let (weight, bias) = children.node(weight.zip(bias))?;
-            Ok(Self {
-                weight,
-                bias,
-                pads: PhantomData,
-            })
-        })
-    }
-}
-
-// ConvolutionTranspose
-
-impl<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M + 'static, T, B, P> Load
-    for ConvolutionTranspose<TransposeCoefficients<In, Out, STRIDE, Chips, T>, B, STRIDE, P>
-where
-    (T, B): Target<(RawReader<bf16>, RawReader<f32>)>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let (weight, bias) = l.leaf(transpose_phases::<In, Out, STRIDE, Chips>)?;
+})?;
             Ok(Self {
                 weight: TransposeCoefficients::new(weight),
                 bias,

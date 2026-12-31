@@ -128,7 +128,20 @@ pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::St
     let mut tensors = BTreeMap::new();
     for (place, prefix) in places {
         for path in shards(dir, &place)? {
-            for (name, stored) in map_tensors(&path)? {
+            // SAFETY: nothing writes the checkpoint's files while it is open.
+            let mapping = Arc::new(unsafe { Mmap::map(&File::open(&path)?)? });
+            let file =
+                SafeTensors::deserialize(&mapping[..]).map_err(|error| invalid(&path, error))?;
+            for (name, view) in file.tensors() {
+                let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
+                let dtype = Dtype::from_safetensors(view.dtype())
+                    .map_err(|error| invalid(&path, format!("{name}: {error}")))?;
+                let stored = Tensor::from_mapped(
+                    dtype,
+                    view.shape().to_vec(),
+                    mapping.clone(),
+                    start..start + view.data().len(),
+                );
                 let name = format!("{prefix}{name}");
                 if tensors.insert(name.clone(), stored).is_some() {
                     return Err(invalid(&path, format!("{name} is in another file too")));
@@ -209,7 +222,13 @@ fn shards(root: &Path, place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
         .as_object()
         .ok_or_else(|| invalid(&index, "holds no weight_map of names to files"))?;
     let root = root.canonicalize()?;
-    let blobs = blobs(&root);
+    // The Hugging Face cache keeps the files that a snapshot, `<cache>/<repository>/snapshots/<revision>`,
+    // links to in the `blobs` of its repository, and those its repositories share in the cache's.
+    let snapshots = root.parent().filter(|folder| folder.ends_with("snapshots"));
+    let blobs: Vec<PathBuf> = (snapshots.into_iter())
+        .flat_map(|snapshots| snapshots.ancestors().skip(1).take(2))
+        .filter_map(|folder| folder.join("blobs").canonicalize().ok())
+        .collect();
     let files: BTreeSet<&str> = shards
         .values()
         .map(|file| {
@@ -233,38 +252,6 @@ fn shards(root: &Path, place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
             }
         })
         .collect()
-}
-
-/// Where the Hugging Face cache keeps the files that the snapshot `root` links to: the `blobs` of its
-/// repository, `<cache>/<repository>/snapshots/<revision>`, and those the cache's repositories share.
-fn blobs(root: &Path) -> Vec<PathBuf> {
-    let snapshots = root.parent();
-    let Some(snapshots) = snapshots.filter(|folder| folder.ends_with("snapshots")) else {
-        return Vec::new();
-    };
-    (snapshots.ancestors().skip(1).take(2))
-        .filter_map(|folder| folder.join("blobs").canonicalize().ok())
-        .collect()
-}
-
-/// The tensors of the safetensors file at `path` by name, their bytes mapped.
-fn map_tensors(path: &Path) -> Result<Vec<(String, Tensor<host::Storage>)>, Error> {
-    // SAFETY: nothing writes the checkpoint's files while it is open.
-    let mapping = Arc::new(unsafe { Mmap::map(&File::open(path)?)? });
-    let file = SafeTensors::deserialize(&mapping[..]).map_err(|error| invalid(path, error))?;
-    let mapped = file.tensors().into_iter().map(|(name, view)| {
-        let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
-        let dtype = Dtype::from_safetensors(view.dtype())
-            .map_err(|error| invalid(path, format!("{name}: {error}")))?;
-        let stored = Tensor::from_mapped(
-            dtype,
-            view.shape().to_vec(),
-            mapping.clone(),
-            start..start + view.data().len(),
-        );
-        Ok((name, stored))
-    });
-    mapped.collect()
 }
 
 /// `bytes` parsed as the JSON Python's `json` writes, which spells an infinite float as a bare
@@ -418,6 +405,20 @@ impl<'a> View<'a> {
     /// The document `name`, if the checkpoint holds it.
     pub(crate) fn document(self, name: &str) -> Option<&'a Value> {
         self.configs.get(name)
+    }
+
+    /// The document `name`, refused unless it is an object.
+    pub(crate) fn object(self, name: &str) -> Result<&'a Value, Error> {
+        let document = self
+            .document(name)
+            .ok_or_else(|| Error::Missing(vec![name.to_owned()]))?;
+        if !document.is_object() {
+            return Err(Error::InvalidData {
+                name: name.into(),
+                reason: "expected a configuration object".into(),
+            });
+        }
+        Ok(document)
     }
 
     /// The names of every tensor, in order.

@@ -101,18 +101,9 @@ fn joined_term<In: AxisName, Out: AxisName, K: AxisName, const N: usize>(
         }
         Ok(b)
     });
-    lora_term(a, b)
-}
-
-fn lora_term<In: AxisName, Out: AxisName, K: AxisName>(
-    a: RawReader<bf16>,
-    b: RawReader<bf16>,
-) -> Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>> {
-    let lora_a = Source::new([Some(a.bytes())]);
-    let lora_b = Source::new([Some(b.bytes())]);
     Term {
-        lora_a: Affine::new(lora_a, ()),
-        lora_b: Affine::new(lora_b, ()),
+        lora_a: Affine::new(Source::new([Some(a.bytes())]), ()),
+        lora_b: Affine::new(Source::new([Some(b.bytes())]), ()),
     }
 }
 

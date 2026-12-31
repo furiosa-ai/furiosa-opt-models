@@ -58,20 +58,8 @@ impl<In: AxisName, Out: AxisName, Chips: M, V, T: Target<V>> Target<V>
 
 // grouped
 
-/// Packs a chip-major `[Out, In]` BF16 matrix into K-grouped output blocks, preserving every bit.
-fn pack_grouped<In: AxisName, Out: AxisName, Chips: M>(
-    host: HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
-) -> HostTensor<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]> {
-    pack_host::<In, Out, _, _>(host, Chips::SIZE)
-}
-
-/// Packs a replicated `[Out, In]` BF16 matrix into K-grouped output blocks.
-fn pack_replicated<In: AxisName, Out: AxisName>(
-    host: HostTensor<bf16, m![Out, In]>,
-) -> HostTensor<bf16, grouped::Layout<In, Out>> {
-    pack_host::<In, Out, _, _>(host, 1)
-}
-
+/// Packs the chip-major `[Out, In]` BF16 matrices of `chips` into K-grouped output blocks, preserving
+/// every bit.
 fn pack_host<In: AxisName, Out: AxisName, S: M, E: M>(
     host: HostTensor<bf16, S>,
     chips: usize,
@@ -126,7 +114,8 @@ where
     }
 
     fn fill(layers: Layers<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>) -> Self {
-        let packed = layers.map(|host| host.map(pack_grouped::<In, Out, Chips>));
+        let packed =
+            layers.map(|host| host.map(|host| pack_host::<In, Out, _, _>(host, Chips::SIZE)));
         Self {
             weight: <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(packed),
             shape: PhantomData,
@@ -147,7 +136,7 @@ where
     }
 
     fn fill(layers: Layers<HostReader<bf16, m![Out, In]>>) -> Self {
-        let packed = layers.map(|host| host.map(pack_replicated::<In, Out>));
+        let packed = layers.map(|host| host.map(|host| pack_host::<In, Out, _, _>(host, 1)));
         Self {
             weight: <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(packed),
             shape: PhantomData,
@@ -226,10 +215,13 @@ mod tests {
         let original: Vec<bf16> = (0..2 * In::SIZE * Out::SIZE)
             .map(|i| bf16::from_bits(i.wrapping_mul(40503) as u16))
             .collect();
-        let packed = pack_grouped::<In, Out, Chips>(HostTensor::from_vec(original.clone()));
-        let packed = Tensor::<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>::from_vec(
-            packed.into_vec(),
+        type Stored = m![{ Chips }, { m![Out, In] }];
+        type Packed = m![{ Chips }, { grouped::Layout<In, Out> }];
+        let packed = pack_host::<In, Out, Stored, Packed>(
+            HostTensor::from_vec(original.clone()),
+            Chips::SIZE,
         );
+        let packed = Tensor::<bf16, Packed>::from_vec(packed.into_vec());
         let restored = packed
             .transpose::<m![{ Chips }, { m![Out, In] }]>(false)
             .into_vec();

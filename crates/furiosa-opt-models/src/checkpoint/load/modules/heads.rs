@@ -67,16 +67,6 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
 /// The document that gives a vocabulary's tokens their IDs.
 const TOKENIZER: &str = "tokenizer.json";
 
-/// The ID `tokenizer` gives `token`, an added token or one of its model's.
-fn token_id(tokenizer: &serde_json::Value, token: &str) -> Option<usize> {
-    let added = tokenizer["added_tokens"].as_array().into_iter().flatten();
-    added
-        .filter(|entry| entry["content"] == token)
-        .find_map(|entry| entry["id"].as_u64())
-        .or_else(|| tokenizer["model"]["vocab"][token].as_u64())
-        .and_then(|id| usize::try_from(id).ok())
-}
-
 /// Readers of the score head's rows, one a label.
 fn rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<RawReader<f32>>, Error> {
     let source = loader.source();
@@ -111,7 +101,13 @@ fn rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<RawReader<f32>>, Err
         let tokenizer = source
             .document(TOKENIZER)
             .ok_or_else(|| Error::Missing(vec![TOKENIZER.into()]))?;
-        let id = token_id(tokenizer, token)
+        // An added token's ID comes before one of the tokenizer's model.
+        let added = tokenizer["added_tokens"].as_array().into_iter().flatten();
+        let id = added
+            .filter(|entry| entry["content"] == token)
+            .find_map(|entry| entry["id"].as_u64())
+            .or_else(|| tokenizer["model"]["vocab"][token].as_u64())
+            .and_then(|id| usize::try_from(id).ok())
             .ok_or_else(|| invalid(TOKENIZER, format!("holds no ID of {token:?}")))?;
         match id < stored {
             true => Ok(row(id)),

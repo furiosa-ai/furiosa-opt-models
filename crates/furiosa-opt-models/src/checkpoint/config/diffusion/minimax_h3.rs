@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::{Refusal, fixed, parse, positive};
-use crate::checkpoint::pipeline::{self, Component, INDEX};
+use crate::checkpoint::pipeline::{Component, INDEX};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, split, text, transformer, video,
 };
@@ -483,7 +483,7 @@ fn checked<T>(
     name: &str,
     read: fn(&Value) -> Result<T, Refusal>,
 ) -> Result<T, Error> {
-    read(pipeline::object(source, name)?).map_err(|refusal| refusal.at(name))
+    read(source.object(name)?).map_err(|refusal| refusal.at(name))
 }
 
 #[cfg(test)]

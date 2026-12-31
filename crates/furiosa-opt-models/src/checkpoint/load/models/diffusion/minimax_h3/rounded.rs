@@ -12,8 +12,8 @@ pub(super) fn round_f32(value: f32) -> f32 {
     bf16::from_f32(value).to_f32()
 }
 
-/// Projects every element of `host` onto BF16 precision in FP32 representation.
-fn round_host<L: M>(host: HostTensor<f32, L>) -> HostTensor<f32, L> {
+/// `host` with every element of BF16 precision.
+fn rounded<L: M>(host: HostTensor<f32, L>) -> HostTensor<f32, L> {
     HostTensor::from_vec(host.into_vec().into_iter().map(round_f32))
 }
 
@@ -25,7 +25,7 @@ where
         loader.strict(|l| {
             let tensor = l.leaf(|l| {
                 l.expect_shape(&[A::SIZE])?;
-                Ok(l.host::<f32, m![A], m![{ C }, { E }]>()?.map(round_host))
+                Ok(l.host::<f32, m![A], m![{ C }, { E }]>()?.map(rounded))
             })?;
             Ok(Self::new(tensor))
         })
@@ -60,7 +60,7 @@ where
     }
 
     fn fill(layers: Layers<HostReader<f32, L>>) -> Self {
-        let rounded = layers.map(|host| host.map(round_host::<L>));
+        let rounded = layers.map(|host| host.map(rounded));
         Self::new(<X::Tensor<f32, C, E> as Target<HostReader<f32, L>>>::fill(
             rounded,
         ))

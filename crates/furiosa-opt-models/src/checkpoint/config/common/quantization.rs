@@ -105,6 +105,26 @@ impl QuantConfig {
             ))),
         }
     }
+
+    /// The dtype of `source`'s projection weights: that of the quantization its config declares, or E4M3 where
+    /// the load quantizes them, else BF16.
+    pub(crate) fn precision(source: View<'_>) -> Result<Dtype, Error> {
+        let declared = source
+            .declaration()?
+            .map(Self::parse)
+            .transpose()
+            .map_err(|refusal| refusal.at("config.json:quantization_config"))?;
+        Ok(match (declared, source.quantization()) {
+            (Some(declared), _) => match declared.quantization {
+                Quantization::Nvfp4 { .. } => Dtype::U8,
+                Quantization::Fp8Tensor
+                | Quantization::Fp8Channel
+                | Quantization::Fp8Block { .. } => Dtype::F8E4M3,
+            },
+            (None, Some(_)) => Dtype::F8E4M3,
+            (None, None) => Dtype::Bf16,
+        })
+    }
 }
 
 impl Declared {
@@ -230,26 +250,6 @@ impl Declared {
         }
         Ok(())
     }
-}
-
-/// The dtype of `source`'s projection weights: that of the quantization its config declares, or E4M3 where
-/// the load quantizes them, else BF16.
-pub(crate) fn precision(source: View<'_>) -> Result<Dtype, Error> {
-    let declared = source
-        .declaration()?
-        .map(QuantConfig::parse)
-        .transpose()
-        .map_err(|refusal| refusal.at("config.json:quantization_config"))?;
-    Ok(match (declared, source.quantization()) {
-        (Some(declared), _) => match declared.quantization {
-            Quantization::Nvfp4 { .. } => Dtype::U8,
-            Quantization::Fp8Tensor | Quantization::Fp8Channel | Quantization::Fp8Block { .. } => {
-                Dtype::F8E4M3
-            }
-        },
-        (None, Some(_)) => Dtype::F8E4M3,
-        (None, None) => Dtype::Bf16,
-    })
 }
 
 #[cfg(test)]

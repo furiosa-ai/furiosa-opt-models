@@ -38,7 +38,8 @@ pub(super) fn channels<In: M + 'static, Out: M + 'static>(
     )?;
     let scales = loader.reader_of(
         loader.sibling("weight_scale"),
-        |dtype, stored| match stored == [Out::SIZE, 1] && scale_dtype(dtype) {
+        |dtype, stored| match stored == [Out::SIZE, 1] && matches!(dtype, Dtype::Bf16 | Dtype::F32)
+        {
             true => Ok(()),
             false => Err(format!(
                 "expected BF16 or FP32 channel scales of shape [{}, 1]",
@@ -50,12 +51,7 @@ pub(super) fn channels<In: M + 'static, Out: M + 'static>(
     Ok((codes, scales))
 }
 
-/// Whether channel and block scales are stored in `dtype`.
-fn scale_dtype(dtype: Dtype) -> bool {
-    matches!(dtype, Dtype::Bf16 | Dtype::F32)
-}
-
-/// The scales `view` stores as [`scale_dtype`] admits, each finite and positive.
+/// The scales `view` stores in BF16 or FP32, each finite and positive.
 fn scales(view: &TensorView<'_>) -> Result<Vec<f32>, String> {
     let scales = view.floats().expect("a scale dtype was admitted");
     scales.into_iter().map(positive).collect()
@@ -117,7 +113,7 @@ pub(super) fn grid<In: M + 'static, Out: M + 'static>(
             if stored != shape {
                 return Err(format!("expected block scales of shape {shape:?}"));
             }
-            match scale_dtype(dtype) {
+            match matches!(dtype, Dtype::Bf16 | Dtype::F32) {
                 true => Ok(()),
                 false => Err("expected FP32 or BF16 scales".into()),
             }

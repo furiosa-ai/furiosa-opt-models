@@ -7,20 +7,25 @@ use furiosa_opt_kernels::modules::vision::{RegisterShape, Registers};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-fn learned_registers<
+impl<
     W: AxisName,
+    const AT: usize,
     const N: usize,
     Chips: M + 'static,
+    T: Target<RawReader<f32>>,
     const SHAPE: RegisterShape,
->(
-    loader: &mut Loader<'_>,
-) -> Result<RawReader<f32>, Error> {
-    const {
-        if let RegisterShape::Batched(learned) = SHAPE {
-            assert!(learned <= N);
-        }
-    }
-    loader.reader(
+> Load for Registers<W, AT, N, Chips, T, SHAPE>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let rows = l.field("rows", "", |l| {
+                l.leaf(|l| {
+                    const {
+                        if let RegisterShape::Batched(learned) = SHAPE {
+                            assert!(learned <= N);
+                        }
+                    }
+                    l.reader(
         |dtype, shape| {
             match SHAPE {
                 RegisterShape::Flattened => {
@@ -46,21 +51,7 @@ fn learned_registers<
             Ok(values.repeat(Chips::SIZE))
         },
     )
-}
-
-impl<
-    W: AxisName,
-    const AT: usize,
-    const N: usize,
-    Chips: M + 'static,
-    T: Target<RawReader<f32>>,
-    const SHAPE: RegisterShape,
-> Load for Registers<W, AT, N, Chips, T, SHAPE>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let rows = l.field("rows", "", |l| {
-                l.leaf(learned_registers::<W, N, Chips, SHAPE>)
+                })
             })?;
             Ok(Self {
                 rows,

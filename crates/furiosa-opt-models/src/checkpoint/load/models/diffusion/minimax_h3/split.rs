@@ -20,36 +20,6 @@ fn read_stored<In: AxisName, Out: AxisName>(
     children.node(weight.zip(bias))
 }
 
-fn embedding_pair<In: AxisName, Out: AxisName>(
-    loader: &mut Loader<'_>,
-) -> Result<
-    (
-        HostReader<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
-        HostReader<f32, m![Out]>,
-    ),
-    Error,
-> {
-    let (weight, bias) = read_stored::<In, Out>(loader)?;
-    let coefficients = weight.map(|weight| {
-        let (high, low) = weight
-            .into_iter()
-            .map(split)
-            .unzip::<_, _, Vec<_>, Vec<_>>();
-        let (inputs, outputs) = (In::SIZE, Out::SIZE);
-        let mut coefficients = vec![bf16::from_f32(0.0); 2 * outputs * 2 * inputs];
-        for (o, row) in high.chunks_exact(inputs).enumerate() {
-            let dst = &mut coefficients[o * 2 * inputs..][..2 * inputs];
-            dst[..inputs].copy_from_slice(row);
-            dst[inputs..].copy_from_slice(row);
-        }
-        for (o, row) in low.chunks_exact(inputs).enumerate() {
-            coefficients[(outputs + o) * 2 * inputs..][..inputs].copy_from_slice(row);
-        }
-        coefficients
-    });
-    Ok((coefficients.host(), bias.host()))
-}
-
 // Precise
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, Matrix, Offset> Load
@@ -94,7 +64,27 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (weight, bias) = loader.leaf(embedding_pair::<In, Out>)?;
+        let (weight, bias) = loader.leaf(|l| {
+            let (weight, bias) = read_stored::<In, Out>(l)?;
+            let coefficients = weight.map(|weight| {
+                let (high, low) = weight
+                    .into_iter()
+                    .map(split)
+                    .unzip::<_, _, Vec<_>, Vec<_>>();
+                let (inputs, outputs) = (In::SIZE, Out::SIZE);
+                let mut coefficients = vec![bf16::from_f32(0.0); 2 * outputs * 2 * inputs];
+                for (o, row) in high.chunks_exact(inputs).enumerate() {
+                    let dst = &mut coefficients[o * 2 * inputs..][..2 * inputs];
+                    dst[..inputs].copy_from_slice(row);
+                    dst[inputs..].copy_from_slice(row);
+                }
+                for (o, row) in low.chunks_exact(inputs).enumerate() {
+                    coefficients[(outputs + o) * 2 * inputs..][..inputs].copy_from_slice(row);
+                }
+                coefficients
+            });
+            Ok((coefficients.host(), bias.host()))
+        })?;
         Ok(Self {
             weight,
             bias,

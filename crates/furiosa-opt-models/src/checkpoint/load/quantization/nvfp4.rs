@@ -95,23 +95,6 @@ pub(in crate::checkpoint::load) fn scales<const N: usize>(
     Ok(values.try_into().expect("one value per leaf"))
 }
 
-/// An NVFP4 weight's scales, one for each 16 inputs of an output, in the order of codes `E`.
-fn block_scales<E: CodeMatrix>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<f8e4m3, E::Scales>, Error> {
-    let shape = [E::Out::SIZE, E::In::SIZE / 16];
-    loader.reader(
-        |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
-            true => Ok(()),
-            false => Err(format!("expected F8_E4M3 {shape:?}")),
-        },
-        |view| match view.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
-            true => Err("block scales must be finite and nonnegative".into()),
-            false => TensorView::packed(E::lay(view.data())),
-        },
-    )
-}
-
 /// An NVFP4 weight whose codes the checkpoint stores as `name` and whose tensor scales `extra`
 /// loads.
 fn load<E: CodeMatrix, W, S, const Q: Quantization, Extra>(
@@ -126,8 +109,21 @@ where
     loader.strict(|l| {
         let mut children = Children::default();
         let codes = children.ask(l.field("codes", name, |l| l.leaf(codes::<Chip, E>)))?;
-        let scales =
-            children.ask(l.field("scales", "weight_scale", |l| l.leaf(block_scales::<E>)))?;
+        let scales = children.ask(l.field("scales", "weight_scale", |l| {
+            l.leaf(|l| {
+                let shape = [E::Out::SIZE, E::In::SIZE / 16];
+                l.reader(
+                    |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
+                        true => Ok(()),
+                        false => Err(format!("expected F8_E4M3 {shape:?}")),
+                    },
+                    |view| match view.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
+                        true => Err("block scales must be finite and nonnegative".into()),
+                        false => TensorView::packed(E::lay(view.data())),
+                    },
+                )
+            })
+        }))?;
         let extra = children.ask(l.field("extra", "", extra))?;
         let ((codes, scales), extra) = children.node(codes.zip(scales).zip(extra))?;
         Ok(Scaled {
@@ -176,23 +172,6 @@ where
     }
 }
 
-/// The scale of the reduced sum, then those that quantize the inputs and restore them.
-fn late_scales(
-    loader: &mut Loader<'_>,
-) -> Result<
-    (
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-    ),
-    Error,
-> {
-    let [input, weight] = scales(loader, ["input_scale", "weight_scale_2"])?;
-    let global = 1.0 / input;
-    let scale = |scale: f32| Reader::ready(padded::<8>([scale])).host();
-    Ok((scale(input * weight), scale(global), scale(1.0 / global)))
-}
-
 /// A ModelOpt projection whose inputs quantize too, by the checkpoint's calibrated input scale.
 impl<W, S, T> Load
     for Scaled<
@@ -213,15 +192,15 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load::<W::Element, _, _, _, _>(loader, "weight", |l| {
-            let (output, global, restore) = l.leaf(late_scales)?;
+            let (output, global, restore) = l.leaf(|l| {
+                let [input, weight] = scales(l, ["input_scale", "weight_scale_2"])?;
+                let global = 1.0 / input;
+                let scale = |scale: f32| Reader::ready(padded::<8>([scale])).host();
+                Ok((scale(input * weight), scale(global), scale(1.0 / global)))
+            })?;
             Ok((output, InputScales { global, restore }))
         })
     }
-}
-
-fn tiled_scale_reader(loader: &mut Loader<'_>) -> Result<HostReader<f32, m![1 # 8]>, Error> {
-    let [_, output] = scales(loader, ["input_scale", "weight_scale_2"])?;
-    Ok(Reader::ready(padded::<8>([output])).host())
 }
 
 /// A ModelOpt projection of BF16 inputs that the kernel reads tile by tile.
@@ -239,7 +218,13 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load::<m![O, I], _, _, _, _>(loader, "weight", |l| {
-            Ok((l.leaf(tiled_scale_reader)?, PhantomData))
+            Ok((
+                l.leaf(|l| {
+                    let [_, output] = scales(l, ["input_scale", "weight_scale_2"])?;
+                    Ok(Reader::ready(padded::<8>([output])).host())
+                })?,
+                PhantomData,
+            ))
         })
     }
 }

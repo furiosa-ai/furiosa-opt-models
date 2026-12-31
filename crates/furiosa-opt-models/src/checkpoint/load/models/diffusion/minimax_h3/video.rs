@@ -2,7 +2,7 @@
 
 use super::rounded::round_f32;
 use crate::Error;
-use crate::checkpoint::codec::{convert, split};
+use crate::checkpoint::codec::split;
 use crate::checkpoint::config::diffusion::minimax_h3::LATENT_CHANNELS as CHANNELS;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
@@ -97,7 +97,50 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, bias) = l.leaf(folded_readers::<C>)?;
+            let (weight, bias) = l.leaf(|l| {
+                let mut children = Children::default();
+                let quant = children.ask(l.field(
+                    "post_quant_conv.weight",
+                    "post_quant_conv.weight",
+                    |l| rounded(l, &[CHANNELS, CHANNELS, 1, 1, 1]),
+                ))?;
+                let quant_bias = children.ask(l.field(
+                    "post_quant_conv.bias",
+                    "post_quant_conv.bias",
+                    |l| rounded(l, &[CHANNELS]),
+                ))?;
+                let embed = children.ask(l.field(
+                    "decoder.x_embedder.weight",
+                    "decoder.x_embedder.weight",
+                    |l| rounded(l, &[Hidden::SIZE, CHANNELS]),
+                ))?;
+                let bias = children.ask(l.field(
+                    "decoder.x_embedder.bias",
+                    "decoder.x_embedder.bias",
+                    |l| rounded(l, &[Hidden::SIZE]),
+                ))?;
+                let (((quant, quant_bias), embed), bias) =
+                    children.node(quant.zip(quant_bias).zip(embed).zip(bias))?;
+                let embedding = embed.clone();
+                let weight =
+                    Reader::new(move || Ok(folded_parts(&quant.read()?, &embedding.read()?)));
+                // The convolution's bias embedded, plus the embedding's own.
+                let bias = Reader::new(move || {
+                    let (quant, embed, offsets) = (quant_bias.read()?, embed.read()?, bias.read()?);
+                    let rows = embed.chunks_exact(CHANNELS).zip(offsets);
+                    Ok(rows
+                        .map(|(embedded, offset)| {
+                            let sum: f64 = (0..CHANNELS)
+                                .map(|middle| {
+                                    f64::from(embedded[middle]) * f64::from(quant[middle])
+                                })
+                                .sum();
+                            (sum + f64::from(offset)) as f32
+                        })
+                        .collect::<Vec<_>>())
+                });
+                Ok((weight.replicated::<C, _>(), bias.replicated::<C, _>()))
+            })?;
             Ok(Self {
                 weight,
                 bias,
@@ -123,64 +166,6 @@ fn folded_parts(quant: &[f32], embed: &[f32]) -> Vec<bf16> {
         }
     }
     parts
-}
-
-/// The bias of [`folded_parts`]: the convolution's bias `quant` embedded, plus `offsets`.
-fn folded_bias(quant: &[f32], embed: &[f32], offsets: &[f32]) -> Vec<f32> {
-    embed
-        .chunks_exact(CHANNELS)
-        .zip(offsets)
-        .map(|(embedded, &offset)| {
-            let sum: f64 = (0..CHANNELS)
-                .map(|middle| f64::from(embedded[middle]) * f64::from(quant[middle]))
-                .sum();
-            (sum + f64::from(offset)) as f32
-        })
-        .collect()
-}
-
-fn folded_readers<C: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<
-    (
-        HostReader<bf16, m![{ C }, { InputLayout }]>,
-        HostReader<f32, m![{ C }, { InputBiasLayout }]>,
-    ),
-    Error,
-> {
-    let mut children = Children::default();
-    let quant = children.ask(loader.field(
-        "post_quant_conv.weight",
-        "post_quant_conv.weight",
-        |l| rounded(l, &[CHANNELS, CHANNELS, 1, 1, 1]),
-    ))?;
-    let quant_bias = children.ask(loader.field(
-        "post_quant_conv.bias",
-        "post_quant_conv.bias",
-        |l| rounded(l, &[CHANNELS]),
-    ))?;
-    let embed = children.ask(loader.field(
-        "decoder.x_embedder.weight",
-        "decoder.x_embedder.weight",
-        |l| rounded(l, &[Hidden::SIZE, CHANNELS]),
-    ))?;
-    let bias = children.ask(loader.field(
-        "decoder.x_embedder.bias",
-        "decoder.x_embedder.bias",
-        |l| rounded(l, &[Hidden::SIZE]),
-    ))?;
-    let (((quant, quant_bias), embed), bias) =
-        children.node(quant.zip(quant_bias).zip(embed).zip(bias))?;
-    let embedding = embed.clone();
-    let weight = Reader::new(move || Ok(folded_parts(&quant.read()?, &embedding.read()?)));
-    let bias = Reader::new(move || {
-        Ok(folded_bias(
-            &quant_bias.read()?,
-            &embed.read()?,
-            &bias.read()?,
-        ))
-    });
-    Ok((weight.replicated::<C, _>(), bias.replicated::<C, _>()))
 }
 
 // video::parameters::Dense
@@ -275,9 +260,58 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weights =
-                children.ask(l.field("weight", "to_qkv.weight", |l| l.leaf(qkv_weights)))?;
-            let biases = children.ask(l.field("bias", "to_qkv.bias", |l| l.leaf(qkv_biases)))?;
+            let weights = children.ask(l.field("weight", "to_qkv.weight", |l| {
+                l.leaf(|l| {
+                    let mut part = |part| {
+                        l.reader(
+                            |dtype, stored| {
+                                Loader::same_shape(
+                                    stored,
+                                    &[3 * AttentionWidth::SIZE, Hidden::SIZE],
+                                )?;
+                                Loader::float(dtype)
+                            },
+                            move |view| {
+                                let (from, to) = (view.dtype(), Dtype::Bf16);
+                                let (src_row, dst_row) =
+                                    (Hidden::SIZE * from.size(), Hidden::SIZE * to.size());
+                                let mut sources = vec![0; AttentionWidth::SIZE];
+                                for (source, row) in row_map(part) {
+                                    sources[row] = source;
+                                }
+                                let mut rows = vec![0; AttentionWidth::SIZE * dst_row];
+                                rows.par_chunks_exact_mut(dst_row).zip(sources).for_each(
+                                    |(dst, source)| {
+                                        from.convert(
+                                            to,
+                                            &view.data()[source * src_row..][..src_row],
+                                            dst,
+                                        );
+                                    },
+                                );
+                                TensorView::packed(rows)
+                            },
+                        )
+                    };
+                    Ok((part(0)?, part(1)?, part(2)?))
+                })
+            }))?;
+            let biases = children.ask(l.field("bias", "to_qkv.bias", |l| {
+                l.leaf(|l| {
+                    let bias = rounded(l, &[3 * AttentionWidth::SIZE])?;
+                    let part = |part| {
+                        let split = move |bias: Vec<f32>| {
+                            let mut rows = vec![0.0; AttentionWidth::SIZE];
+                            for (from, to) in row_map(part) {
+                                rows[to] = bias[from];
+                            }
+                            rows
+                        };
+                        bias.clone().map(split).host()
+                    };
+                    Ok((part(0), part(1), part(2)))
+                })
+            }))?;
             let ((qw, kw, vw), (qb, kb, vb)) = children.node(weights.zip(biases))?;
             Ok(Self {
                 projection: attention::Projection {
@@ -288,63 +322,6 @@ where
             })
         })
     }
-}
-
-fn qkv_weights(
-    loader: &mut Loader<'_>,
-) -> Result<
-    (
-        HostReader<bf16, QkvWeightLayout>,
-        HostReader<bf16, QkvWeightLayout>,
-        HostReader<bf16, QkvWeightLayout>,
-    ),
-    Error,
-> {
-    let mut part = |part| {
-        loader.reader(
-            |dtype, stored| {
-                Loader::same_shape(stored, &[3 * AttentionWidth::SIZE, Hidden::SIZE])?;
-                Loader::float(dtype)
-            },
-            move |view| TensorView::packed(split_rows(view, part)),
-        )
-    };
-    Ok((part(0)?, part(1)?, part(2)?))
-}
-
-/// The BF16 rows of `part` of the joined query, key and value weight `view`.
-fn split_rows(view: &TensorView<'_>, part: usize) -> Vec<u8> {
-    let (from, to) = (view.dtype(), Dtype::Bf16);
-    let (src_row, dst_row) = (Hidden::SIZE * from.size(), Hidden::SIZE * to.size());
-    let mut sources = vec![0; AttentionWidth::SIZE];
-    for (source, row) in row_map(part) {
-        sources[row] = source;
-    }
-    let mut rows = vec![0; AttentionWidth::SIZE * dst_row];
-    rows.par_chunks_exact_mut(dst_row)
-        .zip(sources)
-        .for_each(|(dst, source)| {
-            convert(dst, &view.data()[source * src_row..][..src_row], from, to);
-        });
-    rows
-}
-
-fn qkv_biases(
-    loader: &mut Loader<'_>,
-) -> Result<
-    (
-        HostReader<f32, QkvBiasLayout>,
-        HostReader<f32, QkvBiasLayout>,
-        HostReader<f32, QkvBiasLayout>,
-    ),
-    Error,
-> {
-    let bias = rounded(loader, &[3 * AttentionWidth::SIZE])?;
-    let part = |part| {
-        let split = move |bias: Vec<f32>| split_bias(&bias, part);
-        bias.clone().map(split).host()
-    };
-    Ok((part(0), part(1), part(2)))
 }
 
 // Source row `(head * 3 + part) * 64 + d` becomes `head * 64 + paired(d)` for Q/K; V stays intact.
@@ -362,14 +339,6 @@ fn row_map(part: usize) -> impl Iterator<Item = (usize, usize)> {
             )
         })
     })
-}
-
-fn split_bias(source: &[f32], part: usize) -> Vec<f32> {
-    let mut rows = vec![0.0; AttentionWidth::SIZE];
-    for (from, to) in row_map(part) {
-        rows[to] = source[from];
-    }
-    rows
 }
 
 fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<RawReader<f32>, Error> {

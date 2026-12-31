@@ -4,13 +4,12 @@
 
 use crate::Error;
 use crate::checkpoint::View;
-use crate::checkpoint::config::{Refusal, fixed, parse};
+use crate::checkpoint::config::{fixed, parse};
 use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
     Embed, Positions, Samples, Text,
 };
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
-use serde_json::Value;
 
 #[derive(Deserialize)]
 struct Config {
@@ -42,49 +41,48 @@ struct Audio {
 
 /// Checks the widths of a Gemma 4 checkpoint's media paths.
 pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
-    fields(source.config()).map_err(|refusal| refusal.at(source.config_name()))
-}
-
-fn fields(config: &Value) -> Result<(), Refusal> {
-    let Config {
-        model_type,
-        text_config: text,
-        vision_config: vision,
-        audio_config: audio,
-    } = parse(config)?;
-    fixed("model_type", model_type.as_str(), "gemma4_unified")?;
-    for (field, found, compiled) in [
-        ("text_config.hidden_size", text.hidden_size, Text::SIZE),
-        (
-            "vision_config.mm_embed_dim",
-            vision.mm_embed_dim,
-            Embed::SIZE,
-        ),
-        (
-            "vision_config.mm_posemb_size",
-            vision.mm_posemb_size,
-            Positions::SIZE,
-        ),
-        ("vision_config.patch_size", vision.patch_size, 16),
-        (
-            "vision_config.pooling_kernel_size",
-            vision.pooling_kernel_size,
-            3,
-        ),
-        (
-            "audio_config.audio_embed_dim",
-            audio.audio_embed_dim,
-            Samples::SIZE,
-        ),
-    ] {
-        fixed(field, found, compiled)?;
-    }
-    fixed(
-        "vision_config.rms_norm_eps",
-        vision.rms_norm_eps as f32,
-        1e-6,
-    )?;
-    fixed("audio_config.rms_norm_eps", audio.rms_norm_eps as f32, 1e-6)
+    let fields = || {
+        let Config {
+            model_type,
+            text_config: text,
+            vision_config: vision,
+            audio_config: audio,
+        } = parse(source.config())?;
+        fixed("model_type", model_type.as_str(), "gemma4_unified")?;
+        for (field, found, compiled) in [
+            ("text_config.hidden_size", text.hidden_size, Text::SIZE),
+            (
+                "vision_config.mm_embed_dim",
+                vision.mm_embed_dim,
+                Embed::SIZE,
+            ),
+            (
+                "vision_config.mm_posemb_size",
+                vision.mm_posemb_size,
+                Positions::SIZE,
+            ),
+            ("vision_config.patch_size", vision.patch_size, 16),
+            (
+                "vision_config.pooling_kernel_size",
+                vision.pooling_kernel_size,
+                3,
+            ),
+            (
+                "audio_config.audio_embed_dim",
+                audio.audio_embed_dim,
+                Samples::SIZE,
+            ),
+        ] {
+            fixed(field, found, compiled)?;
+        }
+        fixed(
+            "vision_config.rms_norm_eps",
+            vision.rms_norm_eps as f32,
+            1e-6,
+        )?;
+        fixed("audio_config.rms_norm_eps", audio.rms_norm_eps as f32, 1e-6)
+    };
+    fields().map_err(|refusal| refusal.at(source.config_name()))
 }
 
 #[cfg(test)]

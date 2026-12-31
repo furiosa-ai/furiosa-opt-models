@@ -117,18 +117,9 @@ pub(super) fn pack_out(weight: &[bf16]) -> Image<OutLayout> {
     }))
 }
 
-/// Half `half` of the gate features of the joined `weight`, which its up features follow.
-pub(super) fn pack_gate(weight: &[bf16], half: usize) -> Image<UpLayout> {
-    pack_wide(weight, half * INTER / 2)
-}
-
-/// Half `half` of the up features of the joined `weight`.
-pub(super) fn pack_up(weight: &[bf16], half: usize) -> Image<UpLayout> {
-    pack_wide(weight, INTER + half * INTER / 2)
-}
-
-/// The outputs of `weight` from `first` on that one pass projects.
-fn pack_wide(weight: &[bf16], first: usize) -> Image<UpLayout> {
+/// Half `half` of the gate features of the joined `weight`, or where `UP` of the up features after them.
+pub(super) fn pack_wide<const UP: bool>(weight: &[bf16], half: usize) -> Image<UpLayout> {
+    let first = usize::from(UP) * INTER + half * INTER / 2;
     copies(&image([2, 8, 32, 448, 168], |[pair, sl, k, row, e]| {
         let output = first + pair * 3584 + sl * 448 + row;
         weight[output * WIDTH + k * 168 + e]

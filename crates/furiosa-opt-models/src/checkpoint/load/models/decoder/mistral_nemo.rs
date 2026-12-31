@@ -45,7 +45,6 @@ type LmHead<X> = Greedy<
     >,
     Argmax<Vocabulary, Chips, <X as Memory>::Tensor<i32, Chips, m![Vocabulary]>>,
 >;
-type Embedding<X> = <X as Memory>::Tensor<bf16, Chips, m![Vocabulary, { Symbol<LocalHidden> }]>;
 type Leaf<X, D, S> = <X as Memory>::Tensor<D, Chips, S>;
 
 /// Each chip's half of the columns of `width`-wide rows, chip by chip.
@@ -297,7 +296,8 @@ where
 
 impl<X: Memory, Stack: Load> Load for ForCausalLM<X, Stack>
 where
-    Embedding<X>: Target<RawReader<bf16>>,
+    <X as Memory>::Tensor<bf16, Chips, m![Vocabulary, { Symbol<LocalHidden> }]>:
+        Target<RawReader<bf16>>,
     Norm<X>: Load,
     LmHead<X>: Load,
 {

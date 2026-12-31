@@ -55,22 +55,6 @@ where
 
 // HeadNorm
 
-fn replicate_gain<Head: AxisName, Chips: M>(
-    gain: HostTensor<f32, m![{ Chips }, { m![Head] }]>,
-) -> HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]> {
-    let replicated = gain
-        .into_vec()
-        .chunks(Head::SIZE)
-        .flat_map(|head| {
-            head.iter()
-                .map(|&value| bf16::from_f32(value))
-                .cycle()
-                .take(<Replicated<Head> as M>::SIZE)
-        })
-        .collect::<Vec<_>>();
-    HostTensor::from_vec(replicated)
-}
-
 impl<Head: AxisName, Chips: M + 'static, T> Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>
     for Parameter<Replicated<Head>, Chips, T>
 where
@@ -81,21 +65,20 @@ where
     }
 
     fn fill(layers: Layers<HostReader<f32, m![{ Chips }, { m![Head] }]>>) -> Self {
-        let gains = layers.map(|gain| gain.map(replicate_gain::<Head, Chips>));
+        let gains = layers.map(|gain| {
+            gain.map(|gain| {
+                let replicated = gain.into_vec();
+                let replicated = replicated.chunks(Head::SIZE).flat_map(|head| {
+                    head.iter()
+                        .map(|&value| bf16::from_f32(value))
+                        .cycle()
+                        .take(<Replicated<Head> as M>::SIZE)
+                });
+                HostTensor::from_vec(replicated)
+            })
+        });
         Self::new(T::fill(gains))
     }
-}
-
-fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, Error> {
-    Ok(loader.floats(&[Head::SIZE])?.map(|values| {
-        let mut ordered = vec![0.0_f32; Head::SIZE];
-        for (dim, value) in values.into_iter().enumerate() {
-            ordered[Rotary::<Head, Rotated>::paired(dim)] = value;
-        }
-        HostTensor::from_vec(ordered.repeat(Chips::SIZE))
-    }))
 }
 
 impl<Head: AxisName, Chips: M + 'static, P, Epsilon, const EPSILON: usize, Rotated: AxisName> Load
@@ -107,7 +90,15 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let weight = l.field("weight", "weight", |l| {
-                l.leaf(head_gain::<Head, Rotated, Chips>)
+                l.leaf(|l| {
+                    Ok(l.floats(&[Head::SIZE])?.map(|values| {
+                        let mut ordered = vec![0.0_f32; Head::SIZE];
+                        for (dim, value) in values.into_iter().enumerate() {
+                            ordered[Rotary::<Head, Rotated>::paired(dim)] = value;
+                        }
+                        HostTensor::from_vec(ordered.repeat(Chips::SIZE))
+                    }))
+                })
             })?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
                 l.constant(|_| {
