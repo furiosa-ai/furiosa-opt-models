@@ -177,12 +177,26 @@ axes![Physical = 256, Slot = 2];
 #[derive(Clone, Debug)]
 struct Sinked<R>(PhantomData<R>);
 
-/// The query or attended rows of `R` and the sinks after them, each row's group tiles in turn.
+/// The attended rows of `R` and the sinks after them, each row's group tiles in turn.
 type TileMajor<R, Heads, Groups, Head> = HbmTensor<
     bf16,
     Chip,
     m![
         R # ({ Symbol<Sinked<R>> }),
+        Groups / ({ Symbol<GroupTile<Groups>> }),
+        Heads,
+        Groups % ({ Symbol<GroupTile<Groups>> }),
+        Head
+    ],
+>;
+
+/// The query rows of [`TileMajor`], whose write leaves the sinks as they are.
+type TileMajorMut<'a, R, Heads, Groups, Head> = HbmTensorViewMut<
+    'a,
+    bf16,
+    Chip,
+    m![
+        R #{!} ({ Symbol<Sinked<R>> }),
         Groups / ({ Symbol<GroupTile<Groups>> }),
         Heads,
         Groups % ({ Symbol<GroupTile<Groups>> }),
@@ -293,13 +307,9 @@ impl<
             heads: PhantomData,
             scale,
         };
-        let mut rows = alloc::<TileMajor<R, Heads, Groups, Head>>();
-        contramap::<_, { Transport::Tdma }, (), _>(
-            context,
-            (query.value().view(), rows.view_mut()),
-        );
-        let rows: Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head> =
-            view::relabel(rows);
+        let mut rows = alloc::<Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>>();
+        let queries: TileMajorMut<'_, R, Heads, Groups, Head> = view::relabel(rows.view_mut());
+        contramap::<_, { Transport::Tdma }, (), _>(context, (query.value().view(), queries));
         let mut attended =
             alloc::<Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>>();
         attention.items(
