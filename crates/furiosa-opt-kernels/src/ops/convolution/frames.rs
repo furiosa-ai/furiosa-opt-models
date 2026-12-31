@@ -183,7 +183,9 @@ impl<S: Window, D: Sample, C: AxisName, X: M> crate::Module<(&mut Frames<D, C, S
 
     fn forward(&self, device: &mut Device, (frames, samples): (&mut Frames<D, C, S, X>, usize)) {
         let mut zeros: Fill<D, C, X> = DmTensor::new();
-        zeros.view_mut().memset(D::ZERO, &mut device.sub);
+        zeros
+            .view_mut()
+            .memset(<D as Sample>::ZERO, &mut device.sub);
         zeros
             .view()
             .to_hbm_view(&mut device.tdma, FrameAxis::<S>::padding(frames, 0));

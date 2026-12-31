@@ -19,6 +19,7 @@ runs:
       run: |
         {
           echo RUSTC_WRAPPER=sccache
+          echo CARGO_INCREMENTAL=0
           echo SCCACHE_IDLE_TIMEOUT=0
           echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/sccache.sock"
 
