@@ -22,6 +22,14 @@ mod softmax {
 mod strategy;
 pub mod table;
 
+/// Queries, the keys and values they see and the multiplier of their scores, by how the history lies:
+/// [`scaled_dot_product_attention`].
+pub trait ScaledDotProductAttention {
+    type Output;
+
+    fn execute(self, device: &mut Device) -> Self::Output;
+}
+
 pub(crate) type Rows<D, Count, Width, Chips = m![1]> = HbmTensor<D, Chips, m![Count, Width]>;
 pub(crate) type Scale = HbmTensor<f32, m![1], m![1]>;
 
@@ -165,6 +173,15 @@ impl<Rows: AxisName, const N: usize> AxisName for TileGroups<Rows, N> {
 
 pub(crate) type Heads<Rows, KvHeads, Group, Head> =
     DmTensor<bf16, Chip, m![1 # 2], HeadSlice<Rows, KvHeads>, m![{ RowGroups<Rows, Group> }, Head]>;
+
+/// `softmax(scale * q kᵀ) v` over the keys that each query sees.
+#[inline(always)]
+pub fn scaled_dot_product_attention<A: ScaledDotProductAttention>(
+    device: &mut Device,
+    args: A,
+) -> A::Output {
+    args.execute(device)
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

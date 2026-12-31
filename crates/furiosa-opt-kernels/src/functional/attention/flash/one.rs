@@ -2,6 +2,8 @@ use super::super::single::{Channel, Head, Quad, Rows, Tokens, TokensView, Visibl
 use super::{
     Cluster, Duo, OnlineSoftmax, Seen, Span, SpanStep, clear, finish_trip, register, visible_values,
 };
+use crate::functional::attention::ScaledDotProductAttention;
+use crate::tensor::scalar::F32;
 
 use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
@@ -80,28 +82,37 @@ impl<Chips: M> Sweep<Chips> {
 
 /// softmax(scale * QKᵀ)V of every head over the visible keys, `SCALE` the bits of the FP32
 /// scale: each trip of eight heads is a unit of one span, whose last-span step is its sweep.
-pub(crate) fn scaled_dot_product_attention<Trips: AxisName, Chips: M, const SCALE: usize>(
-    device: &mut Device,
-    (query, key, value): (
-        TokensView<'_, Trips, Chips>,
-        TokensView<'_, Trips, Chips>,
-        TokensView<'_, Trips, Chips>,
-    ),
-    visible: &Visible<Chips>,
-) -> Tokens<Trips, Chips> {
-    let mut output = Tokens::<Trips, Chips>::new();
-    let seen = contramap::<
-        DmTensor<bf16, Chips, m![2], m![4, 2, Span / 64], m![Span % 64]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, visible);
-    let sweep = Sweep {
-        seen: seen.relabel(),
-        scale: const { f32::from_bits(SCALE as u32) },
-    };
-    let queries =
-        |device: &mut Device, tokens: &TokensView<'_, Trips, Chips>, trip: usize| -> Query<Chips> {
+impl<Trips: AxisName, Chips: M, const SCALE: usize> ScaledDotProductAttention
+    for (
+        (
+            TokensView<'_, Trips, Chips>,
+            TokensView<'_, Trips, Chips>,
+            TokensView<'_, Trips, Chips>,
+        ),
+        &Visible<Chips>,
+        F32<SCALE>,
+    )
+{
+    type Output = Tokens<Trips, Chips>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let ((query, key, value), visible, _) = self;
+        let mut output = Tokens::<Trips, Chips>::new();
+        let seen = contramap::<
+            DmTensor<bf16, Chips, m![2], m![4, 2, Span / 64], m![Span % 64]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, visible);
+        let sweep = Sweep {
+            seen: seen.relabel(),
+            scale: const { f32::from_bits(SCALE as u32) },
+        };
+        let queries = |device: &mut Device,
+                       tokens: &TokensView<'_, Trips, Chips>,
+                       trip: usize|
+         -> Query<Chips> {
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
                 tokens
@@ -109,68 +120,71 @@ pub(crate) fn scaled_dot_product_attention<Trips: AxisName, Chips: M, const SCAL
                     .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip),
             )
         };
-    let tokens =
-        |device: &mut Device, rows: &TokensView<'_, Trips, Chips>, trip: usize| -> Key<Chips> {
-            let in_dm = contramap::<
-                DmTensor<bf16, Chips, Cluster, Copies, m![Span % 64, Head]>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(
-                device,
-                rows.clone()
-                    .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip)
-                    .relabel::<Chips, m![Trips = 1 # Trips, Duo, Quad, Span, Head]>(),
-            );
-            in_dm.relabel()
+        let tokens =
+            |device: &mut Device, rows: &TokensView<'_, Trips, Chips>, trip: usize| -> Key<Chips> {
+                let in_dm = contramap::<
+                    DmTensor<bf16, Chips, Cluster, Copies, m![Span % 64, Head]>,
+                    { Transport::Tdma },
+                    (),
+                    _,
+                >(
+                    device,
+                    rows.clone()
+                        .tile::<m![Trips], 1, m![Trips = 1 # Trips, Duo, Quad, Rows, Head]>(trip)
+                        .relabel::<Chips, m![Trips = 1 # Trips, Duo, Quad, Span, Head]>(),
+                );
+                in_dm.relabel()
+            };
+        let to_dm = |device: &mut Device, trip: usize| -> InDm<Chips> {
+            super::InDm {
+                rows: queries(device, &query, trip),
+                keys: tokens(device, &key, trip),
+                first: tokens(device, &value, trip),
+                second: (),
+            }
         };
-    let to_dm = |device: &mut Device, trip: usize| -> InDm<Chips> {
-        super::InDm {
-            rows: queries(device, &query, trip),
-            keys: tokens(device, &key, trip),
-            first: tokens(device, &value, trip),
-            second: (),
+        let mut transposed = ChannelMajor::<Chips>::new();
+        let (mut ready, first) = to_dm(device, 0).score(device);
+        sweep.stage(device, &first, &mut transposed);
+        drop(first);
+        // Each trip scores the next one's span under its own; the last hands on nothing.
+        #[unroll]
+        for trip in 0..Trips::SIZE - 1 {
+            let following = to_dm(device, trip + 1);
+            ready = sweep.trip(
+                device,
+                (ready, &mut transposed),
+                (
+                    |device: &mut Device| following.score(device),
+                    |device: &mut Device,
+                     first: Key<Chips>,
+                     transposed: &mut ChannelMajor<Chips>| {
+                        sweep.stage(device, &first, transposed)
+                    },
+                ),
+                |device: &mut Device, attended: &Attended<Chips>| {
+                    let heads = output.view_mut().tile::<m![Trips], 1, m![
+                        Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
+                    ]>(trip);
+                    contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
+                },
+            );
         }
-    };
-    let mut transposed = ChannelMajor::<Chips>::new();
-    let (mut ready, first) = to_dm(device, 0).score(device);
-    sweep.stage(device, &first, &mut transposed);
-    drop(first);
-    // Each trip scores the next one's span under its own; the last hands on nothing.
-    #[unroll]
-    for trip in 0..Trips::SIZE - 1 {
-        let following = to_dm(device, trip + 1);
-        ready = sweep.trip(
+        let last = Trips::SIZE - 1;
+        sweep.trip(
             device,
             (ready, &mut transposed),
             (
-                |device: &mut Device| following.score(device),
-                |device: &mut Device, first: Key<Chips>, transposed: &mut ChannelMajor<Chips>| {
-                    sweep.stage(device, &first, transposed)
-                },
+                |_: &mut Device| ((), ()),
+                |_: &mut Device, (): (), _: &mut ChannelMajor<Chips>| {},
             ),
             |device: &mut Device, attended: &Attended<Chips>| {
                 let heads = output.view_mut().tile::<m![Trips], 1, m![
                     Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
-                ]>(trip);
+                ]>(last);
                 contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
             },
         );
+        output
     }
-    let last = Trips::SIZE - 1;
-    sweep.trip(
-        device,
-        (ready, &mut transposed),
-        (
-            |_: &mut Device| ((), ()),
-            |_: &mut Device, (): (), _: &mut ChannelMajor<Chips>| {},
-        ),
-        |device: &mut Device, attended: &Attended<Chips>| {
-            let heads = output.view_mut().tile::<m![Trips], 1, m![
-                Trips = 1 #{!} Trips, Duo, Quad, Rows, Head
-            ]>(last);
-            contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), heads));
-        },
-    );
-    output
 }

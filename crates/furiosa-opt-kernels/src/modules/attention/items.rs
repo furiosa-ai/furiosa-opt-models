@@ -3,12 +3,11 @@
 #![allow(private_bounds, private_interfaces)]
 
 use crate::Module;
-use crate::functional::attention::full::paged::gqa::items;
-use crate::functional::attention::full::paged::gqa::items::{
-    Items, Shape, scaled_dot_product_attention,
-};
+use crate::functional::attention::full::paged::gqa::items::{Items, Shape};
 use crate::functional::attention::full::paged::{LayerPool, Records};
+use crate::functional::attention::scaled_dot_product_attention;
 use crate::tensor::cache::{Block, Blocks, Layer};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -70,12 +69,15 @@ impl<
         ),
     ) -> Self::Output {
         let shape = items.shape();
-        scaled_dot_product_attention::<_, _, _, _, _, _, _, _, _, SCALE>(
+        scaled_dot_product_attention(
             device,
-            query,
-            Layer { blocks, entry: 0 },
-            items,
-            shape,
+            (
+                query,
+                Layer { blocks, entry: 0 },
+                items,
+                shape,
+                F32::<SCALE>,
+            ),
         )
     }
 }
@@ -111,12 +113,15 @@ impl<
             &Shape<Kv::Shape>,
         ),
     ) -> Self::Output {
-        scaled_dot_product_attention::<_, _, _, _, _, _, _, _, _, SCALE>(
+        scaled_dot_product_attention(
             device,
-            query,
-            Layer { blocks, entry: 0 },
-            items,
-            *shape,
+            (
+                query,
+                Layer { blocks, entry: 0 },
+                items,
+                *shape,
+                F32::<SCALE>,
+            ),
         )
     }
 }
@@ -161,15 +166,18 @@ impl<
         ),
     ) -> Self::Output {
         let entry = layer * pool.stride;
-        scaled_dot_product_attention::<_, _, _, _, _, _, _, _, _, SCALE>(
+        scaled_dot_product_attention(
             device,
-            query,
-            Layer {
-                blocks: &*pool.blocks,
-                entry,
-            },
-            items,
-            *shape,
+            (
+                query,
+                Layer {
+                    blocks: &*pool.blocks,
+                    entry,
+                },
+                items,
+                *shape,
+                F32::<SCALE>,
+            ),
         )
     }
 }
@@ -203,7 +211,7 @@ impl<
     fn forward(
         &self,
         device: &mut Device,
-        (query, pool, work, layer): (
+        (query, pool, (items, shape), layer): (
             &HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]>,
             &'a LayerPool<'b, KvHeads, Head, Kv, Chips>,
             (
@@ -213,17 +221,18 @@ impl<
             usize,
         ),
     ) -> Self::Output {
-        items::scaled_dot_product_attention_heads::<
-            KvHeads,
-            Groups,
-            Head,
-            Waves,
-            Rows,
-            LocalQ,
-            Chips,
-            Kv,
-            Time,
-            SCALE,
-        >(device, query, pool, work, layer)
+        scaled_dot_product_attention(
+            device,
+            (
+                query,
+                Layer {
+                    blocks: &*pool.blocks,
+                    entry: layer * pool.stride,
+                },
+                items,
+                *shape,
+                F32::<SCALE>,
+            ),
+        )
     }
 }

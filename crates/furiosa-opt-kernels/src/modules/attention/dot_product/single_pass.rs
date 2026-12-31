@@ -2,7 +2,8 @@
 
 use crate::Module;
 use crate::functional::attention::flash::single_pass::Visibility;
-use crate::functional::attention::flash::{KeyCount, Queries, Tokens, single_pass};
+use crate::functional::attention::flash::{KeyCount, Queries, Tokens};
+use crate::functional::attention::scaled_dot_product_attention;
 use crate::functional::attention::{Flash, Strategy};
 use crate::modules::attention::dot_product::Attention;
 use crate::tensor::live::Live;
@@ -85,8 +86,12 @@ impl<
             (&V, &KeyCount<Spans, Chips>),
         ),
     ) -> Self::Output {
-        single_pass::scaled_dot_product_attention::<R, Spans, Pairs, Heads, Chips, V, BITS>(
-            device, query, key, value, visibility,
-        )
+        const {
+            assert!(
+                Heads::SIZE == 2 * Pairs::SIZE,
+                "a chip attends its heads in pairs"
+            )
+        };
+        scaled_dot_product_attention(device, (query, key, value, visibility, self.scale))
     }
 }

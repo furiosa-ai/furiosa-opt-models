@@ -7,12 +7,14 @@
 //!   gathers nothing in the later ones, and its mask leaves them no share.
 
 use super::{Cache, shard};
+use crate::functional::attention::ScaledDotProductAttention;
 use crate::functional::attention::table::BlockIndex;
 use crate::primitives::hardware::engine::SLICES;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 use crate::tensor::live::Live;
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -142,6 +144,139 @@ type Part<R, P, KvHeads, Groups, Head, const SCALE: usize> = (
     shard::Local<Shard<R, P, KvHeads, Groups, Head, SCALE>>,
 );
 
+impl<R: AxisName, P: AxisName, Windows: AxisName> History<'_, R, P, Windows> {
+    /// Issues the queries and the first window of pass `pass`.
+    #[inline(always)]
+    pub(crate) fn land<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
+        &self,
+        device: &mut Device,
+        pass: usize,
+        queries: &HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]>,
+        cache: &Blocks<KvHeads, Head>,
+    ) -> Landed<R, P, KvHeads, Groups, Head> {
+        let query = ask::<R, P, KvHeads, Groups, Head>(device, pass, queries);
+        let rest = rest(device, pass, self);
+        let first = window(&mut *device, (pass, 0), cache, self);
+        Landed { query, rest, first }
+    }
+}
+
+/// The rows of pass `pass` attended over their histories, scores multiplied by the FP32 of bits
+/// `SCALE`.
+impl<
+    R: AxisName,
+    P: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    const SCALE: usize,
+> ScaledDotProductAttention
+    for (
+        usize,
+        Landed<R, P, KvHeads, Groups, Head>,
+        &Blocks<KvHeads, Head>,
+        &History<'_, R, P, Windows>,
+        F32<SCALE>,
+    )
+{
+    type Output = Heads<R, P, KvHeads, Groups, Head>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (pass, Landed { query, rest, first }, cache, history, _) = self;
+        let first = weigh::<R, P, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &first);
+        <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::folded(
+            device,
+            first,
+            rest,
+            |device, at| {
+                let window = window(&mut *device, (pass, at), cache, history);
+                weigh::<R, P, KvHeads, Groups, Head, SCALE>(device, &query, &window)
+            },
+        )
+    }
+}
+
+/// The live rows attended over their histories, a pass after another, scores multiplied by the FP32
+/// of bits `SCALE`: each window issues before the one before it is weighed, a pass's first under the
+/// last of the pass before.
+impl<
+    R: AxisName,
+    P: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    const SCALE: usize,
+> ScaledDotProductAttention
+    for (
+        Live<(), R>,
+        &HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]>,
+        &Blocks<KvHeads, Head>,
+        &History<'_, R, P, Windows>,
+        F32<SCALE>,
+    )
+{
+    type Output = HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (live, queries, cache, history, _) = self;
+        let mut attended = HbmTensor::new();
+        let passes = live.count::<P>();
+        let mut query = ask::<R, P, KvHeads, Groups, Head>(device, 0, queries);
+        let mut first =
+            window::<R, P, KvHeads, Groups, Head, Windows>(device, (0, 0), cache, history);
+        for pass in 0..passes {
+            let rest = self::rest(&mut *device, pass, history);
+            // After the last pass comes its own last window, which holds blocks only where the table is
+            // full: a row of a later pass may name no block.
+            let after = (pass + 1).min(passes - 1);
+            let empty = (1 + pass - after) * const { Windows::SIZE - 1 };
+            let following = |device: &mut Device, at: usize| {
+                let beyond = at + 1 - (at + 1).min(rest);
+                let (pass, at) = (
+                    pass + beyond * (after - pass),
+                    (1 - beyond) * (at + 1) + beyond * empty,
+                );
+                window::<R, P, KvHeads, Groups, Head, Windows>(device, (pass, at), cache, history)
+            };
+            let mut next = following(device, 0);
+            let (mut carry, mut running) =
+                weigh::<R, P, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &first);
+            for at in 0..rest {
+                let held = next;
+                next = following(device, at + 1);
+                let (partial, lse) =
+                    weigh::<R, P, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &held);
+                (carry, running) =
+                    <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::fold(
+                        device, &carry, &running, &partial, &lse,
+                    );
+            }
+            let heads = <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::joined(
+                &mut *device,
+                (carry, running),
+            );
+            contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                heads.view(),
+                attended
+                    .view_mut()
+                    .tile::<m![R / P], 1, m![R / P = 1 #{!} (R / P), R % P, KvHeads, Groups, Head]>(
+                        pass,
+                    ),
+            ),
+        );
+            query = ask(&mut *device, after, queries);
+            first = next;
+        }
+        attended
+    }
+}
+
 #[inline]
 fn window<
     R: AxisName,
@@ -268,129 +403,6 @@ fn ask<R: AxisName, P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: Axis
             .tile::<m![R / P], 1, m![{ At<R, P> }, R % P, KvHeads, Groups, Head]>(pass),
     );
     query.relabel()
-}
-
-/// Issues the queries and the first window of pass `pass`.
-#[inline]
-pub(crate) fn land<
-    R: AxisName,
-    P: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Windows: AxisName,
->(
-    device: &mut Device,
-    pass: usize,
-    queries: &HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]>,
-    cache: &Blocks<KvHeads, Head>,
-    history: &History<'_, R, P, Windows>,
-) -> Landed<R, P, KvHeads, Groups, Head> {
-    let query = ask::<R, P, KvHeads, Groups, Head>(device, pass, queries);
-    let rest = rest(device, pass, history);
-    let first = window(&mut *device, (pass, 0), cache, history);
-    Landed { query, rest, first }
-}
-
-/// The rows of pass `pass` attended over their histories, scores multiplied by the FP32 of bits
-/// `SCALE`.
-#[inline]
-pub(crate) fn attend<
-    R: AxisName,
-    P: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Windows: AxisName,
-    const SCALE: usize,
->(
-    device: &mut Device,
-    pass: usize,
-    Landed { query, rest, first }: Landed<R, P, KvHeads, Groups, Head>,
-    cache: &Blocks<KvHeads, Head>,
-    history: &History<'_, R, P, Windows>,
-) -> Heads<R, P, KvHeads, Groups, Head> {
-    let first = weigh::<R, P, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &first);
-    <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::folded(
-        device,
-        first,
-        rest,
-        |device, at| {
-            let window = window(&mut *device, (pass, at), cache, history);
-            weigh::<R, P, KvHeads, Groups, Head, SCALE>(device, &query, &window)
-        },
-    )
-}
-
-/// The live rows attended over their histories, a pass after another, scores multiplied by the FP32
-/// of bits `SCALE`: each window issues before the one before it is weighed, a pass's first under the
-/// last of the pass before.
-#[inline]
-pub(crate) fn attend_rows<
-    R: AxisName,
-    P: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Windows: AxisName,
-    const SCALE: usize,
->(
-    device: &mut Device,
-    live: Live<(), R>,
-    queries: &HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]>,
-    cache: &Blocks<KvHeads, Head>,
-    history: &History<'_, R, P, Windows>,
-) -> HbmTensor<bf16, Chip, m![R, KvHeads, Groups, Head]> {
-    let mut attended = HbmTensor::new();
-    let passes = live.count::<P>();
-    let mut query = ask::<R, P, KvHeads, Groups, Head>(device, 0, queries);
-    let mut first = window::<R, P, KvHeads, Groups, Head, Windows>(device, (0, 0), cache, history);
-    for pass in 0..passes {
-        let rest = self::rest(&mut *device, pass, history);
-        // After the last pass comes its own last window, which holds blocks only where the table is
-        // full: a row of a later pass may name no block.
-        let after = (pass + 1).min(passes - 1);
-        let empty = (1 + pass - after) * const { Windows::SIZE - 1 };
-        let following = |device: &mut Device, at: usize| {
-            let beyond = at + 1 - (at + 1).min(rest);
-            let (pass, at) = (
-                pass + beyond * (after - pass),
-                (1 - beyond) * (at + 1) + beyond * empty,
-            );
-            window::<R, P, KvHeads, Groups, Head, Windows>(device, (pass, at), cache, history)
-        };
-        let mut next = following(device, 0);
-        let (mut carry, mut running) =
-            weigh::<R, P, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &first);
-        for at in 0..rest {
-            let held = next;
-            next = following(device, at + 1);
-            let (partial, lse) =
-                weigh::<R, P, KvHeads, Groups, Head, SCALE>(&mut *device, &query, &held);
-            (carry, running) =
-                <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::fold(
-                    device, &carry, &running, &partial, &lse,
-                );
-        }
-        let heads = <Shard<R, P, KvHeads, Groups, Head, SCALE> as shard::Partition>::joined(
-            &mut *device,
-            (carry, running),
-        );
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                heads.view(),
-                attended
-                    .view_mut()
-                    .tile::<m![R / P], 1, m![R / P = 1 #{!} (R / P), R % P, KvHeads, Groups, Head]>(
-                        pass,
-                    ),
-            ),
-        );
-        query = ask(&mut *device, after, queries);
-        first = next;
-    }
-    attended
 }
 
 #[inline]

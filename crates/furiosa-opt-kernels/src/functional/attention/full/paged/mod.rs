@@ -11,6 +11,7 @@
 //!   values also attends prompt chunks.
 
 use crate::functional::attention;
+use crate::functional::attention::ScaledDotProductAttention;
 use crate::functional::attention::gqa::Attended;
 use crate::functional::attention::table::FIELDS;
 use crate::primitives::{Transport, contramap};
@@ -23,7 +24,7 @@ use furiosa_opt_std::runtime::HbmBuffer;
 pub(crate) use gqa::items::Records;
 use gqa::items::{GroupTile, SINKS, Shape, Tiled};
 pub use gqa::items::{
-    Items, ItemsShape, Packing, ReachRows, Tiling, Waves, WideTime64, WideTime128, read_items_shape,
+    Items, ItemsShape, Packing, ReachRows, Tiling, Waves, WideTime64, WideTime128,
 };
 use std::io;
 use std::marker::PhantomData;
@@ -213,7 +214,7 @@ pub struct Cache<'a, Heads: AxisName, Head: AxisName, Reach: AxisName, Cap: Axis
 
 /// Every live row attends its visible keys into `attended`, items over the pool, chunks also over
 /// their retained keys and values; `boundary` runs once the last history is in flight.
-pub(crate) fn scaled_dot_product_attention_retained<
+impl<
     Reach: AxisName,
     Sequences: AxisName,
     Heads: AxisName,
@@ -223,47 +224,54 @@ pub(crate) fn scaled_dot_product_attention_retained<
     W: AxisName,
     L: AxisName,
     H,
->(
-    context: &mut Device,
-    query: &Rows<Reach, Heads, Groups, Head>,
-    history: &Retained<'_, Reach, Heads, Head>,
-    work: &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-    boundary: &mut H,
-    attended: &mut Rows<Reach, Heads, Groups, Head>,
-    scale: f32,
-) where
+> ScaledDotProductAttention
+    for (
+        &Rows<Reach, Heads, Groups, Head>,
+        &Retained<'_, Reach, Heads, Head>,
+        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
+        &mut H,
+        &mut Rows<Reach, Heads, Groups, Head>,
+        f32,
+    )
+where
     H: FnMut(&mut Device),
 {
-    let attention = Scoring {
-        heads: PhantomData,
-        scale,
-    };
-    attention.items(
-        &mut *context,
-        (
-            query,
-            (&work.work.items, work.shape, history.pool),
-            &mut *attended,
-            &mut *boundary,
-        ),
-    );
-    // The chunks run `boundary` only when no item did.
-    let idle = (Reach::SIZE - work.items.rows()) / Reach::SIZE;
-    attention.chunks(
-        context,
-        (
-            (query, history.key, history.value),
-            (&work.work.chunks, work.chunks),
-            history.pool,
-            attended,
-            (boundary, idle),
-        ),
-    );
+    type Output = ();
+
+    #[inline(always)]
+    fn execute(self, context: &mut Device) {
+        let (query, history, work, boundary, attended, scale) = self;
+        let attention = Scoring {
+            heads: PhantomData,
+            scale,
+        };
+        attention.items(
+            &mut *context,
+            (
+                query,
+                (&work.work.items, work.shape, history.pool),
+                &mut *attended,
+                &mut *boundary,
+            ),
+        );
+        // The chunks run `boundary` only when no item did.
+        let idle = (Reach::SIZE - work.items.rows()) / Reach::SIZE;
+        attention.chunks(
+            context,
+            (
+                (query, history.key, history.value),
+                (&work.work.chunks, work.chunks),
+                history.pool,
+                attended,
+                (boundary, idle),
+            ),
+        );
+    }
 }
 
 /// The heads of each live row of `R`, as the catalog's projection leaves them, attend as items over
 /// the pool the layer's cache stage wrote them to.
-pub(crate) fn scaled_dot_product_attention<
+impl<
     R: AxisName,
     Sequences: AxisName,
     Heads: AxisName,
@@ -271,40 +279,50 @@ pub(crate) fn scaled_dot_product_attention<
     Head: AxisName,
     Waves: AxisName,
     W: AxisName,
->(
-    context: &mut Device,
-    query: &Live<attention::Heads<R, Heads, Groups, Head>, R>,
-    pool: Layer<&Blocks<Heads, Head>>,
-    work: &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
-    scale: f32,
-) -> Live<Attended<R, Heads, Groups, Head>, R> {
-    let attention = Scoring {
-        heads: PhantomData,
-        scale,
-    };
-    let mut rows = TileMajor::<R, Heads, Groups, Head>::new();
-    contramap::<_, { Transport::Tdma }, (), _>(context, (query.value().view(), rows.view_mut()));
-    // SAFETY: a row's group tiles are item rows in turn, and the rows past `R` are never read.
-    let rows: Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head> =
-        unsafe { rows.reshape() };
-    let mut attended = Rows::<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>::new();
-    attention.items(
-        &mut *context,
-        (
-            &rows,
-            (&work.work.items, work.shape, pool),
-            &mut attended,
-            &mut |_: &mut Device| {},
-        ),
-    );
-    // SAFETY: the same rows, the sinks after them as padding.
-    let attended: TileMajor<R, Heads, Groups, Head> = unsafe { attended.reshape() };
-    query.with(contramap::<
-        DmTensor<_, _, _, _, _>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(context, &attended))
+> ScaledDotProductAttention
+    for (
+        &Live<attention::Heads<R, Heads, Groups, Head>, R>,
+        Layer<&Blocks<Heads, Head>>,
+        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
+        f32,
+    )
+{
+    type Output = Live<Attended<R, Heads, Groups, Head>, R>;
+
+    #[inline(always)]
+    fn execute(self, context: &mut Device) -> Self::Output {
+        let (query, pool, work, scale) = self;
+        let attention = Scoring {
+            heads: PhantomData,
+            scale,
+        };
+        let mut rows = TileMajor::<R, Heads, Groups, Head>::new();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            context,
+            (query.value().view(), rows.view_mut()),
+        );
+        // SAFETY: a row's group tiles are item rows in turn, and the rows past `R` are never read.
+        let rows: Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head> =
+            unsafe { rows.reshape() };
+        let mut attended = Rows::<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>::new();
+        attention.items(
+            &mut *context,
+            (
+                &rows,
+                (&work.work.items, work.shape, pool),
+                &mut attended,
+                &mut |_: &mut Device| {},
+            ),
+        );
+        // SAFETY: the same rows, the sinks after them as padding.
+        let attended: TileMajor<R, Heads, Groups, Head> = unsafe { attended.reshape() };
+        query.with(contramap::<
+            DmTensor<_, _, _, _, _>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(context, &attended))
+    }
 }
 
 #[cfg(test)]

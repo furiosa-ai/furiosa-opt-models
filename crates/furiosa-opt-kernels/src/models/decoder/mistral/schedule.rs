@@ -13,7 +13,7 @@ use super::{Groups, Head, Hidden, Queries};
 use crate::functional::On;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::full::Pieces;
-use crate::functional::attention::full::paged::{causal, read_items_shape};
+use crate::functional::attention::full::paged::causal;
 use crate::functional::elementwise::add;
 use crate::functional::normalization::Spread;
 use crate::functional::rotary::{rotate, turn::Turns};
@@ -3343,7 +3343,7 @@ fn run<const L: usize>(
     items: &DecodeItems,
     pages: &AttnPages,
 ) -> HalfRows {
-    let shape = read_items_shape(device, items);
+    let shape = items.shape();
     let (out, _) = if rows <= Narrow16::SIZE {
         run_tile::<Narrow16, L>(
             device,

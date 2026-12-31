@@ -18,6 +18,7 @@ use super::{
 use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::functional::attention::gqa::tile::{self, History};
+use crate::functional::attention::scaled_dot_product_attention;
 use crate::functional::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
 use crate::functional::linear::linear;
 use crate::functional::normalization::{self, Centered, rms_norm};
@@ -35,6 +36,7 @@ use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, KeyValue};
 use crate::tensor::layout::{Eight, Sixteen as Pass};
 use crate::tensor::live::Live;
+use crate::tensor::scalar::F32;
 use crate::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
 
@@ -214,21 +216,28 @@ fn layer<Position, Windows: AxisName>(
 
     let mut gated: Rows<Width> = HbmTensor::new();
     let factors = (&layer.mlp.gate_proj.0, &layer.mlp.up_proj.0);
-    let first = tile::land(device, 0, &queries, cache, history);
+    let first = history.land(device, 0, &queries, cache);
     let slabs = (
         projection::land(device, factors.0),
         projection::land(device, factors.1),
     );
     let mut attend = |device: &mut Device, pass: usize, landed| {
-        let attended = tile::attend::<_, _, _, _, _, _, { geometry::scale(Head::SIZE) }>(
-            device, pass, landed, cache, history,
+        let attended = scaled_dot_product_attention(
+            device,
+            (
+                pass,
+                landed,
+                &*cache,
+                history,
+                F32::<{ geometry::scale(Head::SIZE) }>,
+            ),
         );
         gate_heads(device, pass, &attended, &gate, &mut gated);
     };
     attend(device, 0, first);
     // The passes after the first: a launch holds a live row.
     for rest in 0..(live.rows() + const { Batch::SIZE - 1 }) % Batch::SIZE / Pass::SIZE {
-        let landed = tile::land(device, rest + 1, &queries, cache, history);
+        let landed = history.land(device, rest + 1, &queries, cache);
         attend(device, rest + 1, landed);
     }
     let rows = Quantized::new(&mut *device, live, &gated);

@@ -19,7 +19,8 @@ use super::{
     Intermediate, Layer, Layers, Project, Queries, SLIDING, ScaledEmbedding, ScaledLayer,
     SlidingLayer, SlidingPass, Tokens, UNSCALED, full, sliding,
 };
-use crate::functional::attention::gqa::tile::{self, History};
+use crate::functional::attention::gqa::tile::History;
+use crate::functional::attention::scaled_dot_product_attention;
 use crate::functional::linear::kernel::{self as dense, Staged};
 use crate::functional::linear::linear;
 use crate::functional::linear::nvfp4::panels::{self as coded, Projected};
@@ -41,6 +42,7 @@ use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, KeyValue};
 use crate::tensor::layout::{Eight, Sixteen};
 use crate::tensor::live::{self, Live};
+use crate::tensor::scalar::F32;
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -359,12 +361,9 @@ where
     let landed = dense::land(device, &output.affine.weight);
     write(device, live, cache, context.slots, (&keys, &values));
     let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> = queries.relabel();
-    let attended = tile::attend_rows::<_, _, _, _, _, _, UNSCALED>(
+    let attended = scaled_dot_product_attention(
         device,
-        live,
-        &queries,
-        cache,
-        &context.history,
+        (live, &queries, &*cache, &context.history, F32::<UNSCALED>),
     );
     let attended: Rows<Width> = attended.relabel();
     let staged = stage(device, live, &attended);

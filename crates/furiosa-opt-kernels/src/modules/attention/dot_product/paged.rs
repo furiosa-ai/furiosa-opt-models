@@ -2,9 +2,9 @@
 
 use crate::Module;
 use crate::functional::attention;
-use crate::functional::attention::full::paged;
 use crate::functional::attention::full::paged::{Cache, Context, Retained, Rows};
 use crate::functional::attention::gqa::Attended;
+use crate::functional::attention::scaled_dot_product_attention;
 use crate::modules::attention::dot_product::Attention;
 use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, Layer};
@@ -47,14 +47,9 @@ where
             &mut Rows<Reach, Heads, Groups, Head>,
         ),
     ) {
-        paged::scaled_dot_product_attention_retained(
+        scaled_dot_product_attention(
             device,
-            query,
-            history,
-            work,
-            boundary,
-            attended,
-            self.scale.into(),
+            (query, history, work, boundary, attended, self.scale.into()),
         )
     }
 }
@@ -132,7 +127,7 @@ impl<
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
         ),
     ) -> Self::Output {
-        paged::scaled_dot_product_attention(device, query, pool, work, self.scale.into())
+        scaled_dot_product_attention(device, (query, pool, work, self.scale.into()))
     }
 }
 

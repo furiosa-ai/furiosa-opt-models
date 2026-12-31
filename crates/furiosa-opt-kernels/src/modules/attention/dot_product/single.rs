@@ -1,7 +1,8 @@
 //! Bidirectional attention of tiles whose keys fit one span.
 
 use crate::Module;
-use crate::functional::attention::flash::{Duo, one};
+use crate::functional::attention::flash::Duo;
+use crate::functional::attention::scaled_dot_product_attention;
 use crate::functional::attention::single::{
     Head, Major, Quad, Rotation, Rows, Tokens, TokensView, Trips, Visible,
 };
@@ -35,7 +36,7 @@ impl<Trips: AxisName, Heads: AxisName, Chips: M, const SCALE: usize>
             &Visible<Chips>,
         ),
     ) -> Self::Output {
-        one::scaled_dot_product_attention::<Trips, Chips, SCALE>(device, rows, visible)
+        scaled_dot_product_attention(device, (rows, visible, self.scale))
     }
 }
 

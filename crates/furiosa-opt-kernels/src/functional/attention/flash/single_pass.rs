@@ -20,6 +20,7 @@ use super::{
     Scattered, Score, Scores, Seen, Slices, Span, Tail, TailRows, Tokens, Top, Unit, Visible,
     Weights, Whole, absorb, accumulate, average, calculate, clear, decay, keep, maximum, transpose,
 };
+use crate::functional::attention::ScaledDotProductAttention;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::{Fill, direct};
 use crate::primitives::order::{Packets, Turned};
@@ -29,6 +30,7 @@ use crate::primitives::{
 };
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
 mod half;
@@ -569,59 +571,60 @@ fn load_score<const T: Tu, Chips: M>(device: &mut Device, key: Key<Chips>) -> Sc
 }
 
 /// Bidirectional attention of the live query rows in one pass over the keys `visible` admits.
-pub(crate) fn scaled_dot_product_attention<
+impl<
     R: AxisName,
     Spans: AxisName,
     Pairs: AxisName,
-    Heads: AxisName,
     Chips: M,
     V: Visibility<Spans, Chips>,
     const BITS: usize,
->(
-    device: &mut Device,
-    query: Live<&Queries<R, Pairs, Chips>, R>,
-    key: &Tokens<Spans, Pairs, Chips>,
-    value: &Tokens<Spans, Pairs, Chips>,
-    (visible, spans): (&V, &KeyCount<Spans, Chips>),
-) -> Live<Queries<R, Pairs, Chips>, R> {
-    const {
-        assert!(
-            Heads::SIZE == 2 * Pairs::SIZE,
-            "a chip attends its heads in pairs"
-        )
-    };
-    let interval = query.with(());
-    let query = *query.value();
-    let mut output = HbmTensor::new();
-    if interval.rows() == 0 {
-        return interval.with(output);
-    }
-    let keys = spans.extent();
-    #[expect(
-        clippy::manual_div_ceil,
-        reason = "a loop over a sum is allocated for exactly the envelope's trips"
-    )]
-    let live = (keys + Span::SIZE - 1) / Span::SIZE;
-    // The last span's live keys within its first half take the half span's geometry.
-    let short = V::PREFIX && keys - (live - 1) * Span::SIZE <= half::HalfSpan::SIZE;
-    if short {
-        Sweep::<_, _, _, _, BITS, true> {
-            key,
-            value,
-            visible,
-            live,
+> ScaledDotProductAttention
+    for (
+        Live<&Queries<R, Pairs, Chips>, R>,
+        &Tokens<Spans, Pairs, Chips>,
+        &Tokens<Spans, Pairs, Chips>,
+        (&V, &KeyCount<Spans, Chips>),
+        F32<BITS>,
+    )
+{
+    type Output = Live<Queries<R, Pairs, Chips>, R>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (query, key, value, (visible, spans), _) = self;
+        let interval = query.with(());
+        let query = *query.value();
+        let mut output = HbmTensor::new();
+        if interval.rows() == 0 {
+            return interval.with(output);
         }
-        .run(device, query, &mut output, interval);
-    } else {
-        Sweep::<_, _, _, _, BITS, false> {
-            key,
-            value,
-            visible,
-            live,
+        let keys = spans.extent();
+        #[expect(
+            clippy::manual_div_ceil,
+            reason = "a loop over a sum is allocated for exactly the envelope's trips"
+        )]
+        let live = (keys + Span::SIZE - 1) / Span::SIZE;
+        // The last span's live keys within its first half take the half span's geometry.
+        let short = V::PREFIX && keys - (live - 1) * Span::SIZE <= half::HalfSpan::SIZE;
+        if short {
+            Sweep::<_, _, _, _, BITS, true> {
+                key,
+                value,
+                visible,
+                live,
+            }
+            .run(device, query, &mut output, interval);
+        } else {
+            Sweep::<_, _, _, _, BITS, false> {
+                key,
+                value,
+                visible,
+                live,
+            }
+            .run(device, query, &mut output, interval);
         }
-        .run(device, query, &mut output, interval);
+        interval.with(output)
     }
-    interval.with(output)
 }
 
 /// `held` raised to each row's scaled scores over its group's key slices in one pass; rounding

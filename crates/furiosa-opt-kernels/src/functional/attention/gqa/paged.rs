@@ -1,4 +1,5 @@
 use super::{Cache, partition, shard};
+use crate::functional::attention::ScaledDotProductAttention;
 use crate::functional::attention::table::{BlockCounts, BlockIndex};
 use crate::functional::elementwise::cast;
 use crate::functional::elementwise::cast::CastTo;
@@ -6,7 +7,9 @@ use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 use crate::tensor::layout::BroadcastClusters as Cluster;
+use crate::tensor::scalar::F32;
 use crate::tensor::scalar::Index;
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 type Slices<Heads> = m![Heads, 1 # (16 / Heads), Cache / 32];
@@ -65,7 +68,7 @@ type Partition<Heads, Groups, Head, const SCALE: usize, Chips> = partition::Shar
 >;
 
 /// The queries of one row attended over the cache blocks `read` names, a window at a time.
-pub(crate) fn scaled_dot_product_attention<
+impl<
     Heads: AxisName,
     Groups: AxisName,
     Head: AxisName,
@@ -74,110 +77,128 @@ pub(crate) fn scaled_dot_product_attention<
     const SCALE: usize,
     D: MaterializableScalar + FetchCast<f32> + CastTo<bf16>,
     Chip: M,
->(
-    device: &mut Device,
-    query: &Query<Queries, Head, Chip>,
-    cache: &Blocks<Heads, Head, Block, D, Chip>,
-    read: &Read<Windows, Chip>,
-) -> Query<Queries, Head, Chip> {
-    const {
-        assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE);
-        assert!(Heads::SIZE > 0 && 16 % Heads::SIZE == 0);
-        assert!(Windows::SIZE > 0);
-    }
-    let query = contramap::<
-        DmTensor<bf16, Chip, Cluster, m![Heads, 1 # (16 / Heads), 16], m![1, Groups, Head]>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(
-        device,
-        query.view().relabel::<Chip, m![Heads, Groups, Head]>(),
-    );
-    // The broadcast copies become the shards that consume the same query.
-    let query: DmTensor<bf16, Chip, Cluster, Slices<Heads>, m![1, Groups, Head]> = query.relabel();
-    let attended = <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::windows(
-        device,
-        read.rest.extent::<m![Windows]>(),
-        |device, at| {
-            let mut blocks: HbmTensor<i32, Chip, m![BlockIndex]> = HbmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    read.blocks
-                        .view()
-                        .tile::<m![Windows], 1, m![Windows = 1 # Windows, BlockIndex]>(at),
-                    blocks.view_mut(),
-                ),
-            );
-            let mut lengths: HbmTensor<i32, Chip, m![1]> = HbmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    read.lengths
-                        .view()
-                        .tile::<m![Windows], 1, m![Windows = 1 # Windows, 1]>(at),
-                    lengths.view_mut(),
-                ),
-            );
-            let in_dm = flat_map::<CacheTile<Heads, Head, D, Chip>, (), _>(
-                device,
-                (
-                    &cache.tokens,
-                    &blocks,
-                    Lengths::<m![BlockIndex], _>::new(&lengths, 0),
-                ),
-            );
-            let in_dm: CacheTile<Heads, Head, bf16, Chip> = cast(device, in_dm);
-            // Two consecutive blocks fill each shard's 32 token slots.
-            let in_dm: DmTensor<
-                bf16,
-                Chip,
-                Cluster,
-                Slices<Heads>,
-                m![1, KeyValue, Cache % 32, Head],
-            > = in_dm.relabel();
-            let mut bias: DmTensor<f32, Chip, Cluster, Slices<Heads>, m![1, Groups, Cache % 32]> =
-                DmTensor::new();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    read.bias
-                        .view()
-                        .tile::<m![Windows], 1, m![Windows = 1 # Windows, Cache]>(at),
-                    bias.view_mut(),
-                ),
-            );
-            let mut partial = shard::Partial::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
-            let mut lse = shard::Local::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
-            <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::attend_precise::<
-                m![1],
-                _,
-                _,
-                _,
-                _,
-                _,
-            >(
-                device,
-                query.view(),
-                in_dm
-                    .view()
-                    .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(0),
-                in_dm
-                    .view()
-                    .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(1),
-                bias.view(),
-                partial.view_mut(),
-                lse.view_mut(),
-            );
-            (partial, lse)
-        },
-    );
-    let output =
-        contramap::<HbmTensor<bf16, Chip, m![Heads, Groups, Head]>, { Transport::Tdma }, (), _>(
-            device, &attended,
+> ScaledDotProductAttention
+    for (
+        &Query<Queries, Head, Chip>,
+        &Blocks<Heads, Head, Block, D, Chip>,
+        &Read<Windows, Chip>,
+        PhantomData<Groups>,
+        F32<SCALE>,
+    )
+{
+    type Output = Query<Queries, Head, Chip>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (query, cache, read, _, _) = self;
+        const {
+            assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE);
+            assert!(Heads::SIZE > 0 && 16 % Heads::SIZE == 0);
+            assert!(Windows::SIZE > 0);
+        }
+        let query = contramap::<
+            DmTensor<bf16, Chip, Cluster, m![Heads, 1 # (16 / Heads), 16], m![1, Groups, Head]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(
+            device,
+            query.view().relabel::<Chip, m![Heads, Groups, Head]>(),
         );
-    output.relabel()
+        // The broadcast copies become the shards that consume the same query.
+        let query: DmTensor<bf16, Chip, Cluster, Slices<Heads>, m![1, Groups, Head]> =
+            query.relabel();
+        let attended = <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::windows(
+            device,
+            read.rest.extent::<m![Windows]>(),
+            |device, at| {
+                let mut blocks: HbmTensor<i32, Chip, m![BlockIndex]> = HbmTensor::new();
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        read.blocks
+                            .view()
+                            .tile::<m![Windows], 1, m![Windows = 1 # Windows, BlockIndex]>(at),
+                        blocks.view_mut(),
+                    ),
+                );
+                let mut lengths: HbmTensor<i32, Chip, m![1]> = HbmTensor::new();
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        read.lengths
+                            .view()
+                            .tile::<m![Windows], 1, m![Windows = 1 # Windows, 1]>(at),
+                        lengths.view_mut(),
+                    ),
+                );
+                let in_dm = flat_map::<CacheTile<Heads, Head, D, Chip>, (), _>(
+                    device,
+                    (
+                        &cache.tokens,
+                        &blocks,
+                        Lengths::<m![BlockIndex], _>::new(&lengths, 0),
+                    ),
+                );
+                let in_dm: CacheTile<Heads, Head, bf16, Chip> = cast(device, in_dm);
+                // Two consecutive blocks fill each shard's 32 token slots.
+                let in_dm: DmTensor<
+                    bf16,
+                    Chip,
+                    Cluster,
+                    Slices<Heads>,
+                    m![1, KeyValue, Cache % 32, Head],
+                > = in_dm.relabel();
+                let mut bias: DmTensor<
+                    f32,
+                    Chip,
+                    Cluster,
+                    Slices<Heads>,
+                    m![1, Groups, Cache % 32],
+                > = DmTensor::new();
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        read.bias
+                            .view()
+                            .tile::<m![Windows], 1, m![Windows = 1 # Windows, Cache]>(at),
+                        bias.view_mut(),
+                    ),
+                );
+                let mut partial =
+                    shard::Partial::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
+                let mut lse = shard::Local::<Partition<Heads, Groups, Head, SCALE, Chip>>::new();
+                <Partition<Heads, Groups, Head, SCALE, Chip> as shard::Partition>::attend_precise::<
+                    m![1],
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                >(
+                    device,
+                    query.view(),
+                    in_dm
+                        .view()
+                        .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(0),
+                    in_dm
+                        .view()
+                        .tile::<m![KeyValue], 1, m![1, KeyValue = 1 # 2, Cache % 32, Head]>(1),
+                    bias.view(),
+                    partial.view_mut(),
+                    lse.view_mut(),
+                );
+                (partial, lse)
+            },
+        );
+        let output = contramap::<
+            HbmTensor<bf16, Chip, m![Heads, Groups, Head]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, &attended);
+        output.relabel()
+    }
 }
 
 #[cfg(test)]

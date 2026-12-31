@@ -14,9 +14,11 @@
 #![allow(private_bounds, private_interfaces)]
 
 use super::*;
-use crate::functional::attention::full::paged::LayerPool;
+use crate::functional::attention::ScaledDotProductAttention;
+use crate::tensor::scalar::F32;
 use crate::tensor::scalar::Index;
 pub(crate) use attend::ItemKvScalar;
+use core::marker::PhantomData;
 use furiosa_opt_std::runtime::HbmBuffer;
 pub use packing::{Packing, Tiling};
 pub(crate) use slots::Records;
@@ -254,7 +256,7 @@ impl<Rows: AxisName> AxisName for ReachRows<Rows> {
 }
 
 /// The live rows of `query` attended over their items, at the score multiplier of bits `SCALE`.
-pub(crate) fn scaled_dot_product_attention<
+impl<
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
@@ -265,95 +267,54 @@ pub(crate) fn scaled_dot_product_attention<
     Kv: Records,
     Time: AxisName,
     const SCALE: usize,
->(
-    device: &mut Device,
-    query: &HbmTensor<bf16, Chips, m![Rows, { Queries }]>,
-    pool: Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
-    items: &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-    shape: Shape<Kv::Shape>,
-) -> HbmTensor<bf16, Chips, m![Rows, { Queries }]> {
-    const {
-        assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE * Head::SIZE);
-        assert!(Groups::SIZE <= 4);
-    }
-    // SAFETY: nothing writes the query.
-    let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
-        query
-            .view()
-            .relabel::<Chips, m![Rows, KvHeads, Groups, Head]>()
-            .alias()
-    };
-    let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> = HbmTensor::new();
-    let att: Scoring<KvHeads, Groups, Head> = Scoring {
-        heads: PhantomData,
-        scale: f32::from_bits(SCALE as u32),
-    };
-    att.items(
-        device,
-        (
-            &q_heads,
-            (items, shape, pool),
-            &mut out_reach,
-            &mut |_: &mut Device| {},
-        ),
-    );
-    // SAFETY: nothing writes the attended rows, of which those past `Rows` are the sinks.
-    unsafe {
-        out_reach
-            .view()
-            .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), { Queries }]>()
-            .alias()
-    }
-}
-
-/// As [`run_items`], the query's heads an axis of their own and the history a layer's of the pool.
-pub(crate) fn scaled_dot_product_attention_heads<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    Rows: AxisName,
-    LocalQ: M + 'static,
-    Chips: M + 'static,
-    Kv: Records,
-    Time: AxisName,
-    const SCALE: usize,
->(
-    device: &mut Device,
-    query: &HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]>,
-    pool: &LayerPool<'_, KvHeads, Head, Kv, Chips>,
-    (items, shape): (
+> ScaledDotProductAttention
+    for (
+        &HbmTensor<bf16, Chips, m![Rows, { Queries }]>,
+        Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
         &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
-        &Shape<Kv::Shape>,
-    ),
-    layer: usize,
-) -> HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]> {
-    scaled_dot_product_attention::<_, _, _, _, _, m![{ LocalQ }, Head], _, _, _, SCALE>(
-        device,
-        query,
-        Layer {
-            blocks: &*pool.blocks,
-            entry: layer * pool.stride,
-        },
-        items,
-        *shape,
+        Shape<Kv::Shape>,
+        F32<SCALE>,
     )
-}
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, { Queries }]>;
 
-/// Reads launch-constant item loop counts once outside a multi-layer loop.
-pub fn read_items_shape<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    Chips: M + 'static,
-    Time: AxisName,
-    D: Records,
->(
-    _device: &mut Device,
-    items: &Items<KvHeads, Groups, Head, Waves, Chips, Time, D>,
-) -> Shape<D::Shape> {
-    items.shape()
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (query, pool, items, shape, _) = self;
+        const {
+            assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE * Head::SIZE);
+            assert!(Groups::SIZE <= 4);
+        }
+        // SAFETY: nothing writes the query.
+        let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
+            query
+                .view()
+                .relabel::<Chips, m![Rows, KvHeads, Groups, Head]>()
+                .alias()
+        };
+        let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> =
+            HbmTensor::new();
+        let att: Scoring<KvHeads, Groups, Head> = Scoring {
+            heads: PhantomData,
+            scale: f32::from_bits(SCALE as u32),
+        };
+        att.items(
+            device,
+            (
+                &q_heads,
+                (items, shape, pool),
+                &mut out_reach,
+                &mut |_: &mut Device| {},
+            ),
+        );
+        // SAFETY: nothing writes the attended rows, of which those past `Rows` are the sinks.
+        unsafe {
+            out_reach
+                .view()
+                .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), { Queries }]>()
+                .alias()
+        }
+    }
 }
 
 /// Row `at` of a table nothing writes once derived.

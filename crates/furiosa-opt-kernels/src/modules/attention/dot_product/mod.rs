@@ -1,7 +1,7 @@
 //! Scaled dot-product attention as one layer; a submodule for each kind of history it attends.
 
 use crate::Module;
-use crate::functional::attention::full::{Text, copy_tokens};
+use crate::functional::attention::full::Text;
 use crate::functional::attention::table::{KeyValue, Read};
 use crate::functional::attention::{Flash, Rows, Scale, Strategy, flash};
 use crate::functional::embedding::gather::RowStorage;
@@ -173,7 +173,7 @@ where
         let tokens = |device: &mut Device, rows: &Rows<bf16, Text<LIVE, ROWS>, W, Chips>| {
             let mut tokens = HbmTensor::new();
             for copy in 0..K::SIZE * flash::Span::SIZE / ROWS {
-                copy_tokens::<K, ROWS, _, _, _>(device, (rows, 0), (&mut tokens, copy * ROWS));
+                Text::<LIVE, ROWS>::spread::<K, _, _>(device, rows, &mut tokens, copy * ROWS);
             }
             tokens
         };

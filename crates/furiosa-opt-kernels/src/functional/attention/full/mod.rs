@@ -51,36 +51,42 @@ pub(crate) type Text<const LIVE: usize, const ROWS: usize> = packed::Span<LIVE, 
 
 pub(crate) mod heads;
 
-/// Copies the `N` rows of `rows` from row `from` into `tokens` as its keys from key `to`.
-pub(crate) fn copy_tokens<Spans: AxisName, const N: usize, R: AxisName, W: AxisName, Chips: M>(
-    device: &mut Device,
-    (rows, from): (&HbmTensor<bf16, Chips, m![R, W]>, usize),
-    (tokens, to): (&mut flash::Tokens<Spans, flash::HeadPairs<W>, Chips>, usize),
-) {
-    use super::flash::{Duo, Head, HeadPairs};
-    type P<W> = Symbol<HeadPairs<W>>;
-    type K<Spans> = Symbol<KeyRows<Spans>>;
-    type L<const N: usize> = Symbol<Run<N>>;
-    // A row is its heads in order, two a pair.
-    let source = rows
+impl<const LIVE: usize, const ROWS: usize> Text<LIVE, ROWS> {
+    /// Copies the span's rows into `tokens` as its keys from key `to`.
+    pub(crate) fn spread<Spans: AxisName, W: AxisName, Chips: M>(
+        device: &mut Device,
+        rows: &HbmTensor<bf16, Chips, m![{ Symbol<Self> }, W]>,
+        tokens: &mut flash::Tokens<Spans, flash::HeadPairs<W>, Chips>,
+        to: usize,
+    ) {
+        type R<const LIVE: usize, const ROWS: usize> = Symbol<Text<LIVE, ROWS>>;
+        use super::flash::{Duo, Head, HeadPairs};
+        type P<W> = Symbol<HeadPairs<W>>;
+        type K<Spans> = Symbol<KeyRows<Spans>>;
+        type L<const N: usize> = Symbol<Run<N>>;
+        // A row is its heads in order, two a pair.
+        let source = rows
         .view()
-        .relabel::<Chips, m![R, { P<W> }, Duo, Head]>()
-        .tile::<m![R], N, m![R = ({ L<N> }) # R, { P<W> }, Duo, Head]>(from);
-    // The tile's rows are the run's in order; only the row axis is renamed.
-    let source = source.relabel::<Chips, m![{ L<N> } # R, { P<W> }, Duo, Head]>();
-    // A head's keys of every span are its keys in order.
-    let target = tokens
-        .view_mut()
-        .relabel::<Chips, m![{ P<W> }, Duo, { K<Spans> }, Head]>()
-        .tile::<m![{ K<Spans> }], N, m![
-            { P<W> },
-            Duo,
-            { K<Spans> } = ({ L<N> }) #{!} ({ K<Spans> }),
-            Head
-        ]>(to);
-    // The tile's keys are the run's in order; only the key axis is renamed.
-    let target = target.relabel::<Chips, m![{ P<W> }, Duo, { L<N> } #{!} ({ K<Spans> }), Head]>();
-    contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
+        .relabel::<Chips, m![{ R<LIVE, ROWS> }, { P<W> }, Duo, Head]>()
+        .tile::<m![{ R<LIVE, ROWS> }], ROWS, m![{ R<LIVE, ROWS> } = ({ L<ROWS> }) # ({ R<LIVE, ROWS> }), { P<W> }, Duo, Head]>(0);
+        // The tile's rows are the run's in order; only the row axis is renamed.
+        let source =
+            source.relabel::<Chips, m![{ L<ROWS> } # ({ R<LIVE, ROWS> }), { P<W> }, Duo, Head]>();
+        // A head's keys of every span are its keys in order.
+        let target = tokens
+            .view_mut()
+            .relabel::<Chips, m![{ P<W> }, Duo, { K<Spans> }, Head]>()
+            .tile::<m![{ K<Spans> }], ROWS, m![
+                { P<W> },
+                Duo,
+                { K<Spans> } = ({ L<ROWS> }) #{!} ({ K<Spans> }),
+                Head
+            ]>(to);
+        // The tile's keys are the run's in order; only the key axis is renamed.
+        let target =
+            target.relabel::<Chips, m![{ P<W> }, Duo, { L<ROWS> } #{!} ({ K<Spans> }), Head]>();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
+    }
 }
 
 #[cfg(test)]
