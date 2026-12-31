@@ -121,7 +121,7 @@ impl Backing for host::Storage {
     }
 }
 
-/// Page-locked where the system provides it.
+/// Host memory for transfers: page-locked by default, or pageable when requested explicitly.
 impl Backing for host::Dram {
     type Buffer = Arc<HostBuffer>;
 
@@ -307,15 +307,22 @@ impl Tensor<host::Storage> {
 }
 
 impl Tensor<host::Dram> {
-    /// A zeroed tensor of `shape`, page-locked where the system provides it.
+    /// A zeroed tensor of `shape` in page-locked host memory.
     pub fn empty(shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
         let size = byte_size(dtype, &shape)?;
-        Self::new(HostBuffer::zero(size), shape, dtype)
+        Self::new(HostBuffer::zero(size)?, shape, dtype)
     }
 
-    /// A copy of little-endian `bytes`, refused unless they are exactly `shape` of `dtype`.
+    /// A zeroed tensor of `shape` in ordinary (pageable) host memory.
+    pub fn pageable(shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
+        let size = byte_size(dtype, &shape)?;
+        Self::new(HostBuffer::from_vec(vec![0; size]), shape, dtype)
+    }
+
+    /// A copy of little-endian `bytes` in page-locked host memory, refused unless they are exactly
+    /// `shape` of `dtype`.
     pub fn from_bytes(bytes: &[u8], shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        Self::new(HostBuffer::from(bytes), shape, dtype)
+        Self::new(HostBuffer::copy(bytes)?, shape, dtype)
     }
 
     /// The tensor `buffer` holds, refused unless its bytes are exactly `shape` of `dtype`.
@@ -619,7 +626,7 @@ mod tests {
             let element = axis("d0", 2).pair(axis("d1", 2));
             assert_eq!(tensor.slice(1..3)?.mapping(), (&chips, &element));
         }
-        let mut held = prelude::HostBuffer::zero(4 * stored.bytes().len());
+        let mut held = prelude::HostBuffer::zero(4 * stored.bytes().len())?;
         to_host(&mut device, [(&placed, held.slice_mut(..)?)])?.await?;
         assert_eq!(*held, stored.bytes().repeat(4));
         assert_eq!(placed.to_host(&mut device).await?.bytes()?, stored.bytes());

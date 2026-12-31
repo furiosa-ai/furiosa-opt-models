@@ -67,7 +67,7 @@ impl Decoder {
         ];
         let mut stitch = Stitch::new()?;
         // Reuse one host pixel-group target for the complete decode.
-        let mut host = HostBuffer::zero(video::Pixels::<Chips>::size());
+        let mut host = HostBuffer::zero(video::Pixels::<Chips>::size())?;
         let mut previous = None;
         for index in 0..tiling::GROUPS {
             let group = GroupIndex::try_from(index)?;

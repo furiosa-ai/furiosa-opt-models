@@ -20,7 +20,7 @@ pub(crate) type Running<T> = Pin<Box<dyn Future<Output = Result<T, prelude::Erro
 /// The host bytes a copy to a device reads: a caller's, or a stored tensor's own staged copy.
 enum Bytes<'a> {
     Slice(HostBufferSlice<'a>),
-    Staged(HostBuffer),
+    Staged(Result<HostBuffer, prelude::Error>),
 }
 
 /// A copy of host values to every chip of a device, as a [`Prepared`] holds it: into a new tensor,
@@ -42,7 +42,7 @@ impl<'a> ToDevice<'a> {
         device: &'a mut Device,
     ) -> Prepared<Self> {
         Prepared::new(Self {
-            source: Bytes::Staged(HostBuffer::from(bytes)),
+            source: Bytes::Staged(HostBuffer::copy(bytes)),
             shape,
             dtype,
             device,
@@ -146,7 +146,7 @@ impl Work for ToHost<'_> {
         } = self;
         let copy = (|| {
             let shards = chip_shards(source.mapping().0);
-            let mut host = HostBuffer::zero(source.buffer().size() * shards);
+            let mut host = HostBuffer::zero(source.buffer().size() * shards)?;
             let copy = download(device, source, host.slice_mut(..)?)?;
             Ok::<_, prelude::Error>((copy, host))
         })();
@@ -282,7 +282,7 @@ fn upload(
     let source = match source {
         Bytes::Slice(source) => source,
         Bytes::Staged(buffer) => {
-            staged = buffer;
+            staged = buffer?;
             HostBufferSlice::from(&staged)
         }
     };
@@ -303,7 +303,7 @@ fn upload(
     if chips == 1 || shards == chips {
         return Ok(Box::pin(device.pdma.to_hbm([(source, target)]).submit()));
     }
-    let copies = HostBuffer::from(source.bytes()?.repeat(chips).as_slice());
+    let copies = HostBuffer::copy(&source.bytes()?.repeat(chips))?;
     let pairs = [(HostBufferSlice::from(&copies), target)];
     Ok(Box::pin(device.pdma.to_hbm(pairs).submit()))
 }
@@ -478,7 +478,7 @@ mod tests {
             for (source, target) in &batch {
                 expected.copy_within(source.clone(), target.start);
             }
-            let mut copied = prelude::HostBuffer::zero(usize::from(chips) * bytes.len());
+            let mut copied = prelude::HostBuffer::zero(usize::from(chips) * bytes.len())?;
             to_host(&mut device, [(&values, copied.slice_mut(..)?)])?.await?;
             assert_eq!(*copied, expected.repeat(chips.into()), "{batch:?}");
         }
