@@ -4,7 +4,6 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::super::direct::check;
 use super::super::{Contramap, PktElem, PktTime};
 use super::PreTrans;
 use super::layout::Route;
@@ -26,10 +25,53 @@ impl<
 > AxisName for WidePkt<D, SS, SE, DS, L, DE>
 {
     const NAME: Ident = Ident::new("WidePkt");
-    const SIZE: usize = match wide_packet::<D, SS, SE, DS, L, DE>() {
+    const SIZE: usize = match Self::resolve() {
         Some((wide, _)) => wide,
         None => Packet::<D>::SIZE,
     };
+}
+
+impl<
+    D: MaterializableScalar,
+    SS: Switched,
+    SE: M + 'static,
+    DS: M + 'static,
+    L: M + 'static,
+    DE: M + 'static,
+> WidePkt<D, SS, SE, DS, L, DE>
+{
+    /// The widest packet, past one flit, that a broadcast moves whole, and its configuration.
+    const fn resolve() -> Option<(usize, SwitchConfig)> {
+        let pkt = Packet::<D>::SIZE;
+        let max_pkt = 128 / (D::BITS / 8);
+        if SS::SIZE != DS::SIZE {
+            return None;
+        }
+        let mut wide = pkt * 2;
+        while wide <= max_pkt {
+            if SE::SIZE.is_multiple_of(wide)
+                && DE::SIZE.is_multiple_of(wide)
+                && let Some((src_time, src_pkt)) = SE::CONST.try_split_tail(wide)
+                && let Some((dst_elem_time, dst_pkt)) = DE::CONST.try_split_tail(wide)
+                && src_pkt.eq(dst_pkt)
+            {
+                let out_time = L::CONST.concat(dst_elem_time);
+                let in_t = src_time.size();
+                let out_t = out_time.size();
+                if out_t > in_t && out_t.is_multiple_of(in_t) {
+                    let ratio = out_t / in_t;
+                    if SS::SIZE.is_multiple_of(ratio)
+                        && let Some(cfg) =
+                            Route::broadcast1(SS::CONST, src_time, DS::CONST, out_time, ratio)
+                    {
+                        return Some((wide, cfg));
+                    }
+                }
+            }
+            wide *= 2;
+        }
+        None
+    }
 }
 
 impl<D, Chips, SrcCluster, DstCluster, SrcSlice, SrcElem, DstSlice, Lane, DstElem>
@@ -73,14 +115,16 @@ where
         let unit = &mut device.sub;
         type DstTime<D, L, E> = m![{ L }, { PktTime<D, E> }];
         let config = const {
-            if let Some((_, cfg)) = wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>() {
+            if let Some((_, cfg)) =
+                WidePkt::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>::resolve()
+            {
                 cfg
             } else {
                 Route::between::<SrcSlice, PktTime<D, SrcElem>, DstSlice, DstTime<D, Lane, DstElem>>(
                 )
             }
         };
-        if const { wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>().is_some() } {
+        if const { WidePkt::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>::resolve().is_some() } {
             type Wp<D, SS, SE, DS, L, DE> = Symbol<WidePkt<D, SS, SE, DS, L, DE>>;
             // SAFETY: equivalent physical cluster/slice count; Broadcast slots carry identical data.
             let view = unsafe {
@@ -102,7 +146,7 @@ where
                 .to_trf();
         }
         if const {
-            wide_packet::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>().is_none()
+            WidePkt::<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>::resolve().is_none()
                 && matches!(
                     Route::between::<
                         SrcSlice,
@@ -170,7 +214,7 @@ where
                 "Switch Dm -> Vrf cluster and aligned slice counts must match"
             );
         }
-        check::<D, DstElem>();
+        Self::check();
         let config = Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::CONFIG;
         if const {
             matches!(
@@ -187,7 +231,7 @@ where
                     SrcElem,
                 >()
             };
-            vrf_switch(&mut device.sub, view, config)
+            Self::pass(&mut device.sub, view, config)
         } else {
             // SAFETY: equivalent physical cluster/slice count; Broadcast slots carry identical data.
             let view = unsafe {
@@ -195,7 +239,7 @@ where
                     .view()
                     .reshape::<Chips, DstCluster, SrcSlice::NamedBy<DstSlice>, SrcElem>()
             };
-            vrf_switch(&mut device.sub, view, config)
+            Self::pass(&mut device.sub, view, config)
         }
     }
 }
@@ -261,68 +305,19 @@ where
     }
 }
 
-fn vrf_switch<
-    D: MaterializableScalar + VeScalar,
-    Chips: M,
-    Cluster: M,
-    InSlice: M,
-    SrcElem: M,
-    DstSlice: M,
-    DstElem: M,
->(
-    sub: &mut TuContext<{ Tu::Sub }>,
-    view: DmTensorView<'_, D, Chips, Cluster, InSlice, SrcElem>,
-    config: SwitchConfig,
-) -> VrfTensor<D, Chips, Cluster, DstSlice, DstElem> {
-    sub.begin(view)
-        .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
-        .switch::<DstSlice, PktTime<D, DstElem>>(config)
-        .collect::<PktTime<D, DstElem>, PktElem<D, DstElem>>()
-        .to_vrf()
-}
-
-const fn wide_packet<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>()
--> Option<(usize, SwitchConfig)>
-where
-    D: MaterializableScalar,
-    SrcSlice: Switched,
-    SrcElem: M + 'static,
-    DstSlice: M + 'static,
-    Lane: M + 'static,
-    DstElem: M + 'static,
+impl<D: MaterializableScalar + VeScalar, X: M, C: M, To: M, Elem: M>
+    Contramap<VrfTensor<D, X, C, To, Elem>, { Transport::Switch(Tu::Sub) }>
 {
-    let pkt = Packet::<D>::SIZE;
-    let max_pkt = 128 / (D::BITS / 8);
-    if SrcSlice::SIZE != DstSlice::SIZE {
-        return None;
+    /// A pass along `config` that reads and writes elements in their own order.
+    fn pass<From: M, Source: M>(
+        unit: &mut TuContext<{ Tu::Sub }>,
+        input: DmTensorView<'_, D, X, C, From, Source>,
+        config: SwitchConfig,
+    ) -> VrfTensor<D, X, C, To, Elem> {
+        unit.begin(input)
+            .fetch::<PktTime<D, Source>, PktElem<D, Source>>()
+            .switch::<To, PktTime<D, Elem>>(config)
+            .collect::<PktTime<D, Elem>, PktElem<D, Elem>>()
+            .to_vrf()
     }
-    let mut wide = pkt * 2;
-    while wide <= max_pkt {
-        if SrcElem::SIZE.is_multiple_of(wide)
-            && DstElem::SIZE.is_multiple_of(wide)
-            && let Some((src_time, src_pkt)) = SrcElem::CONST.try_split_tail(wide)
-            && let Some((dst_elem_time, dst_pkt)) = DstElem::CONST.try_split_tail(wide)
-            && src_pkt.eq(dst_pkt)
-        {
-            let out_time = Lane::CONST.concat(dst_elem_time);
-            let in_t = src_time.size();
-            let out_t = out_time.size();
-            if out_t > in_t && out_t.is_multiple_of(in_t) {
-                let ratio = out_t / in_t;
-                if SrcSlice::SIZE.is_multiple_of(ratio)
-                    && let Some(cfg) = Route::broadcast1(
-                        SrcSlice::CONST,
-                        src_time,
-                        DstSlice::CONST,
-                        out_time,
-                        ratio,
-                    )
-                {
-                    return Some((wide, cfg));
-                }
-            }
-        }
-        wide *= 2;
-    }
-    None
 }

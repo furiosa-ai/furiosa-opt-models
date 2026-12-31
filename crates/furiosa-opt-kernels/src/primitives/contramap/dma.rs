@@ -18,7 +18,7 @@ impl<D: MaterializableScalar, SrcX: M, SrcE: M, X: M, E: M, const BY: Transport>
 
     fn execute(self, device: &mut Device, input: &HbmTensor<D, SrcX, SrcE>) -> Self::Output {
         let mut dst = HbmTensor::new();
-        copy::<BY, _, _, _, _, _, _, _>(device, input.view(), dst.view_mut());
+        Self::copy(device, input.view(), dst.view_mut());
         dst
     }
 }
@@ -39,7 +39,7 @@ impl<'a, 'b, D: MaterializableScalar, SrcX: M, SrcE: M, From, X: M, E: M, To, co
             HbmTensorViewMut<'b, D, X, E, CurrentBackend, To>,
         ),
     ) {
-        copy::<BY, _, _, _, _, _, _, _>(device, source, into);
+        Self::copy(device, source, into);
     }
 }
 
@@ -60,7 +60,7 @@ impl<'a, D: MaterializableScalar, X: M, Source: M, C: M, S: M, E: M>
     type Output = DmTensor<D, X, C, S, E>;
 
     fn execute(self, device: &mut Device, source: HbmTensorView<'a, D, X, Source>) -> Self::Output {
-        check_bounds::<C, S>();
+        Self::check_bounds();
         source.to_dm(&mut device.tdma)
     }
 }
@@ -191,7 +191,7 @@ where
         device: &mut Device,
         source: DmTensorView<'a, D, SrcX, SrcC, SrcS, SrcE>,
     ) -> Self::Output {
-        check_bounds::<C, S>();
+        Self::check_bounds();
         let mut dst = DmTensor::new();
         source.to_dm_view(&mut device.tdma, dst.view_mut());
         dst
@@ -228,39 +228,39 @@ where
     }
 }
 
-/// Between the HBM of one chip or of several.
-pub(super) fn copy<
-    const BY: Transport,
-    D: MaterializableScalar,
-    SX: M,
-    SE: M,
-    From,
-    X: M,
-    E: M,
-    To,
->(
-    device: &mut Device,
-    source: HbmTensorView<'_, D, SX, SE, CurrentBackend, From>,
-    into: HbmTensorViewMut<'_, D, X, E, CurrentBackend, To>,
-) {
-    const {
-        assert!(
-            matches!(BY, Transport::Tdma | Transport::Pdma),
-            "a DMA copies between HBM buffers"
-        );
-    }
-    if const { matches!(BY, Transport::Pdma) } {
-        source.to_hbm_view(&mut device.pdma, into);
-    } else {
-        source.to_hbm_view(&mut device.tdma, into);
+impl<D: MaterializableScalar, X: M, E: M, Order, const BY: Transport>
+    Contramap<HbmTensor<D, X, E>, BY, Order>
+{
+    /// Between the HBM of one chip or of several, `into` a view of the destination under any names.
+    pub(super) fn copy<SX: M, SE: M, From, IX: M, IE: M, To>(
+        device: &mut Device,
+        source: HbmTensorView<'_, D, SX, SE, CurrentBackend, From>,
+        into: HbmTensorViewMut<'_, D, IX, IE, CurrentBackend, To>,
+    ) {
+        const {
+            assert!(
+                matches!(BY, Transport::Tdma | Transport::Pdma),
+                "a DMA copies between HBM buffers"
+            );
+        }
+        if const { matches!(BY, Transport::Pdma) } {
+            source.to_hbm_view(&mut device.pdma, into);
+        } else {
+            source.to_hbm_view(&mut device.tdma, into);
+        }
     }
 }
 
-pub(super) fn check_bounds<Cluster: M, Slice: M>() {
-    const {
-        assert!(
-            Cluster::SIZE <= 2 && Slice::SIZE <= SLICES,
-            "DM destination exceeds cluster/slice hardware bounds"
-        );
+impl<D: Scalar, X: M, C: M, S: M, E: M, Order, const BY: Transport>
+    Contramap<DmTensor<D, X, C, S, E>, BY, Order>
+{
+    /// Refuses a destination of more clusters or slices than a chip has.
+    pub(super) fn check_bounds() {
+        const {
+            assert!(
+                C::SIZE <= 2 && S::SIZE <= SLICES,
+                "DM destination exceeds cluster/slice hardware bounds"
+            );
+        }
     }
 }

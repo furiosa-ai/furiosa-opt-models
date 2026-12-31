@@ -4,7 +4,6 @@
 use furiosa_opt_std::prelude::*;
 
 use super::Contramap;
-use super::dma::check_bounds;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 
@@ -16,6 +15,33 @@ pub(crate) struct ClusterSwap;
 /// HBM.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Permute<const ORDER: &'static [usize]>;
+
+impl<const ORDER: &'static [usize]> Permute<ORDER> {
+    /// The source of each chip, or zeros where there are not `N` of them: the branch for `N` is
+    /// evaluated even if not taken.
+    const fn sources<const N: usize>() -> [usize; N] {
+        match ORDER.first_chunk() {
+            Some(order) if ORDER.len() == N => *order,
+            _ => [0; N],
+        }
+    }
+
+    const fn check(chips: usize) {
+        assert!(
+            ORDER.len() == chips && (chips == 2 || chips == 4),
+            "a permutation names a source for each of two or four chips"
+        );
+        let (mut to, mut taken) = (0, 0_usize);
+        while to < chips {
+            assert!(
+                ORDER[to] < chips && taken & (1 << ORDER[to]) == 0,
+                "a permutation takes every chip once"
+            );
+            taken |= 1 << ORDER[to];
+            to += 1;
+        }
+    }
+}
 
 impl<D, Chips, Cluster, Slice, SrcElem, DstElem>
     Command<&DmTensor<D, Chips, Cluster, Slice, SrcElem>>
@@ -63,17 +89,17 @@ where
         device: &mut Device,
         input: &DmTensor<D, Chips, Cluster, Slice, SrcElem>,
     ) -> Self::Output {
-        const { check_order(ORDER, Chips::SIZE) };
-        check_bounds::<Cluster, Slice>();
+        const { Permute::<ORDER>::check(Chips::SIZE) };
+        Self::check_bounds();
         if const { ORDER.len() == 2 } {
             input
                 .view()
-                .chip_shuffle(const { order_n::<2>(ORDER) })
+                .chip_shuffle(const { Permute::<ORDER>::sources::<2>() })
                 .to_dm(&mut device.tdma)
         } else {
             input
                 .view()
-                .chip_shuffle(const { order_n::<4>(ORDER) })
+                .chip_shuffle(const { Permute::<ORDER>::sources::<4>() })
                 .to_dm(&mut device.tdma)
         }
     }
@@ -98,7 +124,7 @@ where
         device: &mut Device,
         (input, order): (&DmTensor<D, Chips, Cluster, Slice, SrcElem>, [usize; N]),
     ) -> Self::Output {
-        check_bounds::<Cluster, Slice>();
+        Self::check_bounds();
         input.view().chip_shuffle(order).to_dm(&mut device.tdma)
     }
 }
@@ -125,7 +151,7 @@ where
         device: &mut Device,
         input: DmRedistributeView<'a, D, Chips, Cluster, Slice, Part, Whole, Axes, Stage>,
     ) -> Self::Output {
-        check_bounds::<Cluster, Slice>();
+        Self::check_bounds();
         input.to_dm(&mut device.tdma)
     }
 }
@@ -140,41 +166,17 @@ where
     type Output = HbmTensor<D, Chips, Elem>;
 
     fn execute(self, device: &mut Device, input: &HbmTensor<D, Chips, Elem>) -> Self::Output {
-        const { check_order(ORDER, Chips::SIZE) };
+        const { Permute::<ORDER>::check(Chips::SIZE) };
         if const { ORDER.len() == 2 } {
             input.view().hbm_chip_shuffle::<2, { Dma::Pcie }>(
                 &mut device.pdma,
-                &const { order_n::<2>(ORDER) },
+                &const { Permute::<ORDER>::sources::<2>() },
             )
         } else {
             input.view().hbm_chip_shuffle::<4, { Dma::Pcie }>(
                 &mut device.pdma,
-                &const { order_n::<4>(ORDER) },
+                &const { Permute::<ORDER>::sources::<4>() },
             )
         }
-    }
-}
-
-/// `order`, or zeros where it is not of `N` chips: the branch for `N` is evaluated even if not taken.
-const fn order_n<const N: usize>(order: &[usize]) -> [usize; N] {
-    match order.first_chunk() {
-        Some(order) if order.len() == N => *order,
-        _ => [0; N],
-    }
-}
-
-const fn check_order(order: &[usize], chips: usize) {
-    assert!(
-        order.len() == chips && (chips == 2 || chips == 4),
-        "a permutation names a source for each of two or four chips"
-    );
-    let (mut to, mut taken) = (0, 0_usize);
-    while to < chips {
-        assert!(
-            order[to] < chips && taken & (1 << order[to]) == 0,
-            "a permutation takes every chip once"
-        );
-        taken |= 1 << order[to];
-        to += 1;
     }
 }

@@ -44,7 +44,7 @@ where
                 "Direct Dm -> Vrf cluster, slice, and element counts must match"
             );
         }
-        check::<DstD, DstElem>();
+        Self::check();
         // SAFETY: equivalent physical cluster/slice/element counts; preserves per-slice elements.
         let view = unsafe {
             input
@@ -131,7 +131,7 @@ where
         device: &mut Device,
         (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
     ) -> R {
-        copy::<_, O, _, _, _, _, _, _, Elem, _>(&mut device.main, source, sink)
+        Self::copy(&mut device.main, source, sink)
     }
 }
 
@@ -152,36 +152,45 @@ where
         device: &mut Device,
         (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
     ) -> R {
-        copy::<_, O, _, _, _, _, _, _, Elem, _>(&mut device.sub, source, sink)
+        Self::copy(&mut device.sub, source, sink)
     }
 }
 
-fn copy<const T: Tu, O, D, V, X: M, C: M, S: M, Source: M, Elem: M, K>(
-    unit: &mut TuContext<T>,
-    source: DmTensorView<'_, D, X, C, S, Source>,
-    sink: K,
-) -> K::Output
-where
-    O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
-    D: MaterializableScalar + FetchCast<V>,
-    V: MaterializableScalar,
-    K: Sink<V, X, C, S, Elem>,
+impl<V: MaterializableScalar, X: M, C: M, S: M, Elem: M, O, const BY: Transport>
+    Contramap<DmTensor<V, X, C, S, Elem>, BY, O>
 {
-    let stream = unit
-        .begin(source)
-        .fetch::<O::FetchTime, O::Fetch>()
-        .fetch_cast::<V>()
-        .collect::<O::Time, O::Packet>();
-    sink.commit(stream.commit_trim::<O::Kept>())
+    /// The packets of `source` stored by `unit`.
+    fn copy<const T: Tu, D, Source: M, K>(
+        unit: &mut TuContext<T>,
+        source: DmTensorView<'_, D, X, C, S, Source>,
+        sink: K,
+    ) -> K::Output
+    where
+        O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
+        D: MaterializableScalar + FetchCast<V>,
+        K: Sink<V, X, C, S, Elem>,
+    {
+        let stream = unit
+            .begin(source)
+            .fetch::<O::FetchTime, O::Fetch>()
+            .fetch_cast::<V>()
+            .collect::<O::Time, O::Packet>();
+        sink.commit(stream.commit_trim::<O::Kept>())
+    }
 }
 
-pub(super) fn check<DstD: VeScalar, Elem: M>() {
-    const {
-        let bytes = Elem::SIZE * DstD::BITS / 8;
-        assert!(bytes <= VRF, "VRF transfer exceeds 8 KiB per slice");
-        assert!(
-            Elem::SIZE.is_multiple_of(Packet::<DstD>::SIZE),
-            "VRF transfer must be flit-aligned"
-        );
+impl<V: VeScalar, X: M, C: M, S: M, Elem: M, O, const BY: Transport>
+    Contramap<VrfTensor<V, X, C, S, Elem>, BY, O>
+{
+    /// Refuses what a slice's registers do not hold in whole packets.
+    pub(super) fn check() {
+        const {
+            let bytes = Elem::SIZE * V::BITS / 8;
+            assert!(bytes <= VRF, "VRF transfer exceeds 8 KiB per slice");
+            assert!(
+                Elem::SIZE.is_multiple_of(Packet::<V>::SIZE),
+                "VRF transfer must be flit-aligned"
+            );
+        }
     }
 }

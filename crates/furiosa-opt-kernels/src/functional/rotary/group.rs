@@ -2,8 +2,7 @@
 //! by position and written beside the projected heads.
 
 use crate::functional::embedding::Embedding;
-use crate::primitives::contramap::Transposed;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::layout::{BroadcastClusters, BroadcastSlices};
 use crate::tensor::memory::{Dram, Memory};
@@ -108,16 +107,12 @@ impl<Position: AxisName, Half: AxisName, All: AxisName, S: AxisName> Embedding<(
             > = contramap::<
                 DmTensor<_, _, _, _, _>,
                 { Transport::Te(Tu::Main) },
-                Transposed<
-                    Packets<
-                        m![Tile % 2, Half],
-                        m![(OutputHalf, InputHalf) # 16],
-                        m![(OutputHalf, InputHalf) # 16],
-                        m![Tile % 2, Half],
-                        m![OutputHalf, InputHalf],
-                    >,
-                    m![Tile % 2, Half / 4, OutputHalf, InputHalf],
-                    m![Half % 4],
+                Packets<
+                    m![Tile % 2, Half],
+                    m![(OutputHalf, InputHalf) # 16],
+                    Turned<m![Tile % 2, Half / 4, OutputHalf, InputHalf], m![Half % 4]>,
+                    m![Tile % 2, Half],
+                    m![OutputHalf, InputHalf],
                 >,
                 _,
             >(context, coefficients.view());

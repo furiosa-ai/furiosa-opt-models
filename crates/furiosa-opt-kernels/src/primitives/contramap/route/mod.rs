@@ -82,17 +82,12 @@ where
             let view = unsafe {
                 view.reshape::<Chips, DstCluster, Aligned<SrcSlice, DstSlice>, SrcElem>()
             };
-            return pass::<
-                _,
-                _,
-                _,
+            return Self::pass::<
                 _,
                 _,
                 _,
                 PktTime<D, SrcElem>,
                 BcastTime<SrcSlice, SrcElem, DstSlice, DstElem, D>,
-                _,
-                _,
             >(unit, view, bcast.config);
         }
         let config = Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG;
@@ -120,13 +115,13 @@ where
                             FlatElem<SrcElem>,
                         >()
                 };
-                whole(unit, flat, config)
+                Contramap::<DmTensor<_, _, _, _, FlatElem<DstElem>>, { Transport::Switch(Tu::Sub) }>::pass::<_, _, _, PktTime<D, FlatElem<SrcElem>>, PktTime<D, FlatElem<DstElem>>>(unit, flat, config)
             } else {
                 // SAFETY: identical slice count and flat element count; slice routing preserves Elem.
                 let flat = unsafe {
                     view.reshape::<Chips, DstCluster, Aligned<SrcSlice, DstSlice>, FlatElem<SrcElem>>()
                 };
-                whole(unit, flat, config)
+                Contramap::<DmTensor<_, _, _, _, FlatElem<DstElem>>, { Transport::Switch(Tu::Sub) }>::pass::<_, _, _, PktTime<D, FlatElem<SrcElem>>, PktTime<D, FlatElem<DstElem>>>(unit, flat, config)
             };
             // SAFETY: SrcElem == DstElem and FlatElem<DstElem>::SIZE == DstElem::SIZE.
             return unsafe { out.reshape::<Chips, DstCluster, DstSlice, DstElem>() };
@@ -150,10 +145,7 @@ where
                         Symbol<Extent<{ Part::InterSlice }, false, SS, SE, DS, DE, Pkt<D>>>,
                     >,
                 >;
-                return pass::<
-                    _,
-                    _,
-                    _,
+                return Self::pass::<
                     _,
                     _,
                     _,
@@ -175,16 +167,16 @@ where
                         D,
                         PktTime<D, DstElem>,
                     >,
-                    _,
-                    _,
                 >(unit, view, layout.config);
             }
-            return whole(unit, view, config);
+            return Self::pass::<_, _, _, PktTime<D, SrcElem>, PktTime<D, DstElem>>(
+                unit, view, config,
+            );
         }
         // SAFETY: equivalent physical slice count; Broadcast slots carry identical data.
         let view =
             unsafe { view.reshape::<Chips, DstCluster, Aligned<SrcSlice, DstSlice>, SrcElem>() };
-        whole(unit, view, config)
+        Self::pass::<_, _, _, PktTime<D, SrcElem>, PktTime<D, DstElem>>(unit, view, config)
     }
 }
 
@@ -204,7 +196,7 @@ where
         device: &mut Device,
         (source, route, sink): (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, K),
     ) -> R {
-        routed::<_, O, _, _, _, _, _, To, Elem, _>(&mut device.main, source, route, sink)
+        Self::route(&mut device.main, source, route, sink)
     }
 }
 
@@ -224,59 +216,43 @@ where
         device: &mut Device,
         (source, route, sink): (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, K),
     ) -> R {
-        routed::<_, O, _, _, _, _, _, To, Elem, _>(&mut device.sub, source, route, sink)
+        Self::route(&mut device.sub, source, route, sink)
     }
 }
 
-fn routed<const T: Tu, O, D, X: M, C: M, S: M, Source: M, To: M, Elem: M, K>(
-    unit: &mut TuContext<T>,
-    source: DmTensorView<'_, D, X, C, S, Source>,
-    route: SwitchConfig,
-    sink: K,
-) -> K::Output
-where
-    O: Order<D, DmTensor<D, X, C, To, Elem>, Kept: M>,
-    D: MaterializableScalar,
-    K: Sink<D, X, C, To, Elem>,
+impl<D: MaterializableScalar, X: M, C: M, To: M, Elem: M, O, const BY: Transport>
+    Contramap<DmTensor<D, X, C, To, Elem>, BY, O>
 {
-    let stream = unit
-        .begin(source)
-        .fetch::<O::FetchTime, O::Fetch>()
-        .switch::<To, O::Switched>(route)
-        .collect::<O::Time, O::Packet>();
-    sink.commit(stream.commit_trim::<O::Kept>())
-}
+    /// The packets of `source` sent by `unit` along `route`.
+    fn route<const T: Tu, S: M, Source: M, K>(
+        unit: &mut TuContext<T>,
+        source: DmTensorView<'_, D, X, C, S, Source>,
+        route: SwitchConfig,
+        sink: K,
+    ) -> K::Output
+    where
+        O: Order<D, DmTensor<D, X, C, To, Elem>, Kept: M>,
+        K: Sink<D, X, C, To, Elem>,
+    {
+        let stream = unit
+            .begin(source)
+            .fetch::<O::FetchTime, O::Fetch>()
+            .switch::<To, O::Switched>(route)
+            .collect::<O::Time, O::Packet>();
+        sink.commit(stream.commit_trim::<O::Kept>())
+    }
 
-/// A pass along `config` that reads and writes elements in their own order.
-fn whole<const T: Tu, D: MaterializableScalar, X: M, C: M, From: M, Source: M, To: M, E: M>(
-    tu: &mut TuContext<T>,
-    input: DmTensorView<'_, D, X, C, From, Source>,
-    config: SwitchConfig,
-) -> DmTensor<D, X, C, To, E> {
-    pass::<_, _, _, _, _, _, PktTime<D, Source>, PktTime<D, E>, _, _>(tu, input, config)
-}
-
-/// A pass along `config` that fetches in `Reads` packets and stores in `Writes`.
-fn pass<
-    const T: Tu,
-    D: MaterializableScalar,
-    X: M,
-    C: M,
-    From: M,
-    Source: M,
-    Reads: M,
-    Writes: M,
-    To: M,
-    E: M,
->(
-    tu: &mut TuContext<T>,
-    input: DmTensorView<'_, D, X, C, From, Source>,
-    config: SwitchConfig,
-) -> DmTensor<D, X, C, To, E> {
-    tu.begin(input)
-        .fetch::<Reads, PktElem<D, Source>>()
-        .switch::<To, Writes>(config)
-        .collect::<Writes, PktElem<D, E>>()
-        .commit_trim::<PktElem<D, E>>()
-        .commit()
+    /// A pass along `config` that fetches in `Reads` packets and stores in `Writes`.
+    fn pass<const T: Tu, From: M, Source: M, Reads: M, Writes: M>(
+        unit: &mut TuContext<T>,
+        input: DmTensorView<'_, D, X, C, From, Source>,
+        config: SwitchConfig,
+    ) -> DmTensor<D, X, C, To, Elem> {
+        unit.begin(input)
+            .fetch::<Reads, PktElem<D, Source>>()
+            .switch::<To, Writes>(config)
+            .collect::<Writes, PktElem<D, Elem>>()
+            .commit_trim::<PktElem<D, Elem>>()
+            .commit()
+    }
 }

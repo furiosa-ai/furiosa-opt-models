@@ -1,63 +1,67 @@
 //! [`Transport::Te`]: a pass whose lanes leave as packets. A contraction and a rotary read whole columns of what a
 //! projection wrote as rows, and this turns one into the other in one pass.
 
-use core::marker::PhantomData;
-
 use furiosa_opt_std::prelude::*;
 
-use super::Contramap;
+use super::{Contramap, HalfPacket};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::ve::{Order, Packets, Sink};
+use crate::primitives::hardware::ve::{Order, Packets, Sink, Turned};
 use crate::tensor::layout::Packet;
-
-/// The packets of `Order` turned: `Time` packets of the values `Kept`.
-pub struct Transposed<Order, Time, Kept>(PhantomData<fn() -> (Order, Time, Kept)>);
 
 /// `[Outer, Row, Column]` of `D`, read row by row, turned into its columns: a packet of `Row` leaves
 /// as one value of each of its rows. A source without `Row` or `Column` repeats.
-pub type Columns<D, Outer, Row, Column> = Transposed<
-    Packets<
-        m![{ Outer }, { Row } / ({ Symbol<Wide<D>> }), { Column }],
-        m![{ Row } % ({ Symbol<Wide<D>> }) # ({ Symbol<Packet<D>> })],
-        m![{ Row } % ({ Symbol<Wide<D>> })],
-        m![{ Outer }, { Row } / ({ Symbol<Wide<D>> }), { Column }],
-        m![{ Row } % ({ Symbol<Wide<D>> })],
+pub type Columns<D, Outer, Row, Column> = Packets<
+    m![{ Outer }, { Row } / ({ Symbol<HalfPacket<D>> }), { Column }],
+    m![{ Row } % ({ Symbol<HalfPacket<D>> }) # ({ Symbol<Packet<D>> })],
+    Turned<
+        m![
+            { Outer },
+            { Row } / ({ Symbol<HalfPacket<D>> }),
+            { Column } / ({ <D as CommitScalar>::Word }),
+            { Row } % ({ Symbol<HalfPacket<D>> })
+        ],
+        m![{ Column } % ({ <D as CommitScalar>::Word })],
     >,
-    m![
-        { Outer },
-        { Row } / ({ Symbol<Wide<D>> }),
-        { Column } / ({ Symbol<Tall<D>> }),
-        { Row } % ({ Symbol<Wide<D>> })
-    ],
-    m![{ Column } % ({ Symbol<Tall<D>> })],
+    m![{ Outer }, { Row } / ({ Symbol<HalfPacket<D>> }), { Column }],
+    m![{ Row } % ({ Symbol<HalfPacket<D>> })],
 >;
 
-/// The values of `D` a fetch takes from a row.
-#[derive(Clone, Debug)]
-pub struct Wide<D>(PhantomData<D>);
-
-impl<D: Scalar> AxisName for Wide<D> {
-    const NAME: Ident = Ident::new("TurnWide");
-    const SIZE: usize = if D::BITS == 32 { 8 } else { 16 };
+impl<D: MaterializableScalar, X: M, C: M, S: M, E: M, O, const BY: Transport>
+    Contramap<DmTensor<D, X, C, S, E>, BY, O>
+{
+    /// The packets of `source` turned by `unit`.
+    fn turn<const T: Tu, Source: M, Time: M, Kept: M, K>(
+        unit: &mut TuContext<T>,
+        source: DmTensorView<'_, D, X, C, S, Source>,
+        sink: K,
+    ) -> K::Output
+    where
+        O: Order<D, Kept = Turned<Time, Kept>>,
+        K: Sink<D, X, C, S, E>,
+    {
+        const {
+            assert!(
+                O::Packet::SIZE * D::BITS == 256,
+                "a transpose packet must be one 32-byte flit"
+            );
+        }
+        let turned = unit
+            .begin(source)
+            .fetch::<O::FetchTime, O::Fetch>()
+            .collect::<O::Time, O::Packet>()
+            .transpose::<Time, m![{ Kept } # ({ Symbol<Packet<D>> })]>();
+        sink.commit(turned.commit_trim::<Kept>())
+    }
 }
 
-/// The values of `D` a turned packet stores.
-#[derive(Clone, Debug)]
-pub struct Tall<D>(PhantomData<D>);
-
-impl<D: Scalar> AxisName for Tall<D> {
-    const NAME: Ident = Ident::new("TurnTall");
-    const SIZE: usize = 64 / D::BITS;
-}
-
-impl<'a, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M>
+impl<'a, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Time: M, Kept: M>
     Command<(DmTensorView<'a, D, X, C, S, Source>, K)>
-    for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Main) }, Transposed<O, Turned, Kept>>
+    for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Main) }, O>
 where
     K: Sink<D, X, C, S, E, Output = R>,
     D: MaterializableScalar,
-    O: Order<D>,
+    O: Order<D, Kept = Turned<Time, Kept>>,
 {
     type Output = R;
 
@@ -66,17 +70,17 @@ where
         device: &mut Device,
         (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
     ) -> R {
-        turn::<_, O, Turned, Kept, _, _, _, _, _, E, _>(&mut device.main, source, sink)
+        Self::turn(&mut device.main, source, sink)
     }
 }
 
-impl<'a, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M>
+impl<'a, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Time: M, Kept: M>
     Command<(DmTensorView<'a, D, X, C, S, Source>, K)>
-    for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Sub) }, Transposed<O, Turned, Kept>>
+    for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Sub) }, O>
 where
     K: Sink<D, X, C, S, E, Output = R>,
     D: MaterializableScalar,
-    O: Order<D>,
+    O: Order<D, Kept = Turned<Time, Kept>>,
 {
     type Output = R;
 
@@ -85,32 +89,8 @@ where
         device: &mut Device,
         (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
     ) -> R {
-        turn::<_, O, Turned, Kept, _, _, _, _, _, E, _>(&mut device.sub, source, sink)
+        Self::turn(&mut device.sub, source, sink)
     }
-}
-
-fn turn<const T: Tu, O, Turned: M, Kept: M, D, X: M, C: M, S: M, Source: M, E: M, K>(
-    unit: &mut TuContext<T>,
-    source: DmTensorView<'_, D, X, C, S, Source>,
-    sink: K,
-) -> K::Output
-where
-    O: Order<D>,
-    D: MaterializableScalar,
-    K: Sink<D, X, C, S, E>,
-{
-    const {
-        assert!(
-            O::Packet::SIZE * D::BITS == 256,
-            "a transpose packet must be one 32-byte flit"
-        );
-    }
-    let turned = unit
-        .begin(source)
-        .fetch::<O::FetchTime, O::Fetch>()
-        .collect::<O::Time, O::Packet>()
-        .transpose::<Turned, m![{ Kept } # ({ Symbol<Packet<D>> })]>();
-    sink.commit(turned.commit_trim::<Kept>())
 }
 
 #[cfg(test)]

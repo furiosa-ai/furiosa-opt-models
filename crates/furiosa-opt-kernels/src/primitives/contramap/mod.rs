@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 pub(crate) use collective::AllGather;
 pub(crate) use exchange::{ClusterSwap, Permute};
 pub use fill::Fill;
-pub use transpose::{Columns, Transposed};
+pub use transpose::Columns;
 pub use upload::upload;
 
 use super::Command;
@@ -27,6 +27,16 @@ mod upload;
 
 pub(super) type PktTime<D, E> = m![{ E } / ({ Symbol<Packet<D>> })];
 pub(super) type PktElem<D, E> = m![{ E } % ({ Symbol<Packet<D>> })];
+
+/// The values of `D` that a fetch takes of a row at once: a packet, or half of one where they are a
+/// byte each.
+#[derive(Clone, Debug)]
+pub struct HalfPacket<D>(PhantomData<D>);
+
+impl<D: Scalar> AxisName for HalfPacket<D> {
+    const NAME: Ident = Ident::new("HalfPacket");
+    const SIZE: usize = if D::BITS == 8 { 16 } else { Packet::<D>::SIZE };
+}
 
 /// The transfer of [`contramap`].
 pub struct Contramap<Dst, const BY: Transport, Order = ()>(PhantomData<fn() -> (Dst, Order)>);
@@ -166,8 +176,7 @@ where
 /// `Order` is what the mappings do not say, and `()` where they say all:
 ///
 /// - the [`Packets`](super::order::Packets) of a pass of a Tensor Unit, where they are not
-///   those of `Dst`;
-/// - how [`Transport::Te`] turns them, as [`Columns`] or [`Transposed`];
+///   those of `Dst`, and for [`Transport::Te`] how it turns them, as [`Columns`];
 /// - which chip or cluster a DMA reads, which no mapping names. The round of an unrolled loop picks
 ///   the chips in `args` instead.
 ///

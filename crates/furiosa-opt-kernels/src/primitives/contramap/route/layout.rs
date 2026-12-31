@@ -5,27 +5,10 @@ use core::marker::{ConstParamTy, PhantomData};
 
 use furiosa_opt_std::prelude::*;
 
-type RouteMarker<S, E, DS, DE, P> = PhantomData<fn() -> (S, E, DS, DE, P)>;
-
+/// The configuration of a pass whose packets come in another order than the elements, and where in it
+/// the axis that the slices differ in lies: before `src_post` packets, and after before `dst_post`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct BroadcastLayout {
-    pub(super) config: SwitchConfig,
-    pub(super) slice1: usize,
-    pub(super) dst_post: usize,
-    pub(super) permute: bool,
-}
-
-impl BroadcastLayout {
-    pub(super) const NONE: Self = Self {
-        config: SwitchConfig::Forwarding,
-        slice1: 1,
-        dst_post: 1,
-        permute: false,
-    };
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct InterLayout {
+pub(super) struct Layout {
     pub(super) config: SwitchConfig,
     pub(super) slice1: usize,
     pub(super) src_post: usize,
@@ -33,7 +16,7 @@ pub(super) struct InterLayout {
     pub(super) permute: bool,
 }
 
-impl InterLayout {
+impl Layout {
     pub(super) const NONE: Self = Self {
         config: SwitchConfig::Forwarding,
         slice1: 1,
@@ -102,7 +85,7 @@ impl<
 /// innermost flit packet `Packet`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Route<SrcSlice, SrcElem, DstSlice, DstElem, Packet>(
-    RouteMarker<SrcSlice, SrcElem, DstSlice, DstElem, Packet>,
+    PhantomData<fn() -> (SrcSlice, SrcElem, DstSlice, DstElem, Packet)>,
 );
 
 impl<SrcSlice, SrcElem, DstSlice, DstElem, Packet>
@@ -140,59 +123,59 @@ where
         Route::resolve_flat(SrcSlice::CONST, SrcElem::CONST, DstSlice::CONST)
     }
 
-    pub(super) const fn inter_layout() -> InterLayout {
+    pub(super) const fn inter_layout() -> Layout {
         let (Some((in_t, _)), Some((out_t, _))) = (
             SrcElem::CONST.try_split_tail(Packet::SIZE),
             DstElem::CONST.try_split_tail(Packet::SIZE),
         ) else {
-            return InterLayout::NONE;
+            return Layout::NONE;
         };
         let (in_s, out_s) = (SrcSlice::CONST, DstSlice::CONST);
         if in_s.size() != out_s.size() || in_t.size() != out_t.size() {
-            return InterLayout::NONE;
+            return Layout::NONE;
         }
         if Route::matches_outer(in_s, out_s, in_s, in_t) && in_t.eq(out_t) {
-            return InterLayout::NONE;
+            return Layout::NONE;
         }
         if in_t.eq(out_t) && Route::transpose(in_s, out_s, in_t).is_some() {
-            return InterLayout::NONE;
+            return Layout::NONE;
         }
         if Route::inter_transpose(in_s, in_t, out_s, out_t).is_some() {
-            return InterLayout::NONE;
+            return Layout::NONE;
         }
         match Route::permuted_inter(in_s, in_t, out_s, out_t) {
             Some(layout) => layout,
-            None => InterLayout::NONE,
+            None => Layout::NONE,
         }
     }
 
-    pub(super) const fn broadcast_layout() -> BroadcastLayout {
+    pub(super) const fn broadcast_layout() -> Layout {
         let (Some((in_t, _)), Some((out_t, _))) = (
             SrcElem::CONST.try_split_tail(Packet::SIZE),
             DstElem::CONST.try_split_tail(Packet::SIZE),
         ) else {
-            return BroadcastLayout::NONE;
+            return Layout::NONE;
         };
         let (in_s, out_s) = (SrcSlice::CONST, DstSlice::CONST);
         if in_s.size() != out_s.size()
             || out_t.size() <= in_t.size()
             || !out_t.size().is_multiple_of(in_t.size())
         {
-            return BroadcastLayout::NONE;
+            return Layout::NONE;
         }
         let ratio = out_t.size() / in_t.size();
         if !ratio.is_power_of_two() || !in_s.size().is_multiple_of(ratio) {
-            return BroadcastLayout::NONE;
+            return Layout::NONE;
         }
         if Route::broadcast1(in_s, in_t, out_s, out_t, ratio).is_some()
             || Route::transposed_bcast1(in_s, in_t, out_s, out_t, ratio).is_some()
             || Route::broadcast01(in_s, in_t, out_s, out_t, ratio).is_some()
         {
-            return BroadcastLayout::NONE;
+            return Layout::NONE;
         }
         match Route::permuted_bcast1(in_s, in_t, out_s, out_t, ratio) {
             Some(layout) => layout,
-            None => BroadcastLayout::NONE,
+            None => Layout::NONE,
         }
     }
 
@@ -210,7 +193,7 @@ impl Route<(), (), (), (), ()> {
         in_time: ConstMapping,
         out_slice: ConstMapping,
         out_time: ConstMapping,
-    ) -> Option<InterLayout> {
+    ) -> Option<Layout> {
         let (slices, in_t) = (in_slice.size(), in_time.size());
         let mut ring = 2;
         while ring <= slices {
@@ -250,7 +233,7 @@ impl Route<(), (), (), (), ()> {
                                             in_time,
                                         )
                                     {
-                                        return Some(InterLayout {
+                                        return Some(Layout {
                                             config: SwitchConfig::InterTranspose {
                                                 slice1,
                                                 slice0,

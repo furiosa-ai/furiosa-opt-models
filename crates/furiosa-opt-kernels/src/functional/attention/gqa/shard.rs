@@ -3,8 +3,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::functional::attention::softmax::merge::LogSumExp;
 use crate::primitives::contract::Nest;
-use crate::primitives::contramap::Transposed;
-use crate::primitives::order::Packets;
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::reduce::{Along, Down};
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
@@ -545,25 +544,25 @@ impl<G: Partition, Count: M> Sharded<G, Count> {
         contramap::<
             ByChannel<G, Count>,
             { Transport::Te(Tu::Main) },
-            Transposed<
-                Packets<
-                    m![
-                        { Count },
-                        { G::Head } / 32,
-                        { G::Keys } / 4,
-                        { G::Head } % 32 / 8,
-                        { G::Keys } % 4
-                    ],
-                    m![{ G::Head } % 8 # 16],
-                >,
+            Packets<
                 m![
                     { Count },
                     { G::Head } / 32,
                     { G::Keys } / 4,
                     { G::Head } % 32 / 8,
-                    { G::Head } % 8
+                    { G::Keys } % 4
                 ],
-                m![{ G::Keys } % 4],
+                m![{ G::Head } % 8 # 16],
+                Turned<
+                    m![
+                        { Count },
+                        { G::Head } / 32,
+                        { G::Keys } / 4,
+                        { G::Head } % 32 / 8,
+                        { G::Head } % 8
+                    ],
+                    m![{ G::Keys } % 4],
+                >,
             >,
             _,
         >(device, chunk)

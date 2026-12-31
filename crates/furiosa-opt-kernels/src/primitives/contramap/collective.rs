@@ -5,26 +5,16 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::Contramap;
-use super::dma::copy;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 use crate::tensor::layout::{SizeOf, join_axis, split_join};
 
-type EveryChip<Chips> = Resize<Broadcast<8>, Symbol<SizeOf<Chips>>>;
 type Joined<X, C, S, E, H> = m![
     { H } / ({ Symbol<JoinDim<{ JoinPart::Tail }, X, C, S, E, H>> }),
     { X },
     ({ Symbol<JoinDim<{ JoinPart::Axis }, X, C, S, E, H>> })
         % ({ Symbol<JoinDim<{ JoinPart::Half }, X, C, S, E, H>> }),
     { H } % ({ Symbol<JoinDim<{ JoinPart::Inner }, X, C, S, E, H>> })
-];
-
-type OuterJoined<X, C, S, E, H> = m![
-    { X },
-    ({ Symbol<JoinDim<{ JoinPart::OuterAxis }, X, C, S, E, H>> })
-        % ({ Symbol<JoinDim<{ JoinPart::OuterHalf }, X, C, S, E, H>> })
-        / ({ Symbol<JoinDim<{ JoinPart::OuterChunk }, X, C, S, E, H>> }),
-    { H } % ({ Symbol<JoinDim<{ JoinPart::OuterRest }, X, C, S, E, H>> })
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, core::marker::ConstParamTy)]
@@ -52,33 +42,93 @@ impl<
 > AxisName for JoinDim<PART, X, C, S, E, H>
 {
     const NAME: Ident = match PART {
-        JoinPart::Axis => resolve_join::<X, C, S, E, H>().0,
+        JoinPart::Axis => Self::joined().0,
         JoinPart::Half => Ident::new("JoinHalf"),
         JoinPart::Inner => Ident::new("JoinInner"),
         JoinPart::Tail => Ident::new("JoinTail"),
-        JoinPart::OuterAxis => resolve_outer::<X, C, S, E, H>().0,
+        JoinPart::OuterAxis => Self::split().0,
         JoinPart::OuterHalf => Ident::new("OuterHalf"),
         JoinPart::OuterChunk => Ident::new("OuterChunk"),
         JoinPart::OuterRest => Ident::new("OuterRest"),
     };
     const SIZE: usize = match PART {
-        JoinPart::Axis => resolve_join::<X, C, S, E, H>().1,
-        JoinPart::Half => resolve_join::<X, C, S, E, H>().2,
-        JoinPart::Inner => resolve_join::<X, C, S, E, H>().3,
+        JoinPart::Axis => Self::joined().1,
+        JoinPart::Half => Self::joined().2,
+        JoinPart::Inner => Self::joined().3,
         JoinPart::Tail => {
-            let (_, _, half, inner) = resolve_join::<X, C, S, E, H>();
+            let (_, _, half, inner) = Self::joined();
             X::SIZE * half * inner
         }
-        JoinPart::OuterAxis => resolve_outer::<X, C, S, E, H>().1,
-        JoinPart::OuterHalf => resolve_outer::<X, C, S, E, H>().2,
-        JoinPart::OuterChunk => resolve_outer::<X, C, S, E, H>().3,
-        JoinPart::OuterRest => resolve_outer::<X, C, S, E, H>().4,
+        JoinPart::OuterAxis => Self::split().1,
+        JoinPart::OuterHalf => Self::split().2,
+        JoinPart::OuterChunk => Self::split().3,
+        JoinPart::OuterRest => Self::split().4,
     };
+}
+
+impl<
+    const PART: JoinPart,
+    X: M + 'static,
+    C: M + 'static,
+    S: M + 'static,
+    E: M + 'static,
+    H: M + 'static,
+> JoinDim<PART, X, C, S, E, H>
+{
+    /// The axis of `H` that the chips' parts lie along, its size, half and what lies inside.
+    const fn joined() -> (Ident, usize, usize, usize) {
+        if H::CONST.contains_map(X::CONST) {
+            return (Ident::new("Half"), 1, 1, 1);
+        }
+        let all = E::CONST.concat(S::CONST).concat(C::CONST);
+        match join_axis(all, H::CONST, X::SIZE) {
+            Some(found) => found,
+            None => (Ident::new("Half"), 1, 1, 1),
+        }
+    }
+
+    /// As [`joined`](Self::joined), for an axis that the parts split outermost, and the rest of `H`.
+    const fn split() -> (Ident, usize, usize, usize, usize) {
+        let all = E::CONST.concat(S::CONST).concat(C::CONST);
+        match split_join(all, H::CONST, X::SIZE) {
+            Some(found) => found,
+            None => (Ident::new("SplitOuter"), 1, 1, 1, H::SIZE / X::SIZE),
+        }
+    }
 }
 
 /// Every chip takes the parts that all of them hold.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AllGather;
+
+impl AllGather {
+    /// `dst` as each of the chips `SrcChips` writes it, for all of them.
+    fn every_chip<
+        D: MaterializableScalar,
+        SrcChips: M + 'static,
+        DstChips: M,
+        DstElem: M,
+        ViewElem: M,
+    >(
+        dst: &mut HbmTensor<D, DstChips, DstElem>,
+    ) -> HbmTensorViewMut<'_, D, Resize<Broadcast<8>, Symbol<SizeOf<SrcChips>>>, ViewElem> {
+        // SAFETY: every destination chip receives all source chips' parts.
+        unsafe { dst.view_mut().reshape() }
+    }
+
+    /// Refuses parts that do not fill `H`.
+    fn check<X: M + 'static, C: M + 'static, S: M + 'static, E: M + 'static, H: M + 'static>() {
+        const {
+            let tail = JoinDim::<{ JoinPart::Tail }, X, C, S, E, H>::SIZE;
+            assert!(
+                tail > 0
+                    && H::SIZE.is_multiple_of(tail)
+                    && JoinDim::<{ JoinPart::Half }, X, C, S, E, H>::SIZE > 0,
+                "AllGather [Outer, SrcChips, Half, Inner] -> Full join must preserve HBM element volume"
+            );
+        }
+    }
+}
 
 impl<D, SrcChips, Cluster, Slice, Elem, DstChips, HbmElem>
     Command<&DmTensor<D, SrcChips, Cluster, Slice, Elem>>
@@ -109,7 +159,7 @@ where
         if const { HbmElem::CONST.contains_map(SrcChips::CONST) } {
             input.view().to_hbm_view(
                 &mut device.tdma,
-                every_chip::<_, SrcChips, _, _, HbmElem>(&mut dst),
+                AllGather::every_chip::<_, SrcChips, _, _, HbmElem>(&mut dst),
             );
         } else if const {
             let all = Elem::CONST.concat(Slice::CONST).concat(Cluster::CONST);
@@ -117,17 +167,25 @@ where
         } {
             input.view().to_hbm_view(
                 &mut device.tdma,
-                every_chip::<_, SrcChips, _, _, OuterJoined<SrcChips, Cluster, Slice, Elem, HbmElem>>(
+                AllGather::every_chip::<_, SrcChips, _, _, m![
+                    { SrcChips },
+                    ({ Symbol<JoinDim<{ JoinPart::OuterAxis }, SrcChips, Cluster, Slice, Elem, HbmElem>> }) % ({ Symbol<JoinDim<{ JoinPart::OuterHalf }, SrcChips, Cluster, Slice, Elem, HbmElem>> }) / ({ Symbol<JoinDim<{ JoinPart::OuterChunk }, SrcChips, Cluster, Slice, Elem, HbmElem>> }),
+                    { HbmElem } % ({ Symbol<JoinDim<{ JoinPart::OuterRest }, SrcChips, Cluster, Slice, Elem, HbmElem>> })
+                ]>(
                     &mut dst,
                 ),
             );
         } else {
-            check_join::<SrcChips, Cluster, Slice, Elem, HbmElem>();
+            AllGather::check::<SrcChips, Cluster, Slice, Elem, HbmElem>();
             input.view().to_hbm_view(
                 &mut device.tdma,
-                every_chip::<_, SrcChips, _, _, Joined<SrcChips, Cluster, Slice, Elem, HbmElem>>(
-                    &mut dst,
-                ),
+                AllGather::every_chip::<
+                    _,
+                    SrcChips,
+                    _,
+                    _,
+                    Joined<SrcChips, Cluster, Slice, Elem, HbmElem>,
+                >(&mut dst),
             );
         }
         dst
@@ -159,17 +217,17 @@ where
         }
         let mut dst = HbmTensor::new();
         if const { HbmElem::CONST.contains_map(SrcChips::CONST) } {
-            copy::<BY, _, _, _, _, _, _, _>(
+            Self::copy(
                 device,
                 input,
-                every_chip::<_, SrcChips, _, _, HbmElem>(&mut dst),
+                AllGather::every_chip::<_, SrcChips, _, _, HbmElem>(&mut dst),
             );
         } else {
-            check_join::<SrcChips, Broadcast<1>, Broadcast<1>, SrcElem, HbmElem>();
-            copy::<BY, _, _, _, _, _, _, _>(
+            AllGather::check::<SrcChips, Broadcast<1>, Broadcast<1>, SrcElem, HbmElem>();
+            Self::copy(
                 device,
                 input,
-                every_chip::<
+                AllGather::every_chip::<
                     _,
                     SrcChips,
                     _,
@@ -179,61 +237,5 @@ where
             );
         }
         dst
-    }
-}
-
-fn every_chip<
-    D: MaterializableScalar,
-    SrcChips: M + 'static,
-    DstChips: M,
-    DstElem: M,
-    ViewElem: M,
->(
-    dst: &mut HbmTensor<D, DstChips, DstElem>,
-) -> HbmTensorViewMut<'_, D, EveryChip<SrcChips>, ViewElem> {
-    // SAFETY: every destination chip receives all source chips' parts.
-    unsafe { dst.view_mut().reshape::<EveryChip<SrcChips>, ViewElem>() }
-}
-
-fn check_join<X: M + 'static, C: M + 'static, S: M + 'static, E: M + 'static, H: M + 'static>() {
-    const {
-        let tail = JoinDim::<{ JoinPart::Tail }, X, C, S, E, H>::SIZE;
-        assert!(
-            tail > 0
-                && H::SIZE.is_multiple_of(tail)
-                && JoinDim::<{ JoinPart::Half }, X, C, S, E, H>::SIZE > 0,
-            "AllGather [Outer, SrcChips, Half, Inner] -> Full join must preserve HBM element volume"
-        );
-    }
-}
-
-const fn resolve_join<
-    SrcChips: M + 'static,
-    C: M + 'static,
-    S: M + 'static,
-    E: M + 'static,
-    HbmElem: M + 'static,
->() -> (Ident, usize, usize, usize) {
-    if HbmElem::CONST.contains_map(SrcChips::CONST) {
-        return (Ident::new("Half"), 1, 1, 1);
-    }
-    let all = E::CONST.concat(S::CONST).concat(C::CONST);
-    match join_axis(all, HbmElem::CONST, SrcChips::SIZE) {
-        Some(found) => found,
-        None => (Ident::new("Half"), 1, 1, 1),
-    }
-}
-
-const fn resolve_outer<
-    X: M + 'static,
-    C: M + 'static,
-    S: M + 'static,
-    E: M + 'static,
-    H: M + 'static,
->() -> (Ident, usize, usize, usize, usize) {
-    let all = E::CONST.concat(S::CONST).concat(C::CONST);
-    match split_join(all, H::CONST, X::SIZE) {
-        Some(found) => found,
-        None => (Ident::new("SplitOuter"), 1, 1, 1, H::SIZE / X::SIZE),
     }
 }

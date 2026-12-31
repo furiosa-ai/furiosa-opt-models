@@ -3,7 +3,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::layout::{BroadcastLayout, Route};
+use super::layout::{Layout, Route};
 
 impl Route<(), (), (), (), ()> {
     pub(super) const fn broadcast1(
@@ -125,7 +125,7 @@ impl Route<(), (), (), (), ()> {
         out_slice: ConstMapping,
         out_time: ConstMapping,
         slice1: usize,
-    ) -> Option<BroadcastLayout> {
+    ) -> Option<Layout> {
         let rem = in_time.size();
         let max_s0 = in_slice.size() / slice1;
         let mut dst_post = 1;
@@ -147,9 +147,10 @@ impl Route<(), (), (), (), ()> {
                         && os1.disjoint(in_slice)
                         && os1.disjoint(in_time)
                     {
-                        return Some(BroadcastLayout {
+                        return Some(Layout {
                             config: SwitchConfig::Broadcast1 { slice1, slice0 },
                             slice1,
+                            src_post: 1,
                             dst_post,
                             permute: true,
                         });
