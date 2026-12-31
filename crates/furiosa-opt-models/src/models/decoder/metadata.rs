@@ -18,7 +18,7 @@ use super::adapters::{Adapter, SLOTS};
 use super::cache::{Spec, Table};
 use super::{Cache, Input, Keep, Limits, Mask, Position, Sequence};
 use crate::Error;
-use crate::models::packed::{PackedArrays, Place, ToDevice};
+use crate::models::packed::{Array, ArrayPack, Place, ToDevice};
 use crate::tensor::{Dtype, Memory, Rows, Running, Tensor, block_on, copy_buffers, device, host};
 use furiosa_opt_kernels::models::decoder::{
     self, ChunkPacking, Config, FIELDS, Head, ItemPacking, KvHeads, Rank, Tiling,
@@ -32,7 +32,7 @@ use std::{collections::HashSet, iter, ops::Range, sync::Arc};
 /// token IDs.
 #[derive(Clone, Debug)]
 pub struct Metadata<X: Memory = device::Dram> {
-    arrays: PackedArrays<X>,
+    arrays: ArrayPack<X>,
     /// The launches, in the order they run.
     pub(super) launches: Arc<[Launch]>,
     /// Each sequence's rows of the flat input.
@@ -49,7 +49,7 @@ impl Metadata<host::Dram> {
     }
 
     /// This call's metadata over `arrays` on a device.
-    fn with(&self, arrays: PackedArrays) -> Metadata {
+    fn with(&self, arrays: ArrayPack) -> Metadata {
         Metadata {
             arrays,
             launches: Arc::clone(&self.launches),
@@ -79,27 +79,15 @@ impl Place for Metadata<host::Dram> {
 
 /// One launch of a call.
 #[derive(Debug)]
-pub(super) struct Launch {
-    /// Its arrays among the metadata's, the first of them its rows' token IDs.
-    pub(super) arrays: Range<usize>,
+pub(crate) struct Launch {
+    /// The number of arrays it reads, the first of them its rows' token IDs.
+    arrays: usize,
     /// Runs of the flat input's rows and the launch's rows they fill.
-    pub(super) rows: Vec<(Range<usize>, Range<usize>)>,
+    rows: Vec<(Range<usize>, Range<usize>)>,
     /// The rows it returns, each by its place in the launch's output and among the call's kept rows.
-    pub(super) kept: Vec<(usize, usize)>,
+    kept: Vec<(usize, usize)>,
     /// The adapter of each slot it uses.
     pub(super) adapters: Vec<Adapter>,
-}
-
-/// What the host makes of one launch of a part.
-pub(crate) struct Plan {
-    /// The rows it runs, as requests of the part and ranges of each one's rows.
-    pub(super) rows: Vec<(usize, Range<usize>)>,
-    /// Rows of its token array.
-    pub(super) capacity: usize,
-    /// The arrays it reads after its token IDs, each its values and the words the launch may read.
-    pub(super) arrays: Vec<(Vec<i32>, usize)>,
-    /// The rows it returns, each by its place in the launch's output and among the part's kept rows.
-    pub(super) kept: Vec<(usize, usize)>,
 }
 
 impl Launch {
@@ -172,8 +160,8 @@ impl Metadata {
         let mut views = self.arrays.unpack()?.into_iter();
         let written = (self.launches.iter().zip(&tokens))
             .map(|(launch, tokens)| {
-                PackedArrays::next_view(&mut views)?;
-                let mut own = views.by_ref().take(launch.arrays.len() - 1);
+                ArrayPack::next_view(&mut views)?;
+                let mut own = views.by_ref().take(launch.arrays - 1);
                 submit(&mut *device, tokens, &launch.adapters, &mut own)
             })
             .collect::<Result<_, Error>>()?;
@@ -186,9 +174,11 @@ impl Metadata {
         let row = Rows::<i32, m![1]>::bytes();
         let bytes = |rows: &Range<usize>| rows.start * row..rows.end * row;
         let views = self.arrays.unpack()?;
+        let mut first = 0;
         let (mut tokens, mut sources, mut targets) = (Vec::new(), Vec::new(), Vec::new());
         for launch in self.launches.iter() {
-            let own = &views[launch.arrays.start];
+            let own = &views[first];
+            first += launch.arrays;
             // A lone run of the envelope's rows is read in place, sparing a copy.
             if let [(read, _)] = &launch.rows[..]
                 && read.start == 0
@@ -254,6 +244,8 @@ pub(crate) struct Packed<'a> {
     rows: Vec<(Range<usize>, Range<usize>)>,
     /// The part's rows the call returns, in the order it returns them.
     kept: Vec<usize>,
+    /// The rows the parts before it return.
+    returned: usize,
     /// The distinct adapters the requests run with, in slot order.
     adapters: Vec<&'a Adapter>,
     /// The one of `adapters` each of the part's rows runs with.
@@ -451,6 +443,7 @@ impl<'a> Packed<'a> {
                 requests,
                 rows,
                 kept: kept.into_iter().map(|(_, row)| row).collect(),
+                returned: (parts.last()).map_or(0, |last: &Self| last.returned + last.kept.len()),
                 adapters,
                 slots,
             });
@@ -459,42 +452,19 @@ impl<'a> Packed<'a> {
     }
 
     /// The metadata of the call of `sequences` on `caches`, one for each spec of `limits` in order,
-    /// each part of which `plan` makes launches of; refuses a call the decoder does not serve.
+    /// each part of which `pack` makes launches of; refuses a call the decoder does not serve.
     pub(super) fn metadata(
         sequences: &'a [Sequence],
         limits: &Limits,
         caches: &[&Cache],
-        plan: impl Fn(&Self) -> Result<Vec<Plan>, Error>,
+        pack: impl Fn(&Self) -> Result<Vec<(Vec<Array>, Launch)>, Error>,
     ) -> Result<Metadata<host::Dram>, Error> {
-        let (mut arrays, mut launches, mut kept) = (Vec::new(), Vec::new(), 0);
+        let (mut arrays, mut launches) = (Vec::new(), Vec::new());
         for part in Self::partition(sequences, limits, caches)? {
-            for plan in plan(&part)? {
-                let (first, mut end) = (arrays.len(), 0);
-                let mut rows: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-                for (request, own) in plan.rows {
-                    let (from, start) = (part.rows[request].0.start, end);
-                    end += own.len();
-                    let (read, filled) = (from + own.start..from + own.end, start..end);
-                    match rows.last_mut() {
-                        Some(last) if last.0.end == read.start && last.1.end == filled.start => {
-                            last.0.end = read.end;
-                            last.1.end = filled.end;
-                        }
-                        _ => rows.push((read, filled)),
-                    }
-                }
-                arrays.push((vec![0; plan.capacity], plan.capacity));
-                arrays.extend(plan.arrays);
-                launches.push(Launch {
-                    arrays: first..arrays.len(),
-                    rows,
-                    kept: (plan.kept.iter())
-                        .map(|&(from, to)| (from, kept + to))
-                        .collect(),
-                    adapters: part.adapters.iter().copied().cloned().collect(),
-                });
+            for (own, launch) in pack(&part)? {
+                arrays.extend(own);
+                launches.push(launch);
             }
-            kept += part.kept.len();
         }
         if arrays.iter().any(|(values, words)| values.len() > *words) {
             return Err(Error::invalid(
@@ -510,7 +480,7 @@ impl<'a> Packed<'a> {
             })
             .collect();
         Ok(Metadata {
-            arrays: PackedArrays::pack(&arrays)?,
+            arrays: ArrayPack::pack(&arrays)?,
             launches: launches.into(),
             sequences: spans,
             counts: caches.iter().map(|cache| cache.count()).collect(),
@@ -522,11 +492,46 @@ impl<'a> Packed<'a> {
         &self.adapters
     }
 
+    /// One launch of the part that reads `arrays`, the first of them its rows' token IDs. It runs
+    /// `rows`, each a request and a range of its rows, and returns `kept` as [`Self::kept`] does.
+    pub(super) fn launch(
+        &self,
+        arrays: Vec<Array>,
+        rows: impl IntoIterator<Item = (usize, Range<usize>)>,
+        kept: Vec<(usize, usize)>,
+    ) -> (Vec<Array>, Launch) {
+        let mut end = 0;
+        let mut runs: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        for (request, own) in rows {
+            let (from, start) = (self.rows[request].0.start, end);
+            end += own.len();
+            let (read, filled) = (from + own.start..from + own.end, start..end);
+            match runs.last_mut() {
+                Some(last) if last.0.end == read.start && last.1.end == filled.start => {
+                    last.0.end = read.end;
+                    last.1.end = filled.end;
+                }
+                _ => runs.push((read, filled)),
+            }
+        }
+        let launch = Launch {
+            arrays: arrays.len(),
+            rows: runs,
+            kept,
+            adapters: self.adapters.iter().copied().cloned().collect(),
+        };
+        (arrays, launch)
+    }
+
     /// The part as one launch over dimensions `C`: its live rows, its operands on the one cache it
     /// holds, and the rows of each adapter slot. It refuses a part the launch cannot hold.
-    pub(super) fn finish<const C: Config>(&self, batch_invariant: bool) -> Result<Plan, Error> {
+    pub(super) fn finish<const C: Config>(
+        &self,
+        batch_invariant: bool,
+    ) -> Result<(Vec<Array>, Launch), Error> {
         let live = self.rows.last().map_or(0, |(_, filled)| filled.end);
-        let mut arrays = vec![(vec![Self::word(live)?], 1)];
+        let capacity = decoder::Capacity::SIZE;
+        let mut arrays = vec![(vec![0; capacity], capacity), (vec![Self::word(live)?], 1)];
         arrays.extend(self.operands::<
             decoder::Capacity,
             decoder::Reach,
@@ -545,15 +550,11 @@ impl<'a> Packed<'a> {
                 &self.slots,
             ));
         }
-        Ok(Plan {
-            rows: (self.rows.iter().enumerate())
-                .map(|(request, (_, filled))| (request, 0..filled.len()))
-                .collect(),
-            capacity: decoder::Capacity::SIZE,
-            arrays,
-            // The launch writes the rows it selects one after another.
-            kept: (0..self.kept.len()).map(|at| (at, at)).collect(),
-        })
+        let rows =
+            (self.rows.iter().enumerate()).map(|(request, (_, filled))| (request, 0..filled.len()));
+        // The launch writes the rows it selects one after another.
+        let kept = (0..self.kept.len()).map(|at| (at, self.returned + at));
+        Ok(self.launch(arrays, rows, kept.collect()))
     }
 
     /// The requests on cache `cache`, in row order.
@@ -562,13 +563,13 @@ impl<'a> Packed<'a> {
     }
 
     /// The rows the call returns among a launch's `rows`, each a row of the part, by its place in the
-    /// launch and among the part's kept ones.
+    /// launch and among the call's kept ones.
     pub(super) fn kept(&self, rows: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
         (rows.enumerate())
             .flat_map(|(at, row)| {
                 (self.kept.iter().enumerate())
                     .filter(move |&(_, &kept)| kept == row)
-                    .map(move |(index, _)| (at, index))
+                    .map(move |(index, _)| (at, self.returned + index))
             })
             .collect()
     }
@@ -588,7 +589,7 @@ impl<'a> Packed<'a> {
         &self,
         cache: usize,
         batch_invariant: bool,
-    ) -> Result<Vec<(Vec<i32>, usize)>, Error> {
+    ) -> Result<Vec<Array>, Error> {
         let [positions, slots] = self.writes::<Capacity, Reach, KvHeads, Head>(cache)?;
         let (segments, history) = self.items(cache, batch_invariant)?;
         let chunks = self.chunks::<Sequences, KvHeads, Head, W>(cache, batch_invariant)?;
@@ -1316,15 +1317,9 @@ mod tests {
                 .collect();
             Ok(rows
                 .chunks(2)
-                .map(|chunk| Plan {
-                    rows: chunk.to_vec(),
-                    capacity: 2,
-                    arrays: vec![(vec![chunk.len() as i32], 1)],
-                    kept: part.kept(
-                        chunk
-                            .iter()
-                            .map(|(at, r)| requests[*at].rows.start + r.start),
-                    ),
+                .map(|chunk| {
+                    let kept = (chunk.iter()).map(|(at, r)| requests[*at].rows.start + r.start);
+                    part.launch(vec![(vec![0; 2], 2)], chunk.to_vec(), part.kept(kept))
                 })
                 .collect())
         })?;
@@ -1501,7 +1496,7 @@ mod tests {
     fn returning(kept: &[&[(usize, usize)]]) -> Vec<Launch> {
         (kept.iter())
             .map(|rows| Launch {
-                arrays: 0..0,
+                arrays: 0,
                 rows: Vec::new(),
                 kept: rows.to_vec(),
                 adapters: Vec::new(),
@@ -1651,6 +1646,7 @@ mod tests {
             requests: vec![requests],
             rows: Vec::new(),
             kept: kept.to_vec(),
+            returned: 0,
             adapters: Vec::new(),
             slots: Vec::new(),
         }

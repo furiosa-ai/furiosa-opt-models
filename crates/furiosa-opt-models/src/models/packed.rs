@@ -1,7 +1,7 @@
 //! The arrays a call reads beside its input and parameters, packed on the host and placed on a device
 //! in one transfer.
 //!
-//! - A model's metadata owns the [`PackedArrays`] its launches read, beside what the host keeps of the
+//! - A model's metadata owns the [`ArrayPack`] its launches read, beside what the host keeps of the
 //!   call.
 //! - Both [`Place`] on a device: [`ToDevice`] is the copy, into new memory or into metadata placed
 //!   before.
@@ -17,17 +17,20 @@ use std::sync::Arc;
 /// than one from an aligned start.
 const ALIGNMENT: usize = 256;
 
+/// The values of an array and the words its launch may read.
+pub(crate) type Array = (Vec<i32>, usize);
+
 /// The I32 arrays of one call in memory `X`, one after another.
 #[derive(Clone, Debug)]
-pub(crate) struct PackedArrays<X: Memory = device::Dram> {
+pub(crate) struct ArrayPack<X: Memory = device::Dram> {
     values: Tensor<X>,
     /// Where each array lies, with room for as many values as its launch may read.
     ranges: Arc<[Range<usize>]>,
 }
 
-impl PackedArrays<host::Dram> {
-    /// Packs `arrays`, each its values and the words its launch may read.
-    pub(crate) fn pack(arrays: &[(Vec<i32>, usize)]) -> Result<Self, Error> {
+impl ArrayPack<host::Dram> {
+    /// Packs `arrays` in order.
+    pub(crate) fn pack(arrays: &[Array]) -> Result<Self, Error> {
         // Each array starts past the values of the one before it: a launch reads an array only
         // within its values, so the room left past them may overlap the arrays after it.
         let mut bytes = Vec::<u8>::new();
@@ -51,7 +54,7 @@ impl PackedArrays<host::Dram> {
     }
 }
 
-impl PackedArrays {
+impl ArrayPack {
     /// A view of each array, in the order they were packed.
     pub(crate) fn unpack(&self) -> Result<Vec<HbmBuffer>, Error> {
         (self.ranges.iter())
@@ -91,11 +94,11 @@ pub trait Place: Sized {
     }
 }
 
-impl Place for PackedArrays<host::Dram> {
-    type Placed = PackedArrays;
+impl Place for ArrayPack<host::Dram> {
+    type Placed = ArrayPack;
 
-    fn empty(device: &Device, host: &Self) -> Result<PackedArrays, Error> {
-        Ok(PackedArrays {
+    fn empty(device: &Device, host: &Self) -> Result<ArrayPack, Error> {
+        Ok(ArrayPack {
             values: Tensor::<device::Dram>::empty(device, vec![host.span()], Dtype::U8)?,
             ranges: Arc::clone(&host.ranges),
         })
@@ -104,7 +107,7 @@ impl Place for PackedArrays<host::Dram> {
     fn fill(
         &self,
         device: &mut Device,
-        placed: &mut PackedArrays,
+        placed: &mut ArrayPack,
     ) -> Result<Running<()>, prelude::Error> {
         if placed.values.buffer().size() < self.span() {
             return Err(prelude::Error::Invalid(
@@ -202,14 +205,14 @@ mod tests {
     async fn places_every_array_in_one_copy() -> Result<(), Error> {
         for chips in [1, 2] {
             let mut device = furiosa_opt_kernels::tests::open(Topology { chips, pes: 8 });
-            let packed = PackedArrays::pack(&[(vec![7], 1), (vec![1, 2, 3], 70), (vec![9; 4], 4)])?;
+            let packed = ArrayPack::pack(&[(vec![7], 1), (vec![1, 2, 3], 70), (vec![9; 4], 4)])?;
             let awaited = packed.to_device(&mut device).await?;
             let submitted = packed.to_device(&mut device).submit().await?;
             let mut reused = Place::empty(&device, &packed)?;
             let copy = packed.to_device(&mut device).output(&mut reused).submit();
             copy.await?;
             // A smaller call leaves the memory's room to the larger one after it.
-            let small = PackedArrays::pack(&[(vec![5], 1)])?;
+            let small = ArrayPack::pack(&[(vec![5], 1)])?;
             for call in [&small, &packed] {
                 call.to_device(&mut device).output(&mut reused).await?;
             }
@@ -222,11 +225,11 @@ mod tests {
                     assert!(held.iter().all(|chip| chip.starts_with(values)), "{held:?}");
                 }
             }
-            let long = PackedArrays::pack(&[(vec![0; 256], 256)])?;
+            let long = ArrayPack::pack(&[(vec![0; 256], 256)])?;
             let mut short = Place::empty(&device, &packed)?;
             let refused = long.to_device(&mut device).output(&mut short).await;
             assert!(matches!(refused, Err(prelude::Error::Invalid(_))));
-            let none = PackedArrays::pack(&[])?.to_device(&mut device).await?;
+            let none = ArrayPack::pack(&[])?.to_device(&mut device).await?;
             assert!(none.unpack()?.is_empty());
         }
         Ok(())

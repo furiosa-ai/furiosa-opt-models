@@ -3,7 +3,7 @@
 
 use super::Image;
 use crate::Error;
-use crate::models::packed::{PackedArrays, Place, ToDevice};
+use crate::models::packed::{ArrayPack, Place, ToDevice};
 use crate::tensor::{Memory, Rows, Running, device, host};
 use furiosa_opt_kernels::modules::multimodal::{self, Coordinate};
 use furiosa_opt_std::prelude::{self, *};
@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// and each patch's place in the position table.
 #[derive(Clone, Debug)]
 pub struct Metadata<X: Memory = device::Dram> {
-    pub(super) arrays: PackedArrays<X>,
+    pub(super) arrays: ArrayPack<X>,
     /// The rows of each image.
     pub(super) images: Arc<[usize]>,
     /// The launches, in the order they run.
@@ -37,7 +37,7 @@ impl Metadata<host::Dram> {
     }
 
     /// This call's metadata over `arrays` on a device.
-    fn with(&self, arrays: PackedArrays) -> Metadata {
+    fn with(&self, arrays: ArrayPack) -> Metadata {
         Metadata {
             arrays,
             images: Arc::clone(&self.images),
@@ -77,7 +77,7 @@ impl Metadata<host::Dram> {
             }
         }
         Ok(Self {
-            arrays: PackedArrays::pack(&arrays)?,
+            arrays: ArrayPack::pack(&arrays)?,
             images: counts.into(),
             launches: batches.into(),
         })

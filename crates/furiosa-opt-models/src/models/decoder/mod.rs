@@ -40,11 +40,12 @@ pub(crate) use dense::Adapting;
 
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Quantization, View};
+use crate::models::packed::Array;
 use crate::models::{self, parameters};
 use crate::registry;
 use crate::tensor::{Dtype, Tensor, host};
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
-use metadata::{Packed, Plan};
+use metadata::{Launch, Packed};
 use std::any::Any;
 use std::marker::ConstParamTy;
 use std::num::NonZeroUsize;
@@ -79,8 +80,9 @@ pub(crate) struct Program {
     pub(crate) limits: fn(bool) -> Limits,
     /// The adapter a checkpoint holds, for a decoder whose projections take one.
     pub(crate) adapter: Option<fn(&Checkpoint) -> Result<Adapter<host::Storage>, Error>>,
-    /// The launches of one part of a call in the order they run, batch-invariant or not.
-    pub(crate) pack: fn(&Packed<'_>, bool) -> Result<Vec<Plan>, Error>,
+    /// The launches of one part of a call in the order they run, each after the arrays it reads,
+    /// batch-invariant or not.
+    pub(crate) pack: fn(&Packed<'_>, bool) -> Result<Vec<(Vec<Array>, Launch)>, Error>,
     /// How its parameters move, read by a prefix and a quantization.
     pub(crate) ops: &'static parameters::Ops,
     /// Runs a call on its loaded parameters, its token IDs, its metadata and the caches its limits

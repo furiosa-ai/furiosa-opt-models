@@ -5,7 +5,7 @@ use super::metadata::Metadata;
 use super::{AdapterLimits, Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::packed::PackedArrays;
+use crate::models::packed::ArrayPack;
 use crate::models::{Constants, parameters, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::Module;
@@ -236,7 +236,7 @@ fn run<O: Kept, const C: Config>(
     };
     let blocks = cache.blocks_mut(Blocks::<KvHeads, Head>::from_buffers)?;
     metadata.run::<O::Element, O::Row>(device, ids, |device, tokens, adapters, mut views| {
-        let live = alias(&PackedArrays::next_view(&mut views)?, ..)?;
+        let live = alias(&ArrayPack::next_view(&mut views)?, ..)?;
         let operands = operands::<C>(&mut views, masks)?;
         let mut input = decoder::Input {
             tokens: alias(tokens, ..)?,
@@ -288,7 +288,7 @@ fn operands<const C: Config>(
     views: &mut impl Iterator<Item = HbmBuffer>,
     masks: &Masks<decoder::Windows<C>>,
 ) -> Result<decoder::Operands<C>, Error> {
-    let mut next = || PackedArrays::next_view(views).map_err(io::Error::other);
+    let mut next = || ArrayPack::next_view(views).map_err(io::Error::other);
     Ok(key_value::Operands {
         batch: key_value::Batch {
             positions: alias(&next()?, ..)?,

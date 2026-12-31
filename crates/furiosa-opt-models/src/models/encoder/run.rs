@@ -4,7 +4,7 @@ use super::metadata::{Batch, ItemRows, Metadata};
 use super::{Clip, Image, Options};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer, View, tree};
-use crate::models::packed::PackedArrays;
+use crate::models::packed::ArrayPack;
 use crate::models::{parameters, submit, typed};
 use crate::registry::Entry;
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
@@ -161,8 +161,8 @@ where
     let envelopes = [E::SmallRows::SIZE, E::LargeRows::SIZE];
     let run = |device: &mut Device, envelope, buffers: [&HbmBuffer; 2]| {
         let offsets = [
-            PackedArrays::next_view(&mut views)?,
-            PackedArrays::next_view(&mut views)?,
+            ArrayPack::next_view(&mut views)?,
+            ArrayPack::next_view(&mut views)?,
         ];
         if envelope == E::SmallRows::SIZE {
             embed_patches::<E, E::SmallRows>(encoder, device, buffers, &offsets)

@@ -2,11 +2,11 @@
 //!
 //! Each row brings its own cache slot and history: the blocks of the positions it attends.
 
-use super::metadata::{Metadata, Packed, Plan};
+use super::metadata::{Launch, Metadata, Packed};
 use super::{Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::packed::PackedArrays;
+use crate::models::packed::{Array, ArrayPack};
 use crate::models::{parameters, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
@@ -75,7 +75,7 @@ fn bind<W: AxisName, R: AxisName>(
     views: &mut dyn Iterator<Item = HbmBuffer>,
 ) -> Result<Reads<W, R>, Error> {
     let mut views = views;
-    let mut next = || PackedArrays::next_view(&mut views);
+    let mut next = || ArrayPack::next_view(&mut views);
     Ok(Reads {
         slots: alias(&next()?, ..)?,
         blocks: alias(&next()?, ..)?,
@@ -112,8 +112,8 @@ fn rotation<Rotated: AxisName, R: AxisName>(
 ) -> Result<Rotation<Rotated, Chip, R>, Error> {
     let mut views = views;
     Ok(Rotation {
-        low: alias(&PackedArrays::next_view(&mut views)?, ..)?,
-        high: alias(&PackedArrays::next_view(&mut views)?, ..)?,
+        low: alias(&ArrayPack::next_view(&mut views)?, ..)?,
+        high: alias(&ArrayPack::next_view(&mut views)?, ..)?,
     })
 }
 
@@ -138,12 +138,12 @@ fn limits<FullWindows: AxisName, const S: usize, const F: usize>(
 }
 
 /// The launches of a call whose rows rotate by each of `frequencies` in turn and read the arrays that
-/// `reads` makes of a launch's rows, one for each group.
-fn stage<R: AxisName>(
+/// `reads` makes of a launch's rows, one for each group, then their [`passes`].
+fn stage<R: AxisName, Own: AxisName, Global: AxisName>(
     packed: &Packed<'_>,
     frequencies: &[&[f32]],
-    reads: [fn(&[(usize, &[u32])]) -> [(Vec<i32>, usize); 5]; 2],
-) -> Vec<Plan> {
+    reads: [fn(&[(usize, &[u32])]) -> [Array; 5]; 2],
+) -> Vec<(Vec<Array>, Launch)> {
     let requests = packed.requests(0);
     let rows: Vec<_> = (requests.iter().enumerate())
         .flat_map(|(at, request)| (0..request.rows.len()).map(move |row| (at, row..row + 1)))
@@ -171,18 +171,14 @@ fn stage<R: AxisName>(
                     .collect();
                 reads(&rows)
             });
-            let arrays = [(vec![runs.len() as i32], 1)]
+            let mut arrays: Vec<_> = [(vec![0; R::SIZE], R::SIZE), (vec![runs.len() as i32], 1)]
                 .into_iter()
                 .chain(rotations)
                 .chain(reads)
                 .collect();
+            arrays.extend(passes::<R, Own, Global>(&arrays));
             let call = (runs.iter()).map(|(at, range)| requests[*at].rows.start + range.start);
-            Plan {
-                rows: runs.to_vec(),
-                capacity: R::SIZE,
-                arrays,
-                kept: packed.kept(call),
-            }
+            packed.launch(arrays, runs.to_vec(), packed.kept(call))
         })
         .collect()
 }
@@ -227,7 +223,7 @@ where
     let sliding = sliding.blocks_mut(layers::<SH, SD, S>)?;
     let full = full.blocks_mut(layers::<FH, FD, F>)?;
     metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
-        let live = alias(&PackedArrays::next_view(&mut views)?, ..)?;
+        let live = alias(&ArrayPack::next_view(&mut views)?, ..)?;
         let rows = rows::Operands {
             rotation: rotations(views)?,
             sliding: bind(views)?,
@@ -245,11 +241,11 @@ where
     })
 }
 
-/// The most windows after its first that a row of each pass attends, of both groups of a launch of `R`
-/// rows, whose passes are of `Own` rows and of `Global`.
-fn passes<R: AxisName, Own: AxisName, Global: AxisName>(launch: &Plan) -> [(Vec<i32>, usize); 2] {
+/// The most windows after its first that a row of each pass attends, of both groups that `arrays`
+/// end with, for a launch of `R` rows whose passes are of `Own` rows and of `Global`.
+fn passes<R: AxisName, Own: AxisName, Global: AxisName>(arrays: &[Array]) -> [Array; 2] {
     const { assert!(PASS.is_multiple_of(Own::SIZE) && PASS.is_multiple_of(Global::SIZE)) };
-    let [.., (own, _), _, _, _, _, (global, _)] = &launch.arrays[..] else {
+    let [.., (own, _), _, _, _, _, (global, _)] = arrays else {
         unreachable!("a launch reads the arrays of both groups");
     };
     [(own, Own::SIZE), (global, Global::SIZE)].map(|(rest, rows)| {
@@ -309,11 +305,7 @@ impl Entry {
                             reads::<KvHeads, Head, FullWindows, Batch>(rows, usize::MAX)
                         },
                     ];
-                    let mut launches = stage::<Batch>(packed, &[pairs.pairs()], reads);
-                    for launch in &mut launches {
-                        launch.arrays.extend(passes::<Batch, Pass, Pass>(launch));
-                    }
-                    Ok(launches)
+                    Ok(stage::<Batch, Pass, Pass>(packed, &[pairs.pairs()], reads))
                 },
                 ops: const { &parameters::Ops::tree::<K, ()>() },
                 forward: |parameters, device, ids, metadata, caches| {
@@ -327,8 +319,7 @@ impl Entry {
                         rotation,
                         |rows, mut views| {
                             let mut longest = || {
-                                alias(&PackedArrays::next_view(&mut views)?, ..)
-                                    .map_err(Error::from)
+                                alias(&ArrayPack::next_view(&mut views)?, ..).map_err(Error::from)
                             };
                             Ok(Operands {
                                 rows,
@@ -394,14 +385,8 @@ impl Entry {
                             reads::<full::Heads, full::Head, full::Windows, Batch>(rows, usize::MAX)
                         },
                     ];
-                    let mut launches =
-                        stage::<Batch>(packed, &[own.pairs(), global.pairs()], reads);
-                    for launch in &mut launches {
-                        launch
-                            .arrays
-                            .extend(passes::<Batch, SlidingPass, FullPass>(launch));
-                    }
-                    Ok(launches)
+                    let pairs = [own.pairs(), global.pairs()];
+                    Ok(stage::<Batch, SlidingPass, FullPass>(packed, &pairs, reads))
                 },
                 ops: const { &parameters::Ops::tree::<K, ()>() },
                 forward: |parameters, device, ids, metadata, caches| {
@@ -422,8 +407,8 @@ impl Entry {
                             Ok(Operands {
                                 rows,
                                 longest: (
-                                    alias(&PackedArrays::next_view(&mut views)?, ..)?,
-                                    alias(&PackedArrays::next_view(&mut views)?, ..)?,
+                                    alias(&ArrayPack::next_view(&mut views)?, ..)?,
+                                    alias(&ArrayPack::next_view(&mut views)?, ..)?,
                                 ),
                             })
                         },
@@ -486,16 +471,11 @@ mod tests {
             for (values, words) in &arrays {
                 assert_eq!(values.len() * Batch::SIZE, words * count);
             }
-            let launch = Plan {
-                rows: Vec::new(),
-                capacity: Batch::SIZE,
-                arrays: [arrays.clone(), arrays].concat(),
-                kept: Vec::new(),
-            };
+            let arrays = [arrays.clone(), arrays].concat();
             let mut expected = vec![0; Batch::SIZE / PASS];
             expected[last] = (WINDOW / KEYS) as i32 - 1;
             type Pass = muse_glimmer::Pass;
-            for (longest, _) in passes::<Batch, Pass, Pass>(&launch) {
+            for (longest, _) in passes::<Batch, Pass, Pass>(&arrays) {
                 assert_eq!(longest, expected);
             }
         }

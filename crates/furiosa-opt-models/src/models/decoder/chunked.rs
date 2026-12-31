@@ -1,11 +1,11 @@
 //! Decoders whose launches each attend one prompt chunk, or rows that each attend alone over their
 //! history: Mistral-NeMo, on two chips.
 
-use super::metadata::{Metadata, Packed, Plan, Request};
+use super::metadata::{Launch, Metadata, Packed, Request};
 use super::{Cache, Check, Entry, Kind, Limits, Program, cache};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::packed::PackedArrays;
+use crate::models::packed::{Array, ArrayPack};
 use crate::models::{parameters, submit, typed};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
@@ -80,8 +80,8 @@ impl Work {
         Wide::SIZE * REACH / keys.next_power_of_two().max(REACH)
     }
 
-    /// The launch.
-    fn stage(self, packed: &Packed<'_>, tiling: Tiling) -> Plan {
+    /// The launch, after the arrays it reads.
+    fn stage(self, packed: &Packed<'_>, tiling: Tiling) -> (Vec<Array>, Launch) {
         let requests = packed.requests(0);
         let (rows, chunk) = match self {
             Self::Chunk(at) => (vec![(at, 0..requests[at].rows.len())], Some(&requests[at])),
@@ -119,6 +119,7 @@ impl Work {
         let mut picked: Vec<_> = kept.iter().map(|&(at, _)| at as i32).collect();
         picked.resize(MaxRows::SIZE, 0);
         let arrays = [
+            (vec![0; MaxRows::SIZE], MaxRows::SIZE),
             (vec![each().count() as i32], 1),
             (vec![kept.len() as i32], 1),
             (picked, MaxRows::SIZE),
@@ -135,12 +136,7 @@ impl Work {
         .collect();
         // The launch writes the selected rows' tokens one after another.
         let kept = kept.iter().map(|&(_, index)| index).enumerate().collect();
-        Plan {
-            rows,
-            capacity: MaxRows::SIZE,
-            arrays,
-            kept,
-        }
+        packed.launch(arrays, rows, kept)
     }
 }
 
@@ -231,7 +227,7 @@ where
     let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
     metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
         // A launch's operands, in the order `Work::stage` lists them.
-        let mut next = || PackedArrays::next_view(&mut views).map_err(io::Error::other);
+        let mut next = || ArrayPack::next_view(&mut views).map_err(io::Error::other);
         let input = Input {
             tokens: alias(tokens, ..)?,
             live: alias(&next()?, ..)?,
