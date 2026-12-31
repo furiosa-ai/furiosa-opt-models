@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import re
 import sys
@@ -66,6 +67,39 @@ def test_development_only_node_bundle_is_rejected_only_in_product_scope(
     unclassified = npm_scope_issue("development", False, "24.19.0")
     assert unclassified is not None
     assert unclassified[2] == "Unresolved"
+
+
+def test_source_reviewed_wheel_license_evidence_checks_archive_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wheel license evidence is read from the pinned wheel without extraction."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import audit_python_license_metadata as metadata
+
+    license_path = "example-1.2.3.dist-info/licenses/LICENSE"
+    license_text = b"MIT License\nCopyright 2026 Example\n"
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as wheel:
+        wheel.writestr(license_path, license_text)
+    archive_bytes = archive.getvalue()
+
+    monkeypatch.setattr(
+        metadata.urllib.request,
+        "urlopen",
+        lambda request, timeout: io.BytesIO(archive_bytes),
+    )
+    clarification = {
+        "artifact-url": "https://example.test/example-1.2.3-py3-none-any.whl",
+        "artifact-sha256": hashlib.sha256(archive_bytes).hexdigest(),
+        "evidence-file": license_path,
+        "evidence-sha256": hashlib.sha256(license_text).hexdigest(),
+        "evidence-url": "https://example.test/example-1.2.3-py3-none-any.whl",
+    }
+
+    assert metadata.verified_license_evidence(clarification) == (
+        "LICENSE",
+        license_text,
+    )
 
 
 def test_rust_license_report_deduplicates_text_and_keeps_attributions(

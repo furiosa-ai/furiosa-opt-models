@@ -12,6 +12,7 @@ import tarfile
 import tomllib
 import urllib.error
 import urllib.request
+import zipfile
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -233,11 +234,22 @@ def verified_license_evidence(clarification: dict[str, str]) -> tuple[str, bytes
         evidence_path = Path(evidence_file)
         if evidence_path.is_absolute() or ".." in evidence_path.parts:
             raise ValueError("unsafe archive license evidence path")
-        with tarfile.open(fileobj=io.BytesIO(artifact), mode="r:*") as source:
-            member = source.extractfile(evidence_file)
-            if member is None:
-                raise ValueError(f"license file {evidence_file!r} is missing from {download_url}")
-            license_text = member.read()
+        if zipfile.is_zipfile(io.BytesIO(artifact)):
+            with zipfile.ZipFile(io.BytesIO(artifact)) as source:
+                try:
+                    license_text = source.read(evidence_file)
+                except KeyError as error:
+                    raise ValueError(
+                        f"license file {evidence_file!r} is missing from {download_url}"
+                    ) from error
+        else:
+            with tarfile.open(fileobj=io.BytesIO(artifact), mode="r:*") as source:
+                member = source.extractfile(evidence_file)
+                if member is None:
+                    raise ValueError(
+                        f"license file {evidence_file!r} is missing from {download_url}"
+                    )
+                license_text = member.read()
         filename = evidence_path.name
     else:
         license_text = artifact
