@@ -207,13 +207,13 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Weight<I,
             for tile in 1..<Tiles<I, O> as M>::SIZE {
                 let held = next;
                 next = self.load(device, tile);
-                stream(device, &held, (&lanes, &factor), &mut output, tile - 1);
+                Height::<I, O>::stream(device, &held, (&lanes, &factor), &mut output, tile - 1);
             }
             let last = const { <Tiles<I, O> as M>::SIZE - 1 };
-            stream(device, &next, (&lanes, &factor), &mut output, last);
+            Height::<I, O>::stream(device, &next, (&lanes, &factor), &mut output, last);
         } else {
             let mut meet = |device: &mut Device, landed: &Landed<I, O>, tile: usize| {
-                let weight = restore(device, landed);
+                let weight = Height::<I, O>::restore(device, landed);
                 for wave in 0..live.count::<live::Rows<32>>() {
                     let lanes: Lanes<I, O, R, Eights<R>> = contramap::<
                         TrfTensor<_, _, _, _, _, _>,
@@ -227,7 +227,7 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Weight<I,
                                 wave,
                             ),
                     );
-                    multiply(
+                    Height::<I, O>::multiply(
                         device,
                         &weight,
                         (&lanes, &factor),
@@ -248,43 +248,29 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Weight<I,
     }
 }
 
-/// Inputs of a row that one slice holds: of the parts whose 32 rows fit one bank of the tensor
-/// registers, the widest that leaves the fewest slices empty.
-const fn part(inputs: usize) -> usize {
-    let (mut best, mut fill, mut part) = (0, 0, PANEL);
-    while 32 * part * 2 <= TRF / 2 {
-        if inputs.is_multiple_of(part) && inputs / part <= SLICES {
-            let used = SLICES * (inputs / part) / (inputs / part).next_power_of_two();
-            if used >= fill {
-                (best, fill) = (part, used);
-            }
+impl<I: AxisName> Part<I> {
+    /// The live rows of `rows` in every output owner's slices, eight a transfer.
+    #[inline(always)]
+    pub(crate) fn stage<R: AxisName>(
+        device: &mut Device,
+        live: Live<(), R>,
+        rows: &Rows<R, I>,
+    ) -> Staged<I, R> {
+        let mut staged = Staged::<I, R>::new();
+        for at in 0..live.count::<Eight>() {
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    rows.view()
+                        .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, I]>(at),
+                    staged
+                        .view_mut()
+                        .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, { Inputs<I> }]>(at),
+                ),
+            );
         }
-        part += PANEL;
+        staged
     }
-    assert!(best != 0, "a row is whole panels of 128 inputs");
-    best
-}
-
-/// The live rows of `rows` in every output owner's slices, eight a transfer.
-pub(crate) fn stage<I: AxisName, R: AxisName>(
-    device: &mut Device,
-    live: Live<(), R>,
-    rows: &Rows<R, I>,
-) -> Staged<I, R> {
-    let mut staged = Staged::<I, R>::new();
-    for at in 0..live.count::<Eight>() {
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                rows.view()
-                    .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, I]>(at),
-                staged
-                    .view_mut()
-                    .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, { Inputs<I> }]>(at),
-            ),
-        );
-    }
-    staged
 }
 
 /// The live rows, `T` a pass, with each element replaced by its E2M1 code times its block's E4M3
@@ -348,168 +334,173 @@ impl<T: AxisName, C: M, S: M, R: AxisName, E: M> Quantize<DmTensor<bf16, Chip, C
     }
 }
 
-/// The live rows of a projection as a launch holds them, eight a transfer.
-pub(crate) fn store<I: AxisName, O: AxisName, R: AxisName>(
-    device: &mut Device,
-    live: Live<(), R>,
-    projected: &Projected<I, O, R>,
-) -> Rows<R, O> {
-    let mut rows = Rows::new();
-    for at in 0..live.count::<Eight>() {
-        contramap::<_, { Transport::Tdma }, (), _>(
+impl<I: AxisName, O: AxisName> Height<I, O> {
+    /// The live rows of a projection as a launch holds them, eight a transfer.
+    #[inline(always)]
+    pub(crate) fn store<R: AxisName>(
+        device: &mut Device,
+        live: Live<(), R>,
+        projected: &Projected<I, O, R>,
+    ) -> Rows<R, O> {
+        let mut rows = Rows::new();
+        for at in 0..live.count::<Eight>() {
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    projected
+                        .view()
+                        .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { Outputs<I, O> }]>(
+                            at,
+                        ),
+                    rows.view_mut()
+                        .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, O]>(at),
+                ),
+            );
+        }
+        rows
+    }
+
+    /// A tile's block scales in registers.
+    #[inline(always)]
+    fn hold(
+        device: &mut Device,
+        scales: &Sliced<f8e4m3, I, O, m![{ Held<I> }, { Tile<I, O> }, I % 128 / 16]>,
+    ) -> BlockScale<I, O> {
+        contramap::<
+            BlockScale<I, O>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<
+                m![{ Tile<I, O> }, { Held<I> }],
+                m![I / 16 % 8],
+                m![I / 16 % 8],
+                m![{ Tile<I, O> }, { Held<I> }],
+                m![I / 16 % 8],
+            >,
+            _,
+        >(device, scales.view())
+    }
+
+    /// The first eight rows times a tile, its codes as they stream: a block's sum takes its scale, then
+    /// the tensor's.
+    #[inline(always)]
+    fn stream<R: AxisName>(
+        device: &mut Device,
+        (codes, scales): &Landed<I, O>,
+        (lanes, factor): (&Lanes<I, O, R, m![1]>, &Factor<I, O>),
+        output: &mut Projected<I, O, R>,
+        tile: usize,
+    ) {
+        type Sums<I, O> = m![{ Tile<I, O> }, { Blocks<I> }];
+        let scales = Height::<I, O>::hold(device, scales);
+        contract(
             device,
+            Contract::<
+                DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, m![1]>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Looked<bf16, Flits<I, O, 16>>,
+                    Packets<Sums<I, O>, m![I % 16]>,
+                    Packets<Sums<I, O>, m![1]>,
+                    Packets<
+                        Sums<I, O>,
+                        m![R % 8],
+                        Turned<m![{ Tile<I, O> } / 4, R % 8], m![{ Tile<I, O> } % 4]>,
+                    >,
+                >,
+            >::then(LaneMode::Interleaved, |x| {
+                x.plain()
+                    .narrow()
+                    .mul(&scales)
+                    .mul1(factor)
+                    .reduce::<{ ReduceOp::Sum }, I, m![{ Tile<I, O> }, R % 8 / 4], m![R % 8 % 4]>()
+                    .widen()
+                    .reduce_slices::<{ ReduceOp::Sum }, _, Tile<I, O>>()
+            }),
             (
-                projected
-                    .view()
-                    .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { Outputs<I, O> }]>(at),
-                rows.view_mut()
-                    .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, O]>(at),
+                codes.view(),
+                lanes,
+                Height::<I, O>::place::<R, m![R / 8], m![R % 8]>(output, (tile, 0)),
             ),
         );
     }
-    rows
-}
 
-/// A tile's block scales in registers.
-#[inline]
-fn hold<I: AxisName, O: AxisName>(
-    device: &mut Device,
-    scales: &Sliced<f8e4m3, I, O, m![{ Held<I> }, { Tile<I, O> }, I % 128 / 16]>,
-) -> BlockScale<I, O> {
-    contramap::<
-        BlockScale<I, O>,
-        { Transport::Direct(Tu::Sub) },
-        Packets<
-            m![{ Tile<I, O> }, { Held<I> }],
-            m![I / 16 % 8],
-            m![I / 16 % 8],
-            m![{ Tile<I, O> }, { Held<I> }],
-            m![I / 16 % 8],
-        >,
-        _,
-    >(device, scales.view())
-}
-
-/// The first eight rows times a tile, its codes as they stream: a block's sum takes its scale, then
-/// the tensor's.
-#[inline]
-fn stream<I: AxisName, O: AxisName, R: AxisName>(
-    device: &mut Device,
-    (codes, scales): &Landed<I, O>,
-    (lanes, factor): (&Lanes<I, O, R, m![1]>, &Factor<I, O>),
-    output: &mut Projected<I, O, R>,
-    tile: usize,
-) {
-    type Sums<I, O> = m![{ Tile<I, O> }, { Blocks<I> }];
-    let scales = hold(device, scales);
-    contract(
-        device,
-        Contract::<
-            DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, m![1]>,
-            { Transport::Direct(Tu::Main) },
-            Nest<
-                Looked<bf16, Flits<I, O, 16>>,
-                Packets<Sums<I, O>, m![I % 16]>,
-                Packets<Sums<I, O>, m![1]>,
-                Packets<
-                    Sums<I, O>,
-                    m![R % 8],
-                    Turned<m![{ Tile<I, O> } / 4, R % 8], m![{ Tile<I, O> } % 4]>,
-                >,
-            >,
-        >::then(LaneMode::Interleaved, |x| {
-            x.plain()
-                .narrow()
-                .mul(&scales)
-                .mul1(factor)
-                .reduce::<{ ReduceOp::Sum }, I, m![{ Tile<I, O> }, R % 8 / 4], m![R % 8 % 4]>()
-                .widen()
-                .reduce_slices::<{ ReduceOp::Sum }, _, Tile<I, O>>()
-        }),
-        (
+    /// A tile as BF16 code times block scale.
+    #[inline(always)]
+    fn restore(
+        device: &mut Device,
+        (codes, scales): &Landed<I, O>,
+    ) -> Sliced<bf16, I, O, m![{ Tile<I, O> }, { Inputs<I> }]> {
+        let scales = Height::<I, O>::hold(device, scales);
+        map(
+            device,
+            Map::<
+                Sliced<bf16, I, O, m![{ Tile<I, O> }, { Inputs<I> }]>,
+                Looked<f8e4m3, Flits<I, O, 8>>,
+            >::looked(|x| x.narrow().mul(&scales).widen()),
             codes.view(),
-            lanes,
-            place::<I, O, R, m![R / 8], m![R % 8]>(output, (tile, 0)),
-        ),
-    );
-}
+        )
+    }
 
-/// A tile as BF16 code times block scale.
-#[inline]
-fn restore<I: AxisName, O: AxisName>(
-    device: &mut Device,
-    (codes, scales): &Landed<I, O>,
-) -> Sliced<bf16, I, O, m![{ Tile<I, O> }, { Inputs<I> }]> {
-    let scales = hold(device, scales);
-    map(
-        device,
-        Map::<
-            Sliced<bf16, I, O, m![{ Tile<I, O> }, { Inputs<I> }]>,
-            Looked<f8e4m3, Flits<I, O, 8>>,
-        >::looked(|x| x.narrow().mul(&scales).widen()),
-        codes.view(),
-    )
-}
+    /// A wave of 32 rows times a restored tile: each slice's sums take the tensor scale, and an owner's add up.
+    #[inline(always)]
+    fn multiply<R: AxisName>(
+        device: &mut Device,
+        weight: &Sliced<bf16, I, O, m![{ Tile<I, O> }, { Inputs<I> }]>,
+        (lanes, factor): (&Lanes<I, O, R, Eights<R>>, &Factor<I, O>),
+        output: &mut Projected<I, O, R>,
+        (tile, wave): (usize, usize),
+    ) {
+        Contraction::<I, O>::contract_then::<
+            Turned<m![{ Tile<I, O> } / 4, R % 32], m![{ Tile<I, O> } % 4]>,
+            Reduced<I, O>,
+            m![1],
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(
+            device,
+            (weight, lanes),
+            |x| {
+                x.plain()
+                    .narrow()
+                    .mul(factor)
+                    .widen()
+                    .reduce_slices::<{ ReduceOp::Sum }, _, m![{ Tile<I, O> }, { Eights<R> }]>()
+            },
+            Height::<I, O>::place::<R, m![R / 32], m![R % 32]>(output, (tile, wave)),
+        );
+    }
 
-/// A wave of 32 rows times a restored tile: each slice's sums take the tensor scale, and an owner's add up.
-#[inline]
-fn multiply<I: AxisName, O: AxisName, R: AxisName>(
-    device: &mut Device,
-    weight: &Sliced<bf16, I, O, m![{ Tile<I, O> }, { Inputs<I> }]>,
-    (lanes, factor): (&Lanes<I, O, R, Eights<R>>, &Factor<I, O>),
-    output: &mut Projected<I, O, R>,
-    (tile, wave): (usize, usize),
-) {
-    Contraction::<I, O>::contract_then::<
-        Turned<m![{ Tile<I, O> } / 4, R % 32], m![{ Tile<I, O> } % 4]>,
+    /// Where a tile's outputs of rows `Own`, run `.1` of `Runs`, go among the outputs.
+    #[inline(always)]
+    fn place<'o, R: AxisName, Runs: M + Count, Own: M>(
+        output: &'o mut Projected<I, O, R>,
+        (tile, run): (usize, usize),
+    ) -> DmTensorViewMut<
+        'o,
+        bf16,
+        Chip,
+        Clusters<O>,
         Reduced<I, O>,
-        m![1],
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-    >(
-        device,
-        (weight, lanes),
-        |x| {
-            x.plain()
-                .narrow()
-                .mul(factor)
-                .widen()
-                .reduce_slices::<{ ReduceOp::Sum }, _, m![{ Tile<I, O> }, { Eights<R> }]>()
-        },
-        place::<I, O, R, m![R / 32], m![R % 32]>(output, (tile, wave)),
-    );
-}
-
-/// Where a tile's outputs of rows `Own`, run `.1` of `Runs`, go among the outputs.
-#[inline]
-fn place<'o, I: AxisName, O: AxisName, R: AxisName, Runs: M + Count, Own: M>(
-    output: &'o mut Projected<I, O, R>,
-    (tile, run): (usize, usize),
-) -> DmTensorViewMut<
-    'o,
-    bf16,
-    Chip,
-    Clusters<O>,
-    Reduced<I, O>,
-    m![{ Runs } = 1 #{!} ({ Runs }), { Own }, { Tiles<I, O> } = 1 #{!} ({ Tiles<I, O> }), { Tile<I, O> }],
-> {
-    output
-        .view_mut()
-        .tile::<Runs, 1, m![{ Runs } = 1 #{!} ({ Runs }), { Own }, { Outputs<I, O> }]>(run)
-        .tile::<Tiles<I, O>, 1, _>(tile)
+        m![{ Runs } = 1 #{!} ({ Runs }), { Own }, { Tiles<I, O> } = 1 #{!} ({ Tiles<I, O> }), { Tile<I, O> }],
+    > {
+        output
+            .view_mut()
+            .tile::<Runs, 1, m![{ Runs } = 1 #{!} ({ Runs }), { Own }, { Outputs<I, O> }]>(run)
+            .tile::<Tiles<I, O>, 1, _>(tile)
+    }
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
@@ -519,13 +510,30 @@ impl<I: AxisName, O: AxisName, R: AxisName, const Q: quantization::Quantization>
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Rows<R, O> {
         let ((live, rows), weight) = self;
-        let staged = stage(&mut *device, live, rows);
+        let staged = Part::<I>::stage(&mut *device, live, rows);
         let staged = quantize(
             &mut *device,
             (live, &staged, &weight.extra.1, PhantomData::<Eight>),
         );
         let landed = weight.land(&mut *device);
         let projected = weight.project(&mut *device, live, landed, &staged);
-        store(device, live, &projected)
+        Height::<I, O>::store(device, live, &projected)
     }
+}
+
+/// Inputs of a row that one slice holds: of the parts whose 32 rows fit one bank of the tensor
+/// registers, the widest that leaves the fewest slices empty.
+const fn part(inputs: usize) -> usize {
+    let (mut best, mut fill, mut part) = (0, 0, PANEL);
+    while 32 * part * 2 <= TRF / 2 {
+        if inputs.is_multiple_of(part) && inputs / part <= SLICES {
+            let used = SLICES * (inputs / part) / (inputs / part).next_power_of_two();
+            if used >= fill {
+                (best, fill) = (part, used);
+            }
+        }
+        part += PANEL;
+    }
+    assert!(best != 0, "a row is whole panels of 128 inputs");
+    best
 }

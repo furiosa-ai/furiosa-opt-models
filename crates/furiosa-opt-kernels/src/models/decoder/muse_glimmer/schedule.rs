@@ -159,10 +159,10 @@ fn land_heads<Position>(device: &mut Device, layer: &Layer<Position>) -> HeadWei
         v_proj: value,
     } = &attention.qkv.projection.projection;
     HeadWeights {
-        keys: projection::land(device, &key.projection.0),
-        values: projection::land(device, &value.projection.0),
-        queries: projection::land(device, &query.projection.0),
-        gate: projection::land(device, &gate.0.0),
+        keys: Landed::of(device, &key.projection.0),
+        values: Landed::of(device, &value.projection.0),
+        queries: Landed::of(device, &query.projection.0),
+        gate: Landed::of(device, &gate.0.0),
     }
 }
 
@@ -197,7 +197,7 @@ fn layer<Position, Windows: AxisName>(
     let values = through(device, live, (&value.projection, heads.values), &rows);
     let queries = through(device, live, (&query.projection, heads.queries), &rows);
     let gate = through(device, live, (gate, heads.gate), &rows);
-    let landed = projection::land(device, &output.0);
+    let landed = Landed::of(device, &output.0);
 
     let keys = whole::<KvHeads, KvWidth>(device, &keys);
     let keys = normalize(device, &keys, &qkv.k_norm.epsilon, None);
@@ -217,10 +217,7 @@ fn layer<Position, Windows: AxisName>(
     let mut gated: Rows<Width> = HbmTensor::new();
     let factors = (&layer.mlp.gate_proj.0, &layer.mlp.up_proj.0);
     let first = history.land(device, 0, &queries, cache);
-    let slabs = (
-        projection::land(device, factors.0),
-        projection::land(device, factors.1),
-    );
+    let slabs = (Landed::of(device, factors.0), Landed::of(device, factors.1));
     let mut attend = |device: &mut Device, pass: usize, landed| {
         let attended = scaled_dot_product_attention(
             device,
@@ -250,9 +247,9 @@ fn layer<Position, Windows: AxisName>(
     let rows = normed(device, live, &layer.pre_feedforward_layernorm, &hidden);
     let rows = Quantized::new(&mut *device, live, &rows);
     let product = swiglu(device, (live, factors, slabs, &rows));
-    let product: Rows<Intermediate> = projection::store(device, live, &product);
+    let product: Rows<Intermediate> = projection::Slab::store(device, live, &product);
     let down = &layer.mlp.down_proj;
-    let landed = projection::land(device, &down.0);
+    let landed = Landed::of(device, &down.0);
     let rows = Quantized::new(&mut *device, live, &product);
     let branch = linear(device, (live, &rows, &down.0, landed));
     (hidden, branch)
@@ -267,7 +264,7 @@ fn close<Position>(
     hidden: Spread<Hidden>,
     branch: &Projected<Intermediate, Hidden, Batch>,
 ) -> Spread<Hidden> {
-    let branch: Rows<Hidden> = projection::store(device, live, branch);
+    let branch: Rows<Hidden> = projection::Slab::store(device, live, branch);
     let branch = spread(device, live, &branch);
     let norm = &layer.post_feedforward_layernorm;
     let branch = rms_norm(&mut *device, (&branch, &norm.weight, &norm.epsilon));
@@ -295,7 +292,7 @@ fn through<I: AxisName, O: AxisName>(
     rows: &Quantized<I, Batch>,
 ) -> Rows<O> {
     let projected = linear(&mut *device, (live, rows, &projection.0, landed));
-    projection::store(device, live, &projected)
+    projection::Slab::store(device, live, &projected)
 }
 
 /// A branch added to its residual, both streamed: 64 rows of a slice's features fill its registers.

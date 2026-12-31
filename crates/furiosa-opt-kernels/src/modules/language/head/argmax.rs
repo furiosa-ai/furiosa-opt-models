@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::functional::linear::argmax;
 use crate::functional::linear::argmax::{Candidates, Selected};
-use crate::functional::linear::stream::{Columns, land_columns};
+use crate::functional::linear::stream::{Columns, Pass};
 use crate::tensor::Chip;
 use crate::tensor::layout::Single;
 use crate::tensor::memory::Transfer;
@@ -71,7 +71,7 @@ impl<V: AxisName, Chips: M + 'static, Indices: Borrow<HbmTensor<i32, Chips, m![V
         &self,
         device: &mut Device,
     ) -> Argmax<V, Chips, Columns<Hidden, V, i32, Chips>> {
-        Argmax::new(land_columns(device, self.indices.borrow()))
+        Argmax::new(Pass::land(device, self.indices.borrow()))
     }
 }
 

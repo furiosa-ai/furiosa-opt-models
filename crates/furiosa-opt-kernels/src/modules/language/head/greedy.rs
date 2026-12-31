@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::functional::linear;
-use crate::functional::linear::stream::{Columns, land_columns};
+use crate::functional::linear::stream::{Columns, Pass};
 use crate::functional::normalization::Spread;
 use crate::modules::language::Argmax;
 use crate::modules::linear::{Affine, Biased};
@@ -59,7 +59,7 @@ where
         Greedy::new(
             Affine::new(
                 self.head.weight.borrow(),
-                land_columns(device, self.head.bias.borrow()),
+                Pass::land(device, self.head.bias.borrow()),
             ),
             self.argmax.to_dm(device),
         )

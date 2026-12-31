@@ -244,13 +244,13 @@ fn sliding_layer(
         &key.heads.projection,
         &value.heads.projection,
     );
-    let first = dense::land(device, &q.affine.weight);
+    let first = dense::Contraction::land(device, &q.affine.weight);
     let rows = normed(device, live, &layer.layer.input_layernorm, &hidden);
     let staged = stage(device, live, &rows);
-    let second = dense::land(device, &k.affine.weight);
+    let second = dense::Contraction::land(device, &k.affine.weight);
     let queries = through(device, live, (q, first), &staged);
     let staged = staged.share();
-    let third = dense::land(device, &v.affine.weight);
+    let third = dense::Contraction::land(device, &v.affine.weight);
     let keys = through(device, live, (k, second), &staged);
     let staged = staged.share();
     let values = through(device, live, (v, third), &staged);
@@ -295,10 +295,10 @@ fn full_layer(
         v_proj: ByKey(_),
     } = &layer.layer.self_attn.qkv.projection;
     let (Together(q), Together(k)) = (&query.heads.projection, &key.heads.projection);
-    let first = dense::land(device, &q.affine.weight);
+    let first = dense::Contraction::land(device, &q.affine.weight);
     let rows = normed(device, live, &layer.layer.input_layernorm, &hidden);
     let staged = stage(device, live, &rows);
-    let second = dense::land(device, &k.affine.weight);
+    let second = dense::Contraction::land(device, &k.affine.weight);
     let queries = through(device, live, (q, first), &staged);
     let staged = staged.share();
     let keys = through(device, live, (k, second), &staged);
@@ -358,7 +358,7 @@ where
         assert!(Queries::SIZE * Head::SIZE == Width::SIZE)
     };
     let Together(output) = &layer.self_attn.o_proj;
-    let landed = dense::land(device, &output.affine.weight);
+    let landed = dense::Contraction::land(device, &output.affine.weight);
     write(device, live, cache, context.slots, (&keys, &values));
     let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> = queries.relabel();
     let attended = scaled_dot_product_attention(
@@ -383,7 +383,7 @@ where
     let normed = (layer.pre_feedforward_layernorm.0).forward(&mut *device, &hidden);
     let rows = quantize(device, (live, &normed, &gate.extra.1, PhantomData::<Batch>));
     let rows: Rows<Hidden> = Store.forward(&mut *device, (&rows, live));
-    let staged = coded::stage(device, live, &rows);
+    let staged = coded::Part::stage(device, live, &rows);
     let gated = gate.project(device, live, first, &staged);
     let second = up.land(device);
     let gated = gelu(device, live, &gated);
@@ -394,10 +394,10 @@ where
         device,
         (live, &product, &down.extra.1, PhantomData::<Eight>),
     );
-    let rows = coded::store::<Hidden, Intermediate, _>(device, live, &rows);
-    let staged = coded::stage(device, live, &rows);
+    let rows = coded::Height::<Hidden, Intermediate>::store(device, live, &rows);
+    let staged = coded::Part::stage(device, live, &rows);
     let branch = down.project(device, live, third, &staged);
-    let branch = coded::store(device, live, &branch);
+    let branch = coded::Height::store(device, live, &branch);
     let branch = spread(device, live, &branch);
     let branch = layer
         .post_feedforward_layernorm
@@ -482,7 +482,7 @@ fn unstage<I: AxisName, O: AxisName>(
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                dense::group(projected, at),
+                dense::Contraction::group(projected, at),
                 rows.view_mut()
                     .tile::<m![Batch / 8], 1, m![Batch / 8 = 1 #{!} (Batch / 8), Batch % 8, O]>(at),
             ),

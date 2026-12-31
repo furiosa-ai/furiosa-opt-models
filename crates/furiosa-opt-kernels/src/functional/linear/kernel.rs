@@ -1082,12 +1082,15 @@ type Wide<In, Out, Rows, X = m![1]> = DmTensor<
     m![{ SlabIndex<In, Out> }, Rows, Out % ({ Block<In, Out> }) / 2, Out % 2],
 >;
 
-/// Issues the first slab of `weight`, before the rows it meets are ready.
-pub(crate) fn land<In: AxisName, Out: AxisName>(
-    device: &mut Device,
-    weight: &impl Matrix<In = In, Out = Out>,
-) -> Landed<In, Out> {
-    weight.tile::<Contraction<In, Out>>(device, 0)
+impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
+    /// Issues the first slab of `weight`, before the rows it meets are ready.
+    #[inline(always)]
+    pub(crate) fn land(
+        device: &mut Device,
+        weight: &impl Matrix<In = In, Out = Out>,
+    ) -> Landed<In, Out> {
+        weight.tile::<Contraction<In, Out>>(device, 0)
+    }
 }
 
 /// The live rows of `staged` through `weight`, whose first slab has `landed`: each slab issues
@@ -1255,55 +1258,27 @@ impl<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName> Linear<()>
     }
 }
 
-/// Row group `at` of a projection's rows.
-pub(crate) fn group<In: AxisName, Out: AxisName, Rows: AxisName>(
-    projected: &Result<In, Out, Rows>,
-    at: usize,
-) -> DmTensorView<
-    '_,
-    bf16,
-    m![1],
-    Cluster<In, Out>,
-    Reduced<In, Out>,
-    m![
-        { SlabIndex<In, Out> },
-        { Layout<Rows>::Selected },
-        { Layout<Rows>::Lanes },
-        Out % ({ Block<In, Out> }) / 4,
-        Out % 4
-    ],
-> {
-    projected.view().tile::<Layout<Rows>::Groups, 1, _>(at)
-}
-
-fn project<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, V: Source>(
-    device: &mut Device,
-    input: V,
-) -> Staged<In, Out, Rows, V::Chips> {
-    match const { Staged::<In, Out, Rows, V::Chips>::route::<B>() } {
-        Routing::Replicated => {
-            let mut rows = DmTensor::new();
-            input.copy(device, rows.view_mut());
-            Staged::Replicated(rows)
-        }
-
-        Routing::Transposed => {
-            let mut rows = DmTensor::new();
-            input.copy(device, rows.view_mut());
-            Staged::Transposed(rows)
-        }
-
-        Routing::Ring => {
-            let mut rows = DmTensor::new();
-            input.copy(device, rows.view_mut());
-            Staged::Ring(rows)
-        }
-
-        Routing::Chunk => {
-            let mut rows = DmTensor::new();
-            input.copy(device, rows.view_mut());
-            Staged::Chunk(rows)
-        }
+impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
+    /// Row group `at` of a projection's rows.
+    #[inline(always)]
+    pub(crate) fn group<Rows: AxisName>(
+        projected: &Result<In, Out, Rows>,
+        at: usize,
+    ) -> DmTensorView<
+        '_,
+        bf16,
+        m![1],
+        Cluster<In, Out>,
+        Reduced<In, Out>,
+        m![
+            { SlabIndex<In, Out> },
+            { Layout<Rows>::Selected },
+            { Layout<Rows>::Lanes },
+            Out % ({ Block<In, Out> }) / 4,
+            Out % 4
+        ],
+    > {
+        projected.view().tile::<Layout<Rows>::Groups, 1, _>(at)
     }
 }
 
@@ -1345,6 +1320,37 @@ impl<Rows: AxisName, In: AxisName, Out: AxisName, Chips: M, S: M, E: M, X: M>
                 ),
             )
         })
+    }
+}
+
+fn project<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, V: Source>(
+    device: &mut Device,
+    input: V,
+) -> Staged<In, Out, Rows, V::Chips> {
+    match const { Staged::<In, Out, Rows, V::Chips>::route::<B>() } {
+        Routing::Replicated => {
+            let mut rows = DmTensor::new();
+            input.copy(device, rows.view_mut());
+            Staged::Replicated(rows)
+        }
+
+        Routing::Transposed => {
+            let mut rows = DmTensor::new();
+            input.copy(device, rows.view_mut());
+            Staged::Transposed(rows)
+        }
+
+        Routing::Ring => {
+            let mut rows = DmTensor::new();
+            input.copy(device, rows.view_mut());
+            Staged::Ring(rows)
+        }
+
+        Routing::Chunk => {
+            let mut rows = DmTensor::new();
+            input.copy(device, rows.view_mut());
+            Staged::Chunk(rows)
+        }
     }
 }
 

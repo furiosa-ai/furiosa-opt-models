@@ -330,17 +330,15 @@ where
     }
 }
 
-/// Writes a per-vocabulary vector in DM as columns.
-pub(crate) fn land_columns<
-    Hidden: AxisName,
-    V: AxisName,
-    D: MaterializableScalar,
-    Chips: M + 'static,
->(
-    device: &mut Device,
-    vector: &HbmTensor<D, Chips, m![V]>,
-) -> Columns<Hidden, V, D, Chips> {
-    contramap::<Columns<Hidden, V, D, Chips>, { Transport::Tdma }, (), _>(device, vector.view())
+impl<Hidden: AxisName, V: AxisName> Pass<Hidden, V> {
+    /// Writes a per-vocabulary vector in DM as columns.
+    #[inline(always)]
+    pub(crate) fn land<D: MaterializableScalar, Chips: M + 'static>(
+        device: &mut Device,
+        vector: &HbmTensor<D, Chips, m![V]>,
+    ) -> Columns<Hidden, V, D, Chips> {
+        contramap::<Columns<Hidden, V, D, Chips>, { Transport::Tdma }, (), _>(device, vector.view())
+    }
 }
 
 /// Runs `pass` on each pass's written weights, pass `p + 1`'s weights issued before pass `p` runs.
