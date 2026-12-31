@@ -259,7 +259,6 @@ impl ReasoningParser {
 }
 
 /// Incrementally split Qwen3 reasoning while retaining only an ambiguous delimiter suffix.
-#[derive(Default)]
 pub(crate) struct ReasoningStream {
     prefix: String,
     pending: String,
@@ -267,6 +266,19 @@ pub(crate) struct ReasoningStream {
     closed: bool,
     trim_reasoning_newlines: bool,
     trim_content_newlines: bool,
+}
+
+impl Default for ReasoningStream {
+    fn default() -> Self {
+        Self {
+            prefix: String::new(),
+            pending: String::new(),
+            started: false,
+            closed: false,
+            trim_reasoning_newlines: true,
+            trim_content_newlines: true,
+        }
+    }
 }
 
 impl ReasoningStream {
