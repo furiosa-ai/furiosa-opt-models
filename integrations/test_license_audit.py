@@ -172,13 +172,19 @@ def test_embedded_python_component_license_is_written_to_archive(
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     metadata = types.ModuleType("audit_python_license_metadata")
     metadata.ROOT = REPO_ROOT
+    metadata.distribution_obligation_status = lambda expression: (
+        "preserve applicable license notices"
+    )
     metadata.expression_is_allowed = lambda expression, allowed: True
+    metadata.license_metadata_context = lambda info: ""
     metadata.load_clarifications = lambda: {}
     metadata.normalized = lambda name: re.sub(r"[-_.]+", "-", name).lower()
     metadata.project_manifests = lambda: []
     metadata.pypi_info = lambda name, requirements: (None, None, None)
+    metadata.verified_additional_license_evidence = lambda clarification, allowed: []
     metadata.verified_license_evidence = lambda clarification: ("", b"")
     metadata.verify_license_evidence = lambda clarification: None
+    metadata.verify_release_wheel_claim = lambda clarification, info: None
     monkeypatch.setitem(sys.modules, "audit_python_license_metadata", metadata)
     licensing = types.ModuleType("license_expression")
     licensing.get_spdx_licensing = lambda: object()
@@ -221,6 +227,7 @@ def test_embedded_python_component_license_is_written_to_archive(
                 "name": "example-wheel",
                 "version": "1.2.3",
                 "license_expression": "BSD-3-Clause",
+                "distribution_obligation_status": "preserve applicable license notices",
                 "_license_material": [],
             }
         ],
@@ -437,12 +444,12 @@ def test_opencv_license_inventory_exposes_lgpl_components_and_unmapped_runtimes(
     assert by_name["FFmpeg"]["license_expression"] == "LGPL-2.1-only"
     assert by_name["FFmpeg"]["license_status"] == "SPDX mismatch"
     assert by_name["FFmpeg"]["source_material_status"] == (
-        "Required; not included in audit artifacts"
+        "Required for on-prem distribution; not evaluated by this CI report"
     )
     assert by_name["Qt 5"]["license_expression"] == "LGPL-3.0-only"
     assert by_name["Qt 5"]["license_status"] == "SPDX mismatch"
     assert by_name["Qt 5"]["source_material_status"] == (
-        "Required; not included in audit artifacts"
+        "Required for on-prem distribution; not evaluated by this CI report"
     )
     assert by_name["libvpx"]["license_status"] == "SPDX match"
     assert by_name["unmapped compiler and BLAS runtime libraries"]["license_status"] == (
