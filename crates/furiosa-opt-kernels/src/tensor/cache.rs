@@ -14,6 +14,37 @@ axes![
 
 /// A runtime-sized cache of one layer or of several, each layer's blocks an equal range after the
 /// previous layer's, with each token's key and value stored together, `Block` tokens a block.
+///
+/// Kernels look up its rows by offsets that they do not check, so making one is a promise about them,
+/// and no other owner holds its memory:
+///
+/// ```no_run
+/// # use furiosa_opt_kernels::{Error, tensor::{Buffer, cache::Blocks}};
+/// # use furiosa_opt_std::prelude::*;
+/// # axes![Heads = 8, Head = 128];
+/// fn cache(layer: Buffer) -> Result<Blocks<Heads, Head>, Error> {
+///     // SAFETY: this program looks up nothing in it.
+///     unsafe { Blocks::from_buffers([layer]) }
+/// }
+/// ```
+///
+/// ```compile_fail,E0133
+/// # use furiosa_opt_kernels::{Error, tensor::{Buffer, cache::Blocks}};
+/// # use furiosa_opt_std::prelude::*;
+/// # axes![Heads = 8, Head = 128];
+/// fn cache(layer: Buffer) -> Result<Blocks<Heads, Head>, Error> {
+///     Blocks::from_buffers([layer])
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// # use furiosa_opt_kernels::tensor::cache::Blocks;
+/// # use furiosa_opt_std::prelude::*;
+/// # axes![Heads = 8, Head = 128];
+/// fn cache() -> Blocks<Heads, Head> {
+///     Blocks { tokens: Vec::new().into() }
+/// }
+/// ```
 #[derive(DeviceSend)]
 pub struct Blocks<
     Heads: AxisName,
@@ -23,7 +54,7 @@ pub struct Blocks<
     Chip: M = m![1],
 > {
     /// Interleaved key/value blocks in physical allocation order, layer by layer.
-    pub tokens: Slice<HbmTensor<D, Chip, m![Block, KeyValue, Heads, Dimension]>>,
+    pub(crate) tokens: Slice<HbmTensor<D, Chip, m![Block, KeyValue, Heads, Dimension]>>,
 }
 
 impl<Heads: AxisName, Dimension: AxisName, Block: AxisName, D: Scalar, Chip: M>
@@ -42,7 +73,14 @@ impl<Heads: AxisName, Dimension: AxisName, Block: AxisName, D: Scalar, Chip: M>
     /// The layers' storages split into blocks, one layer's after another; refuse a partial or
     /// unaligned block, layers of unequal blocks, or more blocks a layer than signed byte offsets
     /// reach.
-    pub fn from_buffers(layers: impl IntoIterator<Item = Buffer>) -> Result<Self, crate::Error> {
+    ///
+    /// # Safety
+    ///
+    /// Every row that a launch looks up in the cache, by a layer and a byte offset, lies in that layer:
+    /// the host that fills the offsets bounds them.
+    pub unsafe fn from_buffers(
+        layers: impl IntoIterator<Item = Buffer>,
+    ) -> Result<Self, crate::Error> {
         let layers = (layers.into_iter())
             .map(Self::split)
             .collect::<Result<Vec<Vec<_>>, _>>()?;
@@ -155,9 +193,9 @@ impl<Heads: AxisName, Dimension: AxisName> Blocks<Heads, Dimension> {
     pub(crate) async fn from_rows(device: &mut Device, values: Vec<bf16>) -> Self {
         let width = Self::BLOCK_BYTES / size_of::<bf16>();
         assert!(values.len().is_multiple_of(width));
-        let mut blocks =
-            Self::from_buffers([Buffer::alloc(device, values.len() * size_of::<bf16>()).unwrap()])
-                .unwrap();
+        let layer = Buffer::alloc(device, values.len() * size_of::<bf16>()).unwrap();
+        // SAFETY: a test names only the blocks it writes here.
+        let mut blocks = unsafe { Self::from_buffers([layer]) }.unwrap();
         blocks
             .write(device, 0..values.len() / width, values)
             .await

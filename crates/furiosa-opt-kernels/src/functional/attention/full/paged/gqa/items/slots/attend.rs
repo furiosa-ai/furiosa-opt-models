@@ -58,8 +58,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Scoring<KvHeads, Group
                 flat_map::<DmTensor<_, _, _, _, _>, (), _>(
                     context,
                     (
-                        // SAFETY: the host packs each item's entries from blocks of the pool.
-                        unsafe { Entry::from_layer(pool) },
+                        Entry::from_layer(pool),
                         &*indices,
                         Lengths::<m![T], _, true>::new(&*lengths, 0),
                         dst.view_mut(),

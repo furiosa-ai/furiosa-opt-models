@@ -234,7 +234,9 @@ fn run<O: Kept, const C: Config>(
     let [cache] = caches else {
         unreachable!("a packed call holds the caches its limits list")
     };
-    let blocks = cache.blocks_mut(Blocks::<KvHeads, Head>::from_buffers)?;
+    // SAFETY: the metadata of a call holds no block ID outside its cache.
+    let blocks =
+        cache.blocks_mut(|layers| unsafe { Blocks::<KvHeads, Head>::from_buffers(layers) })?;
     metadata.run::<O::Element, O::Row>(device, ids, |device, tokens, adapters, mut views| {
         let live = alias(&ArrayPack::next_view(&mut views)?, ..)?;
         let operands = operands::<C>(&mut views, masks)?;

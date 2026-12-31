@@ -61,14 +61,7 @@ impl<S: M, Chips: M, T: Borrow<HbmTensor<bf16, Chips, S>>> Borrow<HbmTensor<bf16
     }
 }
 
-/// Another handle to the same parameter, so a module's copy can outlive the borrow of the tree.
-impl<S: M, Chips: M> Clone for Parameter<S, Chips> {
-    fn clone(&self) -> Self {
-        // SAFETY: parameters are read-only; the alias names the same cells in the same order.
-        Self::new(unsafe { self.tensor.view().alias() })
-    }
-}
-
+/// A parameter that owns its memory has one handle; a borrow of one has any number.
 impl<S: M, Chips: M, T> Clone for Parameter<S, Chips, &T> {
     fn clone(&self) -> Self {
         Self::new(self.tensor)

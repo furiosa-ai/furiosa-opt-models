@@ -150,7 +150,7 @@ impl<
     Head: AxisName,
     Waves: AxisName,
     Rows: AxisName,
-    LocalQ: M + 'static,
+    LocalQ: Cells,
     Chips: M + 'static,
     Kv: Records,
     Time: AxisName,

@@ -25,8 +25,8 @@ impl<Prediction, Sample> Default for Combine<Prediction, Sample> {
     }
 }
 
-impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Weight>>
-    Module<(&[Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
+impl<Prediction: Cells, Sample: Cells, G: Borrow<Weight>> Module<(&[Values<Prediction>; 2], G)>
+    for Combine<Prediction, Sample>
 {
     type Output = Values<Sample>;
 
@@ -51,8 +51,8 @@ impl<Sample: M, G> Module<([Values<Sample>; 1], G)> for Combine<Sample, Sample> 
     }
 }
 
-impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Weight>>
-    Module<([Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
+impl<Prediction: Cells, Sample: Cells, G: Borrow<Weight>> Module<([Values<Prediction>; 2], G)>
+    for Combine<Prediction, Sample>
 {
     type Output = Values<Sample>;
 
@@ -73,7 +73,7 @@ pub struct Context<P: M> {
 }
 
 /// The predictions and the scale a launch's context holds.
-impl<Prediction: M + 'static, Sample: M + 'static> Module<&mut Context<Prediction>>
+impl<Prediction: Cells, Sample: Cells> Module<&mut Context<Prediction>>
     for Combine<Prediction, Sample>
 {
     type Output = Values<Sample>;
@@ -103,7 +103,7 @@ mod tests {
         assert_guidance::<m![4096]>().await;
     }
 
-    async fn assert_guidance<Prediction: M + 'static>() {
+    async fn assert_guidance<Prediction: Cells>() {
         type Sample = m![4096];
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(forward.topology());

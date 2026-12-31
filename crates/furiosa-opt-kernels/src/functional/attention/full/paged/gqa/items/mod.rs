@@ -256,7 +256,7 @@ impl<
     Head: AxisName,
     Waves: AxisName,
     Rows: AxisName,
-    Queries: M + 'static,
+    Queries: Cells,
     Chips: M + 'static,
     Kv: Records,
     Time: AxisName,

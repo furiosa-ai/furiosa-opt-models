@@ -15,7 +15,7 @@ type Heads<Chips, C, S, T, H, Head> = DmTensor<bf16, Chips, C, S, m![T % 8, { H 
 
 /// Turns the 128-channel heads of `tile` with its coefficients `(low, high)`, a turned value rounded
 /// once, after its two products add.
-impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
+impl<Chips: M, C: M, S: Cells, F: AxisName, T: AxisName, H: Cells, Head: AxisName>
     Rotate<Heads<Chips, C, S, T, H, Head>>
     for (
         &Heads<Chips, C, S, T, H, Head>,
@@ -109,7 +109,8 @@ impl<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName>
 
 /// Turns the heads of a launch's rows by `rotation`, each product rounded to BF16 before the two
 /// add, as PyTorch rounds them.
-impl<Chips: M, C: M, S: M, R: AxisName, H: M, Head: AxisName> Rotate<Heads<Chips, C, S, R, H, Head>>
+impl<Chips: M, C: M, S: Cells, R: AxisName, H: Cells, Head: AxisName>
+    Rotate<Heads<Chips, C, S, R, H, Head>>
     for (&Heads<Chips, C, S, R, H, Head>, &Rotation<Head, Chips, R>)
 {
     #[inline(always)]

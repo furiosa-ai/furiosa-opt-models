@@ -5,7 +5,7 @@ use crate::Module;
 use crate::functional::rotary::{CoefficientRows, HeadSlice, Rotation, RowAxis, rotate};
 use crate::tensor::prelude::*;
 
-impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
+impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: Cells, RowElem: RowAxis, Cap: AxisName>
     Module<(
         &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
         &'b Rotation<Head, Chips, Cap>,
@@ -28,7 +28,18 @@ impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisNa
     }
 }
 
-impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, RowElem: RowAxis>
+impl<
+    'a,
+    'b,
+    'c,
+    Head: AxisName,
+    Chips: M,
+    C: M,
+    CCoeff: M,
+    S: Cells,
+    SCoeff: Cells,
+    RowElem: RowAxis,
+>
     Module<(
         &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
         &'b DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
@@ -51,7 +62,7 @@ impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, Row
     }
 }
 
-impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
+impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, S: Cells, RowElem: RowAxis, Cap: AxisName>
     Module<(
         &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
         &'b CoefficientRows<Cap, Head, Chips>,
@@ -83,7 +94,7 @@ impl<
     Chips: M,
     C: M,
     S: HeadSlice<Head, Part>,
-    RowTile: M + 'static,
+    RowTile: Cells,
     Part: Count + 'static,
     R: AxisName,
 >

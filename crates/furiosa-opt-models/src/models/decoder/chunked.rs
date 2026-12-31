@@ -224,7 +224,8 @@ where
     let [cache] = caches else {
         unreachable!("a packed call holds the caches its limits list")
     };
-    let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
+    // SAFETY: the metadata of a call holds no block ID outside its cache.
+    let blocks = cache.blocks_mut(|layers| unsafe { AttnBlocks::from_buffers(layers) })?;
     metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
         // A launch's operands, in the order `Work::stage` lists them.
         let mut next = || ArrayPack::next_view(&mut views).map_err(io::Error::other);

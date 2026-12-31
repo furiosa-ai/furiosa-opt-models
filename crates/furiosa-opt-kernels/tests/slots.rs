@@ -146,7 +146,8 @@ async fn attends_rows_whose_first_waves_are_empty() {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    let cache = Cache::from_buffers([storage]).unwrap();
+    // SAFETY: every history lies in the blocks written above.
+    let cache = unsafe { Cache::from_buffers([storage]) }.unwrap();
     let queries = (0..Queries::SIZE).map(|at| {
         let (row, lane) = (at / Channels::SIZE, at % Channels::SIZE / Head::SIZE);
         bf16::from_f32(query(row, lane / 2, lane % 2))

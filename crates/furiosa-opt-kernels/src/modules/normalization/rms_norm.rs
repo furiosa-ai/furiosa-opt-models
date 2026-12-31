@@ -199,8 +199,8 @@ impl<
     const EPSILON: usize,
     X: M,
     C: M,
-    S: M,
-    Rows: M + 'static,
+    S: Cells,
+    Rows: Cells,
     Gain: Borrow<DmTensor<bf16, X, C, S, m![Width]>>,
 > Module<&'a Wholes<X, C, S, Rows, Width>> for RmsNorm<Width, F32<EPSILON>, X, Gain>
 {
@@ -211,7 +211,7 @@ impl<
     }
 }
 
-impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'static>
+impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: Cells, Rows: Cells>
     Module<(
         &'a Wholes<X, C, S, Rows, Width>,
         &'a DmTensor<bf16, X, C, S, m![Width]>,

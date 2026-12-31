@@ -63,12 +63,12 @@ where
     D: Scalar,
     SX: M,
     SC: M,
-    SS: M,
-    SE: M,
+    SS: Cells,
+    SE: Cells,
     DX: M,
     DC: M,
-    DS: M,
-    DE: M,
+    DS: Cells,
+    DE: Cells,
 {
     type Output = DmTensor<D, DX, DC, DS, DE>;
 
@@ -77,7 +77,7 @@ where
     }
 }
 
-impl<D: Scalar, Chips: M, Input: M, Output: M> Module<HbmTensor<D, Chips, Input>>
+impl<D: Scalar, Chips: M, Input: Cells, Output: Cells> Module<HbmTensor<D, Chips, Input>>
     for Reshape<Output>
 {
     type Output = HbmTensor<D, Chips, Output>;
@@ -103,8 +103,8 @@ impl<D: Scalar, Chips: M, R: AxisName, T: AxisName, O: AxisName, Heads: AxisName
     }
 }
 
-impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D, Chip, Input>>
-    for Reshape<Output>
+impl<D: MaterializableScalar, Chip: M, Input: Cells, Output: Cells>
+    Module<&HbmTensor<D, Chip, Input>> for Reshape<Output>
 {
     type Output = HbmTensor<D, Chip, Output>;
 

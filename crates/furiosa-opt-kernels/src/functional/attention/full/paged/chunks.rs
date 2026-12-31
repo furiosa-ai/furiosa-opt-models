@@ -366,7 +366,7 @@ impl<W: AxisName> Masks<W> {
     /// The masks, placed once.
     pub async fn new(device: &mut Device) -> Result<Self, Error> {
         let tile = Cache::SIZE;
-        let causal = HostTensor::<i8, m![Cache, Cache]>::from_vec(
+        let causal = HostTensor::<i8, m![{ Symbol<append::Row> }, Cache]>::from_vec(
             (0..tile * tile).map(|at| i8::from(at % tile > at / tile)),
         );
         let causal: Causal = upload(device, &causal).await?;

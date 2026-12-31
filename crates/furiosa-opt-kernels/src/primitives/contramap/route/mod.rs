@@ -7,7 +7,8 @@ use super::{Contramap, PktElem, PktTime};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 use crate::primitives::hardware::ve::{Order, Sink};
-use crate::tensor::layout::{Packet, SizeOf, Switched};
+use crate::tensor::layout::{Cells, Packet, SizeOf, Switched};
+use crate::tensor::view::{self, Rename};
 use layout::{Extent, Part, Route};
 
 mod broadcast;
@@ -22,6 +23,35 @@ type PreTrans<SS, SE, DS, DE, D> = m![
         / ({ Symbol<Extent<{ Part::RingOuter }, false, SS, SE, DS, DE, Symbol<Packet<D>>>> })
 ];
 
+/// Each cluster turns its own values, which `Dst` may give a new name:
+///
+/// ```no_run
+/// # use furiosa_opt_kernels::primitives::{Transport, contramap};
+/// # use furiosa_opt_std::prelude::*;
+/// # axes![Half = 2, Two = 2, Lane = 256, Width = 16];
+/// type On<Cluster, Slices> = DmTensor<bf16, m![1], Cluster, Slices, m![Width]>;
+/// type Turned = On<m![Two], m![Lane % 2, Lane / 2]>;
+///
+/// fn turn(device: &mut Device, x: &On<m![Half], m![Lane]>) -> Turned {
+///     contramap::<Turned, { Transport::Switch(Tu::Sub) }, (), _>(device, x)
+/// }
+/// # let _: fn(&mut Device, &_) -> Turned = turn;
+/// ```
+///
+/// A cluster that holds none takes no name:
+///
+/// ```compile_fail,E0080
+/// # use furiosa_opt_kernels::primitives::{Transport, contramap};
+/// # use furiosa_opt_std::prelude::*;
+/// # axes![Half = 2, Two = 2, Lane = 256, Width = 16];
+/// type On<Cluster, Slices> = DmTensor<bf16, m![1], Cluster, Slices, m![Width]>;
+/// type Turned = On<m![Two], m![Lane % 2, Lane / 2]>;
+///
+/// fn turn(device: &mut Device, x: &On<m![1 #{!} 2], m![Lane]>) -> Turned {
+///     contramap::<Turned, { Transport::Switch(Tu::Sub) }, (), _>(device, x)
+/// }
+/// # let _: fn(&mut Device, &_) -> Turned = turn;
+/// ```
 impl<D, Chips, SrcCluster, DstCluster, SrcSlice, SrcElem, DstSlice, DstElem>
     Command<&DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>>
     for Contramap<DmTensor<D, Chips, DstCluster, DstSlice, DstElem>, { Transport::Switch(Tu::Sub) }>
@@ -31,7 +61,7 @@ where
     SrcCluster: M,
     DstCluster: M,
     SrcSlice: Switched,
-    SrcElem: M + 'static,
+    SrcElem: Cells,
     DstSlice: M + 'static,
     DstElem: M + 'static,
 {
@@ -44,16 +74,14 @@ where
     ) -> Self::Output {
         const {
             assert!(
-                SrcCluster::SIZE == DstCluster::SIZE,
-                "Switch Dm -> Dm cluster count must match"
+                <DmTensorView<'_, D, Chips, SrcCluster, SrcSlice, SrcElem> as Rename<
+                    DmTensorView<'_, D, Chips, DstCluster, SrcSlice, SrcElem>,
+                >>::RELABELS,
+                "Switch Dm -> Dm clusters keep what they hold"
             );
         }
-        // SAFETY: equivalent physical cluster count; preserves per-cluster data ownership.
-        let view = unsafe {
-            input
-                .view()
-                .reshape::<Chips, DstCluster, SrcSlice, SrcElem>()
-        };
+        let view: DmTensorView<'_, D, Chips, DstCluster, SrcSlice, SrcElem> =
+            view::relabel(input.view());
         let unit = &mut device.sub;
         type Pkt<D> = Symbol<Packet<D>>;
         type Aligned<S, To> = <S as Switched>::NamedBy<To>;

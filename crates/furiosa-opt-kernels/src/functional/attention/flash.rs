@@ -480,7 +480,7 @@ struct InDm<
     second: Second,
 }
 
-impl<Chips: M, Second, G: M, R: AxisName, H: AxisName, const GROUP: usize, const SLICE: usize>
+impl<Chips: M, Second, G: Cells, R: AxisName, H: AxisName, const GROUP: usize, const SLICE: usize>
     InDm<Chips, Second, G, R, H, GROUP, SLICE>
 {
     /// The unit with its first span scored, and its first values.
@@ -548,7 +548,7 @@ struct OnlineSoftmax<Max, Sum> {
     sum: Sum,
 }
 
-impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: usize>
+impl<Chips: M, G: Cells, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: usize>
     OnlineSoftmax<Peak<Chips, G, R, GROUP>, Product<Chips, G, R, C, GROUP, SLICE>>
 {
     /// The softmax before any key: the running maximum `START`, also as the operand of the key
@@ -600,7 +600,7 @@ impl<H: AxisName> SpanStep<H> {
         Chips: M,
         Next,
         First,
-        G: M,
+        G: Cells,
         R: AxisName,
         C: AxisName,
         const GROUP: usize,
@@ -677,7 +677,7 @@ impl<G: M, K: AxisName, const KEYS: usize> Keyed<G, K, KEYS> {
     }
 }
 
-impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
+impl<G: Cells, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
     /// Every row of the group against every key of the slice: each query streams from the slice
     /// that holds it past the group's 32 key slices.
     #[inline(always)]
@@ -864,7 +864,7 @@ impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
     }
 }
 
-impl<G: M, K: AxisName, const KEYS: usize> Keyed<G, K, KEYS> {
+impl<G: Cells, K: AxisName, const KEYS: usize> Keyed<G, K, KEYS> {
     #[inline(always)]
     fn register<Chips: M, C: AxisName>(
         device: &mut Device,
@@ -939,7 +939,7 @@ impl<K: AxisName, const KEYS: usize> Keyed<Groups, K, KEYS> {
     }
 }
 
-impl<G: M, K: AxisName, const KEYS: usize> Keyed<G, K, KEYS> {
+impl<G: Cells, K: AxisName, const KEYS: usize> Keyed<G, K, KEYS> {
     /// Values with every absent key's values cleared, given the keys' visibility.
     #[inline(always)]
     fn clear<Chips: M, H: AxisName>(
@@ -991,7 +991,7 @@ impl<G: M, K: AxisName, const KEYS: usize> Keyed<G, K, KEYS> {
     }
 }
 
-impl<G: M, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
+impl<G: Cells, R: AxisName, const GROUP: usize> Rowed<G, R, GROUP> {
     /// Every row's weighted values and mass against the slice's keys, summed over the group's key
     /// slices onto the row's own slice of `product`.
     #[inline(always)]

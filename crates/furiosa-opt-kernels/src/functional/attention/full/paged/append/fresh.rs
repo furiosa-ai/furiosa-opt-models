@@ -338,10 +338,7 @@ impl<KvHeads: AxisName, Head: AxisName> Cached<KvHeads, Head> {
             _,
         >(
             context,
-            view::tile::<m![Row], 1, m![Row = 1 # Row, Cache], _>(
-                view::relabel::<HbmTensorView<_, Chip, m![Row, Cache]>, _>(causal.view()),
-                last,
-            ),
+            view::tile::<m![Row], 1, m![Row = 1 # Row, Cache], _>(causal.view(), last),
         );
         let distance: history::Distance<KvHeads> = map(
             &mut *context,

@@ -176,7 +176,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
     }
 }
 
-impl<Head: AxisName, Rotated: AxisName, Q: M, K: M, D: Float, Chip: M>
+impl<Head: AxisName, Rotated: AxisName, Q: Cells, K: Cells, D: Float, Chip: M>
     Module<(
         (
             HbmTensor<bf16, Chip, m![{ Q }, Head]>,

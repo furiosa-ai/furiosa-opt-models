@@ -46,7 +46,7 @@ pub struct Operands<'c, 's, X: M, C: M, S: M, E: M, B: M> {
     pub scales: DmTensorView<'s, f8e4m3, X, C, S, B>,
 }
 
-impl<X: M, C: M, S: M, E: M + 'static, B: M> Operands<'_, '_, X, C, S, E, B> {
+impl<X: M, C: M, S: Cells, E: Cells, B: Cells> Operands<'_, '_, X, C, S, E, B> {
     /// `code * block scale * factor` of E2M1 codes, the E4M3 scales of their 16-feature blocks and one
     /// tensor scale, in FP32 and rounded once. Each slice holds whole blocks, whose scales pass through
     /// a register.

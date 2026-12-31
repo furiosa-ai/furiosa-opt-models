@@ -591,7 +591,7 @@ type Partial<KvHeads, Groups, Head> =
     DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Head]>;
 pub(crate) type Table<W> = HbmTensor<i32, Chip, m![{ Symbol<Chunks<W>> }, Cache / Block]>;
 
-pub(crate) type Causal = HbmTensor<i8, Chip, m![Cache, Cache]>;
+pub(crate) type Causal = HbmTensor<i8, Chip, m![Row, Cache]>;
 type GroupMask<KvHeads, Groups, Head, T> = DmTensor<
     i8,
     Chip,
@@ -882,10 +882,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             { Transport::Tdma },
             (),
             _,
-        >(
-            context,
-            view::relabel::<HbmTensorView<_, Chip, m![Row, Cache]>, _>(self.causal.view()),
-        )
+        >(context, self.causal)
     }
 
     /// Attends a chunk's query records over its fresh keys, not their pool slots, and the pool's
@@ -1432,12 +1429,10 @@ mod tests {
         };
         let blocks = 256;
         let physical = |logical: usize| (logical * 17 + 7) % blocks;
-        let mut allocation = Blocks::<KvHeads, Head>::from_buffers([HbmBuffer::alloc(
-            &*context,
-            blocks * Blocks::<KvHeads, Head>::BLOCK_BYTES,
-        )
-        .unwrap()])
-        .unwrap();
+        let bytes = blocks * Blocks::<KvHeads, Head>::BLOCK_BYTES;
+        let layer = HbmBuffer::alloc(&*context, bytes).unwrap();
+        // SAFETY: `physical` stays below the blocks of the layer.
+        let mut allocation = unsafe { Blocks::<KvHeads, Head>::from_buffers([layer]) }.unwrap();
         let mut data: Vec<bf16> = (0..blocks * 16 * 2 * 8 * 128)
             .map(|at| bf16::from_f32([f32::NAN, f32::INFINITY, f32::NEG_INFINITY][at % 3]))
             .collect();
@@ -1519,7 +1514,7 @@ mod tests {
             .to_hbm(&mut context.pdma)
             .await
             .expect("host transfer");
-        let causal: Causal = HostTensor::<i8, m![Cache, Cache]>::from_vec(
+        let causal: Causal = HostTensor::<i8, m![Row, Cache]>::from_vec(
             (0..128 * 128).map(|at| i8::from(at % 128 > at / 128)),
         )
         .to_hbm(&mut context.pdma)

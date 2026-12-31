@@ -21,37 +21,17 @@ pub struct FlatMap<Dst, Order>(PhantomData<fn() -> (Dst, Order)>);
 /// The part `Row` of a table's mapping that an offset picks, and the `Width` it moves for each.
 pub struct Keyed<Row, Width>(PhantomData<fn() -> (Row, Width)>);
 
-/// One entry of a stack of tables, borrowed to read rows of it, or mutably to write them.
+/// One entry of the KV cache, borrowed to read rows from it on, or mutably to write them. No kernel
+/// checks an offset looked up in it: whoever [made the cache](Blocks::from_buffers) answers for all.
 pub struct Entry<S> {
     stack: S,
     at: usize,
 }
 
-impl<S> Entry<S> {
-    /// # Safety
-    ///
-    /// The stack's tables follow one another in memory, and every offset looked up in the entry
-    /// names a row of it: the hardware steps from table to table and checks no offset.
-    pub const unsafe fn unchecked(stack: S, at: usize) -> Self {
-        Self { stack, at }
-    }
-}
-
 impl Entry<()> {
-    /// The first entry of a layer of the KV cache, whose blocks follow one another in memory.
-    ///
-    /// # Safety
-    ///
-    /// Every offset looked up in the entry names a block of the layer: the host that writes the
-    /// offsets bounds them, and the hardware checks none.
+    /// The first entry of a layer of the KV cache.
     #[inline(always)]
-    pub unsafe fn from_layer<
-        Heads: AxisName,
-        Head: AxisName,
-        Block: AxisName,
-        D: Scalar,
-        Chip: M,
-    >(
+    pub fn from_layer<Heads: AxisName, Head: AxisName, Block: AxisName, D: Scalar, Chip: M>(
         layer: Layer<&Blocks<Heads, Head, Block, D, Chip>>,
     ) -> Entry<&Stack<D, Chip, m![Block, KeyValue, Heads, Head]>> {
         Entry {
@@ -61,18 +41,8 @@ impl Entry<()> {
     }
 
     /// [`from_layer`](Self::from_layer), to write.
-    ///
-    /// # Safety
-    ///
-    /// As for [`from_layer`](Self::from_layer).
     #[inline(always)]
-    pub unsafe fn from_layer_mut<
-        Heads: AxisName,
-        Head: AxisName,
-        Block: AxisName,
-        D: Scalar,
-        Chip: M,
-    >(
+    pub fn from_layer_mut<Heads: AxisName, Head: AxisName, Block: AxisName, D: Scalar, Chip: M>(
         layer: Layer<&mut Blocks<Heads, Head, Block, D, Chip>>,
     ) -> Entry<&mut Stack<D, Chip, m![Block, KeyValue, Heads, Head]>> {
         Entry {

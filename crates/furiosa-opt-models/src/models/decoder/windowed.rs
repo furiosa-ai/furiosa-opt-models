@@ -90,7 +90,8 @@ fn layers<K: AxisName, H: AxisName, const N: usize>(
     layers: Vec<HbmBuffer>,
 ) -> Result<[Blocks<K, H>; N], Error> {
     let blocks = (layers.into_iter())
-        .map(|layer| Blocks::from_buffers([layer]))
+        // SAFETY: the metadata of a call holds no block ID outside its cache.
+        .map(|layer| unsafe { Blocks::from_buffers([layer]) })
         .collect::<Result<Vec<_>, _>>()?;
     Ok((blocks.try_into().ok()).unwrap_or_else(|| unreachable!("the limits list {N} layers")))
 }

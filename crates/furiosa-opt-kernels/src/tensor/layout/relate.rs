@@ -14,19 +14,20 @@ pub(crate) const fn same_mapping<A: M + 'static, B: M + 'static>() -> bool {
 /// other moves nothing.
 ///
 /// - A digit that `from` holds keeps its place; any other is a new name for what lies there.
-/// - Copies stay copies or take names, and what `to` reads as padding may hold anything.
+/// - Copies stay copies or take names.
 /// - What `to` reads as an element or as copies is one in `from` too: no padding, and no values that
-///   differ.
+///   differ. Padding that `to` may read is none that `from` may not, and zeros are zeros in `from`.
 /// - With `WRITES`, every cell that `to` names is written: copies in `from` stay copies, as naming
 ///   them would write one alone, and only padding that a write may fill is.
-///
-/// Cells of [`Factor::Opaque`] are known by their place alone: they are one in both, or copies in
-/// `from`, whatever `to` says of them.
+/// - Cells of [`Factor::Opaque`] take no name, their own included; [`Placed`](super::Placed) knows
+///   more of them.
 pub(crate) const fn renames<const WRITES: bool>(from: ConstMapping, to: ConstMapping) -> bool {
     /// Whether the elements that lie from `at` on, as many as `name` tells apart, are what it says.
     const fn lies<const WRITES: bool>(from: ConstMapping, name: Factor, at: usize) -> bool {
         let end = at * name.extent();
         let (mut i, mut start) = (from.factors().len(), 1);
+        // Whether some of the cells inside may not be read.
+        let mut dead = false;
         while i > 0 {
             i -= 1;
             let source = from.factors()[i];
@@ -44,7 +45,7 @@ pub(crate) const fn renames<const WRITES: bool>(from: ConstMapping, to: ConstMap
                 // The digit is of a new axis, or `from` holds it here or nowhere.
                 let free = !has_axis(from, name)
                     || aligned
-                        && (lacks(from, digit(name, low / at, high / low))
+                        && (from.disjoint(named)
                             || ConstMapping::of(digit(source, low / start, high / low)).eq(named));
                 let filler = matches!(
                     source,
@@ -54,42 +55,40 @@ pub(crate) const fn renames<const WRITES: bool>(from: ConstMapping, to: ConstMap
                     }
                 );
                 let kept = match (source, name) {
+                    (Factor::Opaque { .. }, _) | (_, Factor::Opaque { .. }) => false,
                     (Factor::Axis { .. }, Factor::Axis { .. }) => free,
                     (Factor::Axis { .. }, Factor::Copies { .. }) => WRITES,
                     (Factor::Copies { .. }, Factor::Copies { .. }) => aligned,
                     (Factor::Copies { .. }, Factor::Axis { .. }) => !WRITES && free,
-                    (Factor::Copies { .. }, _) => !WRITES,
-                    (
-                        Factor::Padding { .. } | Factor::Axis { .. },
-                        Factor::Padding { kind: to, .. },
-                    ) => !WRITES || filler || matches!(to, PaddingKind::Bottom),
-                    (Factor::Padding { .. }, Factor::Axis { .. }) => WRITES && filler && free,
-                    (Factor::Padding { .. }, Factor::Copies { .. }) => WRITES && filler,
-                    (Factor::Opaque { .. }, Factor::Opaque { .. }) => start == at && stop == end,
-                    (Factor::Opaque { .. }, _) | (_, Factor::Opaque { .. }) => false,
+                    (Factor::Padding { .. }, Factor::Axis { .. }) => {
+                        WRITES && filler && aligned && free
+                    }
+                    (Factor::Padding { .. }, Factor::Copies { .. }) => WRITES && filler && aligned,
+                    (_, Factor::Padding { kind, .. }) => {
+                        aligned && pads::<WRITES>(source, kind, dead)
+                    }
                 };
                 if !kept {
                     return false;
                 }
             }
+            dead |= has_bottom(ConstMapping::of(source));
             start = stop;
         }
         true
     }
 
-    if from.size() == 0 || from.size() != to.size() {
+    if from.size() == 0
+        || from.size() != to.size()
+        || !has_distinct_digits(from)
+        || !has_distinct_digits(to)
+    {
         return false;
     }
     let (mut i, mut at) = (to.factors().len(), 1);
     while i > 0 {
         i -= 1;
         let name = to.factors()[i];
-        // One name for two digits, or for two axes.
-        if let Some((outer, _)) = to.try_split_tail(at * name.extent())
-            && !lacks(outer, name)
-        {
-            return false;
-        }
         if !lies::<WRITES>(from, name, at) {
             return false;
         }
@@ -98,16 +97,50 @@ pub(crate) const fn renames<const WRITES: bool>(from: ConstMapping, to: ConstMap
     true
 }
 
-/// Whether no factor of `map` overlaps `digit` or names another axis alike.
-const fn lacks(map: ConstMapping, digit: Factor) -> bool {
+/// Whether what `source` places may be taken for padding of `kind`, whatever lies inside it; some of
+/// that may not be read where it is `dead`.
+pub(super) const fn pads<const WRITES: bool>(
+    source: Factor,
+    kind: PaddingKind,
+    dead: bool,
+) -> bool {
+    match (kind, source) {
+        // Nothing reads or writes it, so of copies a write would leave these behind.
+        (PaddingKind::Bottom, _) => !WRITES || !matches!(source, Factor::Copies { .. }),
+        (PaddingKind::Zero, Factor::Padding { kind, .. }) => matches!(kind, PaddingKind::Zero),
+        (PaddingKind::Zero, _) => false,
+        (PaddingKind::Top, Factor::Padding { kind, .. }) => match kind {
+            PaddingKind::Top => true,
+            PaddingKind::Zero => !WRITES,
+            PaddingKind::Bottom => false,
+        },
+        (PaddingKind::Top, _) => !WRITES && !dead,
+    }
+}
+
+/// Whether some cells of `map` are padding that may not be read.
+pub(super) const fn has_bottom(map: ConstMapping) -> bool {
     let mut i = 0;
     while i < map.factors().len() {
-        let factor = map.factors()[i];
-        if matches!((factor, digit), (Factor::Axis { .. }, Factor::Axis { .. }))
-            && !ConstMapping::of(factor).disjoint(ConstMapping::of(digit))
+        if let Factor::Padding { kind, .. } = map.factors()[i]
+            && matches!(kind, PaddingKind::Bottom)
         {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether no two digits of `map` overlap or name two axes alike.
+pub(super) const fn has_distinct_digits(map: ConstMapping) -> bool {
+    let (mut outer, mut i) = (ConstMapping::unit(), 0);
+    while i < map.factors().len() {
+        let digit = ConstMapping::of(map.factors()[i]);
+        if !outer.disjoint(digit) {
             return false;
         }
+        outer = outer.concat(digit);
         i += 1;
     }
     true
@@ -296,8 +329,8 @@ mod tests {
                 <m![Rows = 32 # 64]>::CONST,
                 (true, true),
             ),
-            (<m![Odd # 4]>::CONST, <m![Odd # 4]>::CONST, (true, true)),
-            (<m![4]>::CONST, <m![Odd # 4]>::CONST, (true, false)),
+            (<m![Odd # 4]>::CONST, <m![Odd # 4]>::CONST, (false, false)),
+            (<m![4]>::CONST, <m![Odd # 4]>::CONST, (false, false)),
             (<m![Rows / 16]>::CONST, <m![Odd # 4]>::CONST, (false, false)),
         ] {
             assert_eq!(reads(from, to), kept, "{from:?} as {to:?}");

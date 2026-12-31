@@ -106,7 +106,7 @@ where
             DmTensorView<'a, D, Chip, Cluster, Slice, Elem>,
         ),
     ) {
-        // SAFETY: the entry's maker answers for every offset.
+        // SAFETY: the maker of the cache answers for every offset looked up in it.
         let rows = unsafe {
             (entry.stack)
                 .scatter::<Row, Width>()

@@ -6,8 +6,9 @@
 //!   same order.
 
 use crate::Module;
-use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
+use crate::tensor::memory::{Depth, Dram, Transfer};
 use crate::tensor::prelude::Device;
+use crate::tensor::view::Alias;
 
 impl<X, L, const N: usize, Ctx: Copy> Module<(X, Ctx)> for [L; N]
 where
@@ -55,9 +56,8 @@ where
 pub struct Stacked<'m, L: Transfer, const N: usize>(pub &'m L::In<(Depth<N>, Dram)>);
 
 impl<L: Transfer<In<Dram> = L>, const N: usize> Stacked<'_, L, N> {
-    fn layer(&self, index: usize) -> L {
-        let Ok(layer) = L::map::<(Depth<N>, Dram), Dram, _>(self.0, &mut SliceLayer(index));
-        layer
+    fn layer(&self, index: usize) -> Alias<'_, L> {
+        Depth::<N>::tree::<L>(self.0, index)
     }
 }
 

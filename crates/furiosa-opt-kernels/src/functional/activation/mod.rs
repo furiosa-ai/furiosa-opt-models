@@ -30,7 +30,7 @@ pub trait Swiglu {
 }
 
 /// `x * sigmoid(x)`.
-impl<D: Float, S: M + 'static, Chips: M> Silu for &HbmTensor<D, Chips, S> {
+impl<D: Float, S: Cells, Chips: M> Silu for &HbmTensor<D, Chips, S> {
     type Output = HbmTensor<D, Chips, S>;
 
     #[inline(always)]
@@ -88,7 +88,7 @@ impl<In: AxisName, Chips: M> Silu for HbmTensorView<'_, f32, Chips, m![Timestep,
 
 /// `x * sigmoid(1.702 * x)`.
 #[inline(always)]
-pub fn quick_gelu<D: Float, S: M + 'static, Chips: M + 'static>(
+pub fn quick_gelu<D: Float, S: Cells, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -103,7 +103,7 @@ pub fn quick_gelu<D: Float, S: M + 'static, Chips: M + 'static>(
 
 /// The Gaussian error linear unit.
 #[inline(always)]
-pub fn gelu<D: Float, S: M + 'static, Chips: M + 'static>(
+pub fn gelu<D: Float, S: Cells, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -128,7 +128,7 @@ pub fn gelu<D: Float, S: M + 'static, Chips: M + 'static>(
 /// `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))`, the tanh approximation of GELU, in FP32 over
 /// three passes.
 #[inline(always)]
-pub fn gelu_tanh<D: Float, S: M + 'static, Chips: M + 'static>(
+pub fn gelu_tanh<D: Float, S: Cells, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -176,7 +176,7 @@ pub fn gelu_tanh<D: Float, S: M + 'static, Chips: M + 'static>(
 
 /// The logistic function.
 #[inline(always)]
-pub fn sigmoid<D: Float, S: M + 'static, Chips: M>(
+pub fn sigmoid<D: Float, S: Cells, Chips: M>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -191,7 +191,7 @@ pub fn sigmoid<D: Float, S: M + 'static, Chips: M>(
 
 /// The hyperbolic tangent.
 #[inline(always)]
-pub fn tanh<D: Float, S: M + 'static, Chips: M + 'static>(
+pub fn tanh<D: Float, S: Cells, Chips: M + 'static>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -218,7 +218,7 @@ pub fn swiglu<A: Swiglu>(device: &mut Device, args: A) -> A::Output {
 
 /// `ln(1 + exp(x))`, and `x` itself above the threshold, as torch computes it.
 #[inline(always)]
-pub fn softplus<D: Float, S: M + 'static, Chips: M>(
+pub fn softplus<D: Float, S: Cells, Chips: M>(
     device: &mut Device,
     input: &HbmTensor<D, Chips, S>,
 ) -> HbmTensor<D, Chips, S> {
@@ -251,6 +251,7 @@ mod tests {
     use crate::models::decoder::muse_glimmer::Sigmoid;
     use crate::models::encoder::clip::QuickGelu;
     use crate::modules::activation::{Gelu, NewGelu, Softplus, Tanh};
+    use crate::tensor::layout::Cells;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -293,7 +294,7 @@ mod tests {
     }
 
     #[device(chip = 1)]
-    fn tanh<S: M + 'static>(
+    fn tanh<S: Cells>(
         device: &mut Device,
         input: &HbmTensor<f32, m![1], S>,
     ) -> HbmTensor<f32, m![1], S> {

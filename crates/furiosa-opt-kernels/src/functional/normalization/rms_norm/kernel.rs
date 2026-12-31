@@ -58,8 +58,8 @@ where
     Width: AxisName,
     X: M,
     C: M,
-    S: M,
-    Rows: M + 'static,
+    S: Cells,
+    Rows: Cells,
 {
     type Output = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
 
@@ -109,8 +109,8 @@ where
     Width: AxisName,
     X: M,
     C: M,
-    S: M,
-    Rows: M + 'static,
+    S: Cells,
+    Rows: Cells,
 {
     type Output = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
 
@@ -138,7 +138,7 @@ where
     X: M,
     C: M,
     S: SliceReduce<Width, Part>,
-    Rows: M + 'static,
+    Rows: Cells,
     Part: Count + 'static,
     GC: M,
 {
@@ -175,7 +175,7 @@ where
     X: M,
     C: M,
     S: SliceReduce<Width, Part>,
-    Rows: M + 'static,
+    Rows: Cells,
     Part: Count + 'static,
     GC: M,
 {
@@ -200,7 +200,7 @@ where
     X: M,
     C: M,
     S: SliceReduce<Width, Part>,
-    Rows: M + 'static,
+    Rows: Cells,
     Part: Count + 'static,
     T: Borrow<HbmTensor<bf16, X, m![Width]>>,
 {
@@ -229,7 +229,7 @@ struct Held<'a, D: Scalar, X: M, C: M, S: M, Rows: M, E: M>(
     &'a DmTensor<D, X, C, S, m![{ Rows }, { E }]>,
 );
 
-impl<D, X: M, C: M, S: M, Rows: M + 'static, E: M + 'static> Held<'_, D, X, C, S, Rows, E>
+impl<D, X: M, C: M, S: Cells, Rows: Cells, E: Cells> Held<'_, D, X, C, S, Rows, E>
 where
     D: Readable,
 {
@@ -306,7 +306,7 @@ impl<
     X: M,
     C: M,
     S: SliceReduce<Width, Part>,
-    Rows: M + 'static,
+    Rows: Cells,
     Part: Count + 'static,
 > Held<'_, D, X, C, S, Rows, m![Width % ({ Part })]>
 {

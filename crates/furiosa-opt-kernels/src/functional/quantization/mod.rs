@@ -43,9 +43,9 @@ where
     Device: AsMut<TuContext<T>>,
     X: M + 'static,
     C: M + 'static,
-    S: M + 'static,
-    ScaleS: M + 'static,
-    Lead: M + 'static,
+    S: Cells,
+    ScaleS: Cells,
+    Lead: Cells,
     K: AxisFactor + 'static,
     Contramap<VrfTensor<f32, X, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:
         for<'b> Command<&'b Dm<f32, X, C, ScaleS, Lead>, Output = VrfTensor<f32, X, C, S, Lead>>,
@@ -123,9 +123,9 @@ impl<X, C, S, ScaleS, Lead, K>
 where
     X: M + 'static,
     C: M + 'static,
-    S: M + 'static,
-    ScaleS: M + 'static,
-    Lead: M + 'static,
+    S: Cells,
+    ScaleS: Cells,
+    Lead: Cells,
     K: AxisFactor + 'static,
     Contramap<VrfTensor<f32, X, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:
         for<'b> Command<&'b Dm<f32, X, C, ScaleS, Lead>, Output = VrfTensor<f32, X, C, S, Lead>>,

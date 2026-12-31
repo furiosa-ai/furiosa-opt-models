@@ -294,7 +294,8 @@ impl<I: AxisName> Part<I> {
 /// The live rows, `T` a pass, with each element replaced by its E2M1 code times its block's E4M3
 /// scale, every row under its own block scales, as the single-row quantizer does: the `E` inputs of
 /// a slice are whole blocks of a row's, so the rows quantize before or after they spread.
-impl<T: AxisName, C: M, S: M, R: AxisName, E: M> Quantize<DmTensor<bf16, Chip, C, S, m![R, { E }]>>
+impl<T: AxisName, C: M, S: Cells, R: AxisName, E: Cells>
+    Quantize<DmTensor<bf16, Chip, C, S, m![R, { E }]>>
     for (
         Live<(), R>,
         &DmTensor<bf16, Chip, C, S, m![R, { E }]>,

@@ -2769,15 +2769,15 @@ pub(in crate::models::decoder) fn forward<
                 );
                 let q_scales = contramap::<QScales<C>, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.q_proj.scales, l),
+                    &*Depth::layer(&weights.q_proj.scales, l),
                 );
                 let k_scales = contramap::<KvScales, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.k_proj.scales, l),
+                    &*Depth::layer(&weights.k_proj.scales, l),
                 );
                 let v_scales = contramap::<KvScales, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.v_proj.scales, l),
+                    &*Depth::layer(&weights.v_proj.scales, l),
                 );
 
                 let query = |device: &mut Device, (sums, by): (&QSums<C>, &ByRow), half: usize| {
@@ -2853,11 +2853,11 @@ pub(in crate::models::decoder) fn forward<
                 let w_high = query_half(device, l, 1);
                 let w_k = contramap::<KvWeightHalves<C>, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.k_proj.codes, l),
+                    &*Depth::layer(&weights.k_proj.codes, l),
                 );
                 let w_v = contramap::<KvWeightHalves<C>, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&weights.v_proj.codes, l),
+                    &*Depth::layer(&weights.v_proj.codes, l),
                 );
                 let ((low_q, high_q), (low_k, high_k)) = turns(device, 0);
 
@@ -3178,11 +3178,11 @@ pub(in crate::models::decoder) fn forward<
 
                 let gate_scales = contramap::<OutScales<C>, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&stack.mlp.gate_proj.scales, l),
+                    &*Depth::layer(&stack.mlp.gate_proj.scales, l),
                 );
                 let up_scales = contramap::<OutScales<C>, { Transport::Tdma }, (), _>(
                     device,
-                    &Depth::layer(&stack.mlp.up_proj.scales, l),
+                    &*Depth::layer(&stack.mlp.up_proj.scales, l),
                 );
 
                 // A contraction is issued before the passes over the last one's sums: each has
@@ -3433,7 +3433,7 @@ where
 /// The heads `rows` normed on `Sub`, beside the contraction that `Main` runs; as they are where
 /// the family has no norm.
 #[inline]
-fn normalize_aside<S: M, Rows: M + 'static, const EPSILON: usize>(
+fn normalize_aside<S: Cells, Rows: Cells, const EPSILON: usize>(
     device: &mut Device,
     rows: DmTensor<bf16, Chip, ClQ, S, m![{ Rows }, Head]>,
     gain: &Option<HeadGainDm<S>>,

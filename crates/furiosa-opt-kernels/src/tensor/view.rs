@@ -14,7 +14,7 @@ use core::ops::Deref;
 
 use furiosa_opt_std::prelude::*;
 
-use super::layout::{Flat, SizeOf, renames};
+use super::layout::{Cells, Flat, Placed, SizeOf, renames};
 
 /// A tensor, registers or a view, whose elements a `Dst` may name in their places.
 pub trait Rename<Dst>: Sized {
@@ -48,6 +48,18 @@ pub struct Alias<'a, T> {
     table: PhantomData<&'a T>,
 }
 
+impl<'a, T> Alias<'a, T> {
+    /// # Safety
+    ///
+    /// `part` names only memory of `table`, whose borrow keeps every write to it out.
+    pub(super) const unsafe fn new<Table>(part: T, _: &'a Table) -> Self {
+        Self {
+            part,
+            table: PhantomData,
+        }
+    }
+}
+
 impl<T> Deref for Alias<'_, T> {
     type Target = T;
 
@@ -66,21 +78,23 @@ macro_rules! dm {
             D: $scalar,
             X: M,
             C: M,
-            S: M,
-            E: M,
+            S: Cells,
+            E: Cells,
             X2: M,
             C2: M,
-            S2: M,
-            E2: M,
+            S2: Cells,
+            E2: Cells,
         {
-            const RELABELS: bool = {
-                let from = X::CONST.concat(C::CONST).concat(S::CONST).concat(E::CONST);
-                let to = X2::CONST.concat(C2::CONST).concat(S2::CONST).concat(E2::CONST);
-                X::SIZE == X2::SIZE
-                    && C::SIZE == C2::SIZE
-                    && S::SIZE == S2::SIZE
-                    && renames::<$writes>(from, to)
-            };
+            const RELABELS: bool = X::SIZE == X2::SIZE
+                && C::SIZE == C2::SIZE
+                && S::SIZE == S2::SIZE
+                && E::SIZE == E2::SIZE
+                && (Placed::of::<X>().concat(Placed::of::<C>()))
+                    .concat(S::PLACED.concat(E::PLACED))
+                    .renames::<$writes>(
+                        (Placed::of::<X2>().concat(Placed::of::<C2>()))
+                            .concat(S2::PLACED.concat(E2::PLACED)),
+                    );
             #[inline(always)]
             unsafe fn rename(self) -> $name<$($l,)? D, X2, C2, S2, E2> {
                 // SAFETY: the caller's.
@@ -96,12 +110,14 @@ macro_rules! hbm {
         where
             D: Scalar,
             X: M,
-            E: M,
+            E: Cells,
             X2: M,
-            E2: M,
+            E2: Cells,
         {
             const RELABELS: bool = X::SIZE == X2::SIZE
-                && renames::<$writes>(X::CONST.concat(E::CONST), X2::CONST.concat(E2::CONST));
+                && E::SIZE == E2::SIZE
+                && (Placed::of::<X>().concat(E::PLACED))
+                    .renames::<$writes>(Placed::of::<X2>().concat(E2::PLACED));
             #[inline(always)]
             unsafe fn rename(self) -> $name<$($l,)? D, X2, E2> {
                 // SAFETY: the caller's.
@@ -225,15 +241,27 @@ pub fn pad<E: M, V: Pad>(view: V) -> V::Whole<E> {
 
 /// `table` under other names, as a tensor of its own.
 #[inline(always)]
-pub fn alias<Part: M, D: MaterializableScalar, X: M, E: M>(
+pub fn alias<Part: Cells, D: MaterializableScalar, X: M, E: Cells>(
     table: &HbmTensor<D, X, E>,
 ) -> Alias<'_, HbmTensor<D, X, Part>> {
+    let part = relabel::<HbmTensorView<_, X, Part>, _>(table.view());
     // SAFETY: the borrow keeps writes out.
-    let part = unsafe { relabel::<HbmTensorView<_, X, Part>, _>(table.view()).alias() };
-    Alias {
-        part,
-        table: PhantomData,
-    }
+    unsafe { Alias::new(part.alias(), table) }
+}
+
+/// Whether a tensor of `X` and `E` has a [`head`] of `Head` and `Rest`: its first rows, each of
+/// `Rest`, are what `Head` names.
+pub const fn has_head<X: M, E: M, Head: M, Rest: M>() -> bool {
+    let Some((rows, rest)) = E::CONST.try_split_tail(Rest::SIZE) else {
+        return false;
+    };
+    let Some(rows) = rows.try_prefix(Head::SIZE) else {
+        return false;
+    };
+    renames::<false>(
+        X::CONST.concat(rows).concat(rest),
+        X::CONST.concat(Head::CONST).concat(Rest::CONST),
+    )
 }
 
 /// The first rows of `tensor`, each of `Rest`, that `Head` names, without what lies past them.
@@ -248,12 +276,7 @@ where
     X: M,
     E: M + 'static,
 {
-    if const {
-        !matches!(
-            E::CONST.try_split_tail(Rest::SIZE),
-            Some((rows, rest)) if Head::SIZE <= rows.size() && renames::<false>(rest, Rest::CONST)
-        )
-    } {
+    if const { !has_head::<X, E, Head, Rest>() } {
         refuse("a tensor's head is not whole rows in order");
     }
     // SAFETY: the rows are the tensor's first, in order, and the tensor is not used again.
@@ -262,6 +285,29 @@ where
             .reshape::<X, m![{ m![{ Head }, { Rest }] } # ({ Symbol<SizeOf<E>> })]>()
             .alias()
     }
+}
+
+/// Whether a table of `X` and `E` has the [`alias_tile`] of `Part` at any position: each one of
+/// `Index` is a row of `Rest`, and `Part` names `LEN` of them.
+pub const fn has_tile<X: M, E: M, Index: M, const LEN: usize, Rest: M, Part: M>() -> bool {
+    let mut i = 0;
+    while i < Index::CONST.factors().len() {
+        if matches!(
+            Index::CONST.factors()[i],
+            Factor::Padding { .. } | Factor::Opaque { .. }
+        ) {
+            return false;
+        }
+        i += 1;
+    }
+    let rows = <m![{ Index } = { LEN }]>::CONST;
+    renames::<false>(
+        X::CONST.concat(E::CONST),
+        X::CONST.concat(Index::CONST).concat(Rest::CONST),
+    ) && renames::<false>(
+        X::CONST.concat(rows).concat(Rest::CONST),
+        X::CONST.concat(Part::CONST),
+    )
 }
 
 /// Rows of `table` as a tensor of their own: the `LEN` positions of its outermost digits `Index`
@@ -279,24 +325,16 @@ where
     X: M,
     E: M + 'static,
 {
-    if const {
-        let rows = <m![{ Index } = { LEN }]>::CONST.concat(Rest::CONST);
-        !(renames::<false>(E::CONST, Index::CONST.concat(Rest::CONST))
-            && renames::<false>(rows, Part::CONST))
-    } {
+    if const { !has_tile::<X, E, Index, LEN, Rest, Part>() } {
         refuse("a table's part is not whole rows in order");
     }
     // SAFETY: the part is one run of the table's rows in order, and the borrow keeps writes out.
-    let part = unsafe {
-        table
-            .view()
+    unsafe {
+        let part = (table.view())
             .reshape::<X, m![{ Index }, { Rest }]>()
             .tile::<Index, LEN, m![{ Index } = { LEN } # ({ Symbol<SizeOf<Index>> }), { Rest }]>(at)
             .reshape::<X, m![{ Part } # ({ Symbol<SizeOf<E>> })]>()
-            .alias()
-    };
-    Alias {
-        part,
-        table: PhantomData,
+            .alias();
+        Alias::new(part, table)
     }
 }

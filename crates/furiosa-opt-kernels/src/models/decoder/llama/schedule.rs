@@ -33,7 +33,8 @@ use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::order::{Lanes as _, Looked, Packets, Turned};
 use crate::primitives::{Contract, Transport, contract, contramap};
-use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
+use crate::tensor::memory::{Depth, Dram};
+use crate::tensor::view::Alias;
 use crate::tensor::{Chip, alloc, cache::Layer as Slot, dm, layout::Flat, prelude::*, scalar::F32};
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
@@ -1335,12 +1336,8 @@ fn forward(
 }
 
 #[inline]
-fn layer(stack: &BlockScaled<(Depth<DEPTH>, Dram)>, index: usize) -> BlockScaled {
-    let Ok(layer) = <BlockScaled as Transfer>::map::<(Depth<DEPTH>, Dram), Dram, _>(
-        stack,
-        &mut SliceLayer(index),
-    );
-    layer
+fn layer(stack: &BlockScaled<(Depth<DEPTH>, Dram)>, index: usize) -> Alias<'_, BlockScaled> {
+    Depth::<DEPTH>::tree::<BlockScaled>(stack, index)
 }
 
 /// The tensor scales of every projection of every layer.
@@ -1525,7 +1522,7 @@ where
 
 /// Weight tile `weight` in BF16, its tensor scale the `entry`-th of `factors`.
 #[inline]
-fn restore<C: M, S: M, E: M + 'static, B: M>(
+fn restore<C: M, S: Cells, E: Cells, B: Cells>(
     device: &mut Device,
     factors: &Factors,
     entry: usize,

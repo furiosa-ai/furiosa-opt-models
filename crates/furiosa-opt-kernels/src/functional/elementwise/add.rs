@@ -39,9 +39,7 @@ impl<D: Float, S: M + 'static, Chips: M> Add for &(Rows<D, S, Chips>, Rows<D, S,
 
 // --8<-- [start:add]
 /// HBM inputs and output retain their element type and physical layout.
-impl<D: Float, S: M + 'static, Chips: M> Add
-    for (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)
-{
+impl<D: Float, S: Cells, Chips: M> Add for (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>) {
     type Output = HbmTensor<D, Chips, S>;
 
     #[inline(always)]
@@ -291,7 +289,7 @@ impl<S, const INPUT: usize, const FACTOR: usize, const LOWER: usize, const UPPER
         (F32<LOWER>, F32<UPPER>),
     )
 where
-    S: M + 'static,
+    S: Cells,
 {
     type Output = HbmTensor<f32, m![1], S>;
 

@@ -28,9 +28,7 @@ impl Temperature {
 }
 
 /// Elementwise product of two tensors of one shape.
-impl<D: Float, S: M + 'static, Chips: M> Mul
-    for (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)
-{
+impl<D: Float, S: Cells, Chips: M> Mul for (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>) {
     type Output = HbmTensor<D, Chips, S>;
 
     #[inline(always)]
@@ -41,7 +39,7 @@ impl<D: Float, S: M + 'static, Chips: M> Mul
 }
 
 /// Every element multiplied by the one factor.
-impl<F: M, Chips: M + 'static, D: Float, S: M + 'static> Mul
+impl<F: M, Chips: M + 'static, D: Float, S: Cells> Mul
     for (&HbmTensor<D, Chips, S>, Repeated<&HbmTensor<f32, Chips, F>>)
 {
     type Output = HbmTensor<D, Chips, S>;

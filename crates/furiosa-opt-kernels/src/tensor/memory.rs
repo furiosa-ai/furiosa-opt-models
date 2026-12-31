@@ -11,6 +11,8 @@
 use std::convert::Infallible;
 use std::marker::PhantomData;
 
+use super::view::Alias;
+
 pub use furiosa_opt_kernels_macros::Transfer;
 use furiosa_opt_std::backend::Runtime;
 use furiosa_opt_std::prelude::{
@@ -68,14 +70,37 @@ impl<const N: usize> AxisName for Depth<N> {
 
 impl<const N: usize> Depth<N> {
     /// Layer `at` of `stack`, sharing its storage.
+    #[inline(always)]
     pub fn layer<D: MaterializableScalar, Chip: M, Element: M>(
         stack: &HbmTensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>,
         at: usize,
+    ) -> Alias<'_, HbmTensor<D, Chip, Element>> {
+        // SAFETY: the borrow keeps writes out.
+        unsafe { Alias::new(Self::share(stack, at), stack) }
+    }
+
+    /// [`Self::layer`] of every leaf of a stack of trees.
+    #[inline(always)]
+    pub(crate) fn tree<T: Transfer>(
+        stack: &T::In<(Self, Dram)>,
+        at: usize,
+    ) -> Alias<'_, T::In<Dram>> {
+        let Ok(tree) = T::map::<(Self, Dram), Dram, _>(stack, &mut SliceLayer(at));
+        // SAFETY: each leaf is a layer of one in `stack`, whose borrow keeps writes out.
+        unsafe { Alias::new(tree, stack) }
+    }
+
+    /// # Safety
+    ///
+    /// Nothing writes the layer through `stack` or the tensor while both live.
+    #[inline(always)]
+    unsafe fn share<D: MaterializableScalar, Chip: M, Element: M>(
+        stack: &HbmTensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>,
+        at: usize,
     ) -> HbmTensor<D, Chip, Element> {
-        // SAFETY: parameters are read-only; the selected outer-axis tile retains one layer's order.
+        // SAFETY: the tile holds one layer in its order; the caller keeps writes out.
         unsafe {
-            stack
-                .view()
+            (stack.view())
                 .tile::<m![{ Symbol<Depth<N>> }], 1, m![
                     { Symbol<Depth<N>> } = 1 # ({ Symbol<Depth<N>> }),
                     { Element }
@@ -259,8 +284,8 @@ impl<T: Transfer> Transfer for Option<T> {
     }
 }
 
-/// Takes one layer, by its index, of every leaf of a stack, sharing the stack's storage.
-pub(crate) struct SliceLayer(pub(crate) usize);
+/// Takes one layer, by its index, of every leaf of a stack, for a tree that borrows the stack.
+struct SliceLayer(usize);
 
 impl<'a, const N: usize> Visit<'a, (Depth<N>, Dram), Dram> for SliceLayer {
     type Error = Infallible;
@@ -269,7 +294,8 @@ impl<'a, const N: usize> Visit<'a, (Depth<N>, Dram), Dram> for SliceLayer {
         &mut self,
         from: &'a HbmTensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>,
     ) -> Result<HbmTensor<D, Chip, Element>, Infallible> {
-        Ok(Depth::<N>::layer(from, self.0))
+        // SAFETY: the tree that holds the layer borrows the stack, so nothing writes either.
+        Ok(unsafe { Depth::<N>::share(from, self.0) })
     }
 }
 

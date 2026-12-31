@@ -45,7 +45,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, 
     }
 }
 
-impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+impl<D: Float, S: Cells, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
     for Add
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -219,7 +219,7 @@ impl<'a, In: Float, Out: Float, X: M, C: M, S: M, E: M + 'static>
 #[derive(Clone, Copy, DeviceSend, Transfer)]
 pub struct Denormalize;
 
-impl<S: M + 'static> Module<&HbmTensor<f32, m![1], S>> for Denormalize {
+impl<S: Cells> Module<&HbmTensor<f32, m![1], S>> for Denormalize {
     type Output = HbmTensor<f32, m![1], S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<f32, m![1], S>) -> Self::Output {
@@ -252,7 +252,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
     }
 }
 
-impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+impl<D: Float, S: Cells, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
     for Multiply
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -286,7 +286,7 @@ impl<D: Scalar, Rows: AxisName, Width: AxisName, Chips: M + 'static>
     }
 }
 
-impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
+impl<D: Float, S: Cells, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
     for Scale<HbmTensor<f32, Chips, m![1 # 8]>>
 {
     type Output = HbmTensor<D, Chips, S>;

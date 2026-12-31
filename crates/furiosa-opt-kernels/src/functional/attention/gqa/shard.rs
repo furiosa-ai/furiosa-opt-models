@@ -91,11 +91,11 @@ pub(crate) type Attended<G> = DmTensor<
 pub(crate) trait Partition: Sized {
     type Chip: M;
     type Cluster: M;
-    type Slices: M;
-    type Agreed: M;
+    type Slices: Cells;
+    type Agreed: Cells;
     type Merged: M;
-    type Rows: M;
-    type Groups: M;
+    type Rows: Cells;
+    type Groups: Cells;
     type Head: M;
     type Keys: M;
     type Key: AxisName;

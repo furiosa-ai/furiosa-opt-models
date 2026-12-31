@@ -442,7 +442,7 @@ impl<Hidden: AxisName, V: AxisName> Pass<Hidden, V> {
     /// `Count` lane groups of the input rows as the tensor-register lanes of every slice, each slice
     /// the rows' features in its chunk.
     #[inline(always)]
-    fn lanes<'i, Rows: AxisName, Count: M, Element: M, Chips: M + 'static>(
+    fn lanes<'i, Rows: AxisName, Count: M, Element: Cells, Chips: M + 'static>(
         device: &mut Device,
         input: DmTensorView<
             'i,

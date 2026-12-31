@@ -304,7 +304,7 @@ pub type Tokens = HbmTensor<i32, Chip, m![Batch]>;
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Sigmoid;
 
-impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sigmoid {
+impl<D: Float, S: Cells, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sigmoid {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {

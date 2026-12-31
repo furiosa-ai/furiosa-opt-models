@@ -224,7 +224,7 @@ impl<Lower, Upper> Default for Clamp<Lower, Upper> {
     }
 }
 
-impl<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>
+impl<D: Float, S: Cells, Chips: M, const LOWER: usize, const UPPER: usize>
     Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
 {
     type Output = HbmTensor<D, Chips, S>;

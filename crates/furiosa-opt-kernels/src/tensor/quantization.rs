@@ -130,29 +130,6 @@ impl<Codes: fmt::Debug, Scales: fmt::Debug, const Q: Quantization, Extra: fmt::D
     }
 }
 
-/// Another handle to the same codes and scales, so a module's copy can outlive the borrow of the
-/// tree.
-impl<
-    D: MaterializableScalar,
-    S: MaterializableScalar,
-    Chip: M,
-    Codes: M,
-    Scales: M,
-    const Q: Quantization,
-    Extra: Copy,
-> Clone for Scaled<HbmTensor<D, Chip, Codes>, HbmTensor<S, Chip, Scales>, Q, Extra>
-{
-    fn clone(&self) -> Self {
-        // SAFETY: parameters are read-only; each alias names the same cells in the same order.
-        let (codes, scales) = unsafe { (self.codes.view().alias(), self.scales.view().alias()) };
-        Self {
-            codes,
-            scales,
-            extra: self.extra,
-        }
-    }
-}
-
 /// The `[Out, In]` weight that codes in a device layout hold.
 pub type WeightShape<In, Out> = PhantomData<fn() -> (In, Out)>;
 

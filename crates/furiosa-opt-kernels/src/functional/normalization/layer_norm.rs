@@ -154,7 +154,7 @@ where
     X: M,
     C: M,
     S: SliceReduce<W, Part>,
-    Rows: M + 'static,
+    Rows: Cells,
     Part: Count + 'static,
 {
     type Output = ();
@@ -233,7 +233,7 @@ where
     X: M,
     C: M,
     S: SliceReduce<W, Part>,
-    Rows: M + 'static,
+    Rows: Cells,
     Part: Count + 'static,
 {
     type Output = ();

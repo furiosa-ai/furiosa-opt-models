@@ -31,11 +31,13 @@ pub(crate) struct LogSumExp<S, SliceTime, R, Head, Agreed>(
     PhantomData<(S, SliceTime, R, Head, Agreed)>,
 );
 
-impl<S: AxisName, SliceTime: M, R: M, Head: M, Agreed: M> LogSumExp<S, SliceTime, R, Head, Agreed> {
+impl<S: AxisName, SliceTime: M, R: Cells, Head: M, Agreed: Cells>
+    LogSumExp<S, SliceTime, R, Head, Agreed>
+{
     /// `partials` merged by their `lses` onto the `Merged` slices, each slice adding `regularizer` to
     /// its group's divisor.
     #[inline(always)]
-    pub(crate) fn merge<Chip: M, Cluster: M, Slices: M, Merged: M, P: M, L: M, O: M>(
+    pub(crate) fn merge<Chip: M, Cluster: M, Slices: Cells, Merged: M, P: M, L: M, O: M>(
         device: &mut Device,
         (partials, lses): (
             DmTensorView<'_, f32, Chip, Cluster, Slices, P>,

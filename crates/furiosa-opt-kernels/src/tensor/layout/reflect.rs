@@ -4,9 +4,11 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use super::Cells;
+
 /// The slices a switch reads: `NamedBy<Dst>` is `Self` with its copies under the names that `Dst`
 /// has at their places, and its digits as they are.
-pub(crate) trait Switched: M + 'static {
+pub(crate) trait Switched: Cells {
     type NamedBy<Dst: M>: M;
 }
 

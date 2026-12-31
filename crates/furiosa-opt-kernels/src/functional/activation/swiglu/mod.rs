@@ -112,7 +112,7 @@ impl<O: AxisName, Time: M> Eights<O, Time> {
 }
 
 /// `silu(gate) * up` on `UNIT`, in FP32 and rounded once.
-impl<const UNIT: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static> Swiglu
+impl<const UNIT: Tu, D: Float, Chips: M, Cluster: M, Slice: Cells, Elem: Cells> Swiglu
     for On<
         UNIT,
         (
@@ -217,7 +217,7 @@ where
     }
 }
 
-impl<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static> Swiglu
+impl<D: Float, Chips: M, Cluster: M, Slice: Cells, Elem: Cells> Swiglu
     for (
         &DmTensor<D, Chips, Cluster, Slice, Elem>,
         &DmTensor<D, Chips, Cluster, Slice, Elem>,

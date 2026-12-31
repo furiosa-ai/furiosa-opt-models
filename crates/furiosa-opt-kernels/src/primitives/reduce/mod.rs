@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::Command;
-use crate::tensor::{layout::SizeOf, layout::has_copies};
+use crate::tensor::layout::{Cells, SizeOf, has_copies};
 pub use intra::{Along, Down};
 pub use slices::Slices;
 
@@ -57,9 +57,9 @@ where
 }
 
 /// The slices a reduction over `Width` in `Part` chunks reduces across.
-pub(crate) trait SliceReduce<Width: AxisName, Part: Count>: M {
+pub(crate) trait SliceReduce<Width: AxisName, Part: Count>: Cells {
     /// `Self` with the feature slices replaced by copies of their reduced value.
-    type Reduced: M;
+    type Reduced: Cells;
     /// Refuses slices that hold copies of a row, which a reduction would add too: pad them instead.
     const NO_COPIES: ();
 }
@@ -78,7 +78,7 @@ impl<Width: AxisName, Part: Count + 'static, Padded: Count + 'static> SliceReduc
     const NO_COPIES: () = ();
 }
 
-impl<Width: AxisName, Part: Count, Outer: M + 'static, Inner: SliceReduce<Width, Part>>
+impl<Width: AxisName, Part: Count, Outer: Cells, Inner: SliceReduce<Width, Part>>
     SliceReduce<Width, Part> for Pair<Outer, Inner>
 {
     type Reduced = Pair<Outer, Inner::Reduced>;

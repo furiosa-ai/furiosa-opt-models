@@ -531,7 +531,7 @@ impl StepWork {
             .history
             .extent::<m![{ Symbol<causal::Reach<AttnWindows>> }]>();
 
-        let mut qkv_w = dma::<QkvWeightDm, _>(device, &Depth::layer(&stack.qkv_codes, 0));
+        let mut qkv_w = dma::<QkvWeightDm, _>(device, &*Depth::layer(&stack.qkv_codes, 0));
         let mut residual = alloc::<RowsAllDm<bf16, Wide>>();
         for f in 0..fills {
             let x = dma::<NormDmT<bf16, Wide>, _>(device, (&input, f));
@@ -552,7 +552,7 @@ impl StepWork {
             let after = (l + 1).min(L - 1);
 
             // Queries, keys and values.
-            let scale = dma::<QkvScaleDm<Wide>, _>(device, &Depth::layer(&stack.qkv_scale, l));
+            let scale = dma::<QkvScaleDm<Wide>, _>(device, &*Depth::layer(&stack.qkv_scale, l));
             let scale = register::<QkvScaleVrf<Wide>, _>(device, &scale);
             let mut heads = HeadRows::<MaxRows>::new();
             let first = send_coded(device, &coded, 0);
@@ -642,21 +642,21 @@ impl StepWork {
             );
             let (gate_w, up_w);
             if history == 0 {
-                let weight = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
+                let weight = dma::<OWeightDm, _>(device, &*Depth::layer(&stack.o_codes, l));
                 let attended;
                 (attended, (gate_w, up_w)) =
                     streamed::attend::<{ MaxRows::SIZE }, _>(device, chunk, &inv, |device| {
                         (
-                            dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.gate_codes, l)),
-                            dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.up_codes, l)),
+                            dma::<MlpWeightDm, _>(device, &*Depth::layer(&stack.gate_codes, l)),
+                            dma::<MlpWeightDm, _>(device, &*Depth::layer(&stack.up_codes, l)),
                         )
                     });
                 residual = project_heads(device, &attended, (&weight, &scale), pairs, residual);
             } else {
                 let attended = resident::attend::<{ MaxRows::SIZE }>(device, chunk, &inv);
-                let weight = dma::<OWeightDm, _>(device, &Depth::layer(&stack.o_codes, l));
-                gate_w = dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.gate_codes, l));
-                up_w = dma::<MlpWeightDm, _>(device, &Depth::layer(&stack.up_codes, l));
+                let weight = dma::<OWeightDm, _>(device, &*Depth::layer(&stack.o_codes, l));
+                gate_w = dma::<MlpWeightDm, _>(device, &*Depth::layer(&stack.gate_codes, l));
+                up_w = dma::<MlpWeightDm, _>(device, &*Depth::layer(&stack.up_codes, l));
                 residual = project_heads(device, &attended, (&weight, &scale), pairs, residual);
             }
             (residual, coded) = encode_all::<MaxRows>(
@@ -668,18 +668,18 @@ impl StepWork {
 
             // Gate and up, and their product as the down projection's activation codes.
             let gate_scale =
-                dma::<MlpScaleDm<Wide>, _>(device, &Depth::layer(&stack.gate_scale, l));
+                dma::<MlpScaleDm<Wide>, _>(device, &*Depth::layer(&stack.gate_scale, l));
             let gate_scale = register::<MlpScaleVrf<Wide>, _>(device, &gate_scale);
-            let up_scale = dma::<MlpScaleDm<Wide>, _>(device, &Depth::layer(&stack.up_scale, l));
+            let up_scale = dma::<MlpScaleDm<Wide>, _>(device, &*Depth::layer(&stack.up_scale, l));
             let up_scale = register::<MlpScaleVrf<Wide>, _>(device, &up_scale);
-            let inv = dma::<MlpScaleDm<Wide>, _>(device, &Depth::layer(&stack.down_inv, l));
+            let inv = dma::<MlpScaleDm<Wide>, _>(device, &*Depth::layer(&stack.down_inv, l));
             let inv = register::<MlpScaleVrf<Wide>, _>(device, &inv);
             let mut products = alloc::<MlpDownSpillFull>();
             let first = send_coded(device, &coded, 0);
             let second = send_coded(device, &coded, 1);
             let next: MlpRepDm<Wide> = land_hidden(device, &first);
             let trf = register::<MlpTrf<Wide>, _>(device, &next);
-            let down_w = dma::<DownWeightDm, _>(device, &Depth::layer(&stack.down_codes, l));
+            let down_w = dma::<DownWeightDm, _>(device, &*Depth::layer(&stack.down_codes, l));
             let mut gate = contract(
                 device,
                 Contract::<MlpOutDm<Wide>>::new(),
@@ -728,9 +728,9 @@ impl StepWork {
             products = activate::<Wide>(device, self, products, last, (&gate, &up), &inv);
 
             // Down, the exchange of its halves, and the next layer's normalized input.
-            let scale = dma::<DownScaleDm<Wide>, _>(device, &Depth::layer(&stack.down_scale, l));
+            let scale = dma::<DownScaleDm<Wide>, _>(device, &*Depth::layer(&stack.down_scale, l));
             let mut next = dma::<DownRepDm<Wide>, _>(device, (&products, 0usize));
-            qkv_w = dma(device, &Depth::layer(&stack.qkv_codes, after));
+            qkv_w = dma(device, &*Depth::layer(&stack.qkv_codes, after));
             let scale = register::<DownScaleVrf<Wide>, _>(device, &scale);
             let mut landed = (
                 alloc::<RowsAllDm<bf16, Wide>>(),
@@ -1380,11 +1380,7 @@ mod streamed {
             m![Block % 4, KeyValue, Head],
         > = flat_map::<DmTensor<_, _, _, _, _>, (), _>(
             device,
-            (
-                // SAFETY: the host names each span's keys by blocks of the cache.
-                unsafe { Entry::from_layer(chunk.cache) },
-                &chunk.span::<Keys>(span),
-            ),
+            (Entry::from_layer(chunk.cache), &chunk.span::<Keys>(span)),
         );
         // SAFETY: a block's 16 tokens are 4 slices x 4 tokens in `KeySlices`.
         unsafe { landed.reshape() }
@@ -1681,8 +1677,7 @@ mod resident {
             flat_map::<DmTensor<_, _, _, _, _>, (), _>(
                 device,
                 (
-                    // SAFETY: the host names each span's keys by blocks of the cache.
-                    unsafe { Entry::from_layer(chunk.cache) },
+                    Entry::from_layer(chunk.cache),
                     &chunk.span::<Keys>(at),
                     landed.view_mut(),
                 ),
@@ -2614,8 +2609,8 @@ impl<const L: usize> Layers<(Depth<L>, Dram)> {
         let qkv_w_hbm = Depth::layer(&self.qkv_codes, l);
         let qkv_sc_hbm = Depth::layer(&self.qkv_scale, l);
         let qkv_spill = gather::<HiddenSpillTile<T>, _>(device, &coded);
-        let qkv_sc_dm = dma::<QkvScaleDm<T>, _>(device, &qkv_sc_hbm);
-        let qkv_w = dma::<QkvWeightDm, _>(device, &qkv_w_hbm);
+        let qkv_sc_dm = dma::<QkvScaleDm<T>, _>(device, &*qkv_sc_hbm);
+        let qkv_w = dma::<QkvWeightDm, _>(device, &*qkv_w_hbm);
         let qkv_rep = dma::<QkvRepDm<T>, _>(device, &qkv_spill);
         let qkv_sc = register::<QkvScaleVrf<T>, _>(device, &qkv_sc_dm);
         let qkv_trf = register::<QkvTrf<T>, _>(device, &qkv_rep);
@@ -2636,8 +2631,8 @@ impl<const L: usize> Layers<(Depth<L>, Dram)> {
         };
         let low = turns(device, rot_low);
         let high = turns(device, rot_high);
-        let o_sc_dm = dma::<OScaleDm<T>, _>(device, &Depth::layer(&self.o_scale, l));
-        let o_w = dma::<OWeightDm, _>(device, &Depth::layer(&self.o_codes, l));
+        let o_sc_dm = dma::<OScaleDm<T>, _>(device, &*Depth::layer(&self.o_scale, l));
+        let o_w = dma::<OWeightDm, _>(device, &*Depth::layer(&self.o_codes, l));
         let turned = rotate(device, (&qkv_dm, (&low, &high), 0));
         let heads = HeadRows::<MaxRows>::new().store::<T>(device, WORK, 0, (&turned, &qkv_dm));
         let cache = Scatter.forward(
@@ -2650,7 +2645,7 @@ impl<const L: usize> Layers<(Depth<L>, Dram)> {
                 DotProduct::<PhantomData<(LocalKvHeads, Groups, Head)>, F32<SCALE>>::default()
                     .forward(device, (&heads.first(), &cache, (items, shape), l));
             let attn_dm = dma::<AttnOutDmT<bf16, T>, _>(device, (&out, 0usize));
-            let o_inv_dm = dma::<AttnInvDmT<T>, _>(device, &Depth::layer(&self.o_inv, l));
+            let o_inv_dm = dma::<AttnInvDmT<T>, _>(device, &*Depth::layer(&self.o_inv, l));
             let o_inv_vrf = register::<AttnInvVrfT<T>, _>(device, &o_inv_dm);
             let attn_fp8 = map(
                 device,
@@ -2710,10 +2705,10 @@ impl<const L: usize> Layers<(Depth<L>, Dram)> {
         let down_hbm = Depth::layer(&self.down_codes, l);
 
         let mlp_spill = gather::<HiddenSpillTile<T>, _>(device, &mlp_coded);
-        let gate_sc_dm = dma::<MlpScaleDm<T>, _>(device, &gate_sc_hbm);
-        let up_sc_dm = dma::<MlpScaleDm<T>, _>(device, &up_sc_hbm);
-        let down_inv_dm = dma::<MlpScaleDm<T>, _>(device, &down_inv_hbm);
-        let gate_w = dma::<MlpWeightDm, _>(device, &gate_hbm);
+        let gate_sc_dm = dma::<MlpScaleDm<T>, _>(device, &*gate_sc_hbm);
+        let up_sc_dm = dma::<MlpScaleDm<T>, _>(device, &*up_sc_hbm);
+        let down_inv_dm = dma::<MlpScaleDm<T>, _>(device, &*down_inv_hbm);
+        let gate_w = dma::<MlpWeightDm, _>(device, &*gate_hbm);
         let mlp_rep = dma::<MlpRepDm<T>, _>(device, &mlp_spill);
         let gate_sc = register::<MlpScaleVrf<T>, _>(device, &gate_sc_dm);
         let mlp_trf = register::<MlpTrf<T>, _>(device, &mlp_rep);
@@ -2723,15 +2718,15 @@ impl<const L: usize> Layers<(Depth<L>, Dram)> {
             Contract::<MlpOutDm<T>, { Transport::Direct(Tu::Main) }>::new(),
             (&mlp_trf, &gate_w, &gate_sc),
         );
-        let up_w = dma::<MlpWeightDm, _>(device, &up_hbm);
+        let up_w = dma::<MlpWeightDm, _>(device, &*up_hbm);
         let up_sc = register::<MlpScaleVrf<T>, _>(device, &up_sc_dm);
-        let down_sc_dm = dma::<DownScaleDm<T>, _>(device, &down_sc_hbm);
+        let down_sc_dm = dma::<DownScaleDm<T>, _>(device, &*down_sc_hbm);
         let u = contract(
             device,
             Contract::<MlpOutDm<T>, { Transport::Direct(Tu::Main) }>::new(),
             (&mlp_trf, &up_w, &up_sc),
         );
-        let down_w = dma::<DownWeightDm, _>(device, &down_hbm);
+        let down_w = dma::<DownWeightDm, _>(device, &*down_hbm);
         let sw = swiglu(device, (&g, &u));
         let down_inv_vrf = register::<MlpScaleVrf<T>, _>(device, &down_inv_dm);
         let q: MlpProdDm<T> = encode_product::<{ Tu::Main }, T>(device, &sw, &down_inv_vrf);

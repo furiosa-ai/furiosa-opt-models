@@ -103,7 +103,7 @@ impl<S: SliceReduce<W, Part> + 'static, W: AxisName, Part: Count + 'static> Stan
 
     /// `rows` normed on `Sub`, whose registers hold the parameters for the pass alone.
     #[inline]
-    fn norm<Rows: M + 'static>(
+    fn norm<Rows: Cells>(
         &self,
         device: &mut Device,
         rows: &DmTensor<bf16, Chip, Both, S, m![{ Rows }, W % ({ Part })]>,

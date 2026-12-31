@@ -280,7 +280,7 @@ pub type ClipInput<W, P, const N: usize> = (Operands<W, P, N>, Offset);
 #[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct QuickGelu;
 
-impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for QuickGelu {
+impl<D: Float, S: Cells, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for QuickGelu {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {

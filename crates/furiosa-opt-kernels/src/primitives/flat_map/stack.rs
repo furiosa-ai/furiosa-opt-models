@@ -102,7 +102,7 @@ where
             &'a HbmTensor<i32, Chip, Index>,
         ),
     ) -> Self::Output {
-        // SAFETY: the entry's maker answers for every offset.
+        // SAFETY: the maker of the cache answers for every offset looked up in it.
         unsafe {
             (entry.stack)
                 .gather::<m![1], Table>()
@@ -141,7 +141,7 @@ where
             DmTensorViewMut<'b, D, Chip, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        // SAFETY: the entry's maker answers for every offset.
+        // SAFETY: the maker of the cache answers for every offset looked up in it.
         unsafe {
             (entry.stack)
                 .gather::<m![1], Table>()
@@ -182,7 +182,7 @@ where
             Lengths<'a, Row, HbmTensor<i32, Chip, Counts>, true>,
         ),
     ) -> Self::Output {
-        // SAFETY: the entry's maker answers for every offset.
+        // SAFETY: the maker of the cache answers for every offset looked up in it.
         unsafe {
             (entry.stack)
                 .gather::<m![1], Table>()
@@ -227,7 +227,7 @@ where
             DmTensorViewMut<'b, D, Chip, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        // SAFETY: the entry's maker answers for every offset.
+        // SAFETY: the maker of the cache answers for every offset looked up in it.
         unsafe {
             (entry.stack)
                 .gather::<m![1], Table>()
@@ -272,7 +272,7 @@ where
             Lengths<'a, Row, SpmTensor<i32, Chip, CountCluster, CountPe, Counts>, true>,
         ),
     ) -> Self::Output {
-        // SAFETY: the entry's maker answers for every offset.
+        // SAFETY: the maker of the cache answers for every offset looked up in it.
         unsafe {
             (entry.stack)
                 .gather::<m![1], Table>()

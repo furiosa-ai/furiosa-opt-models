@@ -3,6 +3,7 @@
 //!
 //! A pass's operands and stages are not here: the [`primitives`](crate::primitives) hold them.
 
+pub use super::layout::Cells;
 pub use furiosa_opt_std::prelude::{
     AxisName, Broadcast, ConstMapping, Count, Factor, Ident, Identity, M, Modulo, Padding,
     PaddingKind, Pair, Resize, Stride, Symbol, axes, m,

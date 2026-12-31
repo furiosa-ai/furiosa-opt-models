@@ -198,7 +198,7 @@ impl<RowTile: M + 'static, Width: M + 'static> AxisName for RotaryVrf<RowTile, W
 }
 
 /// Row-element mapping exposing its enclosing row-tile axis for `Rotation` HBM slicing.
-pub(crate) trait RowAxis: M + 'static {
+pub(crate) trait RowAxis: Cells {
     type Tile: AxisName;
 }
 
@@ -232,9 +232,9 @@ impl<Head: AxisName, Part: Count + 'static> AxisName for SlicePad<Head, Part> {
 }
 
 /// Compile-time slice mapping for cross-slice `Rotary`, deriving its half-swap `SwitchConfig`.
-pub(crate) trait HeadSlice<Head: AxisName, Part: Count + 'static>: M {
-    type WithHalf: M;
-    type OutHalf: M;
+pub(crate) trait HeadSlice<Head: AxisName, Part: Count + 'static>: Cells {
+    type WithHalf: Cells;
+    type OutHalf: Cells;
     const SLICE0: usize;
     const SWITCH_CONFIG: SwitchConfig = SwitchConfig::Broadcast1 {
         slice1: 2,
@@ -296,23 +296,33 @@ impl<Head: AxisName, Part: Count + 'static, const N: usize, Inner: HeadSlice<Hea
     const SLICE0: usize = Inner::SLICE0;
 }
 
-impl<Head: AxisName, Part: Count + 'static, L: M, F: Count, Inner: HeadSlice<Head, Part>>
-    HeadSlice<Head, Part> for Pair<Modulo<L, F>, Inner>
+impl<
+    Head: AxisName,
+    Part: Count + 'static,
+    L: M + 'static,
+    F: Count + 'static,
+    Inner: HeadSlice<Head, Part>,
+> HeadSlice<Head, Part> for Pair<Modulo<L, F>, Inner>
 {
     type WithHalf = Pair<Modulo<L, F>, Inner::WithHalf>;
     type OutHalf = Pair<Modulo<L, F>, Inner::OutHalf>;
     const SLICE0: usize = Inner::SLICE0;
 }
 
-impl<Head: AxisName, Part: Count + 'static, L: M, P: Count, Inner: HeadSlice<Head, Part>>
-    HeadSlice<Head, Part> for Pair<Padding<L, P>, Inner>
+impl<
+    Head: AxisName,
+    Part: Count + 'static,
+    L: M + 'static,
+    P: Count + 'static,
+    Inner: HeadSlice<Head, Part>,
+> HeadSlice<Head, Part> for Pair<Padding<L, P>, Inner>
 {
     type WithHalf = Pair<Padding<L, P>, Inner::WithHalf>;
     type OutHalf = Pair<Padding<L, P>, Inner::OutHalf>;
     const SLICE0: usize = Inner::SLICE0;
 }
 
-impl<Head: AxisName, Part: Count + 'static, A: M, B: M, Inner: HeadSlice<Head, Part>>
+impl<Head: AxisName, Part: Count + 'static, A: Cells, B: Cells, Inner: HeadSlice<Head, Part>>
     HeadSlice<Head, Part> for Pair<Pair<A, B>, Inner>
 {
     type WithHalf = Pair<Pair<A, B>, Inner::WithHalf>;
@@ -320,8 +330,14 @@ impl<Head: AxisName, Part: Count + 'static, A: M, B: M, Inner: HeadSlice<Head, P
     const SLICE0: usize = Inner::SLICE0;
 }
 
-impl<Head: AxisName, Part: Count + 'static, A: M, B: Count, F: Count, Inner: HeadSlice<Head, Part>>
-    HeadSlice<Head, Part> for Pair<Stride<Modulo<A, B>, F>, Inner>
+impl<
+    Head: AxisName,
+    Part: Count + 'static,
+    A: M + 'static,
+    B: Count + 'static,
+    F: Count + 'static,
+    Inner: HeadSlice<Head, Part>,
+> HeadSlice<Head, Part> for Pair<Stride<Modulo<A, B>, F>, Inner>
 {
     type WithHalf = Pair<Stride<Modulo<A, B>, F>, Inner::WithHalf>;
     type OutHalf = Pair<Stride<Modulo<A, B>, F>, Inner::OutHalf>;
@@ -414,7 +430,7 @@ impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M>
 }
 
 /// Head rows of `input`, a rotation shared by every row turning the first `Rotated` features.
-impl<Head: AxisName, Rotated: AxisName, Chip: M, Heads: M, Out: Float>
+impl<Head: AxisName, Rotated: AxisName, Chip: M, Heads: Cells, Out: Float>
     Rotate<HbmTensor<Out, Chip, m![{ Heads }, Head]>>
     for (
         HbmTensor<bf16, Chip, m![{ Heads }, Head]>,
@@ -615,7 +631,7 @@ impl<
     Chips: M,
     C: M,
     S: HeadSlice<Head, Part>,
-    RowTile: M + 'static,
+    RowTile: Cells,
     Part: Count + 'static,
     R: AxisName,
 > Rotate<DmTensor<bf16, Chips, C, S, m![{ RowTile }, Head % ({ Part })]>>
@@ -770,8 +786,16 @@ impl<
 
 /// Every row of `input` turned by the coefficients of its own row, which lie beside it in data
 /// memory, on `UNIT`.
-impl<const UNIT: Tu, Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, RowElem: RowAxis>
-    Rotate<DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>>
+impl<
+    const UNIT: Tu,
+    Head: AxisName,
+    Chips: M,
+    C: M,
+    CCoeff: M,
+    S: Cells,
+    SCoeff: Cells,
+    RowElem: RowAxis,
+> Rotate<DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>>
     for On<
         UNIT,
         (
@@ -938,7 +962,7 @@ where
     }
 }
 
-impl<Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, RowElem: RowAxis>
+impl<Head: AxisName, Chips: M, C: M, CCoeff: M, S: Cells, SCoeff: Cells, RowElem: RowAxis>
     Rotate<DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>>
     for (
         &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
@@ -953,7 +977,7 @@ impl<Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, RowElem: RowAxi
 }
 
 /// Rows of whole heads turned by row tile `row_tile` of the coefficient tables.
-impl<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
+impl<Head: AxisName, Chips: M, C: M, S: Cells, RowElem: RowAxis, Cap: AxisName>
     Rotate<DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>>
     for (
         &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
@@ -1015,7 +1039,7 @@ impl<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
 impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
     /// The heads of `input`'s rows, rotated.
     #[inline(always)]
-    fn heads<Width: AxisName, Q: M, L>(&self, device: &mut Device, input: &L) -> L
+    fn heads<Width: AxisName, Q: Cells, L>(&self, device: &mut Device, input: &L) -> L
     where
         L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
     {
@@ -1034,7 +1058,11 @@ impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
 
     /// [`Self::heads`] of queries and keys, a tile of each in turn.
     #[inline(always)]
-    fn pair<Width: AxisName, Q: M, L>(&self, device: &mut Device, (query, key): (&L, &L)) -> (L, L)
+    fn pair<Width: AxisName, Q: Cells, L>(
+        &self,
+        device: &mut Device,
+        (query, key): (&L, &L),
+    ) -> (L, L)
     where
         L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
     {
@@ -1103,7 +1131,7 @@ impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
 
     /// Rotates one tile's heads by its coefficients `(low, high)`.
     #[inline(always)]
-    fn apply<Width: AxisName, Q: M>(
+    fn apply<Width: AxisName, Q: Cells>(
         device: &mut Device,
         rows: &tiles::Tile<bf16, Width, Head, Chips, Q>,
         (low, high): &(

@@ -52,12 +52,12 @@ where
     D: Scalar,
     SX: M,
     SC: M,
-    SS: M,
-    SE: M,
+    SS: Cells,
+    SE: Cells,
     DX: M,
     DC: M,
-    DS: M,
-    DE: M,
+    DS: Cells,
+    DE: Cells,
 {
     #[inline(always)]
     fn execute(self, _: &mut Device) -> DmTensor<D, DX, DC, DS, DE> {
@@ -67,7 +67,7 @@ where
 }
 
 /// The same HBM cells under other axis names.
-impl<D: Scalar, Chips: M, Input: M, Output: M> Reshape<HbmTensor<D, Chips, Output>>
+impl<D: Scalar, Chips: M, Input: Cells, Output: Cells> Reshape<HbmTensor<D, Chips, Output>>
     for HbmTensor<D, Chips, Input>
 {
     #[inline(always)]
@@ -78,8 +78,8 @@ impl<D: Scalar, Chips: M, Input: M, Output: M> Reshape<HbmTensor<D, Chips, Outpu
 }
 
 /// A copy of `input` under other axis names.
-impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Reshape<HbmTensor<D, Chip, Output>>
-    for &HbmTensor<D, Chip, Input>
+impl<D: MaterializableScalar, Chip: M, Input: Cells, Output: Cells>
+    Reshape<HbmTensor<D, Chip, Output>> for &HbmTensor<D, Chip, Input>
 {
     #[inline(always)]
     fn execute(self, device: &mut Device) -> HbmTensor<D, Chip, Output> {

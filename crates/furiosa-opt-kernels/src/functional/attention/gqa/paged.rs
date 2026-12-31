@@ -266,7 +266,8 @@ mod tests {
             .await
             .unwrap();
         let stride = Block::SIZE * 2 * H::SIZE * D::SIZE * 2;
-        let cache = Blocks::from_buffers([storage]).unwrap();
+        // SAFETY: every block read lies in the storage.
+        let cache = unsafe { Blocks::from_buffers([storage]) }.unwrap();
         let query =
             HostTensor::<bf16, m![Queries, D]>::from_vec((0..Queries::SIZE * D::SIZE).map(|at| {
                 bf16::from_f32(match at % D::SIZE {

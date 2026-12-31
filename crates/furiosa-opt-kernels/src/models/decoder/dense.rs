@@ -31,7 +31,7 @@ use crate::modules::indexing::Scatter;
 use crate::modules::rotary::Rotary;
 use crate::primitives::order::Packets;
 use crate::primitives::{Map, Transport, contramap, map};
-use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
+use crate::tensor::memory::{Depth, Dram, Transfer};
 use crate::tensor::quantization::{Quantization, Scaled};
 use crate::tensor::{
     Chip, alloc, cache::Layer as Slot, layout::AxisFactor, prelude::*, scalar::F32,
@@ -597,10 +597,7 @@ pub(in crate::models::decoder) fn forward<
     input: HiddenHbm<C>,
     launch: Launch<'_, C>,
 ) -> HiddenHbm<C> {
-    let layer = |index: usize| -> W {
-        let Ok(layer) = W::map::<(Depth<DEPTH>, Dram), Dram, _>(stack, &mut SliceLayer(index));
-        layer
-    };
+    let layer = |index: usize| Depth::<DEPTH>::tree::<W>(stack, index);
     let (query_low, query_high) = launch.queries();
     let Launch {
         rows,
@@ -673,7 +670,7 @@ pub(in crate::models::decoder) fn forward<
                 key: &k_hbm,
                 value: &v_hbm,
             };
-            let (attended, w_o) = attend(device, &this, (&q_hbm, &history, work));
+            let (attended, w_o) = attend(device, &*this, (&q_hbm, &history, work));
             let attended =
                 attended.relabel::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>();
 
@@ -835,7 +832,7 @@ pub(in crate::models::decoder) fn forward<
                 key: &k_hbm,
                 value: &v_hbm,
             };
-            let (attended, w_o) = attend(device, &this, (&q_hbm, &history, work));
+            let (attended, w_o) = attend(device, &*this, (&q_hbm, &history, work));
             let attended =
                 attended.relabel::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>();
 
@@ -956,7 +953,7 @@ pub(in crate::models::decoder) fn forward<
             // # Query, key and value heads
             let (w_q, w_k, w_v) = ahead;
             let (gain_q, gain_k) = head_gains(device, norms, l);
-            let early = const { lands_early::<C>() }.then(|| landed(device, &this));
+            let early = const { lands_early::<C>() }.then(|| landed(device, &*this));
             let (mut q_hbm, mut k_hbm, mut v_hbm) = (
                 alloc::<QRowsHbm<C>>(),
                 alloc::<KvRowsHbm>(),
@@ -1034,7 +1031,7 @@ pub(in crate::models::decoder) fn forward<
             cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
             let attended = PagedAttn::<C>::default()
                 .forward(device, (&cache, (&q_hbm, &k_hbm, &v_hbm), work, l));
-            let w_o = early.unwrap_or_else(|| landed(device, &this));
+            let w_o = early.unwrap_or_else(|| landed(device, &*this));
             let attended =
                 attended.relabel::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>();
 
@@ -1421,9 +1418,9 @@ fn head_gains<Q: M, K: M, const DEPTH: usize, const EPSILON: usize>(
         return (None, None);
     };
     let query = Depth::layer(&query.weight.tensor, layer);
-    let query = contramap::<Scale<Head>, { Transport::Tdma }, (), _>(device, &query);
+    let query = contramap::<Scale<Head>, { Transport::Tdma }, (), _>(device, &*query);
     let key = Depth::layer(&key.weight.tensor, layer);
-    let key = contramap::<Scale<Head>, { Transport::Tdma }, (), _>(device, &key);
+    let key = contramap::<Scale<Head>, { Transport::Tdma }, (), _>(device, &*key);
     // SAFETY: every slice holds the same gain, whatever its coordinates are called.
     unsafe { (Some(query.reshape()), Some(key.reshape())) }
 }

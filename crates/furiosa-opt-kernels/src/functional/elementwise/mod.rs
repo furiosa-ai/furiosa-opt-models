@@ -106,7 +106,7 @@ pub(crate) type Rows<D, S, Chips = m![1]> = DmTensor<D, Chips, m![1 # 2], Slices
 pub(super) type Registers<S, Chips = m![1]> =
     VrfTensor<f32, Chips, m![1 # 2], Slices<S>, Elements<S>>;
 
-impl<S: M + 'static> Window<S> {
+impl<S: Cells> Window<S> {
     /// `input` through `formula` window by window, computed in FP32 in DM and rounded once to `D`
     /// on its way back; a single element pads to a vector of eight.
     pub(in crate::functional) fn map<D: Float, Chips: M>(
@@ -249,7 +249,7 @@ pub fn cast<Out, A: Cast<Out>>(device: &mut Device, args: A) -> Out {
 
 /// `min(max(x, LOWER), UPPER)` of every element, the bounds given as FP32 bits.
 #[inline(always)]
-pub fn clamp<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>(
+pub fn clamp<D: Float, S: Cells, Chips: M, const LOWER: usize, const UPPER: usize>(
     device: &mut Device,
     (input, lower, upper): (&HbmTensor<D, Chips, S>, F32<LOWER>, F32<UPPER>),
 ) -> HbmTensor<D, Chips, S> {
@@ -266,7 +266,7 @@ pub fn clamp<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER
 
 /// `start + weight * (toward - start)` in FP32, over the first `S` elements of `[toward, start]`.
 #[inline(always)]
-pub fn lerp<P: M + 'static, S: M + 'static>(
+pub fn lerp<P: Cells, S: Cells>(
     device: &mut Device,
     (ends, weight): (&[HbmTensor<f32, m![1], P>; 2], &lerp::Weight),
 ) -> HbmTensor<f32, m![1], S> {
