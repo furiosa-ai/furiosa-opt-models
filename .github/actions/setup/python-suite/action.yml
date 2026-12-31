@@ -54,9 +54,7 @@ runs:
             local wheel
             wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
             [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${fw}-*.whl." >&2; exit 1; }
-            local extras=test
-            if [[ $SUITE == npu && $fw == sglang ]]; then extras+=",test-npu"; fi
-            uv pip install --python "$venv/bin/python" products/furiosa_opt_models-*.whl "${wheel}[$extras]"
+            uv pip install --python "$venv/bin/python" products/furiosa_opt_models-*.whl "${wheel}[test]"
             target="integrations/furiosa-opt-${fw}/tests/$SUITE"
             packages=(furiosa_opt_models "furiosa_opt_${fw}")
           fi
