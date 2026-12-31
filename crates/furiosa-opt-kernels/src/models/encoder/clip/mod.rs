@@ -2,8 +2,8 @@
 //! the image encoder, and their pairwise logits.
 use super::NormalizedEncoder;
 use crate::Module;
+use crate::functional::activation;
 use crate::functional::attention::table::Offset;
-use crate::modules::activation::QuickGelu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::First;
@@ -12,6 +12,7 @@ use crate::modules::language::{self, FeatureHead, Readout};
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::{LayerNorm, Normalize};
 use crate::modules::{attention, feedforward, transformer};
+use crate::tensor::memory::Transfer;
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
@@ -270,3 +271,17 @@ pub type ClipImage<C, H, W, P, D, I, A, O, const N: usize> = Readout<
 
 /// CLIP text operands and the byte offset of the caller-selected pooling row.
 pub type ClipInput<W, P, const N: usize> = (Operands<W, P, N>, Offset);
+
+/// x * sigmoid(1.702 * x) on a single-chip tensor.
+#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
+pub struct QuickGelu;
+
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
+    Module<&HbmTensor<D, Chips, S>> for QuickGelu
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+        activation::quick_gelu(device, input)
+    }
+}

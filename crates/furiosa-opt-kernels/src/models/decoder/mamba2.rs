@@ -6,19 +6,19 @@
 
 use super::mamba::{Body, CastEmbedding, Head, ResidualBranch};
 use crate::Module;
+use crate::functional::elementwise::clamp;
 use crate::modules::activation::Softplus;
-use crate::modules::elementwise::{Add, Clamp};
+use crate::modules::elementwise::Add;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
-use crate::modules::recurrent::{
-    CausalConvolution, Channels, ConvolutionWindow, InputProjection, Projected, RmsNormGated,
-    SelectiveScan,
-};
+use crate::modules::recurrent::{CausalConvolution, SelectiveScan};
 use crate::modules::{language, recurrent, residual};
+use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::F32;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 pub type Model<
     Vocabulary,
@@ -160,7 +160,7 @@ pub type Mixer<
     const LOWER: usize,
     const UPPER: usize,
 > = recurrent::Mamba2<
-    InputProjection<
+    Affine<
         HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }, Width]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }]>; BIAS],
     >,
@@ -200,4 +200,79 @@ pub mod axis {
         Kernel = 4,
         Vocabulary = 50288
     ];
+}
+
+/// `min(max(x, Lower), Upper)` with [`F32`] bounds, preserving any input chip mapping.
+#[derive(DeviceSend, Transfer)]
+pub struct Clamp<Lower, Upper>(pub PhantomData<(Lower, Upper)>);
+
+impl<Lower, Upper> Clone for Clamp<Lower, Upper> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Lower, Upper> Copy for Clamp<Lower, Upper> {}
+
+impl<Lower, Upper> Default for Clamp<Lower, Upper> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    S: M + 'static,
+    Chips: M,
+    const LOWER: usize,
+    const UPPER: usize,
+> Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+        clamp(device, (input, F32::<LOWER>, F32::<UPPER>))
+    }
+}
+
+/// Packed [gate, x, B, C] projection width.
+#[derive(Clone, Debug)]
+pub struct Projected<Intermediate, Groups, State>(PhantomData<(Intermediate, Groups, State)>);
+
+impl<Intermediate: AxisName, Groups: AxisName, State: AxisName> AxisName
+    for Projected<Intermediate, Groups, State>
+{
+    const NAME: Ident = Ident::new("Projected");
+    const SIZE: usize = 2 * Intermediate::SIZE + 2 * Groups::SIZE * State::SIZE;
+}
+
+/// Packed x features followed by the grouped B and C state coefficients, which one causal
+/// convolution convolves.
+#[derive(Clone, Debug)]
+pub struct Channels<Intermediate, Groups, State>(PhantomData<(Intermediate, Groups, State)>);
+
+impl<Intermediate: AxisName, Groups: AxisName, State: AxisName> AxisName
+    for Channels<Intermediate, Groups, State>
+{
+    const NAME: Ident = Ident::new("Channels");
+    const SIZE: usize = Intermediate::SIZE + 2 * Groups::SIZE * State::SIZE;
+}
+
+/// Oldest-to-newest K-1 rows retained by a K-tap causal convolution.
+#[derive(Clone, Debug)]
+pub struct ConvolutionWindow<Kernel>(PhantomData<Kernel>);
+
+impl<Kernel: AxisName> AxisName for ConvolutionWindow<Kernel> {
+    const NAME: Ident = Ident::new("ConvolutionWindow");
+    const SIZE: usize = Kernel::SIZE - 1;
+}
+
+/// SiLU gating and weighted RMS normalization, rounded once to BF16: HF's `MambaRMSNormGated`.
+/// `NORM_FIRST` is a checkpoint's `norm_before_gate`.
+#[derive(DeviceSend)]
+pub struct RmsNormGated<Weight, Epsilon, const NORM_FIRST: bool> {
+    /// Per-feature normalization multiplier.
+    pub weight: Weight,
+    /// FP32 scalar added to the mean square before taking its square root.
+    pub epsilon: Epsilon,
 }

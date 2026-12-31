@@ -9,13 +9,12 @@ use crate::functional::rotary;
 use crate::functional::shape::Sum;
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product::Attention;
-use crate::modules::diffusion::{
-    AdaptiveNorm, GatedAdd, ScaleFirst, SplitGate, SplitGates, SplitModulation,
-};
+use crate::modules::diffusion::{AdaptiveNorm, GatedAdd};
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::head::HeadNorm;
 use crate::modules::rotary::Adjacent;
-use crate::modules::sequence::{Columns, Concat, SplitRows, Suffix};
+use crate::modules::sequence::Concat;
+use crate::modules::shape::Split;
 use crate::modules::{attention, diffusion, feedforward};
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
@@ -33,7 +32,7 @@ pub type FluxTransformer2DModel<I, T, const GUIDED: bool> = diffusion::Transform
     Conditioning<GUIDED>,
     Body<I, T>,
     diffusion::Head<
-        Modulation<Width<6144>, SplitModulation<Width<3072>, ScaleFirst>>,
+        Modulation<Width<6144>, Split<Width<3072>, Width<3072>>>,
         AdaptiveNorm,
         Linear<Width<3072>, Latent>,
     >,
@@ -125,18 +124,17 @@ impl<T: DeviceSend, const GUIDED: bool> DeviceSend for Guidance<T, GUIDED> {
 }
 
 /// Dual-stream layers followed by joint-stream layers, retaining image rows only.
-pub type Body<I, T> =
-    diffusion::DualStream<[Dual<I, T>; LAYERS], Join, [Single; SINGLE_LAYERS], Suffix<T, I>>;
+pub type Body<I, T> = DualStream<[Dual<I, T>; LAYERS], Join, [Single; SINGLE_LAYERS], Suffix<T, I>>;
 
 type Dual<I, T> = stream::Dual<
     stream::Stream<
-        Modulation<Width<18432>, SplitGates<Width<3072>>>,
+        Modulation<Width<18432>, Split<Width<9216>, Width<9216>>>,
         AdaptiveNorm,
         FeedForward,
         GatedAdd,
     >,
     stream::Stream<
-        Modulation<Width<18432>, SplitGates<Width<3072>>>,
+        Modulation<Width<18432>, Split<Width<9216>, Width<9216>>>,
         AdaptiveNorm,
         FeedForward,
         GatedAdd,
@@ -242,8 +240,8 @@ where
     }
 }
 
-type Single = diffusion::Single<
-    Modulation<Width<9216>, SplitGate<Width<3072>>>,
+type Single = stream::Single<
+    Modulation<Width<9216>, Split<Width<6144>, Width<3072>>>,
     AdaptiveNorm,
     attention::Unprojected<PositionedQkv<Projection, Adjacent<Head>>, Attend>,
     ActivatedUp<Linear<Width<3072>, Width<12288>>, NewGelu>,
@@ -360,5 +358,177 @@ where
             let slot = slots.next().expect("one slot for each input");
             self.0.forward(&mut *device, (input, env, slot))
         })
+    }
+}
+
+/// Runs two streams, joins them for a shared body and selects output using the retained spans.
+#[derive(DeviceSend)]
+pub struct DualStream<First, Join, Second, Select> {
+    pub first: First,
+    pub join: Join,
+    pub second: Second,
+    pub select: Select,
+}
+
+impl<'e, X, Y, Z, W, O, S, E, FirstEnv, SecondEnv, First, Join, Second, Select>
+    Module<((X, Y), (&'e E, (FirstEnv, SecondEnv)))> for DualStream<First, Join, Second, Select>
+where
+    First: Module<((X, Y), (&'e E, FirstEnv)), Output = (X, Y)>,
+    Join: for<'x> Module<&'x (X, Y), Output = (Z, S)>,
+    Second: Module<(Z, (&'e E, SecondEnv)), Output = W>,
+    Select: for<'x> Module<(&'x W, S), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (hidden, (condition, (first_env, second_env))): ((X, Y), (&'e E, (FirstEnv, SecondEnv))),
+    ) -> Self::Output {
+        let hidden = self
+            .first
+            .forward(&mut *device, (hidden, (condition, first_env)));
+        let (hidden, spans) = self.join.forward(&mut *device, &hidden);
+        let hidden = self
+            .second
+            .forward(&mut *device, (hidden, (condition, second_env)));
+        self.select.forward(device, (&hidden, spans))
+    }
+}
+
+/// The env holds the condition, then the first stage's reader and the second's; the state holds
+/// both stages' slots.
+impl<
+    's,
+    'e,
+    X,
+    Y,
+    Z,
+    W,
+    O,
+    S,
+    E,
+    FirstEnv,
+    SecondEnv,
+    FirstState,
+    SecondState,
+    First,
+    Join,
+    Second,
+    Select,
+>
+    Module<(
+        (X, Y),
+        (&'e E, (FirstEnv, SecondEnv)),
+        &'s mut (FirstState, SecondState),
+    )> for DualStream<First, Join, Second, Select>
+where
+    First: Module<((X, Y), (&'e E, FirstEnv), &'s mut FirstState), Output = (X, Y)>,
+    Join: for<'x> Module<&'x (X, Y), Output = (Z, S)>,
+    Second: Module<(Z, (&'e E, SecondEnv), &'s mut SecondState), Output = W>,
+    Select: for<'x> Module<(&'x W, S), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (hidden, (condition, (first_env, second_env)), (first, second)): (
+            (X, Y),
+            (&'e E, (FirstEnv, SecondEnv)),
+            &'s mut (FirstState, SecondState),
+        ),
+    ) -> Self::Output {
+        let hidden = self
+            .first
+            .forward(&mut *device, (hidden, (condition, first_env), first));
+        let (hidden, spans) = self.join.forward(&mut *device, &hidden);
+        let hidden = self
+            .second
+            .forward(&mut *device, (hidden, (condition, second_env), second));
+        self.select.forward(device, (&hidden, spans))
+    }
+}
+
+/// A joined sequence as its two parts.
+#[derive(DeviceSend)]
+pub struct SplitRows<A, B>(pub PhantomData<(A, B)>);
+
+impl<A, B> Clone for SplitRows<A, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A, B> Copy for SplitRows<A, B> {}
+
+impl<A, B> Default for SplitRows<A, B> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<W: AxisName, A: AxisName, B: AxisName> Module<&Rows<f32, Sum<A, B>, W>> for SplitRows<A, B> {
+    type Output = (Rows<f32, A, W>, Rows<f32, B, W>);
+
+    fn forward(&self, _: &mut Device, _: &Rows<f32, Sum<A, B>, W>) -> Self::Output {
+        todo!("NPU split of contiguous token rows at the first sequence length")
+    }
+}
+
+/// The rows of a joined sequence after its first part.
+#[derive(DeviceSend)]
+pub struct Suffix<A, B>(pub PhantomData<(A, B)>);
+
+impl<A, B> Clone for Suffix<A, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A, B> Copy for Suffix<A, B> {}
+
+impl<A, B> Default for Suffix<A, B> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<W: AxisName, A: AxisName, B: AxisName> Module<(&Rows<f32, Sum<A, B>, W>, ())>
+    for Suffix<A, B>
+{
+    type Output = Rows<f32, B, W>;
+
+    fn forward(&self, _: &mut Device, _: (&Rows<f32, Sum<A, B>, W>, ())) -> Self::Output {
+        todo!("NPU selection of the rows following a statically sized prefix")
+    }
+}
+
+/// Feature columns of two inputs in one row, the first's before the second's.
+#[derive(DeviceSend)]
+pub struct Columns<Output>(pub PhantomData<Output>);
+
+impl<Output> Clone for Columns<Output> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Output> Copy for Columns<Output> {}
+
+impl<Output> Default for Columns<Output> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<A: AxisName, B: AxisName, R: AxisName, Output: AxisName>
+    Module<(&Rows<f32, R, A>, &Rows<f32, R, B>)> for Columns<Output>
+{
+    type Output = Rows<f32, R, Output>;
+
+    fn forward(&self, _: &mut Device, _: (&Rows<f32, R, A>, &Rows<f32, R, B>)) -> Self::Output {
+        const { assert!(Output::SIZE == A::SIZE + B::SIZE) };
+        todo!("NPU feature concatenation, first input columns before second")
     }
 }

@@ -235,7 +235,9 @@ pub fn swiglu<A: Swiglu>(device: &mut Device, args: A) -> A::Output {
 #[cfg(test)]
 mod tests {
     use crate::Module;
-    use crate::modules::activation::{Gelu, NewGelu, QuickGelu, Sigmoid, Tanh};
+    use crate::models::decoder::muse_glimmer::Sigmoid;
+    use crate::models::encoder::clip::QuickGelu;
+    use crate::modules::activation::{Gelu, NewGelu, Tanh};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

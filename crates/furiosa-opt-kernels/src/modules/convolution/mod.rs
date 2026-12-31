@@ -2,7 +2,7 @@
 
 pub use crate::functional::convolution::Coefficients;
 pub use crate::functional::convolution::transpose::Coefficients as TransposeCoefficients;
-pub use kernel::{Convolution, Flatten, Restore, Transpose, Upsample};
+pub use kernel::{Convolution, Upsample};
 pub use transpose::ConvolutionTranspose;
 
 mod kernel;

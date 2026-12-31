@@ -5,12 +5,14 @@
 use crate::Module;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::{Strategy, geometry};
+use crate::functional::routing;
+use crate::functional::routing::Probabilities;
 use crate::models::decoder::ProjectedHeads;
 use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
-use crate::modules::feedforward::moe::{Reduce, Renormalize, TopK};
+use crate::modules::feedforward::moe::{Reduce, TopK};
 use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
 use crate::modules::linear::Affine;
@@ -20,6 +22,7 @@ use crate::modules::shape::Reshape;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::tensor::layout::Single;
+use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -169,3 +172,15 @@ axes![Selected = 2];
 
 /// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
 const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+
+/// Divide each row's selected probabilities by their FP32 sum.
+#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
+pub struct Renormalize;
+
+impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Renormalize {
+    type Output = Probabilities<R, K, C>;
+
+    fn forward(&self, device: &mut Device, probabilities: Probabilities<R, K, C>) -> Self::Output {
+        routing::normalize(device, probabilities)
+    }
+}

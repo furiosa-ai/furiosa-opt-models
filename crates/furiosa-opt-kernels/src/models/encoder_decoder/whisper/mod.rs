@@ -10,7 +10,7 @@ use crate::Module;
 use crate::functional::convolution::{Bias, Temporal};
 use crate::modules::activation::Gelu;
 use crate::modules::attention::dot_product::Attention;
-use crate::modules::convolution::{Convolution, Transpose};
+use crate::modules::convolution::Convolution;
 use crate::modules::elementwise::{Add, Scale};
 use crate::modules::identity::First;
 use crate::modules::indexing::{Gather, Scatter};
@@ -235,3 +235,15 @@ pub type WhisperForConditionalGeneration<
         DECODER_DEPTH,
     >,
 >;
+
+/// Convert channel-first temporal features into contiguous feature rows.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct Transpose;
+
+impl<C: AxisName, T: AxisName> Module<&HbmTensor<f32, m![1], m![C, T]>> for Transpose {
+    type Output = HbmTensor<f32, m![1], m![T, C]>;
+
+    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![C, T]>) -> Self::Output {
+        todo!("NPU transpose from channel-first temporal features to contiguous feature rows")
+    }
+}

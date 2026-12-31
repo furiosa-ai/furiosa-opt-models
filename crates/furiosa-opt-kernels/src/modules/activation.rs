@@ -14,14 +14,6 @@ use furiosa_opt_std::prelude::*;
 #[transfer(manual)]
 pub struct SwiGlu;
 
-/// max(x, 0) on a single-chip tensor or arbitrary DM layout.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct Relu;
-
-/// x * sigmoid(1.702 * x) on a single-chip tensor.
-#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
-pub struct QuickGelu;
-
 /// Exact x * Phi(x) on a single-chip tensor.
 #[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct Gelu;
@@ -34,31 +26,9 @@ pub struct NewGelu;
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Silu;
 
-/// 1 / (1 + exp(-x)), preserving any input chip mapping.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct Sigmoid;
-
 /// Hyperbolic tangent on a single-chip tensor.
 #[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct Tanh;
-
-impl<D: Scalar, S: M, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Relu {
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
-        todo!("NPU rectified linear unit")
-    }
-}
-
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for QuickGelu
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        activation::quick_gelu(device, input)
-    }
-}
 
 impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
     Module<&HbmTensor<D, Chips, S>> for Gelu
@@ -87,16 +57,6 @@ impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
         activation::silu(device, input)
-    }
-}
-
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<&HbmTensor<D, Chips, S>> for Sigmoid
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        activation::sigmoid(device, input)
     }
 }
 

@@ -15,13 +15,6 @@ impl<Head> Default for Adjacent<Head> {
     }
 }
 
-/// Independent coordinate axes occupy consecutive pairs of rotary channels.
-#[derive(DeviceSend)]
-pub struct Axial<Head, First, Second, Third> {
-    pub theta: HbmTensor<f32, m![1], m![1]>,
-    pub dimensions: PhantomData<(Head, First, Second, Third)>,
-}
-
 /// Inverse frequencies and amplitude are parameters; positions produce device cosine/sine.
 #[derive(DeviceSend)]
 pub struct Frequencies<Head: AxisName> {
@@ -38,26 +31,6 @@ impl<Head: AxisName, W: AxisName, R: AxisName> Module<(Qkv<W, R>, &Phases<R, Hea
         const { assert!(Head::SIZE > 0 && Head::SIZE % 2 == 0 && W::SIZE % Head::SIZE == 0) };
         todo!(
             "NPU adjacent-pair query/key rotation using caller-supplied cosine and sine per token"
-        )
-    }
-}
-
-impl<Head: AxisName, First: AxisName, Second: AxisName, Third: AxisName, R: AxisName>
-    Module<&HbmTensor<f32, m![1], m![R, 3]>> for Axial<Head, First, Second, Third>
-{
-    type Output = Phases<R, Head>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![R, 3]>) -> Self::Output {
-        const {
-            assert!(
-                Head::SIZE == First::SIZE + Second::SIZE + Third::SIZE
-                    && First::SIZE % 2 == 0
-                    && Second::SIZE % 2 == 0
-                    && Third::SIZE % 2 == 0
-            );
-        }
-        todo!(
-            "NPU cos/sin of coordinate * theta^(-2*pair/axis_width), concatenated in coordinate order"
         )
     }
 }

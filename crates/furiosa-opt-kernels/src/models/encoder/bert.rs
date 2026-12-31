@@ -9,9 +9,12 @@ use crate::modules::indexing::Gather;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::LayerNorm;
-use crate::modules::{attention, feedforward, language, transformer};
+use crate::modules::{attention, feedforward, language};
+use crate::tensor::memory::Transfer;
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
+use furiosa_opt_std::prelude::Device;
+use furiosa_opt_std::prelude::DeviceSend;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -93,7 +96,7 @@ where
     }
 }
 
-pub type Embeddings<Vocabulary, Positions, Segments, Width> = language::Embeddings<
+pub type Embeddings<Vocabulary, Positions, Segments, Width> = SummedEmbeddings<
     Embedding<Vocabulary, Width>,
     Embedding<Positions, Width>,
     Embedding<Segments, Width>,
@@ -105,7 +108,7 @@ pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<bf16, m![1], m![Vocabul
 
 pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, Scalar<f32>>;
 
-pub type Layer<Width, Intermediate, Heads> = transformer::PostNorm<
+pub type Layer<Width, Intermediate, Heads> = PostNorm<
     attention::Full<
         attention::Positioned<attention::Projection<Linear<Width, Width>>, First>,
         Attention<PhantomData<Heads>, Scalar<f32>>,
@@ -191,7 +194,7 @@ where
 #[derive(DeviceSend)]
 pub struct MaskedHead<Width: AxisName, Vocabulary: AxisName> {
     pub cast: Cast<f32>,
-    pub head: language::MaskedHead<
+    pub head: PredictionHead<
         Linear<Width, Width, f32>,
         Gelu,
         Norm<Width, f32>,
@@ -203,7 +206,7 @@ impl<I, CastOut, Out, Width: AxisName, Vocabulary: AxisName> Module<I>
     for MaskedHead<Width, Vocabulary>
 where
     Cast<f32>: Module<I, Output = CastOut>,
-    language::MaskedHead<
+    PredictionHead<
         Linear<Width, Width, f32>,
         Gelu,
         Norm<Width, f32>,
@@ -248,7 +251,7 @@ pub enum Head {
 }
 
 pub(super) type BertBody<Embedding, Attention, Mlp, Norm, Add, const DEPTH: usize> =
-    Encoder<Embedding, [transformer::PostNorm<Attention, Mlp, Norm, Norm, Add>; DEPTH]>;
+    Encoder<Embedding, [PostNorm<Attention, Mlp, Norm, Norm, Add>; DEPTH]>;
 
 /// Source: vLLM `vllm/model_executor/models/bert.py`.
 pub type BertModel<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, Pool, const DEPTH: usize> =
@@ -273,7 +276,7 @@ pub type BertForMaskedLM<
     const DEPTH: usize,
 > = language::Readout<
     BertBody<Embedding, attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add, DEPTH>,
-    language::MaskedHead<Projection, Activation, HeadNorm, Vocabulary>,
+    PredictionHead<Projection, Activation, HeadNorm, Vocabulary>,
 >;
 
 /// Source: vLLM `vllm/model_executor/models/bert.py`.
@@ -315,3 +318,145 @@ pub type BertForTokenClassification<
     BertBody<Embedding, attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add, DEPTH>,
     Classify,
 >;
+
+/// Projects hidden features, applies an activation and normalization, then computes logits.
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct PredictionHead<Projection, Activation, Norm, Head> {
+    pub projection: Projection,
+    pub activation: Activation,
+    pub norm: Norm,
+    pub head: Head,
+}
+
+impl<I, P, A, N, O, Projection, Activation, Norm, Head> Module<I>
+    for PredictionHead<Projection, Activation, Norm, Head>
+where
+    Projection: Module<I, Output = P>,
+    Activation: for<'p> Module<&'p P, Output = A>,
+    Norm: for<'a> Module<&'a A, Output = N>,
+    Head: for<'n> Module<&'n N, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.projection.forward(&mut *device, input);
+        let activated = self.activation.forward(&mut *device, &projected);
+        let normalized = self.norm.forward(&mut *device, &activated);
+        self.head.forward(device, &normalized)
+    }
+}
+
+/// Sums token, segment and position embeddings in a shared hidden space, then normalizes.
+#[derive(DeviceSend)]
+pub struct SummedEmbeddings<Token, Position, Segment, Add, Norm> {
+    pub token: Token,
+    pub position: Position,
+    pub segment: Segment,
+    pub add: Add,
+    pub norm: Norm,
+}
+
+impl<I, J, K, X, O, Token, Position, Segment, Add, Norm> Module<(I, J, K)>
+    for SummedEmbeddings<Token, Position, Segment, Add, Norm>
+where
+    Token: Module<I, Output = X>,
+    Position: Module<J, Output = X>,
+    Segment: Module<K, Output = X>,
+    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
+    Norm: for<'x> Module<&'x X, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (tokens, positions, segments): (I, J, K)) -> O {
+        let tokens = self.token.forward(&mut *device, tokens);
+        let positions = self.position.forward(&mut *device, positions);
+        let segments = self.segment.forward(&mut *device, segments);
+        let hidden = self.add.forward(&mut *device, (&tokens, &segments));
+        let hidden = self.add.forward(&mut *device, (&hidden, &positions));
+        self.norm.forward(device, &hidden)
+    }
+}
+
+/// Normalizes each residual sum after attention and after feed-forward. Each child reads under the
+/// names its family gives it, as an encoder's checkpoint nests a sum's norm in its branch.
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add> {
+    pub attention: Attention,
+    pub attention_add: Add,
+    pub attention_norm: AttentionNorm,
+    pub feedforward: FeedForward,
+    pub feedforward_add: Add,
+    pub feedforward_norm: FeedForwardNorm,
+}
+
+impl<X, A, AS, H, F, FS, O, Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add, Ctx>
+    Module<(X, Ctx)> for PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
+where
+    Attention: for<'x> Module<(&'x X, Ctx), Output = A>,
+    AttentionNorm: for<'a> Module<&'a AS, Output = H>,
+    FeedForward: for<'h> Module<&'h H, Output = F>,
+    FeedForwardNorm: for<'f> Module<&'f FS, Output = O>,
+    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = AS>
+        + for<'h, 'f> Module<(&'h H, &'f F), Output = FS>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
+        let branch = self.attention.forward(&mut *device, (&input, ctx));
+        let summed = self.attention_add.forward(&mut *device, (&input, &branch));
+        let hidden = self.attention_norm.forward(&mut *device, &summed);
+        let branch = self.feedforward.forward(&mut *device, &hidden);
+        let summed = self
+            .feedforward_add
+            .forward(&mut *device, (&hidden, &branch));
+        self.feedforward_norm.forward(device, &summed)
+    }
+}
+
+impl<
+    's,
+    X,
+    A,
+    AS,
+    H,
+    F,
+    FS,
+    O,
+    AttentionState,
+    Attention,
+    FeedForward,
+    AttentionNorm,
+    FeedForwardNorm,
+    Add,
+    Env,
+> Module<(X, Env, &'s mut AttentionState)>
+    for PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
+where
+    Attention: for<'x> Module<(&'x X, Env, &'s mut AttentionState), Output = A>,
+    AttentionNorm: for<'a> Module<&'a AS, Output = H>,
+    FeedForward: for<'h> Module<&'h H, Output = F>,
+    FeedForwardNorm: for<'f> Module<&'f FS, Output = O>,
+    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = AS>
+        + for<'h, 'f> Module<(&'h H, &'f F), Output = FS>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
+    ) -> O {
+        let branch = self
+            .attention
+            .forward(&mut *device, (&input, env, attention));
+        let summed = self.attention_add.forward(&mut *device, (&input, &branch));
+        let hidden = self.attention_norm.forward(&mut *device, &summed);
+        let branch = self.feedforward.forward(&mut *device, &hidden);
+        let summed = self
+            .feedforward_add
+            .forward(&mut *device, (&hidden, &branch));
+        self.feedforward_norm.forward(device, &summed)
+    }
+}

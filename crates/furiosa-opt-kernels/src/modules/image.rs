@@ -7,20 +7,6 @@ use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-/// Rearrange CHW images into nonoverlapping row-major patches whose payload is packed in `Order`.
-#[derive(DeviceSend)]
-pub struct Pack<Width, PatchHeight, PatchWidth, Order = ChannelLast>(
-    pub PhantomData<(Width, PatchHeight, PatchWidth, Order)>,
-);
-
-impl<Width, PatchHeight, PatchWidth, Order> Clone for Pack<Width, PatchHeight, PatchWidth, Order> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Width, PatchHeight, PatchWidth, Order> Copy for Pack<Width, PatchHeight, PatchWidth, Order> {}
-
 /// Restore CHW images from row-major patches whose payload is packed in `Order`.
 #[derive(DeviceSend)]
 pub struct Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, Order = ChannelLast>(
@@ -45,39 +31,6 @@ impl<Channels, Height, Width, PatchHeight, PatchWidth, Order> Default
 {
     fn default() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<
-    C: AxisName,
-    H: AxisName,
-    W: AxisName,
-    Width: AxisName,
-    PatchHeight: AxisName,
-    PatchWidth: AxisName,
-> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelLast>
-{
-    type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
-
-    fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
-        const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-        todo!("NPU CHW to row-major patches; payload is patch-height, patch-width, channel")
-    }
-}
-
-impl<
-    C: AxisName,
-    H: AxisName,
-    W: AxisName,
-    Width: AxisName,
-    PatchHeight: AxisName,
-    PatchWidth: AxisName,
-> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelFirst>
-{
-    type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
-
-    fn forward(&self, device: &mut Device, image: &Image<C, H, W>) -> Self::Output {
-        reshape(device, (image, ChannelFirst))
     }
 }
 

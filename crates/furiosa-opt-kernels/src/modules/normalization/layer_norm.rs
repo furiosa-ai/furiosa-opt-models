@@ -1,12 +1,10 @@
 //! Norms by a mean and a variance, or by a Euclidean length.
 
 use crate::Module;
-use crate::functional::convolution::image::Image;
 use crate::functional::normalization::layer_norm;
 use crate::functional::normalization::layer_norm::EPSILON;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 /// Per-row mean/variance normalization, then the checkpoint's `weight` scale and `bias`; `EPSILON`
 /// holds epsilon's FP32 bits, which a load places in the `Epsilon` leaf.
@@ -68,32 +66,6 @@ where
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, m![R, W]>) -> Self::Output {
         layer_norm(device, (input, self.weight, self.bias, self.epsilon))
-    }
-}
-
-/// Normalize each channel group over its channels and spatial extent with FP32 statistics.
-#[derive(DeviceSend)]
-pub struct GroupNorm<Channels: AxisName, Groups: AxisName> {
-    /// Learned scale per channel.
-    pub weight: HbmTensor<f32, m![1], m![Channels]>,
-    /// Learned offset per channel.
-    pub bias: HbmTensor<f32, m![1], m![Channels]>,
-    /// Device-resident scalar added to each group's variance.
-    pub epsilon: HbmTensor<f32, m![1], m![1]>,
-    /// Compile-time channel group count; Channels must divide evenly into Groups.
-    pub groups: PhantomData<Groups>,
-}
-
-impl<Channels: AxisName, Groups: AxisName, H: AxisName, W: AxisName> Module<&Image<Channels, H, W>>
-    for GroupNorm<Channels, Groups>
-{
-    type Output = Image<Channels, H, W>;
-
-    fn forward(&self, _: &mut Device, _: &Image<Channels, H, W>) -> Self::Output {
-        const { assert!(Groups::SIZE > 0 && Channels::SIZE % Groups::SIZE == 0) };
-        todo!(
-            "NPU group normalization with FP32 statistics over each channel group and its spatial extent"
-        )
     }
 }
 

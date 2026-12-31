@@ -10,11 +10,13 @@ use crate::modules::elementwise::Add;
 use crate::modules::identity::First;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::LayerNorm;
-use crate::modules::residual::Weighted;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, transformer};
 use crate::tensor::layout::Single;
+use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::Scalar;
+use furiosa_opt_std::prelude::Device;
+use furiosa_opt_std::prelude::DeviceSend;
 use std::marker::PhantomData;
 
 /// Local and global image features merged with captures and projected into text width.
@@ -145,3 +147,25 @@ pub struct Input {
 
 /// Local layer indices whose intermediate features join the final image features.
 pub const CAPTURES: [usize; 5] = [3, 7, 15, 23, 30];
+
+/// Adds the branch output, scaled by the activated weight, to the input.
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct Weighted<Weight, Activation, Add> {
+    pub weight: Weight,
+    pub activation: Activation,
+    pub add: Add,
+}
+
+impl<X, Y, Weight, G, Activation, Add> Module<(&X, &Y)> for Weighted<Weight, Activation, Add>
+where
+    Activation: for<'w> Module<&'w Weight, Output = G>,
+    Add: for<'x, 'y, 'g> Module<(&'x X, &'y Y, &'g G), Output = X>,
+{
+    type Output = X;
+
+    fn forward(&self, device: &mut Device, (input, branch): (&X, &Y)) -> X {
+        let gate = self.activation.forward(&mut *device, &self.weight);
+        self.add.forward(device, (input, branch, &gate))
+    }
+}

@@ -16,9 +16,10 @@ use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
-use crate::modules::recurrent::Length;
 use crate::modules::{attention, language, transformer};
+use crate::tensor::memory::Transfer;
 use crate::tensor::memory::{Ids, Rows};
+use crate::tensor::scalar::Index;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -38,7 +39,7 @@ pub struct Input<Queries: AxisName, Keys: AxisName, Storage = Cache> {
 #[derive(DeviceSend)]
 pub struct Step<Queries: AxisName, Keys: AxisName> {
     pub positions: Ids<Queries>,
-    pub length: Length,
+    pub length: Index<m![1]>,
     pub mask: Mask<Queries, Keys>,
 }
 
@@ -147,7 +148,7 @@ type Backbone = language::Normalized<
     Norm,
 >;
 
-type Layers = language::HybridLayers<[Block<Attention>; 3], [Block<Mixer>; 29]>;
+type Layers = HybridLayers<[Block<Attention>; 3], [Block<Mixer>; 29]>;
 
 type Mlp = Glu<
     Linear<Width, FeedForward>,
@@ -161,3 +162,11 @@ type Linear<In, Out> =
     Affine<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; 0]>;
 
 type Norm = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
+
+/// The attention and recurrent layers of a hybrid decoder, each kind in checkpoint order; the
+/// model's `forward` runs them in the order its checkpoint interleaves them.
+#[derive(DeviceSend, Transfer)]
+pub struct HybridLayers<Attention, Recurrent> {
+    pub attention: Attention,
+    pub recurrent: Recurrent,
+}

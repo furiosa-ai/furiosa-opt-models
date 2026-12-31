@@ -23,6 +23,9 @@ use crate::modules::shape::{Reshape, Split};
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::tensor::layout::Single;
+use crate::tensor::memory::Transfer;
+use furiosa_opt_std::prelude::Device;
+use furiosa_opt_std::prelude::DeviceSend;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -32,7 +35,7 @@ pub type DeepseekV2ForCausalLM = language::Decoder<
         [PreNorm<Attention, Mlp<DenseWidth>, Norm, Add>; DENSE_LAYERS],
         [PreNorm<
             Attention,
-            feedforward::Moe<feedforward::Routed<Router, ExpertMlp, Reduce>, Mlp<SharedWidth>, Add>,
+            Moe<feedforward::Routed<Router, ExpertMlp, Reduce>, Mlp<SharedWidth>, Add>,
             Norm,
             Add,
         >; LAYERS - DENSE_LAYERS],
@@ -451,5 +454,30 @@ pub mod compressed {
                  All-masked rows produce zero; validate length <= T and block/slot bounds."
             )
         }
+    }
+}
+
+/// Adds shared expert output to probability-weighted routed expert output; the shared experts read
+/// under the name their family gives them.
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct Moe<Routed, Shared, Add> {
+    pub routed: Routed,
+    pub shared: Shared,
+    pub add: Add,
+}
+
+impl<'x, X, Y, Z, O, Routed, Shared, Add> Module<&'x X> for Moe<Routed, Shared, Add>
+where
+    Routed: Module<&'x X, Output = Y>,
+    Shared: Module<&'x X, Output = Z>,
+    Add: for<'y> Module<(&'y Y, &'y Z), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: &'x X) -> O {
+        let routed = self.routed.forward(&mut *device, input);
+        let shared = self.shared.forward(&mut *device, input);
+        self.add.forward(device, (&routed, &shared))
     }
 }

@@ -114,7 +114,8 @@ impl<
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::modules::image::{Pack, Unpatch};
+    use crate::models::diffusion::flux::pipeline::Pack;
+    use crate::modules::image::Unpatch;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

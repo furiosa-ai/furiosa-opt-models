@@ -7,14 +7,17 @@ use crate::functional::convolution::image::Image;
 use crate::functional::convolution::{Bias, Spatial};
 use crate::modules::activation::Silu;
 use crate::modules::attention::{Full, dot_product};
-use crate::modules::convolution::{Convolution, Flatten, Restore, Upsample};
+use crate::modules::convolution::{Convolution, Upsample};
 use crate::modules::elementwise::Add;
 use crate::modules::linear::Coefficients;
-use crate::modules::normalization::GroupNorm;
 use crate::modules::{language, residual};
 use crate::primitives::{Transport, contramap};
+use crate::tensor::memory;
+use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::Scalar;
 use crate::{Module, modules};
+use furiosa_opt_std::prelude::Device;
+use furiosa_opt_std::prelude::DeviceSend;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -78,11 +81,9 @@ type Down<C, G, const N: usize> = VaeStage<
     N,
 >;
 
-/// The input's norm and activation are composite, so they lead the branch: a residual's norm place
-/// holds one norm.
-pub type Residual<I, O, G, A = Add> = residual::Unnormed<
-    ResidualBranch<
-        Norm<I, G>,
+pub type Residual<I, O, G, A = Add> = residual::Residual<
+    Norm<I, G>,
+    Activated<
         Silu,
         stage::Branch<
             Convolution<Spatial<I, O, Kernel>, Bias<O, m![1]>>,
@@ -104,7 +105,7 @@ type DownTransition<I, O, G, const N: usize> = VaeStage<
 >;
 
 type Projection<I, O, G> =
-    Residual<I, O, G, residual::Shortcut<Convolution<Spatial<I, O, Point>, Bias<O, m![1]>>, Add>>;
+    Residual<I, O, G, Shortcut<Convolution<Spatial<I, O, Point>, Bias<O, m![1]>>, Add>>;
 
 pub type Stack<C, G, const N: usize> = stage::Stack<Residual<C, C, G>, Residual<C, C, G>, N>;
 
@@ -274,23 +275,20 @@ where
 
 /// Leading normalization and activation feeding a convolutional residual branch.
 #[derive(Clone, DeviceSend)]
-pub struct ResidualBranch<Norm, Activation, Branch> {
-    pub norm: Norm,
+pub struct Activated<Activation, Branch> {
     pub activation: Activation,
     pub branch: Branch,
 }
 
-impl<I, Y, Z, O, Norm, Activation, Branch> Module<I> for ResidualBranch<Norm, Activation, Branch>
+impl<I, Z, O, Activation, Branch> Module<I> for Activated<Activation, Branch>
 where
-    Norm: Module<I, Output = Y>,
-    Activation: for<'y> Module<&'y Y, Output = Z>,
+    Activation: Module<I, Output = Z>,
     Branch: for<'z> Module<&'z Z, Output = O>,
 {
     type Output = O;
 
     fn forward(&self, device: &mut Device, input: I) -> O {
-        let hidden = self.norm.forward(&mut *device, input);
-        let hidden = self.activation.forward(&mut *device, &hidden);
+        let hidden = self.activation.forward(&mut *device, input);
         self.branch.forward(device, &hidden)
     }
 }
@@ -531,6 +529,88 @@ impl<C: AxisName, H: AxisName, W: AxisName> Module<&Input<C, H, W>> for Mode {
         // Relabel the copied channel half after its original buffer extent is removed.
         // SAFETY: the copied half holds `C` channels in order.
         unsafe { output.reshape::<m![1], m![C, H, W]>() }
+    }
+}
+
+/// Convert CHW storage into spatial rows of channels, retaining the image-shape witness.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct Flatten;
+
+/// Convert spatial rows of channels back into CHW storage using the image-shape witness.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct Restore;
+
+impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Flatten {
+    type Output = (
+        memory::Rows<f32, crate::functional::convolution::Pixels<H, W>, C>,
+        PhantomData<(H, W)>,
+    );
+
+    fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
+        todo!("NPU transpose from CHW to row-major spatial positions and channels")
+    }
+}
+
+impl<C: AxisName, H: AxisName, W: AxisName>
+    Module<(
+        &memory::Rows<f32, crate::functional::convolution::Pixels<H, W>, C>,
+        PhantomData<(H, W)>,
+    )> for Restore
+{
+    type Output = Image<C, H, W>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (
+            &memory::Rows<f32, crate::functional::convolution::Pixels<H, W>, C>,
+            PhantomData<(H, W)>,
+        ),
+    ) -> Self::Output {
+        todo!("NPU transpose from row-major spatial positions and channels to CHW")
+    }
+}
+
+/// Adds the branch output to a projection of the input.
+#[derive(DeviceSend, Transfer)]
+pub struct Shortcut<Project, Add>(pub Project, pub Add);
+
+impl<X, Y, Z, O, Project, Add> Module<(&X, &Y)> for Shortcut<Project, Add>
+where
+    Project: for<'x> Module<&'x X, Output = Z>,
+    Add: for<'z, 'y> Module<(&'z Z, &'y Y), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, branch): (&X, &Y)) -> O {
+        let shortcut = self.0.forward(&mut *device, input);
+        self.1.forward(device, (&shortcut, branch))
+    }
+}
+
+/// Normalize each channel group over its channels and spatial extent with FP32 statistics.
+#[derive(DeviceSend)]
+pub struct GroupNorm<Channels: AxisName, Groups: AxisName> {
+    /// Learned scale per channel.
+    pub weight: HbmTensor<f32, m![1], m![Channels]>,
+    /// Learned offset per channel.
+    pub bias: HbmTensor<f32, m![1], m![Channels]>,
+    /// Device-resident scalar added to each group's variance.
+    pub epsilon: HbmTensor<f32, m![1], m![1]>,
+    /// Compile-time channel group count; Channels must divide evenly into Groups.
+    pub groups: PhantomData<Groups>,
+}
+
+impl<Channels: AxisName, Groups: AxisName, H: AxisName, W: AxisName> Module<&Image<Channels, H, W>>
+    for GroupNorm<Channels, Groups>
+{
+    type Output = Image<Channels, H, W>;
+
+    fn forward(&self, _: &mut Device, _: &Image<Channels, H, W>) -> Self::Output {
+        const { assert!(Groups::SIZE > 0 && Channels::SIZE % Groups::SIZE == 0) };
+        todo!(
+            "NPU group normalization with FP32 statistics over each channel group and its spatial extent"
+        )
     }
 }
 

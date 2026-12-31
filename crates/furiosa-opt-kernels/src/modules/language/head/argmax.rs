@@ -5,44 +5,10 @@ use crate::functional::linear::argmax;
 use crate::functional::linear::argmax::{Candidates, Selected};
 use crate::functional::linear::stream::{Columns, Pass};
 use crate::tensor::Chip;
-use crate::tensor::layout::Single;
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-
-/// Max-reduce nonnegative weights into zero-initialized output bins.
-/// An index of -1 excludes that row; other indices must be in 0..Bins::SIZE.
-#[derive(DeviceSend)]
-pub struct ScatterMax<Bins>(pub PhantomData<Bins>);
-
-impl<Bins> Clone for ScatterMax<Bins> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Bins> Copy for ScatterMax<Bins> {}
-
-impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
-    Module<&(
-        HbmTensor<f32, Chips, m![Rows, Single]>,
-        HbmTensor<i32, Chips, m![Rows]>,
-    )> for ScatterMax<Bins>
-{
-    type Output = HbmTensor<f32, Chips, m![Single, Bins]>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: &(
-            HbmTensor<f32, Chips, m![Rows, Single]>,
-            HbmTensor<i32, Chips, m![Rows]>,
-        ),
-    ) -> Self::Output {
-        todo!("NPU max reduction by output-bin index, excluding -1 rows")
-    }
-}
 
 /// First maximum of a finite vocabulary vector, or of each row's candidates over a projection's
 /// passes; ties choose the lowest index. The index tensor is bound once.

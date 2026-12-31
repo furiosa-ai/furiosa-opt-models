@@ -3,19 +3,22 @@ use super::{AXES, ConditionBatch, Head, Width};
 use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::functional::convolution::Double;
+use crate::functional::convolution::image::ChannelLast;
 use crate::functional::convolution::image::{ChannelFirst, Grid, Image, Vector};
+use crate::functional::rotary::Phases;
 use crate::functional::shape::Sum;
+use crate::functional::shape::reshape;
 use crate::models::diffusion::autoencoder_kl;
 use crate::models::encoder::clip;
 use crate::models::encoder_decoder::t5;
 use crate::modules::activation::NewGelu;
-use crate::modules::diffusion::{self, flow_match, guidance};
+use crate::modules::diffusion::{self, Values, guidance};
 use crate::modules::elementwise::{Denormalize, Scale};
-use crate::modules::image::{Pack, Unpatch};
-use crate::modules::rotary::Axial;
+use crate::modules::image::Unpatch;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 /// CLIP pooled features, T5 token features and rotary phases condition a guided flow-matching
 /// denoiser, whose latents then decode.
@@ -182,8 +185,16 @@ pub mod predict {
     }
 }
 
-/// Deterministic Euler update between caller-supplied sigmas.
-pub type Update = flow_match::Update<SampleShape>;
+/// Deterministic Euler step of a velocity field along an explicit sigma schedule.
+#[derive(DeviceSend)]
+pub struct Update;
+
+/// The sigmas a step integrates between.
+#[derive(DeviceSend)]
+pub struct Timestep {
+    pub current: Values<m![1]>,
+    pub next: Values<m![1]>,
+}
 
 /// Unpacks patches, reverses latent scaling/shift, and decodes clipped RGB pixels.
 #[derive(DeviceSend)]
@@ -252,10 +263,8 @@ pub type Pixels = Image<
 pub type Condition<T = Text, P = Patches> = (super::Encoded<T>, super::Phases<P, T>);
 
 /// Prediction conditions and classifier-free scale paired with a sigma update.
-pub type Step<const GUIDED: bool, const N: usize> = (
-    ([predict::Context<GUIDED>; N], guidance::Factor),
-    flow_match::Timestep,
-);
+pub type Step<const GUIDED: bool, const N: usize> =
+    (([predict::Context<GUIDED>; N], guidance::Factor), Timestep);
 
 /// Rotary base for the three coordinate axes.
 pub const THETA: f32 = 10000.0;
@@ -294,3 +303,77 @@ pub type Height = autoencoder_kl::Height<64>;
 
 /// Latent image column count before packing.
 pub type Columns = autoencoder_kl::Width<64>;
+
+/// Rearrange CHW images into nonoverlapping row-major patches whose payload is packed in `Order`.
+#[derive(DeviceSend)]
+pub struct Pack<Width, PatchHeight, PatchWidth, Order = ChannelLast>(
+    pub PhantomData<(Width, PatchHeight, PatchWidth, Order)>,
+);
+
+impl<Width, PatchHeight, PatchWidth, Order> Clone for Pack<Width, PatchHeight, PatchWidth, Order> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Width, PatchHeight, PatchWidth, Order> Copy for Pack<Width, PatchHeight, PatchWidth, Order> {}
+
+impl<
+    C: AxisName,
+    H: AxisName,
+    W: AxisName,
+    Width: AxisName,
+    PatchHeight: AxisName,
+    PatchWidth: AxisName,
+> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelLast>
+{
+    type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
+
+    fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
+        const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
+        todo!("NPU CHW to row-major patches; payload is patch-height, patch-width, channel")
+    }
+}
+
+impl<
+    C: AxisName,
+    H: AxisName,
+    W: AxisName,
+    Width: AxisName,
+    PatchHeight: AxisName,
+    PatchWidth: AxisName,
+> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelFirst>
+{
+    type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
+
+    fn forward(&self, device: &mut Device, image: &Image<C, H, W>) -> Self::Output {
+        reshape(device, (image, ChannelFirst))
+    }
+}
+
+/// Independent coordinate axes occupy consecutive pairs of rotary channels.
+#[derive(DeviceSend)]
+pub struct Axial<Head, First, Second, Third> {
+    pub theta: HbmTensor<f32, m![1], m![1]>,
+    pub dimensions: PhantomData<(Head, First, Second, Third)>,
+}
+
+impl<Head: AxisName, First: AxisName, Second: AxisName, Third: AxisName, R: AxisName>
+    Module<&HbmTensor<f32, m![1], m![R, 3]>> for Axial<Head, First, Second, Third>
+{
+    type Output = Phases<R, Head>;
+
+    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![R, 3]>) -> Self::Output {
+        const {
+            assert!(
+                Head::SIZE == First::SIZE + Second::SIZE + Third::SIZE
+                    && First::SIZE % 2 == 0
+                    && Second::SIZE % 2 == 0
+                    && Third::SIZE % 2 == 0
+            );
+        }
+        todo!(
+            "NPU cos/sin of coordinate * theta^(-2*pair/axis_width), concatenated in coordinate order"
+        )
+    }
+}

@@ -14,37 +14,6 @@ use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 
-/// Sums token, segment and position embeddings in a shared hidden space, then normalizes.
-#[derive(DeviceSend)]
-pub struct Embeddings<Token, Position, Segment, Add, Norm> {
-    pub token: Token,
-    pub position: Position,
-    pub segment: Segment,
-    pub add: Add,
-    pub norm: Norm,
-}
-
-impl<I, J, K, X, O, Token, Position, Segment, Add, Norm> Module<(I, J, K)>
-    for Embeddings<Token, Position, Segment, Add, Norm>
-where
-    Token: Module<I, Output = X>,
-    Position: Module<J, Output = X>,
-    Segment: Module<K, Output = X>,
-    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
-    Norm: for<'x> Module<&'x X, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (tokens, positions, segments): (I, J, K)) -> O {
-        let tokens = self.token.forward(&mut *device, tokens);
-        let positions = self.position.forward(&mut *device, positions);
-        let segments = self.segment.forward(&mut *device, segments);
-        let hidden = self.add.forward(&mut *device, (&tokens, &segments));
-        let hidden = self.add.forward(&mut *device, (&hidden, &positions));
-        self.norm.forward(device, &hidden)
-    }
-}
-
 /// Adds a separately embedded condition to the input embedding; its children read under their own
 /// names.
 #[derive(DeviceSend, Transfer)]

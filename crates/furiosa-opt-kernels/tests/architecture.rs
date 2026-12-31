@@ -38,6 +38,7 @@ const MODULES: &str = "src/modules/";
 const ONE_MODEL: &[&str] = &[
     "src/modules/attention/items.rs",
     "src/modules/convolution/transpose.rs",
+    "src/modules/diffusion/block.rs",
     "src/modules/linear/joint.rs",
     "src/modules/linear/scaled.rs",
 ];

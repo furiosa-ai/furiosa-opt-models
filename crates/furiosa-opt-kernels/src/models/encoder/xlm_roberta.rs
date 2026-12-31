@@ -1,14 +1,14 @@
 //! XLM-RoBERTa encoding with independently callable dense, ColBERT and sparse heads.
 use super::bert;
 use crate::Module;
-use crate::modules::activation::Relu;
 use crate::modules::elementwise::Convert as Cast;
 use crate::modules::indexing::Gather;
 use crate::modules::language;
-use crate::modules::language::ScatterMax;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Normalize;
 use crate::tensor::layout::Single;
+use crate::tensor::memory::Transfer;
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// Shared encoder with the requested retrieval heads.
@@ -84,3 +84,48 @@ pub type Head<W, V> = RetrievalHead<Dense, Tokens<W>, Sparse<W, V>>;
 
 /// ColBERT token projections normalized independently per row.
 pub type Tokens<W> = language::Pooler<Projection<W, W>, Normalize>;
+
+/// max(x, 0) on a single-chip tensor or arbitrary DM layout.
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
+pub struct Relu;
+
+impl<D: Scalar, S: M, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Relu {
+    type Output = HbmTensor<D, Chips, S>;
+
+    fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
+        todo!("NPU rectified linear unit")
+    }
+}
+
+/// Max-reduce nonnegative weights into zero-initialized output bins.
+/// An index of -1 excludes that row; other indices must be in 0..Bins::SIZE.
+#[derive(DeviceSend)]
+pub struct ScatterMax<Bins>(pub PhantomData<Bins>);
+
+impl<Bins> Clone for ScatterMax<Bins> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Bins> Copy for ScatterMax<Bins> {}
+
+impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
+    Module<&(
+        HbmTensor<f32, Chips, m![Rows, Single]>,
+        HbmTensor<i32, Chips, m![Rows]>,
+    )> for ScatterMax<Bins>
+{
+    type Output = HbmTensor<f32, Chips, m![Single, Bins]>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: &(
+            HbmTensor<f32, Chips, m![Rows, Single]>,
+            HbmTensor<i32, Chips, m![Rows]>,
+        ),
+    ) -> Self::Output {
+        todo!("NPU max reduction by output-bin index, excluding -1 rows")
+    }
+}

@@ -9,7 +9,7 @@ use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-pub use phases::{Adjacent, Axial, Frequencies};
+pub use phases::{Adjacent, Frequencies};
 pub use table::SplitHalf;
 
 mod normalized;

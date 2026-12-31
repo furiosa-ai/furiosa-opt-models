@@ -3,9 +3,6 @@
 use crate::Module;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
-pub use merge::{Gated, Shortcut, Weighted};
-
-mod merge;
 
 /// `x + branch(norm(x))`; state belongs to the branch, weights to the modules.
 #[derive(DeviceSend, Transfer)]
@@ -56,49 +53,6 @@ where
     }
 }
 
-/// `x + branch(x)` without input normalization; state belongs to the branch.
-#[derive(Clone, DeviceSend, Transfer)]
-pub struct Unnormed<Branch, Add>(pub Branch, pub Add);
-
-impl<X, Y, O, Branch, Add> Module<&X> for Unnormed<Branch, Add>
-where
-    Branch: for<'x> Module<&'x X, Output = Y>,
-    Add: for<'x, 'y> Module<(&'x X, &'y Y), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: &X) -> O {
-        let branch = self.0.forward(&mut *device, input);
-        self.1.forward(device, (input, &branch))
-    }
-}
-
-impl<X, Y, O, Ctx, Branch, Add> Module<(X, Ctx)> for Unnormed<Branch, Add>
-where
-    Branch: for<'x> Module<(&'x X, Ctx), Output = Y>,
-    Add: for<'x, 'y> Module<(&'x X, &'y Y), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
-        let branch = self.0.forward(&mut *device, (&input, ctx));
-        self.1.forward(device, (&input, &branch))
-    }
-}
-
-impl<X, Y, O, Env, S, Branch, Add> Module<(X, Env, S)> for Unnormed<Branch, Add>
-where
-    Branch: for<'x> Module<(&'x X, Env, S), Output = Y>,
-    Add: for<'x, 'y> Module<(&'x X, &'y Y), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, env, state): (X, Env, S)) -> O {
-        let branch = self.0.forward(&mut *device, (&input, env, state));
-        self.1.forward(device, (&input, &branch))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,17 +92,5 @@ mod tests {
         let output = graph.forward(device, &7);
         assert_eq!(output, 49);
         assert_eq!(*trace.borrow(), [2, 3, 0]);
-    }
-
-    /// A post-norm residual normalizes the sum rather than the branch or original input.
-    #[test]
-    fn normalizes_residual_sum() {
-        let _lease = DEVICE.blocking_lock();
-        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        let trace = &RefCell::new(Vec::new());
-        let summed = Unnormed(Scale(3, trace), Plus(trace)).forward(&mut *device, &7);
-        let output = Scale(2, trace).forward(device, &summed);
-        assert_eq!(output, 56);
-        assert_eq!(*trace.borrow(), [3, 0, 2]);
     }
 }

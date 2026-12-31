@@ -5,11 +5,11 @@ use crate::functional::convolution::image::{Grid, Image};
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product;
 use crate::modules::diffusion::{self, AdaptiveNorm, GatedAdd};
-use crate::modules::diffusion::{SplitGates, SplitModulation};
 use crate::modules::elementwise::Add;
 use crate::modules::image::Unpatch;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
+use crate::modules::shape::Split;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language};
 pub use crate::tensor::layout::Single;
@@ -56,7 +56,7 @@ impl<Width, PatchHeight, PatchWidth> Default for SinCos<Width, PatchHeight, Patc
 }
 
 pub type Layer = diffusion::Adaptive<
-    Modulation<Width<6912>, SplitGates<Hidden>>,
+    Modulation<Width<6912>, Split<Width<3456>, Width<3456>>>,
     Attention,
     Mlp<Hidden, Width<4608>, Hidden, NewGelu>,
     AdaptiveNorm,
@@ -114,7 +114,7 @@ type Attention = attention::Full<
 >;
 
 type Head = diffusion::Head<
-    Modulation<Width<2304>, SplitModulation<Hidden>>,
+    Modulation<Width<2304>, Split<Hidden, Hidden>>,
     AdaptiveNorm,
     Linear<Hidden, Width<32>>,
 >;

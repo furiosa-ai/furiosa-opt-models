@@ -61,47 +61,6 @@ where
     }
 }
 
-/// Pools hidden features with learned queries, then applies a residual transformation.
-#[derive(DeviceSend)]
-pub struct AttentionPool<Probe, Query, Key, Value, Attend, Project, Residual> {
-    /// Learned input to the query projection.
-    pub probe: Probe,
-    /// Projects the learned probe into attention queries.
-    pub query: Query,
-    /// Projects hidden features into attention keys.
-    pub key: Key,
-    /// Projects hidden features into attention values.
-    pub value: Value,
-    /// Attention from learned queries to the hidden features.
-    pub attend: Attend,
-    /// Output projection of the attended values.
-    pub project: Project,
-    /// Residual transformation of the pooled output.
-    pub residual: Residual,
-}
-
-impl<X, Probe, Q, K, V, A, Y, O, Query, Key, Value, Attend, Project, Residual> Module<&X>
-    for AttentionPool<Probe, Query, Key, Value, Attend, Project, Residual>
-where
-    Query: for<'x> Module<&'x Probe, Output = Q>,
-    Key: for<'x> Module<&'x X, Output = K>,
-    Value: for<'x> Module<&'x X, Output = V>,
-    Attend: for<'a, 'b, 'c> Module<(&'a Q, &'b K, &'c V), Output = A>,
-    Project: for<'x> Module<&'x A, Output = Y>,
-    Residual: for<'y> Module<&'y Y, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, hidden: &X) -> O {
-        let query = self.query.forward(&mut *device, &self.probe);
-        let key = self.key.forward(&mut *device, hidden);
-        let value = self.value.forward(&mut *device, hidden);
-        let attended = self.attend.forward(&mut *device, (&query, &key, &value));
-        let pooled = self.project.forward(&mut *device, &attended);
-        self.residual.forward(device, &pooled)
-    }
-}
-
 /// Project nonoverlapping image patches into feature rows in row-major grid order.
 #[derive(DeviceSend)]
 pub struct Patch<

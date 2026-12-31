@@ -96,34 +96,6 @@ where
     }
 }
 
-/// Projects hidden features, applies an activation and normalization, then computes logits.
-#[derive(Clone, DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct MaskedHead<Projection, Activation, Norm, Head> {
-    pub projection: Projection,
-    pub activation: Activation,
-    pub norm: Norm,
-    pub head: Head,
-}
-
-impl<I, P, A, N, O, Projection, Activation, Norm, Head> Module<I>
-    for MaskedHead<Projection, Activation, Norm, Head>
-where
-    Projection: Module<I, Output = P>,
-    Activation: for<'p> Module<&'p P, Output = A>,
-    Norm: for<'a> Module<&'a A, Output = N>,
-    Head: for<'n> Module<&'n N, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let projected = self.projection.forward(&mut *device, input);
-        let activated = self.activation.forward(&mut *device, &projected);
-        let normalized = self.norm.forward(&mut *device, &activated);
-        self.head.forward(device, &normalized)
-    }
-}
-
 /// Selects hidden rows with a stored offset operand.
 #[derive(DeviceSend)]
 pub struct SelectRow<Selection, Offset> {

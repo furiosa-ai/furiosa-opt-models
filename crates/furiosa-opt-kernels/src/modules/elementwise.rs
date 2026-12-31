@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::functional::elementwise::cast::CastTo;
-use crate::functional::elementwise::{Rows, add, addcmul, cast, clamp, mul};
+use crate::functional::elementwise::{Rows, add, addcmul, cast, mul};
 use crate::functional::normalization::Spread;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
@@ -154,39 +154,6 @@ impl<
 
     fn forward(&self, device: &mut Device, input: &'a DmTensor<In, X, C, S, E>) -> Self::Output {
         cast(device, input)
-    }
-}
-
-/// `min(max(x, Lower), Upper)` with [`F32`] bounds, preserving any input chip mapping.
-#[derive(DeviceSend, Transfer)]
-pub struct Clamp<Lower, Upper>(pub PhantomData<(Lower, Upper)>);
-
-impl<Lower, Upper> Clone for Clamp<Lower, Upper> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Lower, Upper> Copy for Clamp<Lower, Upper> {}
-
-impl<Lower, Upper> Default for Clamp<Lower, Upper> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    S: M + 'static,
-    Chips: M,
-    const LOWER: usize,
-    const UPPER: usize,
-> Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        clamp(device, (input, F32::<LOWER>, F32::<UPPER>))
     }
 }
 

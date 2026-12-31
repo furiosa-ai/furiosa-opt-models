@@ -1,14 +1,11 @@
 //! Diffusion pipelines, numerical trajectories and condition-modulated transformer blocks.
 
-pub use block::{Adaptive, Single};
-pub use denoiser::{DualStream, Head, Time, Transformer};
+pub use block::Adaptive;
+pub use denoiser::{Head, Time, Transformer};
 pub use gated::GatedAdd;
-pub use modulation::{
-    AdaptiveNorm, HeadModulation, Modulated, Modulations, ScaleFirst, ShiftFirst, ShiftScale,
-    SplitGate, SplitGates, SplitModulation,
-};
+pub use modulation::{AdaptiveNorm, HeadModulation, Modulated, Modulations, ShiftScale};
 pub use pipeline::Pipeline;
-pub use trajectory::{Guider, Sampler, Values, ddim, flow_match};
+pub use trajectory::{Guider, Sampler, Values};
 
 mod block;
 mod denoiser;

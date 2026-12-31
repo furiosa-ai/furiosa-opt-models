@@ -7,10 +7,9 @@ use crate::functional::convolution::frames::{
 use crate::functional::convolution::image::Image;
 use crate::functional::convolution::tiling::Strategy;
 use crate::functional::convolution::{
-    Band, Bias, Coefficients, Double, DownBand, Half, Lag, Lane, Pixels, Produced, Spatial,
-    Temporal, Term, conv1d, interpolate,
+    Band, Bias, Coefficients, Double, DownBand, Half, Lag, Lane, Produced, Spatial, Temporal, Term,
+    conv1d, interpolate,
 };
-use crate::tensor::memory;
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -141,56 +140,14 @@ impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Mod
     }
 }
 
-/// Convert channel-first temporal features into contiguous feature rows.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct Transpose;
-
 /// Double both image dimensions by nearest-neighbor resampling.
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Upsample;
-
-/// Convert CHW storage into spatial rows of channels, retaining the image-shape witness.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct Flatten;
-
-/// Convert spatial rows of channels back into CHW storage using the image-shape witness.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct Restore;
-
-impl<C: AxisName, T: AxisName> Module<&HbmTensor<f32, m![1], m![C, T]>> for Transpose {
-    type Output = HbmTensor<f32, m![1], m![T, C]>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![C, T]>) -> Self::Output {
-        todo!("NPU transpose from channel-first temporal features to contiguous feature rows")
-    }
-}
 
 impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Upsample {
     type Output = Image<C, Double<H>, Double<W>>;
 
     fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
         todo!("NPU nearest-neighbor spatial resampling by two")
-    }
-}
-
-impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Flatten {
-    type Output = (memory::Rows<f32, Pixels<H, W>, C>, PhantomData<(H, W)>);
-
-    fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
-        todo!("NPU transpose from CHW to row-major spatial positions and channels")
-    }
-}
-
-impl<C: AxisName, H: AxisName, W: AxisName>
-    Module<(&memory::Rows<f32, Pixels<H, W>, C>, PhantomData<(H, W)>)> for Restore
-{
-    type Output = Image<C, H, W>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: (&memory::Rows<f32, Pixels<H, W>, C>, PhantomData<(H, W)>),
-    ) -> Self::Output {
-        todo!("NPU transpose from row-major spatial positions and channels to CHW")
     }
 }

@@ -10,7 +10,8 @@ use crate::modules::elementwise::{Add, Convert as Cast};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
-use crate::modules::recurrent::{CausalConvolution, InputProjection, SelectiveScan, SiluGate};
+use crate::modules::recurrent::Ssm;
+use crate::modules::recurrent::{CausalConvolution, SelectiveScan};
 use crate::modules::{language, recurrent, residual};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
@@ -184,8 +185,8 @@ pub type Mixer<
     Rank,
     const BIAS: usize,
     const CONVOLUTION_BIAS: usize,
-> = recurrent::Mamba<
-    InputProjection<
+> = Mamba<
+    Affine<
         HbmTensor<bf16, m![1], m![2, Intermediate, Width]>,
         [HbmTensor<bf16, m![1], m![2, Intermediate]>; BIAS],
     >,
@@ -239,3 +240,81 @@ pub mod axis {
         const SIZE: usize = H::SIZE.div_ceil(16);
     }
 }
+
+/// Projects and convolves segmented input, selects its time-step rank and B and C, scans, then
+/// gates and projects the scan output.
+#[derive(DeviceSend)]
+pub struct Mamba<Projection, Convolution, Selection, Time, Recurrence, Gate, Output> {
+    pub projection: Projection,
+    pub convolution: Convolution,
+    /// The time-step rank, B and C of each convolved row.
+    pub selection: Selection,
+    /// The time steps from their rank.
+    pub time: Time,
+    pub recurrence: Recurrence,
+    pub gate: Gate,
+    pub output: Output,
+}
+
+/// The env is the segment lengths every recurrent layer reads; the state is the layer's state.
+impl<
+    's,
+    'c,
+    'e,
+    X,
+    L,
+    H,
+    R,
+    Y,
+    G,
+    Z,
+    K,
+    B,
+    C,
+    T,
+    V,
+    W,
+    O,
+    Projection,
+    Convolution,
+    Selection,
+    Time,
+    Recurrence,
+    Gate,
+    Output,
+> Module<(&X, &'e L, &'s mut &'c mut Ssm<H, R>)>
+    for Mamba<Projection, Convolution, Selection, Time, Recurrence, Gate, Output>
+where
+    Projection: for<'x> Module<&'x X, Output = (Y, G)>,
+    Convolution: for<'a, 'b> Module<(&'a Y, &'e L, &'b mut H), Output = Z>,
+    Selection: for<'z> Module<&'z Z, Output = (K, B, C)>,
+    Time: for<'k> Module<&'k K, Output = T>,
+    Recurrence: for<'a, 'b> Module<((&'a Z, &'a T, &'a B, &'a C), &'e L, &'b mut R), Output = V>,
+    Gate: for<'a, 'b> Module<(&'a V, &'b G), Output = W>,
+    Output: for<'x> Module<&'x W, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (hidden, segments, state): (&X, &'e L, &'s mut &'c mut Ssm<H, R>),
+    ) -> O {
+        let (hidden, gate) = self.projection.forward(&mut *device, hidden);
+        let hidden = self
+            .convolution
+            .forward(&mut *device, (&hidden, segments, &mut state.convolution));
+        let (rank, b, c) = self.selection.forward(&mut *device, &hidden);
+        let time = self.time.forward(&mut *device, &rank);
+        let hidden = self.recurrence.forward(
+            &mut *device,
+            ((&hidden, &time, &b, &c), segments, &mut state.recurrence),
+        );
+        let hidden = self.gate.forward(&mut *device, (&hidden, &gate));
+        self.output.forward(device, &hidden)
+    }
+}
+
+/// Multiply FP32 recurrence output by SiLU(gate), rounding once to BF16.
+#[derive(Default, DeviceSend)]
+pub struct SiluGate;

@@ -4,13 +4,14 @@
 
 use super::gemma4::Layers;
 use crate::Module;
+use crate::functional::activation;
 use crate::functional::attention::geometry::QueryGroups;
 use crate::functional::attention::{Strategy, geometry};
 use crate::functional::normalization::Centered;
 use crate::functional::rotary::Rotation;
 use crate::models::decoder::rows;
 use crate::models::decoder::rows::{Capacity, Each, Every, Together};
-use crate::modules::activation::{Sigmoid, Silu};
+use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::attention::{NormalizedQkv, Projection};
 use crate::modules::elementwise::{Add, Multiply, Scale};
@@ -294,3 +295,17 @@ pub type Caches<'c> = (
 
 /// Each row's next token; rows past the live ones are unspecified.
 pub type Tokens = HbmTensor<i32, Chip, m![Batch]>;
+
+/// 1 / (1 + exp(-x)), preserving any input chip mapping.
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
+pub struct Sigmoid;
+
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
+    Module<&HbmTensor<D, Chips, S>> for Sigmoid
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+        activation::sigmoid(device, input)
+    }
+}

@@ -101,31 +101,6 @@ where
     }
 }
 
-/// Adds shared expert output to probability-weighted routed expert output; the shared experts read
-/// under the name their family gives them.
-#[derive(Clone, DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct Moe<Routed, Shared, Add> {
-    pub routed: Routed,
-    pub shared: Shared,
-    pub add: Add,
-}
-
-impl<'x, X, Y, Z, O, Routed, Shared, Add> Module<&'x X> for Moe<Routed, Shared, Add>
-where
-    Routed: Module<&'x X, Output = Y>,
-    Shared: Module<&'x X, Output = Z>,
-    Add: for<'y> Module<(&'y Y, &'y Z), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: &'x X) -> O {
-        let routed = self.routed.forward(&mut *device, input);
-        let shared = self.shared.forward(&mut *device, input);
-        self.add.forward(device, (&routed, &shared))
-    }
-}
-
 /// A projection of a launch's live rows by a weight in panels.
 impl<I: AxisName, O: AxisName, R: AxisName, const Q: Quantization>
     Module<(Live<(), R>, &Rows<R, I>)> for panels::Weight<I, O, Q, InputScales>

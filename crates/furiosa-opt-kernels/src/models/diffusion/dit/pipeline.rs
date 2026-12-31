@@ -3,7 +3,7 @@ use super::{Channels, Columns, Height, IN_CHANNELS, OUT_CHANNELS, SAMPLE_SIZE};
 use crate::Module;
 use crate::functional::convolution::Double;
 use crate::models::diffusion::autoencoder_kl;
-use crate::modules::diffusion::{self, ddim, guidance};
+use crate::modules::diffusion::{self, Values, guidance};
 use crate::modules::elementwise::{Denormalize, Scale};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
@@ -43,8 +43,35 @@ pub type DiTPipeline = diffusion::Pipeline<
 /// Classifier-free combination of conditioned and unconditioned predictions.
 pub type Combination = guidance::Combine<PredictionShape, SampleShape>;
 
-/// DDIM latent update using the caller's training-timestep schedule.
-pub type Update = ddim::Update<SampleShape, Training>;
+/// Deterministic DDIM latent update from an epsilon prediction, over the caller's training-timestep
+/// schedule.
+#[derive(DeviceSend)]
+pub struct Update {
+    pub(crate) alpha: Values<m![Training]>,
+    pub(crate) terminal: Values<m![1 # 8]>,
+    pub(crate) limit: Values<m![1 # 8]>,
+}
+
+impl Update {
+    pub fn new(
+        alpha: Values<m![Training]>,
+        terminal: Values<m![1 # 8]>,
+        limit: Values<m![1 # 8]>,
+    ) -> Self {
+        Self {
+            alpha,
+            terminal,
+            limit,
+        }
+    }
+}
+
+/// Current training index and the previous one; a negative previous index ends the trajectory.
+#[derive(DeviceSend)]
+pub struct Timestep {
+    pub current: HbmTensor<i32, m![1], m![1]>,
+    pub previous: HbmTensor<i32, m![1], m![1]>,
+}
 
 /// Reverses latent scaling, decodes RGB, and clips pixels to [0, 1].
 #[derive(DeviceSend)]
@@ -107,6 +134,6 @@ pub type PixelShape = m![
 pub type Pixels = HbmTensor<f32, m![1], PixelShape>;
 
 /// Paired prediction times, classifier-free scale, and DDIM update timestep.
-pub type Step = (([Scalar<f32>; 2], guidance::Factor), ddim::Timestep);
+pub type Step = (([Scalar<f32>; 2], guidance::Factor), Timestep);
 
 axes![Training = 1000];

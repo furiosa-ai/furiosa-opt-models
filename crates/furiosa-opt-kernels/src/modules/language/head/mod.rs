@@ -5,7 +5,7 @@ use crate::tensor::memory::Transfer;
 pub use classifier::Classifier;
 use furiosa_opt_std::prelude::*;
 pub use greedy::Greedy;
-pub use pooled::{FeatureHead, MaskedHead, Pooler, SelectRow, SequenceHead};
+pub use pooled::{FeatureHead, Pooler, SelectRow, SequenceHead};
 pub use readout::Selected;
 
 pub(super) mod argmax;

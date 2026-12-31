@@ -242,11 +242,12 @@ mod tests {
     use crate::functional::collective::ChipMap;
     use crate::functional::linear::experts;
     use crate::functional::normalization::tests::random;
+    use crate::models::decoder::mixtral::Renormalize;
     use crate::modules::activation::Silu;
     use crate::modules::elementwise::Multiply;
     use crate::modules::feedforward::ExpertMlp;
     use crate::modules::feedforward::experts::Experts as Bank;
-    use crate::modules::feedforward::moe::{Reduce, Renormalize, TopK};
+    use crate::modules::feedforward::moe::{Reduce, TopK};
     use crate::tensor::live;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

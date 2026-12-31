@@ -5,11 +5,11 @@ use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::Index;
 pub use backbone::Backbone;
-pub use embedding::{ConditionedEmbedding, Embedding, Embeddings, Lookup};
+pub use embedding::{ConditionedEmbedding, Embedding, Lookup};
 use furiosa_opt_std::prelude::*;
-pub use head::argmax::{Argmax, ScatterMax};
+pub use head::argmax::Argmax;
 pub use head::{
-    Classifier, FeatureHead, Greedy, MaskedHead, Pooler, Readout, SelectRow, Selected, SequenceHead,
+    Classifier, FeatureHead, Greedy, Pooler, Readout, SelectRow, Selected, SequenceHead,
 };
 pub use layers::Stacked;
 use std::marker::PhantomData;
@@ -71,11 +71,3 @@ where
 /// Embedding and context-bearing layers followed by final normalization and a language head.
 pub type Decoder<Embedding, Layers, Norm, Head> =
     Readout<Normalized<Backbone<Embedding, Layers>, Norm>, Head>;
-
-/// The attention and recurrent layers of a hybrid decoder, each kind in checkpoint order; the
-/// model's `forward` runs them in the order its checkpoint interleaves them.
-#[derive(DeviceSend, Transfer)]
-pub struct HybridLayers<Attention, Recurrent> {
-    pub attention: Attention,
-    pub recurrent: Recurrent,
-}

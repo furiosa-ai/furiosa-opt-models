@@ -32,7 +32,7 @@ pub fn clamp<
 #[cfg(test)]
 mod tests {
     use crate::Module;
-    use crate::modules::elementwise::Clamp;
+    use crate::models::decoder::mamba2::Clamp;
     use crate::tensor::scalar::F32;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
