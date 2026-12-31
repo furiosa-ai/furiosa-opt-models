@@ -12,7 +12,7 @@ use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::diffusion::AdaptiveNorm;
 use crate::modules::elementwise::Add;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::head::HeadNorm;
 use crate::modules::rotary::Adjacent;
 use crate::modules::sequence::Concat;
@@ -63,7 +63,7 @@ impl<I: AxisName, T: AxisName> Module<(&Sample<I>, &Encoded<T>)> for Embedding {
     }
 }
 
-type Linear<I, O> = Affine<
+type Linear<I, O> = linear::Linear<
     HbmTensor<bf16, m![1], m![{ Symbol<Outputs<O>> }, { Symbol<Inputs<I>> }]>,
     [HbmTensor<bf16, m![1], m![{ Symbol<Outputs<O>> }]>; 1],
 >;

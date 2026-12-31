@@ -8,6 +8,7 @@ use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, TRF};
 use crate::primitives::hardware::ve::{self, Packets, Routed, Sink, Turned};
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
+use crate::tensor::Parameter;
 use crate::tensor::layout;
 use crate::tensor::layout::RowGroups as Layout;
 use crate::tensor::live::Live;
@@ -861,7 +862,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         mut epilogue: impl FnMut(&mut Device, usize) -> E,
     ) -> Result<In, Out, Rows, V::Chips>
     where
-        W: Matrix<V::Chips, In = In, Out = Out>,
+        W: Matrix<Chips = V::Chips, In = In, Out = Out>,
         E: Epilogue<
                 In,
                 Out,
@@ -1120,7 +1121,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     #[inline(always)]
     pub(crate) fn land(
         device: &mut Device,
-        weight: &impl Matrix<In = In, Out = Out>,
+        weight: &impl Matrix<Chips = m![1], In = In, Out = Out>,
     ) -> Landed<In, Out> {
         weight.tile::<Contraction<In, Out>>(device, 0)
     }
@@ -1128,7 +1129,8 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
 
 /// The live rows of `staged` through `weight`, whose first slab has `landed`: each slab issues
 /// before the one before it contracts, so it arrives meanwhile.
-impl<In: AxisName, Out: AxisName, Rows: AxisName, W: Matrix<In = In, Out = Out>> Linear
+impl<In: AxisName, Out: AxisName, Rows: AxisName, W: Matrix<Chips = m![1], In = In, Out = Out>>
+    Linear
     for (
         Live<&Staged<In, Out, Rows>, Rows>,
         (&W, Landed<In, Out>),
@@ -1169,7 +1171,7 @@ where
     Rows: AxisName,
     V: Input<Chips = m![1]>,
     U: Input<Chips = m![1]>,
-    W: Matrix<In = In, Out = Out>,
+    W: Matrix<Chips = m![1], In = In, Out = Out>,
     Group: Fn(usize) -> U,
 {
     type Output = Result<In, Out, Rows>;
@@ -1207,7 +1209,7 @@ where
     In: AxisName,
     Out: AxisName,
     Rows: AxisName,
-    W: Matrix<In = In, Out = Out>,
+    W: Matrix<Chips = m![1], In = In, Out = Out>,
 {
     type Output = Result<In, Out, Rows>;
 
@@ -1222,6 +1224,28 @@ where
     }
 }
 
+/// Rows on chip, all of them live, by a matrix that names its axes.
+impl<In, Out, Rows, C: M, S: M, F: M, T> Linear
+    for (
+        &DmTensor<bf16, m![1], C, S, m![Rows, { F }]>,
+        &Parameter<m![Out, In], m![1], T>,
+        &(),
+    )
+where
+    In: AxisName,
+    Out: AxisName,
+    Rows: AxisName,
+    T: Matrix<Chips = m![1], In = In, Out = Out>,
+{
+    type Output = Result<In, Out, Rows>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias) = self;
+        linear(device, (Live::all().with(input), &weight.tensor, bias))
+    }
+}
+
 /// The same rows into the feature slices the next projection reads, which keep them live.
 impl<In, Out, Rows, C: M, S: M, F: M, W> Linear
     for (
@@ -1233,7 +1257,7 @@ where
     In: AxisName,
     Out: AxisName,
     Rows: AxisName,
-    W: Matrix<In = In, Out = Out>,
+    W: Matrix<Chips = m![1], In = In, Out = Out>,
 {
     type Output = Live<Spread<Out, Rows>, Rows>;
 
@@ -1260,7 +1284,7 @@ where
     Window: AxisName,
     S: Stored<Rows = Rows>,
     O: Stored<Rows = Window>,
-    W: Matrix<In = In, Out = Out>,
+    W: Matrix<Chips = m![1], In = In, Out = Out>,
 {
     type Output = ();
 
@@ -1462,7 +1486,7 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::functional::normalization::tests::random;
-    use crate::modules::linear::Affine;
+    use crate::modules::linear::Linear;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Index;
     use crate::tests::DEVICE;
@@ -1476,7 +1500,7 @@ mod tests {
         m![1],
         m![Envelope / 8, { Part<W> }, Envelope % 8, { normalization::Offset<W> }],
     >;
-    type Weight<In, Out> = Affine<HbmTensor<bf16, m![1], m![Out, In]>, ()>;
+    type Weight<In, Out> = Linear<HbmTensor<bf16, m![1], m![Out, In]>, ()>;
 
     /// The live rows from row `first` of `rows` projected over `before`'s rows.
     #[device(chip = 1)]
@@ -1548,7 +1572,7 @@ mod tests {
             device: &mut Device,
             values: &[bf16],
         ) -> Weight<In, Out> {
-            Affine::new(
+            Linear::new(
                 HostTensor::<bf16, m![Out, In]>::from_vec(values.to_vec())
                     .to_hbm(&mut device.pdma)
                     .await

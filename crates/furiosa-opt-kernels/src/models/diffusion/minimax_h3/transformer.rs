@@ -14,10 +14,10 @@ use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::{First, Identity};
 use crate::modules::linear::Linear;
-use crate::modules::linear::joint::Projection;
 use crate::modules::normalization::{RmsNorm, head};
 use crate::modules::{attention, feedforward};
 use crate::tensor::Parameter;
+use crate::tensor::Weight;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -82,7 +82,18 @@ pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Dram> =
 pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Attention<
     attention::Positioned<
         attention::NormalizedQkv<
-            Projection<Dense<W, full::Joint<A>, X>, Head, Unrotated>,
+            Linear<
+                full::JointWeight<
+                    Weight<
+                        W,
+                        full::Joint<A>,
+                        Chips,
+                        <X as Memory>::Tensor<bf16, Chips, m![{ Symbol<full::Joint<A>> }, W]>,
+                    >,
+                    Head,
+                    Unrotated,
+                >,
+            >,
             HeadNorm<Unrotated, X>,
             HeadNorm<Unrotated, X>,
         >,
@@ -110,10 +121,15 @@ pub type HeadNorm<R = Rotated, X = Dram> = head::HeadNorm<
     R,
 >;
 
-pub type Norm<W = Width, X = Dram> =
-    RmsNorm<W, EPSILON, Chips, Parameter<m![W], Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>>;
+pub type Norm<W = Width, X = Dram> = RmsNorm<
+    W,
+    F32<EPSILON>,
+    Chips,
+    Parameter<m![W], Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>,
+>;
 
-pub type Dense<I, O, X = Dram> = Linear<I, O, Chips, <X as Memory>::Tensor<bf16, Chips, m![O, I]>>;
+pub type Dense<I, O, X = Dram> =
+    Linear<Weight<I, O, Chips, <X as Memory>::Tensor<bf16, Chips, m![O, I]>>>;
 
 /// Score multiplier fixed by the 128-feature heads.
 pub const SCALE: usize = geometry::scale(Head::SIZE);

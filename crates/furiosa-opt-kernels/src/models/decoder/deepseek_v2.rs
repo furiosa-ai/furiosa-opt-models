@@ -15,7 +15,7 @@ use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::feedforward::moe::{Reduce, TopK};
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::{Adjacent, Frequencies};
 use crate::modules::shape::{Reshape, Split};
@@ -234,12 +234,13 @@ type Query = SplitQuery<
     Rotary,
 >;
 
-type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
+type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
 type KeyValue =
     SplitKeyValue<Hidden, Matrix<Hidden, latent::Combined<Latent, Rotary>>, Latent, Rotary>;
 
-type Matrix<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
+type Matrix<I, O> =
+    linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
 
 type Attend = compressed::Attention<Heads, Latent, Rotary, Tokens>;
 

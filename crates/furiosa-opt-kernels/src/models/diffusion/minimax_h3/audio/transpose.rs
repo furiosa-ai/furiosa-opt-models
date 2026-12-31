@@ -3,7 +3,8 @@
 use crate::Module;
 use crate::functional::convolution::frames::{Extent, Factor, Frames, Pads, Scaled};
 use crate::functional::convolution::tiling::Strategy;
-use crate::functional::convolution::transpose::{Bias, Coefficients, Phased, Three, UpBand};
+pub use crate::functional::convolution::transpose::Coefficients;
+use crate::functional::convolution::transpose::{Bias, Phased, Three, UpBand};
 use crate::functional::convolution::{conv1d, frames, interpolate, unfold};
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
@@ -20,7 +21,6 @@ pub struct ConvolutionTranspose<W, B, const STRIDE: usize, P = ()> {
     pub pads: PhantomData<P>,
 }
 
-/// The phased coefficients and the bias of every phase on every chip of `X`.
 /// Three taps into every phase of every output channel in FP32, the phases then unfolded into
 /// consecutive rows.
 impl<'x, In, Out, const STRIDE: usize, S, U, P, X, T, B> Module<&'x Frames<f32, In, S, X>>

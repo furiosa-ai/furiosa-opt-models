@@ -10,11 +10,12 @@
 use crate::functional::collective::ChipMap;
 pub use crate::functional::embedding::gather::RowStorage;
 use crate::models::diffusion::minimax_h3::final_norm::FinalNorm;
+use crate::models::diffusion::minimax_h3::modulation::Modulation;
 use crate::models::diffusion::minimax_h3::split;
 use crate::models::diffusion::minimax_h3::split::{Sides, Stacked};
 use crate::modules::diffusion;
-use crate::modules::diffusion::HeadModulation;
 use crate::modules::linear::Linear;
+use crate::tensor::Weight;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 
@@ -40,7 +41,7 @@ pub type Text<In = Condition, Out = Width, C = Chips, X = Dram> = split::Biased<
     In,
     Out,
     C,
-    Linear<In, Out, C, <X as Memory>::Tensor<bf16, C, m![Out, In]>>,
+    Linear<Weight<In, Out, C, <X as Memory>::Tensor<bf16, C, m![Out, In]>>>,
     <X as Memory>::Tensor<f32, C, m![Out]>,
 >;
 
@@ -52,10 +53,12 @@ pub type Input<In, Out = Width, C = Chips, X = Dram> = split::Resident<
         Out,
         C,
         Linear<
-            Sides<In>,
-            Stacked<Out>,
-            C,
-            <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+            Weight<
+                Sides<In>,
+                Stacked<Out>,
+                C,
+                <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+            >,
         >,
         <X as Memory>::Tensor<f32, C, m![Out]>,
     >,
@@ -80,10 +83,12 @@ type TimestepProjection<In, Out, C, X> = split::Embedding<
     Out,
     C,
     Linear<
-        Sides<In>,
-        Stacked<Out>,
-        C,
-        <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+        Weight<
+            Sides<In>,
+            Stacked<Out>,
+            C,
+            <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+        >,
     >,
     <X as Memory>::Tensor<f32, C, m![Out]>,
 >;
@@ -100,18 +105,6 @@ pub type VideoHead<W = Width, T = Time, O = Patch, C = Chips, X = Dram> =
 pub type AudioHead<W = Width, T = Time, O = Latent, C = Chips, X = Dram> =
     diffusion::Head<Modulation<1, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
 
-/// One timestep's final shift/scale: FP32 SiLU, BF16 rounding, biased BF16 projection, BF16 result.
-///
-/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
-pub type Modulation<const STEP: usize, In = Time, W = Width, C = Chips, X = Dram> = HeadModulation<
-    In,
-    W,
-    STEP,
-    C,
-    <X as Memory>::Tensor<bf16, C, m![{ Symbol<diffusion::ShiftScale<W>> }, In]>,
-    <X as Memory>::Tensor<f32, C, m![{ Symbol<diffusion::ShiftScale<W>> }, 1 # 8]>,
->;
-
 /// RMS normalization rounds to BF16 before shift/scale modulation, which rounds again.
 pub type Norm<W = Width, C = Chips, X = Dram> =
     FinalNorm<W, EPSILON, C, <X as Memory>::Tensor<bf16, C, m![W]>>;
@@ -122,7 +115,14 @@ pub type Output<Out, In = Width, C = Chips, X = Dram> = split::Precise<
     In,
     Out,
     C,
-    Linear<In, Stacked<Out>, C, <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, In]>>,
+    Linear<
+        Weight<
+            In,
+            Stacked<Out>,
+            C,
+            <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, In]>,
+        >,
+    >,
     <X as Memory>::Tensor<f32, C, m![Out]>,
 >;
 

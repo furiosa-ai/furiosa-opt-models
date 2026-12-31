@@ -13,8 +13,8 @@ use crate::modules::attention::dot_product;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::{Gather, Scatter};
-use crate::modules::linear::Affine;
-use crate::modules::normalization::Rms;
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
 use crate::modules::{attention, language, transformer};
 use crate::tensor::memory::Transfer;
 use crate::tensor::memory::{Ids, Rows};
@@ -167,9 +167,9 @@ type Mlp = Glu<
 >;
 
 type Linear<In, Out> =
-    Affine<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; 0]>;
+    linear::Linear<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; 0]>;
 
-type Norm = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
+type Norm = RmsNorm<Width, Scalar<f32>, m![1], HbmTensor<bf16, m![1], m![Width]>>;
 
 /// The attention and recurrent layers of a hybrid decoder, each kind in checkpoint order; the
 /// model's `forward` runs them in the order its checkpoint interleaves them.

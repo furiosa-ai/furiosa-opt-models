@@ -7,6 +7,10 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+/// `[Out, In]` coefficients on chips `Chips`, held as `T`.
+pub type Weight<In, Out, Chips = m![1], T = HbmTensor<bf16, Chips, m![Out, In]>> =
+    Parameter<m![Out, In], Chips, T>;
+
 /// Retained parameter of shape `S` on chips `Chips`, held as `T`: its BF16 HBM tensor, a borrow
 /// of it in a borrowed tree, or the codes and scales of a quantized form.
 #[derive(DeviceSend, Transfer)]
@@ -41,6 +45,12 @@ impl<S: M, Chips: M, T: fmt::Debug> fmt::Debug for Parameter<S, Chips, T> {
             .finish()
     }
 }
+
+/// A parameter of ones, which a load places and no checkpoint stores: a unit gain that runs the
+/// kernel of a learned one.
+#[derive(Clone, Debug, DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct Ones<P>(pub P);
 
 /// The parameter reads as the tensor it holds, as an op that takes any held form borrows it.
 impl<S: M, Chips: M, T: Borrow<HbmTensor<bf16, Chips, S>>> Borrow<HbmTensor<bf16, Chips, S>>

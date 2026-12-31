@@ -18,7 +18,8 @@ use furiosa_opt_std::prelude::*;
 
 /// A weight form a contraction reads as BF16 tiles: BF16 as stored, E4M3 restored by its row's FP32
 /// scale, or E2M1 restored by its E4M3 block scales under an early tensor scale.
-pub(crate) trait Matrix<X: M = m![1]> {
+pub(crate) trait Matrix {
+    type Chips: M;
     type In: AxisName;
     type Out: AxisName;
 
@@ -27,11 +28,12 @@ pub(crate) trait Matrix<X: M = m![1]> {
         &self,
         device: &mut Device,
         at: usize,
-    ) -> DmTensor<bf16, X, T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]>;
+    ) -> DmTensor<bf16, Self::Chips, T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]>;
 }
 
 /// A borrowed weight form reads as the form it borrows.
-impl<X: M, T: Matrix<X>> Matrix<X> for &T {
+impl<T: Matrix> Matrix for &T {
+    type Chips = T::Chips;
     type In = T::In;
     type Out = T::Out;
 
@@ -39,12 +41,13 @@ impl<X: M, T: Matrix<X>> Matrix<X> for &T {
         &self,
         device: &mut Device,
         at: usize,
-    ) -> DmTensor<bf16, X, S::Cluster, S::Slices, m![{ S::Rows }, { S::Inputs }]> {
+    ) -> DmTensor<bf16, T::Chips, S::Cluster, S::Slices, m![{ S::Rows }, { S::Inputs }]> {
         (**self).tile::<S>(device, at)
     }
 }
 
-impl<In: AxisName, Out: AxisName, X: M> Matrix<X> for HbmTensor<bf16, X, m![Out, In]> {
+impl<In: AxisName, Out: AxisName, X: M> Matrix for HbmTensor<bf16, X, m![Out, In]> {
+    type Chips = X;
     type In = In;
     type Out = Out;
 
@@ -57,11 +60,12 @@ impl<In: AxisName, Out: AxisName, X: M> Matrix<X> for HbmTensor<bf16, X, m![Out,
     }
 }
 
-impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, X: Memory> Matrix<C>
+impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, X: Memory> Matrix
     for Sharded<In, Out, WI, WO, C, X>
 where
     X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
 {
+    type Chips = C;
     type In = In;
     type Out = Out;
 
@@ -82,6 +86,7 @@ impl<In: AxisName, Out: AxisName> Matrix
         { Quantization::Fp8Channel },
     >
 {
+    type Chips = m![1];
     type In = In;
     type Out = Out;
 
@@ -156,6 +161,7 @@ impl<In: AxisName, Out: AxisName> Matrix
         TensorScale,
     >
 {
+    type Chips = m![1];
     type In = In;
     type Out = Out;
 

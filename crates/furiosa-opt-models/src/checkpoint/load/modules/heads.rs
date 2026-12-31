@@ -7,13 +7,13 @@ use crate::checkpoint::load::{Target, padded};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::decoder::COLUMNS;
 use furiosa_opt_kernels::modules::language::{Argmax, Classifier, Greedy};
-use furiosa_opt_kernels::modules::linear::Affine;
+use furiosa_opt_kernels::modules::linear::Linear;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 impl<H: AxisName, V: AxisName, Chips: M, W, B, I> Load
-    for Greedy<H, V, Affine<W, B>, Argmax<V, Chips, I>>
+    for Greedy<H, V, Linear<W, B>, Argmax<V, Chips, I>>
 where
     W: Target<Reader<HostTensor<bf16, m![V, H]>>>,
     B: Target<Reader<HostTensor<f32, m![V]>>>,
@@ -40,7 +40,7 @@ where
             let argmax = children.ask(l.field("argmax", "argmax", Argmax::<V, Chips, I>::load))?;
             children
                 .node(weight.zip(bias).zip(argmax))
-                .map(|((weight, bias), argmax)| Greedy::new(Affine::new(weight, bias), argmax))
+                .map(|((weight, bias), argmax)| Greedy::new(Linear::new(weight, bias), argmax))
         })
     }
 }
@@ -203,7 +203,7 @@ where
                     labels(l, biases)
                 })?,
             };
-            Ok(Self(Affine::new(weights, biases)))
+            Ok(Self(Linear::new(weights, biases)))
         })
     }
 }

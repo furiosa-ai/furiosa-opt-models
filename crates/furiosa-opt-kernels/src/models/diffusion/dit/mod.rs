@@ -9,7 +9,7 @@ use crate::modules::diffusion::{self, AdaptiveNorm};
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
 use crate::modules::image::Unpatch;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::shape::Split;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language};
@@ -111,7 +111,7 @@ pub type Conditioning = language::ConditionedEmbedding<
 type Mlp<In, Intermediate, Out, A> =
     feedforward::Mlp<Linear<In, Intermediate>, A, Linear<Intermediate, Out>>;
 
-pub type Linear<In, Out> = Affine<
+pub type Linear<In, Out> = linear::Linear<
     HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }, { Symbol<Inputs<In>> }]>,
     [HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }]>; 1],
 >;

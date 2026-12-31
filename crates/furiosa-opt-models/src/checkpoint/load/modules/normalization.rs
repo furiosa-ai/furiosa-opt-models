@@ -4,29 +4,34 @@ use crate::Error;
 use crate::checkpoint::load::{Layers, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::normalization::head::{HeadNorm, Replicated};
-use furiosa_opt_kernels::modules::normalization::{LayerNorm, RmsNorm, UnitRmsNorm};
+use furiosa_opt_kernels::modules::normalization::{LayerNorm, RmsNorm};
 use furiosa_opt_kernels::modules::rotary::Rotary;
-use furiosa_opt_kernels::tensor::Parameter;
+use furiosa_opt_kernels::tensor::scalar::F32;
+use furiosa_opt_kernels::tensor::{Ones, Parameter};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-// UnitRmsNorm
+// RmsNorm
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M + 'static, T> Load
-    for UnitRmsNorm<Width, EPSILON, Chips, T>
-where
-    T: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![Width] }]>>>,
+impl<Width: AxisName, const EPSILON: usize, Chips: M, P: Load> Load
+    for RmsNorm<Width, F32<EPSILON>, Chips, P>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("weight", "weight", |l| {
-                l.constant(|_| {
-                    let ones = vec![bf16::from_f32(1.0); Chips::SIZE * Width::SIZE];
-                    Ok(Reader::ready(ones).host::<m![{ Chips }, { m![Width] }]>())
-                })
+        loader.tree(Self::build)
+    }
+}
+
+impl<S: M + 'static, Chips: M + 'static, T> Load for Ones<Parameter<S, Chips, T>>
+where
+    T: Target<Reader<HostTensor<bf16, m![{ Chips }, { S }]>>>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader
+            .constant(|_| {
+                let ones = vec![bf16::from_f32(1.0); Chips::SIZE * S::SIZE];
+                Ok(Reader::ready(ones).host::<m![{ Chips }, { S }]>())
             })
-            .map(|ones| Self(RmsNorm::new(ones)))
-        })
+            .map(Self)
     }
 }
 

@@ -17,6 +17,7 @@ pub mod denoiser;
 pub mod embeddings;
 mod final_norm;
 pub mod geometry;
+pub mod modulation;
 mod schedule;
 pub mod split;
 pub mod text;

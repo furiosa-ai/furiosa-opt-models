@@ -5,7 +5,7 @@ use crate::functional::linear::linear;
 use crate::functional::linear::panels::FeaturePanels;
 use crate::functional::linear::rows::panels::PromptRows;
 use crate::functional::linear::sharded::Sharded;
-use crate::modules::linear::Affine;
+use crate::modules::linear::Linear;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
 use core::borrow::Borrow;
@@ -20,7 +20,7 @@ pub struct Blocked<L, Block> {
 }
 
 impl<I, O, WholeI, WholeO, H, R, T, C, X> Module<&Live<FeaturePanels<I, H, R, T, C>, R, T>>
-    for Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>
+    for Linear<Sharded<I, O, WholeI, WholeO, C, X>, ()>
 where
     I: AxisName,
     O: AxisName,
@@ -46,7 +46,7 @@ where
 
 impl<I, O, WholeI, WholeO, Heads, Head, R, T, C, X>
     Module<&Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>>
-    for Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>
+    for Linear<Sharded<I, O, WholeI, WholeO, C, X>, ()>
 where
     I: AxisName,
     O: AxisName,
@@ -73,7 +73,7 @@ where
 
 impl<I, O, WholeI, WholeO, H, OutBlock, R, T, C, X>
     Module<&Live<FeaturePanels<I, H, R, T, C>, R, T>>
-    for Blocked<Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>, OutBlock>
+    for Blocked<Linear<Sharded<I, O, WholeI, WholeO, C, X>, ()>, OutBlock>
 where
     I: AxisName,
     O: AxisName,

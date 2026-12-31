@@ -39,6 +39,7 @@ use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::{Interleave, Unzip};
 use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
 use crate::tensor::Chip;
+use crate::tensor::Weight;
 use crate::tensor::cache::{Blocks, KeyValue};
 use crate::tensor::layout::{Eight, Sixteen};
 use crate::tensor::live::{self, Live};
@@ -244,13 +245,13 @@ fn sliding_layer(
         &key.heads.projection,
         &value.heads.projection,
     );
-    let first = dense::Contraction::land(device, &q.affine.weight);
+    let first = dense::Contraction::land(device, &q.weight.tensor);
     let rows = normed(device, live, &layer.layer.input_layernorm, &hidden);
     let staged = stage(device, live, &rows);
-    let second = dense::Contraction::land(device, &k.affine.weight);
+    let second = dense::Contraction::land(device, &k.weight.tensor);
     let queries = through(device, live, (q, first), &staged);
     let staged = staged.share();
-    let third = dense::Contraction::land(device, &v.affine.weight);
+    let third = dense::Contraction::land(device, &v.weight.tensor);
     let keys = through(device, live, (k, second), &staged);
     let staged = staged.share();
     let values = through(device, live, (v, third), &staged);
@@ -295,10 +296,10 @@ fn full_layer(
         v_proj: ByKey(_),
     } = &layer.layer.self_attn.qkv.projection;
     let (Together(q), Together(k)) = (&query.heads.projection, &key.heads.projection);
-    let first = dense::Contraction::land(device, &q.affine.weight);
+    let first = dense::Contraction::land(device, &q.weight.tensor);
     let rows = normed(device, live, &layer.layer.input_layernorm, &hidden);
     let staged = stage(device, live, &rows);
-    let second = dense::Contraction::land(device, &k.affine.weight);
+    let second = dense::Contraction::land(device, &k.weight.tensor);
     let queries = through(device, live, (q, first), &staged);
     let staged = staged.share();
     let keys = through(device, live, (k, second), &staged);
@@ -358,7 +359,7 @@ where
         assert!(Queries::SIZE * Head::SIZE == Width::SIZE)
     };
     let Together(output) = &layer.self_attn.o_proj;
-    let landed = dense::Contraction::land(device, &output.affine.weight);
+    let landed = dense::Contraction::land(device, &output.weight.tensor);
     write(device, live, cache, context.slots, (&keys, &values));
     let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> = queries.relabel();
     let attended = scaled_dot_product_attention(
@@ -369,7 +370,7 @@ where
     let staged = stage(device, live, &attended);
     let branch = linear(
         device,
-        (live.with(&staged), (&output.affine.weight, landed), &()),
+        (live.with(&staged), (&output.weight.tensor, landed), &()),
     );
     let branch = unstage::<Width, Hidden>(device, live, &branch);
     let rows = spread(device, live, &branch);
@@ -459,12 +460,12 @@ fn stage<I: AxisName, O: AxisName>(
 fn through<I: AxisName, O: AxisName>(
     device: &mut Device,
     live: Live<(), Batch>,
-    (projection, landed): (&Linear<I, O>, dense::Landed<I, O>),
+    (projection, landed): (&Linear<Weight<I, O>>, dense::Landed<I, O>),
     staged: &Staged<I, O, Batch>,
 ) -> Rows<O> {
     let projected = linear(
         &mut *device,
-        (live.with(staged), (&projection.affine.weight, landed), &()),
+        (live.with(staged), (&projection.weight.tensor, landed), &()),
     );
     unstage::<I, O>(device, live, &projected)
 }
@@ -569,7 +570,7 @@ fn normalize<Count: AxisName, Head: AxisName>(
     type Gain<Count, Head> = DmTensor<bf16, Chip, HeadCluster, HeadSlices<Count>, m![Head]>;
     let gain = &norm.weight.tensor;
     let gain = contramap::<Gain<Count, Head>, { Transport::Tdma }, (), _>(device, gain);
-    RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (heads, &gain))
+    RmsNorm::<Head, F32<EPSILON>, Chip, ()>::new(()).forward(device, (heads, &gain))
 }
 
 /// The heads normed without a gain.

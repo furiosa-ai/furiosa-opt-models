@@ -273,7 +273,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Weights<C
         tile: usize,
     ) -> (GateWeight<C, Self>, GateWeight<C, Self>) {
         let mut term = |term: usize| -> GateWeight<C, Self> {
-            let rows = self.mlp.fc1.affine.weight.view();
+            let rows = self.mlp.fc1.weight.tensor.view();
             let rows = rows.relabel::<Chip, GateUpSource<C, m![{ Symbol<Hidden<C>> }]>>();
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
@@ -285,7 +285,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H>, const EPSILON: usize> Weights<C
 
     #[inline]
     fn down(&self, device: &mut Device, tile: usize) -> DownWeight<C, Self> {
-        let rows = self.mlp.fc2.affine.weight.view();
+        let rows = self.mlp.fc2.weight.tensor.view();
         contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
             device,
             rows.tile::<DownTiles<C>, 1, DownRowsTile<C, m![{ Symbol<Intermediate<C>> }]>>(tile),
@@ -386,7 +386,7 @@ impl<const C: Config> Weights<C> for ChannelScaled<C> {
         tile: usize,
     ) -> (GateWeight<C, Self>, GateWeight<C, Self>) {
         let mut term = |term: usize| -> GateWeight<C, Self> {
-            let weight = &self.mlp.fc1.affine.weight;
+            let weight = &self.mlp.fc1.weight.tensor;
             let (codes, scales) = (
                 weight
                     .codes
@@ -408,7 +408,7 @@ impl<const C: Config> Weights<C> for ChannelScaled<C> {
 
     #[inline]
     fn down(&self, device: &mut Device, tile: usize) -> DownWeight<C, Self> {
-        let weight = &self.mlp.fc2.affine.weight;
+        let weight = &self.mlp.fc2.weight.tensor;
         let tiles = (
             weight
                 .codes

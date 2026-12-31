@@ -1,95 +1,73 @@
-//! A projection by the contiguous weight its checkpoint holds, without a bias.
+//! A weight with its optional bias, which every form of weight projects by.
 
-use super::Affine;
 use crate::Module;
-use crate::functional::linear::linear;
-use crate::functional::linear::{Matrix, Projected};
-use crate::tensor::Parameter;
-use crate::tensor::live::Live;
+use crate::functional::linear::affine::{Inputs, Outputs};
+use crate::functional::linear::{self, linear};
 use crate::tensor::memory::Transfer;
-use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-/// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
-/// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.
-#[derive(DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct Linear<
-    In: AxisName,
-    Out: AxisName,
-    Chips: M = m![1],
-    T = HbmTensor<bf16, Chips, m![Out, In]>,
-> {
-    pub affine: Affine<T, ()>,
-    pub shape: PhantomData<fn() -> (In, Out, Chips)>,
+/// Projection coefficients in the device form a projection computes with.
+#[derive(Clone, DeviceSend, Transfer)]
+pub struct Linear<W, B = ()> {
+    /// Projection weights in [output, input] order, or a quantized form of them.
+    pub weight: W,
+    /// Per-output offsets, `()` for none.
+    pub bias: B,
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
-    /// Retain the BF16 [Out, In] coefficients in their storage form without copying them.
-    pub fn new(weight: Parameter<m![Out, In], Chips, T>) -> Self {
-        Self {
-            affine: Affine::new(weight.tensor, ()),
-            shape: PhantomData,
-        }
+impl<W, B> Linear<W, B> {
+    /// Retain the weight and bias representations for the selected projection form.
+    pub const fn new(weight: W, bias: B) -> Self {
+        Self { weight, bias }
     }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T>
+impl<X, Y, W, B> Module<X> for Linear<W, B>
 where
-    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
-{
-    /// Borrow the contiguous [Out, In] weight matrix on each chip, owned or borrowed by the tree.
-    pub fn tensor(&self) -> &HbmTensor<bf16, Chips, m![Out, In]> {
-        self.affine.weight.borrow()
-    }
-}
-
-/// Rows on chip, all of them live.
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Module<&'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
-where
-    T: Matrix<In = In, Out = Out>,
-{
-    type Output = Projected<In, Out, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-    ) -> Projected<In, Out, Rows> {
-        self.affine.forward(device, Live::all().with(input))
-    }
-}
-
-/// Rows into the caller's.
-impl<'o, X, Y, In: AxisName, Out: AxisName, Chips: M, T, O> Module<(X, &'o mut O)>
-    for Linear<In, Out, Chips, T>
-where
-    Affine<T, ()>: Module<(X, &'o mut O), Output = Y>,
+    for<'a> (X, &'a W, &'a B): linear::Linear<Output = Y>,
 {
     type Output = Y;
 
-    fn forward(&self, device: &mut Device, args: (X, &'o mut O)) -> Y {
-        self.affine.forward(device, args)
+    fn forward(&self, device: &mut Device, input: X) -> Y {
+        linear(device, (input, &self.weight, &self.bias))
     }
 }
 
-/// Rows in HBM project into new rows.
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
-    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Linear<In, Out, Chips, T>
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
+/// Rows by coefficients that no function projects yet, with zero or one bias tensor.
+impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
+    Module<&HbmTensor<D, m![1], m![Rows, In]>>
+    for Linear<HbmTensor<W, m![1], m![Out, In]>, [HbmTensor<W, m![1], m![Out]>; BIAS]>
 {
-    type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
+    type Output = HbmTensor<D, m![1], m![Rows, Out]>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![Rows, In]>,
-    ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
-        let mut output = HbmTensor::new();
-        linear(device, (input, self.tensor(), &(), &mut output));
-        output
+    fn forward(&self, _: &mut Device, _: &HbmTensor<D, m![1], m![Rows, In]>) -> Self::Output {
+        const { assert!(BIAS <= 1) };
+        todo!("NPU affine projection over contiguous rows")
     }
+}
+
+/// The same coefficients where one axis may be both the input's and the output's.
+impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
+    Module<&HbmTensor<D, m![1], m![Rows, In]>>
+    for Linear<
+        HbmTensor<W, m![1], m![{ Symbol<Outputs<Out>> }, { Symbol<Inputs<In>> }]>,
+        [HbmTensor<W, m![1], m![{ Symbol<Outputs<Out>> }]>; BIAS],
+    >
+{
+    type Output = HbmTensor<D, m![1], m![Rows, Out]>;
+
+    fn forward(&self, _: &mut Device, _: &HbmTensor<D, m![1], m![Rows, In]>) -> Self::Output {
+        const { assert!(BIAS <= 1) };
+        todo!("NPU affine projection over contiguous rows")
+    }
+}
+
+/// The output features of `Heads` heads of `Head` features, as the contraction's one output axis.
+#[derive(Clone, Debug)]
+pub struct HeadWidth<Heads, Head>(PhantomData<(Heads, Head)>);
+
+impl<Heads: AxisName, Head: AxisName> AxisName for HeadWidth<Heads, Head> {
+    const NAME: Ident = Ident::new("HeadWidth");
+    const SIZE: usize = Heads::SIZE * Head::SIZE;
 }

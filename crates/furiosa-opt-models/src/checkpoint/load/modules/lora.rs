@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::modules::linear::Affine;
+use furiosa_opt_kernels::modules::linear::Linear;
 use furiosa_opt_kernels::modules::lora::{GateUp, Layer, RANK, Term};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
@@ -100,8 +100,8 @@ impl StoredLora {
             Ok(b)
         });
         Term {
-            lora_a: Affine::new(Source::new([Some(a.bytes())]), ()),
-            lora_b: Affine::new(Source::new([Some(b.bytes())]), ()),
+            lora_a: Linear::new(Source::new([Some(a.bytes())]), ()),
+            lora_b: Linear::new(Source::new([Some(b.bytes())]), ()),
         }
     }
 }

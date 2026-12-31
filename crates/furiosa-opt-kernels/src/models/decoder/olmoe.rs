@@ -14,7 +14,7 @@ use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::{Reduce, TopK};
 use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
@@ -50,9 +50,9 @@ type Qkv = attention::Projection<
 
 /// The norm is over the features of every head together.
 type NormalizedProjection<Width, Count> =
-    ProjectedHeads<HeadNorm<Linear<Hidden, Width>, RmsNorm<Width, EPSILON>>, m![Count, Head]>;
+    ProjectedHeads<HeadNorm<Linear<Hidden, Width>, RmsNorm<Width, F32<EPSILON>>>, m![Count, Head]>;
 
-type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
+type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
 type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, Head]>;
 
@@ -64,7 +64,7 @@ type Attend = DotProduct<
 
 type Router = TopKRouter<Hidden, Gate, TopK<ExpertCount, Selected>>;
 
-type Gate = Affine<
+type Gate = linear::Linear<
     HbmTensor<bf16, m![1], m![ExpertCount, Hidden]>,
     [HbmTensor<bf16, m![1], m![ExpertCount]>; 0],
 >;
@@ -77,11 +77,11 @@ type ExpertMlp = feedforward::ExpertMlp<
     Experts<Intermediate, Hidden, EXPERTS>,
 >;
 
-type Norm = RmsNorm<Hidden, EPSILON>;
+type Norm = RmsNorm<Hidden, F32<EPSILON>>;
 
 type HeadProjection = RowHead<Hidden, Vocabulary, HeadMatrix>;
 
-type HeadMatrix = Affine<
+type HeadMatrix = linear::Linear<
     HbmTensor<bf16, m![1], m![Vocabulary, Hidden]>,
     [HbmTensor<bf16, m![1], m![Vocabulary]>; 0],
 >;

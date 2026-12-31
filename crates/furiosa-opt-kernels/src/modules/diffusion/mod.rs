@@ -2,7 +2,7 @@
 
 pub use block::Adaptive;
 pub use denoiser::{Head, Time, Transformer};
-pub use modulation::{AdaptiveNorm, HeadModulation, Modulations, ShiftScale};
+pub use modulation::AdaptiveNorm;
 pub use pipeline::Pipeline;
 pub use trajectory::{Guider, Sampler, Values};
 

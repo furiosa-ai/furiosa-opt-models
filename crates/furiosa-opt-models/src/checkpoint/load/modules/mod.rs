@@ -10,4 +10,3 @@ mod heads;
 mod linear;
 mod lora;
 mod normalization;
-mod vision;

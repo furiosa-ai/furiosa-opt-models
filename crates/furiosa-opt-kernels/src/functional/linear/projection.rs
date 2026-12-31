@@ -66,7 +66,7 @@ where
     Heads: AxisName,
     Head: AxisName,
     Chip: M,
-    W: Matrix<Chip, In = I, Out = O>,
+    W: Matrix<Chips = Chip, In = I, Out = O>,
 {
     type Output = Vector<O, Chip>;
 
@@ -80,7 +80,7 @@ where
 }
 
 /// Project one contiguous BF16 input row; both widths must be positive multiples of 256.
-impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>> Linear
+impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chips = Chip, In = I, Out = O>> Linear
     for (HbmTensorView<'_, bf16, Chip, m![I]>, &W, &())
 {
     type Output = Vector<O, Chip>;

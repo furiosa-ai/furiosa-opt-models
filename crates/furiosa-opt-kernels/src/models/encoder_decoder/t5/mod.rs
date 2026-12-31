@@ -13,8 +13,8 @@ use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::Store;
-use crate::modules::linear::Affine;
-use crate::modules::normalization::Rms;
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
@@ -141,13 +141,13 @@ type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
 >;
 
 /// Bias-free F32 feature projection.
-pub type Linear<In, Out> = Affine<
+pub type Linear<In, Out> = linear::Linear<
     HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }, { Symbol<Inputs<In>> }]>,
     [HbmTensor<f32, m![1], m![{ Symbol<Outputs<Out>> }]>; 0],
 >;
 
 /// Per-row RMS normalization with a placed epsilon.
-pub type Norm<Width> = Rms<HbmTensor<f32, m![1], m![Width]>, Scalar<f32>>;
+pub type Norm<Width> = RmsNorm<Width, Scalar<f32>, m![1], HbmTensor<f32, m![1], m![Width]>>;
 
 /// Two-projection feed-forward residual branch.
 pub type Dense<Width, Inner, A> = feedforward::Mlp<Linear<Width, Inner>, A, Linear<Inner, Width>>;

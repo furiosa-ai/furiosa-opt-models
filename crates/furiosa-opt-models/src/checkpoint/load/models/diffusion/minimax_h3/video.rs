@@ -23,13 +23,15 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
 use furiosa_opt_kernels::modules::activation::SwiGlu;
 use furiosa_opt_kernels::modules::attention;
 use furiosa_opt_kernels::modules::feedforward::Mlp;
-use furiosa_opt_kernels::modules::linear::{Affine, PerHead};
+use furiosa_opt_kernels::modules::linear::Linear;
 use furiosa_opt_kernels::modules::normalization::LayerNorm;
 use furiosa_opt_kernels::modules::rotary::Rotary;
 use furiosa_opt_kernels::tensor::memory::{Build, Memory};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 use std::marker::PhantomData;
+
+mod registers;
 
 impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
     for VideoDecoder<Embedding, Layers, Norm, Head>
@@ -315,10 +317,11 @@ where
             let ((qw, kw, vw), (qb, kb, vb)) = children.node(weights.zip(biases))?;
             Ok(Self {
                 projection: attention::Projection {
-                    q_proj: PerHead(Affine::new(qw, qb), PhantomData),
-                    k_proj: PerHead(Affine::new(kw, kb), PhantomData),
-                    v_proj: PerHead(Affine::new(vw, vb), PhantomData),
+                    q_proj: Linear::new(qw, qb),
+                    k_proj: Linear::new(kw, kb),
+                    v_proj: Linear::new(vw, vb),
                 },
+                shape: PhantomData,
             })
         })
     }

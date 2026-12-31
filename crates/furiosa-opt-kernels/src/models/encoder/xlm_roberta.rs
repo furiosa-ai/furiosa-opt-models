@@ -4,7 +4,7 @@ use crate::Module;
 use crate::modules::elementwise::Convert as Cast;
 use crate::modules::indexing::Gather;
 use crate::modules::language;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::Normalize;
 use crate::tensor::layout::Single;
 use crate::tensor::memory::Transfer;
@@ -77,7 +77,8 @@ where
     }
 }
 
-pub type Linear<W, O> = Affine<HbmTensor<f32, m![1], m![O, W]>, [HbmTensor<f32, m![1], m![O]>; 1]>;
+pub type Linear<W, O> =
+    linear::Linear<HbmTensor<f32, m![1], m![O, W]>, [HbmTensor<f32, m![1], m![O]>; 1]>;
 
 /// Dense, token and sparse retrieval heads over the same hidden rows.
 pub type Head<W, V> = RetrievalHead<Dense, Tokens<W>, Sparse<W, V>>;

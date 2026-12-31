@@ -7,6 +7,7 @@
 
 use crate::Module;
 use crate::functional::attention::{Strategy, geometry};
+use crate::functional::normalization::EPSILON;
 use crate::functional::rotary::Rotation;
 use crate::models::decoder;
 use crate::models::decoder::rows::{Capacity, Each, Every, Together};
@@ -20,7 +21,7 @@ use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::Scatter;
 use crate::modules::language::{self, Embedding, Greedy};
 use crate::modules::linear::Linear;
-use crate::modules::normalization::{RmsNorm, UnitRmsNorm};
+use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::SandwichNorm;
 use crate::primitives::{Transport, contramap};
@@ -32,6 +33,7 @@ use crate::tensor::quantization::{
 };
 use crate::tensor::scalar::F32;
 use crate::tensor::{Chip, quantization};
+use crate::tensor::{Ones, Parameter, Weight};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -59,7 +61,7 @@ pub type SlidingLayer = Layer<
         sliding::KvWidth,
         sliding::Head,
         RmsNorm<sliding::Head>,
-        Heads<sliding::Heads, sliding::KvWidth, sliding::Head, UnitRmsNorm<sliding::Head>>,
+        Heads<sliding::Heads, sliding::KvWidth, sliding::Head, UnitNorm<sliding::Head>>,
     >,
     Each<Rotary<sliding::Head, sliding::Head>>,
     Attend<sliding::Heads, sliding::Groups, sliding::Head>,
@@ -74,7 +76,7 @@ pub type FullLayer = Layer<
         full::KvWidth,
         full::Head,
         RmsNorm<full::Head>,
-        ByKey<Heads<full::Heads, full::KvWidth, full::Head, UnitRmsNorm<full::Head>>>,
+        ByKey<Heads<full::Heads, full::KvWidth, full::Head, UnitNorm<full::Head>>>,
     >,
     Each<Rotary<full::Head, full::Rotated>>,
     Attend<full::Heads, full::Groups, full::Head>,
@@ -282,7 +284,10 @@ where
 
 type Scale = elementwise::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 
-type Project<I, O> = Together<Linear<I, O>>;
+/// The unit-gain norm of the values.
+type UnitNorm<W> = RmsNorm<W, F32<EPSILON>, Chip, Ones<Parameter<m![W]>>>;
+
+type Project<I, O> = Together<Linear<Weight<I, O>>>;
 type Quantized<I, O> = Together<
     quantization::Scaled<
         HbmTensor<f4e2m1, Chip, CodePanels<I, O>>,

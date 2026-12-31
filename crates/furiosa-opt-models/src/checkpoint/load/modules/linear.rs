@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 
 use furiosa_opt_kernels::modules::linear::grouped::{self, Chunk, Grouped};
-use furiosa_opt_kernels::modules::linear::{Affine, Linear, Sharded};
+use furiosa_opt_kernels::modules::linear::{Linear, Sharded};
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
@@ -41,18 +41,13 @@ impl<S: M, Chips: M, E: M + 'static, T: Target<Reader<HostTensor<bf16, E>>>>
     }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M, V, T: Target<V>> Target<V>
-    for Linear<In, Out, Chips, T>
-{
+impl<V, W: Target<V>> Target<V> for Linear<W> {
     fn depth() -> Option<usize> {
-        T::depth()
+        W::depth()
     }
 
     fn fill(layers: Layers<V>) -> Self {
-        Self {
-            affine: Affine::new(T::fill(layers), ()),
-            shape: PhantomData,
-        }
+        Self::new(W::fill(layers), ())
     }
 }
 

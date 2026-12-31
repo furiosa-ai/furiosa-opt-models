@@ -25,6 +25,7 @@ use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, contramap, map};
+use crate::tensor::Parameter;
 use crate::tensor::layout;
 use crate::tensor::view;
 pub(crate) use live::Projection;
@@ -463,20 +464,24 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, D: CommitScalar<Lane = f32
 }
 
 /// Rows in HBM into head-major rows, block by block.
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName, W, B> Linear
     for (
         &HbmTensor<bf16, Chips, m![R, I]>,
-        &HbmTensor<bf16, Chips, m![O, I]>,
-        &HbmTensor<f32, Chips, m![O]>,
+        &W,
+        &B,
         &mut HbmTensor<bf16, Chips, m![O / ({ Symbol<H> }), R, O % ({ Symbol<H> })]>,
     )
+where
+    W: Borrow<HbmTensor<bf16, Chips, m![O, I]>>,
+    B: Borrow<HbmTensor<f32, Chips, m![O]>>,
 {
     type Output = ();
 
     #[inline(always)]
     fn execute(self, device: &mut Device) {
         let (input, weight, bias, output) = self;
-        Projection::<I, O, R, Chips, _, bf16>::new(weight, bias).whole(device, input, output)
+        Projection::<I, O, R, Chips, _, bf16>::new(weight.borrow(), bias.borrow())
+            .whole(device, input, output)
     }
 }
 
@@ -532,6 +537,27 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Linear
         let (input, weight, bias) = self;
         let mut output: Self::Output = HbmTensor::new();
         linear(device, (input, weight, bias, &mut output));
+        output
+    }
+}
+
+/// Rows in HBM into new rows by a matrix that names its axes, without a bias.
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, T> Linear
+    for (
+        &HbmTensor<bf16, Chips, m![R, I]>,
+        &Parameter<m![O, I], Chips, T>,
+        &(),
+    )
+where
+    T: Borrow<HbmTensor<bf16, Chips, m![O, I]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, O]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias) = self;
+        let mut output: Self::Output = HbmTensor::new();
+        linear(device, (input, weight.tensor(), bias, &mut output));
         output
     }
 }

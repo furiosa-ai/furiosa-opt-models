@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::{Broadcast, m};
 
 pub use buffer::{alloc, dm, hbm};
 pub use furiosa_opt_std::runtime::HbmBuffer as Buffer;
-pub use parameter::Parameter;
+pub use parameter::{Ones, Parameter, Weight};
 
 mod buffer;
 pub mod cache;

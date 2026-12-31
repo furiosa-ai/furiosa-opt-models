@@ -16,10 +16,11 @@ use furiosa_opt_kernels::models::decoder::mistral::{
     Head, Hidden, Intermediate, KvWidth, QueryWidth, Vocabulary,
 };
 use furiosa_opt_kernels::modules::language::{Argmax, Greedy};
-use furiosa_opt_kernels::modules::linear::Affine;
+use furiosa_opt_kernels::modules::linear::Linear;
 use furiosa_opt_kernels::modules::normalization::RmsNorm;
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
+use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
 const HIDDEN: usize = Hidden::SIZE;
@@ -283,14 +284,14 @@ where
         Target<Reader<Vec<bf16>>>,
     RmsNorm<
         Hidden,
-        EPSILON,
+        F32<EPSILON>,
         Chips,
         Parameter<m![Hidden], Chips, X::Tensor<bf16, Chips, m![Hidden]>>,
     >: Load,
     Greedy<
         Hidden,
         Vocabulary,
-        Affine<
+        Linear<
             X::Tensor<bf16, Chips, m![Vocabulary, Hidden]>,
             X::Tensor<f32, Chips, m![Vocabulary]>,
         >,

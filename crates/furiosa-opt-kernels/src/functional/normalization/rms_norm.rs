@@ -27,6 +27,7 @@ mod tests {
     use crate::primitives::{Transport, contramap};
     use crate::tensor::Parameter;
     use crate::tensor::layout::{Eight, Single, Sixteen};
+    use crate::tensor::scalar::F32;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -170,7 +171,7 @@ mod tests {
             device,
             &norm.weight.tensor,
         );
-        let rows = RmsNorm::<H, { super::EPSILON }, Chip, ()>::new(())
+        let rows = RmsNorm::<H, F32<{ super::EPSILON }>, Chip, ()>::new(())
             .forward(&mut *device, (&input, &gain));
         contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &rows)
     }
@@ -234,7 +235,7 @@ mod tests {
     #[device(chip = 1)]
     fn normalized_rows<D: MaterializableScalar + FetchCast<f32>, R: AxisName, W: AxisName>(
         device: &mut Device,
-        norm: &RmsNorm<W, RESIDUAL_EPSILON>,
+        norm: &RmsNorm<W, F32<RESIDUAL_EPSILON>>,
         input: &HbmTensor<D, Chip, m![R, W]>,
     ) -> HbmTensor<bf16, Chip, m![R, W]> {
         norm.forward(device, input)
@@ -253,7 +254,7 @@ mod tests {
             .iter()
             .map(|v| bf16::from_f32(1.0 + v.to_f32() / 2.0))
             .collect();
-        let norm = RmsNorm::<W, RESIDUAL_EPSILON>::new(Parameter::new(
+        let norm = RmsNorm::<W, F32<RESIDUAL_EPSILON>>::new(Parameter::new(
             HostTensor::<bf16, m![W]>::from_vec(weight.clone())
                 .to_hbm(&mut device.pdma)
                 .await

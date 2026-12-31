@@ -9,12 +9,13 @@ use crate::modules::activation::Silu;
 use crate::modules::elementwise::Add;
 use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
 use crate::tensor::layout::Single;
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
 /// Token lookup, causal decoder stack, final normalization, and vocabulary head.
@@ -43,19 +44,19 @@ pub(super) type Layer = PreNorm<
 
 type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, Head]>;
 
-type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
+type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
 // The kernel shares sixteen lanes among key/value heads and refuses this decoder's thirty-two.
 type Attend = decoder::Attend<Heads, Single, Head, { geometry::scale(Head::SIZE) }>;
 
 /// RMS normalization with the compiled checkpoint epsilon.
-pub(super) type Norm = RmsNorm<Hidden, { EPSILON.to_bits() as usize }>;
+pub(super) type Norm = RmsNorm<Hidden, F32<{ EPSILON.to_bits() as usize }>>;
 
 /// Bias-free vocabulary projection with singleton row axes removed.
 pub type HeadProjection = RowHead<
     Hidden,
     Vocabulary,
-    Affine<
+    linear::Linear<
         HbmTensor<bf16, m![1], m![Vocabulary, Hidden]>,
         [HbmTensor<bf16, m![1], m![Vocabulary]>; 0],
     >,

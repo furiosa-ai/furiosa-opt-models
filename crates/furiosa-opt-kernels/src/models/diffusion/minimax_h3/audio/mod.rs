@@ -16,11 +16,11 @@ use crate::functional::convolution;
 use crate::functional::convolution::frames::{Doubled, Factor, Phase, Scaled, Zero};
 pub use crate::functional::convolution::frames::{Edge, FrameRows, Frames, LEAD, Span, Stereo};
 use crate::functional::convolution::transpose::{Half, Phased, Quad, Three};
-use crate::functional::convolution::{Produced, Reach, Split, transpose};
+use crate::functional::convolution::{Produced, Reach, Split};
 use crate::models::diffusion::minimax_h3::audio::latent::Lift;
 use crate::models::diffusion::minimax_h3::audio::snake::AntiAliased;
 use crate::models::diffusion::minimax_h3::audio::waveform::{Lag, Lane, Term, Waveform};
-use crate::modules::convolution::{Convolution, ConvolutionTranspose};
+use crate::modules::convolution::Convolution;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 pub use bigvgan::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use furiosa_opt_std::prelude::*;
@@ -32,6 +32,7 @@ mod bigvgan;
 pub mod latent;
 mod residual;
 pub mod snake;
+pub mod transpose;
 pub mod waveform;
 
 /// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/vae.py>
@@ -94,18 +95,19 @@ pub type Stage<In, Out, const STRIDE: usize, C = Chips, X = Dram, P = Zero> = Bi
 
 /// Normalized transposed coefficients split into three-tap phases, with a bias per phase.
 /// Input padding is zero; the upsampled frame repeats edge samples for the first activation.
-pub type Upsample<In, Out, const STRIDE: usize, C = Chips, X = Dram> = ConvolutionTranspose<
-    transpose::Coefficients<
-        In,
-        Out,
+pub type Upsample<In, Out, const STRIDE: usize, C = Chips, X = Dram> =
+    transpose::ConvolutionTranspose<
+        transpose::Coefficients<
+            In,
+            Out,
+            STRIDE,
+            C,
+            <X as Memory>::Tensor<bf16, C, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>,
+        >,
+        <X as Memory>::Tensor<f32, C, m![{ Symbol<Phased<Out, STRIDE>> }]>,
         STRIDE,
-        C,
-        <X as Memory>::Tensor<bf16, C, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>,
-    >,
-    <X as Memory>::Tensor<f32, C, m![{ Symbol<Phased<Out, STRIDE>> }]>,
-    STRIDE,
-    Edge,
->;
+        Edge,
+    >;
 
 /// Three residual units of one kernel width, at dilations 1, 3 and 5.
 pub type Block<Channels, Tap, C = Chips, X = Dram> = AmpBlock<

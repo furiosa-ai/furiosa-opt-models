@@ -2,10 +2,13 @@
 
 use super::super::{Lines, Operand, Tile, TilePart, TileParts, TileRows};
 use crate::functional::normalization::RmsNorm;
+use crate::functional::normalization::rms_norm;
 use crate::primitives::order::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
+use crate::tensor::Parameter;
 use crate::tensor::scalar::F32;
+use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 /// The FP32 vectors of the features the scaling pass keeps in its registers: the weight.
@@ -137,5 +140,25 @@ where
             store(&mut *device, &kept, tiles - 1);
         }
         output
+    }
+}
+
+/// The same by a gain held in any form of its tensor.
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T> RmsNorm
+    for (
+        &HbmTensor<D, Chips, m![R, Width]>,
+        &Parameter<m![Width], Chips, T>,
+        F32<EPSILON>,
+    )
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, gain, epsilon) = self;
+        rms_norm(device, (input, gain.tensor(), epsilon))
     }
 }

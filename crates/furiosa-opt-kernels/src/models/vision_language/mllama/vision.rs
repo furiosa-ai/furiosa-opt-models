@@ -7,7 +7,7 @@ use crate::functional::shape::Sum;
 use crate::modules::activation::{Gelu, Tanh};
 use crate::modules::elementwise::Add;
 use crate::modules::identity::{First, Identity};
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, transformer};
@@ -94,7 +94,7 @@ type Attention = attention::Attention<
 >;
 
 type Linear<I, O, const B: usize = 1> =
-    Affine<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; B]>;
+    linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; B]>;
 
 type Mlp = feedforward::Mlp<
     Linear<VisionWidth, VisionIntermediate>,

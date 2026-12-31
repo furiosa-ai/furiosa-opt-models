@@ -14,7 +14,7 @@ use crate::modules::convolution::Convolution;
 use crate::modules::elementwise::{Add, Scale};
 use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::{Gather, Scatter};
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::tensor::scalar::Scalar;
@@ -113,7 +113,7 @@ where
 
 /// F32 feature projection with zero or one bias vector.
 pub type Linear<In, Out, const BIAS: usize = 1> =
-    Affine<HbmTensor<f32, m![1], m![Out, In]>, [HbmTensor<f32, m![1], m![Out]>; BIAS]>;
+    linear::Linear<HbmTensor<f32, m![1], m![Out, In]>, [HbmTensor<f32, m![1], m![Out]>; BIAS]>;
 
 type Attend<Heads> = DotProduct<PhantomData<Heads>, Scalar<f32>>;
 

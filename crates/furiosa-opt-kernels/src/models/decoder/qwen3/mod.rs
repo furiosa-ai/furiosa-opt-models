@@ -29,12 +29,13 @@ use crate::modules::elementwise::Add;
 use crate::modules::feedforward::Mlp;
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::language::{Embedding, Greedy};
-use crate::modules::linear::{Affine, Linear};
+use crate::modules::linear::Linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language, linear};
 use crate::primitives::{Transport, contramap};
+use crate::tensor::Weight;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram, Transfer};
 use crate::tensor::scalar::F32;
@@ -63,7 +64,7 @@ pub type CatalogBody<const C: Config, L, const N: usize, const E: usize> = langu
         Embedding<Vocabulary<C>, Hidden<C>, Chip>,
         <L as Transfer>::In<(Depth<N>, Dram)>,
     >,
-    RmsNorm<Hidden<C>, E, Chip>,
+    RmsNorm<Hidden<C>, F32<E>, Chip>,
 >;
 
 /// One layer of the binding, `model.layers.N`, a subtree that loads alone: its query, key, value,
@@ -81,7 +82,7 @@ pub type Layer<const C: Config, Query, Key, Value, Output, GateUp, Down, H, cons
             Output,
         >,
         Mlp<GateUp, SwiGlu, Down>,
-        RmsNorm<Hidden<C>, E, Chip>,
+        RmsNorm<Hidden<C>, F32<E>, Chip>,
         Add,
     >;
 
@@ -91,9 +92,9 @@ pub type Dense<const C: Config, H = HeadNorm, const E: usize = EPSILON> = Layer<
     DenseHeads<Hidden<C>, QueryHeads<C>>,
     DenseHeads<Hidden<C>, KvHeads>,
     DenseHeads<Hidden<C>, KvHeads>,
-    Affine<HbmTensor<bf16, Chip, m![{ Symbol<Hidden<C>> }, { Symbol<QueryWidth<C>> }]>, ()>,
-    Linear<Hidden<C>, GateUp<Intermediate<C>>, Chip>,
-    Linear<Intermediate<C>, Hidden<C>, Chip>,
+    Linear<HbmTensor<bf16, Chip, m![{ Symbol<Hidden<C>> }, { Symbol<QueryWidth<C>> }]>, ()>,
+    Linear<Weight<Hidden<C>, GateUp<Intermediate<C>>, Chip>>,
+    Linear<Weight<Intermediate<C>, Hidden<C>, Chip>>,
     H,
     E,
 >;
@@ -110,12 +111,16 @@ pub type ChannelScaled<const C: Config> = Layer<
         fp8::ChannelScaled<QueryWidth<C>, Hidden<C>>,
     >,
     Linear<
-        Hidden<C>,
-        GateUp<Intermediate<C>>,
-        Chip,
-        fp8::ChannelScaled<Hidden<C>, GateUp<Intermediate<C>>>,
+        Weight<
+            Hidden<C>,
+            GateUp<Intermediate<C>>,
+            Chip,
+            fp8::ChannelScaled<Hidden<C>, GateUp<Intermediate<C>>>,
+        >,
     >,
-    Linear<Intermediate<C>, Hidden<C>, Chip, fp8::ChannelScaled<Intermediate<C>, Hidden<C>>>,
+    Linear<
+        Weight<Intermediate<C>, Hidden<C>, Chip, fp8::ChannelScaled<Intermediate<C>, Hidden<C>>>,
+    >,
     HeadNorm,
     EPSILON,
 >;
@@ -169,7 +174,7 @@ pub const QWEN3_8B: Config = Config {
 /// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
-type DenseHeads<In, Count> = Affine<HbmTensor<bf16, Chip, m![Count, Head, In]>, ()>;
+type DenseHeads<In, Count> = Linear<HbmTensor<bf16, Chip, m![Count, Head, In]>, ()>;
 
 /// The score multiplier of Qwen3's 128-feature heads.
 const SCALE: usize = scale(Head::SIZE);
@@ -220,7 +225,7 @@ impl<'x, In: AxisName, Count: AxisName>
         // SAFETY: the heads' features follow each other in head order; the alias ends with the call.
         let weight: HbmTensor<bf16, Chip, m![{ Symbol<HeadWidth<Count>> }, In]> =
             unsafe { self.weight.view().alias() };
-        Affine::new(&weight, ()).forward(device, (rows, heads));
+        Linear::new(&weight, ()).forward(device, (rows, heads));
     }
 }
 
@@ -228,12 +233,12 @@ impl<'x, In: AxisName, Count: AxisName>
 impl<'x, Shape: M, R: AxisName, W, S, O> Module<(Live<&'x S, R>, &'x mut O)>
     for Parameter<Shape, Chip, W>
 where
-    for<'w> Affine<&'w W, ()>: Module<(Live<&'x S, R>, &'x mut O), Output = ()>,
+    for<'w> Linear<&'w W, ()>: Module<(Live<&'x S, R>, &'x mut O), Output = ()>,
 {
     type Output = ();
 
     fn forward(&self, device: &mut Device, args: (Live<&'x S, R>, &'x mut O)) {
-        Affine::new(&self.tensor, ()).forward(device, args);
+        Linear::new(&self.tensor, ()).forward(device, args);
     }
 }
 
@@ -249,7 +254,7 @@ impl<S: M, E: M> Module<DmTensor<bf16, Chip, m![KvHeads / 4], S, E>> for () {
 /// Heads normed by the gain that every slice holds.
 impl<S: M> Module<DmTensor<bf16, Chip, m![KvHeads / 4], S, m![RowTile % 8, Head]>> for HeadNorm
 where
-    RmsNorm<Head, EPSILON, Chip, ()>: for<'a> Module<
+    RmsNorm<Head, F32<EPSILON>, Chip, ()>: for<'a> Module<
             (
                 &'a DmTensor<bf16, Chip, m![KvHeads / 4], S, m![RowTile % 8, Head]>,
                 &'a DmTensor<bf16, Chip, m![KvHeads / 4], S, m![Head]>,
@@ -264,7 +269,7 @@ where
         let gain = contramap::<Scale<Head>, { Transport::Tdma }, (), _>(device, gain);
         // SAFETY: every slice holds the same gain, whatever its coordinates are called.
         let gain: DmTensor<bf16, Chip, m![KvHeads / 4], S, m![Head]> = unsafe { gain.reshape() };
-        RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&heads, &gain))
+        RmsNorm::<Head, F32<EPSILON>, Chip, ()>::new(()).forward(device, (&heads, &gain))
     }
 }
 
@@ -297,8 +302,8 @@ impl<
         K,
         V,
         O,
-        Linear<Hidden<C>, GateUp<Intermediate<C>>, Chip, GateMatrix>,
-        Linear<Intermediate<C>, Hidden<C>, Chip, DownMatrix>,
+        Linear<Weight<Hidden<C>, GateUp<Intermediate<C>>, Chip, GateMatrix>>,
+        Linear<Weight<Intermediate<C>, Hidden<C>, Chip, DownMatrix>>,
         H,
         E,
     >
@@ -334,14 +339,14 @@ where
             ),
             Output = (),
         >,
-    for<'w, 'x> Affine<&'w GateMatrix, ()>: Module<
+    for<'w, 'x> Linear<&'w GateMatrix, ()>: Module<
             (
                 Live<&'x Rows<Hidden<C>>, Capacity>,
                 &'x mut Lines<GateUp<Intermediate<C>>>,
             ),
             Output = (),
         >,
-    for<'w, 'x> Affine<&'w DownMatrix, ()>: Module<
+    for<'w, 'x> Linear<&'w DownMatrix, ()>: Module<
             (
                 Live<&'x Lines<Intermediate<C>>, RowTile>,
                 &'x mut Lines<Hidden<C>>,
@@ -486,14 +491,14 @@ where
             );
 
             let mut projected = HbmTensor::new();
-            Affine::new(&gate_up.affine.weight, ())
+            Linear::new(&gate_up.weight.tensor, ())
                 .forward(&mut *device, (tile.with(&normalized), &mut projected));
             let projected =
                 (adapters.gate_up).add(device, tile, &normalized, tile.start(), projected);
             let mut product = HbmTensor::new();
             SwiGlu.forward(&mut *device, (&projected, &mut product, tile));
             let mut fed = HbmTensor::new();
-            Affine::new(&down.affine.weight, ())
+            Linear::new(&down.weight.tensor, ())
                 .forward(&mut *device, (own.with(&product), &mut fed));
             let fed = adapters
                 .down_proj

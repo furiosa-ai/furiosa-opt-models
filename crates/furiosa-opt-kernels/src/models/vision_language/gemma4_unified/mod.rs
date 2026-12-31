@@ -14,11 +14,14 @@
 
 use crate::Module;
 use crate::modules::elementwise::Add;
-use crate::modules::linear::{Affine, Linear};
+use crate::modules::linear::Linear;
 use crate::modules::multimodal::{self, Coordinate};
-use crate::modules::normalization::{LayerNorm, UnitRmsNorm};
+use crate::modules::normalization::{LayerNorm, RmsNorm};
 use crate::tensor::Chip;
+use crate::tensor::Weight;
 use crate::tensor::memory::{Dram, Memory, Rows, Transfer};
+use crate::tensor::scalar::F32;
+use crate::tensor::{Ones, Parameter};
 use furiosa_opt_std::prelude::*;
 pub use position::Factorized;
 
@@ -55,7 +58,7 @@ pub type Encoder<X> = Embedders<
     VisionEmbedder<
         Norm<Patch, X>,
         Norm<Embed, X>,
-        Affine<
+        Linear<
             <X as Memory>::Tensor<bf16, Chip, m![Embed, Patch]>,
             <X as Memory>::Tensor<f32, Chip, m![Embed]>,
         >,
@@ -70,11 +73,16 @@ type Norm<W, X> =
     LayerNorm<<X as Memory>::Tensor<bf16, Chip, m![W]>, <X as Memory>::Tensor<f32, Chip, m![1]>>;
 
 /// The embedders' unit-gain RMS norm, of epsilon `rms_norm_eps`.
-type Unit<W, X> = UnitRmsNorm<W, EPSILON, Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>;
+type Unit<W, X> = RmsNorm<
+    W,
+    F32<EPSILON>,
+    Chip,
+    Ones<Parameter<m![W], Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>>,
+>;
 
 /// The bias-free projection of `In` rows into the text width.
 type TextProjection<In, X> =
-    Linear<In, Text, Chip, <X as Memory>::Tensor<bf16, Chip, m![Text, In]>>;
+    Linear<Weight<In, Text, Chip, <X as Memory>::Tensor<bf16, Chip, m![Text, In]>>>;
 
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 

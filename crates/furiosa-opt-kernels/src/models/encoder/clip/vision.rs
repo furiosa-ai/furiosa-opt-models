@@ -9,7 +9,7 @@ use crate::modules::attention::dot_product;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
 use crate::modules::indexing::Gather;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::sequence::Concat;
 use crate::modules::vision::{self, Patch};
@@ -88,7 +88,7 @@ type Attention<W, H> = attention::Attention<
     "out_proj",
 >;
 
-pub type Linear<I, O, const B: usize = 1> = Affine<
+pub type Linear<I, O, const B: usize = 1> = linear::Linear<
     HbmTensor<f32, m![1], m![{ Symbol<Outputs<O>> }, { Symbol<Inputs<I>> }]>,
     [HbmTensor<f32, m![1], m![{ Symbol<Outputs<O>> }]>; B],
 >;

@@ -2,11 +2,14 @@
 //! beside the vision tower its checkpoint stores.
 
 use crate::Error;
+use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader};
 use furiosa_opt_kernels::models::decoder::muse_glimmer::{ForCausalLM, ScaledQueryNorm};
 use furiosa_opt_kernels::modules::elementwise::Scale;
 use furiosa_opt_kernels::modules::language::Readout;
-use furiosa_opt_kernels::modules::normalization::Rms;
+use furiosa_opt_kernels::modules::normalization::RmsNorm;
+use furiosa_opt_std::prelude::{AxisName, M};
+use std::marker::PhantomData;
 
 impl<Norm: Load, Factor: Load> Load for ScaledQueryNorm<Norm, Scale<Factor>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -24,7 +27,9 @@ impl<Norm: Load, Factor: Load> Load for ScaledQueryNorm<Norm, Scale<Factor>> {
 }
 
 /// The norms after a branch, named `post_*`, add an epsilon of their own.
-impl<W: Load, Epsilon: Load> Load for Rms<W, Epsilon> {
+impl<Width: AxisName, S: M + 'static, Chips: M + 'static, P: Load> Load
+    for RmsNorm<Width, Source<f32, Chips, S>, Chips, P>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let name = l.name();
@@ -35,11 +40,15 @@ impl<W: Load, Epsilon: Load> Load for Rms<W, Epsilon> {
                 "rms_norm_eps"
             };
             let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "weight", W::load))?;
-            let epsilon = children.ask(l.field("epsilon", "", |l| l.config(key, Epsilon::load)))?;
+            let weight = children.ask(l.field("weight", "weight", P::load))?;
+            let epsilon = children.ask(l.field("epsilon", "", |l| l.config(key, Source::load)))?;
             children
                 .node(weight.zip(epsilon))
-                .map(|(weight, epsilon)| Self { weight, epsilon })
+                .map(|(weight, epsilon)| Self {
+                    weight,
+                    epsilon,
+                    features: PhantomData,
+                })
         })
     }
 }

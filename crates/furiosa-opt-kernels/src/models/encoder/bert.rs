@@ -6,7 +6,7 @@ use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Convert as Cast};
 use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::Gather;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::tensor::memory::Transfer;
@@ -123,7 +123,7 @@ pub type Layer<Width, Intermediate, Heads> = PostNorm<
 >;
 
 pub type Linear<In, Out, D = bf16> =
-    Affine<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; 1]>;
+    linear::Linear<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; 1]>;
 
 /// Caller-selected feature rows passed to a sequence head.
 pub type Selected<Head> = language::Readout<Gather, Head>;

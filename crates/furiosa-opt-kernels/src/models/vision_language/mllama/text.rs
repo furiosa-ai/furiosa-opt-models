@@ -9,8 +9,8 @@ use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Convert, Multiply, RowScale};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::Scatter;
-use crate::modules::linear::Affine;
-use crate::modules::normalization::Rms;
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
 use crate::modules::normalization::head;
 use crate::modules::rotary::SplitHalf;
 use crate::modules::transformer::PreNorm;
@@ -136,7 +136,8 @@ type SelfAttention = attention::Attention<
 type Projection =
     attention::Projection<Linear<Hidden, Hidden>, Linear<Hidden, KvWidth>, Linear<Hidden, KvWidth>>;
 
-type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
+type Linear<I, O> =
+    linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
 
 pub type Attend = DotProduct<PhantomData<Heads>, Scalar<f32>>;
 
@@ -148,7 +149,7 @@ pub type Mlp = Glu<
     Linear<Intermediate, Hidden>,
 >;
 
-pub type Norm = Rms<HbmTensor<bf16, m![1], m![Hidden]>, Scalar<f32>>;
+pub type Norm = RmsNorm<Hidden, Scalar<f32>, m![1], HbmTensor<bf16, m![1], m![Hidden]>>;
 
 pub type CrossLayer = GatedLayer<
     transformer::PreNorm<CrossAttention, Mlp, Norm, Gated<Scalar<f32>, Tanh, RowScale, Add>>,

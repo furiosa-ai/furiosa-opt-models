@@ -1,8 +1,12 @@
 //! Dense attention over caller-supplied visible keys.
 
 use super::flash;
+use crate::functional::linear::{Linear, linear};
 use crate::functional::shape::packed;
 use crate::primitives::{Transport, contramap};
+use crate::tensor::Weight;
+use crate::tensor::memory::Transfer;
+use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -16,6 +20,50 @@ pub struct Joint<W>(PhantomData<W>);
 impl<W: AxisName> AxisName for Joint<W> {
     const NAME: Ident = Ident::new("Joint");
     const SIZE: usize = 3 * W::SIZE;
+}
+
+/// The `weight` of a joint projection, [`Joint`] rows of coefficients held as `P`; a load orders the
+/// head-major rows by part, pairing query and key features by `Rotated`, each chip its heads.
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct JointWeight<P, Head, Rotated = Head> {
+    pub parts: P,
+    order: PhantomData<fn() -> (Head, Rotated)>,
+}
+
+impl<P, Head, Rotated> JointWeight<P, Head, Rotated> {
+    pub const fn new(parts: P) -> Self {
+        Self {
+            parts,
+            order: PhantomData,
+        }
+    }
+}
+
+/// Rows projected once into query, key and value columns, each returned as rows.
+impl<In: AxisName, W: AxisName, R: AxisName, Chips: M, T, Head, Rotated> Linear
+    for (
+        &HbmTensor<bf16, Chips, m![R, In]>,
+        &JointWeight<Weight<In, Joint<W>, Chips, T>, Head, Rotated>,
+        &(),
+    )
+where
+    T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<Joint<W>> }, In]>>,
+{
+    type Output = (
+        HbmTensor<bf16, Chips, m![R, W]>,
+        HbmTensor<bf16, Chips, m![R, W]>,
+        HbmTensor<bf16, Chips, m![R, W]>,
+    );
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias) = self;
+        let mut parts = [HbmTensor::new(), HbmTensor::new(), HbmTensor::new()];
+        linear(device, (input, weight.parts.tensor(), bias, &mut parts));
+        let [query, key, value] = parts;
+        (query, key, value)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -98,7 +146,6 @@ mod tests {
     use crate::functional::normalization::tests::random;
     use crate::modules::attention::dot_product::DotProduct;
     use crate::modules::linear::Linear;
-    use crate::modules::linear::joint::Projection;
     use crate::modules::normalization::head::HeadNorm;
     use crate::tensor::Parameter;
     use crate::tensor::scalar::F32;
@@ -142,7 +189,7 @@ mod tests {
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap();
-            let projection = Projection::new(Linear::new(Parameter::new(weight)));
+            let projection = Linear::new(JointWeight::new(Parameter::new(weight)), ());
             let whole: Vec<bf16> = launch(project_joint, (&mut device, &projection, &rows))
                 .await
                 .unwrap()
@@ -259,16 +306,16 @@ mod tests {
     #[device(chip = 1)]
     fn project_joint<R: AxisName, W: AxisName>(
         device: &mut Device,
-        projection: &Projection<Linear<Input, Joint<W>>, Head>,
+        projection: &Linear<JointWeight<Weight<Input, Joint<W>>, Head>>,
         rows: &Rows<bf16, R, Input>,
     ) -> Rows<bf16, R, Joint<W>> {
-        Module::forward(&projection.0, device, rows)
+        linear(device, (rows, &projection.weight.parts, &()))
     }
 
     #[device(chip = 1)]
     fn project_parts<R: AxisName, W: AxisName>(
         device: &mut Device,
-        projection: &Projection<Linear<Input, Joint<W>>, Head>,
+        projection: &Linear<JointWeight<Weight<Input, Joint<W>>, Head>>,
         rows: &Rows<bf16, R, Input>,
     ) -> (Rows<bf16, R, W>, Rows<bf16, R, W>, Rows<bf16, R, W>) {
         Module::forward(projection, device, rows)

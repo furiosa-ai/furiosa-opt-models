@@ -5,7 +5,7 @@ use crate::functional::linear;
 use crate::functional::linear::stream::{Columns, Pass};
 use crate::functional::normalization::Spread;
 use crate::modules::language::Argmax;
-use crate::modules::linear::Affine;
+use crate::modules::linear::Linear;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -18,7 +18,7 @@ use std::marker::PhantomData;
 pub struct Greedy<
     H: AxisName,
     V: AxisName,
-    Head = Affine<HbmTensor<bf16, m![1], m![V, H]>, HbmTensor<f32, m![1], m![V]>>,
+    Head = Linear<HbmTensor<bf16, m![1], m![V, H]>, HbmTensor<f32, m![1], m![V]>>,
     Select = Argmax<V>,
 > {
     /// The projection onto the padded vocabulary; its bias is zero for the checkpoint's tokens and
@@ -42,7 +42,7 @@ impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
 /// The projection's weight, bias and the argmax's ranks are HBM tensors, or borrows of them in a
 /// borrowed tree.
 impl<H: AxisName, V: AxisName, W, B, I, Chips: M + 'static>
-    Greedy<H, V, Affine<W, B>, Argmax<V, Chips, I>>
+    Greedy<H, V, Linear<W, B>, Argmax<V, Chips, I>>
 where
     W: Borrow<HbmTensor<bf16, Chips, m![V, H]>>,
     B: Borrow<HbmTensor<f32, Chips, m![V]>>,
@@ -56,11 +56,11 @@ where
     ) -> Greedy<
         H,
         V,
-        Affine<&HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
+        Linear<&HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
         Argmax<V, Chips, Columns<H, V, i32, Chips>>,
     > {
         Greedy::new(
-            Affine::new(
+            Linear::new(
                 self.head.weight.borrow(),
                 Pass::land(device, self.head.bias.borrow()),
             ),
@@ -74,7 +74,7 @@ impl<H: AxisName, V: AxisName, R: AxisName, Chips: M + 'static> Module<&Spread<H
     for Greedy<
         H,
         V,
-        Affine<&HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
+        Linear<&HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
         Argmax<V, Chips, Columns<H, V, i32, Chips>>,
     >
 {
@@ -184,7 +184,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let head = Greedy::<Hidden, V>::new(Affine::new(weight, mask), argmax);
+        let head = Greedy::<Hidden, V>::new(Linear::new(weight, mask), argmax);
         let tokens = launch(selected, (&mut device, &head, &input))
             .await
             .unwrap()

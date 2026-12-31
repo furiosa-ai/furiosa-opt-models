@@ -9,8 +9,8 @@ use crate::Module;
 use crate::functional::elementwise::clamp;
 use crate::modules::activation::Softplus;
 use crate::modules::elementwise::Add;
-use crate::modules::linear::Affine;
-use crate::modules::normalization::Rms;
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
 use crate::modules::recurrent::{CausalConvolution, SelectiveScan};
 use crate::modules::{language, recurrent, residual};
 use crate::tensor::memory::Transfer;
@@ -149,7 +149,7 @@ type Layer<
     Add,
 >;
 
-type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
+type Norm<Width> = RmsNorm<Width, Scalar<f32>, m![1], HbmTensor<bf16, m![1], m![Width]>>;
 
 /// The time steps are `clamp(softplus(dt + dt_bias), LOWER, UPPER)` of the `dt` rows of `in_proj`,
 /// the bounds [`F32`] bits.
@@ -166,7 +166,7 @@ pub type Mixer<
     const LOWER: usize,
     const UPPER: usize,
 > = recurrent::Mamba2<
-    Affine<
+    linear::Linear<
         HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }, Width]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }]>; BIAS],
     >,
@@ -182,7 +182,7 @@ pub type Mixer<
 >;
 
 pub type Linear<In, Out, const BIAS: usize = 0> =
-    Affine<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; BIAS]>;
+    linear::Linear<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; BIAS]>;
 
 pub type State<Intermediate, Kernel, Recurrence, Groups, Heads, Head> = recurrent::Ssm<
     HbmTensor<

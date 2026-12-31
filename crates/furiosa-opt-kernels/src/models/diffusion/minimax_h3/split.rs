@@ -20,6 +20,7 @@ use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, ZipWith, contract, contramap, map, zip_with};
 use crate::tensor::Parameter;
+use crate::tensor::Weight;
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -60,7 +61,7 @@ pub struct Biased<
     In: AxisName,
     Out: AxisName,
     X: M = m![1],
-    Matrix = Linear<In, Out, X>,
+    Matrix = Linear<Weight<In, Out, X>>,
     Offset = HbmTensor<f32, X, m![Out]>,
 > {
     #[transfer(flatten)]
@@ -72,7 +73,7 @@ pub struct Biased<
 impl<In: AxisName, Out: AxisName, X: M> Biased<In, Out, X> {
     pub fn new(weight: Parameter<m![Out, In], X>, bias: HbmTensor<f32, X, m![Out]>) -> Self {
         Self {
-            weight: Linear::new(weight),
+            weight: Linear::new(weight, ()),
             bias,
             shape: PhantomData,
         }
@@ -150,7 +151,7 @@ pub struct Precise<
     In: AxisName,
     Out: AxisName,
     X: M = m![1],
-    Matrix = Linear<In, Stacked<Out>, X>,
+    Matrix = Linear<Weight<In, Stacked<Out>, X>>,
     Offset = HbmTensor<f32, X, m![Out]>,
 > {
     pub weight: Matrix,
@@ -164,7 +165,7 @@ impl<In: AxisName, Out: AxisName, X: M> Precise<In, Out, X> {
         bias: HbmTensor<f32, X, m![Out]>,
     ) -> Self {
         Self {
-            weight: Linear::new(parts),
+            weight: Linear::new(parts, ()),
             bias,
             shape: PhantomData,
         }
@@ -262,7 +263,7 @@ pub struct Embedding<
     In: AxisName,
     Out: AxisName,
     X: M = m![1],
-    Matrix = Linear<Sides<In>, Stacked<Out>, X>,
+    Matrix = Linear<Weight<Sides<In>, Stacked<Out>, X>>,
     Offset = HbmTensor<f32, X, m![Out]>,
 > {
     pub weight: Matrix,
@@ -319,7 +320,7 @@ impl<In: AxisName, Out: AxisName, X: M> Embedding<In, Out, X> {
         bias: HbmTensor<f32, X, m![Out]>,
     ) -> Self {
         Self {
-            weight: Linear::new(parts),
+            weight: Linear::new(parts, ()),
             bias,
             shape: PhantomData,
         }
@@ -466,7 +467,9 @@ pub struct Resident<Embedding>(pub Embedding);
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, X: M, Coefficients, Offset>
     Module<&'x HbmTensor<f32, X, m![R, In]>>
-    for Resident<Embedding<In, Out, X, Linear<Sides<In>, Stacked<Out>, X, Coefficients>, Offset>>
+    for Resident<
+        Embedding<In, Out, X, Linear<Weight<Sides<In>, Stacked<Out>, X, Coefficients>>, Offset>,
+    >
 where
     Coefficients: Borrow<HbmTensor<bf16, X, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>>,
     Offset: Borrow<HbmTensor<f32, X, m![Out]>>,
@@ -486,6 +489,7 @@ where
             TrfTensor<bf16, X, Half, Slices<Out>, m![Strip % 8], m![{ S<In> }]>;
         let stacked = self
             .0
+            .weight
             .weight
             .tensor()
             .view()

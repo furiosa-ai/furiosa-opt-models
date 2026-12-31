@@ -3,15 +3,13 @@
 use crate::Error;
 use crate::checkpoint::load::Target;
 use crate::checkpoint::load::quantization::fp8::load_joined;
-use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::activation::SwiGlu;
 use furiosa_opt_kernels::modules::feedforward::{Mlp, moe::TopK};
-use furiosa_opt_kernels::modules::linear::{Affine, Linear};
-use furiosa_opt_kernels::tensor::Parameter;
+use furiosa_opt_kernels::modules::linear::Linear;
+use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::quantization::{ProjectionPart, Quantization, Scaled};
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 impl<Up: Load, Activation: Load, Down: Load> Load for Mlp<Up, Activation, Down> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -41,7 +39,7 @@ fn load_swiglu<F, D>(
 
 fn load_bf16_mlp<H, G, DIn, Chips, TF, TD>(
     loader: &mut Loader<'_>,
-) -> Result<Mlp<Linear<H, G, Chips, TF>, SwiGlu, Linear<DIn, H, Chips, TD>>, Error>
+) -> Result<Mlp<Linear<Weight<H, G, Chips, TF>>, SwiGlu, Linear<Weight<DIn, H, Chips, TD>>>, Error>
 where
     H: AxisName,
     G: AxisName,
@@ -53,7 +51,7 @@ where
     fn projections<In, Out, Chips, T, const N: usize>(
         loader: &mut Loader<'_>,
         names: [&'static str; N],
-    ) -> Result<Linear<In, Out, Chips, T>, Error>
+    ) -> Result<Linear<Weight<In, Out, Chips, T>>, Error>
     where
         In: AxisName,
         Out: AxisName,
@@ -94,10 +92,7 @@ where
                     Ok(HostTensor::from_vec(rows))
                 }))
             })
-            .map(|weight| Linear {
-                affine: Affine::new(weight, ()),
-                shape: PhantomData,
-            })
+            .map(|weight| Linear::new(Weight::new(weight), ()))
     }
 
     load_swiglu(
@@ -107,25 +102,8 @@ where
     )
 }
 
-impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M + 'static, SD: M + 'static>
-    Load
-    for Mlp<
-        Linear<H, G, Chips, Source<bf16, Chips, SF>>,
-        SwiGlu,
-        Linear<DIn, H, Chips, Source<bf16, Chips, SD>>,
-    >
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_bf16_mlp(loader)
-    }
-}
-
-impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, SF: M, SD: M, TF, TD> Load
-    for Mlp<
-        Linear<H, G, Chips, Parameter<SF, Chips, TF>>,
-        SwiGlu,
-        Linear<DIn, H, Chips, Parameter<SD, Chips, TD>>,
-    >
+impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, TF, TD> Load
+    for Mlp<Linear<Weight<H, G, Chips, TF>>, SwiGlu, Linear<Weight<DIn, H, Chips, TD>>>
 where
     TF: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![G, H] }]>>>,
     TD: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![H, DIn] }]>>>,
@@ -137,9 +115,9 @@ where
 
 impl<H: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, CG, SG, CD, SD> Load
     for Mlp<
-        Linear<H, G, Chips, Scaled<CG, SG, { Quantization::Fp8Channel }>>,
+        Linear<Weight<H, G, Chips, Scaled<CG, SG, { Quantization::Fp8Channel }>>>,
         SwiGlu,
-        Linear<DIn, H, Chips, Scaled<CD, SD, { Quantization::Fp8Channel }>>,
+        Linear<Weight<DIn, H, Chips, Scaled<CD, SD, { Quantization::Fp8Channel }>>>,
     >
 where
     (CG, SG): Target<(
@@ -155,18 +133,12 @@ where
         load_swiglu(
             loader,
             |l| {
-                load_joined::<H, G, Chips, _, _, 2>(l, ["gate_proj", "up_proj"]).map(|weight| {
-                    Linear {
-                        affine: Affine::new(weight, ()),
-                        shape: PhantomData,
-                    }
-                })
+                load_joined::<H, G, Chips, _, _, 2>(l, ["gate_proj", "up_proj"])
+                    .map(|weight| Linear::new(Weight::new(weight), ()))
             },
             |l| {
-                load_joined::<DIn, H, Chips, _, _, 1>(l, ["down_proj"]).map(|weight| Linear {
-                    affine: Affine::new(weight, ()),
-                    shape: PhantomData,
-                })
+                load_joined::<DIn, H, Chips, _, _, 1>(l, ["down_proj"])
+                    .map(|weight| Linear::new(Weight::new(weight), ()))
             },
         )
     }

@@ -21,7 +21,7 @@ use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Multiply;
 #[doc(inline)]
 use crate::modules::feedforward::glu::Glu;
-use crate::modules::linear::Affine;
+use crate::modules::linear::Linear;
 #[doc(inline)]
 pub use crate::modules::lora::{RANK, Rank};
 use crate::modules::shape::Reshape;
@@ -246,7 +246,7 @@ impl<const C: Config, Model: fmt::Debug, Score: fmt::Debug> fmt::Debug
 }
 
 /// Each row's scores of the `Vocabulary` tokens.
-pub type Logits<Hidden, Vocabulary> = Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>;
+pub type Logits<Hidden, Vocabulary> = Linear<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>;
 
 /// Projects rows and views their contiguous features as `View`.
 #[derive(DeviceSend, Transfer)]

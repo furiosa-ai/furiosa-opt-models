@@ -14,6 +14,7 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
 mod schedule;
@@ -64,7 +65,7 @@ type KvHeadsOf<D> = ProjectedHeads<Scaled<Hidden, KvWidth, D>, decoder::HeadView
 /// as the served checkpoint stores it.
 type Scaled<In, Out, D = bf16> = TensorWeight<In, Out, D>;
 
-type Norm<Hidden, const EPSILON: usize = NORM_EPSILON> = RmsNorm<Hidden, EPSILON>;
+type Norm<Hidden, const EPSILON: usize = NORM_EPSILON> = RmsNorm<Hidden, F32<EPSILON>>;
 
 /// The served checkpoint's dimensions.
 pub const CONFIG: Config = Config {
@@ -152,12 +153,12 @@ pub mod nemo {
     use crate::functional::collective::{Part, Shard};
     use crate::models::decoder::{FIELDS, ItemPacking, Tiling};
     use crate::modules::language::{Argmax, Greedy};
-    use crate::modules::linear::Affine;
+    use crate::modules::linear::Linear;
     use crate::modules::normalization::RmsNorm;
     use crate::tensor::Parameter;
     use crate::tensor::cache::{Block, Blocks};
     use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
-    use crate::tensor::scalar::Index;
+    use crate::tensor::scalar::{F32, Index};
     use furiosa_opt_std::prelude::*;
 
     axes![MaxRows = 2048, Wide = 256, QkvHeads = 24, AttnWindows = 16];
@@ -260,14 +261,14 @@ pub mod nemo {
         pub layers: Stack,
         pub norm: RmsNorm<
             Hidden,
-            EPSILON,
+            F32<EPSILON>,
             Chips,
             Parameter<m![Hidden], Chips, X::Tensor<bf16, Chips, m![Hidden]>>,
         >,
         pub lm_head: Greedy<
             Hidden,
             Vocabulary,
-            Affine<
+            Linear<
                 X::Tensor<bf16, Chips, m![Vocabulary, Hidden]>,
                 X::Tensor<f32, Chips, m![Vocabulary]>,
             >,

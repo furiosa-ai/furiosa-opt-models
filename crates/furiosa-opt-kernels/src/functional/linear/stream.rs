@@ -558,7 +558,7 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::functional::attention::geometry::Hidden;
-    use crate::modules::linear::Affine;
+    use crate::modules::linear::Linear;
     use crate::tensor::live::Rows;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -568,14 +568,14 @@ mod tests {
     #[device(chip = 1)]
     fn scored<H: AxisName, V: AxisName, R: AxisName>(
         device: &mut Device,
-        head: &Affine<HbmTensor<bf16, Chip, m![V, H]>, HbmTensor<f32, Chip, m![V]>>,
+        head: &Linear<HbmTensor<bf16, Chip, m![V, H]>, HbmTensor<f32, Chip, m![V]>>,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
     ) -> HbmTensor<f32, Chip, m![R, V]> {
         let input = contramap::<Spread<H, R>, { Transport::Tdma }, (), _>(device, input);
         let bias =
             contramap::<Columns<H, V, f32>, { Transport::Tdma }, (), _>(device, head.bias.view());
         let mut scores = HbmTensor::new();
-        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
+        Linear::new(&head.weight, bias).forward(device, (&input, &mut scores));
         scores
     }
 
@@ -614,7 +614,7 @@ mod tests {
             input[row * H::SIZE + second] = bf16::from_f32(2.0);
         }
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let head = Affine::new(
+        let head = Linear::new(
             HostTensor::<bf16, m![Vocabulary, H]>::from_vec(weight.clone())
                 .to_hbm::<Chip, m![Vocabulary, H]>(&mut device.pdma)
                 .await

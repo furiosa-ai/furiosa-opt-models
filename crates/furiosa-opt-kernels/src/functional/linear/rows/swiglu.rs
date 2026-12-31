@@ -59,14 +59,14 @@ mod tests {
     use crate::functional::linear::linear;
     use crate::functional::linear::panels::FeaturePanels;
     use crate::functional::normalization::EPSILON;
-    use crate::modules::normalization::UnitRmsNorm;
-    use crate::tensor::Parameter;
-    use crate::tensor::scalar::Index;
+    use crate::modules::normalization::RmsNorm;
+    use crate::tensor::scalar::{F32, Index};
+    use crate::tensor::{Ones, Parameter};
     use furiosa_opt_std::runtime::launch;
 
     axes![Capacity = 512, Tile = 128, Width = 4096, Expansion = 5120];
     type Chip = m![1];
-    type Norm = UnitRmsNorm<Width>;
+    type Norm = RmsNorm<Width, F32<EPSILON>, Chip, Ones<Parameter<m![Width]>>>;
     type Prompt = HbmTensor<bf16, Chip, m![Capacity, Width]>;
     type GateOrUp = HbmTensor<bf16, Chip, m![Expansion, Width]>;
     type Down = HbmTensor<bf16, Chip, m![Width, Expansion]>;
@@ -143,7 +143,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = Norm::new(Parameter::new(gain));
+        let norm = Norm::new(Ones(Parameter::new(gain)));
 
         let checked_offsets = [0, 7, 63, 64, 127];
         let epsilon = f64::from(f32::from_bits(EPSILON as u32));

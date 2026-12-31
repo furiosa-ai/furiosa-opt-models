@@ -5,7 +5,7 @@ use crate::Module;
 use crate::functional::embedding::gather::Span;
 use crate::functional::linear::affine;
 use crate::functional::normalization::Blocked;
-use crate::modules::linear::Affine;
+use crate::modules::linear::Linear;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
@@ -17,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Classifier<H: AxisName, X: Memory = Dram>(
-    pub Affine<Slice<X::Tensor<f32, m![1], m![H]>>, Slice<X::Tensor<f32, m![1], m![4]>>>,
+    pub Linear<Slice<X::Tensor<f32, m![1], m![H]>>, Slice<X::Tensor<f32, m![1], m![4]>>>,
 );
 
 impl<H: AxisName> Classifier<H> {

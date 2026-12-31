@@ -203,7 +203,7 @@ impl<'x, 's, R: AxisName>
             { Transport::Tdma },
             (),
             _,
-        >(device, image.embedding_pre_projection_norm.0.weight.tensor);
+        >(device, image.embedding_pre_projection_norm.weight.0.tensor);
         let bias =
             contramap::<DmTensor<f32, Chip, DenseC, DenseS, DenseOut>, { Transport::Tdma }, (), _>(
                 device,
@@ -214,7 +214,7 @@ impl<'x, 's, R: AxisName>
         let mut patch = land(device, 1);
         let text = contramap::<TextWeight, { Transport::Tdma }, (), _>(
             device,
-            image.embedding_projection.affine.weight,
+            image.embedding_projection.weight.tensor,
         );
         let bias = map(
             device,

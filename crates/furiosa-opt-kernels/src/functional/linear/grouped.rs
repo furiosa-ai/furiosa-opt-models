@@ -139,7 +139,7 @@ mod tests {
     #[device(chip = 1)]
     fn project(
         device: &mut Device,
-        grouped: &Linear<In, Out, m![1], Grouped<In, Out>>,
+        grouped: &Linear<Grouped<In, Out>>,
         input: &HbmTensor<bf16, m![1], m![R, In]>,
     ) -> HbmTensor<bf16, m![1], m![R, Out]> {
         grouped.forward(device, input)
@@ -162,12 +162,15 @@ mod tests {
             .map(|i| bf16::from_f32(((i * 23 % 61) as f32 - 30.0) / 32.0))
             .collect();
         let packed = pack::<In, Out, m![1]>(HostTensor::from_vec(weight.clone()));
-        let grouped = Linear::new(Parameter::new(Grouped::new(Parameter::new(
-            packed
-                .to_hbm::<m![1], Layout<In, Out>>(&mut device.pdma)
-                .await
-                .unwrap(),
-        ))));
+        let grouped = Linear::new(
+            Grouped::new(Parameter::new(
+                packed
+                    .to_hbm::<m![1], Layout<In, Out>>(&mut device.pdma)
+                    .await
+                    .unwrap(),
+            )),
+            (),
+        );
         let input = HostTensor::<bf16, m![R, In]>::from_vec(rows.clone())
             .to_hbm::<m![1], m![R, In]>(&mut device.pdma)
             .await
@@ -217,15 +220,15 @@ mod prefix_tests {
     type Out = ProjectionWidth<2048>;
     type Input = HbmTensor<bf16, m![1], m![R, In]>;
     type Output = HbmTensor<bf16, m![1], m![R, Out]>;
-    type Owned = Linear<In, Out, m![1], Grouped<In, Out>>;
-    type Borrowed<'a> = Linear<In, Out, m![1], Grouped<In, Out, m![1], &'a Dram>>;
+    type Owned = Linear<Grouped<In, Out>>;
+    type Borrowed<'a> = Linear<Grouped<In, Out, m![1], &'a Dram>>;
 
     type FullIn = Hidden<5376>;
     type FullOut = ProjectionWidth<28672>;
     type FullRows = Rows<10496>;
     type FullInput = HbmTensor<bf16, m![1], m![FullRows, FullIn]>;
     type FullOutput = HbmTensor<bf16, m![1], m![FullRows, FullOut]>;
-    type FullProjection = Linear<FullIn, FullOut, m![1], Grouped<FullIn, FullOut>>;
+    type FullProjection = Linear<Grouped<FullIn, FullOut>>;
 
     const SENTINEL: f32 = 13.0;
     const POISON: u16 = 0x7fc1;
@@ -307,7 +310,7 @@ mod prefix_tests {
                 .await
                 .unwrap(),
         ));
-        let model = FullProjection::new(Parameter::new(weight));
+        let model = FullProjection::new(weight, ());
         for rows in [0, 256, 512, 9472, 9728, 9984] {
             let source: FullInput = HostTensor::<bf16, m![FullRows, FullIn]>::from_vec(
                 (0..FullRows::SIZE * FullIn::SIZE).map(|at| {

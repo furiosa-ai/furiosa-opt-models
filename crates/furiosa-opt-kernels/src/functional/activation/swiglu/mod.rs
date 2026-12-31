@@ -250,6 +250,7 @@ pub(crate) mod tests {
     use crate::modules::activation::SwiGlu;
     use crate::modules::feedforward::Mlp;
     use crate::modules::linear::Linear;
+    use crate::tensor::Weight;
     use crate::tensor::live::Rows;
     use crate::tensor::{Chip, Parameter};
     use crate::tests::DEVICE;
@@ -257,7 +258,7 @@ pub(crate) mod tests {
 
     struct Fixture;
 
-    type RowsMlp<H, I> = Mlp<Linear<H, GateUp<I>>, SwiGlu, Linear<I, H>>;
+    type RowsMlp<H, I> = Mlp<Linear<Weight<H, GateUp<I>>>, SwiGlu, Linear<Weight<I, H>>>;
 
     impl Fixture {
         fn silu(x: f64) -> f64 {
@@ -324,18 +325,24 @@ pub(crate) mod tests {
             let down_weight = random(hidden * width, 0x0123_4567_89ab_cdef);
             let widened = |values: &[bf16]| values.iter().map(|v| v.to_f32()).collect::<Vec<f32>>();
             let (x, w1, w2) = (widened(&inputs), widened(&up_weight), widened(&down_weight));
-            let up: Linear<H, GateUp<I>> = Linear::new(Parameter::new(
-                HostTensor::<bf16, m![{ Symbol<GateUp<I>> }, H]>::from_vec(up_weight)
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-            ));
-            let down: Linear<I, H> = Linear::new(Parameter::new(
-                HostTensor::<bf16, m![H, I]>::from_vec(down_weight)
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-            ));
+            let up: Linear<Weight<H, GateUp<I>>> = Linear::new(
+                Parameter::new(
+                    HostTensor::<bf16, m![{ Symbol<GateUp<I>> }, H]>::from_vec(up_weight)
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
+                ),
+                (),
+            );
+            let down: Linear<Weight<I, H>> = Linear::new(
+                Parameter::new(
+                    HostTensor::<bf16, m![H, I]>::from_vec(down_weight)
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
+                ),
+                (),
+            );
             let mlp: RowsMlp<H, I> = Mlp {
                 fc1: up,
                 activation: SwiGlu,
@@ -399,9 +406,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let mlp: RowsMlp<H, I> = Mlp {
-                fc1: Linear::new(Parameter::new(up)),
+                fc1: Linear::new(Parameter::new(up), ()),
                 activation: SwiGlu,
-                fc2: Linear::new(Parameter::new(down)),
+                fc2: Linear::new(Parameter::new(down), ()),
             };
             let inputs = inputs(R::SIZE, H::SIZE);
             let expected = oracle(&inputs, H::SIZE, I::SIZE);

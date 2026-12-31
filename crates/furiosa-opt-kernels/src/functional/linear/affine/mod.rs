@@ -178,7 +178,7 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName> Lin
 mod tests {
     use super::*;
     use crate::functional::embedding::gather::{RowStorage, Rows};
-    use crate::modules::linear::Affine;
+    use crate::modules::linear::Linear;
     use crate::tensor::live;
     use crate::tests::{DEVICE, forward};
     use furiosa_opt_std::runtime::{HbmBuffer, HostBufferSlice, launch};
@@ -260,7 +260,7 @@ mod tests {
             .iter()
             .flat_map(|&offset| [offset, 0.0, 0.0, 0.0])
             .collect();
-        let head = Affine::<Weights<Width>, Bias>::new(
+        let head = Linear::<Weights<Width>, Bias>::new(
             upload(device, weights).await,
             if bias.is_empty() {
                 Slice::from(Vec::new())

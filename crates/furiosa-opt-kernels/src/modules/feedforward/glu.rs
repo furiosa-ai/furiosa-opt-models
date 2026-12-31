@@ -8,7 +8,7 @@ use crate::functional::linear::rows::KeptOutputs;
 use crate::functional::linear::sharded::Sharded;
 use crate::modules::activation::Silu;
 use crate::modules::elementwise::Multiply;
-use crate::modules::linear::Affine;
+use crate::modules::linear::Linear;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
 use core::borrow::Borrow;
@@ -51,9 +51,9 @@ where
 impl<I, O, WholeI, WholeO, H, R, T, C, X, Down, Out>
     Module<&Live<FeaturePanels<I, H, R, T, C>, R, T>>
     for Glu<
-        Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
+        Linear<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
         Silu,
-        Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
+        Linear<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
         Multiply,
         Down,
     >
@@ -119,18 +119,18 @@ mod tests {
 
     /// BF16 gate, up and down projections around SiLU and the product.
     type Bf16<H, I> = Glu<
-        Affine<HbmTensor<bf16, Chip, m![I, H]>, ()>,
+        Linear<HbmTensor<bf16, Chip, m![I, H]>, ()>,
         Silu,
-        Affine<HbmTensor<bf16, Chip, m![I, H]>, ()>,
+        Linear<HbmTensor<bf16, Chip, m![I, H]>, ()>,
         Multiply,
-        Affine<HbmTensor<bf16, Chip, m![H, I]>, ()>,
+        Linear<HbmTensor<bf16, Chip, m![H, I]>, ()>,
     >;
 
     async fn projection<Out: AxisName, In: AxisName>(
         device: &mut Device,
         weight: Vec<bf16>,
-    ) -> Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()> {
-        Affine::new(
+    ) -> Linear<HbmTensor<bf16, Chip, m![Out, In]>, ()> {
+        Linear::new(
             HostTensor::<bf16, m![Out, In]>::from_vec(weight)
                 .to_hbm(&mut device.pdma)
                 .await

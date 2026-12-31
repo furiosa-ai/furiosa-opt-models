@@ -27,7 +27,7 @@ use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Backbone, Normalized, Readout};
-use crate::modules::normalization::Rms;
+use crate::modules::normalization::RmsNorm;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
@@ -55,7 +55,7 @@ type HeadSlices<Count> = m![Batch % 32 / 8, Count # 64];
 type Heads<Count> = DmTensor<bf16, Chip, HeadCluster, HeadSlices<Count>, m![Batch % 8, 1, Head]>;
 
 /// Each layer's norm of the rows of a branch.
-type BranchNorm = Rms<Centered<HbmTensor<bf16, Chip, m![Hidden]>>, Scalar>;
+type BranchNorm = RmsNorm<Hidden, Scalar, Chip, Centered<HbmTensor<bf16, Chip, m![Hidden]>>>;
 
 impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
     type Output = Tokens;
@@ -95,7 +95,9 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
             .forward(&mut *device, &rows.tokens);
         let embedded = Gather.forward(&mut *device, (&table.weight.tensor, &offsets));
         let embedded = spread(device, live, &embedded);
-        let Rms { weight, epsilon } = first;
+        let RmsNorm {
+            weight, epsilon, ..
+        } = first;
         let mut hidden = rms_norm(&mut *device, (&embedded, weight, epsilon));
         for period in 0..FULL {
             let first = period * RUN;

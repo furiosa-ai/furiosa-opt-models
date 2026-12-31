@@ -9,8 +9,7 @@ use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
-    Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
-    for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
+    Module<&'x HbmTensor<bf16, Chips, m![R, In]>> for Linear<Grouped<In, Out, Chips, X>>
 where
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
@@ -31,7 +30,7 @@ where
 /// carries that interval; allocation rows outside it are not initialized or exposed as work.
 impl<'x, 'r, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M + 'static, X: Memory>
     Module<&'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
-    for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
+    for Linear<Grouped<In, Out, Chips, X>>
 where
     X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {

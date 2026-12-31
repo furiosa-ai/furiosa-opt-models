@@ -124,9 +124,10 @@ mod tests {
     use crate::functional::linear::linear;
     use crate::functional::linear::panels::FeatureBlock;
     use crate::functional::normalization::EPSILON;
-    use crate::modules::normalization::UnitRmsNorm;
+    use crate::modules::normalization::RmsNorm;
     use crate::modules::shape::Reshape;
-    use crate::tensor::Parameter;
+    use crate::tensor::scalar::F32;
+    use crate::tensor::{Ones, Parameter};
     use furiosa_opt_std::runtime::launch;
 
     axes![
@@ -140,7 +141,7 @@ mod tests {
     type Chip = m![1];
     type Input = FeaturePanels<Width, Chunk<Width>, Capacity, Panel, Chip>;
     type Matrix = HbmTensor<bf16, Chip, m![Projected, Width]>;
-    type Norm = UnitRmsNorm<Head>;
+    type Norm = RmsNorm<Head, F32<EPSILON>, Chip, Ones<Parameter<m![Head]>>>;
 
     #[device(chip = 1)]
     fn project_and_normalize(
@@ -206,7 +207,7 @@ mod tests {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let norm = Norm::new(Parameter::new(gain));
+        let norm = Norm::new(Ones(Parameter::new(gain)));
         let output = launch(project_and_normalize, (&mut device, input, &weight, &norm))
             .await
             .unwrap()

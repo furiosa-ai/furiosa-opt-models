@@ -8,16 +8,15 @@
 //! learned FP32 scaled add. Output rows retain the registers and padding: only the first
 //! [`TOKENS`] rows are pixel patches. Tile extraction, stitching and blending are caller work.
 
+use self::registers::{RegisterShape, Registers, Run};
 use super::embeddings::Chips;
 use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::single;
-use crate::functional::embedding::scatter::{RegisterShape, Run};
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::DotProduct as Attend;
 use crate::modules::identity::{First, Identity};
 use crate::modules::normalization::RmsNorm;
-use crate::modules::vision::Registers;
 use crate::modules::{attention, feedforward};
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
@@ -31,6 +30,7 @@ pub use rotation::{Context, LayerContext, Rotation, Span};
 pub mod input;
 pub mod parameters;
 pub mod qkv;
+pub mod registers;
 pub mod rotation;
 
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
@@ -169,8 +169,8 @@ pub type Attention<C = Chips, X = Dram> = attention::Attention<
     attention::Positioned<
         attention::NormalizedQkv<
             qkv::Projection<C, X>,
-            RmsNorm<HeadWidth, EPSILON, C, ()>,
-            RmsNorm<HeadWidth, EPSILON, C, ()>,
+            RmsNorm<HeadWidth, F32<EPSILON>, C, ()>,
+            RmsNorm<HeadWidth, F32<EPSILON>, C, ()>,
         >,
         First,
     >,
@@ -193,7 +193,7 @@ pub type Linear<In, Out, C = Chips, X = Dram> = parameters::Dense<In, Out, C, X>
 /// RMS normalization into BF16, with a `1e-5` stabilizer.
 pub type Norm<C = Chips, X = Dram> = RmsNorm<
     Hidden,
-    EPSILON,
+    F32<EPSILON>,
     C,
     Parameter<m![Hidden], C, <X as Memory>::Tensor<bf16, C, m![Hidden]>>,
 >;

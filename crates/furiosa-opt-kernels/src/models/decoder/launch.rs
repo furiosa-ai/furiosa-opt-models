@@ -221,8 +221,12 @@ pub type Context<'a, Capacity, Reach, Sequences, Slots, Groups, Waves, W> = (
 
 pub(crate) const SCALE: usize = geometry::scale(Head::SIZE);
 
-pub(crate) type Norm<W, const EPSILON: usize, X = Dram> =
-    RmsNorm<W, EPSILON, Chip, Parameter<m![W], Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>>;
+pub(crate) type Norm<W, const EPSILON: usize, X = Dram> = RmsNorm<
+    W,
+    F32<EPSILON>,
+    Chip,
+    Parameter<m![W], Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>,
+>;
 
 pub(crate) type HiddenHbm<const C: Config> =
     HbmTensor<bf16, Chip, m![{ Symbol<Capacity> }, { Symbol<Hidden<C>> }]>;
@@ -542,10 +546,13 @@ pub(crate) fn normalize<Rows, S: M, const EPSILON: usize>(
     gain: &Option<HeadGainDm<S>>,
 ) -> Rows
 where
-    RmsNorm<Head, EPSILON, Chip, ()>: for<'a> Module<(&'a Rows, &'a HeadGainDm<S>), Output = Rows>,
+    RmsNorm<Head, F32<EPSILON>, Chip, ()>:
+        for<'a> Module<(&'a Rows, &'a HeadGainDm<S>), Output = Rows>,
 {
     match gain {
-        Some(gain) => RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&rows, gain)),
+        Some(gain) => {
+            RmsNorm::<Head, F32<EPSILON>, Chip, ()>::new(()).forward(device, (&rows, gain))
+        }
         None => rows,
     }
 }

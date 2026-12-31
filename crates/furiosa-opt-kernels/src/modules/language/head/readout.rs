@@ -6,7 +6,7 @@ use crate::functional::linear::stream::{Columns, Held};
 use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::indexing::Store;
 use crate::modules::language::{Argmax, Greedy};
-use crate::modules::linear::Affine;
+use crate::modules::linear::Linear;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
@@ -59,7 +59,7 @@ impl<Capacity: AxisName> Selected<Capacity> {
     }
 }
 
-impl<Width: AxisName, V: AxisName, W, B, I> Greedy<Width, V, Affine<W, B>, Argmax<V, Chip, I>>
+impl<Width: AxisName, V: AxisName, W, B, I> Greedy<Width, V, Linear<W, B>, Argmax<V, Chip, I>>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, Width]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
@@ -105,7 +105,7 @@ impl<Width: AxisName, V: AxisName>
     Greedy<
         Width,
         V,
-        Affine<&HbmTensor<bf16, Chip, m![V, Width]>, Columns<Width, V, f32>>,
+        Linear<&HbmTensor<bf16, Chip, m![V, Width]>, Columns<Width, V, f32>>,
         Argmax<V, Chip, Columns<Width, V, i32>>,
     >
 {
@@ -146,7 +146,7 @@ mod tests {
     type Head<'w> = Greedy<
         Hidden,
         Padded,
-        Affine<&'w HbmTensor<bf16, Chip, m![Padded, Hidden]>, &'w HbmTensor<f32, Chip, m![Padded]>>,
+        Linear<&'w HbmTensor<bf16, Chip, m![Padded, Hidden]>, &'w HbmTensor<f32, Chip, m![Padded]>>,
         Argmax<Padded, Chip, &'w HbmTensor<i32, Chip, m![Padded]>>,
     >;
 
@@ -270,7 +270,7 @@ mod tests {
                     .unwrap(),
             };
             let argmax = Argmax::new(&ranks.indices);
-            let head: Head<'_> = Greedy::new(Affine::new(&weight, &mask), argmax);
+            let head: Head<'_> = Greedy::new(Linear::new(&weight, &mask), argmax);
             let tokens = launch(read_out, (&mut device, &head, &selected, &input_rows))
                 .await
                 .unwrap();

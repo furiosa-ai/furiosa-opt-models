@@ -27,6 +27,7 @@ use crate::modules::shape::Reshape;
 use crate::modules::{attention, language, linear, transformer};
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::scalar::F32;
 use causal::Causal;
 use furiosa_opt_std::prelude::*;
 use sharded::Blocked;
@@ -75,24 +76,28 @@ pub type Attention<X = Dram> = attention::Attention<
     >,
     Identity,
     Causal<Chips, request::ChunkRows, Local<KvHeads>, Groups, Head, SCALE>,
-    Summed<Affine<Local<QueryWidth>, Hidden, QueryWidth, Hidden, X>>,
+    Summed<Projection<Local<QueryWidth>, Hidden, QueryWidth, Hidden, X>>,
     "out_proj",
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.
 pub type Mlp<X = Dram> = decoder::FeedForward<
-    Affine<Hidden, Local<Intermediate>, Hidden, Intermediate, X>,
+    Projection<Hidden, Local<Intermediate>, Hidden, Intermediate, X>,
     Silu,
-    Summed<Affine<Local<Intermediate>, Hidden, Intermediate, Hidden, X>>,
+    Summed<Projection<Local<Intermediate>, Hidden, Intermediate, Hidden, X>>,
 >;
 
 /// A chip's `In` inputs projected to its `Out` outputs, their weight stored over the whole axes.
-type Affine<In, Out, WholeIn, WholeOut, X> =
-    linear::Affine<Sharded<In, Out, WholeIn, WholeOut, Chips, X>, ()>;
+type Projection<In, Out, WholeIn, WholeOut, X> =
+    linear::Linear<Sharded<In, Out, WholeIn, WholeOut, Chips, X>, ()>;
 
 type Local<W> = Part<W, 4>;
-type Norm<W, X> =
-    RmsNorm<W, EPSILON, Chips, Parameter<m![W], Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>>;
+type Norm<W, X> = RmsNorm<
+    W,
+    F32<EPSILON>,
+    Chips,
+    Parameter<m![W], Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>,
+>;
 /// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
 #[derive(Debug, DeviceSend, Transfer)]
 pub struct DeferredQkv<Qkv>(pub Qkv);
@@ -157,11 +162,11 @@ where
 }
 
 type BlockedHeads<Width, Count, X> = BlockedHeadProjection<
-    Blocked<Affine<Hidden, Local<Width>, Hidden, Width, X>, NormChunk<Head>>,
+    Blocked<Projection<Hidden, Local<Width>, Hidden, Width, X>, NormChunk<Head>>,
     decoder::HeadView<Local<Count>, Head>,
 >;
 type Heads<Width, Count, X> = decoder::ProjectedHeads<
-    Affine<Hidden, Local<Width>, Hidden, Width, X>,
+    Projection<Hidden, Local<Width>, Hidden, Width, X>,
     decoder::HeadView<Local<Count>, Head>,
 >;
 

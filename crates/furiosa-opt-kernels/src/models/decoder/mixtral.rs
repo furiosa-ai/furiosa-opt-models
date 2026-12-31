@@ -15,7 +15,7 @@ use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::{Reduce, TopK};
 use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
@@ -128,7 +128,7 @@ where
 
 type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, Head]>;
 
-type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
+type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
 type Attend = DotProduct<
     PhantomData<(Heads, Groups, Head)>,
@@ -138,7 +138,7 @@ type Attend = DotProduct<
 
 type Router = NormalizedRouter<Hidden, Gate, TopK<ExpertCount, Selected>>;
 
-type Gate = Affine<
+type Gate = linear::Linear<
     HbmTensor<bf16, m![1], m![ExpertCount, Hidden]>,
     [HbmTensor<bf16, m![1], m![ExpertCount]>; 0],
 >;
@@ -151,7 +151,7 @@ type ExpertMlp = feedforward::ExpertMlp<
     Experts<Intermediate, Hidden, EXPERTS>,
 >;
 
-type Norm = RmsNorm<Hidden, EPSILON>;
+type Norm = RmsNorm<Hidden, F32<EPSILON>>;
 
 pub const LAYERS: usize = 32;
 pub const EXPERTS: usize = 8;

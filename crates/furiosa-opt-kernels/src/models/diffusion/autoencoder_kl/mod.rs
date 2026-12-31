@@ -11,7 +11,7 @@ use crate::modules::attention::{self, dot_product};
 use crate::modules::convolution::{Convolution, Upsample};
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::{language, residual};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory;
@@ -121,7 +121,7 @@ pub type Attention<C, G> = VaeAttention<
     Restore,
 >;
 
-pub type Linear<C> = Affine<
+pub type Linear<C> = linear::Linear<
     HbmTensor<f32, m![1], m![{ Symbol<Outputs<C>> }, { Symbol<Inputs<C>> }]>,
     [HbmTensor<f32, m![1], m![{ Symbol<Outputs<C>> }]>; 1],
 >;

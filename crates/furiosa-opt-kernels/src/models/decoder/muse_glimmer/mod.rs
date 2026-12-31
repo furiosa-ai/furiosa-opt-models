@@ -19,8 +19,8 @@ use crate::modules::feedforward::glu::Glu;
 use crate::modules::identity::First;
 use crate::modules::indexing::Scatter;
 use crate::modules::language::{Argmax, Embedding, Greedy};
-use crate::modules::linear::Affine;
-use crate::modules::normalization::{Rms, RmsNorm};
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::transformer::SandwichNorm;
@@ -183,8 +183,8 @@ type Layer<Position> = SandwichNorm<
                         Heads<KvHeads, KvWidth>,
                         Heads<KvHeads, KvWidth>,
                     >,
-                    ScaledQueryNorm<Rms<(), Scalar>, Scale<Scalar>>,
-                    Rms<(), Scalar>,
+                    ScaledQueryNorm<RmsNorm<Head, Scalar, Chip, ()>, Scale<Scalar>>,
+                    RmsNorm<Head, Scalar, Chip, ()>,
                 >,
                 Position,
             >,
@@ -209,7 +209,7 @@ type Layer<Position> = SandwichNorm<
         Multiply,
         Linear<Intermediate, Hidden>,
     >,
-    Rms<Centered<HbmTensor<bf16, Chip, m![Hidden]>>, Scalar>,
+    RmsNorm<Hidden, Scalar, Chip, Centered<HbmTensor<bf16, Chip, m![Hidden]>>>,
     Add,
 >;
 
@@ -217,14 +217,25 @@ type Layer<Position> = SandwichNorm<
 /// The causal model. The head's logits are neither scaled nor soft-capped: both
 /// keep their order, and a launch returns each row's greatest.
 pub type Model = language::Decoder<
-    NormalizedEmbedding<Together<Embedding<Vocabulary, Hidden, Chip, Table>>, Rms<(), Scalar>>,
+    NormalizedEmbedding<
+        Together<Embedding<Vocabulary, Hidden, Chip, Table>>,
+        RmsNorm<Hidden, Scalar, Chip, ()>,
+    >,
     Layers<[Layer<Each<Rotary<Head>>>; SLIDING], [Layer<First>; FULL]>,
-    RmsNorm<Hidden, EPSILON, Chip, Parameter<m![Hidden], Chip, HbmTensor<bf16, Chip, m![Hidden]>>>,
+    RmsNorm<
+        Hidden,
+        F32<EPSILON>,
+        Chip,
+        Parameter<m![Hidden], Chip, HbmTensor<bf16, Chip, m![Hidden]>>,
+    >,
     Together<
         Greedy<
             Hidden,
             Padded,
-            Affine<HbmTensor<bf16, Chip, m![Padded, Hidden]>, HbmTensor<f32, Chip, m![Padded]>>,
+            linear::Linear<
+                HbmTensor<bf16, Chip, m![Padded, Hidden]>,
+                HbmTensor<f32, Chip, m![Padded]>,
+            >,
             Argmax<Padded, Chip, HbmTensor<i32, Chip, m![Padded]>>,
         >,
     >,

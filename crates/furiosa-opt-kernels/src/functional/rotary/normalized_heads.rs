@@ -132,14 +132,16 @@ mod tests {
     use super::*;
     use crate::Module;
 
-    use crate::modules::normalization::UnitRmsNorm;
-    use crate::tensor::Parameter;
+    use crate::functional::normalization::EPSILON;
+    use crate::modules::normalization::RmsNorm;
+    use crate::tensor::scalar::F32;
+    use crate::tensor::{Ones, Parameter};
     use furiosa_opt_std::runtime::launch;
 
     axes![Panel = 128, Heads = 4, Head = 128, Width = 512];
     type Chip = m![1];
     type Input = HbmTensor<bf16, Chip, m![Panel, Heads, Head]>;
-    type Norm = UnitRmsNorm<Head>;
+    type Norm = RmsNorm<Head, F32<EPSILON>, Chip, Ones<Parameter<m![Head]>>>;
 
     #[device(chip = 1)]
     fn rotate(
@@ -185,7 +187,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = Norm::new(Parameter::new(gain));
+        let norm = Norm::new(Ones(Parameter::new(gain)));
         let actual = launch(rotate, (&mut device, &input, &norm, &rotation))
             .await
             .unwrap()

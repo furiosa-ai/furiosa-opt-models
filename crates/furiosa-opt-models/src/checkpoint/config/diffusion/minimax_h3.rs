@@ -4,10 +4,10 @@ use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::{Refusal, fixed, parse, positive};
 use crate::checkpoint::pipeline::{Component, INDEX};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::modulation::{Modulations, ShiftScale};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, split, text, transformer, video,
 };
-use furiosa_opt_kernels::modules::diffusion::{Modulations, ShiftScale};
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
 use serde_json::Value;

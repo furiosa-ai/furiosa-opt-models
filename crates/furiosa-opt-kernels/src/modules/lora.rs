@@ -15,7 +15,7 @@
 //! rounds to BF16, and its sum with the projection's BF16 output rounds once.
 
 use crate::modules::elementwise::{Add, Multiply};
-use crate::modules::linear::Affine;
+use crate::modules::linear::Linear;
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
@@ -40,8 +40,8 @@ impl<const N: usize> AxisName for Rank<N> {
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Term<A, B> {
-    pub lora_a: Affine<A, ()>,
-    pub lora_b: Affine<B, ()>,
+    pub lora_a: Linear<A, ()>,
+    pub lora_b: Linear<B, ()>,
 }
 
 /// The `N` adapters of a call as one projection's state: each adapter's term, and its selection of
@@ -93,14 +93,14 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
         Rows: AxisName,
         Window: AxisName,
         Out: AxisName,
-        Affine<A, ()>: for<'o> crate::Module<
+        Linear<A, ()>: for<'o> crate::Module<
                 (
                     Live<&'i I, Rows>,
                     &'o mut HbmTensor<bf16, Chip, m![Window, K]>,
                 ),
                 Output = (),
             >,
-        Affine<B, ()>: for<'s, 'o> crate::Module<
+        Linear<B, ()>: for<'s, 'o> crate::Module<
                 (
                     Live<&'s HbmTensor<bf16, Chip, m![Window, K]>, Window>,
                     &'o mut HbmTensor<bf16, Chip, m![Window, Out]>,

@@ -18,37 +18,38 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-/// BF16 rows times learned weights, divided by sqrt(mean(x²) + epsilon).
-/// EPSILON stores the FP32 bit pattern in a usize const parameter.
+/// Rows divided by sqrt(mean(x²) + epsilon) and multiplied by a gain, with FP32 statistics.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct RmsNorm<
     Width: AxisName,
-    const EPSILON: usize = { self::EPSILON },
+    E = F32<{ self::EPSILON }>,
     Chips: M = m![1],
     P = Parameter<m![Width], Chips>,
 > {
+    /// Per-feature gain: a learned scale, [`Ones`](crate::tensor::parameter::Ones) that no
+    /// checkpoint stores, a [`Centered`](crate::functional::normalization::Centered) offset from
+    /// one, or `()` for unit gain.
     pub weight: P,
+    /// Added to the mean square: an [`F32`] fixed when the kernel compiles, or a scalar on device.
+    pub epsilon: E,
     pub features: PhantomData<(Width, Chips)>,
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, P> RmsNorm<Width, EPSILON, Chips, P> {
+impl<Width: AxisName, const EPSILON: usize, Chips: M, P> RmsNorm<Width, F32<EPSILON>, Chips, P> {
     /// Retain one learned BF16 scale per feature on the same chip mapping as the input.
     pub const fn new(weight: P) -> Self {
         Self {
             weight,
+            epsilon: F32,
             features: PhantomData,
         }
-    }
-
-    /// Borrow the retained per-feature scale.
-    pub fn weight(&self) -> &P {
-        &self.weight
     }
 }
 
 /// A copy reading the same scale; written out, as device code cannot clone a `PhantomData`.
 impl<Width: AxisName, const EPSILON: usize, Chips: M, P: Clone> Clone
-    for RmsNorm<Width, EPSILON, Chips, P>
+    for RmsNorm<Width, F32<EPSILON>, Chips, P>
 {
     fn clone(&self) -> Self {
         Self::new(self.weight.clone())
@@ -56,63 +57,16 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, P: Clone> Clone
 }
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M> Default
-    for RmsNorm<Width, EPSILON, Chips, ()>
+    for RmsNorm<Width, F32<EPSILON>, Chips, ()>
 {
     fn default() -> Self {
         Self::new(())
     }
 }
 
-/// An [`RmsNorm`] of unit gain, whose checkpoint stores no weight: it multiplies by a vector of
-/// ones a load places, held as `T`, so it runs the learned norm's kernel.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct UnitRmsNorm<
-    Width: AxisName,
-    const EPSILON: usize = { self::EPSILON },
-    Chips: M = m![1],
-    T = HbmTensor<bf16, Chips, m![Width]>,
->(pub RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>);
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M> UnitRmsNorm<Width, EPSILON, Chips> {
-    /// The norm multiplying by `ones`, which must hold one in every feature.
-    pub const fn new(ones: Parameter<m![Width], Chips>) -> Self {
-        Self(RmsNorm::new(ones))
-    }
-}
-
-/// Typed RMS contract with runtime epsilon, FP32 statistics and source-dtype output.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct Rms<Weight, Epsilon> {
-    /// Per-feature gain: a learned scale, a [`Centered`](crate::functional::normalization::Centered) offset from one, or `()`
-    /// for unit gain.
-    pub weight: Weight,
-    /// Device-resident scalar added to the mean square.
-    pub epsilon: Epsilon,
-}
-
-impl<Weight, Epsilon> Rms<Weight, Epsilon> {
-    pub fn new(weight: Weight, epsilon: Epsilon) -> Self {
-        Self { weight, epsilon }
-    }
-}
-
-impl<I, Width: AxisName, const EPSILON: usize, Chips: M, T> crate::Module<I>
-    for UnitRmsNorm<Width, EPSILON, Chips, T>
-where
-    RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>: crate::Module<I>,
-{
-    type Output = <RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>> as crate::Module<I>>::Output;
-
-    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
-        Module::forward(&self.0, device, input)
-    }
-}
-
 impl<D: Scalar, Source: Scalar, Width: AxisName, Count: AxisName, Chips: M + 'static>
     Module<&HbmTensor<Source, Chips, m![Count, Width]>>
-    for Rms<HbmTensor<D, Chips, m![Width]>, HbmTensor<f32, Chips, m![1]>>
+    for RmsNorm<Width, HbmTensor<f32, Chips, m![1]>, Chips, HbmTensor<D, Chips, m![Width]>>
 {
     type Output = HbmTensor<Source, Chips, m![Count, Width]>;
 
@@ -126,7 +80,7 @@ impl<D: Scalar, Source: Scalar, Width: AxisName, Count: AxisName, Chips: M + 'st
 }
 
 impl<Width: AxisName, Chips: M, Weight> Module<&HbmTensor<bf16, Chips, m![Width]>>
-    for Rms<Weight, Epsilon<Chips>>
+    for RmsNorm<Width, Epsilon<Chips>, Chips, Weight>
 where
     for<'r> (
         &'r Spread<Width, Single, Chips>,
@@ -149,7 +103,8 @@ where
 }
 
 impl<Width: AxisName, Rows: AxisName, Chips: M, Weight>
-    Module<&HbmTensor<bf16, Chips, m![Rows, Width]>> for Rms<Weight, Epsilon<Chips>>
+    Module<&HbmTensor<bf16, Chips, m![Rows, Width]>>
+    for RmsNorm<Width, Epsilon<Chips>, Chips, Weight>
 where
     for<'r> (
         &'r HbmTensor<bf16, Chips, m![Rows, Width]>,
@@ -169,7 +124,7 @@ where
 }
 
 impl<W: AxisName, const EPSILON: usize, C: M, P, R: AxisName, T: AxisName>
-    Module<&Live<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
+    Module<&Live<Rows<R, W, C>, R, T>> for RmsNorm<W, F32<EPSILON>, C, P>
 where
     for<'r> (&'r Spread<W, T, C>, &'r P, F32<EPSILON>):
         normalization::RmsNorm<Output = Spread<W, T, C>>,
@@ -188,7 +143,7 @@ where
 
 /// Rows not on chip yet keep this norm beside them: their next stage applies it panel by panel.
 impl<X, R: AxisName, T: AxisName, Width: AxisName, const EPSILON: usize, Chips: M, P: Clone>
-    Module<Live<X, R, T>> for RmsNorm<Width, EPSILON, Chips, P>
+    Module<Live<X, R, T>> for RmsNorm<Width, F32<EPSILON>, Chips, P>
 {
     type Output = (Live<X, R, T>, Self);
 
@@ -199,7 +154,7 @@ impl<X, R: AxisName, T: AxisName, Width: AxisName, const EPSILON: usize, Chips: 
 
 /// Head-major rows, each head of `Head` features divided by its own root mean square.
 impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: usize>
-    Module<&Major<Count, Width, Head, Chips>> for RmsNorm<Head, EPSILON, Chips, ()>
+    Module<&Major<Count, Width, Head, Chips>> for RmsNorm<Head, F32<EPSILON>, Chips, ()>
 {
     type Output = Major<Count, Width, Head, Chips>;
 
@@ -223,7 +178,7 @@ impl<
     Rows: M + 'static,
     Part: Count + 'static,
     Gain,
-> Module<&'a Parts<D, X, C, S, Rows, Width, Part>> for RmsNorm<Width, EPSILON, X, Gain>
+> Module<&'a Parts<D, X, C, S, Rows, Width, Part>> for RmsNorm<Width, F32<EPSILON>, X, Gain>
 where
     for<'r> (
         &'r Parts<D, X, C, S, Rows, Width, Part>,
@@ -251,7 +206,7 @@ impl<
     S: M,
     Rows: M + 'static,
     Gain: Borrow<DmTensor<bf16, X, C, S, m![Width]>>,
-> Module<&'a Wholes<X, C, S, Rows, Width>> for RmsNorm<Width, EPSILON, X, Gain>
+> Module<&'a Wholes<X, C, S, Rows, Width>> for RmsNorm<Width, F32<EPSILON>, X, Gain>
 {
     type Output = Wholes<X, C, S, Rows, Width>;
 
@@ -264,7 +219,7 @@ impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'sta
     Module<(
         &'a Wholes<X, C, S, Rows, Width>,
         &'a DmTensor<bf16, X, C, S, m![Width]>,
-    )> for RmsNorm<Width, EPSILON, X, ()>
+    )> for RmsNorm<Width, F32<EPSILON>, X, ()>
 {
     type Output = Wholes<X, C, S, Rows, Width>;
 
@@ -281,7 +236,7 @@ impl<'a, Width: AxisName, const EPSILON: usize, X: M, C: M, S: M, Rows: M + 'sta
 }
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Table>
-    Module<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Table>
+    Module<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, F32<EPSILON>, Chips, Table>
 where
     for<'r> (&'r Spread<Width, Single, Chips>, &'r Table, F32<EPSILON>):
         normalization::RmsNorm<Output = Spread<Width, Single, Chips>>,
@@ -300,12 +255,12 @@ where
     }
 }
 
-impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
-    Module<&HbmTensor<D, Chips, m![R, Width]>>
-    for RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, P>
+    Module<&HbmTensor<D, Chips, m![R, Width]>> for RmsNorm<Width, F32<EPSILON>, Chips, P>
 where
     D: MaterializableScalar + FetchCast<f32>,
-    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+    for<'r> (&'r HbmTensor<D, Chips, m![R, Width]>, &'r P, F32<EPSILON>):
+        normalization::RmsNorm<Output = HbmTensor<bf16, Chips, m![R, Width]>>,
 {
     type Output = HbmTensor<bf16, Chips, m![R, Width]>;
 
@@ -320,6 +275,6 @@ where
         device: &mut Device,
         input: &HbmTensor<D, Chips, m![R, Width]>,
     ) -> Self::Output {
-        rms_norm(device, (input, self.weight.tensor(), F32::<EPSILON>))
+        rms_norm(device, (input, &self.weight, F32::<EPSILON>))
     }
 }

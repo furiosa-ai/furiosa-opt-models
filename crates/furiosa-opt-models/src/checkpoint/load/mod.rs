@@ -276,18 +276,20 @@ mod tests {
     use crate::checkpoint::tree::{HostLeaf, stage};
     use crate::checkpoint::{Checkpoint, Load, Loader, Transfer};
     use crate::{Dtype, Error, Tensor, host};
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::modulation::Modulation;
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::video::registers::{
+        RegisterShape, Registers, Run,
+    };
     use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, split, video};
     use furiosa_opt_kernels::modules::activation::SwiGlu;
-    use furiosa_opt_kernels::modules::diffusion::HeadModulation;
     use furiosa_opt_kernels::modules::feedforward::Mlp;
     use furiosa_opt_kernels::modules::language::{Classifier, Embedding, Greedy};
     use furiosa_opt_kernels::modules::linear::grouped::Grouped;
-    use furiosa_opt_kernels::modules::linear::joint::{Joint, Projection};
-    use furiosa_opt_kernels::modules::linear::{Linear, Sharded};
+    use furiosa_opt_kernels::modules::linear::{Joint, JointWeight, Linear, Sharded};
     use furiosa_opt_kernels::modules::lora::{GateUp, RANK, Term};
     use furiosa_opt_kernels::modules::normalization::head::{HeadNorm, Replicated};
-    use furiosa_opt_kernels::modules::vision::{RegisterShape, Registers, Run};
-    use furiosa_opt_kernels::tensor::memory::Visit;
+    use furiosa_opt_kernels::tensor::Weight;
+    use furiosa_opt_kernels::tensor::memory::{Dram, Visit};
     use furiosa_opt_kernels::tensor::quantization::{
         Activations, BlockScales, Cancelled, InputScales, Quantization, ScalePoint, Scaled,
         WeightShape,
@@ -493,7 +495,7 @@ mod tests {
             ),
             (
                 "joined attention",
-                digest::<Projection<Linear<Hidden, Joint<Width>, m![2]>, Head>>(
+                digest::<Linear<JointWeight<Weight<Hidden, Joint<Width>, m![2]>, Head>>>(
                     plain(),
                     &[("qkv_proj.weight", &[384, 128], BF16, Values)],
                 ),
@@ -501,7 +503,7 @@ mod tests {
             ),
             (
                 "gate and up",
-                digest::<Mlp<Linear<Hidden, Joined>, SwiGlu, Linear<Inner, Hidden>>>(
+                digest::<Mlp<Linear<Weight<Hidden, Joined>>, SwiGlu, Linear<Weight<Inner, Hidden>>>>(
                     plain(),
                     gate_up,
                 ),
@@ -512,24 +514,28 @@ mod tests {
                 digest::<
                     Mlp<
                         Linear<
-                            Hidden,
-                            Joined,
-                            Chip,
-                            Scaled<
-                                Leaf<f8e4m3, m![Joined, Hidden]>,
-                                Leaf<f32, m![Joined, 1 # 8]>,
-                                { Quantization::Fp8Channel },
+                            Weight<
+                                Hidden,
+                                Joined,
+                                Chip,
+                                Scaled<
+                                    Leaf<f8e4m3, m![Joined, Hidden]>,
+                                    Leaf<f32, m![Joined, 1 # 8]>,
+                                    { Quantization::Fp8Channel },
+                                >,
                             >,
                         >,
                         SwiGlu,
                         Linear<
-                            Inner,
-                            Hidden,
-                            Chip,
-                            Scaled<
-                                Leaf<f8e4m3, m![Hidden, Inner]>,
-                                Leaf<f32, m![Hidden, 1 # 8]>,
-                                { Quantization::Fp8Channel },
+                            Weight<
+                                Inner,
+                                Hidden,
+                                Chip,
+                                Scaled<
+                                    Leaf<f8e4m3, m![Hidden, Inner]>,
+                                    Leaf<f32, m![Hidden, 1 # 8]>,
+                                    { Quantization::Fp8Channel },
+                                >,
                             >,
                         >,
                     >,
@@ -656,7 +662,7 @@ mod tests {
             ),
             (
                 "head modulation",
-                digest::<HeadModulation<Hidden, Width, 0, m![2]>>(
+                digest::<Modulation<0, Hidden, Width, m![2], Dram>>(
                     plain(),
                     &[
                         ("weight", &[256, 128], BF16, Values),

@@ -7,8 +7,8 @@
 use crate::Module;
 use crate::modules::activation::Softplus;
 use crate::modules::elementwise::{Add, Convert as Cast};
-use crate::modules::linear::Affine;
-use crate::modules::normalization::Rms;
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
 use crate::modules::recurrent::Ssm;
 use crate::modules::recurrent::{CausalConvolution, SelectiveScan};
 use crate::modules::{language, recurrent, residual};
@@ -180,7 +180,7 @@ type Layer<
     Add,
 >;
 
-pub type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
+pub type Norm<Width> = RmsNorm<Width, Scalar<f32>, m![1], HbmTensor<bf16, m![1], m![Width]>>;
 
 /// The time steps are `softplus(dt_proj(x_proj(x)))`, as HF's slow path computes them.
 pub type Mixer<
@@ -192,7 +192,7 @@ pub type Mixer<
     const BIAS: usize,
     const CONVOLUTION_BIAS: usize,
 > = Mamba<
-    Affine<
+    linear::Linear<
         HbmTensor<bf16, m![1], m![2, Intermediate, Width]>,
         [HbmTensor<bf16, m![1], m![2, Intermediate]>; BIAS],
     >,
@@ -211,7 +211,7 @@ pub type Mixer<
 >;
 
 pub type Linear<In, Out, const BIAS: usize = 0, D = bf16> =
-    Affine<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; BIAS]>;
+    linear::Linear<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; BIAS]>;
 
 pub type Head<Width, Vocabulary> = CastHead<Linear<Width, Vocabulary>>;
 

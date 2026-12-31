@@ -1,6 +1,7 @@
 //! [`Load`] implementations for MiniMax H3 audio decoder and BigVGAN structs.
 
 mod activation;
+mod transpose;
 mod waveform;
 
 use crate::Error;

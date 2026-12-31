@@ -15,7 +15,7 @@ use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::{Reduce, TopK};
 use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
@@ -40,8 +40,8 @@ pub type Qwen3MoeForCausalLM<
             attention::Positioned<
                 attention::NormalizedQkv<
                     Qkv<H, Q, K>,
-                    RmsNorm<Head, EPSILON>,
-                    RmsNorm<Head, EPSILON>,
+                    RmsNorm<Head, F32<EPSILON>>,
+                    RmsNorm<Head, F32<EPSILON>>,
                 >,
                 Rotary<Head>,
             >,
@@ -76,7 +76,7 @@ type Qkv<H, Q, K> = attention::Projection<
 
 type Projection<H, Width, Count> = ProjectedHeads<Linear<H, Width>, m![Count, Head]>;
 
-type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
+type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
 type Attend<Q, K> = DotProduct<
     PhantomData<(K, Groups<Q, K>, Head)>,
@@ -87,7 +87,7 @@ type Attend<Q, K> = DotProduct<
 type Router<H, const E: usize, const S: usize> =
     NormalizedRouter<H, Gate<H, E>, TopK<ExpertCount<E>, Selected<S>>>;
 
-type Gate<H, const E: usize> = Affine<
+type Gate<H, const E: usize> = linear::Linear<
     HbmTensor<bf16, m![1], m![{Symbol<ExpertCount<E>>}, H]>,
     [HbmTensor<bf16, m![1], m![{Symbol<ExpertCount<E>>}]>; 0],
 >;
@@ -95,12 +95,12 @@ type Gate<H, const E: usize> = Affine<
 type ExpertMlp<H, I, const E: usize> =
     feedforward::ExpertMlp<Experts<H, I, E>, Silu, Experts<H, I, E>, Multiply, Experts<I, H, E>>;
 
-type Norm<H> = RmsNorm<H, EPSILON>;
+type Norm<H> = RmsNorm<H, F32<EPSILON>>;
 
 type HeadProjection<H, V> = RowHead<H, V, HeadMatrix<H, V>>;
 
 type HeadMatrix<H, V> =
-    Affine<HbmTensor<bf16, m![1], m![V, H]>, [HbmTensor<bf16, m![1], m![V]>; 0]>;
+    linear::Linear<HbmTensor<bf16, m![1], m![V, H]>, [HbmTensor<bf16, m![1], m![V]>; 0]>;
 
 pub const LAYERS: usize = 48;
 pub const EXPERTS: usize = 128;

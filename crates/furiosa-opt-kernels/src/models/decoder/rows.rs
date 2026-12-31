@@ -15,10 +15,11 @@ use crate::functional::rotary::Rotation;
 use crate::modules::attention;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Argmax, Embedding, Greedy};
-use crate::modules::linear::{Affine, Linear};
+use crate::modules::linear::Linear;
 use crate::modules::rotary::Rotary;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
+use crate::tensor::Weight;
 use crate::tensor::cache::Blocks;
 use crate::tensor::layout::{Eight, Single};
 use crate::tensor::live::Live;
@@ -152,7 +153,7 @@ where
 }
 
 /// Each row's BF16 projection.
-impl<I: AxisName, O: AxisName> Module<&Rows<I>> for Together<Linear<I, O>> {
+impl<I: AxisName, O: AxisName> Module<&Rows<I>> for Together<Linear<Weight<I, O>>> {
     type Output = Rows<O>;
 
     fn forward(&self, device: &mut Device, rows: &Rows<I>) -> Rows<O> {
@@ -164,7 +165,7 @@ impl<I: AxisName, O: AxisName> Module<&Rows<I>> for Together<Linear<I, O>> {
 
 /// Each row's BF16 projection of its heads, read as one row of features.
 impl<Heads: AxisName, Head: AxisName, I: AxisName, O: AxisName> Module<&HeadRows<Heads, Head>>
-    for Together<Linear<I, O>>
+    for Together<Linear<Weight<I, O>>>
 {
     type Output = Rows<O>;
 
@@ -180,7 +181,7 @@ impl<Heads: AxisName, Head: AxisName, I: AxisName, O: AxisName> Module<&HeadRows
 
 /// Each row's token: every row is projected, since the head's cost is its vocabulary weight's.
 impl<H: AxisName, V: AxisName, W, B, I> Module<&Rows<H>>
-    for Together<Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>>
+    for Together<Greedy<H, V, Linear<W, B>, Argmax<V, Chip, I>>>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,

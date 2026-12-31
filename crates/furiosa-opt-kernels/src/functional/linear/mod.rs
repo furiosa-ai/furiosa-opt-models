@@ -48,9 +48,6 @@ where
 /// The lane groups of `Rows`, spelled as a mapping so that a row type naming them names `Rows`.
 pub(crate) type Groups<Rows> = m![Rows / ({ Symbol<Lanes<Rows>> })];
 
-/// Projected rows in the resident contraction's native mapping.
-pub(crate) type Projected<In, Out, Rows> = kernel::Result<In, Out, Rows>;
-
 /// The first token of the highest score, in every row.
 #[inline(always)]
 pub fn argmax<A: Argmax>(device: &mut Device, args: A) -> A::Output {
@@ -74,6 +71,7 @@ pub(crate) mod tests {
     use crate::functional::normalization::tests::{blocked, random as values};
     use crate::modules::linear::Linear;
     use crate::primitives::{Transport, contramap};
+    use crate::tensor::Weight;
     use crate::tensor::layout::{Eight, Single, Sixteen};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
@@ -106,12 +104,15 @@ pub(crate) mod tests {
             let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
             let widened = |values: &[bf16]| values.iter().map(|v| v.to_f32()).collect::<Vec<f32>>();
             let (rows, coefficients) = (widened(&inputs), widened(&weight));
-            let linear: Linear<In, Out> = Linear::new(Parameter::new(
-                HostTensor::<bf16, m![Out, In]>::from_vec(weight)
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-            ));
+            let linear: Linear<Weight<In, Out>> = Linear::new(
+                Parameter::new(
+                    HostTensor::<bf16, m![Out, In]>::from_vec(weight)
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
+                ),
+                (),
+            );
             let input = HostTensor::<bf16, m![R, In]>::from_vec(inputs)
                 .to_hbm::<Chip, m![R, In]>(&mut device.pdma)
                 .await
@@ -158,7 +159,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|v| v.to_f32() * 4.0)
                 .collect();
-            let linear = modules::linear::Affine::new(
+            let linear = modules::linear::Linear::new(
                 HostTensor::<bf16, m![Out, In]>::from_vec(weight.clone())
                     .to_hbm::<Chip, m![Out, In]>(&mut device.pdma)
                     .await
@@ -240,7 +241,7 @@ pub(crate) mod tests {
     fn project_rows<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
         rows: &Index,
-        dense: &modules::linear::Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()>,
+        dense: &modules::linear::Linear<HbmTensor<bf16, Chip, m![Out, In]>, ()>,
         input: &Rows<In, Out, R>,
     ) -> Projected<Out, R> {
         let value = contramap::<
@@ -261,7 +262,7 @@ pub(crate) mod tests {
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(Count::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
         let expected = oracle(&inputs, &weight, In::SIZE);
-        let qkv = modules::linear::Affine::new(
+        let qkv = modules::linear::Linear::new(
             HostTensor::<bf16, m![Out, In]>::from_vec(weight)
                 .to_hbm(&mut device.pdma)
                 .await
@@ -334,7 +335,7 @@ pub(crate) mod tests {
     async fn counts_groups<In: AxisName, Out: AxisName>() {
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
-        let qkv = modules::linear::Affine::new(
+        let qkv = modules::linear::Linear::new(
             HostTensor::<bf16, m![Out, In]>::from_vec(weight)
                 .to_hbm(&mut device.pdma)
                 .await
@@ -407,7 +408,7 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn project_hbm<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &Linear<In, Out>,
+        linear: &Linear<Weight<In, Out>>,
         input: &HbmTensor<bf16, Chip, m![R, In]>,
     ) -> HbmTensor<bf16, Chip, m![R, Out]> {
         linear.forward(device, input)
@@ -481,7 +482,7 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn project_biased<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &modules::linear::Affine<
+        linear: &modules::linear::Linear<
             HbmTensor<bf16, Chip, m![Out, In]>,
             HbmTensor<f32, Chip, m![Out]>,
         >,
@@ -492,7 +493,7 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn project_unrounded<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &modules::linear::Affine<
+        linear: &modules::linear::Linear<
             HbmTensor<bf16, Chip, m![Out, In]>,
             HbmTensor<f32, Chip, m![Out]>,
         >,
@@ -518,7 +519,7 @@ pub(crate) mod tests {
             .iter()
             .map(|v| v.to_f32() * 4.0)
             .collect();
-        let linear = modules::linear::Affine::new(
+        let linear = modules::linear::Linear::new(
             HostTensor::<bf16, m![Out, In]>::from_vec(weight.clone())
                 .to_hbm::<Chip, m![Out, In]>(&mut device.pdma)
                 .await
@@ -583,7 +584,7 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn project_wide<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &Linear<In, Out>,
+        linear: &Linear<Weight<In, Out>>,
         input: &HbmTensor<bf16, Chip, m![R, In]>,
     ) -> HbmTensor<f32, Chip, m![R, Out]> {
         let mut output = HbmTensor::new();
@@ -613,12 +614,15 @@ pub(crate) mod tests {
                 })
             })
             .collect();
-        let linear: Linear<In, Out> = Linear::new(Parameter::new(
-            HostTensor::<bf16, m![Out, In]>::from_vec(weight)
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap(),
-        ));
+        let linear: Linear<Weight<In, Out>> = Linear::new(
+            Parameter::new(
+                HostTensor::<bf16, m![Out, In]>::from_vec(weight)
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap(),
+            ),
+            (),
+        );
         let input = HostTensor::<bf16, m![R, In]>::from_vec(inputs)
             .to_hbm::<Chip, m![R, In]>(&mut device.pdma)
             .await

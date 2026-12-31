@@ -2,6 +2,8 @@
 //! types, beside one file per norm.
 
 use crate::primitives::hardware::engine::VRF;
+use crate::tensor::Ones;
+use crate::tensor::scalar::F32;
 pub use adaptive::Shift;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -26,6 +28,20 @@ pub trait LayerNorm {
     type Output;
 
     fn execute(self, device: &mut Device) -> Self::Output;
+}
+
+/// A gain of ones is read as the parameter that holds them.
+impl<'p, X, P, const EPSILON: usize> RmsNorm for (X, &'p Ones<P>, F32<EPSILON>)
+where
+    (X, &'p P, F32<EPSILON>): RmsNorm,
+{
+    type Output = <(X, &'p P, F32<EPSILON>) as RmsNorm>::Output;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (rows, Ones(gain), epsilon) = self;
+        rms_norm(device, (rows, gain, epsilon))
+    }
 }
 
 /// VRF bytes of one row's scalar: eight FP32 lanes.

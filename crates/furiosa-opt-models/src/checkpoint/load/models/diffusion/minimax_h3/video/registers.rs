@@ -1,9 +1,11 @@
-//! [`Load`] of the learned rows an image encoder adds to its patches.
+//! [`Load`] of the learned rows a stream keeps among its tokens.
 
 use crate::Error;
 use crate::checkpoint::load::Target;
 use crate::checkpoint::{Load, Loader, Reader};
-use furiosa_opt_kernels::modules::vision::{RegisterShape, Registers};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::video::registers::{
+    RegisterShape, Registers,
+};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

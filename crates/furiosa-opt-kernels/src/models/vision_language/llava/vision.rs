@@ -8,7 +8,7 @@ use crate::modules::elementwise::Convert as Cast;
 use crate::modules::feedforward::Mlp;
 use crate::modules::indexing::Gather;
 use crate::modules::language::SelectRow;
-use crate::modules::linear::Affine;
+use crate::modules::linear;
 use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 
@@ -57,7 +57,8 @@ where
     }
 }
 
-type Linear<I, O> = Affine<HbmTensor<f32, m![1], m![O, I]>, [HbmTensor<f32, m![1], m![O]>; 1]>;
+type Linear<I, O> =
+    linear::Linear<HbmTensor<f32, m![1], m![O, I]>, [HbmTensor<f32, m![1], m![O]>; 1]>;
 
 /// RGB image in channel, row, column order.
 pub type Pixels = vision::Pixels<Channels, Height, Width>;

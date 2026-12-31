@@ -217,8 +217,9 @@ mod tests {
     use crate::Module;
     use crate::functional::attention::geometry::Hidden;
     use crate::functional::normalization::tests::random;
-    use crate::modules::normalization::Rms;
+    use crate::modules::normalization::RmsNorm;
     use crate::tests::DEVICE;
+    use core::marker::PhantomData;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
@@ -226,7 +227,11 @@ mod tests {
     type Row = HbmTensor<bf16, m![1], m![Width]>;
 
     #[device(chip = 1)]
-    fn centered(device: &mut Device, norm: &Rms<Centered<Row>, Epsilon>, input: &Row) -> Row {
+    fn centered(
+        device: &mut Device,
+        norm: &RmsNorm<Width, Epsilon, m![1], Centered<Row>>,
+        input: &Row,
+    ) -> Row {
         norm.forward(device, input)
     }
 
@@ -259,18 +264,19 @@ mod tests {
                 .into_iter()
                 .map(|v| bf16::from_f32(v.to_f32() * scale))
                 .collect();
-            let norm = Rms::new(
-                Centered(
+            let norm = RmsNorm {
+                weight: Centered(
                     HostTensor::<bf16, m![Width]>::from_vec(offsets.clone())
                         .to_hbm(&mut device.pdma)
                         .await
                         .unwrap(),
                 ),
-                HostTensor::<f32, m![1 # 8]>::from_vec(vec![epsilon; 8])
+                epsilon: HostTensor::<f32, m![1 # 8]>::from_vec(vec![epsilon; 8])
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
-            );
+                features: PhantomData,
+            };
             let tensor = HostTensor::<bf16, m![Width]>::from_vec(input.clone())
                 .to_hbm(&mut device.pdma)
                 .await

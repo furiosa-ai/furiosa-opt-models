@@ -1,12 +1,13 @@
 //! Per-head `[query, key, value]` projection composition.
 
-use super::{AttentionWidth, Chips, HeadWidth, Hidden, Major, Normalized};
+use super::{AttentionWidth, Chips, Hidden, Major, Normalized};
 use crate::Module;
 use crate::modules::attention;
-use crate::modules::linear::PerHead;
+use crate::modules::linear::Linear;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use core::borrow::Borrow;
 use core::fmt;
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// Three projections replicated on `C`, each retained in the memory selected by `X`.
@@ -16,11 +17,12 @@ pub type Projection<C = Chips, X = Dram> = Fused<
     <X as Memory>::Tensor<f32, C, BiasLayout>,
 >;
 
-/// Conversion owns no alternate numerical path: the children are public `PerHead` leaves.
+/// Biased projections whose output rows come out head-major, each head's features in order.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Fused<C: M, T, B> {
-    pub projection: attention::Projection<Part<C, T, B>>,
+    pub projection: attention::Projection<Linear<T, B>>,
+    pub shape: PhantomData<fn() -> C>,
 }
 
 impl<C: M, T, B> fmt::Debug for Fused<C, T, B> {
@@ -37,11 +39,21 @@ where
     type Output = (Major<C>, Major<C>, Major<C>);
 
     fn forward(&self, device: &mut Device, input: &Normalized<C>) -> Self::Output {
-        self.projection.forward(device, input)
+        let project = |device: &mut Device, part: &Linear<T, B>| -> Major<C> {
+            let mut heads = HbmTensor::new();
+            part.forward(device, (input, &mut heads));
+            heads
+        };
+        let attention::Projection {
+            q_proj,
+            k_proj,
+            v_proj,
+        } = &self.projection;
+        let query = project(&mut *device, q_proj);
+        let key = project(&mut *device, k_proj);
+        (query, key, project(device, v_proj))
     }
 }
-
-type Part<C, T, B> = PerHead<Hidden, AttentionWidth, HeadWidth, C, T, B>;
 
 pub type WeightLayout = m![AttentionWidth, Hidden];
 pub type BiasLayout = m![AttentionWidth];
