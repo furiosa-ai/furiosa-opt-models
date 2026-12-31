@@ -231,8 +231,8 @@ impl<
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::models::diffusion::minimax_h3::text::causal::Causal;
-    use crate::models::diffusion::minimax_h3::text::request::diagonal_mask;
+    use crate::models::diffusion::minimax_h3::text_encoder::Causal;
+    use crate::models::diffusion::minimax_h3::text_encoder::diagonal_mask;
     use crate::tensor::scalar::Index;
     use furiosa_opt_std::runtime::launch;
 

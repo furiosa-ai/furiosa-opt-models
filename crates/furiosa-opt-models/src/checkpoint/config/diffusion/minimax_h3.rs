@@ -4,9 +4,11 @@ use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::{Refusal, fixed, parse, positive};
 use crate::checkpoint::pipeline::{Component, INDEX};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::modulation::{Modulations, ShiftScale};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
+    Modulations, ShiftScale, split,
+};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    audio, denoiser, embeddings, split, text, transformer, video,
+    audio_vae, text_encoder, transformer, video_vae,
 };
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
@@ -129,8 +131,8 @@ fn transformer(config: &Value) -> Result<f32, Refusal> {
     }
     let read: Transformer = parse(config)?;
     for (field, found, compiled) in [
-        ("hidden_size", read.hidden_size, embeddings::Width::SIZE),
-        ("num_layers", read.num_layers, denoiser::DEPTH),
+        ("hidden_size", read.hidden_size, transformer::Width::SIZE),
+        ("num_layers", read.num_layers, transformer::DEPTH),
         ("token_refiner_num_layers", read.token_refiner_num_layers, 2),
         (
             "num_attention_heads",
@@ -151,9 +153,9 @@ fn transformer(config: &Value) -> Result<f32, Refusal> {
         (
             "audio_latents_dim",
             read.audio_latents_dim,
-            embeddings::Latent::SIZE,
+            transformer::Latent::SIZE,
         ),
-        ("text_dim", read.text_dim, embeddings::Condition::SIZE),
+        ("text_dim", read.text_dim, transformer::Condition::SIZE),
         (
             "timestep_input_dim",
             read.timestep_input_dim,
@@ -162,22 +164,22 @@ fn transformer(config: &Value) -> Result<f32, Refusal> {
         (
             "time_embed_hidden_size",
             read.time_embed_hidden_size,
-            embeddings::Width::SIZE,
+            transformer::Width::SIZE,
         ),
         (
             "time_embed_dim",
             read.time_embed_dim,
-            embeddings::Time::SIZE,
+            transformer::Time::SIZE,
         ),
         (
             "adaln_out_features",
             read.adaln_out_features,
-            <Modulations<embeddings::Width>>::SIZE,
+            <Modulations<transformer::Width>>::SIZE,
         ),
         (
             "final_adaln_out_features",
             read.final_adaln_out_features,
-            <ShiftScale<embeddings::Width>>::SIZE,
+            <ShiftScale<transformer::Width>>::SIZE,
         ),
         ("rope_inv_freq_len", read.rope_inv_freq_len, 16),
     ] {
@@ -234,27 +236,27 @@ impl TextEncoder {
         let nested = Some(&config["text_config"]).filter(|nested| !nested.is_null());
         let read: Language = parse(nested.unwrap_or(config))?;
         for (field, found, compiled) in [
-            ("hidden_size", read.hidden_size, text::Hidden::SIZE),
+            ("hidden_size", read.hidden_size, text_encoder::Hidden::SIZE),
             (
                 "num_attention_heads",
                 read.num_attention_heads,
-                text::Queries::SIZE,
+                text_encoder::Queries::SIZE,
             ),
             (
                 "num_key_value_heads",
                 read.num_key_value_heads,
-                text::KvHeads::SIZE,
+                text_encoder::KvHeads::SIZE,
             ),
-            ("head_dim", read.head_dim, text::Head::SIZE),
+            ("head_dim", read.head_dim, text_encoder::Head::SIZE),
             (
                 "intermediate_size",
                 read.intermediate_size,
-                text::Intermediate::SIZE,
+                text_encoder::Intermediate::SIZE,
             ),
         ] {
             fixed(field, found, compiled)?;
         }
-        let rows = text::Vocabulary::SIZE;
+        let rows = text_encoder::Vocabulary::SIZE;
         fixed("vocab_size", read.vocab_size.unwrap_or(rows), rows)?;
         let layers = read.num_hidden_layers.get();
         if layers < Self::READ_LAYERS {
@@ -351,9 +353,9 @@ fn video_source(config: &Value) -> Result<(), Refusal> {
     fixed("quantization_config", read.quantization_config, None)?;
     let decoder = read.vit_decoder_kwargs;
     let checked = || {
-        fixed("dim_head", decoder.dim_head, video::HeadWidth::SIZE)?;
-        fixed("heads", decoder.heads, video::Heads::SIZE)?;
-        fixed("num_layers", decoder.num_layers, video::DEPTH)?;
+        fixed("dim_head", decoder.dim_head, video_vae::HeadWidth::SIZE)?;
+        fixed("heads", decoder.heads, video_vae::Heads::SIZE)?;
+        fixed("num_layers", decoder.num_layers, video_vae::DEPTH)?;
         fixed("rope_theta", decoder.rope_theta, 100.0)?;
         fixed("rope_dim_ratio", decoder.rope_dim_ratio, 0.75)?;
         fixed("norm_type", decoder.norm_type.as_str(), "rms_norm")?;
@@ -382,10 +384,14 @@ fn audio(config: &Value) -> Result<Statistics<32>, Refusal> {
     fixed(
         "latent_channels",
         read.latent_channels,
-        embeddings::Latent::SIZE,
+        transformer::Latent::SIZE,
     )?;
     fixed("sample_rate", read.sample_rate, 32_000)?;
-    fixed("output_channel", read.output_channel, audio::Stereo::SIZE)?;
+    fixed(
+        "output_channel",
+        read.output_channel,
+        audio_vae::Stereo::SIZE,
+    )?;
     Statistics::read(config)
 }
 
@@ -411,12 +417,12 @@ fn audio_source(document: &Value) -> Result<(), Refusal> {
     let rates = decoder.decoder_rates.as_slice();
     let checked = || {
         fixed("decoder_type", decoder.decoder_type.as_str(), "bigvgan")?;
-        fixed("decoder_dim", decoder.decoder_dim, audio::C1024::SIZE)?;
+        fixed("decoder_dim", decoder.decoder_dim, audio_vae::C1024::SIZE)?;
         fixed("decoder_rates", rates, &[5, 5, 2, 2, 2, 2, 2][..])?;
         fixed(
             "vae_latent_channels",
             decoder.vae_latent_channels,
-            embeddings::Latent::SIZE,
+            transformer::Latent::SIZE,
         )?;
         fixed("latent_dim", decoder.latent_dim, 2048)
     };

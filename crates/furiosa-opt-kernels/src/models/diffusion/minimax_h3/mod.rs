@@ -11,15 +11,7 @@ pub use crate::functional::rotary::Rotation;
 #[doc(inline)]
 pub use crate::functional::shape::packed::{RowInputs, RowLayout, Span};
 
-pub mod audio;
-pub mod block;
-pub mod denoiser;
-pub mod embeddings;
-mod final_norm;
-pub mod geometry;
-pub mod modulation;
-mod schedule;
-pub mod split;
-pub mod text;
+pub mod audio_vae;
+pub mod text_encoder;
 pub mod transformer;
-pub mod video;
+pub mod video_vae;

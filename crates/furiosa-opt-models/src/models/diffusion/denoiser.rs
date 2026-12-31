@@ -9,25 +9,24 @@ use crate::Error;
 use crate::checkpoint::tree::borrow;
 use crate::models::forward;
 use crate::tensor::alias;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::block::{
-    self, BlockWeights, EmbeddedTimeHbm, Enter, HIDDEN_BYTES, Leave, PackedHbm, TimeHbm,
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::block::{
+    self, BlockWeights, EmbeddedTime as EmbeddedTimeHbm, Enter, HIDDEN_BYTES, Leave,
+    Packed as PackedHbm, TimeTable,
 };
-use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{
-    self as model, DEPTH,
-    launch::{self as stage, EmbeddedTime},
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
+    self, Chips, DEPTH, EmbeddedTime,
 };
-use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, Launched, Submitted};
 use tracing::instrument::Instrumented;
 
-pub(super) use block::HiddenHbm as Hidden;
-pub(super) use stage::Times;
-pub(super) type Video = stage::Video<VideoRows>;
-pub(super) type Audio = stage::Audio<AudioRows>;
+pub(super) use block::Hidden;
+pub(super) use transformer::Times;
+pub(super) type Video = transformer::Video<VideoRows>;
+pub(super) type Audio = transformer::Audio<AudioRows>;
 /// Joint rows a row at a time, as the embeddings write them and the heads read them.
-type Packed = stage::Hidden<JointRows>;
+type Packed = transformer::Hidden<JointRows>;
 
 type Work = Submitted<Instrumented<Launched<()>>>;
 
@@ -42,7 +41,7 @@ impl AxisName for TimeWords {
 
 /// Bytes of a chip's embedded timesteps, which its activated ones follow.
 const EMBEDDED_BYTES: usize = EmbeddedTime::size() / Chips::SIZE;
-const ACTIVE_BYTES: usize = TimeHbm::size() / Chips::SIZE;
+const ACTIVE_BYTES: usize = TimeTable::size() / Chips::SIZE;
 
 /// A step's timesteps as one tensor: embedded for the heads, then activated for the blocks.
 pub(super) type Time = HbmTensor<f32, Chips, m![TimeWords]>;
@@ -51,7 +50,7 @@ fn embedded<E: M>(time: &HbmBuffer) -> Result<HbmTensor<f32, Chips, E>, Error> {
     Ok(alias(time, ..EMBEDDED_BYTES)?)
 }
 
-fn active(time: &HbmBuffer) -> Result<TimeHbm, Error> {
+fn active(time: &HbmBuffer) -> Result<TimeTable, Error> {
     Ok(alias(time, EMBEDDED_BYTES..)?)
 }
 
@@ -71,7 +70,7 @@ pub(super) struct Sample {
 pub(super) fn prime(device: &Device) -> Result<(), Error> {
     Loadable::<(
         &mut Device,
-        &model::Embeddings<&Dram>,
+        &transformer::Embeddings<&Dram>,
         ((&Times, (&Video, &Audio), &Text), &Rows),
     )>::load(forward, device)?;
     Loadable::<(
@@ -82,12 +81,12 @@ pub(super) fn prime(device: &Device) -> Result<(), Error> {
     Loadable::<(
         &mut Device,
         &BlockWeights,
-        (&block::Request, &Hidden, &TimeHbm),
+        (&block::Request, &Hidden, &TimeTable),
     )>::load(forward, device)?;
     Loadable::<(&mut Device, &Leave, (&block::Request, &Hidden))>::load(forward, device)?;
     Loadable::<(
         &mut Device,
-        &model::Heads<&Dram>,
+        &transformer::VelocityHeads<&Dram>,
         ((&Packed, &EmbeddedTime), &Rows),
     )>::load(forward, device)?;
     Ok(())
@@ -110,7 +109,7 @@ pub(super) fn workspace_bytes(device: &Device) -> usize {
 /// Queues every stage in order through two slots of joint rows, so the device never waits for the
 /// host between them.
 pub(super) async fn step(
-    parameters: &model::Denoiser<Dram>,
+    parameters: &transformer::Denoiser<Dram>,
     device: &mut Device,
     request: &Request,
     text: &Text,
@@ -163,7 +162,7 @@ pub(super) async fn step(
 
 /// Runs only the embedding stage, returning the rows the first block reads and the timesteps.
 pub(super) async fn embed(
-    parameters: &model::Denoiser<Dram>,
+    parameters: &transformer::Denoiser<Dram>,
     device: &mut Device,
     request: &Request,
     text: &Text,
@@ -187,7 +186,7 @@ pub(super) async fn embed(
 
 /// Runs one transformer block over `input` and returns the next hidden rows.
 pub(super) async fn block(
-    parameters: &model::Denoiser<Dram>,
+    parameters: &transformer::Denoiser<Dram>,
     device: &mut Device,
     index: usize,
     request: &Request,
@@ -214,7 +213,7 @@ pub(super) async fn block(
 
 /// Runs the output heads over the final `input` hidden rows.
 pub(super) async fn head(
-    parameters: &model::Denoiser<Dram>,
+    parameters: &transformer::Denoiser<Dram>,
     device: &mut Device,
     request: &Request,
     time: Time,
@@ -237,13 +236,13 @@ pub(super) async fn head(
 }
 
 fn launch_embeddings(
-    parameters: &model::Denoiser<Dram>,
+    parameters: &transformer::Denoiser<Dram>,
     device: &mut Device,
     rows: &Rows,
     (text, sample): (&Text, &Sample),
     (packed, time): (&HbmBuffer, &HbmBuffer),
 ) -> Result<Work, Error> {
-    let model = borrow::<model::Embeddings>(&parameters.embeddings);
+    let model = borrow::<transformer::Embeddings>(&parameters.embeddings);
     let media = (&sample.video, &sample.audio);
     let args = ((&sample.times, media, text), rows);
     let mut output: (Packed, EmbeddedTime) = (alias(packed, ..)?, embedded(time)?);
@@ -299,13 +298,13 @@ fn launch_leave(
 }
 
 fn launch_heads(
-    parameters: &model::Denoiser<Dram>,
+    parameters: &transformer::Denoiser<Dram>,
     device: &mut Device,
     rows: &Rows,
     (packed, time): (&HbmBuffer, &HbmBuffer),
     output: &mut (Video, Audio),
 ) -> Result<Work, Error> {
-    let model = borrow::<model::Heads>(&parameters.heads);
+    let model = borrow::<transformer::VelocityHeads>(&parameters.heads);
     let (input, time): (Packed, EmbeddedTime) = (alias(packed, ..)?, embedded(time)?);
     let args = ((&input, &time), rows);
     Ok(launch(forward, (device, &model, args))

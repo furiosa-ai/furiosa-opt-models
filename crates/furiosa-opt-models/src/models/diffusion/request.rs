@@ -4,18 +4,12 @@
 use super::packing::{AudioRows, JointRows, Packing, TextRows, VideoRows, positions::Positions};
 use super::{condition, occupied};
 use crate::{Error, Tensor};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    RowInputs, RowLayout,
-    block::{
-        self,
-        mapping::{
-            self, Chip, ChipAxis, Head, JoinedCap, KeySpan, KeySpans, LocalCap, ModRows, Ones, Row,
-            RowTile, Time, TimeFeatures,
-        },
-    },
-    denoiser::Denoiser,
-    embeddings::{Chips, Width},
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::block::{
+    self, Chip, ChipAxis, Head, JoinedCap, KeySpan, KeySpans, LocalCap, ModRows, Ones, Row,
+    RowTile, Time, TimeFeatures,
 };
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Chips, Denoiser, Width};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{RowInputs, RowLayout};
 use furiosa_opt_kernels::tensor::{memory::Dram, scalar::Index};
 use furiosa_opt_std::prelude::*;
 use std::sync::{Mutex, PoisonError};
@@ -191,11 +185,11 @@ impl Request {
 
     fn metadata_bytes(device: &Device) -> usize {
         let tables = [
-            mapping::Rotation::size(),
-            mapping::Rotation::size(),
-            mapping::Visible::size(),
-            mapping::Keep::size(),
-            block::TimeHbm::size(),
+            block::Rotation::size(),
+            block::Rotation::size(),
+            block::Visible::size(),
+            block::Keep::size(),
+            block::TimeTable::size(),
         ];
         let counts = [Index::<Chips>::size(); COUNTS];
         occupied(device, tables.into_iter().chain(counts))
@@ -220,7 +214,7 @@ mod tests {
     use super::*;
     use crate::Dtype;
     use crate::models::diffusion::packing::DEFAULT_MAX_TEXT;
-    use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Condition;
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::Condition;
 
     /// The bytes reserved for a request's metadata are those its placement takes.
     #[tokio::test]

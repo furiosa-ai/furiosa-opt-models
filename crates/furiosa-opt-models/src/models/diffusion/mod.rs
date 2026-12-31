@@ -16,7 +16,7 @@ use crate::models::parameters::Ops;
 use crate::models::{Model, Parameters};
 use crate::registry;
 use crate::{Memory, Tensor, device, host};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::Chips;
 use furiosa_opt_std::prelude::*;
 use request::{Prompt, Request};
 use std::collections::BTreeMap;

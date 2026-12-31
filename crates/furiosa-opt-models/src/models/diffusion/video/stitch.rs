@@ -4,11 +4,11 @@ use super::tiling::{
     CLIPS, DECODED_VALUES, FADE_FRAMES, GROUPS, GroupIndex, KEPT_FRAMES, OUTPUT_SHAPE, PIXEL_LEFTS,
     PIXEL_TOPS, SPATIAL_GROUPS, TILE_SHAPE,
 };
-use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
+use super::{Chips, PixelChannels as Patch, TileRows as Rows, video_vae};
 use crate::Error;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, M};
 use std::ops::Range;
-use video::TOKENS;
+use video_vae::TOKENS;
 
 /// Bounded host state for one request; construction allocates all retained pixel buffers.
 /// Tiles and fading frames use fallible reservations. Accepted groups do not allocate another video,

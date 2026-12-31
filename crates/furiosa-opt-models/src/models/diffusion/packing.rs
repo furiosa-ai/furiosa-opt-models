@@ -8,7 +8,7 @@ pub(super) mod positions;
 
 use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::RowLayout;
-pub(super) use furiosa_opt_kernels::models::diffusion::minimax_h3::geometry::{
+pub(super) use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
     AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS, VIDEO_ROWS,
 };
 use furiosa_opt_kernels::tensor::live::Rows;

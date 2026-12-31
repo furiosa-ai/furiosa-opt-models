@@ -276,11 +276,11 @@ mod tests {
     use crate::checkpoint::tree::{HostLeaf, stage};
     use crate::checkpoint::{Checkpoint, Load, Loader, Transfer};
     use crate::{Dtype, Error, Tensor, host};
-    use furiosa_opt_kernels::models::diffusion::minimax_h3::modulation::Modulation;
-    use furiosa_opt_kernels::models::diffusion::minimax_h3::video::registers::{
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Modulation, split};
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
         RegisterShape, Registers, Run,
     };
-    use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, split, video};
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio_vae, video_vae};
     use furiosa_opt_kernels::modules::activation::SwiGlu;
     use furiosa_opt_kernels::modules::feedforward::Mlp;
     use furiosa_opt_kernels::modules::language::{Classifier, Embedding, Greedy};
@@ -683,7 +683,7 @@ mod tests {
             ),
             (
                 "dense convolution",
-                digest::<audio::Unit<audio::C8, audio::K3, 1, Chip>>(
+                digest::<audio_vae::Unit<audio_vae::C8, audio_vae::K3, 1, Chip>>(
                     plain(),
                     &[
                         ("activation.upsample.filter", &[1, 1, 12], FP32, Values),
@@ -711,12 +711,15 @@ mod tests {
             ),
             (
                 "transposed convolution",
-                digest::<audio::Upsample<audio::C16, audio::C8, 2, Chip>>(plain(), normed),
+                digest::<audio_vae::Upsample<audio_vae::C16, audio_vae::C8, 2, Chip>>(
+                    plain(),
+                    normed,
+                ),
                 0x3b38_41a9_3141_30db,
             ),
             (
                 "waveform",
-                digest::<audio::waveform::Waveform<audio::C8>>(
+                digest::<audio_vae::Waveform<audio_vae::C8>>(
                     plain(),
                     &[
                         ("weight_g", &[1, 1, 1], FP32, Scales),
@@ -792,12 +795,12 @@ mod tests {
             ),
             (
                 "video gate",
-                digest::<video::Add<Chip>>(plain(), &[("", &[2048], FP32, Values)]),
+                digest::<video_vae::Add<Chip>>(plain(), &[("", &[2048], FP32, Values)]),
                 0x2692_96cc_3345_7066,
             ),
             (
                 "video norm",
-                digest::<video::FinalNorm<m![2]>>(
+                digest::<video_vae::FinalNorm<m![2]>>(
                     plain(),
                     &[
                         ("weight", &[2048], FP32, Values),
@@ -808,7 +811,7 @@ mod tests {
             ),
             (
                 "video attention",
-                digest::<video::qkv::Projection<m![2]>>(
+                digest::<video_vae::Projection<m![2]>>(
                     plain(),
                     &[
                         ("to_qkv.weight", &[6144, 2048], FP32, Values),
@@ -819,7 +822,7 @@ mod tests {
             ),
             (
                 "video input",
-                digest::<video::input::Input<m![2]>>(
+                digest::<video_vae::Input<m![2]>>(
                     plain(),
                     &[
                         ("post_quant_conv.weight", &[24, 24, 1, 1, 1], FP32, Values),
@@ -831,7 +834,7 @@ mod tests {
                 0xad9c_918b_efcb_93e1,
             ),
         ];
-        let _ = (RANK, std::mem::size_of::<(GateUp<()>, audio::Edge)>());
+        let _ = (RANK, std::mem::size_of::<(GateUp<()>, audio_vae::Edge)>());
         let mut wrong = Vec::new();
         for (name, found, expected) in cases {
             match found {

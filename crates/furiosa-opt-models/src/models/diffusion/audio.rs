@@ -8,32 +8,38 @@ use crate::Error;
 use crate::checkpoint::tree::{borrow, download, overwrite, replace};
 use crate::models::forward;
 use crate::tensor::{Dtype, Tensor, host};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::latent::Latent as Channels;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{self, Stereo};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::Latent as Channels;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::{self, Stereo};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::Chips;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 
 /// Contiguous FP32 architecture latents, before allocation padding.
-const INPUT_SHAPE: [usize; 3] = [Stereo::SIZE, Channels::SIZE, audio::Latent::SAMPLES];
+const INPUT_SHAPE: [usize; 3] = [
+    Stereo::SIZE,
+    Channels::SIZE,
+    audio_vae::LatentFrames::SAMPLES,
+];
 
 /// Contiguous FP32 waveform layout returned by `decode`, with allocation padding removed.
-pub(super) const OUTPUT_SHAPE: [usize; 3] = [Stereo::SIZE, 1, audio::Samples::SAMPLES];
+pub(super) const OUTPUT_SHAPE: [usize; 3] = [Stereo::SIZE, 1, audio_vae::Samples::SAMPLES];
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
-    model: audio::Decoder<Chips, Dram>,
+    model: audio_vae::Decoder<Chips, Dram>,
 }
 
 impl Decoder {
     /// Primes the four-chip audio decoder entry on `device` for already uploaded parameters.
     pub(super) fn new(
-        model: audio::Decoder<Chips, Dram>,
+        model: audio_vae::Decoder<Chips, Dram>,
         device: &mut Device,
     ) -> Result<Self, Error> {
-        Loadable::<(&mut Device, &&audio::Decoder<Chips, &Dram>, &audio::Input)>::load(
-            forward, device,
-        )?;
+        Loadable::<(
+            &mut Device,
+            &&audio_vae::Decoder<Chips, &Dram>,
+            &audio_vae::Input,
+        )>::load(forward, device)?;
         Ok(Self { model })
     }
 
@@ -45,9 +51,9 @@ impl Decoder {
         latents: Latents,
     ) -> Result<Vec<f32>, Error> {
         let latents = latents.pack();
-        let input: audio::Input = latents.to_hbm(&mut device.pdma).await?;
-        let mut waveform = audio::Output::<Chips>::alloc(device)?;
-        let model = borrow::<audio::Decoder>(&self.model);
+        let input: audio_vae::Input = latents.to_hbm(&mut device.pdma).await?;
+        let mut waveform = audio_vae::Output::<Chips>::alloc(device)?;
+        let model = borrow::<audio_vae::Decoder>(&self.model);
         launch(forward, (&mut *device, &&model, &input))
             .output(&mut waveform)
             .await?;
@@ -58,10 +64,11 @@ impl Decoder {
             .to_host(&mut device.pdma)
             .await?;
         let samples =
-            HostTensor::<f32, m![Stereo, { Symbol<audio::Samples> }]>::try_from(host)?.into_vec();
-        let channels = samples.chunks_exact(audio::Samples::SIZE);
+            HostTensor::<f32, m![Stereo, { Symbol<audio_vae::Samples> }]>::try_from(host)?
+                .into_vec();
+        let channels = samples.chunks_exact(audio_vae::Samples::SIZE);
         Ok(channels
-            .flat_map(|channel| &channel[..audio::Samples::SAMPLES])
+            .flat_map(|channel| &channel[..audio_vae::Samples::SAMPLES])
             .copied()
             .collect())
     }
@@ -70,33 +77,33 @@ impl Decoder {
     pub(super) fn to_host(
         &self,
         device: &mut Device,
-    ) -> Result<audio::Decoder<Chips, host::Dram>, Error> {
-        download::<audio::Decoder>(&self.model, device)
+    ) -> Result<audio_vae::Decoder<Chips, host::Dram>, Error> {
+        download::<audio_vae::Decoder>(&self.model, device)
     }
 
     pub(super) fn replace(
         &self,
-        delta: &audio::Decoder<Chips, host::Storage>,
+        delta: &audio_vae::Decoder<Chips, host::Storage>,
         device: &mut Device,
     ) -> Result<Self, Error> {
         Ok(Self {
-            model: replace::<audio::Decoder>(&self.model, delta, device)?,
+            model: replace::<audio_vae::Decoder>(&self.model, delta, device)?,
         })
     }
 
     pub(super) fn overwrite(
         &mut self,
-        delta: &audio::Decoder<Chips, host::Storage>,
+        delta: &audio_vae::Decoder<Chips, host::Storage>,
         device: &mut Device,
     ) -> Result<(), Error> {
-        overwrite::<audio::Decoder>(&mut self.model, delta, device)
+        overwrite::<audio_vae::Decoder>(&mut self.model, delta, device)
     }
 
     /// Bytes a chip gives up for one call, or for the waveform it returns if that takes more.
     pub(super) fn workspace_bytes(device: &Device) -> usize {
         let workspace = [
-            audio::Input::<Chips>::size(),
-            audio::Output::<Chips>::size(),
+            audio_vae::Input::<Chips>::size(),
+            audio_vae::Output::<Chips>::size(),
         ];
         let output = Chips::SIZE * OUTPUT_SHAPE.into_iter().product::<usize>() * size_of::<f32>();
         occupied(device, workspace).max(occupied(device, [output]))
@@ -122,9 +129,9 @@ impl Latents {
     }
 
     /// Each channel's samples, then one zero.
-    fn pack(self) -> HostTensor<f32, m![Stereo, Channels, { Symbol<audio::Latent> }]> {
-        let channels = self.values.chunks_exact(audio::Latent::SAMPLES);
-        let padding = [0.0; audio::Latent::SIZE - audio::Latent::SAMPLES];
+    fn pack(self) -> HostTensor<f32, m![Stereo, Channels, { Symbol<audio_vae::LatentFrames> }]> {
+        let channels = self.values.chunks_exact(audio_vae::LatentFrames::SAMPLES);
+        let padding = [0.0; audio_vae::LatentFrames::SIZE - audio_vae::LatentFrames::SAMPLES];
         HostTensor::from_vec(channels.flat_map(|channel| channel.iter().copied().chain(padding)))
     }
 }

@@ -1,6 +1,6 @@
 //! Fixed-profile tile geometry and latent packing for the video decoder.
 
-use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
+use super::{Chips, PixelChannels as Patch, TileRows as Rows, video_vae};
 use crate::Error;
 use crate::checkpoint::codec::split;
 use crate::checkpoint::config::diffusion::minimax_h3::{
@@ -8,7 +8,7 @@ use crate::checkpoint::config::diffusion::minimax_h3::{
 };
 use crate::tensor::{Dtype, Tensor, host};
 use furiosa_opt_std::prelude::*;
-use video::{Parts, TOKENS};
+use video_vae::{Parts, TOKENS};
 
 /// The fixed request's owned latent values in channel, time, row, column order.
 pub(crate) struct Latents {

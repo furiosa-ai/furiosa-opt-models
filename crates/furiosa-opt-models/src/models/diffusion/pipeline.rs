@@ -13,13 +13,10 @@ use crate::checkpoint::tree::{download, overwrite, replace, upload};
 use crate::models::{Erased, Parameters, parameters, typed};
 use crate::tensor::alias;
 use crate::{Dtype, Error, Memory, Tensor, device, host};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    audio as model_audio,
-    block::HIDDEN_SHAPE,
-    denoiser::{DEPTH, Denoiser},
-    embeddings::{Chips, Condition, Latent as AudioLatent, Patch},
-    video as model_video,
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
+    Chips, Condition, DEPTH, Denoiser, Latent as AudioLatent, Patch, block::HIDDEN_SHAPE,
 };
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio_vae, video_vae};
 use furiosa_opt_kernels::tensor::{live::Rows, memory::Dram};
 use furiosa_opt_std::prelude::*;
 use tokio::sync::Mutex;
@@ -102,9 +99,9 @@ impl Placed {
         } = host;
         let denoiser = upload::<Denoiser>(&host_denoiser, device)?;
         drop(host_denoiser);
-        let video = upload::<model_video::Decoder>(&host_video, device)?;
+        let video = upload::<video_vae::Decoder>(&host_video, device)?;
         drop(host_video);
-        let audio = upload::<model_audio::Decoder>(&host_audio, device)?;
+        let audio = upload::<audio_vae::Decoder>(&host_audio, device)?;
         drop(host_audio);
         condition::prime(device)?;
         denoiser::prime(device)?;

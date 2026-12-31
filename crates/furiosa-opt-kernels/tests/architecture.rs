@@ -40,11 +40,8 @@ const ONE_MODEL: &[&str] = &["src/modules/diffusion/block.rs"];
 
 /// The parts of a model, beside its schedule, that still compose passes themselves.
 const MODEL_PASSES: &[&str] = &[
-    "src/models/diffusion/minimax_h3/audio/latent.rs",
-    "src/models/diffusion/minimax_h3/audio/snake.rs",
-    "src/models/diffusion/minimax_h3/audio/waveform.rs",
-    "src/models/diffusion/minimax_h3/block/mapping.rs",
-    "src/models/diffusion/minimax_h3/split.rs",
+    "src/models/diffusion/minimax_h3/audio_vae.rs",
+    "src/models/diffusion/minimax_h3/transformer/mod.rs",
 ];
 
 /// The programs that several decoders run, beside the model that calls each.
@@ -266,8 +263,8 @@ const PUBLISHED: &[(&str, &[&str])] = &[
 
 /// What Hugging Face and Diffusers call the parts of a model that have a config of their own.
 const COMPONENTS: &[&str] = &[
-    "audio",
     "audio_tower",
+    "audio_vae",
     "decoder",
     "encoder",
     "image_encoder",
@@ -282,6 +279,7 @@ const COMPONENTS: &[&str] = &[
     "transformer",
     "unet",
     "vae",
+    "video_vae",
     "vision",
     "vision_model",
     "vision_tower",

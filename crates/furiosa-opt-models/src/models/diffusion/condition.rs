@@ -7,24 +7,21 @@ use crate::checkpoint::tree::borrow;
 use crate::models::forward;
 use crate::tensor::alias;
 use crate::{Error, Tensor};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    denoiser::Denoiser,
-    embeddings::{self, Chips, Condition as Encoded, RowStorage, Width},
-    geometry::PromptRows,
-    transformer,
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
+    self, Chips, Condition, Denoiser, PromptRows, RowStorage, Width,
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::{live::Rows, scalar::Index};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
-type Projection<X = Dram> = embeddings::Text<Encoded, Width, Chips, X>;
+type Projection<X = Dram> = transformer::Text<Condition, Width, Chips, X>;
 type Layer<X = Dram> =
     transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, X>;
-type Norm<X = Dram> = transformer::Norm<Width, X>;
+type Norm<X = Dram> = transformer::RefinerNorm<Width, X>;
 type RefinerKeys = Rows<3>;
 type Hidden = HbmTensor<bf16, Chips, m![{ PromptRows }, Width]>;
-type EncodedRow = HbmTensor<bf16, Chips, m![Encoded]>;
+type EncodedRow = HbmTensor<bf16, Chips, m![Condition]>;
 type Offsets = HbmTensor<i32, Chips, m![{ PromptRows }]>;
 type Visible = transformer::Visible<RefinerKeys, Chips>;
 type KeyCount = transformer::KeyCount<RefinerKeys, Chips>;
@@ -34,7 +31,7 @@ pub(super) fn prime(device: &Device) -> Result<(), Error> {
     Loadable::<(
         &mut Device,
         &Projection<&Dram>,
-        (&RowStorage<Encoded, bf16, Chips>, &Offsets),
+        (&RowStorage<Condition, bf16, Chips>, &Offsets),
     )>::load(forward, device)?;
     Loadable::<(&mut Device, &Layer<&Dram>, (Hidden, &Visible, &KeyCount))>::load(forward, device)?;
     Loadable::<(&mut Device, &Norm<&Dram>, &Hidden)>::load(forward, device)?;
@@ -61,11 +58,11 @@ pub(super) async fn refine(
     condition.ready().await?;
     // The encoded rows, borrowed in place, and a zero row for padding.
     let tokens = packing.text_tokens();
-    const BYTES: usize = Encoded::SIZE * size_of::<bf16>();
+    const BYTES: usize = Condition::SIZE * size_of::<bf16>();
     let mut rows = (0..tokens)
         .map(|row| alias(condition.buffer(), row * BYTES..(row + 1) * BYTES))
-        .collect::<io::Result<RowStorage<Encoded, bf16, Chips>>>()?;
-    let zero = HostTensor::<bf16, m![Encoded]>::zero();
+        .collect::<io::Result<RowStorage<Condition, bf16, Chips>>>()?;
+    let zero = HostTensor::<bf16, m![Condition]>::zero();
     let zero: EncodedRow = zero.to_hbm(&mut device.pdma).await?;
     rows.extend([zero]);
     const { assert!(DEFAULT_MAX_TEXT * BYTES <= i32::MAX as usize) }

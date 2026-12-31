@@ -11,10 +11,10 @@ use crate::checkpoint::tree::{borrow, download, overwrite, replace};
 use crate::models::forward;
 use crate::tensor::block_on;
 use crate::{Error, host};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
+use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
     HeadWidth, Patch as PixelChannels, Rotation, Rows as TileRows, Span,
 };
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{embeddings::Chips, video};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{transformer::Chips, video_vae};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use half::f16;
@@ -23,24 +23,28 @@ use std::sync::Arc;
 use stitch::{Stitch, Tiling};
 use tiling::{GroupIndex, Latents};
 
-type DecoderState = [video::LayerState; video::DEPTH];
+type DecoderState = [video_vae::LayerState; video_vae::DEPTH];
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
-    model: video::Decoder<Chips, Dram>,
-    context: Arc<video::Context>,
+    model: video_vae::Decoder<Chips, Dram>,
+    context: Arc<video_vae::Context>,
 }
 
 impl Decoder {
     /// Primes the four-chip video decoder entry and uploads tile rotation metadata on `device`.
     pub(super) fn new(
-        model: video::Decoder<Chips, Dram>,
+        model: video_vae::Decoder<Chips, Dram>,
         device: &mut Device,
     ) -> Result<Self, Error> {
         Loadable::<(
             &mut Device,
-            &&video::Decoder<Chips, &Dram>,
-            (&video::Latent, &video::LayerContext<'_>, &mut DecoderState),
+            &&video_vae::Decoder<Chips, &Dram>,
+            (
+                &video_vae::Latent,
+                &video_vae::LayerContext<'_>,
+                &mut DecoderState,
+            ),
         )>::load(forward, device)?;
         let context = Arc::new(Self::context(device)?);
         Ok(Self { model, context })
@@ -54,19 +58,19 @@ impl Decoder {
         device: &mut Device,
         latents: &Latents,
     ) -> Result<HostBuffer, Error> {
-        let model = borrow::<video::Decoder>(&self.model);
+        let model = borrow::<video_vae::Decoder>(&self.model);
         let context = self.context.layer();
         let mut inputs = [
-            video::Latent::<Chips>::alloc(device)?,
-            video::Latent::<Chips>::alloc(device)?,
+            video_vae::Latent::<Chips>::alloc(device)?,
+            video_vae::Latent::<Chips>::alloc(device)?,
         ];
         let mut pixels = [
-            video::Pixels::<Chips>::alloc(device)?,
-            video::Pixels::<Chips>::alloc(device)?,
+            video_vae::Pixels::<Chips>::alloc(device)?,
+            video_vae::Pixels::<Chips>::alloc(device)?,
         ];
         let mut stitch = Stitch::new(Tiling::VIDEO)?;
         // Reuse one host pixel-group target for the complete decode.
-        let mut host = HostBuffer::zero(video::Pixels::<Chips>::size());
+        let mut host = HostBuffer::zero(video_vae::Pixels::<Chips>::size());
         let mut previous = None;
         for index in 0..tiling::GROUPS {
             let group = GroupIndex::try_from(index)?;
@@ -76,7 +80,7 @@ impl Decoder {
                 .to_hbm(&mut device.pdma)
                 .output(&mut inputs[slot])
                 .await?;
-            let mut state: DecoderState = [video::LayerState::default(); video::DEPTH];
+            let mut state: DecoderState = [video_vae::LayerState::default(); video_vae::DEPTH];
             let args = (&inputs[slot], &context, &mut state);
             let work = launch(forward, (&mut *device, &&model, args))
                 .output(&mut pixels[slot])
@@ -98,34 +102,34 @@ impl Decoder {
     pub(super) fn to_host(
         &self,
         device: &mut Device,
-    ) -> Result<video::Decoder<Chips, host::Dram>, Error> {
-        download::<video::Decoder>(&self.model, device)
+    ) -> Result<video_vae::Decoder<Chips, host::Dram>, Error> {
+        download::<video_vae::Decoder>(&self.model, device)
     }
 
     pub(super) fn replace(
         &self,
-        delta: &video::Decoder<Chips, host::Storage>,
+        delta: &video_vae::Decoder<Chips, host::Storage>,
         device: &mut Device,
     ) -> Result<Self, Error> {
         Ok(Self {
-            model: replace::<video::Decoder>(&self.model, delta, device)?,
+            model: replace::<video_vae::Decoder>(&self.model, delta, device)?,
             context: Arc::clone(&self.context),
         })
     }
 
     pub(super) fn overwrite(
         &mut self,
-        delta: &video::Decoder<Chips, host::Storage>,
+        delta: &video_vae::Decoder<Chips, host::Storage>,
         device: &mut Device,
     ) -> Result<(), Error> {
-        overwrite::<video::Decoder>(&mut self.model, delta, device)
+        overwrite::<video_vae::Decoder>(&mut self.model, delta, device)
     }
 
     /// Bytes a chip gives up for one call, or for its part of the frames if that takes more.
     pub(super) fn workspace_bytes(device: &Device) -> usize {
         let (input, pixels) = (
-            video::Latent::<Chips>::size(),
-            video::Pixels::<Chips>::size(),
+            video_vae::Latent::<Chips>::size(),
+            video_vae::Pixels::<Chips>::size(),
         );
         let frames = tiling::OUTPUT_SHAPE.into_iter().product::<usize>() * size_of::<f32>();
         occupied(device, [input, input, pixels, pixels]).max(occupied(device, [frames]))
@@ -135,7 +139,7 @@ impl Decoder {
     async fn absorb(
         device: &mut Device,
         group: GroupIndex,
-        pixels: &video::Pixels,
+        pixels: &video_vae::Pixels,
         host: &mut HostBuffer,
         stitch: &mut Stitch,
     ) -> Result<(), Error> {
@@ -154,7 +158,7 @@ impl Decoder {
     }
 
     /// The rotation of every token of a tile and which rows hold one, a copy a chip.
-    fn context(device: &mut Device) -> Result<video::Context, Error> {
+    fn context(device: &mut Device) -> Result<video_vae::Context, Error> {
         const {
             assert!(TileRows::SIZE == Span::SIZE && TileRows::SIZE == 2048);
         }
@@ -170,17 +174,17 @@ impl Decoder {
         };
         let (time, height, width) = (axis(TIME), axis(HEIGHT), axis(WIDTH));
         let inverse = Self::inverse_frequencies();
-        let head = video::HeadWidth::SIZE;
+        let head = video_vae::HeadWidth::SIZE;
         let half = head / 2;
         let mut low = vec![bf16::from_f32(0.0); TileRows::SIZE * head];
         let mut high = vec![bf16::from_f32(0.0); TileRows::SIZE * head];
         for row in 0..TileRows::SIZE {
             low[row * head..][..half].fill(bf16::from_f32(1.0));
             high[row * head + half..][..half].fill(bf16::from_f32(1.0));
-            if row >= video::LIVE {
+            if row >= video_vae::LIVE {
                 continue;
             }
-            let ids = if row < video::TOKENS {
+            let ids = if row < video_vae::TOKENS {
                 [
                     time[row / (HEIGHT * WIDTH)],
                     height[row / WIDTH % HEIGHT],
@@ -204,14 +208,14 @@ impl Decoder {
         }
         let table =
             |values: Vec<bf16>| HostTensor::<bf16, m![TileRows, HeadWidth]>::from_vec(values);
-        let visible = (0..Span::SIZE).map(|row| bf16::from_f32(f32::from(row < video::LIVE)));
+        let visible = (0..Span::SIZE).map(|row| bf16::from_f32(f32::from(row < video_vae::LIVE)));
         let visible = replicate(HostTensor::<bf16, m![Span]>::from_vec(visible));
         let low = replicate(table(low));
         let low = block_on(low.to_hbm(&mut device.pdma).into_future())?;
         let high = replicate(table(high));
         let high = block_on(high.to_hbm(&mut device.pdma).into_future())?;
         let visible = block_on(visible.to_hbm(&mut device.pdma).into_future())?;
-        Ok(video::Context {
+        Ok(video_vae::Context {
             rotation: Rotation { low, high },
             visible,
         })
@@ -225,7 +229,7 @@ const ROPE_THETA: f64 = 100.0;
 const FREQUENCIES: usize = 8;
 
 /// Latent frames, rows and columns of one tile.
-const TIME: usize = video::TOKENS / (HEIGHT * WIDTH);
+const TIME: usize = video_vae::TOKENS / (HEIGHT * WIDTH);
 const HEIGHT: usize = 16;
 const WIDTH: usize = 16;
 

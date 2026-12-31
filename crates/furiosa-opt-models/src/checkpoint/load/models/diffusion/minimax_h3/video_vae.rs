@@ -1,24 +1,15 @@
-//! [`Load`] implementations for MiniMax H3 video decoder structs.
+//! [`Load`] implementations for the video decoder.
 
-use super::rounded::round_f32;
 use crate::Error;
 use crate::checkpoint::codec::split;
 use crate::checkpoint::config::diffusion::minimax_h3::LATENT_CHANNELS as CHANNELS;
-use crate::checkpoint::load::Target;
+use crate::checkpoint::load::{Layers, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
-    BiasLayout as InputBiasLayout, Folded, Layout as InputLayout,
-};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::{
-    Bf16Rounded, Dense, FinalNorm, Gate, Readout, Scale,
-};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::video::qkv::{
-    BiasLayout as QkvBiasLayout, Fused, WeightLayout as QkvWeightLayout,
-};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
-    AttentionWidth, EPSILON, HeadWidth, Heads, Hidden, Parts, Rotated, VideoDecoder,
-    VideoEmbedding, VideoLayer,
+use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
+    AttentionWidth, Bf16Rounded, Dense, EPSILON, Folded, Fused, Gate, HeadWidth, Heads, Hidden,
+    InputBiasLayout, InputLayout, OutputNorm, Parts, QkvBiasLayout, QkvWeightLayout, Readout,
+    RegisterShape, Registers, Rotated, Scale, VideoDecoder, VideoEmbedding, VideoLayer,
 };
 use furiosa_opt_kernels::modules::activation::SwiGlu;
 use furiosa_opt_kernels::modules::attention;
@@ -30,8 +21,6 @@ use furiosa_opt_kernels::tensor::memory::{Child, Memory};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 use std::marker::PhantomData;
-
-mod registers;
 
 impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
     for VideoDecoder<Embedding, Layers, Norm, Head>
@@ -221,9 +210,9 @@ where
     }
 }
 
-// video::parameters::FinalNorm
+// video::parameters::OutputNorm
 
-impl<C: M, T, E> Load for FinalNorm<C, T, E>
+impl<C: M, T, E> Load for OutputNorm<C, T, E>
 where
     LayerNorm<T, E, EPSILON>: Load,
 {
@@ -328,6 +317,7 @@ where
 }
 
 // Source row `(head * 3 + part) * 64 + d` becomes `head * 64 + paired(d)` for Q/K; V stays intact.
+
 fn row_map(part: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..Heads::SIZE).flat_map(move |head| {
         (0..HeadWidth::SIZE).map(move |d| {
@@ -347,4 +337,120 @@ fn row_map(part: usize) -> impl Iterator<Item = (usize, usize)> {
 fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Reader<Vec<f32>>, Error> {
     let values = loader.floats(shape)?;
     Ok(values.map(|values| values.into_iter().map(round_f32).collect()))
+}
+
+// # Learned rows
+
+impl<
+    W: AxisName,
+    const AT: usize,
+    const N: usize,
+    Chips: M + 'static,
+    T: Target<Reader<Vec<f32>>>,
+    const SHAPE: RegisterShape,
+> Load for Registers<W, AT, N, Chips, T, SHAPE>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let rows = l.field("rows", "", |l| {
+                l.leaf(|l| {
+                    const {
+                        if let RegisterShape::Batched(learned) = SHAPE {
+                            assert!(learned <= N);
+                        }
+                    }
+                    l.reader(
+        |dtype, shape| {
+            match SHAPE {
+                RegisterShape::Flattened => {
+                    let rows: usize = shape
+                        .split_last()
+                        .map_or(0, |(_, rows)| rows.iter().product());
+                    if shape.last() != Some(&W::SIZE) || rows > N {
+                        return Err(format!(
+                            "shape {shape:?}, the leaf holds at most {N} rows of {}",
+                            W::SIZE
+                        ));
+                    }
+                }
+                RegisterShape::Batched(learned) => {
+                    Loader::same_shape(shape, &[1, learned, W::SIZE])?;
+                }
+            }
+            Loader::float(dtype)
+        },
+        |view| {
+            let mut values = view.floats().expect("a float dtype was admitted");
+            values.resize(N * W::SIZE, 0.0);
+            Ok(values.repeat(Chips::SIZE))
+        },
+    )
+                })
+            })?;
+            Ok(Self {
+                rows,
+                shape: PhantomData,
+            })
+        })
+    }
+}
+
+// # FP32 values of BF16 precision
+
+/// Projects an FP32 value onto BF16 precision while keeping the FP32 representation.
+fn round_f32(value: f32) -> f32 {
+    bf16::from_f32(value).to_f32()
+}
+
+impl<C: M + 'static, A: AxisName, E: M + 'static, X: Memory> Load for Bf16Rounded<C, m![A], X, E>
+where
+    X::Tensor<f32, C, E>: Target<Reader<HostTensor<f32, m![{ C }, { E }]>>>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let tensor = l.leaf(|l| {
+                l.expect_shape(&[A::SIZE])?;
+                Ok(l.host::<f32, m![A], m![{ C }, { E }]>()?
+                    .map(|host| HostTensor::from_vec(host.into_vec().into_iter().map(round_f32))))
+            })?;
+            Ok(Self::new(tensor))
+        })
+    }
+}
+
+impl<C: M + 'static, S: M + 'static, E: M + 'static, X: Memory> Target<Reader<Vec<f32>>>
+    for Bf16Rounded<C, S, X, E>
+where
+    X::Tensor<f32, C, E>: Target<Reader<Vec<f32>>>,
+{
+    fn depth() -> Option<usize> {
+        <X::Tensor<f32, C, E> as Target<Reader<Vec<f32>>>>::depth()
+    }
+
+    fn fill(layers: Layers<Reader<Vec<f32>>>) -> Self {
+        let rounded =
+            layers.map(|values| values.map(|values| values.into_iter().map(round_f32).collect()));
+        Self::new(<X::Tensor<f32, C, E> as Target<Reader<Vec<f32>>>>::fill(
+            rounded,
+        ))
+    }
+}
+
+impl<C: M + 'static, S: M + 'static, E: M + 'static, L: M + 'static, X: Memory>
+    Target<Reader<HostTensor<f32, L>>> for Bf16Rounded<C, S, X, E>
+where
+    X::Tensor<f32, C, E>: Target<Reader<HostTensor<f32, L>>>,
+{
+    fn depth() -> Option<usize> {
+        <X::Tensor<f32, C, E> as Target<Reader<HostTensor<f32, L>>>>::depth()
+    }
+
+    fn fill(layers: Layers<Reader<HostTensor<f32, L>>>) -> Self {
+        let rounded = layers.map(|host| {
+            host.map(|host| HostTensor::from_vec(host.into_vec().into_iter().map(round_f32)))
+        });
+        Self::new(<X::Tensor<f32, C, E> as Target<
+            Reader<HostTensor<f32, L>>,
+        >>::fill(rounded))
+    }
 }

@@ -42,32 +42,20 @@ src/models/decoder/rows.rs: unsafe x8
 src/models/diffusion/autoencoder_kl/mod.rs: .reshape
 src/models/diffusion/autoencoder_kl/mod.rs: .tile
 src/models/diffusion/autoencoder_kl/mod.rs: unsafe
-src/models/diffusion/minimax_h3/audio/latent.rs: .reshape x2
-src/models/diffusion/minimax_h3/audio/latent.rs: .tile x3
-src/models/diffusion/minimax_h3/audio/latent.rs: unsafe x2
-src/models/diffusion/minimax_h3/audio/snake.rs: .reshape
-src/models/diffusion/minimax_h3/audio/snake.rs: unsafe
-src/models/diffusion/minimax_h3/audio/waveform.rs: .reshape x3
-src/models/diffusion/minimax_h3/audio/waveform.rs: unsafe x3
-src/models/diffusion/minimax_h3/modulation.rs: .relabel
-src/models/diffusion/minimax_h3/modulation.rs: .tile x2
-src/models/diffusion/minimax_h3/schedule.rs: .relabel x34
-src/models/diffusion/minimax_h3/schedule.rs: .reshape x11
-src/models/diffusion/minimax_h3/schedule.rs: .tile x74
-src/models/diffusion/minimax_h3/schedule.rs: unsafe x11
-src/models/diffusion/minimax_h3/schedule/attend.rs: .relabel x5
-src/models/diffusion/minimax_h3/schedule/attend.rs: .reshape x4
-src/models/diffusion/minimax_h3/schedule/attend.rs: .tile x5
-src/models/diffusion/minimax_h3/schedule/attend.rs: unsafe x4
-src/models/diffusion/minimax_h3/split.rs: .relabel x14
-src/models/diffusion/minimax_h3/split.rs: .reshape
-src/models/diffusion/minimax_h3/split.rs: .tile x23
-src/models/diffusion/minimax_h3/split.rs: unsafe
-src/models/diffusion/minimax_h3/text/causal.rs: .relabel x2
-src/models/diffusion/minimax_h3/text/request.rs: .alias
-src/models/diffusion/minimax_h3/text/request.rs: .reshape
-src/models/diffusion/minimax_h3/text/request.rs: .tile
-src/models/diffusion/minimax_h3/text/request.rs: unsafe
+src/models/diffusion/minimax_h3/audio_vae.rs: .reshape x6
+src/models/diffusion/minimax_h3/audio_vae.rs: .tile x3
+src/models/diffusion/minimax_h3/audio_vae.rs: unsafe x6
+src/models/diffusion/minimax_h3/text_encoder.rs: .alias
+src/models/diffusion/minimax_h3/text_encoder.rs: .relabel x2
+src/models/diffusion/minimax_h3/text_encoder.rs: .reshape
+src/models/diffusion/minimax_h3/text_encoder.rs: .tile
+src/models/diffusion/minimax_h3/text_encoder.rs: unsafe
+src/models/diffusion/minimax_h3/transformer/mod.rs: .relabel
+src/models/diffusion/minimax_h3/transformer/mod.rs: .tile x2
+src/models/diffusion/minimax_h3/transformer/schedule.rs: .relabel x53
+src/models/diffusion/minimax_h3/transformer/schedule.rs: .reshape x16
+src/models/diffusion/minimax_h3/transformer/schedule.rs: .tile x102
+src/models/diffusion/minimax_h3/transformer/schedule.rs: unsafe x16
 src/models/vision_language/gemma4_unified/schedule.rs: .pad
 src/models/vision_language/gemma4_unified/schedule.rs: .relabel x2
 src/models/vision_language/gemma4_unified/schedule.rs: .reshape x2

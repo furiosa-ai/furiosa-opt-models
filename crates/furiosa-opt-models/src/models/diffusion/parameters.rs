@@ -5,18 +5,18 @@ use crate::checkpoint::pipeline::Component;
 use crate::checkpoint::tree::{replace_host, share_host, stage};
 use crate::checkpoint::{Children, Load, Loader, View};
 use crate::{Error, host};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::geometry::DEFAULT_MAX_TEXT;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, text, video};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
+    Chips, DEFAULT_MAX_TEXT, Denoiser,
+};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio_vae, text_encoder, video_vae};
 use furiosa_opt_kernels::tensor::memory::Memory;
 
 /// The parameters of a whole pipeline in memory `X`, a tree a component.
 pub(crate) struct Trees<X: Memory> {
     pub(super) denoiser: Denoiser<X>,
-    pub(super) video: video::Decoder<Chips, X>,
-    pub(super) audio: audio::Decoder<Chips, X>,
-    pub(super) text: text::Body<X>,
+    pub(super) video: video_vae::Decoder<Chips, X>,
+    pub(super) audio: audio_vae::Decoder<Chips, X>,
+    pub(super) text: text_encoder::Body<X>,
 }
 
 impl Trees<host::Storage> {
@@ -52,7 +52,7 @@ impl Trees<host::Storage> {
 
     /// The trees of a pipeline of `layout` whose text encoder's is `text`.
     fn beside(
-        text: text::Body<host::Storage>,
+        text: text_encoder::Body<host::Storage>,
         loader: &mut Loader<'_>,
         layout: &Layout,
     ) -> Result<Self, Error> {
@@ -92,7 +92,10 @@ impl Trees<host::Storage> {
 
     /// The text encoder's tree. The scope stays strict when it is read alone; in a full traversal its
     /// exact exclusions take part in the parent's strict accounting.
-    fn text(loader: &mut Loader<'_>, inputs: &Inputs) -> Result<text::Body<host::Storage>, Error> {
+    fn text(
+        loader: &mut Loader<'_>,
+        inputs: &Inputs,
+    ) -> Result<text_encoder::Body<host::Storage>, Error> {
         /// What the language model names the output projection of its attention.
         const NAMES: &[(&str, &str)] = &[("out_proj", "o_proj")];
         loader.field("text_encoder", &inputs.layout.text_encoder.prefix, |l| {
@@ -105,7 +108,7 @@ impl Trees<host::Storage> {
                 ] {
                     l.ignore(prefix);
                 }
-                for at in text::LAYERS..inputs.text_encoder.layers {
+                for at in text_encoder::LAYERS..inputs.text_encoder.layers {
                     l.ignore(&format!("model.language_model.layers.{at}"));
                 }
                 l.family(NAMES, |l| {
@@ -118,9 +121,9 @@ impl Trees<host::Storage> {
     pub(super) fn stage(&self) -> Result<Trees<host::Dram>, Error> {
         Ok(Trees {
             denoiser: stage::<Denoiser>(&self.denoiser)?,
-            video: stage::<video::Decoder>(&self.video)?,
-            audio: stage::<audio::Decoder>(&self.audio)?,
-            text: stage::<text::Body>(&self.text)?,
+            video: stage::<video_vae::Decoder>(&self.video)?,
+            audio: stage::<audio_vae::Decoder>(&self.audio)?,
+            text: stage::<text_encoder::Body>(&self.text)?,
         })
     }
 }
@@ -130,9 +133,9 @@ impl Clone for Trees<host::Dram> {
     fn clone(&self) -> Self {
         Self {
             denoiser: share_host::<Denoiser>(&self.denoiser),
-            video: share_host::<video::Decoder>(&self.video),
-            audio: share_host::<audio::Decoder>(&self.audio),
-            text: share_host::<text::Body>(&self.text),
+            video: share_host::<video_vae::Decoder>(&self.video),
+            audio: share_host::<audio_vae::Decoder>(&self.audio),
+            text: share_host::<text_encoder::Body>(&self.text),
         }
     }
 }
@@ -141,9 +144,9 @@ impl Trees<host::Dram> {
     pub(super) fn replace(&self, delta: &Trees<host::Storage>) -> Result<Self, Error> {
         Ok(Self {
             denoiser: replace_host::<Denoiser>(&self.denoiser, &delta.denoiser)?,
-            video: replace_host::<video::Decoder>(&self.video, &delta.video)?,
-            audio: replace_host::<audio::Decoder>(&self.audio, &delta.audio)?,
-            text: replace_host::<text::Body>(&self.text, &delta.text)?,
+            video: replace_host::<video_vae::Decoder>(&self.video, &delta.video)?,
+            audio: replace_host::<audio_vae::Decoder>(&self.audio, &delta.audio)?,
+            text: replace_host::<text_encoder::Body>(&self.text, &delta.text)?,
         })
     }
 }

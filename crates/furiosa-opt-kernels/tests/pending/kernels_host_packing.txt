@@ -24,8 +24,8 @@ src/models/decoder/mistral/mod.rs: Vec
 src/models/decoder/mistral/mod.rs: fn pack
 src/models/decoder/mistral/mod.rs: fn pack_slab
 src/models/decoder/mistral/mod.rs: vec!
-src/models/diffusion/minimax_h3/text/request.rs: Vec x3
-src/models/diffusion/minimax_h3/text/request.rs: vec!
+src/models/diffusion/minimax_h3/text_encoder.rs: Vec x3
+src/models/diffusion/minimax_h3/text_encoder.rs: vec!
 src/models/encoder_decoder/t5/relative.rs: Vec
 src/tensor/cache.rs: Vec x5
 src/tensor/memory.rs: Vec
