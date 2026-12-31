@@ -1,11 +1,12 @@
-"""Forward furiosa-opt-serve response phase changes to AI-Dynamo's native tracker."""
+"""Forward furiosa-opt-serve response phase changes to AI-Dynamo's HTTP service."""
 
 from __future__ import annotations
 
 import json
 import logging
 from collections.abc import AsyncIterable, AsyncIterator
-from typing import Any
+
+from .selection_service import SelectionServiceClient
 
 logger = logging.getLogger(__name__)
 
@@ -60,23 +61,22 @@ class _SSEOutputDetector:
 
 async def mark_prefill_completed_on_first_output(
     chunks: AsyncIterable[bytes],
-    publisher: Any,
+    selection_service: SelectionServiceClient,
     selection_id: str,
 ) -> AsyncIterator[bytes]:
     """Mark prefill completion on the first generated SSE delta and pass bytes through.
 
-    Call this around the byte stream from furiosa-opt-serve's private Ray route. The
-    native AI-Dynamo publisher uses a nonblocking send. Reservation release remains
-    tied to Ray Serve's public request-completion callback.
+    Call this around the byte stream from furiosa-opt-serve. It reports the
+    transition through AI-Dynamo's standalone Selection Service HTTP API.
     """
 
     detector = _SSEOutputDetector()
     async for chunk in chunks:
         if detector.feed(chunk):
             try:
-                publisher.mark_prefill_completed(selection_id)
+                await selection_service.mark_prefill_completed(selection_id)
             except Exception:
                 # Preserve the generated response. A missed phase event leaves
                 # a conservative reservation until Ray reports completion.
-                logger.exception("failed to publish AI-Dynamo prefill completion")
+                logger.exception("failed to report AI-Dynamo prefill completion")
         yield chunk

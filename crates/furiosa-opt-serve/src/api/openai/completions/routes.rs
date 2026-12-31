@@ -2,22 +2,21 @@
 
 use super::*;
 use std::sync::Arc;
-use crate::api::http::{RayRoutingAuth, authorize_ray_routing};
-use axum::{extract::Extension, http::HeaderMap};
+use axum::Json;
 
 const FURIOSA_OPT_SERVE_EXTENSION: &str = "_furiosa_opt_serve";
 
 pub(crate) async fn chat_completions(
     axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
-    Extension(ray_routing_auth): Extension<RayRoutingAuth>,
-    headers: HeaderMap,
     request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let body = crate::api::http::parse_json(request)?;
-    let (mut wire, routing) = parse_chat_completion(body, &headers, ray_routing_auth)?;
+    let (mut wire, routing) = parse_chat_completion(body)?;
     let (prompt_token_ids, cache_salt) = match routing {
         Some(routing) => {
-            wire.request_id = Some(routing.selection_id);
+            if let Some(selection_id) = routing.selection_id {
+                wire.request_id = Some(selection_id);
+            }
             (Some(routing.prompt_token_ids), Some(routing.cache_salt))
         }
         None => (None, None),
@@ -25,7 +24,7 @@ pub(crate) async fn chat_completions(
     chat_completions_inner(engine, wire, prompt_token_ids, cache_salt).await
 }
 
-/// Private namespaced routing context carried alongside an ordinary Chat Completions body.
+/// Optional replica-selection context carried alongside Chat Completions fields.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FuriosaOptServeRoutingEnvelope {
@@ -40,60 +39,92 @@ struct RayRoutingContext {
     selection_id: String,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum ChatCacheSalt {
+    Llmd(String),
+    Dynamo(String),
+}
+
+struct ChatRoutingContext {
+    prompt_token_ids: Vec<u32>,
+    cache_salt: ChatCacheSalt,
+    selection_id: Option<String>,
+    requires_streaming: bool,
+}
+
 fn parse_chat_completion(
     mut body: Value,
-    headers: &HeaderMap,
-    ray_routing_auth: RayRoutingAuth,
-) -> Result<(ChatCompletionRequest, Option<RayRoutingContext>), ServeError> {
-    let routing = match body
+) -> Result<(ChatCompletionRequest, Option<ChatRoutingContext>), ServeError> {
+    let object = body
         .as_object_mut()
-        .ok_or_else(|| ServeError::InvalidRequest("chat request must be a JSON object".into()))?
+        .ok_or_else(|| ServeError::InvalidRequest("chat request must be a JSON object".into()))?;
+    let ray_routing = object
         .remove(FURIOSA_OPT_SERVE_EXTENSION)
-    {
-        Some(value) => {
-            authorize_ray_routing(ray_routing_auth, headers)?;
-            let envelope: FuriosaOptServeRoutingEnvelope = serde_json::from_value(value)?;
-            if envelope.ray.prompt_token_ids.is_empty()
-                || envelope.ray.cache_salt.is_empty()
-                || envelope.ray.selection_id.is_empty()
+        .map(|value| serde_json::from_value::<FuriosaOptServeRoutingEnvelope>(value))
+        .transpose()?
+        .map(|envelope| envelope.ray);
+    let llmd_routing = parse_llmd_routing(object)?;
+    if ray_routing.is_some() && llmd_routing.is_some() {
+        return Err(ServeError::InvalidRequest(
+            "chat request cannot contain both Ray and llm-d routing context".into(),
+        ));
+    }
+    let routing = match (ray_routing, llmd_routing) {
+        (Some(ray), None) => {
+            if ray.prompt_token_ids.is_empty()
+                || ray.cache_salt.is_empty()
+                || ray.selection_id.is_empty()
             {
                 return Err(ServeError::InvalidRequest(
-                    "trusted Ray routing context fields must not be empty".into(),
+                    "Ray routing context fields must not be empty".into(),
                 ));
             }
-            Some(envelope.ray)
+            Some(ChatRoutingContext {
+                prompt_token_ids: ray.prompt_token_ids,
+                cache_salt: ChatCacheSalt::Dynamo(ray.cache_salt),
+                selection_id: Some(ray.selection_id),
+                requires_streaming: true,
+            })
         }
-        None => None,
+        (None, Some((prompt_token_ids, cache_salt))) => Some(ChatRoutingContext {
+            prompt_token_ids,
+            cache_salt: ChatCacheSalt::Llmd(cache_salt),
+            selection_id: None,
+            requires_streaming: false,
+        }),
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!("mutually exclusive routing contexts were checked"),
     };
     let request: ChatCompletionRequest = serde_json::from_value(body)?;
-    if routing.is_some() && request.stream != Some(true) {
+    if routing
+        .as_ref()
+        .is_some_and(|routing| routing.requires_streaming && request.stream != Some(true))
+    {
         return Err(ServeError::InvalidRequest(
-            "Ray KV-aware routing requires a streaming completion for token-load lifecycle tracking".into(),
+            "Ray cache-aware routing requires streaming for token-load lifecycle tracking".into(),
         ));
     }
     Ok((request, routing))
 }
 
 #[derive(serde::Serialize)]
-pub(crate) struct RayTokenizedPrompt {
+pub(crate) struct TokenizedChatPrompt {
     prompt_token_ids: Vec<u32>,
     cache_salt: String,
 }
 
-/// Render text chat with the loaded Rust tokenizer so Ray and furiosa-opt-serve
-/// score exactly the same token and cache-namespace inputs.
-pub(crate) async fn ray_tokenize_chat_completion(
+/// Render text chat with furiosa-opt-serve's tokenizer before a replica router
+/// selects a worker, so routing and generation use the same prompt token IDs.
+pub(crate) async fn tokenize_chat_completion(
     axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
-    Extension(ray_routing_auth): Extension<RayRoutingAuth>,
-    headers: HeaderMap,
     request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<RayTokenizedPrompt>, ServeError> {
-    authorize_ray_routing(ray_routing_auth, &headers)?;
+) -> Result<Json<TokenizedChatPrompt>, ServeError> {
     let body = crate::api::http::parse_json(request)?;
     let wire: ChatCompletionRequest = serde_json::from_value(body)?;
     if wire.adapter.is_some() || wire.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
         return Err(ServeError::Unsupported(
-            "Ray cache-aware routing currently supports text chat without adapters or tools".into(),
+            "cache-aware replica routing currently supports text chat without adapters or tools"
+                .into(),
         ));
     }
     let prompt = prompt(wire.messages, None)?;
@@ -104,44 +135,31 @@ pub(crate) async fn ray_tokenize_chat_completion(
     let input = GenerateInput::new(prompt, 1, sampling)?;
     let prompt_token_ids = engine.prepare_prompt(&wire.model, input).await?;
     let cache_salt = engine.external_cache_salt(&wire.model, wire.user.as_deref(), None)?;
-    Ok(Json(RayTokenizedPrompt {
+    Ok(Json(TokenizedChatPrompt {
         prompt_token_ids,
         cache_salt,
     }))
 }
 
-/// llm-d v1.1 sends request-side cache salt and exact rendered token IDs on this
-/// private endpoint. Strip those integration fields before decoding the strict
-/// public OpenAI request type; the executor validates the salt against its
-/// resolved checkpoint and tenant before probing native cache state.
-pub(crate) async fn llmd_chat_completions(
-    axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
-    request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> Result<Response, ServeError> {
-    let body = crate::api::http::parse_json(request)?;
-    let (wire, token_ids, cache_salt) = parse_llmd_chat_completion(body)?;
-    chat_completions_inner(engine, wire, Some(token_ids), Some(cache_salt)).await
-}
-
-fn parse_llmd_chat_completion(
-    mut body: Value,
-) -> Result<(ChatCompletionRequest, Vec<u32>, String), ServeError> {
-    let object = body.as_object_mut().ok_or_else(|| {
-        ServeError::InvalidRequest("llm-d chat request must be a JSON object".into())
-    })?;
-    let cache_salt = object
-        .remove("cache_salt")
+fn parse_llmd_routing(
+    object: &mut serde_json::Map<String, Value>,
+) -> Result<Option<(Vec<u32>, String)>, ServeError> {
+    let cache_salt = object.remove("cache_salt");
+    let transfer = object.remove("kv_transfer_params");
+    if cache_salt.is_none() && transfer.is_none() {
+        return Ok(None);
+    }
+    let cache_salt = cache_salt
         .and_then(|value| value.as_str().map(str::to_owned))
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
-            ServeError::InvalidRequest("llm-d request requires a nonempty cache_salt".into())
+            ServeError::InvalidRequest("llm-d cache_salt must be a nonempty string".into())
         })?;
-    let mut transfer = object
-        .remove("kv_transfer_params")
+    let mut transfer = transfer
         .and_then(|value| value.as_object().cloned())
         .ok_or_else(|| {
             ServeError::InvalidRequest(
-                "llm-d request requires kv_transfer_params.prompt_token_ids".into(),
+                "llm-d routing requires kv_transfer_params.prompt_token_ids".into(),
             )
         })?;
     if transfer.len() != 1 {
@@ -149,26 +167,25 @@ fn parse_llmd_chat_completion(
             "furiosa-opt-serve accepts only prompt_token_ids in kv_transfer_params".into(),
         ));
     }
-    let token_ids = transfer.remove("prompt_token_ids").ok_or_else(|| {
-        ServeError::InvalidRequest(
-            "llm-d request requires kv_transfer_params.prompt_token_ids".into(),
-        )
-    })?;
-    let token_ids: Vec<u32> = serde_json::from_value(token_ids)?;
+    let token_ids: Vec<u32> =
+        serde_json::from_value(transfer.remove("prompt_token_ids").ok_or_else(|| {
+            ServeError::InvalidRequest(
+                "llm-d routing requires kv_transfer_params.prompt_token_ids".into(),
+            )
+        })?)?;
     if token_ids.is_empty() {
         return Err(ServeError::InvalidRequest(
             "llm-d prompt_token_ids must not be empty".into(),
         ));
     }
-    let request: ChatCompletionRequest = serde_json::from_value(body)?;
-    Ok((request, token_ids, cache_salt))
+    Ok(Some((token_ids, cache_salt)))
 }
 
 async fn chat_completions_inner(
     engine: Arc<ServingEngine>,
     wire: ChatCompletionRequest,
     prompt_token_ids: Option<Vec<u32>>,
-    llmd_cache_salt: Option<String>,
+    cache_salt: Option<ChatCacheSalt>,
 ) -> Result<Response, ServeError> {
     if wire.logprobs.unwrap_or(false)
         || wire.top_logprobs.is_some_and(|value| value != 0)
@@ -313,6 +330,23 @@ async fn chat_completions_inner(
         Some(constraint) => input.with_constraint(constraint),
         None => input,
     };
+    let llmd_cache_salt = match cache_salt {
+        Some(ChatCacheSalt::Llmd(cache_salt)) => Some(cache_salt),
+        Some(ChatCacheSalt::Dynamo(cache_salt)) => {
+            let expected = engine.external_cache_salt(
+                &model,
+                wire.user.as_deref(),
+                wire.adapter.as_deref(),
+            )?;
+            if cache_salt != expected {
+                return Err(ServeError::InvalidRequest(
+                    "Ray cache_salt does not match the selected checkpoint and tenant".into(),
+                ));
+            }
+            None
+        }
+        None => None,
+    };
     let mut metadata = RequestMetadata::default()
         .with_id(request_id)
         .with_tenant(wire.user)
@@ -364,8 +398,6 @@ async fn chat_completions_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
-    use sha2::{Digest, Sha256};
 
     fn chat_body() -> Value {
         serde_json::json!({
@@ -391,59 +423,63 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_chat_body_uses_the_standard_request_without_routing_auth() {
-        let (request, routing) = parse_chat_completion(
-            chat_body(),
-            &HeaderMap::new(),
-            RayRoutingAuth { key_hash: None },
-        )
-        .unwrap();
+    fn ordinary_chat_body_uses_the_standard_request_without_routing_context() {
+        let (request, routing) = parse_chat_completion(chat_body()).unwrap();
         assert_eq!(request.model, "model-alias");
         assert!(routing.is_none());
     }
 
     #[test]
-    fn ray_envelope_is_rejected_when_disabled_or_not_authenticated() {
-        let no_secret = parse_chat_completion(
-            routing_body(),
-            &HeaderMap::new(),
-            RayRoutingAuth { key_hash: None },
-        );
-        assert!(matches!(no_secret, Err(ServeError::Unauthorized(_))));
-
-        let expected: [u8; 32] = Sha256::digest(b"trusted-router").into();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-furiosa-opt-serve-routing-key",
-            HeaderValue::from_static("different-key"),
-        );
-        let untrusted = parse_chat_completion(
-            routing_body(),
-            &headers,
-            RayRoutingAuth {
-                key_hash: Some(expected),
-            },
-        );
-        assert!(matches!(untrusted, Err(ServeError::Unauthorized(_))));
-    }
-
-    #[test]
-    fn authenticated_ray_envelope_is_stripped_before_strict_openai_decoding() {
-        let expected: [u8; 32] = Sha256::digest(b"trusted-router").into();
-        let auth = RayRoutingAuth {
-            key_hash: Some(expected),
-        };
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-furiosa-opt-serve-routing-key",
-            HeaderValue::from_static("trusted-router"),
-        );
-        let (request, routing) = parse_chat_completion(routing_body(), &headers, auth).unwrap();
+    fn ray_envelope_is_stripped_before_strict_openai_decoding() {
+        let (request, routing) = parse_chat_completion(routing_body()).unwrap();
         let routing = routing.unwrap();
         assert_eq!(request.model, "model-alias");
         assert_eq!(routing.prompt_token_ids, [11, 12, 13]);
-        assert_eq!(routing.cache_salt, "[\"revision\",\"tenant-a\"]");
-        assert_eq!(routing.selection_id, "ray-request-1");
+        assert_eq!(
+            routing.cache_salt,
+            ChatCacheSalt::Dynamo("[\"revision\",\"tenant-a\"]".into())
+        );
+        assert_eq!(routing.selection_id.as_deref(), Some("ray-request-1"));
+        assert!(routing.requires_streaming);
+    }
+
+    #[test]
+    fn llmd_fields_are_optional_on_the_standard_chat_route() {
+        let mut body = chat_body();
+        body.as_object_mut().unwrap().extend([
+            ("cache_salt".into(), Value::String("tenant-a".into())),
+            (
+                "kv_transfer_params".into(),
+                serde_json::json!({"prompt_token_ids": [11, 12, 13]}),
+            ),
+        ]);
+        let (request, routing) = parse_chat_completion(body).unwrap();
+        let routing = routing.unwrap();
+        assert_eq!(request.model, "model-alias");
+        assert_eq!(routing.prompt_token_ids, [11, 12, 13]);
+        assert_eq!(routing.cache_salt, ChatCacheSalt::Llmd("tenant-a".into()));
+        assert!(routing.selection_id.is_none());
+        assert!(!routing.requires_streaming);
+    }
+
+    #[test]
+    fn chat_route_rejects_partial_or_mixed_routing_contexts() {
+        let mut partial = chat_body();
+        partial
+            .as_object_mut()
+            .unwrap()
+            .insert("cache_salt".into(), Value::String("tenant-a".into()));
+        assert!(parse_chat_completion(partial).is_err());
+
+        let mut mixed = routing_body();
+        mixed.as_object_mut().unwrap().extend([
+            ("cache_salt".into(), Value::String("tenant-a".into())),
+            (
+                "kv_transfer_params".into(),
+                serde_json::json!({"prompt_token_ids": [11, 12, 13]}),
+            ),
+        ]);
+        assert!(parse_chat_completion(mixed).is_err());
     }
 
     #[test]
@@ -452,10 +488,7 @@ mod tests {
         body.as_object_mut()
             .unwrap()
             .insert("prompt_token_ids".into(), serde_json::json!([11, 12, 13]));
-        assert!(
-            parse_chat_completion(body, &HeaderMap::new(), RayRoutingAuth { key_hash: None })
-                .is_err()
-        );
+        assert!(parse_chat_completion(body).is_err());
     }
 }
 

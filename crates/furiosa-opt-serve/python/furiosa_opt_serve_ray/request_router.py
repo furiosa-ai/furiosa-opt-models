@@ -6,13 +6,13 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
-import socket
 import urllib.request
 import warnings
 from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
+
+from .selection_service import SelectionServiceClient
 
 try:
     with warnings.catch_warnings():
@@ -44,23 +44,15 @@ def selection_worker_id(replica_id: str) -> int:
     return int.from_bytes(digest, byteorder="big", signed=False)
 
 
-def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("0.0.0.0", 0))
-        return int(listener.getsockname()[1])
-
-
 def _post_json(
     url: str,
     payload: Mapping[str, Any],
     timeout_s: float,
     api_key: str | None,
-    routing_api_key: str,
 ) -> dict[str, Any]:
     headers = {"content-type": "application/json"}
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
-    headers["x-furiosa-opt-serve-routing-key"] = routing_api_key
     request = urllib.request.Request(
         url,
         data=json.dumps(payload, separators=(",", ":")).encode(),
@@ -89,10 +81,10 @@ def _cache_salt_identity(cache_salt: str) -> tuple[str, str]:
 
 
 class FuriosaOptServeKVRequestRouter(RequestRouter):
-    """Route to furiosa-opt-serve replicas through AI-Dynamo's SelectionService.
+    """Route to furiosa-opt-serve replicas through AI-Dynamo's Selection Service.
 
     This adapter supplies canonical token IDs and source lifecycle metadata;
-    AI-Dynamo owns prefix hashing, overlap scoring, load scoring, and reservation.
+    the standalone AI-Dynamo service owns prefix hashing, scoring, and reservation.
     The deployment passes one standard Chat Completions object as ``request``.
     """
 
@@ -102,40 +94,26 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
         registry_name: str,
         registry_namespace: str,
         model_name: str,
+        selection_service_url: str,
         routing_group: str = "default",
-        indexer_threads: int = 4,
         tokenization_timeout_s: float = 2.0,
+        selection_timeout_s: float = 2.0,
         api_key: str | None = None,
-        routing_api_key_env: str = "FURIOSA_OPT_SERVE_RAY_ROUTING_KEY",
-        replica_sync_port: int | None = None,
     ) -> None:
-        if indexer_threads <= 0 or tokenization_timeout_s <= 0:
-            raise ValueError("indexer thread count and timeout must be positive")
-        routing_api_key = os.environ.get(routing_api_key_env)
-        if not routing_api_key:
-            raise ValueError(
-                f"environment variable {routing_api_key_env!r} is required for trusted routing"
-            )
-        if replica_sync_port is None:
-            replica_sync_port = _free_tcp_port()
-        elif not 1 <= replica_sync_port <= 65535:
-            raise ValueError("replica sync port must be between 1 and 65535")
-        try:
-            from dynamo.llm import SelectionService
-        except ImportError as error:
-            raise RuntimeError("install furiosa-opt-serve-ray with ai-dynamo==1.8.0") from error
+        if tokenization_timeout_s <= 0:
+            raise ValueError("tokenization timeout must be positive")
+        selection_service = SelectionServiceClient(
+            selection_service_url,
+            timeout_s=selection_timeout_s,
+        )
         import ray
 
-        self._service = SelectionService(
-            indexer_threads=indexer_threads,
-            replica_sync_port=replica_sync_port,
-        )
+        self._selection_service = selection_service
         self._registry = ray.get_actor(registry_name, namespace=registry_namespace)
         self._model_name = model_name
         self._routing_group = routing_group
         self._tokenization_timeout_s = tokenization_timeout_s
         self._api_key = api_key
-        self._routing_api_key = routing_api_key
         self._worker_ids: dict[str, int] = {}
         self._worker_metadata: dict[str, dict[str, Any]] = {}
         self._request_worker: dict[str, int] = {}
@@ -175,12 +153,8 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
             stale = set(self._worker_ids) - set(current)
             for replica_id in stale:
                 worker_id = self._worker_ids.pop(replica_id)
-                metadata = self._worker_metadata.pop(replica_id, None)
-                if metadata is not None:
-                    await self._service.deregister_worker_publisher(
-                        metadata["worker_sequence_endpoint"]
-                    )
-                await self._service.delete_worker(worker_id)
+                self._worker_metadata.pop(replica_id, None)
+                await self._selection_service.remove_worker(worker_id)
 
             ids: set[int] = set()
             for replica_id, (_, metadata) in current.items():
@@ -196,12 +170,8 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
                 if self._worker_metadata.get(replica_id) == metadata:
                     continue
                 if replica_id in self._worker_metadata:
-                    old_metadata = self._worker_metadata[replica_id]
-                    await self._service.deregister_worker_publisher(
-                        old_metadata["worker_sequence_endpoint"]
-                    )
-                    await self._service.delete_worker(worker_id)
-                await self._service.upsert_worker(
+                    await self._selection_service.remove_worker(worker_id)
+                await self._selection_service.register_worker(
                     {
                         "worker_id": worker_id,
                         "model_name": self._model_name,
@@ -215,7 +185,6 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
                         "replay_endpoint": metadata["replay_endpoint"],
                     }
                 )
-                await self._service.register_worker_publisher(metadata["worker_sequence_endpoint"])
                 self._worker_metadata[replica_id] = dict(metadata)
         return current
 
@@ -246,7 +215,7 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
 
         last_error: Exception | None = None
         for replica_id, (_, metadata) in current.items():
-            url = f"{metadata['api_base_url'].rstrip('/')}/internal/ray/v1/tokenize"
+            url = f"{metadata['api_base_url'].rstrip('/')}/tokenize"
             try:
                 result = await asyncio.to_thread(
                     _post_json,
@@ -254,7 +223,6 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
                     body,
                     self._tokenization_timeout_s,
                     self._api_key,
-                    self._routing_api_key,
                 )
                 tokens = result.get("prompt_token_ids")
                 salt = result.get("cache_salt")
@@ -330,7 +298,7 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
                 pending_request.kwargs["request"] = body
                 return [[current[selected_replica_id][0]]]
             self._request_worker.pop(internal_id, None)
-            await self._service.free_reservation(internal_id)
+            await self._selection_service.free_reservation(internal_id)
         token_ids, cache_salt, body = await self._prepared_prompt(
             internal_id,
             current,
@@ -349,7 +317,9 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
             "allowed_worker_ids": eligible_ids,
             "expected_output_tokens": expected_output_tokens,
         }
-        reserve = asyncio.create_task(self._service.select_and_reserve(selection_request))
+        reserve = asyncio.create_task(
+            self._selection_service.select_and_reserve(selection_request)
+        )
         try:
             selection = await asyncio.shield(reserve)
         except asyncio.CancelledError:
@@ -364,7 +334,7 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
         )
         chosen_replica = current[chosen_replica_id][0]
         # Ray passes RequestRouter kwargs to the selected Serve deployment. The
-        # backend wrapper consumes these only for the private furiosa-opt-serve route.
+        # backend wrapper consumes these as optional context on standard Chat Completions.
         pending_request.kwargs["request_token_ids"] = token_ids
         pending_request.kwargs["cache_salt"] = cache_salt
         pending_request.kwargs["opt_serve_selection_id"] = internal_id
@@ -381,7 +351,7 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
         except BaseException:
             return
         try:
-            await self._service.free_reservation(request_id)
+            await self._selection_service.free_reservation(request_id)
         except Exception:
             logger.exception("could not free abandoned AI-Dynamo reservation %s", request_id)
 
@@ -391,9 +361,9 @@ class FuriosaOptServeKVRequestRouter(RequestRouter):
             return
         self._prepared.pop(request_id, None)
         try:
-            # PyO3 async methods may return an asyncio Future rather than a
-            # native coroutine; ensure_future accepts both forms.
-            task = asyncio.ensure_future(self._service.free_reservation(request_id))
+            task = asyncio.ensure_future(
+                self._selection_service.free_reservation(request_id)
+            )
             task.add_done_callback(_log_task_error)
         except RuntimeError:
             logger.exception("could not schedule AI-Dynamo reservation cleanup")
@@ -403,4 +373,4 @@ def _log_task_error(task: asyncio.Task[Any]) -> None:
     try:
         task.result()
     except Exception:
-        logger.exception("AI-Dynamo request reservation cleanup failed")
+        logger.exception("AI-Dynamo HTTP reservation cleanup failed")

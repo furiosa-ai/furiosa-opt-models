@@ -24,7 +24,6 @@ use tower_http::trace::TraceLayer;
 
 use crate::{error::ServeError, metrics::prometheus_handle, service::ServingEngine};
 
-use super::config::read_api_key;
 use super::{HttpServerConfig, encode, health, native_generate, ready};
 use crate::api::openai::{classify, embeddings, models, rerank, videos_sync};
 
@@ -34,12 +33,6 @@ pub struct HttpServer;
 #[derive(Clone, Copy)]
 pub(super) struct AuthState {
     pub(super) api_key_hash: Option<[u8; 32]>,
-    pub(super) ray_routing_auth: RayRoutingAuth,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct RayRoutingAuth {
-    pub(crate) key_hash: Option<[u8; 32]>,
 }
 
 struct HttpResponseTiming {
@@ -92,12 +85,8 @@ impl HttpServer {
                 post(crate::api::openai::chat_completions),
             )
             .route(
-                "/internal/ray/v1/tokenize",
-                post(crate::api::openai::ray_tokenize_chat_completion),
-            )
-            .route(
-                "/internal/llm-d/v1/chat/completions",
-                post(crate::api::openai::llmd_chat_completions),
+                "/tokenize",
+                post(crate::api::openai::tokenize_chat_completion),
             )
             .route("/v1/completions", post(crate::api::openai::completions))
             .route("/v1/responses", post(crate::api::openai::responses))
@@ -163,30 +152,14 @@ async fn shutdown_signal() {
 
 pub(super) fn auth_state(config: &HttpServerConfig) -> Result<AuthState, ServeError> {
     let key = config.validate_and_read_api_key()?;
-    let ray_key = config
-        .ray_routing_api_key_env
-        .as_deref()
-        .map(read_api_key)
-        .transpose()?;
-    if key
-        .as_deref()
-        .is_some_and(|key| ray_key.as_deref() == Some(key))
-    {
-        return Err(ServeError::Config(
-            "Ray routing API key must differ from the public API key".into(),
-        ));
-    }
     Ok(AuthState {
         api_key_hash: key.map(|key| Sha256::digest(key.as_bytes()).into()),
-        ray_routing_auth: RayRoutingAuth {
-            key_hash: ray_key.map(|key| Sha256::digest(key.as_bytes()).into()),
-        },
     })
 }
 
 async fn authenticate(
     axum::extract::State(auth): axum::extract::State<AuthState>,
-    mut request: Request<Body>,
+    request: Request<Body>,
     next: Next,
 ) -> Response {
     if matches!(request.uri().path(), "/health" | "/ready")
@@ -194,7 +167,6 @@ async fn authenticate(
             bearer_token(request.headers()).is_some_and(|token| token_matches(token, &expected))
         })
     {
-        request.extensions_mut().insert(auth.ray_routing_auth);
         return next.run(request).await;
     }
 
@@ -212,30 +184,6 @@ async fn authenticate(
         .headers_mut()
         .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     response
-}
-
-pub(crate) fn authorize_ray_routing(
-    auth: RayRoutingAuth,
-    headers: &HeaderMap,
-) -> Result<(), ServeError> {
-    let Some(expected) = auth.key_hash else {
-        return Err(ServeError::Unauthorized(
-            "trusted Ray routing is disabled".into(),
-        ));
-    };
-    let mut values = headers.get_all("x-furiosa-opt-serve-routing-key").iter();
-    let authorized = values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|key| token_matches(key, &expected))
-        && values.next().is_none();
-    if authorized {
-        Ok(())
-    } else {
-        Err(ServeError::Unauthorized(
-            "trusted Ray routing credentials are required".into(),
-        ))
-    }
 }
 
 pub(super) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -311,8 +259,7 @@ fn metrics_route(path: &str) -> &'static str {
         "/metrics" => "metrics",
         "/v1/models" => "models",
         "/v1/chat/completions" => "chat_completions",
-        "/internal/ray/v1/tokenize" => "chat_completions",
-        "/internal/llm-d/v1/chat/completions" => "chat_completions",
+        "/tokenize" => "tokenize",
         "/v1/completions" => "completions",
         "/v1/responses" => "responses",
         "/v1/native/generate" => "native_generate",
@@ -473,14 +420,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llmd_internal_route_preserves_tokens_and_cache_namespace_events() {
+    async fn llmd_fields_use_the_standard_chat_route_and_cache_namespace_events() {
         use reqwest::StatusCode;
         use serde_json::{Value, json};
         use std::time::Duration;
 
         const REVISION: &str = "hf://org/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const TENANT_A_SALT: &str =
-            "[\"hf://org/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"tenant-a\"]";
+        const TENANT_A_SALT: &str = "tenant-a";
 
         let mut config = ServingEngineConfig::default();
         config.models.push(
@@ -525,18 +471,8 @@ mod tests {
             })
         };
 
-        let public_response = client
-            .post(format!("http://{address}/v1/chat/completions"))
-            .json(&request_body("tenant-a", TENANT_A_SALT))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(public_response.status(), StatusCode::BAD_REQUEST);
-
         let response = client
-            .post(format!(
-                "http://{address}/internal/llm-d/v1/chat/completions"
-            ))
+            .post(format!("http://{address}/v1/chat/completions"))
             .json(&request_body("tenant-a", TENANT_A_SALT))
             .send()
             .await
@@ -573,9 +509,7 @@ mod tests {
         assert_eq!(cache.probe_prefix(&tenant_b, &[1, 2, 3, 4]), 0);
 
         let wrong_tenant = client
-            .post(format!(
-                "http://{address}/internal/llm-d/v1/chat/completions"
-            ))
+            .post(format!("http://{address}/v1/chat/completions"))
             .json(&request_body("tenant-b", TENANT_A_SALT))
             .send()
             .await
@@ -661,49 +595,16 @@ mod tests {
             bind: "127.0.0.1:8000".parse().unwrap(),
             max_request_bytes: 1024,
             api_key_env: None,
-            ray_routing_api_key_env: None,
         };
         let state = auth_state(&loopback).unwrap();
         assert!(state.api_key_hash.is_none());
-        assert!(state.ray_routing_auth.key_hash.is_none());
 
         let network = HttpServerConfig {
             bind: "0.0.0.0:8000".parse().unwrap(),
             max_request_bytes: 1024,
             api_key_env: None,
-            ray_routing_api_key_env: None,
         };
         assert!(matches!(auth_state(&network), Err(ServeError::Config(_))));
-    }
-
-    #[test]
-    fn ray_routing_key_is_separate_from_public_bearer_auth() {
-        let expected_hash: [u8; 32] = Sha256::digest(b"ray-routing-secret").into();
-        let auth = RayRoutingAuth {
-            key_hash: Some(expected_hash),
-        };
-        let mut headers = HeaderMap::new();
-        assert!(matches!(
-            authorize_ray_routing(auth, &headers),
-            Err(ServeError::Unauthorized(_))
-        ));
-        headers.insert(
-            "x-furiosa-opt-serve-routing-key",
-            HeaderValue::from_static("wrong"),
-        );
-        assert!(matches!(
-            authorize_ray_routing(auth, &headers),
-            Err(ServeError::Unauthorized(_))
-        ));
-        headers.insert(
-            "x-furiosa-opt-serve-routing-key",
-            HeaderValue::from_static("ray-routing-secret"),
-        );
-        assert!(authorize_ray_routing(auth, &headers).is_ok());
-        assert!(matches!(
-            authorize_ray_routing(RayRoutingAuth { key_hash: None }, &headers),
-            Err(ServeError::Unauthorized(_))
-        ));
     }
 
     #[test]

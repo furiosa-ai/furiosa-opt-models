@@ -482,7 +482,7 @@ impl GenerationExecutor for DecoderExecutor {
         );
         namespace
             .event_identity()
-            .map(|identity| identity.llmd_cache_salt.clone())
+            .map(|identity| identity.dynamo_cache_salt.clone())
             .ok_or_else(|| {
                 ServeError::Internal("loaded model has no external cache identity".into())
             })
@@ -810,11 +810,13 @@ pub(super) fn request_namespace(
         .unwrap_or(model_revision);
     let scope = serde_json::to_string(&(model_revision, tenant, adapter))
         .expect("request namespace strings serialize");
-    let llmd_cache_salt =
+    let llmd_cache_salt = tenant.to_owned();
+    let dynamo_cache_salt =
         serde_json::to_string(&(revision, tenant)).expect("request cache salt strings serialize");
     CacheNamespace::new(scope).with_event_identity(crate::execution::cache::CacheEventIdentity {
         model_name: model_alias.to_owned(),
         llmd_cache_salt,
+        dynamo_cache_salt,
         llmd_lora_name: adapter.map(str::to_owned),
     })
 }
@@ -834,7 +836,7 @@ pub(crate) fn validate_llmd_cache_salt(
         })?;
     if supplied != expected {
         return Err(ServeError::InvalidRequest(
-            "llm-d cache_salt does not match the selected checkpoint and tenant".into(),
+            "llm-d cache_salt must match the request user tenant".into(),
         ));
     }
     Ok(())
@@ -895,17 +897,15 @@ mod tests {
         );
         let identity = namespace.event_identity().unwrap();
         assert_eq!(identity.model_name, "chat-model");
+        assert_eq!(identity.llmd_cache_salt, "tenant-a");
         assert_eq!(
-            identity.llmd_cache_salt,
+            identity.dynamo_cache_salt,
             "[\"file://checkpoint-revision\",\"tenant-a\"]"
         );
         assert_eq!(identity.llmd_lora_name.as_deref(), Some("adapter-a"));
         assert!(validate_llmd_cache_salt(&namespace, Some(&identity.llmd_cache_salt)).is_ok());
         assert!(matches!(
-            validate_llmd_cache_salt(
-                &namespace,
-                Some("[\"file://checkpoint-revision\",\"tenant-b\"]")
-            ),
+            validate_llmd_cache_salt(&namespace, Some("tenant-b")),
             Err(ServeError::InvalidRequest(_))
         ));
     }

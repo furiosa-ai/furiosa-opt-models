@@ -7,7 +7,7 @@ class _Publisher:
     def __init__(self):
         self.completed = []
 
-    def mark_prefill_completed(self, selection_id):
+    async def mark_prefill_completed(self, selection_id):
         self.completed.append(selection_id)
 
 

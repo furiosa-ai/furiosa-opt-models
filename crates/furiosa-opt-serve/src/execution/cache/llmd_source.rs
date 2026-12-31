@@ -448,7 +448,8 @@ mod tests {
         let namespace =
             CacheNamespace::new("native-scope").with_event_identity(CacheEventIdentity {
                 model_name: "test-model".into(),
-                llmd_cache_salt: "[\"revision\",\"tenant\"]".into(),
+                llmd_cache_salt: "tenant".into(),
+                dynamo_cache_salt: "[\"revision\",\"tenant\"]".into(),
                 llmd_lora_name: None,
             });
         let mut sequence = cache.reserve_sequence(namespace, vec![1, 2, 3, 4]).unwrap();
@@ -500,7 +501,8 @@ mod tests {
         let namespace =
             CacheNamespace::new("native-scope").with_event_identity(CacheEventIdentity {
                 model_name: "test-model".into(),
-                llmd_cache_salt: "[\"revision\",\"tenant\"]".into(),
+                llmd_cache_salt: "tenant".into(),
+                dynamo_cache_salt: "[\"revision\",\"tenant\"]".into(),
                 llmd_lora_name: None,
             });
         let mut sequence = cache.reserve_sequence(namespace, vec![1, 2, 3, 4]).unwrap();
@@ -517,6 +519,11 @@ mod tests {
             live_frames[2]
                 .windows(b"BlockStored".len())
                 .any(|bytes| bytes == b"BlockStored")
+        );
+        assert!(
+            live_frames[2]
+                .windows(b"tenant".len())
+                .any(|bytes| bytes == b"tenant")
         );
         let dynamo_frames = dynamo_subscriber.recv_multipart(0).unwrap();
         assert_eq!(dynamo_frames.len(), 3);
@@ -615,7 +622,8 @@ mod tests {
         let namespace =
             CacheNamespace::new("native-scope").with_event_identity(CacheEventIdentity {
                 model_name: "test-model".into(),
-                llmd_cache_salt: "[\"revision\",\"tenant\"]".into(),
+                llmd_cache_salt: "tenant".into(),
+                dynamo_cache_salt: "[\"revision\",\"tenant\"]".into(),
                 llmd_lora_name: None,
             });
         let mut sequence = cache.reserve_sequence(namespace, vec![1, 2, 3, 4]).unwrap();

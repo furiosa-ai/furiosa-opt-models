@@ -76,15 +76,17 @@ pub struct CacheNamespace {
     event_identity: Option<CacheEventIdentity>,
 }
 
-/// The llm-d v1.1 names needed to reproduce this native cache namespace.
+/// External router identity projected from this native cache namespace.
 ///
 /// The namespace itself remains the key used by PrefixIndex. These fields are a
-/// projection for the vLLM-compatible event stream: llm-d uses the model name,
-/// cache salt, and optional LoRA identity to recompute request block keys.
+/// projection for the vLLM-compatible event streams. llm-d uses an immutable
+/// model alias and tenant-only salt; AI-Dynamo uses the full checkpoint and
+/// tenant salt. Each profile also includes the optional LoRA identity.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct CacheEventIdentity {
     pub(crate) model_name: String,
     pub(crate) llmd_cache_salt: String,
+    pub(crate) dynamo_cache_salt: String,
     pub(crate) llmd_lora_name: Option<String>,
 }
 

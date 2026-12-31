@@ -225,7 +225,7 @@ fn encode_block_stored(
     field_key(output, "extra_keys")?;
     encode_extra_keys(output, block, identity, profile)?;
     if matches!(profile, EventWireProfile::Dynamo) {
-        field_string(output, "cache_salt", &identity.llmd_cache_salt)?;
+        field_string(output, "cache_salt", &identity.dynamo_cache_salt)?;
     }
     Ok(())
 }
@@ -252,7 +252,7 @@ fn encode_extra_keys(
             EventWireProfile::Llmd => string(output, &identity.llmd_cache_salt)?,
             EventWireProfile::Dynamo => string(
                 output,
-                &format!("dynamo-cache-salt:{}", identity.llmd_cache_salt),
+                &format!("dynamo-cache-salt:{}", identity.dynamo_cache_salt),
             )?,
         }
     }
@@ -403,7 +403,8 @@ mod tests {
                 namespace: CacheNamespace::new("internal-scope").with_event_identity(
                     CacheEventIdentity {
                         model_name: "model-alias".into(),
-                        llmd_cache_salt: "[\"rev-1\",\"tenant-a\"]".into(),
+                        llmd_cache_salt: "tenant-a".into(),
+                        dynamo_cache_salt: "[\"rev-1\",\"tenant-a\"]".into(),
                         llmd_lora_name: Some("adapter-a".into()),
                     },
                 ),
@@ -439,8 +440,8 @@ mod tests {
         );
         assert!(
             frames[2]
-                .windows(b"[\"rev-1\",\"tenant-a\"]".len())
-                .any(|bytes| { bytes == b"[\"rev-1\",\"tenant-a\"]" })
+                .windows(b"tenant-a".len())
+                .any(|bytes| { bytes == b"tenant-a" })
         );
     }
 
@@ -485,7 +486,8 @@ mod tests {
             namespace: CacheNamespace::new("native-scope").with_event_identity(
                 CacheEventIdentity {
                     model_name: "model-alias".into(),
-                    llmd_cache_salt: "[\"rev-1\",\"tenant-a\"]".into(),
+                    llmd_cache_salt: "tenant-a".into(),
+                    dynamo_cache_salt: "[\"rev-1\",\"tenant-a\"]".into(),
                     llmd_lora_name: None,
                 },
             ),
@@ -507,7 +509,8 @@ mod tests {
             namespace: CacheNamespace::new("native-scope").with_event_identity(
                 CacheEventIdentity {
                     model_name: "model-alias".into(),
-                    llmd_cache_salt: "[\"rev-1\",\"tenant-a\"]".into(),
+                    llmd_cache_salt: "tenant-a".into(),
+                    dynamo_cache_salt: "[\"rev-1\",\"tenant-a\"]".into(),
                     llmd_lora_name: None,
                 },
             ),
@@ -538,6 +541,11 @@ mod tests {
             llmd[2]
                 .windows(b"dynamo-cache-salt:".len())
                 .all(|window| window != b"dynamo-cache-salt:")
+        );
+        assert!(
+            llmd[2]
+                .windows(b"[\"rev-1\",\"tenant-a\"]".len())
+                .all(|window| window != b"[\"rev-1\",\"tenant-a\"]")
         );
         assert!(
             dynamo[2]

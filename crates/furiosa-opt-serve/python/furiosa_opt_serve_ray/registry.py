@@ -17,7 +17,6 @@ class _KVEventSourceRegistry:
             "api_base_url",
             "event_endpoint",
             "replay_endpoint",
-            "worker_sequence_endpoint",
             "model_name",
             "checkpoint_identity",
             "block_size",
@@ -36,7 +35,7 @@ class _KVEventSourceRegistry:
         parsed = urlsplit(metadata["api_base_url"])
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("furiosa-opt-serve API base URL must be absolute HTTP(S)")
-        for name in ("event_endpoint", "replay_endpoint", "worker_sequence_endpoint"):
+        for name in ("event_endpoint", "replay_endpoint"):
             endpoint = urlsplit(metadata[name])
             if endpoint.scheme != "tcp" or not endpoint.netloc:
                 raise ValueError(f"{name} must be a tcp:// endpoint")
@@ -91,7 +90,6 @@ async def register_replica_kv_event_source(
     api_base_url: str,
     event_endpoint: str,
     replay_endpoint: str,
-    worker_sequence_endpoint: str,
     model_name: str,
     checkpoint_identity: str,
     block_size: int,
@@ -110,7 +108,6 @@ async def register_replica_kv_event_source(
             "api_base_url": api_base_url.rstrip("/"),
             "event_endpoint": event_endpoint,
             "replay_endpoint": replay_endpoint,
-            "worker_sequence_endpoint": worker_sequence_endpoint,
             "model_name": model_name,
             "checkpoint_identity": checkpoint_identity,
             "block_size": block_size,
@@ -146,31 +143,6 @@ async def remove_replica_kv_event_source(
 
     registry = ray.get_actor(registry_name, namespace=namespace)
     await registry.remove.remote(_replica_id_key(replica_id))
-
-
-def create_worker_sequence_event_publisher(
-    replica_id: Any,
-    *,
-    model_name: str,
-    routing_group: str = "default",
-    dp_rank: int = 0,
-    bind_endpoint: str = "tcp://*:*",
-) -> Any:
-    """Create AI-Dynamo's native worker lifecycle publisher for this replica."""
-
-    try:
-        from dynamo.llm import WorkerSequenceEventPublisher
-    except ImportError as error:
-        raise RuntimeError("install furiosa-opt-serve-ray with ai-dynamo==1.8.0") from error
-    from .request_router import selection_worker_id
-
-    return WorkerSequenceEventPublisher(
-        model_name=model_name,
-        routing_group=routing_group,
-        worker_id=selection_worker_id(_replica_id_key(replica_id)),
-        dp_rank=dp_rank,
-        bind_endpoint=bind_endpoint,
-    )
 
 
 def stop_ray_kv_event_registry(name: str, *, namespace: str) -> None:

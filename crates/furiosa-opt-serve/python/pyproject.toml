@@ -9,7 +9,7 @@ description = "Ray Serve KV-aware adapter for furiosa-opt-serve"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"
-dependencies = ["ray[serve]==2.61.0", "ai-dynamo==1.8.0"]
+dependencies = ["ray[serve]==2.61.0"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<9.2"]

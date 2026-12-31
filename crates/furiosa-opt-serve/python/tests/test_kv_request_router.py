@@ -6,7 +6,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
 
-import dynamo.llm
 import ray
 
 with warnings.catch_warnings():
@@ -52,17 +51,11 @@ class _SelectionService:
         self.chosen_worker_id = chosen_worker_id
         self.calls = []
 
-    async def upsert_worker(self, worker):
-        self.calls.append(("upsert_worker", worker))
+    async def register_worker(self, worker):
+        self.calls.append(("register_worker", worker))
 
-    async def delete_worker(self, worker_id):
-        self.calls.append(("delete_worker", worker_id))
-
-    async def register_worker_publisher(self, endpoint):
-        self.calls.append(("register_worker_publisher", endpoint))
-
-    async def deregister_worker_publisher(self, endpoint):
-        self.calls.append(("deregister_worker_publisher", endpoint))
+    async def remove_worker(self, worker_id):
+        self.calls.append(("remove_worker", worker_id))
 
     async def select_and_reserve(self, request):
         self.calls.append(("select_and_reserve", request))
@@ -86,13 +79,12 @@ class _PendingRequest:
 
 def _router(workers, chosen_worker_id):
     router = FuriosaOptServeKVRequestRouter.__new__(FuriosaOptServeKVRequestRouter)
-    router._service = _SelectionService(chosen_worker_id)
+    router._selection_service = _SelectionService(chosen_worker_id)
     router._registry = _Registry(workers)
     router._model_name = "model-revision-a"
     router._routing_group = "default"
     router._tokenization_timeout_s = 1.0
-    router._api_key = None
-    router._routing_api_key = "routing-secret"
+    router._api_key = "api-secret"
     router._worker_ids = {}
     router._worker_metadata = {}
     router._request_worker = {}
@@ -101,15 +93,8 @@ def _router(workers, chosen_worker_id):
     return router
 
 
-def test_initialize_state_enables_selection_service_worker_publishers(monkeypatch):
-    class SelectionService:
-        def __init__(self, *, indexer_threads, replica_sync_port):
-            self.indexer_threads = indexer_threads
-            self.replica_sync_port = replica_sync_port
-
+def test_initialize_state_uses_standalone_selection_service_url(monkeypatch):
     registry = object()
-    monkeypatch.setenv("FURIOSA_OPT_SERVE_RAY_ROUTING_KEY", "routing-secret")
-    monkeypatch.setattr(dynamo.llm, "SelectionService", SelectionService)
     monkeypatch.setattr(ray, "get_actor", lambda _name, *, namespace: registry)
     router = FuriosaOptServeKVRequestRouter.__new__(FuriosaOptServeKVRequestRouter)
 
@@ -117,12 +102,12 @@ def test_initialize_state_enables_selection_service_worker_publishers(monkeypatc
         registry_name="registry",
         registry_namespace="serve",
         model_name="model-revision-a",
+        selection_service_url="http://selector:8092",
     )
 
-    assert router._service.indexer_threads == 4
-    assert 1 <= router._service.replica_sync_port <= 65535
+    assert router._selection_service.base_url == "http://selector:8092"
     assert router._registry is registry
-    assert router._routing_api_key == "routing-secret"
+    assert router._api_key is None
 
 
 def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
@@ -131,7 +116,8 @@ def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            assert self.headers["x-furiosa-opt-serve-routing-key"] == "routing-secret"
+            assert self.path == "/tokenize"
+            assert self.headers["authorization"] == "Bearer api-secret"
             length = int(self.headers["content-length"])
             body = json.loads(self.rfile.read(length))
             assert body == {
@@ -160,7 +146,6 @@ def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
                 "api_base_url": endpoint,
                 "event_endpoint": "tcp://127.0.0.1:5557",
                 "replay_endpoint": "tcp://127.0.0.1:5558",
-                "worker_sequence_endpoint": f"tcp://127.0.0.1:{5559 + index}",
                 "model_name": "model-revision-a",
                 "checkpoint_identity": "rev-a",
                 "block_size": 4,
@@ -192,9 +177,9 @@ def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
 
             assert isinstance(router, RequestRouter)
             assert selected == [[replicas[1]]]
-            call = next(call for call in router._service.calls if call[0] == "select_and_reserve")[
-                1
-            ]
+            call = next(
+                call for call in router._selection_service.calls if call[0] == "select_and_reserve"
+            )[1]
             assert call == {
                 "model_name": "model-revision-a",
                 "routing_group": "default",
@@ -210,20 +195,19 @@ def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
             assert pending.kwargs["request_token_ids"] == [11, 12, 13, 14]
             assert pending.kwargs["cache_salt"] == cache_salt
             assert pending.kwargs["opt_serve_selection_id"] == "ray-request-17"
-            assert (
-                len(
-                    [
-                        call
-                        for call in router._service.calls
-                        if call[0] == "register_worker_publisher"
-                    ]
-                )
-                == 2
-            )
+            registered_workers = [
+                call
+                for call in router._selection_service.calls
+                if call[0] == "register_worker"
+            ]
+            assert len(registered_workers) == 2
+            assert registered_workers[0][1]["kv_events_endpoints"] == {
+                0: "tcp://127.0.0.1:5557"
+            }
 
             router.on_request_completed(replicas[1].replica_id, "ray-request-17")
             await asyncio.sleep(0)
-            assert ("free_reservation", "ray-request-17") in router._service.calls
+            assert ("free_reservation", "ray-request-17") in router._selection_service.calls
             assert "ray-request-17" not in router._prepared
 
         asyncio.run(exercise())
