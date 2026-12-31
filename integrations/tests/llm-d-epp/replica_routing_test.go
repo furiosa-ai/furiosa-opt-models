@@ -166,9 +166,13 @@ func readDocumentedConfig(t *testing.T) endpointPickerConfig {
 		t.Fatal("llm-d EPP configuration section is missing")
 	}
 	content := string(doc)[section:]
-	start := strings.Index(content, "```yaml\nplugins:")
+	kind := strings.Index(content, "kind: EndpointPickerConfig")
+	if kind < 0 {
+		t.Fatal("documented llm-d EndpointPickerConfig is missing")
+	}
+	start := strings.LastIndex(content[:kind], "```yaml\n")
 	if start < 0 {
-		t.Fatal("llm-d EPP YAML configuration is missing")
+		t.Fatal("llm-d EndpointPickerConfig YAML fence is missing")
 	}
 	content = content[start+len("```yaml\n"):]
 	end := strings.Index(content, "\n```")

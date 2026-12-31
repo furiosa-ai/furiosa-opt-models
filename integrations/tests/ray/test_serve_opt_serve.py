@@ -1,4 +1,5 @@
 import asyncio
+import importlib.util
 import socket
 import sys
 import tempfile
@@ -8,7 +9,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from serve_opt_serve import OptServeReplica
+
+_EXAMPLE_PATH = Path(__file__).resolve().parents[3] / "examples/ray/serve_opt_serve.py"
+_EXAMPLE_SPEC = importlib.util.spec_from_file_location("serve_opt_serve", _EXAMPLE_PATH)
+if _EXAMPLE_SPEC is None or _EXAMPLE_SPEC.loader is None:
+    raise RuntimeError(f"could not load Ray Serve example at {_EXAMPLE_PATH}")
+_EXAMPLE_MODULE = importlib.util.module_from_spec(_EXAMPLE_SPEC)
+_EXAMPLE_SPEC.loader.exec_module(_EXAMPLE_MODULE)
+OptServeReplica = _EXAMPLE_MODULE.OptServeReplica
 
 
 class FakeUpstreamResponse:

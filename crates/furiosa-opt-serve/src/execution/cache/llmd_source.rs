@@ -48,7 +48,7 @@ impl LlmdEventPublisher {
                 initial.data_parallel_rank
             ))
             .spawn(move || {
-                run_publisher(
+                Self::run_publisher(
                     cache,
                     topic,
                     model_name,
@@ -89,6 +89,191 @@ impl LlmdEventPublisher {
             tracing::error!("KV event publisher stopped before cache replacement");
         }
     }
+
+    fn run_publisher(
+        cache: PagedCache,
+        topic: String,
+        model_name: String,
+        pub_bind_address: String,
+        snapshot_bind_address: String,
+        initial: super::PrefixEventSnapshot,
+        cache_updates: mpsc::Receiver<PagedCache>,
+        stop: Arc<AtomicBool>,
+        ready_sender: mpsc::SyncSender<Result<(), String>>,
+    ) {
+        let mut cache = cache;
+        let context = zmq::Context::new();
+        let pub_socket = match context.socket(zmq::PUB) {
+            Ok(socket) => socket,
+            Err(error) => {
+                let _ = ready_sender.send(Err(error.to_string()));
+                return;
+            }
+        };
+        let snapshot_socket = match context.socket(zmq::REP) {
+            Ok(socket) => socket,
+            Err(error) => {
+                let _ = ready_sender.send(Err(error.to_string()));
+                return;
+            }
+        };
+        if let Err(error) = pub_socket
+            .set_linger(0)
+            .and_then(|()| pub_socket.bind(&pub_bind_address))
+            .and_then(|()| snapshot_socket.set_linger(0))
+            .and_then(|()| snapshot_socket.bind(&snapshot_bind_address))
+        {
+            let _ = ready_sender.send(Err(error.to_string()));
+            return;
+        }
+        let mut cursor = initial.sequence_cut;
+        let publisher_id = initial.publisher_id;
+        let data_parallel_rank = initial.data_parallel_rank;
+        if ready_sender.send(Ok(())).is_err() {
+            return;
+        }
+
+        while !stop.load(Ordering::Acquire) {
+            while let Ok(updated_cache) = cache_updates.try_recv() {
+                cache = updated_cache;
+            }
+            if let Err(error) = Self::publish_available(
+                &pub_socket,
+                &cache,
+                &topic,
+                &model_name,
+                data_parallel_rank,
+                publisher_id,
+                &mut cursor,
+            ) {
+                tracing::warn!(%error, %topic, "failed to publish KV-cache events");
+            }
+
+            let mut poll_items = [snapshot_socket.as_poll_item(zmq::POLLIN)];
+            match zmq::poll(&mut poll_items, 10) {
+                Ok(_) if poll_items[0].is_readable() => {
+                    if let Err(error) = Self::answer_snapshot(
+                        &snapshot_socket,
+                        &cache,
+                        &model_name,
+                        publisher_id,
+                        data_parallel_rank,
+                    ) {
+                        tracing::warn!(%error, %topic, "failed to answer KV-cache snapshot request");
+                    }
+                }
+                Ok(_) => {}
+                Err(zmq::Error::EINTR) => continue,
+                Err(error) => {
+                    tracing::error!(%error, %topic, "KV event poll failed");
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+
+    fn publish_available(
+        socket: &zmq::Socket,
+        cache: &PagedCache,
+        topic: &str,
+        model_name: &str,
+        data_parallel_rank: u32,
+        publisher_id: [u8; 16],
+        cursor: &mut Option<u64>,
+    ) -> Result<(), ServeError> {
+        match cache.prefix_events_after(*cursor)? {
+            super::PrefixEventReplay::Available(batches) => {
+                for batch in batches {
+                    Self::send_batch(
+                        socket,
+                        topic,
+                        &batch,
+                        model_name,
+                        data_parallel_rank,
+                        publisher_id,
+                    )?;
+                    *cursor = Some(batch.sequence);
+                }
+            }
+            super::PrefixEventReplay::SnapshotRequired {
+                latest_sequence, ..
+            } => {
+                let snapshot = cache.prefix_event_snapshot()?;
+                let sequence = snapshot.sequence_cut.or(latest_sequence);
+                let Some(sequence) = sequence else {
+                    return Ok(());
+                };
+                let mut events = Vec::with_capacity(snapshot.blocks.len() + 1);
+                events.push(PrefixCacheEvent::AllBlocksCleared);
+                events.extend(
+                    snapshot
+                        .blocks
+                        .iter()
+                        .cloned()
+                        .map(PrefixCacheEvent::BlockStored),
+                );
+                let batch = PrefixEventBatch { sequence, events };
+                Self::send_batch(
+                    socket,
+                    topic,
+                    &batch,
+                    model_name,
+                    data_parallel_rank,
+                    publisher_id,
+                )?;
+                *cursor = Some(sequence);
+            }
+        }
+        Ok(())
+    }
+
+    fn send_batch(
+        socket: &zmq::Socket,
+        topic: &str,
+        batch: &PrefixEventBatch,
+        model_name: &str,
+        data_parallel_rank: u32,
+        publisher_id: [u8; 16],
+    ) -> Result<(), ServeError> {
+        if topic.rsplit('@').next() != Some(model_name) {
+            return Err(ServeError::Internal(
+                "KV event topic and model identity disagree".into(),
+            ));
+        }
+        let frames = encode_live_message(topic, batch, data_parallel_rank, publisher_id)?;
+        socket
+            .send_multipart(frames.iter(), 0)
+            .map_err(|error| ServeError::Transport(format!("publish KV event batch: {error}")))
+    }
+
+    fn answer_snapshot(
+        socket: &zmq::Socket,
+        cache: &PagedCache,
+        model_name: &str,
+        publisher_id: [u8; 16],
+        data_parallel_rank: u32,
+    ) -> Result<(), ServeError> {
+        let request = socket.recv_bytes(0).map_err(|error| {
+            ServeError::Transport(format!("receive KV snapshot request: {error}"))
+        })?;
+        let frames = if request == b"snapshot" {
+            match cache
+                .prefix_event_snapshot()
+                .and_then(|snapshot| encode_snapshot_reply(&snapshot, model_name))
+            {
+                Ok(frames) => frames,
+                Err(error) => {
+                    tracing::warn!(%error, "native KV snapshot unavailable; replying with an empty reset");
+                    encode_empty_reset_snapshot(publisher_id, data_parallel_rank)?
+                }
+            }
+        } else {
+            vec![(-2i64).to_be_bytes().to_vec(), publisher_id.to_vec()]
+        };
+        socket
+            .send_multipart(frames.iter(), 0)
+            .map_err(|error| ServeError::Transport(format!("send KV snapshot reply: {error}")))
+    }
 }
 
 impl Drop for LlmdEventPublisher {
@@ -98,191 +283,6 @@ impl Drop for LlmdEventPublisher {
             let _ = thread.join();
         }
     }
-}
-
-fn run_publisher(
-    cache: PagedCache,
-    topic: String,
-    model_name: String,
-    pub_bind_address: String,
-    snapshot_bind_address: String,
-    initial: super::PrefixEventSnapshot,
-    cache_updates: mpsc::Receiver<PagedCache>,
-    stop: Arc<AtomicBool>,
-    ready_sender: mpsc::SyncSender<Result<(), String>>,
-) {
-    let mut cache = cache;
-    let context = zmq::Context::new();
-    let pub_socket = match context.socket(zmq::PUB) {
-        Ok(socket) => socket,
-        Err(error) => {
-            let _ = ready_sender.send(Err(error.to_string()));
-            return;
-        }
-    };
-    let snapshot_socket = match context.socket(zmq::REP) {
-        Ok(socket) => socket,
-        Err(error) => {
-            let _ = ready_sender.send(Err(error.to_string()));
-            return;
-        }
-    };
-    if let Err(error) = pub_socket
-        .set_linger(0)
-        .and_then(|()| pub_socket.bind(&pub_bind_address))
-        .and_then(|()| snapshot_socket.set_linger(0))
-        .and_then(|()| snapshot_socket.bind(&snapshot_bind_address))
-    {
-        let _ = ready_sender.send(Err(error.to_string()));
-        return;
-    }
-    let mut cursor = initial.sequence_cut;
-    let publisher_id = initial.publisher_id;
-    let data_parallel_rank = initial.data_parallel_rank;
-    if ready_sender.send(Ok(())).is_err() {
-        return;
-    }
-
-    while !stop.load(Ordering::Acquire) {
-        while let Ok(updated_cache) = cache_updates.try_recv() {
-            cache = updated_cache;
-        }
-        if let Err(error) = publish_available(
-            &pub_socket,
-            &cache,
-            &topic,
-            &model_name,
-            data_parallel_rank,
-            publisher_id,
-            &mut cursor,
-        ) {
-            tracing::warn!(%error, %topic, "failed to publish KV-cache events");
-        }
-
-        let mut poll_items = [snapshot_socket.as_poll_item(zmq::POLLIN)];
-        match zmq::poll(&mut poll_items, 10) {
-            Ok(_) if poll_items[0].is_readable() => {
-                if let Err(error) = answer_snapshot(
-                    &snapshot_socket,
-                    &cache,
-                    &model_name,
-                    publisher_id,
-                    data_parallel_rank,
-                ) {
-                    tracing::warn!(%error, %topic, "failed to answer KV-cache snapshot request");
-                }
-            }
-            Ok(_) => {}
-            Err(zmq::Error::EINTR) => continue,
-            Err(error) => {
-                tracing::error!(%error, %topic, "KV event poll failed");
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
-}
-
-fn publish_available(
-    socket: &zmq::Socket,
-    cache: &PagedCache,
-    topic: &str,
-    model_name: &str,
-    data_parallel_rank: u32,
-    publisher_id: [u8; 16],
-    cursor: &mut Option<u64>,
-) -> Result<(), ServeError> {
-    match cache.prefix_events_after(*cursor)? {
-        super::PrefixEventReplay::Available(batches) => {
-            for batch in batches {
-                send_batch(
-                    socket,
-                    topic,
-                    &batch,
-                    model_name,
-                    data_parallel_rank,
-                    publisher_id,
-                )?;
-                *cursor = Some(batch.sequence);
-            }
-        }
-        super::PrefixEventReplay::SnapshotRequired {
-            latest_sequence, ..
-        } => {
-            let snapshot = cache.prefix_event_snapshot()?;
-            let sequence = snapshot.sequence_cut.or(latest_sequence);
-            let Some(sequence) = sequence else {
-                return Ok(());
-            };
-            let mut events = Vec::with_capacity(snapshot.blocks.len() + 1);
-            events.push(PrefixCacheEvent::AllBlocksCleared);
-            events.extend(
-                snapshot
-                    .blocks
-                    .iter()
-                    .cloned()
-                    .map(PrefixCacheEvent::BlockStored),
-            );
-            let batch = PrefixEventBatch { sequence, events };
-            send_batch(
-                socket,
-                topic,
-                &batch,
-                model_name,
-                data_parallel_rank,
-                publisher_id,
-            )?;
-            *cursor = Some(sequence);
-        }
-    }
-    Ok(())
-}
-
-fn send_batch(
-    socket: &zmq::Socket,
-    topic: &str,
-    batch: &PrefixEventBatch,
-    model_name: &str,
-    data_parallel_rank: u32,
-    publisher_id: [u8; 16],
-) -> Result<(), ServeError> {
-    if topic.rsplit('@').next() != Some(model_name) {
-        return Err(ServeError::Internal(
-            "KV event topic and model identity disagree".into(),
-        ));
-    }
-    let frames = encode_live_message(topic, batch, data_parallel_rank, publisher_id)?;
-    socket
-        .send_multipart(frames.iter(), 0)
-        .map_err(|error| ServeError::Transport(format!("publish KV event batch: {error}")))
-}
-
-fn answer_snapshot(
-    socket: &zmq::Socket,
-    cache: &PagedCache,
-    model_name: &str,
-    publisher_id: [u8; 16],
-    data_parallel_rank: u32,
-) -> Result<(), ServeError> {
-    let request = socket
-        .recv_bytes(0)
-        .map_err(|error| ServeError::Transport(format!("receive KV snapshot request: {error}")))?;
-    let frames = if request == b"snapshot" {
-        match cache
-            .prefix_event_snapshot()
-            .and_then(|snapshot| encode_snapshot_reply(&snapshot, model_name))
-        {
-            Ok(frames) => frames,
-            Err(error) => {
-                tracing::warn!(%error, "native KV snapshot unavailable; replying with an empty reset");
-                encode_empty_reset_snapshot(publisher_id, data_parallel_rank)?
-            }
-        }
-    } else {
-        vec![(-2i64).to_be_bytes().to_vec(), publisher_id.to_vec()]
-    };
-    socket
-        .send_multipart(frames.iter(), 0)
-        .map_err(|error| ServeError::Transport(format!("send KV snapshot reply: {error}")))
 }
 
 #[cfg(test)]
