@@ -234,9 +234,7 @@ def audit_bundled_components(
         additional_evidence = []
         if clarification:
             try:
-                additional_evidence = verified_additional_license_evidence(
-                    clarification, allowed
-                )
+                additional_evidence = verified_additional_license_evidence(clarification, allowed)
             except Exception:
                 # The owning package audit also reports failed source evidence. Any bundled
                 # component that depends on it remains unresolved below.
@@ -578,7 +576,7 @@ def _audit_onnxruntime_components(distribution, allowed, licensing, archive_path
             "Mozilla Public License Version 2.0",
             "1. Definitions",
             "Exhibit A - Source Code Form License Notice",
-            "Exhibit B - \"Incompatible With Secondary Licenses\" Notice",
+            'Exhibit B - "Incompatible With Secondary Licenses" Notice',
         )
     )
     item, error = _component(
@@ -705,9 +703,7 @@ def _audit_soundfile_components(
         raw_expression = license_match.group(1) if license_match else None
         expression = _spdx_expression(raw_expression) if raw_expression else None
         version = (
-            codec_versions.get(normalized(name), "unknown")
-            if exact_linux_binary
-            else "unknown"
+            codec_versions.get(normalized(name), "unknown") if exact_linux_binary else "unknown"
         )
         item, error = _component(
             distribution=distribution,
