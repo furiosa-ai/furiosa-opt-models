@@ -1,7 +1,7 @@
 //! Native model roots grouped by decoder, encoder, and diffusion execution.
 //!
 //! These modules load roots, translate operands, and retain device/cache ownership. Request
-//! scheduling and media denoising policies remain in the frontend's execution and media modules.
+//! scheduling and media denoising policies remain in the serving engine's execution and media modules.
 
 pub(crate) mod decoder;
 mod diffusion;

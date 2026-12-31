@@ -1,7 +1,11 @@
-//! Route and server facade for the service's HTTP protocols.
+//! HTTP listener and routes over the typed serving engine.
 
+mod config;
 mod routes;
 mod server;
+
+pub use config::HttpServerConfig;
+pub use server::HttpServer;
 
 pub(crate) use routes::{
     default_max_tokens, no_cache_response, parse_json, relay_generation_stream,

@@ -38,8 +38,8 @@ pub(super) async fn read_output(
     plan: &StepPlan,
 ) -> Result<DecoderRows, ServeError> {
     let mut shape = output.shape().to_vec();
-    // The engine represents one-element rows as [rows]. Floating task outputs keep a
-    // column axis in the frontend, using the loaded decoder's declared output width.
+    // The native model represents one-element rows as [rows]. Floating task outputs keep a
+    // column axis in the serving engine, using the loaded decoder's declared output width.
     if profile.output() != DecoderOutput::Tokens
         && profile.output_width() == Some(1)
         && shape == [plan.expected_output_rows]
@@ -110,7 +110,7 @@ pub(super) async fn read_output(
                     )));
                 }
                 if logical_width != physical_width {
-                    // The engine's classifier root returns its compiled Columns capacity.
+                    // The native classifier root returns its compiled Columns capacity.
                     // Each row begins with the checkpoint's logical labels, followed by padding.
                     values = values
                         .chunks_exact(physical_width)

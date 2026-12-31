@@ -24,7 +24,7 @@ use crate::{
         EncodeInput, EncodeItem, EncodeResponse, GenerateInput, GenerationEvent, MediaInput,
         Prompt, SamplingConfig, ServiceRequest, ServiceResponse, VideoFrame,
     },
-    service::{GenerationStream, ServeEngine},
+    service::{GenerationStream, ServingEngine},
 };
 
 #[derive(Deserialize)]
@@ -108,7 +108,7 @@ pub(super) async fn health() -> &'static str {
     "ok"
 }
 
-pub(super) async fn ready(State(engine): State<ServeEngine>) -> impl IntoResponse {
+pub(super) async fn ready(State(engine): State<ServingEngine>) -> impl IntoResponse {
     if engine.is_ready() {
         (StatusCode::OK, "ready")
     } else {
@@ -117,7 +117,7 @@ pub(super) async fn ready(State(engine): State<ServeEngine>) -> impl IntoRespons
 }
 
 pub(super) async fn native_generate(
-    State(engine): State<ServeEngine>,
+    State(engine): State<ServingEngine>,
     request: Result<Json<NativeGenerateRequest>, JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = parse_json(request)?;
@@ -131,7 +131,7 @@ pub(super) async fn native_generate(
 }
 
 pub(super) async fn encode(
-    State(engine): State<ServeEngine>,
+    State(engine): State<ServingEngine>,
     request: Result<Json<NativeEncodeRequest>, JsonRejection>,
 ) -> Result<Json<ServiceResponse<EncodeResponse>>, ServeError> {
     let wire = parse_json(request)?;
@@ -274,7 +274,7 @@ pub(crate) fn default_max_tokens() -> usize {
 }
 
 pub(super) async fn model_control(
-    axum::extract::State(engine): axum::extract::State<ServeEngine>,
+    axum::extract::State(engine): axum::extract::State<ServingEngine>,
     axum::extract::Path(model): axum::extract::Path<String>,
     request: Result<axum::Json<crate::ModelControl>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<crate::ServiceResponse<crate::ModelControlResponse>>, ServeError> {

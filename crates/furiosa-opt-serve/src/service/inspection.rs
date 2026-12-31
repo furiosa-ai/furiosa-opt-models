@@ -1,6 +1,6 @@
 //! Inspect configured and loaded models through their validated native root metadata.
 
-use super::{ServeEngine, TaskExecutors};
+use super::{ServingEngine, TaskExecutors};
 use crate::{
     config::{ModelConfig, ServeConfig},
     error::ServeError,
@@ -31,7 +31,7 @@ pub struct InspectionReport {
     pub models: Vec<InspectionModel>,
 }
 
-impl ServeEngine {
+impl ServingEngine {
     pub async fn inspect_config(
         config: &ServeConfig,
         alias: Option<&str>,

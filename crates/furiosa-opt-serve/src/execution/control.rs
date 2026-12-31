@@ -1,5 +1,5 @@
 //! Serialize model management and resume admission even when an operation is refused.
-use super::{ControlCommand, EngineExecutor, WorkerMessage};
+use super::{ControlCommand, DecoderExecutor, WorkerMessage};
 use crate::{
     ServeError,
     ports::ModelController,
@@ -26,7 +26,7 @@ impl super::DecoderGroupHandle {
     }
 }
 #[async_trait]
-impl ModelController for EngineExecutor {
+impl ModelController for DecoderExecutor {
     async fn control(&self, operation: ModelControl) -> Result<ModelControlResponse, ServeError> {
         let complete = self.shutdown_lock.lock().await;
         if *complete {

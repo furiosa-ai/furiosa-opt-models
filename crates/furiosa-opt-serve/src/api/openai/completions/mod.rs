@@ -15,7 +15,7 @@ use crate::{
     config::ChatToolParser,
     error::ServeError,
     request::{GenerateInput, GenerationConstraint, RequestMetadata, ServiceRequest},
-    service::{GenerationStream, ServeEngine},
+    service::{GenerationStream, ServingEngine},
 };
 
 use super::{

@@ -1,4 +1,4 @@
-//! Resolved checkpoint sources used by the frontend's model and tokenizer adapters.
+//! Resolved checkpoint sources used by the serving engine's model and tokenizer adapters.
 
 use std::{
     fs,

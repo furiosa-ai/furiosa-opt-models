@@ -8,7 +8,7 @@ use std::{
 use crate::{
     config::ServeConfig,
     error::ServeError,
-    execution::EngineExecutor,
+    execution::DecoderExecutor,
     execution::inspect_checkpoint_async,
     media::{H3VideoExecutor, MediaEncoderExecutor},
     tasks::TaskKind,
@@ -16,25 +16,25 @@ use crate::{
 
 use super::{
     ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, ExecutorRegistration,
-    GenerationExecutor, RerankExecutor, ServeEngine, ServeInner, TaskExecutors,
+    GenerationExecutor, RerankExecutor, ServeInner, ServingEngine, TaskExecutors,
     VideoGenerationExecutor,
 };
 
-pub struct ServeEngineBuilder {
+pub struct ServingEngineBuilder {
     config: ServeConfig,
     devices: crate::devices::Devices,
 }
 
-impl super::ServeEngine {
-    pub fn builder(config: ServeConfig) -> ServeEngineBuilder {
-        ServeEngineBuilder {
+impl super::ServingEngine {
+    pub fn builder(config: ServeConfig) -> ServingEngineBuilder {
+        ServingEngineBuilder {
             config,
             devices: Default::default(),
         }
     }
 }
 
-impl ServeEngineBuilder {
+impl ServingEngineBuilder {
     /// Consume caller-owned devices matched to each configured exact placement.
     ///
     /// Every configured device must be supplied, and unused devices are rejected.
@@ -43,8 +43,8 @@ impl ServeEngineBuilder {
         self
     }
 
-    pub async fn build(self) -> Result<ServeEngine, ServeError> {
-        let ServeEngineBuilder { config, devices } = self;
+    pub async fn build(self) -> Result<ServingEngine, ServeError> {
+        let ServingEngineBuilder { config, devices } = self;
         config.validate()?;
         let mut executors = BTreeMap::<String, TaskExecutors>::new();
         let mut inspected_models = BTreeMap::new();
@@ -97,7 +97,7 @@ impl ServeEngineBuilder {
                     registered.register(&model.alias, ExecutorRegistration::Video(executor))?;
                 }
                 TaskKind::Generate | TaskKind::Embed | TaskKind::Rerank | TaskKind::Classify => {
-                    let executor = EngineExecutor::load(
+                    let executor = DecoderExecutor::load(
                         model.clone(),
                         snapshot,
                         config.limits.clone(),
@@ -137,7 +137,7 @@ impl ServeEngineBuilder {
             executors.insert(model.alias.clone(), registered);
         }
         devices.finish()?;
-        Ok(ServeEngine {
+        Ok(ServingEngine {
             inner: Arc::new(ServeInner {
                 config,
                 model_info,

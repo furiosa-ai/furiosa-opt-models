@@ -381,7 +381,7 @@ async fn initialize_worker(
     let output = profile.output();
     if profile.row_limit() == 0 || profile.context_window() == 0 {
         return Err(ServeError::Unsupported(
-            "engine decoder exposes zero row or context limit".into(),
+            "native decoder exposes zero row or context limit".into(),
         ));
     }
     let mut effective_scheduler = scheduler_config.clone();

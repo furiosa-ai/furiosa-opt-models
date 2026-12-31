@@ -1,13 +1,16 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use furiosa_opt_serve::{BenchmarkPlan, BenchmarkWorkload, ServeConfig, ServeEngine, ServeError};
+use furiosa_opt_serve::{
+    BenchmarkPlan, BenchmarkWorkload, HttpServer, HttpServerConfig, ServeConfig, ServeError,
+    ServingEngine,
+};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "furiosa-opt-serve",
     version,
-    about = "Serving frontend over opt-models Rust APIs; starts the server by default"
+    about = "Serving engine over opt-models Rust APIs; starts the HTTP server by default"
 )]
 struct Cli {
     #[arg(long, short, global = true, default_value = "furiosa-opt-serve.toml")]
@@ -60,9 +63,10 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
     let config = cli.config;
     match cli.command {
         None => {
-            let config = ServeConfig::load(&config)?;
-            config.validate_http()?;
-            ServeEngine::builder(config).build().await?.serve().await
+            let (config, http) = load_config(&config)?;
+            http.validate()?;
+            let engine = ServingEngine::builder(config).build().await?;
+            HttpServer::new(engine, http).serve().await
         }
         Some(Command::Bench {
             model,
@@ -96,8 +100,8 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
                 }
             }
             .with_ignore_eos(ignore_eos);
-            let config = ServeConfig::load(&config)?;
-            let engine = ServeEngine::builder(config).build().await?;
+            let (config, _) = load_config(&config)?;
+            let engine = ServingEngine::builder(config).build().await?;
             let report = engine.benchmark(plan).await;
             let shutdown = engine.shutdown().await;
             let report = report?;
@@ -106,12 +110,39 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
             Ok(())
         }
         Some(Command::Inspect { model }) => {
-            let config = ServeConfig::load(&config)?;
-            let report = ServeEngine::inspect_config(&config, model.as_deref()).await?;
+            let (config, _) = load_config(&config)?;
+            let report = ServingEngine::inspect_config(&config, model.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
     }
+}
+
+fn load_config(path: &Path) -> Result<(ServeConfig, HttpServerConfig), ServeError> {
+    parse_config(&std::fs::read_to_string(path)?)
+}
+
+// Keep the CLI's existing flat TOML layout while the library separates engine and HTTP settings.
+fn parse_config(text: &str) -> Result<(ServeConfig, HttpServerConfig), ServeError> {
+    let mut value: toml::Value = toml::from_str(text)?;
+    let table = value
+        .as_table_mut()
+        .ok_or_else(|| ServeError::Config("configuration must be a TOML table".into()))?;
+    let mut http = HttpServerConfig::default();
+    if let Some(bind) = table.remove("bind") {
+        http.bind = bind.try_into()?;
+    }
+    if let Some(api_key_env) = table.remove("api_key_env") {
+        http.api_key_env = Some(api_key_env.try_into()?);
+    }
+    if let Some(limits) = table.get_mut("limits").and_then(toml::Value::as_table_mut)
+        && let Some(max_request_bytes) = limits.remove("max_request_bytes")
+    {
+        http.max_request_bytes = max_request_bytes.try_into()?;
+    }
+    let config: ServeConfig = value.try_into()?;
+    config.validate()?;
+    Ok((config, http))
 }
 
 #[cfg(test)]
@@ -165,5 +196,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cli_toml_separates_http_settings_from_typed_task_limits() {
+        let (engine, http) = parse_config(
+            r#"
+    bind = "127.0.0.1:9000"
+    api_key_env = "OPT_SERVE_API_KEY"
+    [limits]
+    max_request_bytes = 1024
+    max_batch_items = 8
+    media_workers = 1
+    [limits.input]
+    max_text_bytes = 4096
+    "#,
+        )
+        .unwrap();
+        assert_eq!(http.bind, "127.0.0.1:9000".parse().unwrap());
+        assert_eq!(http.api_key_env.as_deref(), Some("OPT_SERVE_API_KEY"));
+        assert_eq!(http.max_request_bytes, 1024);
+        assert_eq!(engine.limits.input.max_text_bytes, 4096);
+        assert_eq!(engine.limits.max_batch_items, 8);
+    }
+
+    #[test]
+    fn cli_http_defaults_and_input_defaults_are_independent() {
+        let (engine, http) = parse_config("").unwrap();
+        assert_eq!(http.bind, HttpServerConfig::default().bind);
+        assert_eq!(
+            http.max_request_bytes,
+            HttpServerConfig::default().max_request_bytes
+        );
+        assert_eq!(
+            engine.limits.input.max_text_bytes,
+            ServeConfig::default().limits.input.max_text_bytes
+        );
+        assert!(toml::from_str::<ServeConfig>("bind = '127.0.0.1:9000'").is_err());
+        assert!(
+            toml::from_str::<ServeConfig>(
+                "[limits]\nmax_request_bytes = 1024\nmax_batch_items = 8\nmedia_workers = 1"
+            )
+            .is_err()
+        );
+        assert!(parse_config("unknown_http_setting = 1").is_err());
     }
 }

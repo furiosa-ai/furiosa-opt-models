@@ -76,7 +76,7 @@ pub enum LoadQuantization {
     Fp8PerTensor,
 }
 impl LoadQuantization {
-    pub(crate) fn engine(self) -> furiosa_opt_models::Quantization {
+    pub(crate) fn model_quantization(self) -> furiosa_opt_models::Quantization {
         match self {
             Self::Fp8PerTensor => furiosa_opt_models::Quantization::Fp8Tensor,
         }

@@ -35,7 +35,6 @@ fn checkpoint_path() -> PathBuf {
 fn config() -> ServeConfig {
     let checkpoint = checkpoint_path().to_string_lossy().into_owned();
     serde_json::from_value(serde_json::json!({
-        "bind": "127.0.0.1:0",
         "models": [{
             "alias": "h3",
             "checkpoint": checkpoint,

@@ -10,7 +10,7 @@ use crate::{
 
 use crate::profiles::ChatToolParser;
 
-/// One parsed model function call before frontend IDs and wire fields are attached.
+/// One parsed model function call before HTTP response IDs and wire fields are attached.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedToolCall {
     pub name: String,

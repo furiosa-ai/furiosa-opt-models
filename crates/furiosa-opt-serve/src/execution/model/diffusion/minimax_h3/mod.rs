@@ -1,6 +1,6 @@
 //! Native MiniMax H3 roots, fixed FL2VA packing, and component execution hooks.
 //!
-//! The frontend's schedule and artifact conversion live in `media::minimax_h3`.
+//! The serving engine's schedule and artifact conversion live in `media::minimax_h3`.
 
 mod layout;
 mod teacache;

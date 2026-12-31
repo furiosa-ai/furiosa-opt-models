@@ -1,4 +1,4 @@
-//! Tasks exposed by the serving frontend. Model support comes from validated native roots.
+//! Tasks exposed by the serving engine. Model support comes from validated native roots.
 
 use serde::{Deserialize, Serialize};
 

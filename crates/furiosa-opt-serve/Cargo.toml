@@ -3,7 +3,7 @@ name = "furiosa-opt-serve"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Reference serving frontend for Furiosa NPUs"
+description = "Reference serving engine for Furiosa NPUs"
 repository = "https://github.com/furiosa-ai/furiosa-opt-models"
 readme = "README.md"
 

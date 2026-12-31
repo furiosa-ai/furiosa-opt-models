@@ -158,7 +158,7 @@ fn register_task<E: ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ServeEngine, ServeInner};
+    use super::super::{ServeInner, ServingEngine};
     use super::*;
     use crate::{
         config::ServeConfig,
@@ -255,7 +255,7 @@ mod tests {
                 ExecutorRegistration::Generate(Arc::new(HostExecutor { window: 32 })),
             )
             .unwrap();
-        let engine = ServeEngine {
+        let engine = ServingEngine {
             inner: Arc::new(ServeInner {
                 config: ServeConfig::default(),
                 model_info: BTreeMap::new(),

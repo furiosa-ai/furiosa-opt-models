@@ -2,11 +2,11 @@
 
 use std::collections::HashSet;
 
-use furiosa_opt_serve::{ModelExecution, ServeConfig, ServeEngine, ServeError};
+use furiosa_opt_serve::{ModelExecution, ServeConfig, ServingEngine, ServeError};
 use furiosa_opt_std::prelude::Topology;
 
 /// Lease the required topology from available chips and configure its actual placement.
-pub(crate) async fn build(mut config: ServeConfig) -> Result<ServeEngine, ServeError> {
+pub(crate) async fn build(mut config: ServeConfig) -> Result<ServingEngine, ServeError> {
     let (config, devices) = tokio::task::spawn_blocking(move || {
         let mut devices = Vec::new();
         for model in &mut config.models {
@@ -58,7 +58,7 @@ pub(crate) async fn build(mut config: ServeConfig) -> Result<ServeEngine, ServeE
     })
     .await
     .expect("the shared device reservation queue completes");
-    ServeEngine::builder(config)
+    ServingEngine::builder(config)
         .with_devices(devices)
         .build()
         .await

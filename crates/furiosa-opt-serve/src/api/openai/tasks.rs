@@ -7,7 +7,7 @@ use crate::{
         ClassificationInput, ClassificationResponse, EmbeddingInput, RequestMetadata, RerankInput,
         RerankResponse, ServiceRequest, VideoGenerationInput,
     },
-    service::ServeEngine,
+    service::ServingEngine,
 };
 use axum::{
     Json,
@@ -167,7 +167,7 @@ struct OpenAiClassificationResult {
     num_classes: usize,
 }
 
-pub(crate) async fn models(State(engine): State<ServeEngine>) -> Json<ModelListResponse> {
+pub(crate) async fn models(State(engine): State<ServingEngine>) -> Json<ModelListResponse> {
     Json(ModelListResponse {
         object: "list",
         data: engine
@@ -182,7 +182,7 @@ pub(crate) async fn models(State(engine): State<ServeEngine>) -> Json<ModelListR
 }
 
 pub(crate) async fn embeddings(
-    State(engine): State<ServeEngine>,
+    State(engine): State<ServingEngine>,
     request: Result<Json<OpenAiEmbeddingRequest>, JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = parse_json(request)?;
@@ -238,7 +238,7 @@ pub(crate) async fn embeddings(
 }
 
 pub(crate) async fn rerank(
-    State(engine): State<ServeEngine>,
+    State(engine): State<ServingEngine>,
     request: Result<Json<OpenAiRerankRequest>, JsonRejection>,
 ) -> Result<Json<OpenAiRerankResponse>, ServeError> {
     let wire = parse_json(request)?;
@@ -303,7 +303,7 @@ fn openai_rerank_response(
 }
 
 pub(crate) async fn classify(
-    State(engine): State<ServeEngine>,
+    State(engine): State<ServingEngine>,
     request: Result<Json<OpenAiClassificationRequest>, JsonRejection>,
 ) -> Result<Json<OpenAiClassificationResponse>, ServeError> {
     let wire = parse_json(request)?;
@@ -372,7 +372,7 @@ fn openai_classification_response(
 }
 
 pub(crate) async fn videos_sync(
-    State(engine): State<ServeEngine>,
+    State(engine): State<ServingEngine>,
     request: Result<Json<OpenAiVideoGenerationRequest>, JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = parse_json(request)?;

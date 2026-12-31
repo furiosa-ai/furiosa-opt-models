@@ -432,7 +432,7 @@ impl Scheduler {
         }))
     }
 
-    /// Commit queue admission and fairness only after the engine step completed successfully.
+    /// Commit queue admission and fairness only after the model call completed successfully.
     pub fn commit_step(&mut self, plan: StepPlan) -> Result<(), ServeError> {
         self.validate_outstanding(&plan)?;
         if plan.admitted.len() > self.waiting.len()

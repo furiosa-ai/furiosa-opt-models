@@ -55,7 +55,7 @@ impl GenerationExecutor for Probe {
     }
 }
 
-fn engine(probe: Arc<Probe>) -> ServeEngine {
+fn engine(probe: Arc<Probe>) -> ServingEngine {
     crate::service::test_support::engine(ServeConfig::default(), probe)
 }
 
@@ -91,7 +91,7 @@ fn completed(reason: FinishReason) -> Arc<Probe> {
     })
 }
 
-async fn call(engine: ServeEngine, body: Value) -> Result<Response, ServeError> {
+async fn call(engine: ServingEngine, body: Value) -> Result<Response, ServeError> {
     responses(
         State(engine),
         Ok(Json(serde_json::from_value(body).unwrap())),
@@ -539,7 +539,7 @@ async fn dropping_an_unpolled_stream_body_cancels_generation() {
     assert!(cancel.is_cancelled());
 }
 
-fn tool_engine(probe: Arc<Probe>) -> ServeEngine {
+fn tool_engine(probe: Arc<Probe>) -> ServingEngine {
     let mut config = ServeConfig::default();
     config.models.push(serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","tool_parser":"openai_json"})).unwrap());
     crate::service::test_support::engine(config, probe)

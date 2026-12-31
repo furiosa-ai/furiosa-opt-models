@@ -12,7 +12,6 @@ use tokio_util::sync::CancellationToken;
 
 fn config() -> ServeConfig {
     serde_json::from_value(serde_json::json!({
-        "bind": "127.0.0.1:0",
         "models": [{
             "alias": "gemma4-encoder",
             "checkpoint": GEMMA4_REPOSITORY,

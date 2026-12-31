@@ -1,4 +1,4 @@
-//! Fixed-profile H3 denoising state owned by the reference serving frontend.
+//! Fixed-profile H3 denoising state owned by the reference serving engine.
 
 use crate::execution::model::H3LatentLayout as H3Input;
 use crate::execution::model::H3PipelineInstance;

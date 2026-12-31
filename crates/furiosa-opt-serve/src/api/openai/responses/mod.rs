@@ -22,7 +22,7 @@ use crate::config::ChatToolParser;
 use crate::{
     ServeError,
     request::{GenerateInput, RequestMetadata, ServiceRequest},
-    service::ServeEngine,
+    service::ServingEngine,
 };
 
 mod input;
@@ -100,7 +100,7 @@ impl ResponsesRequest {
                     .join(", ")
             )));
         }
-        // Both pinned framework schemas default store to true. Require explicit opt-out.
+        // Both pinned vLLM and SGLang schemas default store to true. Require explicit opt-out.
         if self.store != Some(false) {
             return Err(ServeError::Unsupported(
                 "Responses storage is unavailable; set store to false".into(),
@@ -244,7 +244,7 @@ impl ResponsesRequest {
 }
 
 pub(crate) async fn responses(
-    State(engine): State<ServeEngine>,
+    State(engine): State<ServingEngine>,
     request: Result<Json<ResponsesRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = crate::api::http::parse_json(request)?;

@@ -13,7 +13,7 @@ use crate::{
         FinishReason, GenerateInput, GenerationEvent, ModelAlias, Prompt, SamplingConfig,
         SamplingOptions, ServiceRequest,
     },
-    service::{ServeEngine, TopologyInfo},
+    service::{ServingEngine, TopologyInfo},
 };
 
 /// One validated text-generation workload for a configured model alias.
@@ -116,7 +116,7 @@ pub struct BenchmarkTimingReport {
     pub end_to_end_ms: LatencySummary,
 }
 
-/// Origin of cumulative metrics used to measure engine work during this run.
+/// Origin of cumulative metrics used to measure serving-engine work during this run.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BenchmarkMetricsScope {
@@ -132,7 +132,7 @@ pub struct BenchmarkMetricSummary {
     pub mean_ms: f64,
 }
 
-/// Internal engine timings collected from opt-models histograms.
+/// Serving-engine timing breakdown from native model calls and host sampling.
 #[derive(Clone, Debug, Serialize)]
 pub struct BenchmarkEngineTimings {
     pub scope: BenchmarkMetricsScope,
@@ -183,7 +183,7 @@ struct HistogramTotals {
     duration_seconds: f64,
 }
 
-impl ServeEngine {
+impl ServingEngine {
     /// Measure repeated greedy text generation through the native Rust request path.
     pub async fn benchmark(&self, plan: BenchmarkPlan) -> Result<BenchmarkReport, ServeError> {
         let model_config = self
@@ -529,14 +529,14 @@ impl BenchmarkEngineTimings {
 
 fn benchmark_model(
     config: &ModelConfig,
-    engine: Option<&crate::execution::ModelInfo>,
+    model_info: Option<&crate::execution::ModelInfo>,
 ) -> BenchmarkModel {
     BenchmarkModel {
         alias: config.alias.clone(),
         checkpoint: config.checkpoint.clone(),
         revision: config.revision.clone(),
-        architecture: engine.map(|model| model.architecture.clone()),
-        size: engine.map(|model| model.size.clone()),
+        architecture: model_info.map(|model| model.architecture.clone()),
+        size: model_info.map(|model| model.size.clone()),
         topology: TopologyInfo::from(config),
         cache_tier: BenchmarkCacheTier::DeviceHbm,
         kv_cache_blocks_per_group: config.kv_cache_blocks,
@@ -545,7 +545,7 @@ fn benchmark_model(
 }
 
 async fn run_request(
-    engine: &ServeEngine,
+    engine: &ServingEngine,
     model: &str,
     input: GenerateInput,
 ) -> Result<RequestResult, ServeError> {

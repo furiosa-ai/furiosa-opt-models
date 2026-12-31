@@ -18,7 +18,7 @@ pub use id::RequestId;
 pub use options::SamplingOptions;
 pub use task::*;
 
-/// A nonempty model alias that ServeEngine resolves against its validated configuration.
+/// A nonempty model alias that ServingEngine resolves against its validated configuration.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct ModelAlias(String);
@@ -39,7 +39,7 @@ impl ModelAlias {
     }
 }
 
-/// Per-request policy metadata owned by `furiosa-opt-serve` and removed before engine execution.
+/// Serving-request policy retained by the serving engine; native calls have their own inputs and metadata.
 #[derive(Clone, Debug, Default)]
 pub struct RequestMetadata {
     id: Option<RequestId>,

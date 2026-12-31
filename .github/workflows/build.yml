@@ -7,7 +7,7 @@ on:
       suites: {description: Archive device tests and check the source., type: boolean}
       reference: {description: Upload the Rust reference for docs deploy., type: boolean}
       write: {description: Allow writes to shared build caches., type: boolean}
-      wheel: {description: Build the engine and plugin wheels., type: boolean, default: true}
+      wheel: {description: Build the models and plugin wheels., type: boolean, default: true}
     secrets:
       AWS_SECRET_ACCESS_KEY: {required: false}
     outputs:
@@ -234,7 +234,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with: {name: build-rust, path: rust.tar.zst, overwrite: true, if-no-files-found: error, compression-level: 0, retention-days: 1}
 
-  # The wheel builds the engine's extension module with features and flags of its own, so it reuses
+  # The wheel builds the models extension module with features and flags of its own, so it reuses
   # little of the tests' build and runs beside it rather than after it.
   python:
     if: inputs.wheel
@@ -284,20 +284,20 @@ jobs:
         with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.write }}'}
 
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
-      - name: Build engine wheel
+      - name: Build models wheel
         timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 35 || 25 }}
         env:
           CARGO: cargo-furiosa-opt
           # PyPI takes only manylinux wheels; maturin reads the tag here and verifies glibc 2.34.
           MATURIN_PEP517_ARGS: --compatibility manylinux_2_34
         run: |
-          while sleep 30 >/dev/null 2>&1; do echo "building the engine wheel"; done &
+          while sleep 30 >/dev/null 2>&1; do echo "building the models wheel"; done &
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
           uv build crates/furiosa-opt-python --wheel --out-dir products
 
-      - name: Build and verify framework wheels
+      - name: Build and verify plugin wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products

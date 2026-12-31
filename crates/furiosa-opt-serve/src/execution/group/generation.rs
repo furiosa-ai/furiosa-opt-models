@@ -67,7 +67,7 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
     };
     if max_context > state.group.profile().decoder().context_window() {
         let _ = accepted.send(Err(ServeError::InvalidRequest(
-            "prompt plus output exceeds the engine context window".into(),
+            "prompt plus output exceeds the native decoder context window".into(),
         )));
         return;
     }
@@ -732,8 +732,9 @@ fn generation_delta(delta: PendingDelta, text: String) -> GenerationEvent {
 }
 
 fn checked_output_token(token: i32) -> Result<u32, ServeError> {
-    u32::try_from(token)
-        .map_err(|_| ServeError::Device(format!("engine returned invalid token ID {token}")))
+    u32::try_from(token).map_err(|_| {
+        ServeError::Device(format!("native decoder returned invalid token ID {token}"))
+    })
 }
 
 fn finish_sequence(

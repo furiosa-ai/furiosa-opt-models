@@ -1,4 +1,4 @@
-//! Frontend placement degrees.
+//! Serving-engine placement degrees.
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use std::{error::Error as StdError, fmt};

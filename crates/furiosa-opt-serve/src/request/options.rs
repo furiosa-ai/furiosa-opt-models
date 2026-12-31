@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Parsed sampling options; only greedy defaults are supported by this frontend.
+/// Parsed sampling options; only greedy defaults are supported by this serving engine.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SamplingOptions {
@@ -66,7 +66,7 @@ impl SamplingOptions {
             || self.logprobs.is_some()
         {
             return Err(crate::ServeError::Unsupported(
-                "this frontend uses opt-models's greedy token output; sampling controls, constraints and logprobs are unsupported".into(),
+                "this serving engine uses opt-models's greedy token output; sampling controls, constraints and logprobs are unsupported".into(),
             ));
         }
         Ok(())

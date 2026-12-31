@@ -301,7 +301,7 @@ impl Processor {
         self.encode_text(&text, add_special_tokens)
     }
 
-    /// Validate and prepare a full request before a frontend admits it to device work.
+    /// Validate and prepare a full request before the serving engine admits it to device work.
     pub fn prepare_prompt(
         &self,
         request: &GenerateInput,

@@ -1,12 +1,12 @@
 //! Finish accepted management even if its HTTP caller cancels.
-use super::ServeEngine;
+use super::ServingEngine;
 use crate::{
     ServeError,
     lifecycle::{check_lifecycle, wait_with_lifecycle},
     request::{ModelControl, ModelControlResponse, ServiceRequest, ServiceResponse},
 };
 use tokio_util::sync::CancellationToken;
-impl ServeEngine {
+impl ServingEngine {
     pub async fn control(
         &self,
         request: ServiceRequest<ModelControl>,

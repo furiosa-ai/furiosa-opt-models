@@ -5,7 +5,7 @@
 <h1 align="center">furiosa-opt-models</h1>
 
 <p align="center">
-  <b>One model stack on FuriosaAI RNGD, for any serving frontend.</b><br>
+  <b>One model stack on FuriosaAI RNGD, for any serving engine.</b><br>
   furiosa-opt-serve, vLLM, and SGLang serve Hugging Face checkpoints through their own APIs, using the same model functions written in Rust.
 </p>
 
@@ -42,17 +42,17 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 
 ## What you get
 
-- **Frontend agnostic.** `furiosa-opt-models` knows no serving frontend. `furiosa-opt-serve` calls its Rust APIs directly; thin vLLM and SGLang plugins keep their APIs, scheduling, and sampling.
+- **Serving-engine agnostic.** `furiosa-opt-models` defines model-call inputs and cache metadata without owning cross-call serving-request scheduling. `furiosa-opt-serve` calls its Rust APIs directly; thin vLLM and SGLang plugins keep their APIs, scheduling, and sampling.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](https://developer.furiosa.ai/furiosa-opt-models/models/) lists the ones that do.
-- **One stack underneath.** The same compiled functions are callable from Python without a frontend.
+- **One stack underneath.** The same compiled functions are callable directly from Python.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and reports regressions.
 
 ## How it fits together
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; furiosa-opt-serve runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up this repository; the kernels run on the RNGD accelerator." width="592"></picture></p>
 
-- **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) adapt each framework.
-- **furiosa-opt-serve.** [`furiosa-opt-serve`](crates/furiosa-opt-serve/README.md) provides a Rust service API, HTTP server, CLI, scheduling, and local data-parallel routing. Applications can use it or bring their own frontend over the same model APIs.
+- **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) integrate vLLM and SGLang with the same model APIs.
+- **furiosa-opt-serve.** [`furiosa-opt-serve`](crates/furiosa-opt-serve/README.md) provides a typed Rust serving engine, HTTP server, CLI, scheduling, and local data-parallel routing. Applications can call `ServingEngine` methods directly, build HTTP/gRPC handlers that call them, or run the bundled `HttpServer`.
 - **Models.** [`furiosa-opt-models`](crates/furiosa-opt-models/README.md) loads checkpoints, launches model functions and stores the KV cache, behind Python bindings.
 - **Binding.** `furiosa-opt-python` is the Python binding of `furiosa-opt-models`, the extension module the `furiosa_opt_models` wheel installs.
 - **Kernels.** [`furiosa-opt-kernels`](crates/furiosa-opt-kernels/README.md) holds the model functions, written in Rust.

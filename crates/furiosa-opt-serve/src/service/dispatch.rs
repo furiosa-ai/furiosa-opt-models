@@ -31,9 +31,9 @@ use crate::{
     },
 };
 
-use super::{GenerationStream, ServeEngine, TaskExecutors};
+use super::{GenerationStream, ServingEngine, TaskExecutors};
 
-impl ServeEngine {
+impl ServingEngine {
     pub(super) fn executors(&self, alias: &str) -> Result<&TaskExecutors, ServeError> {
         self.inner
             .executors
@@ -495,7 +495,7 @@ impl ServeEngine {
 
 /// Merge child generations, remap local choice indexes, and count each prompt once.
 async fn merge_choice_streams(
-    engine: ServeEngine,
+    engine: ServingEngine,
     requests: Vec<ServiceRequest<GenerateInput>>,
     expected_choice_by_request: Vec<usize>,
     output_choice_by_request: Vec<usize>,

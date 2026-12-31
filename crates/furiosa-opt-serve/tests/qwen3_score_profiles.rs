@@ -23,7 +23,6 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
         })
     };
     let config: ServeConfig = serde_json::from_value(serde_json::json!({
-        "bind": "127.0.0.1:0",
         "models": [
             model("reranker", serde_json::json!({"task": "rerank", "pair_template": "qwen3"})),
             model("classifier", serde_json::json!({

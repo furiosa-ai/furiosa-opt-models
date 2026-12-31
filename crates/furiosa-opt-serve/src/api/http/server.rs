@@ -2,7 +2,6 @@
 
 use std::{
     future::Future,
-    net::SocketAddr,
     time::{Duration, Instant},
 };
 
@@ -24,17 +23,18 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
-use crate::{
-    config::http_api_key, error::ServeError, metrics::prometheus_handle, service::ServeEngine,
-};
+use crate::{error::ServeError, metrics::prometheus_handle, service::ServingEngine};
 
-use super::{encode, health, native_generate, ready};
+use super::{HttpServerConfig, encode, health, native_generate, ready};
 use crate::api::openai::{classify, embeddings, models, rerank, videos_sync};
 
-pub(crate) struct HttpServerConfig {
-    pub(crate) bind: SocketAddr,
-    pub(crate) max_request_bytes: usize,
-    pub(crate) api_key_env: Option<String>,
+/// Bundled HTTP routes, listener, and transport lifecycle over a serving engine.
+///
+/// The engine remains usable directly through its typed task methods. Serving consumes this
+/// server and shuts its engine down after the listener stops, including startup failures.
+pub struct HttpServer {
+    engine: ServingEngine,
+    config: HttpServerConfig,
 }
 
 #[derive(Clone, Copy)]
@@ -54,10 +54,15 @@ impl Drop for HttpResponseTiming {
     }
 }
 
-impl ServeEngine {
+impl HttpServer {
+    pub fn new(engine: ServingEngine, config: HttpServerConfig) -> Self {
+        Self { engine, config }
+    }
+
+    /// Serve the bundled routes until SIGINT or SIGTERM, then drain accepted engine work.
     pub async fn serve(self) -> Result<(), ServeError> {
         let server_result = self.serve_http(None, shutdown_signal()).await;
-        let shutdown_result = self.shutdown().await;
+        let shutdown_result = self.engine.shutdown().await;
         server_result?;
         shutdown_result
     }
@@ -67,14 +72,10 @@ impl ServeEngine {
         listener: Option<TcpListener>,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServeError> {
-        let config = HttpServerConfig {
-            bind: match &listener {
-                Some(listener) => listener.local_addr()?,
-                None => self.configuration().bind,
-            },
-            max_request_bytes: self.configuration().limits.max_request_bytes,
-            api_key_env: self.configuration().api_key_env.clone(),
-        };
+        let mut config = self.config.clone();
+        if let Some(listener) = &listener {
+            config.bind = listener.local_addr()?;
+        }
         let auth = auth_state(&config)?;
         let listener = match listener {
             Some(listener) => listener,
@@ -105,7 +106,7 @@ impl ServeEngine {
             .layer(middleware::from_fn_with_state(auth, authenticate))
             .layer(middleware::from_fn(record_http_metrics))
             .layer(Extension(metrics))
-            .with_state(self.clone());
+            .with_state(self.engine.clone());
         let (upkeep_stop, upkeep_task) = spawn_prometheus_upkeep(upkeep_metrics);
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)
@@ -156,7 +157,7 @@ async fn shutdown_signal() {
 }
 
 pub(super) fn auth_state(config: &HttpServerConfig) -> Result<AuthState, ServeError> {
-    let key = http_api_key(config.bind, config.api_key_env.as_deref())?;
+    let key = config.validate_and_read_api_key()?;
     Ok(AuthState {
         api_key_hash: key.map(|key| Sha256::digest(key.as_bytes()).into()),
     })
@@ -348,13 +349,17 @@ mod tests {
     #[tokio::test]
     async fn public_serve_drains_executors_after_bind_failure_and_shutdown_is_idempotent() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut config = ServeConfig::default();
-        config.bind = occupied.local_addr().unwrap();
+        let http = HttpServerConfig {
+            bind: occupied.local_addr().unwrap(),
+            ..HttpServerConfig::default()
+        };
         let calls = Arc::new(AtomicUsize::new(0));
-        let engine =
-            crate::service::test_support::engine(config, Arc::new(ShutdownProbe(calls.clone())));
+        let engine = crate::service::test_support::engine(
+            ServeConfig::default(),
+            Arc::new(ShutdownProbe(calls.clone())),
+        );
         assert!(engine.is_ready());
-        let result = engine.clone().serve().await;
+        let result = HttpServer::new(engine.clone(), http).serve().await;
         assert!(
             matches!(result, Err(ServeError::Io(error)) if error.kind() == std::io::ErrorKind::AddrInUse)
         );
@@ -372,12 +377,33 @@ mod tests {
             Arc::new(ShutdownProbe(Arc::new(AtomicUsize::new(0)))),
         );
         assert!(matches!(
-            engine
+            HttpServer::new(engine.clone(), HttpServerConfig::default())
                 .serve_http(Some(listener), std::future::ready(()))
                 .await,
             Err(ServeError::Config(_))
         ));
         engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_serve_drains_executors_after_http_configuration_failure() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = crate::service::test_support::engine(
+            ServeConfig::default(),
+            Arc::new(ShutdownProbe(calls.clone())),
+        );
+        let http = HttpServerConfig {
+            bind: "0.0.0.0:8000".parse().unwrap(),
+            ..HttpServerConfig::default()
+        };
+        assert!(matches!(
+            HttpServer::new(engine.clone(), http).serve().await,
+            Err(ServeError::Config(_))
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(!engine.is_ready());
+        engine.shutdown().await.unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 
     #[test]
@@ -432,7 +458,7 @@ mod tests {
 
     #[cfg(backend = "npu")]
     mod npu_tests {
-        use crate::{ServeConfig, ServeEngine};
+        use crate::{HttpServer, HttpServerConfig, ServeConfig, ServingEngine};
         use furiosa_opt_std::prelude::Topology;
         use reqwest::{Client, StatusCode};
         use serde_json::{Value, json};
@@ -454,7 +480,7 @@ mod tests {
                 .copied()
                 .map(usize::from)
                 .collect();
-            let engine = ServeEngine::builder(config(chips))
+            let engine = ServingEngine::builder(config(chips))
                 .with_devices(vec![device])
                 .build()
                 .await
@@ -463,7 +489,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let shutdown = CancellationToken::new();
             let _shutdown_on_drop = shutdown.clone().drop_guard();
-            let serving = engine.clone();
+            let serving = HttpServer::new(engine.clone(), HttpServerConfig::default());
             let signal = shutdown.clone().cancelled_owned();
             let server =
                 tokio::spawn(async move { serving.serve_http(Some(listener), signal).await });
@@ -526,7 +552,7 @@ mod tests {
             model["revision"] = row["revision"].clone();
             model["chips"] = json!(chips);
             serde_json::from_value(json!({
-                "bind": "127.0.0.1:0", "dp_routing_profile": "load", "models": [model],
+                "dp_routing_profile": "load", "models": [model],
             }))
             .unwrap()
         }

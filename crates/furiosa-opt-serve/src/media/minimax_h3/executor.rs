@@ -316,7 +316,8 @@ impl VideoGenerationExecutor for H3VideoExecutor {
             .map(|token| {
                 i32::try_from(token).map_err(|_| {
                     ServeError::Unsupported(
-                        "H3 tokenizer produced a token ID outside the engine's i32 range".into(),
+                        "H3 tokenizer produced a token ID outside the native model's i32 range"
+                            .into(),
                     )
                 })
             })

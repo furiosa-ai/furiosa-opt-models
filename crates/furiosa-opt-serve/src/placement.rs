@@ -14,14 +14,14 @@ pub(crate) struct ModelGroupPlacement {
     chips: Vec<u8>,
 }
 
-/// Validated chip assignments for one decoder topology or one engine-declared pipeline.
+/// Validated chip assignments for one decoder topology or one native pipeline.
 #[derive(Clone, Debug)]
 pub(crate) enum ModelPlacement {
     Decoder {
         topology: ModelTopology,
         groups: Vec<ModelGroupPlacement>,
     },
-    EngineDeclared {
+    PipelineDeclared {
         chips: Vec<u8>,
     },
 }
@@ -44,22 +44,22 @@ impl ModelPlacement {
     }
 
     /// Validate physical chips for a pipeline whose native root declares its width.
-    pub(crate) fn engine_declared(chips: Vec<u8>, alias: &str) -> Result<Self, ServeError> {
+    pub(crate) fn pipeline_declared(chips: Vec<u8>, alias: &str) -> Result<Self, ServeError> {
         if chips.is_empty() {
             return Err(ServeError::Config(format!(
                 "model {alias:?} pipeline execution needs at least one chip ID"
             )));
         }
         validate_unique_chips(std::iter::once(chips.as_slice()), alias)?;
-        Ok(Self::EngineDeclared { chips })
+        Ok(Self::PipelineDeclared { chips })
     }
 
     /// Compiled TP/PP topology shared by decoder and encoder DP groups.
     pub(crate) fn decoder_topology(&self) -> Result<ModelTopology, ServeError> {
         match self {
             Self::Decoder { topology, .. } => Ok(*topology),
-            Self::EngineDeclared { .. } => Err(ServeError::Config(
-                "engine-declared pipeline placement has no configured decoder topology".into(),
+            Self::PipelineDeclared { .. } => Err(ServeError::Config(
+                "native pipeline placement has no configured decoder topology".into(),
             )),
         }
     }
@@ -73,9 +73,9 @@ impl ModelPlacement {
                 .ok_or_else(|| {
                     ServeError::Config(format!("model placement has no DP group {group}"))
                 }),
-            Self::EngineDeclared { chips } if group == 0 => Ok(chips),
-            Self::EngineDeclared { .. } => Err(ServeError::Config(format!(
-                "engine-declared pipeline placement has no DP group {group}"
+            Self::PipelineDeclared { chips } if group == 0 => Ok(chips),
+            Self::PipelineDeclared { .. } => Err(ServeError::Config(format!(
+                "native pipeline placement has no DP group {group}"
             ))),
         }
     }
@@ -86,8 +86,8 @@ impl ModelPlacement {
             Self::Decoder { groups, .. } => groups.get(group).ok_or_else(|| {
                 ServeError::Config(format!("model placement has no DP group {group}"))
             }),
-            Self::EngineDeclared { .. } => Err(ServeError::Config(
-                "engine-declared pipeline placement cannot load a decoder group".into(),
+            Self::PipelineDeclared { .. } => Err(ServeError::Config(
+                "native pipeline placement cannot load a decoder group".into(),
             )),
         }
     }

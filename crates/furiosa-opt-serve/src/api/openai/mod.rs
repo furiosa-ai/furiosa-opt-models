@@ -1,4 +1,4 @@
-//! OpenAI protocol adapters over the shared generation and typed task service.
+//! OpenAI request, response, and stream formats over typed serving tasks.
 
 mod collect;
 mod completions;

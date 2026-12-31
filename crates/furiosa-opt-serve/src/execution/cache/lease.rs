@@ -65,7 +65,7 @@ impl SequenceCacheLease {
         self.id
     }
 
-    /// Number of KV positions committed after fully completed engine steps.
+    /// Number of KV positions committed after fully completed model calls.
     pub const fn committed_tokens(&self) -> usize {
         self.committed_tokens
     }

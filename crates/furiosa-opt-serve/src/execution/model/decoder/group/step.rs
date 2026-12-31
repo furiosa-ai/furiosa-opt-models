@@ -6,7 +6,7 @@ use super::super::decoder_output_name;
 use super::instance::DecoderGroupInstance;
 
 impl DecoderGroupInstance {
-    /// Run one frontend-planned batch and commit its leases after tracked completion.
+    /// Run one serving-engine-planned batch and commit its leases after tracked completion.
     pub(crate) async fn run_step(
         &mut self,
         batch: DecoderBatch,

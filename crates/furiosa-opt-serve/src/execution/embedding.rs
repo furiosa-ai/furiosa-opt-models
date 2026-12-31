@@ -1,5 +1,5 @@
 //! Pool native hidden rows and format bounded sequence or token embeddings.
-use super::EngineExecutor;
+use super::DecoderExecutor;
 use crate::{
     ServeError,
     lifecycle::check_lifecycle,
@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 #[async_trait]
-impl EmbeddingExecutor for EngineExecutor {
+impl EmbeddingExecutor for DecoderExecutor {
     async fn embed(
         &self,
         input: EmbeddingInput,

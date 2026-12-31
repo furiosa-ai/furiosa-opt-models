@@ -1,4 +1,4 @@
-use std::{collections::HashSet, net::SocketAddr, path::Path};
+use std::{collections::HashSet, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,14 +21,10 @@ pub enum DpRoutingProfile {
     Load,
 }
 
+/// Models, admission limits, and scheduling policy owned by the serving engine.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServeConfig {
-    #[serde(default = "default_bind")]
-    pub bind: SocketAddr,
-    /// Environment variable holding optional HTTP Bearer key; never store key material in TOML.
-    #[serde(default)]
-    pub api_key_env: Option<String>,
     #[serde(default)]
     pub models: Vec<ModelConfig>,
     #[serde(default)]
@@ -42,8 +38,6 @@ pub struct ServeConfig {
 impl Default for ServeConfig {
     fn default() -> Self {
         Self {
-            bind: default_bind(),
-            api_key_env: None,
             models: Vec::new(),
             scheduler: SchedulerConfig::default(),
             dp_routing_profile: DpRoutingProfile::default(),
@@ -58,11 +52,6 @@ impl ServeConfig {
         let config: Self = toml::from_str(&text)?;
         config.validate()?;
         Ok(config)
-    }
-
-    /// Validate listener authentication before starting the HTTP frontend.
-    pub fn validate_http(&self) -> Result<(), ServeError> {
-        http_api_key(self.bind, self.api_key_env.as_deref()).map(|_| ())
     }
 
     pub fn validate(&self) -> Result<(), ServeError> {
@@ -80,38 +69,6 @@ impl ServeConfig {
         }
         Ok(())
     }
-}
-
-pub(crate) fn http_api_key(
-    bind: SocketAddr,
-    api_key_env: Option<&str>,
-) -> Result<Option<String>, ServeError> {
-    let Some(name) = api_key_env else {
-        if !bind.ip().is_loopback() {
-            return Err(ServeError::Config(
-                "non-loopback bind requires api_key_env".into(),
-            ));
-        }
-        return Ok(None);
-    };
-    read_api_key(name).map(Some)
-}
-
-pub(crate) fn read_api_key(name: &str) -> Result<String, ServeError> {
-    if name.is_empty() || name.contains('=') {
-        return Err(ServeError::Config(
-            "api_key_env must name a valid environment variable".into(),
-        ));
-    }
-    let key = std::env::var(name).map_err(|_| {
-        ServeError::Config(format!("API-key environment variable {name:?} is not set"))
-    })?;
-    if key.is_empty() || key.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
-        return Err(ServeError::Config(
-            "API key must contain visible ASCII characters only".into(),
-        ));
-    }
-    Ok(key)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -167,13 +124,13 @@ pub struct ModelConfig {
     pub tensor_parallel: usize,
     #[serde(default = "one")]
     pub pipeline_parallel: usize,
-    /// Physical HBM pages allocated in every engine cache pool per DP group.
+    /// Physical HBM pages allocated in every native cache pool per DP group.
     #[serde(default = "default_kv_cache_blocks")]
     pub kv_cache_blocks: usize,
     /// Startup guard for the total HBM backing allocated to KV pages in each DP group.
     #[serde(default = "default_kv_cache_bytes")]
     pub max_kv_cache_bytes_per_group: usize,
-    /// Decoder/encoder IDs use (DP, PP, TP) order; pipeline IDs form one engine-declared group.
+    /// Decoder/encoder IDs use (DP, PP, TP) order; pipeline IDs form one pipeline-declared group.
     #[serde(default)]
     pub chips: Vec<usize>,
 }
@@ -193,7 +150,7 @@ pub enum ModelExecution {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecoderOutputMode {
-    /// Use the decoder output selected by the engine registry.
+    /// Use the decoder output selected by the native model registry.
     #[default]
     Auto,
     Tokens,
@@ -214,7 +171,7 @@ impl ModelConfig {
             options = options.adapters();
         }
         if let Some(quantization) = self.quantization {
-            options = options.quantization(quantization.engine());
+            options = options.quantization(quantization.model_quantization());
         }
         options
     }
@@ -342,13 +299,13 @@ impl ModelConfig {
         if self.execution == ModelExecution::Pipeline {
             if configured_topology != ModelTopology::SINGLE {
                 return Err(ServeError::Config(format!(
-                    "model {:?} pipeline execution uses engine-declared placement; TP and PP config must remain 1",
+                    "model {:?} pipeline execution uses pipeline-declared placement; TP and PP config must remain 1",
                     self.alias
                 )));
             }
             if self.data_parallel != 1 {
                 return Err(ServeError::Config(format!(
-                    "model {:?} pipeline execution currently requires one DP group; the engine declares its chip width",
+                    "model {:?} pipeline execution currently requires one DP group; the pipeline declares its chip width",
                     self.alias
                 )));
             }
@@ -372,7 +329,7 @@ impl ModelConfig {
             })
             .collect::<Result<Vec<_>, _>>()?;
         if self.execution == ModelExecution::Pipeline {
-            return ModelPlacement::engine_declared(chips, &self.alias);
+            return ModelPlacement::pipeline_declared(chips, &self.alias);
         }
 
         let required = self
@@ -461,9 +418,6 @@ const fn default_max_video_seconds() -> u32 {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestLimits {
-    /// Maximum serialized HTTP request body size.
-    #[serde(default = "default_max_request_bytes")]
-    pub max_request_bytes: usize,
     /// Token, text, and media limits applied during `furiosa-opt-serve` admission and preprocessing.
     #[serde(default)]
     pub input: InputLimits,
@@ -479,7 +433,6 @@ pub struct RequestLimits {
 impl Default for RequestLimits {
     fn default() -> Self {
         Self {
-            max_request_bytes: default_max_request_bytes(),
             input: InputLimits::default(),
             max_batch_items: 1_024,
             max_choices: default_max_choices(),
@@ -491,12 +444,7 @@ impl Default for RequestLimits {
 impl RequestLimits {
     fn validate(&self) -> Result<(), ServeError> {
         self.input.validate()?;
-        let values = [
-            self.max_request_bytes,
-            self.max_batch_items,
-            self.max_choices,
-            self.media_workers,
-        ];
+        let values = [self.max_batch_items, self.max_choices, self.media_workers];
         if values.contains(&0) {
             return Err(ServeError::Config(
                 "request and media limits must be positive".into(),
@@ -514,14 +462,6 @@ impl RequestLimits {
 
 const fn default_max_choices() -> usize {
     16
-}
-
-const fn default_max_request_bytes() -> usize {
-    16 * 1024 * 1024
-}
-
-fn default_bind() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], 8000))
 }
 
 const fn one() -> usize {
@@ -608,16 +548,15 @@ mod request_limits_tests {
             .map(|limit| format!("max_text_bytes = {limit}\n"))
             .unwrap_or_default();
         toml::from_str(&format!(
-            "max_request_bytes = 1024\nmax_batch_items = 8\nmedia_workers = 1\n[input]\n{text_limit}max_prompt_tokens = 128\nmax_output_tokens = 64\nmax_media_bytes = 4096\nmax_media_pixels = 100\nmax_video_frames = 2\nmax_audio_seconds = 30\n"
+            "max_batch_items = 8\nmedia_workers = 1\n[input]\n{text_limit}max_prompt_tokens = 128\nmax_output_tokens = 64\nmax_media_bytes = 4096\nmax_media_pixels = 100\nmax_video_frames = 2\nmax_audio_seconds = 30\n"
         ))
         .unwrap()
     }
 
     #[test]
-    fn omitted_text_limit_uses_engine_default_independent_of_http_body_limit() {
+    fn omitted_text_limit_uses_engine_default() {
         let limits = deserialize_limits(None);
 
-        assert_eq!(limits.max_request_bytes, 1024);
         assert_eq!(
             limits.input.max_text_bytes,
             InputLimits::default().max_text_bytes
@@ -625,10 +564,9 @@ mod request_limits_tests {
     }
 
     #[test]
-    fn explicit_text_limit_is_independent_of_http_body_limit() {
+    fn explicit_text_limit_is_preserved() {
         let limits = deserialize_limits(Some(4096));
 
-        assert_eq!(limits.max_request_bytes, 1024);
         assert_eq!(limits.input.max_text_bytes, 4096);
     }
 

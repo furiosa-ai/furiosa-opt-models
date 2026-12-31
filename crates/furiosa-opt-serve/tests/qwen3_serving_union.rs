@@ -14,7 +14,7 @@ const PROMPT: [u32; 25] = [
     11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
 ];
 
-async fn generate(engine: &furiosa_opt_serve::ServeEngine, prompt: Vec<u32>) -> (Vec<u32>, usize) {
+async fn generate(engine: &furiosa_opt_serve::ServingEngine, prompt: Vec<u32>) -> (Vec<u32>, usize) {
     let mut sampling = SamplingConfig::default();
     sampling.ignore_eos = true;
     let input = GenerateInput::new(Prompt::TokenIds(prompt), 4, sampling).unwrap();
@@ -62,7 +62,7 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
     );
     // The device fixture resolves placements in its owned config, leaving this clone unresolved.
     config.models[0].chips = inspection.models[0].configured_topology.chips.clone();
-    let offline = furiosa_opt_serve::ServeEngine::inspect_config(&config, Some("qwen3"))
+    let offline = furiosa_opt_serve::ServingEngine::inspect_config(&config, Some("qwen3"))
         .await
         .unwrap();
     assert!(!offline.models[0].loaded);
@@ -79,7 +79,7 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
         Err(furiosa_opt_serve::ServeError::NotFound(_))
     ));
     assert!(matches!(
-        furiosa_opt_serve::ServeEngine::inspect_config(&config, Some("missing")).await,
+        furiosa_opt_serve::ServingEngine::inspect_config(&config, Some("missing")).await,
         Err(furiosa_opt_serve::ServeError::NotFound(_))
     ));
     let expected = generate(&baseline, PROMPT.to_vec()).await.0;

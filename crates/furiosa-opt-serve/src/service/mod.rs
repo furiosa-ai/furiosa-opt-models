@@ -1,4 +1,4 @@
-//! Typed Rust API for configuring, running, inspecting, and benchmarking the service.
+//! Typed serving-engine API, independent of the bundled HTTP server.
 
 use std::{
     collections::BTreeMap,
@@ -20,7 +20,7 @@ pub use benchmark::{
     BenchmarkTimingReport, BenchmarkTokenTotals, BenchmarkWorkload, BenchmarkWorkloadReport,
     LatencySummary,
 };
-pub use builder::ServeEngineBuilder;
+pub use builder::ServingEngineBuilder;
 
 pub use crate::ports::GenerationStream;
 pub(crate) use crate::ports::{
@@ -30,8 +30,13 @@ pub(crate) use crate::ports::{
 use executors::{ExecutorRegistration, TaskExecutors};
 pub use inspection::{InspectionModel, InspectionReport, TopologyInfo};
 
+/// Typed serving tasks, admission, scheduling, routing, cancellation, and lifecycle.
+///
+/// Clones share one engine. Call [`Self::shutdown`] to close admission and drain accepted work
+/// before releasing model/cache resources. HTTP listener and route ownership belongs to
+/// [`crate::HttpServer`].
 #[derive(Clone)]
-pub struct ServeEngine {
+pub struct ServingEngine {
     inner: Arc<ServeInner>,
 }
 
@@ -43,19 +48,13 @@ struct ServeInner {
     shutdown_complete: tokio::sync::Mutex<bool>,
 }
 
-impl ServeEngine {
-    pub(crate) fn configuration(&self) -> &ServeConfig {
-        &self.inner.config
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
     pub(crate) fn engine(
         mut config: ServeConfig,
         executor: Arc<dyn GenerationExecutor>,
-    ) -> ServeEngine {
+    ) -> ServingEngine {
         if config.models.is_empty() {
             config.models.push(
                 serde_json::from_value(serde_json::json!({
@@ -73,7 +72,7 @@ pub(crate) mod test_support {
                 ExecutorRegistration::Generate(executor),
             )
             .unwrap();
-        ServeEngine {
+        ServingEngine {
             inner: Arc::new(ServeInner {
                 config,
                 model_info: BTreeMap::new(),

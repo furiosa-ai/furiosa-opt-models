@@ -18,7 +18,7 @@ pub(super) fn function_tools(
     let mut names = std::collections::HashSet::new();
     for function in functions {
         if function.strict == Some(true) {
-            return Err(ServeError::Unsupported("strict function schemas require constrained generation, which this greedy frontend does not support".into()));
+            return Err(ServeError::Unsupported("strict function schemas require constrained generation, which this greedy serving engine does not support".into()));
         }
         let name = function.name.trim();
         if name != function.name

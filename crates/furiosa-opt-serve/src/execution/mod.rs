@@ -1,4 +1,4 @@
-//! Frontend task adapters that execute accepted work on loaded engine groups.
+//! Serving-task executors that run accepted work on loaded native model groups.
 
 pub(crate) mod cache;
 pub(crate) mod model;
@@ -72,7 +72,7 @@ fn task_for_output(
 
 /// A type-erased Rust decoder worker. Each worker thread creates and owns its Device, model and HBM
 /// cache for its full lifetime; async callers exchange only host-owned messages and events.
-pub(crate) struct EngineExecutor {
+pub(crate) struct DecoderExecutor {
     workers: Vec<DecoderGroupHandle>,
     processor: Arc<Processor>,
     limits: RequestLimits,
@@ -156,7 +156,7 @@ struct ScoreOutput {
     prompt_tokens: usize,
 }
 
-impl EngineExecutor {
+impl DecoderExecutor {
     pub(crate) async fn load(
         model: ModelConfig,
         snapshot: CheckpointSnapshot,
@@ -310,7 +310,7 @@ impl EngineExecutor {
             .any(|tokens| tokens.len() > self.context_window)
         {
             return Err(ServeError::InvalidRequest(
-                "score task input exceeds the engine context window".into(),
+                "score task input exceeds the native decoder context window".into(),
             ));
         }
         let prompt_tokens = inputs
@@ -384,7 +384,7 @@ impl EngineExecutor {
 }
 
 #[async_trait]
-impl Executor for EngineExecutor {
+impl Executor for DecoderExecutor {
     fn is_ready(&self) -> bool {
         workers_ready(
             &self.accepting,
@@ -407,7 +407,7 @@ impl Executor for EngineExecutor {
 }
 
 #[async_trait]
-impl GenerationExecutor for EngineExecutor {
+impl GenerationExecutor for DecoderExecutor {
     fn context_window(&self) -> usize {
         self.context_window
     }
@@ -558,7 +558,7 @@ impl GenerationExecutor for EngineExecutor {
 }
 
 #[async_trait]
-impl RerankExecutor for EngineExecutor {
+impl RerankExecutor for DecoderExecutor {
     async fn rerank(
         &self,
         request: RerankInput,
@@ -613,7 +613,7 @@ impl RerankExecutor for EngineExecutor {
 }
 
 #[async_trait]
-impl ClassificationExecutor for EngineExecutor {
+impl ClassificationExecutor for DecoderExecutor {
     fn labels(&self) -> &[String] {
         match self.scoring_profile.as_ref() {
             Some(ScoringTaskProfile::Classification { labels, .. }) => labels,
@@ -661,7 +661,7 @@ impl ClassificationExecutor for EngineExecutor {
 fn validate_greedy_request(request: &GenerateInput) -> Result<(), ServeError> {
     if request.constraint().is_some() {
         return Err(ServeError::Unsupported(
-            "structured output is unsupported by this greedy frontend".into(),
+            "structured output is unsupported by this greedy serving engine".into(),
         ));
     }
     request.sampling().validate()?;
@@ -681,7 +681,7 @@ fn validate_greedy_request(request: &GenerateInput) -> Result<(), ServeError> {
     };
     if has_media {
         return Err(ServeError::Unsupported(
-            "decoder media-feature overrides are unavailable in this frontend".into(),
+            "decoder media-feature overrides are unavailable in this serving engine".into(),
         ));
     }
     Ok(())
@@ -750,7 +750,7 @@ mod tests {
             let request = GenerateInput::new(prompt, 1, SamplingConfig::default()).unwrap();
             assert!(
                 matches!(validate_greedy_request(&request), Err(ServeError::Unsupported(message))
-                if message == "decoder media-feature overrides are unavailable in this frontend")
+                if message == "decoder media-feature overrides are unavailable in this serving engine")
             );
         }
         let text = GenerateInput::new(

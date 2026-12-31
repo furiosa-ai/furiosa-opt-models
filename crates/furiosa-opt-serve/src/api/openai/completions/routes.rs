@@ -3,7 +3,7 @@
 use super::*;
 
 pub(crate) async fn chat_completions(
-    axum::extract::State(engine): axum::extract::State<ServeEngine>,
+    axum::extract::State(engine): axum::extract::State<ServingEngine>,
     request: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = crate::api::http::parse_json(request)?;
@@ -12,7 +12,7 @@ pub(crate) async fn chat_completions(
         || wire.prompt_logprobs.is_some()
     {
         return Err(ServeError::Unsupported(
-            "logprobs are unsupported by this greedy frontend".into(),
+            "logprobs are unsupported by this greedy serving engine".into(),
         ));
     }
     let request_id = parse_request_id(wire.request_id)?;
@@ -113,7 +113,7 @@ pub(crate) async fn chat_completions(
 
     if output_constraint.is_some() {
         return Err(ServeError::Unsupported(
-            "structured generation is unsupported by this greedy frontend".into(),
+            "structured generation is unsupported by this greedy serving engine".into(),
         ));
     }
     let prompt = prompt(
@@ -194,13 +194,13 @@ pub(crate) async fn chat_completions(
 }
 
 pub(crate) async fn completions(
-    axum::extract::State(engine): axum::extract::State<ServeEngine>,
+    axum::extract::State(engine): axum::extract::State<ServingEngine>,
     request: Result<Json<CompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = crate::api::http::parse_json(request)?;
     if wire.logprobs.is_some() || wire.prompt_logprobs.is_some() {
         return Err(ServeError::Unsupported(
-            "logprobs are unsupported by this greedy frontend".into(),
+            "logprobs are unsupported by this greedy serving engine".into(),
         ));
     }
     let request_id = parse_request_id(wire.request_id)?;

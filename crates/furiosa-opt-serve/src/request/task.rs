@@ -866,7 +866,7 @@ impl SamplingConfig {
         }
         if self.prompt_logprobs.is_some() {
             return Err(ServeError::Unsupported(
-                "prompt logprobs require vocabulary logits, which this frontend does not expose"
+                "prompt logprobs require vocabulary logits, which this serving engine does not expose"
                     .into(),
             ));
         }

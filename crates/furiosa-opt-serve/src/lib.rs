@@ -1,7 +1,8 @@
-//! Rust serving frontend over opt-models APIs for Furiosa NPUs.
+//! Rust serving engine over opt-models APIs for Furiosa NPUs.
 //!
-//! The crate uses opt-models model execution and device primitives. API handlers submit typed jobs
-//! to a single service core; scheduler, cache and routing state stay behind that core.
+//! [`ServingEngine`] owns typed serving tasks, admission, scheduling, routing, and lifecycle.
+//! [`HttpServer`] owns the bundled HTTP routes and listener; applications can also call the
+//! engine's typed methods directly or write HTTP/gRPC handlers that call them.
 
 mod api;
 mod checkpoint;
@@ -22,6 +23,7 @@ mod service;
 mod tasks;
 mod topology;
 
+pub use api::http::{HttpServer, HttpServerConfig};
 pub use config::{
     ChatToolParser, DecoderOutputMode, DpRoutingProfile, InputLimits, ModelConfig, ModelExecution,
     RequestLimits, ServeConfig,
@@ -49,8 +51,8 @@ pub use service::{
     BenchmarkCacheTier, BenchmarkEngineTimings, BenchmarkMetricSummary, BenchmarkMetricsScope,
     BenchmarkModel, BenchmarkPlan, BenchmarkPromptReport, BenchmarkReport, BenchmarkSampling,
     BenchmarkTimingReport, BenchmarkTokenTotals, BenchmarkWorkload, BenchmarkWorkloadReport,
-    GenerationStream, InspectionModel, InspectionReport, LatencySummary, ServeEngine,
-    ServeEngineBuilder, TopologyInfo,
+    GenerationStream, InspectionModel, InspectionReport, LatencySummary, ServingEngine,
+    ServingEngineBuilder, TopologyInfo,
 };
 pub use tasks::TaskKind;
 pub use topology::ModelTopology;

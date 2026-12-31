@@ -138,7 +138,7 @@ impl DecoderCall {
     }
 }
 
-/// A frontend-planned non-empty decoder batch with one call per sequence lease.
+/// A serving-engine-planned non-empty decoder batch with one call per sequence lease.
 #[derive(Debug)]
 pub struct DecoderBatch {
     pub(super) calls: Vec<DecoderCall>,
