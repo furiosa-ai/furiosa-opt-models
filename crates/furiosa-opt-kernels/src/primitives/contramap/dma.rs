@@ -9,6 +9,9 @@ use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{Prefix, SLICES, Transport};
 
+pub(crate) use part::LocalFirst;
+
+mod part;
 mod tile;
 
 impl<D: MaterializableScalar, SrcX: M, SrcE: M, X: M, E: M, const BY: Transport>

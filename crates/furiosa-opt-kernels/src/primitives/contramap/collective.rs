@@ -8,6 +8,9 @@ use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 use crate::tensor::layout::{SizeOf, join_axis, split_join};
+pub(crate) use pairwise::AllToAll;
+
+mod pairwise;
 
 type Joined<X, C, S, E, H> = m![
     { H } / ({ Symbol<JoinDim<{ JoinPart::Tail }, X, C, S, E, H>> }),

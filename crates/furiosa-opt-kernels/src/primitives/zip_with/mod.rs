@@ -164,3 +164,26 @@ where
 {
     pass.execute(device, args)
 }
+
+/// The smaller of each two FP32 values.
+pub(crate) fn least<'l, const T: Tu, From, X: M, C: M, S: M, Time: M, Packet: M>(
+    pair: VectorTensorPair<'l, T, f32, From, X, C, S, Time, Packet, { stage::Way::Way8 }>,
+) -> VectorClipTensor<
+    'l,
+    T,
+    f32,
+    X,
+    C,
+    S,
+    Time,
+    Packet,
+    Fresh,
+    { stage::VeOrder::IntraFirst },
+    stage::Zipped,
+    { stage::Way::Way8 },
+>
+where
+    From: stage::Stage + stage::CanTransitionTo<stage::Clip>,
+{
+    pair.vector_clip_zip(ClipBinaryOpF32::Min)
+}

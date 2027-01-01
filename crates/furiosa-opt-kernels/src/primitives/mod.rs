@@ -31,6 +31,7 @@ pub(crate) use command::Command;
 pub use contract::{Contract, contract};
 pub(crate) use contramap::Contramap;
 pub use contramap::contramap;
+pub(crate) use flat_map::Passing;
 pub use flat_map::{Entry, Keyed, Lengths, flat_map};
 pub use hardware::engine::{Prefix, Transport, Unit};
 pub use hardware::ve::tag;

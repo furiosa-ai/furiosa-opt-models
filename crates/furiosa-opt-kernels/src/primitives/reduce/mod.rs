@@ -6,11 +6,14 @@ use furiosa_opt_std::prelude::*;
 
 use super::Command;
 use crate::tensor::layout::{Cells, SizeOf, has_copies};
+pub(crate) use dealt::Dealt;
+pub(crate) use intra::Within;
 pub use intra::{Along, Down};
 pub use slices::Slices;
 
 mod around;
 mod both;
+mod dealt;
 mod intra;
 mod slices;
 

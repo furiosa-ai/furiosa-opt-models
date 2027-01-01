@@ -6,9 +6,13 @@ use furiosa_opt_std::prelude::*;
 
 use super::Command;
 use super::hardware::engine::Prefix;
-use crate::tensor::cache::{Blocks, KeyValue, Layer};
+use crate::tensor::cache::{Blocks, KeyValue, Layer, Pool};
+
+pub(crate) use passing::Passing;
 
 mod gather;
+mod part;
+mod passing;
 mod scatter;
 mod stack;
 
@@ -48,6 +52,30 @@ impl Entry<()> {
         Entry {
             stack: &mut layer.blocks.tokens,
             at: layer.entry,
+        }
+    }
+
+    /// Table `first` of a pool.
+    #[inline(always)]
+    pub fn from_pool<D: Scalar, Chip: M, Table: M>(
+        pool: &Pool<D, Chip, Table>,
+        first: usize,
+    ) -> Entry<&Stack<D, Chip, Table>> {
+        Entry {
+            stack: &pool.tables,
+            at: first,
+        }
+    }
+
+    /// [`from_pool`](Self::from_pool), to write.
+    #[inline(always)]
+    pub fn from_pool_mut<D: Scalar, Chip: M, Table: M>(
+        pool: &mut Pool<D, Chip, Table>,
+        first: usize,
+    ) -> Entry<&mut Stack<D, Chip, Table>> {
+        Entry {
+            stack: &mut pool.tables,
+            at: first,
         }
     }
 }

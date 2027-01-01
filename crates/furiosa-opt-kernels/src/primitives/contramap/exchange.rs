@@ -156,6 +156,32 @@ where
     }
 }
 
+/// Between the HBM of the chips, by the tensor DMA of each.
+impl<const ORDER: &'static [usize], D, Chips, Elem> Command<&HbmTensor<D, Chips, Elem>>
+    for Contramap<HbmTensor<D, Chips, Elem>, { Transport::Tdma }, Permute<ORDER>>
+where
+    D: MaterializableScalar,
+    Chips: M,
+    Elem: M,
+{
+    type Output = HbmTensor<D, Chips, Elem>;
+
+    fn execute(self, device: &mut Device, input: &HbmTensor<D, Chips, Elem>) -> Self::Output {
+        const { Permute::<ORDER>::check(Chips::SIZE) };
+        if const { ORDER.len() == 2 } {
+            input.view().hbm_chip_shuffle::<2, { Dma::Tensor }>(
+                &mut device.tdma,
+                &const { Permute::<ORDER>::sources::<2>() },
+            )
+        } else {
+            input.view().hbm_chip_shuffle::<4, { Dma::Tensor }>(
+                &mut device.tdma,
+                &const { Permute::<ORDER>::sources::<4>() },
+            )
+        }
+    }
+}
+
 impl<const ORDER: &'static [usize], D, Chips, Elem> Command<&HbmTensor<D, Chips, Elem>>
     for Contramap<HbmTensor<D, Chips, Elem>, { Transport::Pdma }, Permute<ORDER>>
 where

@@ -77,14 +77,16 @@ where
     }
 }
 
-impl<'a, D, Lane: M, X: M, C: M, S: M, Source: M, Elem: M, O>
+/// Values can widen on their way.
+impl<'a, D, V, Lane: M, X: M, C: M, S: M, Source: M, Elem: M, O>
     Command<DmTensorView<'a, D, X, C, S, Source>>
-    for Contramap<TrfTensor<D, X, C, S, Lane, Elem>, { SUB }, O>
+    for Contramap<TrfTensor<V, X, C, S, Lane, Elem>, { SUB }, O>
 where
-    D: MaterializableScalar,
-    O: Order<D, TrfTensor<D, X, C, S, Lane, Elem>>,
+    D: MaterializableScalar + FetchCast<V>,
+    V: MaterializableScalar,
+    O: Order<D, TrfTensor<V, X, C, S, Lane, Elem>>,
 {
-    type Output = TrfTensor<D, X, C, S, Lane, Elem>;
+    type Output = TrfTensor<V, X, C, S, Lane, Elem>;
 
     fn execute(
         self,
@@ -99,14 +101,16 @@ impl<D: MaterializableScalar, X: M, C: M, S: M, Lane: M, Elem: M, O, const BY: T
     Contramap<TrfTensor<D, X, C, S, Lane, Elem>, BY, O>
 {
     /// The registers filled with the packets of `O`.
-    fn fill<const T: Tu, Begun: M, Source: M>(
-        begun: BeginTensor<'_, T, D, X, C, S, Begun, Source>,
+    fn fill<const T: Tu, From, Begun: M, Source: M>(
+        begun: BeginTensor<'_, T, From, X, C, S, Begun, Source>,
     ) -> TrfTensor<D, X, C, S, Lane, Elem>
     where
-        O: Order<D, TrfTensor<D, X, C, S, Lane, Elem>>,
+        O: Order<From, TrfTensor<D, X, C, S, Lane, Elem>>,
+        From: MaterializableScalar + FetchCast<D>,
     {
         begun
             .fetch::<O::FetchTime, O::Fetch>()
+            .fetch_cast::<D>()
             .collect::<O::Time, O::Packet>()
             .to_trf()
     }

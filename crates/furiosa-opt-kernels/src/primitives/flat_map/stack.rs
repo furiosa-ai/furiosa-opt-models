@@ -2,7 +2,8 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::{Command, Entry, FlatMap, Lengths, Stack};
+use super::{Command, Entry, FlatMap, Keyed, Lengths, Stack};
+use crate::primitives::Prefix;
 
 /// The rows of a stack whose tables are the rows, or of all of its tables.
 impl<'a, D, Chip, Table, Index, Cluster, Slice, Elem>
@@ -110,6 +111,87 @@ where
                 .entry(entry.at)
                 .unchecked()
         }
+        .to_dm(&mut device.tdma)
+    }
+}
+
+/// Gathers rows of a stack by byte offsets from one of its entries.
+impl<'a, D, Chip, Table, Row, Width, Index, Cluster, Slice, Elem>
+    Command<(
+        Entry<&'a Stack<D, Chip, Table>>,
+        &'a HbmTensor<i32, Chip, Index>,
+    )> for FlatMap<DmTensor<D, Chip, Cluster, Slice, Elem>, Keyed<Row, Width>>
+where
+    D: MaterializableScalar,
+    Chip: M,
+    Table: M,
+    Row: M,
+    Width: M,
+    Index: M,
+    Cluster: M,
+    Slice: M,
+    Elem: M,
+{
+    type Output = DmTensor<D, Chip, Cluster, Slice, Elem>;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (entry, offsets): (
+            Entry<&'a Stack<D, Chip, Table>>,
+            &'a HbmTensor<i32, Chip, Index>,
+        ),
+    ) -> Self::Output {
+        // SAFETY: the entry's maker answers for every offset.
+        unsafe {
+            (entry.stack)
+                .gather::<Row, Width>()
+                .by_byte_offsets(offsets)
+                .entry(entry.at)
+                .unchecked()
+        }
+        .to_dm(&mut device.tdma)
+    }
+}
+
+/// As above, for the first of the offsets alone, a number known at run time.
+impl<'a, D, Chip, Table, Row, Width, Index, Cluster, Slice, Elem>
+    Command<(
+        Entry<&'a Stack<D, Chip, Table>>,
+        &'a HbmTensor<i32, Chip, Index>,
+        Prefix<Index>,
+    )> for FlatMap<DmTensor<D, Chip, Cluster, Slice, Elem>, Keyed<Row, Width>>
+where
+    D: MaterializableScalar,
+    Chip: M,
+    Table: M,
+    Row: M,
+    Width: M,
+    Index: M,
+    Cluster: M,
+    Slice: M,
+    Elem: M,
+{
+    type Output = DmTensor<D, Chip, Cluster, Slice, Elem>;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (entry, offsets, live): (
+            Entry<&'a Stack<D, Chip, Table>>,
+            &'a HbmTensor<i32, Chip, Index>,
+            Prefix<Index>,
+        ),
+    ) -> Self::Output {
+        // SAFETY: the entry's maker answers for every offset.
+        unsafe {
+            (entry.stack)
+                .gather::<Row, Width>()
+                .by_byte_offsets(offsets)
+                .entry(entry.at)
+                .unchecked()
+        }
+        .sparse_prefix(live.0 as i32)
         .to_dm(&mut device.tdma)
     }
 }
