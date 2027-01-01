@@ -1107,18 +1107,22 @@ class Tensor(typing.Generic[_M]):
     @typing.overload
     @staticmethod
     def empty(
-        shape: list[int], dtype: builtins.str, *, device: None = None
+        shape: list[int], dtype: builtins.str, *, device: None = None, pinned: builtins.bool = True
     ) -> Tensor[host.Dram]: ...
     @typing.overload
     @staticmethod
-    def empty(shape: list[int], dtype: builtins.str, *, device: Device) -> Tensor[device.Dram]:
+    def empty(
+        shape: list[int], dtype: builtins.str, *, device: Device, pinned: builtins.bool = True
+    ) -> Tensor[device.Dram]:
         r"""
         A tensor of `shape` on each chip of `device`, whose values are undefined until written, or a
-        zeroed one in host memory, page-locked where the system provides it.
+        zeroed one in host memory (`pinned=True` requires page-locked memory; `pinned=False`
+        allocates pageable host memory).
 
         Raises:
-            ValueError: The size of `shape` overflows, or `dtype` is unsupported.
-            RuntimeError: The allocation on `device` fails.
+            ValueError: The size of `shape` overflows, `dtype` is unsupported, or `pinned=False` is
+                passed with a `device`.
+            RuntimeError: The allocation fails, including when `pinned=True` cannot page-lock memory.
         """
     @staticmethod
     def from_dlpack(value: object) -> Tensor[host.Dram]:

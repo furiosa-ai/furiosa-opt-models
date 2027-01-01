@@ -43,7 +43,7 @@ pub(super) async fn decode(
     ];
     let mut stitch = Stitch::new(Tiling::VIDEO)?;
     // Reuse one host pixel-group target for the complete decode.
-    let mut host = HostBuffer::zero(video_vae::Pixels::<Chips>::size());
+    let mut host = HostBuffer::zero(video_vae::Pixels::<Chips>::size())?;
     let mut previous = None;
     for index in 0..tiling::GROUPS {
         let group = GroupIndex::try_from(index)?;

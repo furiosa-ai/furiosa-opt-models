@@ -328,7 +328,7 @@ mod tests {
     fn observes_copies_on_its_bytes() {
         Python::initialize();
         Python::attach(|py| {
-            let host = HostView::from(prelude::HostBuffer::zero(16));
+            let host = HostView::from(prelude::HostBuffer::from_vec(vec![0; 16]));
             let (head, tail) = (host.slice(0..8), host.slice(8..16));
             let ended = Arc::new(AtomicBool::new(false));
             let end = Arc::clone(&ended);
@@ -354,7 +354,11 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let mut polled = false;
-            let host = Tensor::from_host_buffer(prelude::HostBuffer::zero(8), vec![8], Dtype::U8);
+            let host = Tensor::from_host_buffer(
+                prelude::HostBuffer::from_vec(vec![0; 8]),
+                vec![8],
+                Dtype::U8,
+            );
             let copy = std::future::poll_fn(move |context| {
                 context.waker().wake_by_ref();
                 if std::mem::replace(&mut polled, true) {
@@ -390,7 +394,7 @@ mod tests {
     fn forgets_successes_after_a_failure() {
         Python::initialize();
         Python::attach(|py| {
-            let host = HostView::from(prelude::HostBuffer::zero(16));
+            let host = HostView::from(prelude::HostBuffer::from_vec(vec![0; 16]));
             let (head, tail) = (host.slice(0..8), host.slice(8..16));
             let mut polled = false;
             let copy = std::future::poll_fn(move |_| match std::mem::replace(&mut polled, true) {

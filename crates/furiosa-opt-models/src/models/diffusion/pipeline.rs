@@ -272,7 +272,7 @@ impl Placed {
             audio_vae,
             video_context,
             rope_theta: inputs.rope_theta,
-            state: Mutex::new(State::new()),
+            state: Mutex::new(State::new()?),
         }))
     }
 
@@ -285,7 +285,7 @@ impl Placed {
             text_encoder: self.text_encoder.replace(&delta.text_encoder, device)?,
             video_context: Arc::clone(&self.video_context),
             rope_theta: self.rope_theta,
-            state: Mutex::new(State::new()),
+            state: Mutex::new(State::new()?),
         })
     }
 
@@ -332,11 +332,11 @@ struct State {
 }
 
 impl State {
-    fn new() -> Self {
-        Self {
-            video: Staging::new::<VideoRows, Patch>(),
-            audio: Staging::new::<AudioRows, AudioLatent>(),
-        }
+    fn new() -> Result<Self, Error> {
+        Ok(Self {
+            video: Staging::new::<VideoRows, Patch>()?,
+            audio: Staging::new::<AudioRows, AudioLatent>()?,
+        })
     }
 
     /// Uploads the noisy media and timesteps of `step`, split over the chips.
@@ -445,12 +445,12 @@ struct Staging {
 }
 
 impl Staging {
-    fn new<R: AxisName, W: AxisName>() -> Self {
+    fn new<R: AxisName, W: AxisName>() -> Result<Self, Error> {
         let bytes = PARTS * R::SIZE * W::SIZE * size_of::<f32>();
-        Self {
-            rows: HostBuffer::zero(bytes),
-            velocities: HostBuffer::zero(bytes),
-        }
+        Ok(Self {
+            rows: HostBuffer::zero(bytes)?,
+            velocities: HostBuffer::zero(bytes)?,
+        })
     }
 
     /// The FP32 values of `buffer`, rows or velocities.
@@ -478,7 +478,7 @@ impl Staging {
             .await;
         if let Err(error) = read {
             // A failed read leaves this memory unreadable, so the next step takes new memory.
-            self.velocities = HostBuffer::zero(self.velocities.len());
+            self.velocities = HostBuffer::zero(self.velocities.len())?;
             return Err(error.into());
         }
         Self::values(&mut self.velocities).map(|values| &*values)

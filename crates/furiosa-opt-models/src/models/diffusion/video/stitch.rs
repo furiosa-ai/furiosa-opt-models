@@ -35,7 +35,7 @@ impl Stitch {
         Ok(Self {
             tiles,
             accepted: 0,
-            values: HostBuffer::zero(tiling.frames * pixels * size_of::<f32>()),
+            values: HostBuffer::zero(tiling.frames * pixels * size_of::<f32>())?,
             fading: zeroed(tiling.fade.len() * pixels)?,
             tiling,
         })
