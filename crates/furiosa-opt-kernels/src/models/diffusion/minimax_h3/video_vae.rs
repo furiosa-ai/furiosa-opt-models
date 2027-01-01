@@ -13,15 +13,14 @@
 //! BF16 parts `[w_hi | w_hi | w_lo | 0]` against the caller's `[z_hi | z_lo | z_hi | 0]` rows. The
 //! bias remains FP32, and no latent statistics transform is applied.
 
-use super::transformer::tile;
-use super::transformer::{Chips, span};
+use super::transformer::{Chips, tile};
 pub use super::transformer::{Key, Visible, span::Rows};
 use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
+use crate::functional::attention::scaled_dot_product_attention;
 use crate::functional::elementwise::mul;
 use crate::functional::embedding::scatter;
-use crate::functional::embedding::scatter::At;
-pub use crate::functional::embedding::scatter::{RegisterShape, Run};
+pub use crate::functional::embedding::scatter::Run;
 use crate::modules::activation::SwiGlu;
 use crate::modules::identity::{First, Identity};
 use crate::modules::normalization::{LayerNorm, RmsNorm};
@@ -148,14 +147,7 @@ pub type Decoder<C = Chips, X = Dram> =
 /// Fold the input projection, then overwrite four learned registers and the zero class row.
 pub type Embedding<C = Chips, X = Dram> = VideoEmbedding<
     Input<C, X>,
-    Registers<
-        Hidden,
-        TOKENS,
-        REGISTER_ROWS,
-        C,
-        Bf16Rounded<C, RegisterRows, X>,
-        { RegisterShape::Batched(LEARNED_REGISTERS) },
-    >,
+    Registers<Hidden, TOKENS, REGISTER_ROWS, C, Bf16Rounded<C, RegisterRows, X>, LEARNED_REGISTERS>,
 >;
 
 type RegisterRows = m![{ Symbol<Run<REGISTER_ROWS>> }, Hidden];
@@ -386,7 +378,8 @@ impl<C: M> Module<(&Major<C>, &Major<C>, &Major<C>, (&Rotation<C>, &Visible<C>))
         let query = mul(device, (query, rotation.halves()));
         let key = mul(device, (key, rotation.halves()));
         let heads = [&query, &key, value];
-        span::major::<HeadWidth, _, _, { HeadWidth::SIZE }>(device, SCALE, heads, visible)
+        let head = PhantomData::<[HeadWidth; HeadWidth::SIZE]>;
+        scaled_dot_product_attention(device, (heads, visible, SCALE, head))
     }
 }
 
@@ -566,7 +559,8 @@ where
 // # Learned rows
 
 /// `N` learned rows written over rows `AT..AT + N` of a stream, after its `AT` tokens: the rows of
-/// its checkpoint tensor, then zero rows, held as `T`, the HBM tensor or a borrow of it.
+/// its checkpoint tensor, then zero rows, held as `T`, the HBM tensor or a borrow of it. That tensor
+/// is `LEARNED` rows behind a unit axis, or where `LEARNED` is zero any rows up to `N`.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Registers<
@@ -575,21 +569,14 @@ pub struct Registers<
     const N: usize,
     Chips: M = m![1],
     T = HbmTensor<f32, Chips, m![{ Symbol<Run<N>> }, W]>,
-    const SHAPE: RegisterShape = { RegisterShape::Flattened },
+    const LEARNED: usize = 0,
 > {
     pub rows: T,
     pub shape: PhantomData<fn() -> (W, Chips)>,
 }
 
-impl<
-    W: AxisName,
-    R: AxisName,
-    const AT: usize,
-    const N: usize,
-    Chips: M,
-    T,
-    const SHAPE: RegisterShape,
-> Module<HbmTensor<f32, Chips, m![R, W]>> for Registers<W, AT, N, Chips, T, SHAPE>
+impl<W: AxisName, R: AxisName, const AT: usize, const N: usize, Chips: M, T, const LEARNED: usize>
+    Module<HbmTensor<f32, Chips, m![R, W]>> for Registers<W, AT, N, Chips, T, LEARNED>
 where
     T: Borrow<HbmTensor<f32, Chips, m![{ Symbol<Run<N>> }, W]>>,
 {
@@ -600,7 +587,7 @@ where
         device: &mut Device,
         stream: HbmTensor<f32, Chips, m![R, W]>,
     ) -> Self::Output {
-        scatter(device, (stream, self.rows.borrow(), At::<AT>))
+        scatter(device, (stream, self.rows.borrow(), AT))
     }
 }
 

@@ -8,9 +8,6 @@ use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::{memory::Transfer, prelude::*, scalar::F32};
 use std::marker::PhantomData;
 
-mod items;
-mod paged;
-
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
 /// heads grouped over key/value heads.
 #[derive(DeviceSend, Transfer)]

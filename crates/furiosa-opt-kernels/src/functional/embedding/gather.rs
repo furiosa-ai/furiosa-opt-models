@@ -7,7 +7,6 @@ use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::{
     Chip, dm, hbm, layout::RowGroups as Layout, live, live::Live, prelude::*, view,
 };
-use std::marker::PhantomData;
 
 /// Runtime list of individually retained contiguous rows.
 pub type RowStorage<Width, D = f32, Chips = Chip> = Slice<HbmTensor<D, Chips, m![Width]>>;
@@ -17,31 +16,6 @@ type Selected<Chips, W, R, D> =
 type Indices<Chips, R> = HbmTensor<i32, Chips, m![{ Layout<R>::Lanes }]>;
 type Groups<R> = Layout<R>::Groups;
 type Write<W, R> = Layout<R>::GroupMut<m![W]>;
-
-pub struct Read<
-    'a,
-    Heads: AxisName,
-    Head: AxisName,
-    C: M,
-    S: M,
-    E: M,
-    I: M,
-    Chips: M + 'static = Chip,
-    D: MaterializableScalar = bf16,
-> {
-    pub pool: Layer<&'a Blocks<Heads, Head, Block, D, Chips>>,
-    pub indices: &'a HbmTensor<i32, Chips, I>,
-    pub output: PhantomData<(C, S, E)>,
-}
-
-/// `read` limited to each batch's first `lengths` sparse positions past `offset`; a batch may read
-/// up to the longest prefix, so its cells past its own are unspecified.
-pub struct Prefix<Read, Sparse: M, Lengths> {
-    pub read: Read,
-    pub lengths: Lengths,
-    pub offset: i32,
-    pub sparse: PhantomData<Sparse>,
-}
 
 /// The rows of one span a head reads at once.
 pub(crate) type Span = live::Rows<512>;
@@ -135,7 +109,7 @@ impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static
     }
 }
 
-/// The blocks the read's indices name, laid out as its output.
+/// The blocks of a layer that `indices` name, laid out as the output.
 impl<
     Heads: AxisName,
     Head: AxisName,
@@ -145,16 +119,21 @@ impl<
     I: M,
     Chips: M + 'static,
     D: MaterializableScalar,
-> Embedding<DmTensor<D, Chips, C, S, E>> for Read<'_, Heads, Head, C, S, E, I, Chips, D>
+> Embedding<DmTensor<D, Chips, C, S, E>>
+    for (
+        Layer<&Blocks<Heads, Head, Block, D, Chips>>,
+        &HbmTensor<i32, Chips, I>,
+    )
 {
     #[inline(always)]
-    fn execute(self, context: &mut Device) -> DmTensor<D, Chips, C, S, E> {
-        let Read { pool, indices, .. } = self;
-        flat_map::<DmTensor<_, _, _, _, _>, (), _>(context, (Entry::from_layer(pool), indices))
+    fn execute(self, device: &mut Device) -> DmTensor<D, Chips, C, S, E> {
+        let (pool, indices) = self;
+        flat_map::<DmTensor<_, _, _, _, _>, (), _>(device, (Entry::from_layer(pool), indices))
     }
 }
 
-/// As [`Read`], only up to each prefix length; what lies past it is unspecified.
+/// The same blocks, each batch's first `lengths` positions alone. A batch may read up to the longest
+/// of them, so its cells past its own are unspecified.
 impl<
     Heads: AxisName,
     Head: AxisName,
@@ -167,63 +146,18 @@ impl<
     Chips: M + 'static,
     D: MaterializableScalar,
 > Embedding<DmTensor<D, Chips, C, S, E>>
-    for Prefix<Read<'_, Heads, Head, C, S, E, I, Chips, D>, Sparse, &HbmTensor<i32, Chips, L>>
+    for (
+        Layer<&Blocks<Heads, Head, Block, D, Chips>>,
+        &HbmTensor<i32, Chips, I>,
+        Lengths<'_, Sparse, HbmTensor<i32, Chips, L>, true>,
+    )
 {
     #[inline(always)]
-    fn execute(self, context: &mut Device) -> DmTensor<D, Chips, C, S, E> {
-        let Prefix {
-            read: Read { pool, indices, .. },
-            lengths,
-            offset,
-            ..
-        } = self;
+    fn execute(self, device: &mut Device) -> DmTensor<D, Chips, C, S, E> {
+        let (pool, indices, lengths) = self;
         flat_map::<DmTensor<_, _, _, _, _>, (), _>(
-            context,
-            (
-                Entry::from_layer(pool),
-                indices,
-                Lengths::<Sparse, _, true>::new(lengths, offset),
-            ),
-        )
-    }
-}
-
-/// As a [`Prefix`] of a read, the lengths read from scratchpad memory.
-impl<
-    Heads: AxisName,
-    Head: AxisName,
-    C: M,
-    S: M,
-    E: M,
-    I: M,
-    Sparse: M,
-    IdxC: M,
-    IdxPe: M,
-    L: M,
-    Chips: M + 'static,
-    D: MaterializableScalar,
-> Embedding<DmTensor<D, Chips, C, S, E>>
-    for Prefix<
-        Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-        Sparse,
-        &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
-    >
-{
-    #[inline(always)]
-    fn execute(self, context: &mut Device) -> DmTensor<D, Chips, C, S, E> {
-        let Prefix {
-            read: Read { pool, indices, .. },
-            lengths,
-            offset,
-            ..
-        } = self;
-        flat_map::<DmTensor<_, _, _, _, _>, (), _>(
-            context,
-            (
-                Entry::from_layer(pool),
-                indices,
-                Lengths::<Sparse, _, true>::new(lengths, offset),
-            ),
+            device,
+            (Entry::from_layer(pool), indices, lengths),
         )
     }
 }

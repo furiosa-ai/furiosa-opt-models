@@ -1,6 +1,7 @@
 //! The KV cache layout: blocks of token rows, each token's key and value stored together, the
 //! bytes they span, and one layer's range of a cache that holds several.
 
+use super::{Chip, live::Live};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
 use std::fmt;
@@ -136,6 +137,21 @@ impl<Heads: AxisName, Dimension: AxisName, Block: AxisName, D: Scalar, Chip: M>
             entry: self.entry,
         }
     }
+}
+
+/// A cache of several layers: the blocks of layer `l` start at entry `l * stride`.
+pub struct LayerPool<'a, Heads: AxisName, Head: AxisName, D: Scalar = bf16, Chips: M = Chip> {
+    pub blocks: &'a mut Blocks<Heads, Head, Block, D, Chips>,
+    pub stride: usize,
+}
+
+/// The cache a launch's layers write and attend in turn: the blocks of layer `l` from entry
+/// `l * stride`, the slot each of the launch's rows writes in a layer, and its live rows.
+pub struct Cache<'a, Heads: AxisName, Head: AxisName, Reach: AxisName, R: AxisName> {
+    pub blocks: &'a mut Blocks<Heads, Head>,
+    pub slots: &'a HbmTensor<i32, Chip, m![Reach]>,
+    pub rows: Live<(), R>,
+    pub stride: usize,
 }
 
 #[cfg(test)]

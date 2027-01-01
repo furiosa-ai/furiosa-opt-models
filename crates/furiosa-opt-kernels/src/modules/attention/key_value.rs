@@ -3,7 +3,6 @@
 
 use super::Context;
 use crate::Module;
-use crate::functional::attention::full::paged;
 use crate::functional::elementwise::add;
 use crate::functional::elementwise::complex::{Gathered, Row, Tile};
 use crate::functional::embedding::embedding;
@@ -19,46 +18,30 @@ pub struct Batch<Capacity: AxisName, Reach: AxisName, Chips: M + 'static = Chip>
 }
 
 #[derive(DeviceSend)]
-pub struct Operands<
-    Capacity: AxisName,
-    Reach: AxisName,
-    Sequences: AxisName,
-    Slots,
-    Heads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    W: AxisName,
-    Chips: M + 'static = Chip,
-> {
+pub struct Operands<Capacity: AxisName, Reach: AxisName, Slots, Work, Chips: M + 'static = Chip> {
     pub batch: Batch<Capacity, Reach, Chips>,
-    pub work: paged::Work<Sequences, Heads, Groups, Head, Waves, W>,
+    /// The launch's attention work, which the layers attend.
+    pub work: Work,
     pub selected: Selected<Capacity>,
     pub slots: PhantomData<Slots>,
 }
 
-impl<'a, R, Reach, Sequences, Slots, Heads, Groups, Head, Position, Waves, W>
-    Module<(
-        Live<(), R>,
-        &mut &'a Operands<R, Reach, Sequences, Slots, Heads, Groups, Head, Waves, W>,
-    )> for SplitHalf<Head, &Table<Position, Row<Head>>>
+impl<'a, R, Reach, Slots, Head, Position, Work>
+    Module<(Live<(), R>, &mut &'a Operands<R, Reach, Slots, Work>)>
+    for SplitHalf<Head, &Table<Position, Row<Head>>>
 where
     Position: AxisName,
     R: AxisName,
     Reach: AxisName,
-    Sequences: AxisName,
     Slots: AxisName,
-    Heads: AxisName,
-    Groups: AxisName,
     Head: AxisName,
-    Waves: AxisName,
-    W: AxisName,
+    Work: 'a,
 {
     type Output = (
         Context<
             SplitHalf<Head, Gathered<Slots, Row<Head>>>,
             &'a HbmTensor<i32, Chip, m![Reach]>,
-            paged::Context<'a, Sequences, Heads, Groups, Head, Waves, W, R>,
+            &'a Work,
         >,
         &'a Selected<R>,
     );
@@ -66,10 +49,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (live, operands): (
-            Live<(), R>,
-            &mut &'a Operands<R, Reach, Sequences, Slots, Heads, Groups, Head, Waves, W>,
-        ),
+        (live, operands): (Live<(), R>, &mut &'a Operands<R, Reach, Slots, Work>),
     ) -> Self::Output {
         const {
             assert!(Reach::SIZE >= R::SIZE);
@@ -78,8 +58,7 @@ where
                     || Slots::SIZE == 2 * R::SIZE.div_ceil(Tile::SIZE)
             );
         };
-        let operands: &'a Operands<_, _, _, _, _, _, _, Waves, W> = operands;
-        let work = operands.work.read::<R>();
+        let operands: &'a Operands<_, _, _, _> = operands;
         let mut rotation = SplitHalf {
             frequency: hbm(),
             head: PhantomData,
@@ -114,7 +93,7 @@ where
             Context {
                 positions: rotation,
                 write: &operands.batch.slot,
-                read: work,
+                read: &operands.work,
             },
             &operands.selected,
         )

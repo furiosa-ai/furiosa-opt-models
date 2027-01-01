@@ -3215,6 +3215,7 @@ mod wave {
 }
 
 mod attention {
+    use super::super::paged::{DECODES, INPUTS, SLOTS, WAVES};
     use super::super::sharded::{
         CachePool, Chips, DecodeItems, DecodeShape, DecodeWaves, LocalKvHeads, LocalQHeads,
         SlotCount, SlotRun, Wide as ShardedWide, WideTime,
@@ -3223,9 +3224,7 @@ mod attention {
     use super::{
         Config, Groups, Head, KvHeads, KvRowsHbm, LayerCache, LayerWork, QRowsHbm, Reach, SCALE,
     };
-    use crate::functional::attention::{DECODES, INPUTS, SLOTS, WAVES};
     use crate::functional::embedding::embedding;
-    use crate::functional::embedding::gather::{Prefix as GatherPrefix, Read as GatherRead};
     use crate::models::decoder::Windows;
     use crate::primitives::Prefix;
     use crate::primitives::contract::{LaneMode, Nest};
@@ -3738,16 +3737,11 @@ mod attention {
                 let in_dm: PackedDm<bf16, m![Round, Block % 4, KeyValue, KvHeads % 4, Head]> =
                     embedding(
                         &mut *device,
-                        GatherPrefix {
-                            read: GatherRead {
-                                pool,
-                                indices: &*indices,
-                                output: PhantomData,
-                            },
-                            lengths: &*lengths,
-                            offset: 0,
-                            sparse: PhantomData::<m![Round]>,
-                        },
+                        (
+                            pool,
+                            &*indices,
+                            Lengths::<m![Round], _, true>::new(&*lengths, 0),
+                        ),
                     );
                 view::relabel(in_dm)
             };
@@ -3945,16 +3939,11 @@ mod attention {
                 let lengths = table_row(&items.tables.lengths, wave);
                 embedding(
                     &mut *device,
-                    GatherPrefix {
-                        read: GatherRead {
-                            pool,
-                            indices: &*indices,
-                            output: PhantomData,
-                        },
-                        lengths: &*lengths,
-                        offset: 0,
-                        sparse: PhantomData::<m![WideTime64]>,
-                    },
+                    (
+                        pool,
+                        &*indices,
+                        Lengths::<m![WideTime64], _, true>::new(&*lengths, 0),
+                    ),
                 )
             };
             let stage = |device: &mut Device, (queries, pair): (&mut WideQueries<C>, usize)| {
@@ -4290,16 +4279,11 @@ mod attention {
                     let packed: DmTensor<bf16, Chip, Cluster, DmSlices, m![Block, KeyValue, Head]> =
                         embedding(
                             &mut *device,
-                            GatherPrefix {
-                                read: GatherRead {
-                                    pool,
-                                    indices: &*entries,
-                                    output: PhantomData,
-                                },
-                                lengths: &*h,
-                                offset: (p * 128) as i32,
-                                sparse: PhantomData::<m![Cache]>,
-                            },
+                            (
+                                pool,
+                                &*entries,
+                                Lengths::<m![Cache], _, true>::new(&*h, (p * 128) as i32),
+                            ),
                         );
                     let rows = view::relabel::<
                         DmTensorView<_, Chip, Cluster, DmSlices, m![Cache % Block, KeyValue, Head]>,
@@ -4847,20 +4831,13 @@ mod attention {
                     for _ in 0..early_run.0 {
                         let early_block: InDm<Keys1024> = embedding(
                             device,
-                            GatherPrefix {
-                                read: GatherRead {
-                                    pool,
-                                    indices: &block_entries::<
-                                        Keys1024,
-                                        Whole<Windows<C>, 1024>,
-                                        Windows<C>,
-                                    >(&*table, 0),
-                                    output: PhantomData,
-                                },
-                                lengths: &*h,
-                                offset: 0,
-                                sparse: PhantomData::<m![Keys1024]>,
-                            },
+                            (
+                                pool,
+                                &*block_entries::<Keys1024, Whole<Windows<C>, 1024>, Windows<C>>(
+                                    &*table, 0,
+                                ),
+                                Lengths::<m![Keys1024], _, true>::new(&*h, 0),
+                            ),
                         );
                         fold_full::<C, TilePair>(
                             device,
@@ -5506,16 +5483,11 @@ mod attention {
                         LocalKvHeads,
                     > = embedding(
                         &mut *device,
-                        GatherPrefix {
-                            read: GatherRead {
-                                pool,
-                                indices: &*indices,
-                                output: PhantomData,
-                            },
-                            lengths: &*lengths,
-                            offset: 0,
-                            sparse: PhantomData::<m![Round]>,
-                        },
+                        (
+                            pool,
+                            &*indices,
+                            Lengths::<m![Round], _, true>::new(&*lengths, 0),
+                        ),
                     );
                     view::relabel(in_dm)
                 };
@@ -5753,16 +5725,11 @@ mod attention {
                 let lengths = table_row(&items.tables.lengths, wave);
                 embedding(
                     &mut *device,
-                    GatherPrefix {
-                        read: GatherRead {
-                            pool,
-                            indices: &*indices,
-                            output: PhantomData,
-                        },
-                        lengths: &*lengths,
-                        offset: 0,
-                        sparse: PhantomData::<m![{ Symbol<WideTime> }]>,
-                    },
+                    (
+                        pool,
+                        &*indices,
+                        Lengths::<m![{ Symbol<WideTime> }], _, true>::new(&*lengths, 0),
+                    ),
                 )
             };
             let stage = |device: &mut Device,
@@ -9061,14 +9028,7 @@ mod attention {
         (table, pool): (&Table<W>, Layer<&Blocks<KvHeads, Head>>),
         at: usize,
     ) -> InDm<Keys> {
-        embedding(
-            device,
-            GatherRead {
-                pool,
-                indices: &block_entries::<Keys, Count, W>(table, at),
-                output: PhantomData,
-            },
-        )
+        embedding(device, (pool, &*block_entries::<Keys, Count, W>(table, at)))
     }
 
     #[inline(always)]
@@ -13912,7 +13872,7 @@ fn forward<
                 contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(device, (v_hbm, last_rows, &v));
 
             // # Attention over the cache
-            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
+            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
             let attended =
                 attention::attend::<C>(device, (&q_hbm, (&cache, &k_hbm, &v_hbm), work, l));
             let w_o = early.unwrap_or_else(|| landed(device, &*this));
@@ -14211,7 +14171,7 @@ fn straight<
         );
 
         // # Attention over the cache
-        cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
+        cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
         // The output projection's weights land once the last history read is in flight, as the
         // scores that follow need no transfer, or behind scores that leave them no room.
         let (attended, w_o) = if const { lands_early::<C, W>() } {
@@ -14592,7 +14552,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
             );
 
             // # Attention over the cache
-            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
+            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
             let attended =
                 attention::attend::<C>(device, (&q_hbm, (&cache, &k_hbm, &v_hbm), work, l));
 
@@ -14888,7 +14848,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(device, (k_hbm, last, &k));
 
             // # Attention over the cache
-            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
+            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
             let attended =
                 attention::attend::<C>(device, (&q_hbm, (&cache, &k_hbm, &v_hbm), work, l));
 
@@ -15480,7 +15440,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
             );
 
             // # Attention over the cache
-            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
+            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
             let attended =
                 attention::attend::<C>(device, (&q_hbm, (&cache, &k_hbm, &v_hbm), work, l));
 
@@ -15968,7 +15928,7 @@ fn narrow<const C: Config, R: AxisName, Qkv, const DEPTH: usize, const EPSILON: 
         );
 
         // # Attention over the cache
-        cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), work, l));
+        cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
         // The weights land once the last history read is in flight: the scores that follow need no
         // transfer.
         let mut w_o = OWeightDm::<C>::unwritten();

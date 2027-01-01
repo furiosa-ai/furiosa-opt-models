@@ -5,37 +5,7 @@ use crate::tensor::layout::RowGroups as Layout;
 use crate::tensor::{Chip, prelude::*};
 
 pub mod full;
-mod softmax {
-    pub(super) mod merge;
-}
 pub mod table;
-
-/// What grouped-query attention returns on chip.
-pub(crate) mod gqa {
-    use super::{Layout, RowGroups};
-    use crate::tensor::{Chip, prelude::*};
-
-    /// Every head's attention over its values, one slice per lane and head.
-    pub(crate) type Attended<Rows, KvHeads, Groups, Head> = DmTensor<
-        bf16,
-        Chip,
-        m![{ Layout<Rows>::Lanes } # 8 / 4],
-        m![KvHeads, { Layout<Rows>::Lanes } # 8 % 4, 1 # 8],
-        m![{ RowGroups<Rows, Groups> }, Head],
-    >;
-}
-
-/// Waves of each domain of a decode launch's items.
-pub(crate) const WAVES: usize = 128;
-
-/// Wide item slots, each an item's f32 output and log-sum-exp a merge reads.
-pub(crate) const SLOTS: usize = 2048;
-
-/// Wide rows a launch holds, each a merge job.
-pub(crate) const DECODES: usize = 1024;
-
-/// Items a merge combines into one row.
-pub(crate) const INPUTS: usize = 64;
 
 /// Queries, the keys and values they see and the multiplier of their scores, by how the history lies:
 /// [`scaled_dot_product_attention`].

@@ -2,8 +2,8 @@
 
 use crate::Module;
 use crate::functional::embedding;
-use crate::functional::embedding::{Ids, Launch, Vectors};
-use crate::functional::normalization::Spread;
+use crate::functional::embedding::{Ids, Vectors};
+use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::indexing::ByteOffset;
 use crate::tensor::{Parameter, layout::Packets, live::Live, memory::Transfer, prelude::*};
 use std::borrow::Borrow;
@@ -123,14 +123,27 @@ where
     }
 }
 
+/// The features of a launch's live tokens, written in the rows given.
 impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Table, Chips: M + 'static>
-    Module<Launch<'_, Hidden, Capacity, Chips>> for Embedding<Vocabulary, Hidden, Chips, Table>
+    Module<(
+        &Ids<Capacity, Chips>,
+        Live<(), Capacity>,
+        &mut HbmTensor<bf16, Chips, Blocked<Hidden, Capacity>>,
+    )> for Embedding<Vocabulary, Hidden, Chips, Table>
 where
     Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
     type Output = ();
 
-    fn forward(&self, device: &mut Device, input: Launch<'_, Hidden, Capacity, Chips>) {
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: (
+            &Ids<Capacity, Chips>,
+            Live<(), Capacity>,
+            &mut HbmTensor<bf16, Chips, Blocked<Hidden, Capacity>>,
+        ),
+    ) {
         embedding::embedding(device, (input, self.weight.borrow()))
     }
 }

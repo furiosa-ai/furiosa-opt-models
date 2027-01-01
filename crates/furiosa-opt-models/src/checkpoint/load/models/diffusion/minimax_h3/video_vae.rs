@@ -8,7 +8,7 @@ use crate::tensor::{Dtype, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
     AttentionWidth, Bf16Rounded, Dense, EPSILON, Folded, Fused, HeadWidth, Heads, Hidden,
     InputBiasLayout, InputLayout, OutputNorm, Parts, QkvBiasLayout, QkvWeightLayout, Readout,
-    RegisterShape, Registers, Rotated, Scale, VideoDecoder, VideoEmbedding, VideoLayer,
+    Registers, Rotated, Scale, VideoDecoder, VideoEmbedding, VideoLayer,
 };
 use furiosa_opt_kernels::modules::activation::SwiGlu;
 use furiosa_opt_kernels::modules::attention;
@@ -299,8 +299,8 @@ fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Reader<Vec<f32>>,
 
 // # Learned rows
 
-impl<W, const AT: usize, const N: usize, Chips, C, E, const SHAPE: RegisterShape> Load
-    for Registers<W, AT, N, Chips, Source<f32, C, E>, SHAPE>
+impl<W, const AT: usize, const N: usize, Chips, C, E, const LEARNED: usize> Load
+    for Registers<W, AT, N, Chips, Source<f32, C, E>, LEARNED>
 where
     W: AxisName,
     Chips: M + 'static,
@@ -308,7 +308,7 @@ where
     E: M + 'static,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let rows = loader.leaf(registers::<W, N, Chips, SHAPE>)?;
+        let rows = loader.leaf(registers::<W, N, Chips, LEARNED>)?;
         Ok(Self {
             rows,
             shape: PhantomData,
@@ -316,8 +316,8 @@ where
     }
 }
 
-impl<W, const AT: usize, const N: usize, Chips, C, S, E, const SHAPE: RegisterShape> Load
-    for Registers<W, AT, N, Chips, Bf16Rounded<C, S, host::Storage, E>, SHAPE>
+impl<W, const AT: usize, const N: usize, Chips, C, S, E, const LEARNED: usize> Load
+    for Registers<W, AT, N, Chips, Bf16Rounded<C, S, host::Storage, E>, LEARNED>
 where
     W: AxisName,
     Chips: M + 'static,
@@ -327,7 +327,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let rows = loader.leaf(|l| {
-            let rows = registers::<W, N, Chips, SHAPE>(l)?;
+            let rows = registers::<W, N, Chips, LEARNED>(l)?;
             Ok(rows.map(|rows| rows.into_iter().map(round_f32).collect::<Vec<_>>()))
         })?;
         Ok(Self {
@@ -338,18 +338,16 @@ where
 }
 
 /// The learned rows of `W` features at the current name, then zero rows up to `N`, on each chip.
-fn registers<W: AxisName, const N: usize, Chips: M, const SHAPE: RegisterShape>(
+fn registers<W: AxisName, const N: usize, Chips: M, const LEARNED: usize>(
     loader: &mut Loader<'_>,
 ) -> Result<Reader<Vec<f32>>, Error> {
     const {
-        if let RegisterShape::Batched(learned) = SHAPE {
-            assert!(learned <= N);
-        }
+        assert!(LEARNED <= N);
     }
     loader.reader(
         |dtype, shape| {
-            match SHAPE {
-                RegisterShape::Flattened => {
+            match LEARNED {
+                0 => {
                     let rows: usize = shape
                         .split_last()
                         .map_or(0, |(_, rows)| rows.iter().product());
@@ -360,7 +358,7 @@ fn registers<W: AxisName, const N: usize, Chips: M, const SHAPE: RegisterShape>(
                         ));
                     }
                 }
-                RegisterShape::Batched(learned) => {
+                learned => {
                     Loader::same_shape(shape, &[1, learned, W::SIZE])?;
                 }
             }

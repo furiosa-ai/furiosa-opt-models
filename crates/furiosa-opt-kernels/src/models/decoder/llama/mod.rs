@@ -5,8 +5,8 @@
 //!   projections of its [`CatalogLayer`], [`Dense`] or [`WeightScaled`]. A family names its
 //!   dimensions, its epsilon and whether its query and key heads are normed; Llama's are taken as
 //!   projected.
-//! - The model's rotary table prepares a launch's [`Context`] from its [`Operands`] once (the
-//!   work's counts read, the rows' rotation gathered); the body and head then run over spans of
+//! - A launch reads its work's counts once, and the model's rotary table prepares its [`Context`]
+//!   from its [`Operands`], the rows' rotation gathered; the body and head then run over spans of
 //!   the live rows, each layer on its range of the launch's cache, and the head reads the selected
 //!   rows' tokens out tile by tile.
 //! - Every launch is compiled for one envelope of rows; its rotary table, prompt chunks and work
@@ -17,7 +17,6 @@
 use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::full::head::Replicated;
-use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry;
 use crate::functional::elementwise::complex::{Gathered, Tile};
 use crate::functional::embedding;
@@ -46,7 +45,7 @@ use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
 use crate::tensor::scalar::{F32, Index};
 use crate::tensor::{
     Chip, Parameter, Weight, alloc,
-    cache::{Block, Blocks},
+    cache::{self, Block, Blocks},
     hbm, live,
     live::Live,
     prelude::*,
@@ -57,13 +56,767 @@ pub(in crate::models::decoder) use schedule::{CodedLayer, CodedProjections};
 
 mod schedule;
 
+pub mod paged {
+    //! The attention work of a launch over a paged cache, as its host packs it: the rows from row 0
+    //! attended one at a time as work items over the pool, then the prompt chunks after them.
+    //!
+    //! - [`Work`] is what the host packs and stages for a launch; [`Work::read`] reads its counts
+    //!   once at the launch's start into the [`Context`] every layer borrows.
+    //! - An item is one row's keys on an aligned group of slices. A launch's rows split by history
+    //!   length into two domains: rows of short histories pack two to a group of four-slice columns
+    //!   ([`packed`]), longer ones take groups of 16-slice columns ([`wide`]).
+    //! - A column holds at most four query groups of a KV head: a row of more groups attends them a
+    //!   [`GroupTile`] at a time, each tile an item row of its own over the row's history.
+
+    use crate::tensor::{Chip, live::Live, prelude::*, scalar::Index};
+    pub use causal::{CausalChunkMasks, CausalChunkPages};
+    use core::marker::PhantomData;
+    pub use wide::{WideTime64, WideTime128};
+
+    /// A launch's attention work as its host packed it: heads of `Head` channels, `G` to each of
+    /// `KvHeads`, items within `Waves` wide waves and at most `Sequences` prompt chunks, each over
+    /// at most `W` 512-key windows of history.
+    #[derive(DeviceSend)]
+    pub struct Work<
+        Sequences: AxisName,
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        W: AxisName,
+    > {
+        /// The rows from row 0, each attended over its own history in the pool.
+        pub items: Items<KvHeads, G, Head, Waves>,
+        /// The prompt chunks after them.
+        pub chunks: chunks::Invocation<Sequences, W>,
+    }
+
+    /// A launch's [`Work`] as its layers borrow it, with the counts its loops run read once.
+    pub struct Context<
+        'a,
+        Sequences: AxisName,
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        W: AxisName,
+        R,
+    > {
+        pub(crate) work: &'a Work<Sequences, KvHeads, G, Head, Waves, W>,
+        pub(crate) items: Live<(), R>,
+        pub(crate) shape: Shape,
+        pub(crate) chunks: usize,
+    }
+
+    impl<
+        Sequences: AxisName,
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        W: AxisName,
+    > Work<Sequences, KvHeads, G, Head, Waves, W>
+    {
+        /// The work as a launch's layers read it: a read of launch metadata holds the command issue
+        /// until the DMA queue drains, so a launch reads these at its start, once.
+        pub fn read<R: AxisName>(&self) -> Context<'_, Sequences, KvHeads, G, Head, Waves, W, R> {
+            let chunks = self.chunks.live.extent::<m![Sequences]>();
+            Context {
+                work: self,
+                items: Live::<(), R>::read(&self.items.rows),
+                shape: self.items.shape(),
+                chunks,
+            }
+        }
+    }
+
+    /// A launch's decode rows as items of its domains: the rows, and each domain's launch counts
+    /// and tables, `Waves` wide waves; `S` is the slots of rows over records that take them.
+    #[derive(DeviceSend)]
+    pub struct Items<
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        Chips: M + 'static = Chip,
+        Time: AxisName = WideTime64,
+        S = (),
+    > {
+        pub rows: Index<Chips>,
+        pub packed: packed::Packed<KvHeads, Head, Chips>,
+        pub wide: wide::Wide<KvHeads, Head, Waves, Chips, Time>,
+        pub slots: S,
+        pub groups: PhantomData<G>,
+    }
+
+    /// The counts of an [`Items`], which a launch reads once, at its start.
+    #[derive(Clone, Copy)]
+    pub struct Shape<S = ()> {
+        pub(crate) packed: packed::Shape,
+        pub(crate) wide: wide::Shape,
+        pub(crate) slots: S,
+    }
+
+    pub type ItemsShape<S = ()> = Shape<S>;
+
+    impl Shape {
+        /// The most wide waves a launch of at most `rows` rows of `G` query groups a KV head uses
+        /// when each row attends at most `keys` keys, whether its rows share the choice of their
+        /// items or each has its own: the capacity that holds any such launch.
+        pub const fn waves<G: AxisName>(rows: usize, keys: usize) -> usize {
+            let rows = rows * GroupTile::<G>::TILES;
+            let waves = wide::Shape::most(rows, keys);
+            // A batch-invariant load serves every call its line admits.
+            assert!(
+                rows <= DECODES
+                    && packed::Shape::fixes(rows)
+                    && wide::Shape::fixes(rows, keys, waves),
+                "a fixed tiling of every row over the whole context exceeds the compiled items"
+            );
+            waves
+        }
+    }
+
+    impl<
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        Chips: M + 'static,
+        Time: AxisName,
+    > Items<KvHeads, G, Head, Waves, Chips, Time>
+    {
+        /// The launch's counts.
+        pub fn shape(&self) -> Shape {
+            Shape {
+                packed: self.packed.shape(),
+                wide: self.wide.shape(),
+                slots: (),
+            }
+        }
+    }
+
+    impl<
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        Chips: M + 'static,
+        Time: AxisName,
+        T: AxisName,
+        J: AxisName,
+    > Items<KvHeads, G, Head, Waves, Chips, Time, slots::Slots<KvHeads, Head, Waves, T, J, Chips>>
+    {
+        /// The launch's counts.
+        pub fn shape(&self) -> Shape<slots::Shape> {
+            Shape {
+                packed: self.packed.shape(),
+                wide: self.wide.shape(),
+                slots: self.slots.shape(),
+            }
+        }
+    }
+
+    /// The `N` waves a domain's items are compiled for.
+    #[derive(Clone, Debug)]
+    pub struct Waves<const N: usize>;
+
+    impl<const N: usize> AxisName for Waves<N> {
+        const NAME: Ident = Ident::new("Waves");
+        const SIZE: usize = N;
+    }
+
+    /// The query groups of one tile of `G`, at most four: an item attends a tile of each KV head.
+    #[derive(Clone, Debug)]
+    pub struct GroupTile<G>(PhantomData<G>);
+
+    impl<G: AxisName> GroupTile<G> {
+        /// The tiles of `G`.
+        pub const TILES: usize = G::SIZE.div_ceil(4);
+    }
+
+    impl<G: AxisName> AxisName for GroupTile<G> {
+        const NAME: Ident = G::NAME;
+        const SIZE: usize = G::SIZE / Self::TILES;
+    }
+
+    /// The rows of `R`, each as its tiles of `G`'s groups in turn: an item row a tile.
+    #[derive(Clone, Debug)]
+    pub struct Tiled<R, G>(PhantomData<(R, G)>);
+
+    impl<R: AxisName, G: AxisName> AxisName for Tiled<R, G> {
+        const NAME: Ident = R::NAME;
+        const SIZE: usize = R::SIZE * GroupTile::<G>::TILES;
+    }
+
+    /// `Rows` rows, then the sinks.
+    #[derive(Clone, Debug)]
+    pub struct ReachRows<Rows>(PhantomData<Rows>);
+
+    impl<Rows: AxisName> AxisName for ReachRows<Rows> {
+        const NAME: Ident = Ident::new("ItemsReachRows");
+        const SIZE: usize = Rows::SIZE + SINKS;
+    }
+
+    /// Rows past the attended rows' last ones take no writes: both domains' sinks lie in them.
+    pub const SINKS: usize = if packed::SINKS > wide::SINKS {
+        packed::SINKS
+    } else {
+        wide::SINKS
+    };
+
+    /// Waves of each domain of a decode launch's items.
+    pub(crate) const WAVES: usize = 128;
+
+    /// Wide item slots, each an item's f32 output and log-sum-exp a merge reads.
+    pub(crate) const SLOTS: usize = 2048;
+
+    /// Wide rows a launch holds, each a merge job.
+    pub(crate) const DECODES: usize = 1024;
+
+    /// Items a merge combines into one row.
+    pub(crate) const INPUTS: usize = 64;
+
+    pub mod packed {
+        //! The packed domain: rows of short histories, two rows a group of four-slice columns.
+        //!
+        //! - A cluster's 256 slices are 64 columns of four token slices; a block's 16 tokens go
+        //!   four to each token slice of one column, so a slice holds 64 slots of the cluster's
+        //!   four KV heads.
+        //! - A launch picks one group span for every packed item, from 4 to 256 slices, and every
+        //!   group holds two query lanes, two rows' queries scored against the group's one key
+        //!   stream; the host may leave a lane empty. A lane's item deals its blocks to its group's
+        //!   columns a block round each, the second lane's from a launch-wide round on.
+        //! - A packed row is one item: a row longer than a cluster's columns hold is wide.
+
+        use super::WAVES;
+        use crate::tensor::{Chip, cache::Block, prelude::*, scalar::Index};
+        use core::marker::PhantomData;
+
+        axes![Column = 64, Round = 16, Slot = 64, Pack = 2, Depth = 6];
+
+        /// `log2` of the smallest group, one column.
+        const LEAST: usize = 2;
+        /// Rows past the attended rows' last 256 take no writes; each column lane of each wave of a
+        /// pair owns one of them.
+        pub const SINKS: usize = 2 * Column::SIZE * Pack::SIZE;
+
+        /// A launch's packed rows as items: the launch counts as loop extents and the tables the
+        /// packed body reads.
+        #[derive(DeviceSend)]
+        pub struct Packed<KvHeads: AxisName, Head: AxisName, Chips: M = Chip> {
+            pub waves: Index<Chips>,
+            pub depth: Index<Chips>,
+            pub units: Index<Chips>,
+            pub tables: Tables<Waves, Chips>,
+            /// Each lane's key position of every slot of each token slice, which each layer writes
+            /// for its waves: a lane sees a slot whose position is below its column's limit.
+            pub keys: HbmTensor<i32, Chips, m![Pack, Block / 4, Slot]>,
+            /// Every wave's limit of each column lane, a flit each, which a pair of waves writes
+            /// together.
+            pub limits: Limits<Waves, Chips>,
+            pub geometry: PhantomData<(KvHeads, Head)>,
+        }
+
+        /// The waves of every launch's packed domain.
+        pub type Waves = super::Waves<WAVES>;
+
+        type Limits<Waves, Chips = Chip> = HbmTensor<i32, Chips, m![Waves, Column, Pack, 1 # 8]>;
+
+        /// The counts of a [`Packed`], which a launch reads once, at its start.
+        #[derive(Clone, Copy)]
+        pub struct Shape {
+            pub waves: usize,
+            /// `log2` of a group's slices.
+            pub depth: usize,
+            /// The eight-slot units a slice scores: its longest column's rounds, rounded up.
+            pub units: usize,
+        }
+
+        impl Shape {
+            /// The waves `rows` rows take in groups of `columns` columns holding `lanes` rows each.
+            pub const fn waves(rows: usize, columns: usize, lanes: usize) -> usize {
+                rows.div_ceil(lanes).div_ceil(Column::SIZE / columns)
+            }
+
+            /// Whether `rows` rows fit the compiled waves, one column and one lane a row.
+            pub const fn fixes(rows: usize) -> bool {
+                Self::waves(rows, 1, 1) <= Waves::SIZE
+            }
+        }
+
+        /// Each wave's columns: the pool byte offset of every block round they fill and the rounds
+        /// they fill, and for each lane the byte offsets of its query and output rows.
+        #[derive(DeviceSend)]
+        pub struct Tables<Waves: AxisName, Chips: M = Chip> {
+            pub entries: HbmTensor<i32, Chips, m![Waves, Column, Round]>,
+            pub lengths: HbmTensor<i32, Chips, m![Waves, Column]>,
+            pub queries: HbmTensor<i32, Chips, m![Waves, Column, Pack]>,
+            pub outputs: HbmTensor<i32, Chips, m![Waves, Column, Pack]>,
+        }
+
+        impl<KvHeads: AxisName, Head: AxisName, Chips: M> Packed<KvHeads, Head, Chips> {
+            /// The launch's counts.
+            pub(super) fn shape(&self) -> Shape {
+                Shape {
+                    waves: self.waves.extent::<m![Waves]>(),
+                    depth: self.depth.extent::<m![Depth]>() + LEAST,
+                    units: self.units.extent::<m![Slot / 8]>(),
+                }
+            }
+        }
+    }
+
+    pub mod wide {
+        //! The wide domain: rows of longer histories, an item a group of 16-slice columns.
+        //!
+        //! - A launch picks one group span for every wide item from its longest row and its row
+        //!   count, from 16 to 256 slices; each slice holds the item's four KV heads and at most 64
+        //!   keys a cluster.
+        //! - A group of `s` slices is `s / 16` columns of 16 token slices; an item deals its blocks
+        //!   to its columns four at a time in turn, each block's 16 tokens on the column's 16
+        //!   slices.
+        //! - A row longer than an item takes consecutive items, and a merge after the waves
+        //!   combines their outputs into the row.
+
+        use super::{DECODES, INPUTS, SLOTS};
+        use crate::tensor::{Chip, cache::Block, live::Rows, prelude::*, scalar::Index};
+        use core::marker::PhantomData;
+
+        axes![
+            Column = 16,
+            WideTime64 = 64,
+            WideTime128 = 128,
+            Depth = 5,
+            Quad = 4,
+            Eight = 8,
+            Lane = 8
+        ];
+
+        /// Wide item slots: every launch's.
+        pub type Columns = Rows<SLOTS>;
+        /// Wide rows: every launch's.
+        pub type Decodes = Rows<DECODES>;
+
+        /// Items a merge combines into one row.
+        #[derive(Clone, Debug)]
+        pub struct Input;
+
+        impl AxisName for Input {
+            const NAME: Ident = Ident::new("Input");
+            const SIZE: usize = INPUTS;
+        }
+
+        /// The smallest group: one column.
+        const LEAST: usize = 4;
+        /// Rows past the attended rows' last 16 take no writes; each column of a wave owns one of
+        /// them.
+        pub const SINKS: usize = Column::SIZE;
+
+        /// A launch's wide rows as items: the launch counts as loop extents and the tables the wide
+        /// body reads, its waves `Waves`.
+        #[derive(DeviceSend)]
+        pub struct Wide<
+            KvHeads: AxisName,
+            Head: AxisName,
+            Waves: AxisName,
+            Chips: M = Chip,
+            Time: AxisName = WideTime64,
+        > {
+            pub waves: Index<Chips>,
+            pub depth: Index<Chips>,
+            pub units: Index<Chips>,
+            pub merges: Index<Chips>,
+            pub tables: Tables<Waves, Chips, Time>,
+            pub jobs: Jobs<Decodes, Input, Chips>,
+            /// Each token slice's key positions, which each layer writes for its waves.
+            pub keys: HbmTensor<i32, Chips, m![Block, Time]>,
+            /// Every wave's column limits, a flit a column and each column's waves contiguous,
+            /// which each layer writes at once; a launch writes and its chains read only its pairs
+            /// of waves.
+            pub limits: Limits<Waves, Chips>,
+            pub geometry: PhantomData<(KvHeads, Head, Waves, Time)>,
+        }
+
+        type Limits<Waves, Chips = Chip> = HbmTensor<i32, Chips, m![Column, Waves, 1 # 8]>;
+
+        /// The counts of a [`Wide`], which a launch reads once, at its start.
+        #[derive(Clone, Copy)]
+        pub struct Shape {
+            pub waves: usize,
+            pub depth: usize,
+            /// The eight-slot units a slice scores: its item's longest column, rounded up.
+            pub units: usize,
+            /// Merge tiles of eight rows; none when every row fits one item.
+            pub merges: usize,
+        }
+
+        impl Shape {
+            /// `log2` of the columns an item takes when its row alone decides: four, 4,096 keys. Of
+            /// the constant depths, its slowest call is the least slower than the best depth for
+            /// the call.
+            pub const FIXED: i32 = 2;
+            /// The waves whose queries and rows the item body moves in one transfer.
+            pub const PAIR: usize = 2;
+
+            /// The blocks of a row of `keys` keys.
+            pub const fn blocks(keys: i32) -> i32 {
+                let shift = Block::SIZE.ilog2();
+                (keys + (1 << shift) - 1) >> shift
+            }
+
+            /// The items a row of `blocks` blocks takes at `depth`: `Time << depth` blocks an item.
+            pub const fn items<Time: AxisName>(blocks: i32, depth: i32) -> i32 {
+                let shift = (Time::SIZE * Column::SIZE).ilog2();
+                let groups = Column::SIZE as i32 >> depth;
+                (blocks * groups + (1 << shift) - 1) >> shift
+            }
+
+            /// The waves `items` items of `1 << depth` columns fill.
+            pub const fn waves(items: i32, depth: i32) -> i32 {
+                ((items << depth) + Column::SIZE as i32 - 1) / Column::SIZE as i32
+            }
+
+            /// Whether `capacity` waves, used in pairs, and the item slots hold `waves` waves of
+            /// `items` items.
+            pub const fn fits(waves: i32, items: i32, capacity: usize) -> bool {
+                (waves as usize).next_multiple_of(Self::PAIR) <= capacity
+                    && items as usize <= Columns::SIZE
+            }
+
+            /// The most waves a launch of at most `rows` rows of at most `keys` keys uses: a wave's
+            /// 16 columns hold `Time` blocks of a row each at any column count, and a launch uses
+            /// whole pairs.
+            pub const fn most(rows: usize, keys: usize) -> usize {
+                let wave = Column::SIZE * WideTime64::SIZE * Block::SIZE;
+                (rows * keys.div_ceil(wave)).next_multiple_of(Self::PAIR)
+            }
+
+            /// Whether `rows` rows of at most `keys` keys each fit `waves` waves and the item slots
+            /// at the [`FIXED`](Self::FIXED) depth.
+            pub const fn fixes(rows: usize, keys: usize, waves: usize) -> bool {
+                let items = Self::items::<WideTime64>(Self::blocks(keys as i32), Self::FIXED);
+                let items = rows as i32 * items;
+                rows <= Decodes::SIZE && Self::fits(Self::waves(items, Self::FIXED), items, waves)
+            }
+
+            /// Byte stride of an item's slot of f32 outputs.
+            pub const fn partial_stride<KvHeads: AxisName, G: AxisName, Head: AxisName>() -> i32 {
+                (<m![KvHeads, G, Head]>::SIZE * size_of::<f32>()) as i32
+            }
+
+            /// Byte stride of an item's slot of log-sum-exps.
+            pub const fn scale_stride<KvHeads: AxisName, G: AxisName>() -> i32 {
+                (<m![KvHeads, G, Lane]>::SIZE * size_of::<f32>()) as i32
+            }
+        }
+
+        /// Each wave's columns: their blocks' pool offsets, filled slots, keys past their own
+        /// offset, query and output row offsets, and their item's f32 output and log-sum-exp
+        /// offsets for a merge.
+        #[derive(DeviceSend)]
+        pub struct Tables<Waves: AxisName, Chips: M = Chip, Time: AxisName = WideTime64> {
+            pub entries: HbmTensor<i32, Chips, m![Waves, Time, Column]>,
+            pub lengths: HbmTensor<i32, Chips, m![Waves, Column]>,
+            pub queries: HbmTensor<i32, Chips, m![Waves, Column]>,
+            pub outputs: HbmTensor<i32, Chips, m![Waves, Column]>,
+            pub partials: HbmTensor<i32, Chips, m![Waves, Column]>,
+            pub scales: HbmTensor<i32, Chips, m![Waves, Column]>,
+        }
+
+        /// What a merge reads of each row, a row a flit: its first item, its items, and its index;
+        /// and each input's ordinal `q` within its job, for the eight jobs of a tile.
+        #[derive(DeviceSend)]
+        pub struct Jobs<Decodes: AxisName, Input: AxisName, Chips: M = Chip> {
+            pub firsts: HbmTensor<i32, Chips, m![Decodes, 1 # 8]>,
+            pub counts: HbmTensor<i32, Chips, m![Decodes, 1 # 8]>,
+            pub rows: HbmTensor<i32, Chips, m![Decodes, 1 # 8]>,
+            pub inputs: HbmTensor<i32, Chips, m![{ m![Eight, Input] }, 1 # 8]>,
+        }
+
+        impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M, Time: AxisName>
+            Wide<KvHeads, Head, Waves, Chips, Time>
+        {
+            /// The launch's counts.
+            pub(crate) fn shape(&self) -> Shape {
+                Shape {
+                    waves: self.waves.extent::<m![Waves]>(),
+                    depth: self.depth.extent::<m![Depth]>() + LEAST,
+                    units: self.units.extent::<m![Time / 8]>(),
+                    merges: self.merges.extent::<m![Decodes / 8]>(),
+                }
+            }
+        }
+    }
+
+    pub mod slots {
+        //! The slot domain: each row keeps one slot through the domain's waves, and the slot
+        //! carries the row's softmax from wave to wave.
+        //!
+        //! - Each cluster's 16 columns of 16 token slices hold two slots each ([`Slot`]), half a
+        //!   launch's 64 slots. A launch's slots each span the same number of columns, one to 16,
+        //!   the most that leaves a slot for every row.
+        //! - Every wave gathers a [`Run`] of cache blocks per slot.
+
+        pub use super::wide::Column;
+        use crate::tensor::cache::{Block, KeyValue};
+        use crate::tensor::{Chip, prelude::*, scalar::Index};
+        use core::marker::PhantomData;
+
+        axes![Half = 2, SlotGroups = 4, Span = 4];
+
+        const COLUMN: usize = Block::SIZE.ilog2() as usize;
+        const RECORDS: usize = 64 * 1024 / (KeyValue::SIZE * 128);
+
+        /// Slots per column of a cluster: two when two runs of 16 blocks fit 64 KiB/slice, else
+        /// one.
+        #[derive(Clone, Debug)]
+        pub struct Slot<KvHeads, D>(PhantomData<(KvHeads, D)>);
+
+        impl<KvHeads: AxisName, D: Scalar> AxisName for Slot<KvHeads, D> {
+            const NAME: Ident = Ident::new("Slot");
+            const SIZE: usize = if RECORDS / (2 * KvHeads::SIZE * D::BITS / 8) >= 16 {
+                2
+            } else {
+                1
+            };
+        }
+
+        /// Cache blocks of a row gathered into one slot per wave, filling 64 KiB/slice across all
+        /// slots.
+        #[derive(Clone, Debug)]
+        pub struct Run<KvHeads, D>(PhantomData<(KvHeads, D)>);
+
+        impl<KvHeads: AxisName, D: Scalar> AxisName for Run<KvHeads, D> {
+            const NAME: Ident = Ident::new("Run");
+            const SIZE: usize = RECORDS / (Slot::<KvHeads, D>::SIZE * KvHeads::SIZE * D::BITS / 8);
+        }
+
+        /// Slot tables for `Waves` waves of `T`-block runs and `J` slots per column.
+        #[derive(DeviceSend)]
+        pub struct Slots<
+            KvHeads: AxisName,
+            Head: AxisName,
+            Waves: AxisName,
+            T: AxisName,
+            J: AxisName,
+            Chips: M + 'static = Chip,
+        > {
+            pub groups: Index<Chips>,
+            pub waves: Index<Chips>,
+            pub depth: Index<Chips>,
+            pub entries: HbmTensor<i32, Chips, m![Waves, T, Half, J, Column]>,
+            pub lengths: HbmTensor<i32, Chips, m![Waves, Half, J, Column]>,
+            pub queries: HbmTensor<i32, Chips, m![SlotGroups, Half, Column, J]>,
+            pub outputs: HbmTensor<i32, Chips, m![SlotGroups, Half, Column, J]>,
+            pub limits: Limits<Chips, Waves, J>,
+            pub positions: HbmTensor<i32, Chips, m![Block, T]>,
+            pub geometry: PhantomData<(KvHeads, Head, Waves, T, J)>,
+        }
+
+        type Limits<Chips, Waves, J> = HbmTensor<i32, Chips, m![Half, Column, Waves, J, 1 # 8]>;
+
+        /// Runtime loop counts of a [`Slots`], read once per launch.
+        #[derive(Clone, Copy)]
+        pub struct Shape {
+            pub groups: usize,
+            pub waves: usize,
+            pub slices: usize,
+        }
+
+        impl<
+            KvHeads: AxisName,
+            Head: AxisName,
+            Waves: AxisName,
+            T: AxisName,
+            J: AxisName,
+            Chips: M + 'static,
+        > Slots<KvHeads, Head, Waves, T, J, Chips>
+        {
+            pub(super) fn shape(&self) -> Shape {
+                Shape {
+                    groups: self.groups.extent::<m![SlotGroups]>(),
+                    waves: self.waves.extent::<m![Waves]>(),
+                    slices: self.depth.extent::<m![Span]>() + COLUMN,
+                }
+            }
+        }
+    }
+
+    pub mod causal {
+        //! What a causal prompt chunk reads besides the cache: its counts, block offsets and
+        //! positions.
+
+        use crate::tensor::{Chip, cache::Block, prelude::*, scalar::Index};
+        use core::marker::PhantomData;
+
+        /// The positions of `W` windows of 512 keys.
+        #[derive(Clone, Debug)]
+        pub struct Reach<W>(PhantomData<fn() -> W>);
+
+        impl<W: AxisName> AxisName for Reach<W> {
+            const NAME: Ident = Ident::new("Reach");
+            const SIZE: usize = W::SIZE * 512;
+        }
+
+        /// Byte offset of each cache block a chunk reads, in key order.
+        pub type BlockTable<W, Chips> = HbmTensor<i32, Chips, m![{ Symbol<Reach<W>> } / Block]>;
+
+        /// The positions `0..W * 512` in order.
+        pub type PositionTable<W, Chips> = HbmTensor<i32, Chips, m![{ Symbol<Reach<W>> }]>;
+
+        /// What the host stages for one causal prompt chunk over at most `W` windows of 512 keys.
+        #[derive(DeviceSend)]
+        pub struct CausalChunkPages<W: AxisName, Chips: M + 'static = Chip> {
+            pub rows: Index<Chips>,
+            pub history: Index<Chips>,
+            pub blocks: BlockTable<W, Chips>,
+            pub positions: PositionTable<W, Chips>,
+        }
+
+        /// The position table every launch's [`CausalChunkPages`] shares.
+        #[derive(DeviceSend)]
+        pub struct CausalChunkMasks<W: AxisName, Chips: M + 'static = Chip> {
+            pub positions: PositionTable<W, Chips>,
+        }
+    }
+
+    pub mod chunks {
+        //! The prompt chunks of a launch, as its host packs them.
+
+        use crate::tensor::{Chip, cache::Block, prelude::*, scalar::Index};
+        use core::marker::PhantomData;
+
+        // A chunk of at most `Query` rows attends in tiles of `Cache` rows: in pairs of four-tile
+        // groups, then by a group, then by a tile.
+        axes![
+            Query = 1024,
+            Cache = 128,
+            Row = 128,
+            TilePair = 8,
+            TileGroup = 4,
+            SingleTile = 1
+        ];
+
+        /// The keys of a history block, by its width.
+        pub const DOUBLE: usize = 2048;
+        pub const WIDE: usize = 1024;
+        pub const HALF: usize = 512;
+
+        /// The causal mask of a tile of rows over as many keys.
+        pub type Causal = HbmTensor<i8, Chip, m![Row, Cache]>;
+
+        /// The tiles of history a chunk attends at most: those of `W` 512-key windows.
+        #[derive(Clone, Debug)]
+        pub struct Chunks<W>(PhantomData<fn() -> W>);
+
+        impl<W: AxisName> AxisName for Chunks<W> {
+            const NAME: Ident = Ident::new("Chunks");
+            const SIZE: usize = W::SIZE * HALF / Cache::SIZE;
+        }
+
+        /// The identity slot table of chunks over `W` windows: every key's position in a full
+        /// history.
+        pub type SlotTable<W> = HbmTensor<i32, Chip, m![{ Symbol<Chunks<W>> }, Cache]>;
+
+        impl<W: AxisName> Chunks<W> {
+            /// Block table entries of one chunk: every block of a full history.
+            pub const TABLE: usize = Self::SIZE * Cache::SIZE / Block::SIZE;
+            pub const KEYS: usize = Self::SIZE * Cache::SIZE;
+            /// A chunk's shape word: each query domain's record count (pairs, four-tile groups,
+            /// single tiles), then each history run's block count (double, wide, early, rest, half,
+            /// narrow, partial).
+            pub const SHAPE: [usize; 10] = [
+                DOMAINS[0],
+                DOMAINS[1],
+                DOMAINS[2],
+                Self::KEYS / DOUBLE + 1,
+                2,
+                2,
+                Self::KEYS / WIDE + 1,
+                2,
+                4,
+                2,
+            ];
+            /// A chunk's begins words: the first block of each run that does not start at block 0
+            /// (wide, rest, half, narrow, partial).
+            pub const BEGINS: [usize; 5] = [
+                Self::KEYS / WIDE + 1,
+                2,
+                Self::KEYS / HALF + 1,
+                Self::SIZE + 1,
+                Self::SIZE + 1,
+            ];
+            /// Words of a chunk's work-table row: shape, begins, then one a record, small counts
+            /// packed low to high under their radix so the table fits the scalar tables a kernel
+            /// stages once.
+            pub const ROW: usize = 1 + words(&Self::BEGINS) + RECORDS;
+        }
+
+        /// The radices of the shape word's record counts, the same for every history: at most one
+        /// pair, two four-tile groups and two single tiles.
+        pub const DOMAINS: [usize; 3] = [2, 3, 3];
+        /// The place of each query domain's first record among a chunk's.
+        pub const FIRSTS: [usize; 3] = [0, DOMAINS[0] - 1, DOMAINS[0] + DOMAINS[1] - 2];
+        const RECORDS: usize = FIRSTS[2] + DOMAINS[2] - 1;
+        /// A record's word: its first tile, its preceding whole fresh blocks, the first and the
+        /// count of its fresh panels before it within its own block, its guest count, a bit for
+        /// each of its tiles set where the tile holds rows past the chunk's last, and that last row
+        /// within the tile.
+        pub const RECORD: [usize; 7] = [8, 2, 5, 4, 2, 1 << TilePair::SIZE, Cache::SIZE];
+        const _: () = assert!(words(&RECORD) == 1);
+
+        /// The words of the work table of `S` chunks over `W` windows, one row each.
+        #[derive(Clone, Debug)]
+        pub struct Words<S, W>(PhantomData<(S, W)>);
+
+        impl<S: AxisName, W: AxisName> AxisName for Words<S, W> {
+            const NAME: Ident = Ident::new("Words");
+            const SIZE: usize = S::SIZE * Chunks::<W>::ROW;
+        }
+
+        /// The metadata of the prompt chunks of one launch, one entry per slot of `Sequences`, each
+        /// over at most `W` windows of history.
+        #[derive(DeviceSend)]
+        pub struct Invocation<Sequences: AxisName, W: AxisName> {
+            /// The number of live sequences, which come first.
+            pub live: Index,
+            pub h: HbmTensor<i32, Chip, m![Sequences]>,
+            pub lanes: HbmTensor<i32, Chip, m![Sequences, Cache]>,
+            pub start: HbmTensor<i32, Chip, m![Sequences]>,
+            pub tables: HbmTensor<i32, Chip, m![Sequences, { Symbol<Chunks<W>> }, Cache / Block]>,
+            /// Each chunk's row: its shape word, its begins words, then its query records.
+            pub work: HbmTensor<i32, Chip, m![{ Symbol<Words<Sequences, W>> }]>,
+            pub slots: SlotTable<W>,
+            pub causal: Causal,
+        }
+
+        /// Where words hold field `k` of those below `radices`: the word, and the field's divisor
+        /// in it. Fields pack in turn, one in the next word where the current one would pass I32.
+        pub const fn field(radices: &[usize], k: usize) -> (usize, usize) {
+            let (mut word, mut divisor, mut at) = (0, 1, 0);
+            while at < k {
+                divisor *= radices[at];
+                at += 1;
+                if divisor * radices[at] > i32::MAX as usize + 1 {
+                    (word, divisor) = (word + 1, 1);
+                }
+            }
+            (word, divisor)
+        }
+
+        /// The words that hold fields below `radices`.
+        pub const fn words(radices: &[usize]) -> usize {
+            field(radices, radices.len() - 1).0 + 1
+        }
+    }
+}
+
 /// Two-chip tensor-parallel FP8 decoder binding over a model's [`Config`]: the weights in the slab
 /// layouts its schedule reads, and a launch's operands over an E4M3 cache.
 pub mod sharded {
-    use crate::functional::attention::full::paged::causal::{self, CausalChunkPages};
-    use crate::functional::attention::full::paged::{
-        Items, ItemsShape, LayerPool, Records, Waves, WideTime128, slots,
-    };
+    use super::paged::causal::{self, CausalChunkPages};
+    use super::paged::{Items, ItemsShape, Waves, WideTime128, slots};
     use crate::functional::collective::{Part, Shard};
     use crate::functional::embedding::Ids;
     use crate::models::decoder::{
@@ -72,7 +825,7 @@ pub mod sharded {
     use crate::modules::language::{Argmax, Greedy};
     use crate::modules::linear::Linear;
     use crate::modules::normalization::RmsNorm;
-    use crate::tensor::cache::{Block, Blocks};
+    use crate::tensor::cache::{Block, Blocks, LayerPool};
     use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
     use crate::tensor::scalar::{F32, Index};
     use crate::tensor::{Parameter, live, prelude::*};
@@ -204,9 +957,9 @@ pub mod sharded {
     pub type AttnBlocks = Blocks<LocalKvHeads, Head, Block, f8e4m3, Chips>;
     pub type CachePool<'a> = LayerPool<'a, LocalKvHeads, Head, f8e4m3, Chips>;
     pub type DecodeItems<const C: Config> =
-        Items<LocalKvHeads, Groups<C>, Head, Waves<64>, Chips, WideTime128, f8e4m3>;
-    #[allow(private_interfaces, reason = "only this crate implements `Records`")]
-    pub type DecodeShape = ItemsShape<<f8e4m3 as Records>::Shape>;
+        Items<LocalKvHeads, Groups<C>, Head, Waves<64>, Chips, WideTime128, DecodeSlots>;
+    pub type DecodeShape = ItemsShape<slots::Shape>;
+    type DecodeSlots = slots::Slots<LocalKvHeads, Head, Waves<64>, SlotRun, SlotCount, Chips>;
     pub type AttnPages<const C: Config> = CausalChunkPages<AttnWindows<C>, Chips>;
 
     /// One layer's TP2 static FP8 parameters in memory `X`, a stack of them in `(Depth<L>, X)`.
@@ -478,17 +1231,7 @@ pub struct Input<Attn, R: AxisName = Capacity, Chips: M = Chip> {
 
 /// A launch's operands beside its token IDs and live count: its rows, its attention work and the
 /// rows it returns; its rows' rotation is gathered in `Slots` tiles.
-pub type Operands<const C: Config> = key_value::Operands<
-    Capacity,
-    Reach,
-    Sequences,
-    Slots<C>,
-    KvHeads,
-    Groups<C>,
-    Head,
-    Waves<C>,
-    Windows<C>,
->;
+pub type Operands<const C: Config> = key_value::Operands<Capacity, Reach, Slots<C>, Work<C>>;
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
 pub(crate) type Position<const C: Config> = SplitHalf<Head, Table<Rotations<C>, Row<Head>>>;
@@ -560,11 +1303,11 @@ pub struct Adapted<'t, const C: Config, const N: usize> {
 
 /// What a launch's leaves read beside its token IDs, prepared once before its first layer runs:
 /// its rows' rotation and cache slots, its attention work and the rows it returns.
-pub type Context<'a, Capacity, Reach, Sequences, Slots, Groups, Waves, W> = (
+pub type Context<'a, Capacity, Reach, Slots, Work> = (
     attention::Context<
         SplitHalf<Head, Gathered<Slots, Row<Head>>>,
         &'a HbmTensor<i32, Chip, m![Reach]>,
-        paged::Context<'a, Sequences, KvHeads, Groups, Head, Waves, W, Capacity>,
+        &'a Work,
     >,
     &'a Selected<Capacity>,
 );
@@ -582,7 +1325,7 @@ pub(crate) type Norm<W, const EPSILON: usize, X = Dram> = RmsNorm<
 pub(crate) type HiddenHbm<const C: Config> =
     HbmTensor<bf16, Chip, m![{ Symbol<Capacity> }, { Symbol<Hidden<C>> }]>;
 pub(crate) type RotHbm = HbmTensor<bf16, Chip, m![{ Symbol<Capacity> }, Head]>;
-pub(crate) type LayerCache<'a> = paged::Cache<'a, KvHeads, Head, Reach, Capacity>;
+pub(crate) type LayerCache<'a> = cache::Cache<'a, KvHeads, Head, Reach, Capacity>;
 
 pub(crate) type LayerWork<'a, const C: Config> =
     paged::Context<'a, Sequences, KvHeads, Groups<C>, Head, Waves<C>, Windows<C>, Capacity>;
@@ -699,6 +1442,7 @@ pub(crate) fn run_body<
     &'a Selected<Capacity>,
 ) {
     let live = Live::<(), Capacity>::read(&input.live);
+    let work = input.attention.work.read::<Capacity>();
     let rotary = SplitHalf::<Head, _> {
         frequency: &rotary.frequency,
         head: PhantomData,
@@ -707,7 +1451,7 @@ pub(crate) fn run_body<
         attention::Context {
             positions: group_rot,
             write: slots,
-            read: work_ctx,
+            ..
         },
         selected,
     ) = rotary.forward(&mut *device, (live, &mut input.attention));
@@ -727,14 +1471,7 @@ pub(crate) fn run_body<
         },
         norm,
     } = body;
-    embedding.forward(
-        &mut *device,
-        embedding::Launch {
-            ids: &input.tokens,
-            count: live,
-            output: embedded,
-        },
-    );
+    embedding.forward(&mut *device, (&input.tokens, live, &mut *embedded));
     let hidden = {
         let mut rows: HiddenHbm<C> = hbm();
         for tile in 0..live.count::<RowTile>() {
@@ -764,7 +1501,7 @@ pub(crate) fn run_body<
         rows
     };
     let stride = blocks.tokens.len() / DEPTH;
-    let cache = paged::Cache {
+    let cache = LayerCache {
         blocks: &mut **blocks,
         slots,
         rows: live,
@@ -775,7 +1512,7 @@ pub(crate) fn run_body<
         rotation: (&rot_low, &rot_high),
         tempered: tempered.as_ref().map(|(low, high)| (low, high)),
         cache,
-        work: &work_ctx,
+        work: &work,
     };
     let out = run_stack(&mut *device, stack, hidden, launch);
     let gain = contramap::<NormGainDm<C>, { Transport::Tdma }, (), _>(device, &norm.weight.tensor);

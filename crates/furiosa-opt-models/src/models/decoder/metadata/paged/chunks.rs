@@ -11,8 +11,8 @@ use crate::models::arrays::Array;
 use crate::tensor::{alias, block_on};
 use furiosa_opt_kernels::models::decoder::paged::Work;
 use furiosa_opt_kernels::models::decoder::paged::chunks::{
-    Cache, Causal, Chunks, Domain, Field, Invocation, Keys512, Keys1024, Keys2048, Query, RECORD,
-    Row, SingleTile, SlotTable, TileGroup, TilePair,
+    Cache, Causal, Chunks, DOUBLE, FIRSTS, HALF, Invocation, Query, RECORD, Row, SingleTile,
+    SlotTable, TileGroup, TilePair, WIDE, field, words,
 };
 use furiosa_opt_std::prelude::*;
 use std::fmt;
@@ -58,17 +58,17 @@ impl<W: AxisName> Plan<W> {
         // fails before anything is staged when a chunk holds more rows or history than a chunk can.
         let work = || -> Result<Vec<i32>, Error> {
             let pack = |radices: &[usize], values: &[usize]| {
-                let mut words = vec![0; Field::words(radices)];
+                let mut packed = vec![0; words(radices)];
                 for (k, &value) in values.iter().enumerate() {
-                    let field = Field::new(radices, k);
-                    assert!(value < field.radix, "a field fits its radix");
-                    words[field.word] += value * field.divisor;
+                    let (word, divisor) = field(radices, k);
+                    assert!(value < radices[k], "a field fits its radix");
+                    packed[word] += value * divisor;
                 }
-                (words.into_iter())
+                (packed.into_iter())
                     .map(|word| i32::try_from(word).expect("a packed word fits I32"))
                     .collect::<Vec<_>>()
             };
-            let (row_words, begins) = (Chunks::<W>::ROW, Field::words(&Chunks::<W>::BEGINS));
+            let (row_words, begins) = (Chunks::<W>::ROW, words(&Chunks::<W>::BEGINS));
             let mut table = vec![0; self.q.len() * row_words];
             for (chunk, row) in table
                 .chunks_exact_mut(row_words)
@@ -118,10 +118,9 @@ impl<W: AxisName> Plan<W> {
                         )[0]
                     })
                 });
-                let slots = [Domain::Pair, Domain::Group, Domain::Single].map(Domain::slot);
                 let slots = domains
                     .iter()
-                    .zip(slots)
+                    .zip(FIRSTS)
                     .flat_map(|(firsts, slot)| slot..slot + firsts.len());
                 for (slot, record) in slots.zip(records) {
                     row[1 + begins + slot] = record;
@@ -132,19 +131,13 @@ impl<W: AxisName> Plan<W> {
                     let begin = h / wider * wider / keys;
                     (begin, h / keys - begin)
                 };
-                let first = (h / Keys1024::SIZE).min(1);
+                let first = (h / WIDE).min(1);
                 let panels = h / Cache::SIZE;
-                let (wide, rest) = (
-                    below(Keys1024::SIZE, Keys2048::SIZE),
-                    (first, h / Keys1024::SIZE - first),
-                );
-                let (half, narrow) = (
-                    below(Keys512::SIZE, Keys1024::SIZE),
-                    below(Cache::SIZE, Keys512::SIZE),
-                );
+                let (wide, rest) = (below(WIDE, DOUBLE), (first, h / WIDE - first));
+                let (half, narrow) = (below(HALF, WIDE), below(Cache::SIZE, HALF));
                 let partial = (panels, h.div_ceil(Cache::SIZE) - panels);
                 let runs = [
-                    h / Keys2048::SIZE,
+                    h / DOUBLE,
                     wide.1,
                     first,
                     rest.1,
@@ -243,15 +236,9 @@ impl<W: AxisName> Masks<W> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{
-        Fresh, Groups, Head, KvHeads, Pairs, Pool, Reach, SCALE, Sequences, Windows, cache, device,
-        digest, step, stride,
-    };
-    use super::super::{Packing, Tiling};
+    use super::super::tests::{Windows, digest};
     use super::*;
-    use furiosa_opt_kernels::models::decoder::paged::chunks::{Record, Runs};
-    use furiosa_opt_kernels::models::decoder::paged::{Waves, WideTime64};
-    use furiosa_opt_kernels::tensor::cache::Block;
+    use furiosa_opt_kernels::models::decoder::paged::chunks::DOMAINS;
     use furiosa_opt_kernels::tensor::live::Rows;
 
     // The history of a 131072-position context; that of `Windows` is a 40960-position one.
@@ -263,76 +250,39 @@ mod tests {
     /// Each chunk's records in the order the domains' bodies attend them, and its history runs, as
     /// the bodies unpack them from `packing`'s work table.
     fn decode<W: AxisName>(packing: &Plan<W>) -> Vec<(Vec<Decoded>, [[usize; 2]; 7])> {
-        let [.., (work, words)] = packing.reads().unwrap();
+        let [.., (work, capacity)] = packing.reads().unwrap();
         let row = Chunks::<W>::ROW;
         assert_eq!(
-            (work.len(), words),
+            (work.len(), capacity),
             (packing.q.len() * row, packing.q.len() * row)
         );
         let word = |chunk: usize, at: usize| usize::try_from(work[chunk * row + at]).unwrap();
-        let begins = Field::words(&Chunks::<W>::BEGINS);
+        let begins = words(&Chunks::<W>::BEGINS);
+        // Field `k` of `packed`, whose words hold fields below `radices`.
+        let unpack = |radices: &[usize], packed: &[usize], k: usize| {
+            let (word, divisor) = field(radices, k);
+            packed[word] / divisor % radices[k]
+        };
         let mut chunks = Vec::new();
         for chunk in 0..packing.count {
-            let shape = word(chunk, 0);
+            let shape = [word(chunk, 0)];
             let starts: Vec<usize> = (0..begins).map(|at| word(chunk, 1 + at)).collect();
-            assert!(shape <= Field::largest(&Chunks::<W>::SHAPE, 0));
-            for (at, &start) in starts.iter().enumerate() {
-                assert!(start <= Field::largest(&Chunks::<W>::BEGINS, at));
-            }
-            let runs = Runs::<W> {
-                shape,
-                begins: [starts[0], starts[begins - 1]],
-                history: PhantomData,
-            };
-            let domains = [
-                (
-                    runs.records::<{ Domain::Pair }>(),
-                    TilePair::SIZE,
-                    Domain::Pair.slot(),
-                ),
-                (
-                    runs.records::<{ Domain::Group }>(),
-                    TileGroup::SIZE,
-                    Domain::Group.slot(),
-                ),
-                (
-                    runs.records::<{ Domain::Single }>(),
-                    SingleTile::SIZE,
-                    Domain::Single.slot(),
-                ),
-            ];
-            let mut records = Vec::new();
-            for (count, tiles, slot) in domains {
-                for r in 0..count {
-                    let record = Record(word(chunk, 1 + begins + slot + r));
-                    let within = record.within();
-                    let fields = [record.first(), record.preceding(), within.start()];
-                    let [first, preceding, begin] = fields;
-                    let cut = (0..TilePair::SIZE).map(|t| record.cut(t) << t).sum();
-                    records.push((
-                        tiles,
-                        [
-                            first,
-                            preceding,
-                            begin,
-                            within.count(),
-                            record.guest(),
-                            cut,
-                            record.last(),
-                        ],
-                    ));
-                }
-            }
-            let runs = [
-                runs.double(),
-                runs.wide(),
-                runs.early(),
-                runs.rest(),
-                runs.half(),
-                runs.single(),
-                runs.partial(),
-            ];
-            chunks.push((records, runs.map(|run| [run.start(), run.count()])));
+            assert!(shape[0] < Chunks::<W>::SHAPE.iter().product());
+            let count = |k| unpack(&Chunks::<W>::SHAPE, &shape, k);
+            let start = |k| unpack(&Chunks::<W>::BEGINS, &starts, k);
+            let tiles = [TilePair::SIZE, TileGroup::SIZE, SingleTile::SIZE];
+            let records = (0..DOMAINS.len())
+                .flat_map(|domain| (0..count(domain)).map(move |r| (domain, r)))
+                .map(|(domain, r)| {
+                    let record = [word(chunk, 1 + begins + FIRSTS[domain] + r)];
+                    let fields = std::array::from_fn(|k| unpack(&RECORD, &record, k));
+                    (tiles[domain], fields)
+                })
+                .collect();
+            // Double, wide, early, rest, half, narrow and partial.
+            let begin = [0, start(0), 0, start(1), start(2), start(3), start(4)];
+            let runs = std::array::from_fn(|run| [begin[run], count(DOMAINS.len() + run)]);
+            chunks.push((records, runs));
         }
         chunks
     }
@@ -366,14 +316,10 @@ mod tests {
             ((partial[0] + partial[1]) * Cache::SIZE).min(h),
         );
         let mut keys = match tiles {
-            8 => vec![(0, early[1] * Keys1024::SIZE), blocks(rest, Keys1024::SIZE)],
-            _ => vec![blocks(double, Keys2048::SIZE), blocks(wide, Keys1024::SIZE)],
+            8 => vec![(0, early[1] * WIDE), blocks(rest, WIDE)],
+            _ => vec![blocks(double, DOUBLE), blocks(wide, WIDE)],
         };
-        keys.extend([
-            blocks(half, Keys512::SIZE),
-            blocks(narrow, Cache::SIZE),
-            tail,
-        ]);
+        keys.extend([blocks(half, HALF), blocks(narrow, Cache::SIZE), tail]);
         let tile = j / Cache::SIZE;
         // A pair attends as two four-tile causal blocks, its second after its first.
         let block = first + (tile - first) / TileGroup::SIZE * TileGroup::SIZE;
@@ -381,7 +327,7 @@ mod tests {
         keys.extend([
             fresh(block * Cache::SIZE, j + 1),
             fresh(first * Cache::SIZE, block * Cache::SIZE),
-            fresh(0, preceding * Keys512::SIZE),
+            fresh(0, preceding * HALF),
             fresh(within * Cache::SIZE, (within + panels) * Cache::SIZE),
         ]);
         keys.retain(|(from, to)| from < to);
@@ -397,8 +343,8 @@ mod tests {
         for (chunk, (records, runs)) in decode(packing).into_iter().enumerate() {
             let (q, h) = (packing.q[chunk] as usize, packing.h[chunk] as usize);
             // Each run's blocks of its width in a full history, and the count its body reads.
-            let (doubles, wides) = (keys_of(Keys2048::SIZE), keys_of(Keys1024::SIZE));
-            let (halves, panels) = (keys_of(Keys512::SIZE), Chunks::<W>::SIZE);
+            let (doubles, wides) = (keys_of(DOUBLE), keys_of(WIDE));
+            let (halves, panels) = (keys_of(HALF), Chunks::<W>::SIZE);
             let bounds = [
                 (doubles, doubles),
                 (wides, 1),
@@ -569,224 +515,5 @@ mod tests {
         let digests = [packs::<Windows>(), packs::<Long>()];
         let frozen = [0x88ee_af5a_e4a0_7484, 0xd1bb_ddd7_8c25_47ba];
         assert_eq!(digests, frozen, "{digests:#x?}");
-    }
-
-    fn kv(k: usize, head: usize) -> f32 {
-        ((k * 3 + head * 5) % 29) as f32 / 32.0 - 0.4375
-    }
-
-    fn value(k: usize, head: usize) -> f32 {
-        ((k * 7 + head * 3) % 31) as f32 / 16.0 - 0.9375
-    }
-
-    /// Exact in bf16, and distinct for every 16-channel run of a head.
-    fn scale(channel: usize) -> f32 {
-        (1 + channel / 16) as f32 / (8 << (channel % 4)) as f32
-    }
-
-    fn query_value(j: usize, head: usize, group: usize) -> f32 {
-        ((j + head * 3 + group * 5) % 15) as f32 / 32.0 - 0.21875
-    }
-
-    /// The attended rows of a chunk of `q` rows of `G` query groups a KV head, each query `gain`
-    /// times `query_value`, over `h` keys of a poisoned, shuffled pool; scratch rows past the
-    /// chunk's hold `past`, or else a NaN query and the next key's key and value, and live row
-    /// `nan` holds a NaN value.
-    async fn attend<G: AxisName>(
-        (device, masks): (&mut Device, &Masks<Windows>),
-        (q, h, gain): (usize, usize, f32),
-        (past, nan): (Option<f32>, Option<usize>),
-    ) -> Vec<bf16> {
-        const BLOCKS: usize = 256;
-        let (heads, width) = (KvHeads::SIZE, Head::SIZE);
-        let scratch = |row: usize, own: f32, next: f32| {
-            bf16::from_f32(if row < q { own } else { past.unwrap_or(next) })
-        };
-        let physical = |logical: usize| (logical * 17 + 7) % BLOCKS;
-        let mut records: Vec<bf16> = (0..BLOCKS * Block::SIZE * 2 * heads * width)
-            .map(|at| bf16::from_f32([f32::NAN, f32::INFINITY, f32::NEG_INFINITY][at % 3]))
-            .collect();
-        for k in 0..q + h {
-            let token = physical(k / Block::SIZE) * Block::SIZE + k % Block::SIZE;
-            for (head, channel) in (0..heads).flat_map(|head| (0..width).map(move |c| (head, c))) {
-                let at = (token * 2 * heads + head) * width + channel;
-                records[at] = bf16::from_f32(kv(k, head));
-                records[at + heads * width] = bf16::from_f32(value(k, head) * scale(channel));
-            }
-        }
-        let mut pool: Pool = cache(device, &records).await;
-        let mut plan = Plan::<Windows>::new::<Sequences>();
-        (plan.count, plan.q[0], plan.h[0]) = (1, q as i32, h as i32);
-        plan.lanes.fill(h as i32);
-        for (b, entry) in plan.tables.iter_mut().enumerate() {
-            *entry = (physical(b % BLOCKS) * Pool::<KvHeads>::BLOCK_BYTES) as i32;
-        }
-        let items = Packing::new::<KvHeads, G, Head, Waves<128>, Reach, WideTime64, bf16>(
-            &[],
-            &[],
-            Tiling::Adaptive,
-        );
-        let arrays: Vec<_> = (items.reads())
-            .map(|(values, words)| (values.to_vec(), words))
-            .chain(plan.reads().unwrap())
-            .collect();
-        let row = stride::<KvHeads, G>();
-        let queries = (0..Reach::SIZE * row).map(|at| {
-            let (j, lane) = (at / row, at % row / width);
-            let own = gain * query_value(j, lane / G::SIZE, lane % G::SIZE);
-            scratch(j, own, f32::NAN)
-        });
-        let own = |at: usize| (at / (heads * width), at / width % heads, at % width);
-        let keys = (0..Reach::SIZE * heads * width).map(|at| {
-            let (row, head, _) = own(at);
-            scratch(row, kv(h + row, head), kv(h + row, head))
-        });
-        let values = (0..Reach::SIZE * heads * width).map(|at| {
-            let (row, head, channel) = own(at);
-            let own = match nan == Some(row) {
-                true => f32::NAN,
-                false => value(h + row, head) * scale(channel),
-            };
-            scratch(row, own, own)
-        });
-        let keys = HostTensor::<bf16, m![Reach, KvHeads, Head]>::from_vec(keys);
-        let keys: Fresh = keys.to_hbm(&mut device.pdma).await.unwrap();
-        let values = HostTensor::<bf16, m![Reach, KvHeads, Head]>::from_vec(values);
-        let values: Fresh = values.to_hbm(&mut device.pdma).await.unwrap();
-        let shared = (&mut pool, masks);
-        step::<G, 128>(device, shared, &arrays, queries.collect(), [&keys, &values]).await
-    }
-
-    /// Scratch rows of NaN or infinities past live rows that end inside a 128-key panel give the
-    /// finite outputs zeroed rows give, and a NaN value in the last live row reaches its output.
-    #[tokio::test(flavor = "current_thread")]
-    async fn ignores_scratch_rows_past_the_live_ones() {
-        async fn ignores<G: AxisName>(device: &mut Device, masks: &Masks<Windows>) {
-            let cases = [
-                (1, 0),
-                (127, 130),
-                (129, 0),
-                (300, 1100),
-                (384, 0),
-                (613, 2049),
-                (1000, 0),
-            ];
-            let row = stride::<KvHeads, G>();
-            for (q, h) in cases {
-                let zeroed = attend::<G>((device, masks), (q, h, 1.0), (Some(0.0), None)).await;
-                let runs = [
-                    (f32::NAN, None),
-                    (f32::INFINITY, None),
-                    (f32::NAN, Some(q - 1)),
-                ];
-                for (past, nan) in runs {
-                    let got = attend::<G>((device, masks), (q, h, 1.0), (Some(past), nan)).await;
-                    let clean = nan.unwrap_or(q) * row;
-                    for (at, (got, zeroed)) in got[..clean].iter().zip(&zeroed).enumerate() {
-                        let (got, zeroed) = (got.to_f32(), zeroed.to_f32());
-                        assert!(
-                            got.is_finite() && got == zeroed,
-                            "{} groups q={q} h={h} past={past} row={}: {got} != {zeroed}",
-                            G::SIZE,
-                            at / row
-                        );
-                    }
-                    assert!(
-                        got[clean..q * row].iter().all(|got| got.to_f32().is_nan()),
-                        "{} groups q={q} h={h}: the last row's NaN value does not reach its output",
-                        G::SIZE
-                    );
-                }
-            }
-        }
-        let device = &mut device();
-        let masks = Masks::place(device).unwrap();
-        ignores::<Groups>(device, &masks).await;
-        ignores::<Pairs>(device, &masks).await;
-    }
-
-    /// A chunk of any tile count attends causally over its own rows and every history block
-    /// width (2048, 1024, 512 and 128 keys, a partial panel), below, at and above each width's
-    /// edge, the pool holding NaN or infinities past the history and its blocks out of order: at
-    /// four query groups a KV head, and at two, whose slices are half empty.
-    #[tokio::test(flavor = "current_thread")]
-    async fn attends_causally_with_poisoned_padding() {
-        let device = &mut device();
-        let masks = Masks::place(device).unwrap();
-        attends_causally::<Groups>((device, &masks), 1.0).await;
-        attends_causally::<Pairs>((device, &masks), 1.0).await;
-    }
-
-    /// The same chunks attend as precisely at the scores a trained model's heads reach, tens
-    /// rather than the fixture's fractions: queries 32 times larger, scores up to 35.
-    #[tokio::test(flavor = "current_thread")]
-    async fn attends_causally_at_trained_scores() {
-        let device = &mut device();
-        let masks = Masks::place(device).unwrap();
-        attends_causally::<Groups>((device, &masks), 32.0).await;
-        attends_causally::<Pairs>((device, &masks), 32.0).await;
-    }
-
-    /// Row `j`'s attended value of `head` and `group` before its channel's scale, its query
-    /// `gain` times `query_value`, over `keys` keys, with a stable F32 softmax.
-    fn reference(gain: f32, (j, head, group): (usize, usize, usize), keys: usize) -> f32 {
-        let score = |k| gain * query_value(j, head, group) * kv(k, head) * 128.0 * SCALE;
-        let scores: Vec<_> = (0..keys).map(score).collect();
-        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let (sum, weighted) =
-            scores
-                .iter()
-                .enumerate()
-                .fold((0.0f32, 0.0f32), |(sum, weighted), (k, score)| {
-                    let weight = (*score - max).exp();
-                    (sum + weight, weighted + weight * value(k, head))
-                });
-        weighted / sum
-    }
-
-    /// The causal check at `G` query groups a KV head, each query `gain` times `query_value`,
-    /// against the stable softmax of those F32 scores.
-    async fn attends_causally<G: AxisName>(
-        (device, masks): (&mut Device, &Masks<Windows>),
-        gain: f32,
-    ) {
-        let cases = [
-            (128, 0),
-            (256, 0),
-            (896, 0),
-            (1024, 0),
-            (1024, 1024),
-            (128, 3000),
-            (384, 1100),
-            (1024, 2100),
-            (2, 2048),
-            (129, 127),
-            (257, 513),
-            (513, 1023),
-            (641, 1024),
-            (769, 2047),
-            (897, 128),
-            (1023, 2049),
-        ];
-        for (q, h) in cases {
-            let got = attend::<G>((device, masks), (q, h, gain), (None, None)).await;
-            for (at, got) in got.chunks_exact(Head::SIZE).enumerate() {
-                let lanes = KvHeads::SIZE * G::SIZE;
-                let (j, head, group) = (at / lanes, at % lanes / G::SIZE, at % G::SIZE);
-                if j == q {
-                    break;
-                }
-                let attended = reference(gain, (j, head, group), h + j + 1);
-                for (channel, got) in got.iter().enumerate() {
-                    let (got, want) = (got.to_f32(), attended * scale(channel));
-                    assert!(
-                        (got - want).abs() <= 0.004,
-                        "{} groups gain={gain} q={q} h={h} row={j} head={head} group={group} \
-                         channel={channel}: {got} != {want}",
-                        G::SIZE
-                    );
-                }
-            }
-        }
     }
 }

@@ -266,9 +266,7 @@ mod tests {
     use crate::{Dtype, Error, Tensor, host};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::text_encoder::Sharded;
     use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Modulation, split};
-    use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
-        RegisterShape, Registers, Run,
-    };
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{Registers, Run};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio_vae, video_vae};
     use furiosa_opt_kernels::modules::activation::SwiGlu;
     use furiosa_opt_kernels::modules::feedforward::Mlp;
@@ -732,7 +730,7 @@ mod tests {
                         8,
                         Chip,
                         HbmTensor<f32, Chip, m![{ Symbol<Run<8>> }, Hidden]>,
-                        { RegisterShape::Batched(4) },
+                        4,
                     >,
                 >(plain(), &[("", &[1, 4, 128], FP32, Values)]),
                 0xc7ed_c72a_2aab_1d2d,

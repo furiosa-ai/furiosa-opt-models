@@ -4,7 +4,7 @@ use crate::Module;
 use crate::functional::attention::table;
 use crate::functional::attention::table::{Access, Offsets};
 use crate::functional::embedding::embedding;
-use crate::functional::embedding::gather::{Prefix, Read, RowStorage};
+use crate::functional::embedding::gather::RowStorage;
 use crate::tensor::{memory::Transfer, prelude::*};
 
 /// Rows selected by index: rows of a row list, a dense tensor or key and value storage at aligned
@@ -122,93 +122,5 @@ impl<W: AxisName, Q: AxisName, D: MaterializableScalar, Chips: M + 'static>
             self.forward(&mut *device, (storage, &offsets.0)),
             self.forward(device, (storage, &offsets.1)),
         )
-    }
-}
-
-impl<
-    Heads: AxisName,
-    Head: AxisName,
-    C: M,
-    S: M,
-    E: M,
-    I: M,
-    Chips: M + 'static,
-    D: MaterializableScalar,
-> Module<Read<'_, Heads, Head, C, S, E, I, Chips, D>> for Gather
-{
-    type Output = DmTensor<D, Chips, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-    ) -> Self::Output {
-        embedding(device, input)
-    }
-}
-
-impl<
-    Heads: AxisName,
-    Head: AxisName,
-    C: M,
-    S: M,
-    E: M,
-    I: M,
-    Sparse: M,
-    L: M,
-    Chips: M + 'static,
-    D: MaterializableScalar,
-> Module<Prefix<Read<'_, Heads, Head, C, S, E, I, Chips, D>, Sparse, &HbmTensor<i32, Chips, L>>>
-    for Gather
-{
-    type Output = DmTensor<D, Chips, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-            Sparse,
-            &HbmTensor<i32, Chips, L>,
-        >,
-    ) -> Self::Output {
-        embedding(device, input)
-    }
-}
-
-impl<
-    Heads: AxisName,
-    Head: AxisName,
-    C: M,
-    S: M,
-    E: M,
-    I: M,
-    Sparse: M,
-    IdxC: M,
-    IdxPe: M,
-    L: M,
-    Chips: M + 'static,
-    D: MaterializableScalar,
->
-    Module<
-        Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-            Sparse,
-            &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
-        >,
-    > for Gather
-{
-    type Output = DmTensor<D, Chips, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-            Sparse,
-            &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
-        >,
-    ) -> Self::Output {
-        embedding(device, input)
     }
 }

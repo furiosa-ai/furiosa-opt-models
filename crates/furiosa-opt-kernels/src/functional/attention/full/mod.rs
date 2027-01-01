@@ -4,7 +4,6 @@ use crate::tensor::prelude::*;
 use core::marker::PhantomData;
 
 pub mod head;
-pub mod paged;
 
 /// A row's query, key and value columns, `W` each, in that order.
 #[derive(Clone, Debug)]

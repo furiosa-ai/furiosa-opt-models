@@ -3193,14 +3193,15 @@ mod refiner {
     use super::super::{
         Attended, Chips, Expanded, Head, Hidden, PromptRow, RefinerLayer, SCALE, Width,
     };
-    use super::span::{self, Visible};
+    use super::span::Visible;
     use super::tile;
     use crate::Module;
     use crate::functional::activation::swiglu::GateUp;
-    use crate::functional::attention::full::Joint;
+    use crate::functional::attention::{full::Joint, scaled_dot_product_attention};
     use crate::modules::attention::NormalizedQkv;
     use crate::tensor::memory::Dram;
     use crate::tensor::prelude::*;
+    use core::marker::PhantomData;
 
     /// A refiner layer over the prompt's rows, the same on every chip, with all of their heads.
     impl Module<(Hidden<PromptRow>, &Visible<Chips>)>
@@ -3228,11 +3229,14 @@ mod refiner {
             );
             let query = q_norm.forward(device, &query);
             let key = k_norm.forward(device, &key);
-            let attended = span::rows::<Head, _, _, _, { Head::SIZE }>(
+            let attended = scaled_dot_product_attention(
                 device,
-                const { f32::from_bits(SCALE as u32) },
-                [&query, &key, &value],
-                visible,
+                (
+                    [&query, &key, &value],
+                    visible,
+                    const { f32::from_bits(SCALE as u32) },
+                    PhantomData::<[Head; Head::SIZE]>,
+                ),
             );
             let weight = self.attn.o_proj.weight.tensor();
             let branch = tile::project::<Attended, Width, PromptRow, _>(device, &attended, weight);
@@ -4486,6 +4490,7 @@ pub(crate) mod span {
     //!   a row's weighted values and its mass, summed onto the slice that holds the row.
     //! - Scores round to BF16 before they are scaled; the maximum and the products are FP32.
 
+    use crate::functional::attention::ScaledDotProductAttention;
     use crate::primitives::contract::{LaneMode, Nest};
     use crate::primitives::contramap::{Columns, SwitchConfig};
     use crate::primitives::order::{Lanes as _, Narrowed, Packets, Routed, Turned};
@@ -4593,66 +4598,82 @@ pub(crate) mod span {
 
     /// The attended rows of head-major queries, keys and values: heads of `H` features, `WIDTH` of them,
     /// whose scores are times `scale`.
-    pub(crate) fn major<H: AxisName, W: AxisName, C: M, const WIDTH: usize>(
-        device: &mut Device,
-        scale: f32,
-        [query, key, value]: [&Major<W, H, C>; 3],
-        visible: &Visible<C>,
-    ) -> Major<W, H, C> {
-        type Trip<W, H, R> = m![{ T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, { R }, H];
-        let mut output = hbm::<bf16, C, m![{ T<W, H> }, { Heads<H> }, Rows, H]>();
-        let keys = |device: &mut Device, rows: &Major<W, H, C>, trip: usize| -> Keys<H, C> {
-            let rows = view::relabel::<HbmTensorView<_, C, m![{ T<W, H> }, { Heads<H> }, Key, H]>, _>(
-                rows.view(),
-            );
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+    impl<H: AxisName, W: AxisName, C: M, const WIDTH: usize> ScaledDotProductAttention
+        for (
+            [&Major<W, H, C>; 3],
+            &Visible<C>,
+            f32,
+            PhantomData<[H; WIDTH]>,
+        )
+    {
+        type Output = Major<W, H, C>;
+
+        fn execute(self, device: &mut Device) -> Self::Output {
+            let ([query, key, value], visible, scale, _) = self;
+            type Trip<W, H, R> = m![{ T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, { R }, H];
+            let mut output = hbm::<bf16, C, m![{ T<W, H> }, { Heads<H> }, Rows, H]>();
+            let keys = |device: &mut Device, rows: &Major<W, H, C>, trip: usize| -> Keys<H, C> {
+                let rows = view::relabel::<
+                    HbmTensorView<_, C, m![{ T<W, H> }, { Heads<H> }, Key, H]>,
+                    _,
+                >(rows.view());
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                    device,
+                    view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Key]>, _>(rows, trip),
+                )
+            };
+            run::<H, C, WIDTH>(
                 device,
-                view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Key]>, _>(rows, trip),
-            )
-        };
-        run::<H, C, WIDTH>(
-            device,
-            scale,
-            Trips::<W, H>::SIZE,
-            visible,
-            (
-                |device: &mut Device, trip| {
-                    let rows = view::relabel::<
-                        HbmTensorView<_, C, m![{ T<W, H> }, { Heads<H> }, Rows, H]>,
-                        _,
-                    >(query.view());
-                    contramap::<Queries<H, C>, { Transport::Tdma }, (), _>(
-                        device,
-                        view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Rows]>, _>(rows, trip),
-                    )
-                },
-                |device: &mut Device, trip| keys(device, key, trip),
-                |device: &mut Device, trip| keys(device, value, trip),
-                |device: &mut Device, rows: &Attended<H, C>, trip| {
-                    let target = view::tile::<
-                        m![{ T<W, H> }],
-                        1,
-                        m![{ T<W, H> } = 1 #{!} ({ T<W, H> }), { Heads<H> }, Rows, H],
-                        _,
-                    >(output.view_mut(), trip);
-                    contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
-                },
-            ),
-        );
-        view::relabel(output)
+                scale,
+                Trips::<W, H>::SIZE,
+                visible,
+                (
+                    |device: &mut Device, trip| {
+                        let rows = view::relabel::<
+                            HbmTensorView<_, C, m![{ T<W, H> }, { Heads<H> }, Rows, H]>,
+                            _,
+                        >(query.view());
+                        contramap::<Queries<H, C>, { Transport::Tdma }, (), _>(
+                            device,
+                            view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Rows]>, _>(rows, trip),
+                        )
+                    },
+                    |device: &mut Device, trip| keys(device, key, trip),
+                    |device: &mut Device, trip| keys(device, value, trip),
+                    |device: &mut Device, rows: &Attended<H, C>, trip| {
+                        let target = view::tile::<
+                            m![{ T<W, H> }],
+                            1,
+                            m![{ T<W, H> } = 1 #{!} ({ T<W, H> }), { Heads<H> }, Rows, H],
+                            _,
+                        >(output.view_mut(), trip);
+                        contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
+                    },
+                ),
+            );
+            view::relabel(output)
+        }
     }
 
     /// The attended rows of queries, keys and values that hold a row's heads in order.
-    pub(crate) fn rows<H: AxisName, R: AxisName, W: AxisName, C: M, const WIDTH: usize>(
-        device: &mut Device,
-        scale: f32,
-        [query, key, value]: [&HbmTensor<bf16, C, m![R, W]>; 3],
-        visible: &Visible<C>,
-    ) -> HbmTensor<bf16, C, m![R, W]> {
-        type Trip<W, H, R> = m![{ R }, { T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, H];
-        let mut output = hbm::<bf16, C, m![Rows, { T<W, H> }, { Heads<H> }, H]>();
-        let keys =
-            |device: &mut Device, rows: &HbmTensor<bf16, C, m![R, W]>, trip: usize| -> Keys<H, C> {
+    impl<H: AxisName, R: AxisName, W: AxisName, C: M, const WIDTH: usize> ScaledDotProductAttention
+        for (
+            [&HbmTensor<bf16, C, m![R, W]>; 3],
+            &Visible<C>,
+            f32,
+            PhantomData<[H; WIDTH]>,
+        )
+    {
+        type Output = HbmTensor<bf16, C, m![R, W]>;
+
+        fn execute(self, device: &mut Device) -> Self::Output {
+            let ([query, key, value], visible, scale, _) = self;
+            type Trip<W, H, R> = m![{ R }, { T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, H];
+            let mut output = hbm::<bf16, C, m![Rows, { T<W, H> }, { Heads<H> }, H]>();
+            let keys = |device: &mut Device,
+                        rows: &HbmTensor<bf16, C, m![R, W]>,
+                        trip: usize|
+             -> Keys<H, C> {
                 let rows = view::relabel::<
                     HbmTensorView<_, C, m![Key, { T<W, H> }, { Heads<H> }, H]>,
                     _,
@@ -4662,36 +4683,37 @@ pub(crate) mod span {
                     view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Key]>, _>(rows, trip),
                 )
             };
-        run::<H, C, WIDTH>(
-            device,
-            scale,
-            Trips::<W, H>::SIZE,
-            visible,
-            (
-                |device: &mut Device, trip| {
-                    let rows = view::relabel::<
-                        HbmTensorView<_, C, m![Rows, { T<W, H> }, { Heads<H> }, H]>,
-                        _,
-                    >(query.view());
-                    contramap::<Queries<H, C>, { Transport::Tdma }, (), _>(
-                        device,
-                        view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Rows]>, _>(rows, trip),
-                    )
-                },
-                |device: &mut Device, trip| keys(device, key, trip),
-                |device: &mut Device, trip| keys(device, value, trip),
-                |device: &mut Device, rows: &Attended<H, C>, trip| {
-                    let target = view::tile::<
-                        m![{ T<W, H> }],
-                        1,
-                        m![Rows, { T<W, H> } = 1 #{!} ({ T<W, H> }), { Heads<H> }, H],
-                        _,
-                    >(output.view_mut(), trip);
-                    contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
-                },
-            ),
-        );
-        view::relabel(output)
+            run::<H, C, WIDTH>(
+                device,
+                scale,
+                Trips::<W, H>::SIZE,
+                visible,
+                (
+                    |device: &mut Device, trip| {
+                        let rows = view::relabel::<
+                            HbmTensorView<_, C, m![Rows, { T<W, H> }, { Heads<H> }, H]>,
+                            _,
+                        >(query.view());
+                        contramap::<Queries<H, C>, { Transport::Tdma }, (), _>(
+                            device,
+                            view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Rows]>, _>(rows, trip),
+                        )
+                    },
+                    |device: &mut Device, trip| keys(device, key, trip),
+                    |device: &mut Device, trip| keys(device, value, trip),
+                    |device: &mut Device, rows: &Attended<H, C>, trip| {
+                        let target = view::tile::<
+                            m![{ T<W, H> }],
+                            1,
+                            m![Rows, { T<W, H> } = 1 #{!} ({ T<W, H> }), { Heads<H> }, H],
+                            _,
+                        >(output.view_mut(), trip);
+                        contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
+                    },
+                ),
+            );
+            view::relabel(output)
+        }
     }
 
     /// `trips` times the heads of both clusters. A trip weighs its values while the next one's
@@ -4984,6 +5006,7 @@ pub(crate) mod span {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::functional::attention::scaled_dot_product_attention;
         use crate::functional::normalization::tests::random;
         use crate::tests::DEVICE;
         use furiosa_opt_std::runtime::launch;
@@ -4997,7 +5020,8 @@ pub(crate) mod span {
             visible: &Visible<m![1]>,
         ) -> Major<Width, Narrow, m![1]> {
             let [query, key, value] = rows;
-            major::<Narrow, _, _, { Narrow::SIZE }>(device, 0.125, [query, key, value], visible)
+            let head = PhantomData::<[Narrow; Narrow::SIZE]>;
+            scaled_dot_product_attention(device, ([query, key, value], visible, 0.125, head))
         }
 
         #[device(chip = 1)]
@@ -5007,12 +5031,8 @@ pub(crate) mod span {
             visible: &Visible<m![1]>,
         ) -> HbmTensor<bf16, m![1], m![Rows, Width]> {
             let [query, key, value] = rows;
-            super::rows::<Wide, _, _, _, { Wide::SIZE }>(
-                device,
-                0.125,
-                [query, key, value],
-                visible,
-            )
+            let head = PhantomData::<[Wide; Wide::SIZE]>;
+            scaled_dot_product_attention(device, ([query, key, value], visible, 0.125, head))
         }
 
         /// The queries, keys and values of token-major rows, absent keys four times larger so that a

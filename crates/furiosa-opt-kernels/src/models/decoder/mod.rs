@@ -8,8 +8,6 @@
 
 use crate::Module;
 #[doc(inline)]
-pub use crate::functional::attention::full::paged;
-#[doc(inline)]
 pub use crate::functional::attention::table::{BlockIndex, FIELDS, PADDING_BIAS};
 #[doc(inline)]
 pub use crate::functional::linear::affine::{COLUMNS, Columns};
@@ -22,6 +20,8 @@ use crate::modules::linear::Linear;
 pub use crate::modules::lora::{RANK, Rank, Ranks};
 use crate::modules::shape::Reshape;
 use crate::tensor::{Chip, memory::Transfer, prelude::*, scalar::F32};
+#[doc(inline)]
+pub use llama::paged;
 #[doc(hidden)]
 pub use llama::{
     Adapted, Adapter, Body, Context, Operands, Over, Positions, Reach, Rotations, Selection,
