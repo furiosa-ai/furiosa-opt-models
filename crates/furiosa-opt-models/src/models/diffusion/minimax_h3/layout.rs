@@ -155,14 +155,8 @@ mod tests {
             .collect::<Vec<_>>();
         let mut parts = vec![99.0_f32; PARTS * ROWS_PER_PART * width];
 
-        split_into::<Rows<ROWS_PER_PART>>(
-            packing,
-            &video,
-            Modality::Video,
-            width,
-            &mut parts,
-        )
-        .unwrap();
+        split_into::<Rows<ROWS_PER_PART>>(packing, &video, Modality::Video, width, &mut parts)
+            .unwrap();
 
         let mut expected = vec![0.0_f32; parts.len()];
         for part in 0..PARTS {

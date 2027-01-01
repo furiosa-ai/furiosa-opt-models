@@ -164,9 +164,9 @@ mod tests {
         for batch in 0..Stereo::SIZE {
             for time in 0..audio::Latent::SAMPLES {
                 for channel in 0..Channels::SIZE {
-                    expected.push(values[
-                        (batch * Channels::SIZE + channel) * audio::Latent::SAMPLES + time
-                    ]);
+                    expected.push(
+                        values[(batch * Channels::SIZE + channel) * audio::Latent::SAMPLES + time],
+                    );
                 }
             }
         }
