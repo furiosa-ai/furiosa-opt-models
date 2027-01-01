@@ -189,7 +189,8 @@ mod serving_engine_config_tests {
     fn construction_and_deserialization_only_produce_valid_engine_configs() {
         let model: ModelConfig = serde_json::from_value(serde_json::json!({
             "alias": "model",
-            "checkpoint": "model"
+            "checkpoint": "model",
+            "chips": [0]
         }))
         .unwrap();
         assert!(ServingEngineConfig::new(vec![model.clone()]).is_ok());
@@ -199,7 +200,8 @@ mod serving_engine_config_tests {
             .with_model(
                 serde_json::from_value(serde_json::json!({
                     "alias": "model",
-                    "checkpoint": "model"
+                    "checkpoint": "model",
+                    "chips": [0]
                 }))
                 .unwrap(),
             )
@@ -800,7 +802,8 @@ mod task_option_tests {
     use super::*;
 
     fn model() -> ModelConfig {
-        serde_json::from_value(serde_json::json!({"alias":"m", "checkpoint":"model"})).unwrap()
+        serde_json::from_value(serde_json::json!({"alias":"m", "checkpoint":"model", "chips":[0]}))
+            .unwrap()
     }
 
     #[test]

@@ -124,6 +124,20 @@ async fn receive_worker_event(
     }
 }
 
+fn try_receive_worker_event(
+    commands: &mut mpsc::Receiver<WorkerMessage>,
+    cancellations: &mut CancellationNotifications,
+) -> Option<WorkerEvent> {
+    if let Some(id) = cancellations.try_next() {
+        return Some(WorkerEvent::Cancelled(id));
+    }
+    match commands.try_recv() {
+        Ok(message) => Some(WorkerEvent::Message(Some(message))),
+        Err(mpsc::error::TryRecvError::Disconnected) => Some(WorkerEvent::Message(None)),
+        Err(mpsc::error::TryRecvError::Empty) => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct WorkerInfo {
     pub(super) window: usize,
@@ -524,21 +538,27 @@ async fn run_worker(
 ) {
     let mut commands_closed = false;
     loop {
-        match commands.try_recv() {
-            Ok(WorkerMessage::Shutdown) => {
+        match try_receive_worker_event(&mut commands, &mut state.cancelled_sequences) {
+            Some(WorkerEvent::Cancelled(id)) => {
+                generation::finish_cancelled_sequences(
+                    &mut state,
+                    generation::CancelledSequenceIds::One(id),
+                );
+            }
+            Some(WorkerEvent::Message(Some(WorkerMessage::Shutdown))) => {
                 healthy.store(false, Ordering::Release);
                 commands.close();
                 commands_closed = true;
             }
-            Ok(message) => {
+            Some(WorkerEvent::Message(Some(message))) => {
                 let (next_state, should_stop) = handle_message(state, message, healthy).await;
                 state = next_state;
                 if should_stop {
                     return;
                 }
             }
-            Err(mpsc::error::TryRecvError::Empty) => {}
-            Err(mpsc::error::TryRecvError::Disconnected) => commands_closed = true,
+            Some(WorkerEvent::Message(None)) => commands_closed = true,
+            None => {}
         }
         cancel_finished(&mut state);
         if commands_closed

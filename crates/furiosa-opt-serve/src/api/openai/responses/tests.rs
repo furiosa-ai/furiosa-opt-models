@@ -540,7 +540,7 @@ async fn dropping_an_unpolled_stream_body_cancels_generation() {
 fn tool_engine(probe: Arc<Probe>) -> ServingEngine {
     let config = ServingEngineConfig::default()
         .with_model(
-            serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","tool_parser":"openai_json"})).unwrap(),
+            serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","chips":[0],"tool_parser":"openai_json"})).unwrap(),
         )
         .unwrap();
     crate::engine::test_support::engine(config, probe)
@@ -674,7 +674,7 @@ async fn configured_reasoning_is_rejected_when_accurate_usage_is_unavailable() {
     let probe = Arc::new(Probe::default());
     let config = ServingEngineConfig::default()
         .with_model(
-            serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","reasoning_parser":"qwen3"})).unwrap(),
+            serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","chips":[0],"reasoning_parser":"qwen3"})).unwrap(),
         )
         .unwrap();
     let error = call(
@@ -727,7 +727,7 @@ async fn shared_greedy_sampling_and_template_controls_are_preserved() {
 async fn explicit_thinking_opt_out_uses_text_response_on_reasoning_profile() {
     let config = ServingEngineConfig::default()
         .with_model(
-            serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","reasoning_parser":"qwen3"})).unwrap(),
+            serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","chips":[0],"reasoning_parser":"qwen3"})).unwrap(),
         )
         .unwrap();
     let mut wire = request();

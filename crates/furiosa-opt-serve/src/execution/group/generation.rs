@@ -928,7 +928,9 @@ pub(super) fn finish_sequence_fields(
 
 #[cfg(test)]
 mod cancellation_tests {
-    use super::super::{CancellationNotifications, WorkerEvent, receive_worker_event};
+    use super::super::{
+        CancellationNotifications, WorkerEvent, receive_worker_event, try_receive_worker_event,
+    };
     use super::*;
     use crate::{
         execution::cache::CacheNamespace,
@@ -1002,7 +1004,7 @@ mod cancellation_tests {
         assert!(!parent.is_cancelled());
         assert!(!sibling_cancel.is_cancelled());
         let WorkerEvent::Cancelled(id) =
-            receive_worker_event(&mut command_receiver, &mut notifications).await
+            try_receive_worker_event(&mut command_receiver, &mut notifications).unwrap()
         else {
             panic!("idle worker should process cancellation before the queued command");
         };
@@ -1020,15 +1022,10 @@ mod cancellation_tests {
             first_receiver.recv().await,
             Some(Err(ServeError::Cancelled))
         ));
-        assert!(matches!(
-            command_receiver.try_recv(),
-            Ok(super::super::WorkerMessage::Shutdown)
-        ));
-
         parent.cancel();
         assert!(sibling_cancel.is_cancelled());
         let WorkerEvent::Cancelled(id) =
-            receive_worker_event(&mut command_receiver, &mut notifications).await
+            try_receive_worker_event(&mut command_receiver, &mut notifications).unwrap()
         else {
             panic!("parent cancellation should wake the idle worker");
         };
@@ -1047,8 +1044,10 @@ mod cancellation_tests {
             Some(Err(ServeError::Cancelled))
         ));
         assert!(matches!(
-            command_receiver.try_recv(),
-            Ok(super::super::WorkerMessage::Shutdown)
+            try_receive_worker_event(&mut command_receiver, &mut notifications),
+            Some(WorkerEvent::Message(Some(
+                super::super::WorkerMessage::Shutdown
+            )))
         ));
     }
 

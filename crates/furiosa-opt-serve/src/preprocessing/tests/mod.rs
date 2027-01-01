@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    fs,
     path::PathBuf,
 };
 
@@ -15,8 +16,6 @@ use crate::{
 use serde::Deserialize;
 
 use super::{IncrementalDecoder, Processor};
-
-const GEMMA4_REPOSITORY: &str = "unsloth/gemma-4-12b-it-NVFP4";
 
 const PROCESSOR_FIXTURES: &str = include_str!("../../../tests/serving_processor_fixtures.json");
 const INVENTORY: &str = include_str!("../../../../../docs/models/inventory.json");
@@ -43,6 +42,21 @@ impl Published {
         assert!(
             directory.is_dir(),
             "pinned {}@{} is missing from the Hugging Face cache; run the checkpoint setup before CPU tests",
+            self.repository,
+            self.revision,
+        );
+        assert!(
+            [
+                "tokenizer.json",
+                "tokenizer.model",
+                "sentencepiece.bpe.model",
+                "spiece.model",
+            ]
+            .iter()
+            .any(|file| directory.join(file).is_file()),
+            "pinned {}@{} snapshot is incomplete; run the checkpoint setup action (or `hf download {} --revision {}`) before CPU tests",
+            self.repository,
+            self.revision,
             self.repository,
             self.revision,
         );
@@ -134,6 +148,29 @@ async fn processor(id: String, revision: String) -> Processor {
     tokio::task::spawn_blocking(move || Processor::load(&snapshot).unwrap())
         .await
         .unwrap()
+}
+
+async fn gemma4_processor_snapshot() -> (tempfile::TempDir, CheckpointSnapshot) {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("config.json"),
+        r#"{"model_type":"gemma4"}"#,
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join("processor_config.json"),
+        r#"{
+            "processor_class":"Gemma4UnifiedProcessor",
+            "image_processor":{"patch_size":16,"pooling_kernel_size":3,"max_soft_tokens":280},
+            "video_processor":{"patch_size":16,"pooling_kernel_size":3,"max_soft_tokens":280},
+            "feature_extractor":{"audio_samples_per_token":640,"sampling_rate":16000}
+        }"#,
+    )
+    .unwrap();
+    let snapshot = CheckpointSnapshot::resolve(directory.path(), None)
+        .await
+        .unwrap();
+    (directory, snapshot)
 }
 
 fn generate(processor: &Processor, prompt: Prompt) -> Vec<u32> {
@@ -293,18 +330,7 @@ async fn qwen3_rerank_pair_matches_transformers() {
 async fn gemma4_encoder_preserves_image_audio_and_video_frame_order() {
     use super::{Gemma4MediaProcessor, ProcessedMedia};
     use crate::{EncodeInput, EncodeItem, MediaInput, VideoFrame};
-    let inventory: serde_json::Value = serde_json::from_str(INVENTORY).unwrap();
-    let checkpoint = inventory["fixtures"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["id"] == GEMMA4_REPOSITORY)
-        .unwrap();
-    let snapshot = snapshot(
-        GEMMA4_REPOSITORY.to_owned(),
-        checkpoint["revision"].as_str().unwrap().to_owned(),
-    )
-    .await;
+    let (_directory, snapshot) = gemma4_processor_snapshot().await;
     let encoder =
         tokio::task::spawn_blocking(move || Gemma4MediaProcessor::load(&snapshot).unwrap())
             .await

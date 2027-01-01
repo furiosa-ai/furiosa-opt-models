@@ -302,6 +302,7 @@ pub(crate) mod test_support {
                 .with_model(
                     serde_json::from_value(serde_json::json!({
                         "alias": "transport-fixture", "checkpoint": "transport-fixture",
+                        "chips": [0],
                     }))
                     .unwrap(),
                 )

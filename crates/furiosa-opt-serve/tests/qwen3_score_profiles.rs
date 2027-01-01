@@ -19,6 +19,7 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
             "decoder_output": "scores",
             "kv_cache_blocks": 8,
             "max_kv_cache_bytes_per_group": 1073741824_u64,
+            "chips": [0],
             "task_profile": profile,
         })
     };
