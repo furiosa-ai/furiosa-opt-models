@@ -129,6 +129,7 @@ const TREE: &[(&str, &[&str])] = &[
             "qwen3_5",
             "qwen3_5_moe",
             "qwen3_moe.rs",
+            "qwen4_exp",
         ],
     ),
     // The groups of `torch.nn.functional`.
@@ -283,6 +284,7 @@ const PUBLISHED: &[(&str, &[&str])] = &[
             "qwen3_5",
             "qwen3_5_moe",
             "qwen3_moe",
+            "qwen4_exp",
         ],
     ),
     (
