@@ -153,16 +153,6 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    /// The rows each modality takes in the joint rows.
-    pub(super) fn rows(&self) -> &Rows {
-        &self.rows
-    }
-
-    /// What the joint blocks read of the request.
-    pub(super) fn joint(&self) -> &block::Request {
-        &self.joint
-    }
-
     /// The prompt's rows, which `parameters` refine on the first call.
     pub(super) async fn text(
         &self,
@@ -182,6 +172,16 @@ impl Request {
             Ok::<_, Error>(text)
         };
         self.text.get_or_try_init(refine).await
+    }
+
+    /// The rows each modality takes in the joint rows.
+    pub(super) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    /// What the joint blocks read of the request.
+    pub(super) fn joint(&self) -> &block::Request {
+        &self.joint
     }
 
     /// Bytes a chip gives up for one request.

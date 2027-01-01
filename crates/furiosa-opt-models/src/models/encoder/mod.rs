@@ -19,7 +19,7 @@ mod run;
 
 pub use super::Options;
 pub use metadata::Metadata;
-pub(crate) use run::{AudioProgram, VisionProgram};
+pub(crate) use run::{AudioOps, VisionOps};
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
@@ -40,22 +40,8 @@ impl Vision<host::Storage> {
             listed,
         };
         let opening = (listed.scope, None::<Quantization>);
-        let parameters = Parameters::new(checkpoint.clone(), opening, listed.program.ops);
+        let parameters = Parameters::new(checkpoint.clone(), opening, &listed.program.parameters);
         Ok(Self::from_kind(kind, parameters, None))
-    }
-}
-
-impl<X: Memory> Vision<X> {
-    /// Capabilities, topology and tensor widths of this model.
-    pub fn spec(&self) -> &Spec {
-        &self.kind.spec
-    }
-
-    /// Pack the call that embeds `images` on the host alone: the launches that take their rows, and
-    /// each patch's place in the position table. It refuses patches of another width, and a position
-    /// past the table.
-    pub fn metadata(&self, images: &[Image]) -> Result<Metadata<host::Dram>, Error> {
-        (self.kind.listed.program.pack)(images)
     }
 }
 
@@ -73,6 +59,20 @@ impl Vision<device::Dram> {
     }
 }
 
+impl<X: Memory> Vision<X> {
+    /// Pack the call that embeds `images` on the host alone: the launches that take their rows, and
+    /// each patch's place in the position table. It refuses patches of another width, and a position
+    /// past the table.
+    pub fn metadata(&self, images: &[Image]) -> Result<Metadata<host::Dram>, Error> {
+        (self.kind.listed.program.pack)(images)
+    }
+
+    /// Capabilities, topology and tensor widths of this model.
+    pub fn spec(&self) -> &Spec {
+        &self.kind.spec
+    }
+}
+
 /// Audio encoder root, which embeds each [`Clip`].
 pub type Audio<X = device::Dram> = Model<Auditory, X>;
 
@@ -85,7 +85,7 @@ impl Audio<host::Storage> {
             listed,
         };
         let opening = (listed.scope, None::<Quantization>);
-        let parameters = Parameters::new(checkpoint.clone(), opening, listed.program.ops);
+        let parameters = Parameters::new(checkpoint.clone(), opening, &listed.program.parameters);
         Ok(Self::from_kind(kind, parameters, None))
     }
 }
@@ -164,7 +164,7 @@ pub struct Spec {
 
 impl Spec {
     /// That of the encoder `listed`, whose rows hold `input` values and `output`.
-    fn new<Program>(listed: &Entry<Program>, input: usize, output: usize) -> Self {
+    fn new<Ops>(listed: &Entry<Ops>, input: usize, output: usize) -> Self {
         Self {
             architecture: listed.architecture,
             size: listed.size,
@@ -180,14 +180,14 @@ impl Spec {
 #[derive(Clone, Debug)]
 pub struct Visual {
     spec: Spec,
-    listed: &'static Entry<VisionProgram>,
+    listed: &'static Entry<VisionOps>,
 }
 
 /// What an audio encoder root holds beside its parameters.
 #[derive(Clone, Debug)]
 pub struct Auditory {
     spec: Spec,
-    listed: &'static Entry<AudioProgram>,
+    listed: &'static Entry<AudioOps>,
 }
 
 /// The rows of `tensor`, refused unless it is two-dimensional BF16.

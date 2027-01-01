@@ -12,11 +12,10 @@
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::diffusion::minimax_h3 as config;
-use crate::models::parameters::Ops;
 use crate::models::{Model, Parameters};
 use crate::registry;
 use crate::{Memory, Tensor, device, host};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::Chips;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Chips, DEPTH};
 use furiosa_opt_std::prelude::*;
 use request::{Prompt, Request};
 use std::collections::BTreeMap;
@@ -37,9 +36,8 @@ mod video;
 pub(crate) use pipeline::Placed;
 
 pub use super::Options;
-
 /// How the parameters of a pipeline the registry lists move; its component views run it.
-pub(crate) type Program = &'static Ops;
+pub(crate) use super::parameters::Ops;
 
 /// Diffusion pipeline root in memory `X`.
 pub type Diffusion<X = device::Dram> = Model<Pipeline, X>;
@@ -59,7 +57,7 @@ impl Diffusion<host::Storage> {
                 boundary: None,
             },
         };
-        let parameters = Parameters::new(checkpoint.clone(), inputs, listed.program);
+        let parameters = Parameters::new(checkpoint.clone(), inputs, &listed.program);
         Ok(Self::from_kind(pipeline, parameters, None))
     }
 }
@@ -226,7 +224,7 @@ pub struct Denoiser<X: Memory = device::Dram> {
 
 impl<X: Memory> Denoiser<X> {
     fn new(parameters: Arc<Parameters<X>>) -> Self {
-        let blocks = (0..Placed::DEPTH)
+        let blocks = (0..DEPTH)
             .map(|index| Layer {
                 parameters: Arc::clone(&parameters),
                 index,
@@ -432,7 +430,7 @@ mod tests {
                 if names.iter().all(|name| name.starts_with("text_encoder.model.language_model."))
         ));
         // Parameters of no pipeline, which an overwrite that reached them would fail to write.
-        let parameters = Parameters::hold((), Placed::OPS);
+        let parameters = Parameters::hold((), &Placed::OPS);
         let mut pipeline = Diffusion::from_kind(stored.kind.clone(), parameters, None);
         let view = pipeline.text();
         assert!(matches!(

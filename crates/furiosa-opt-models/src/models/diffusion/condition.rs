@@ -14,36 +14,6 @@ use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::io;
 
-type Projection<X = Dram> = transformer::Text<Condition, Width, Chips, X>;
-type Layer<X = Dram> =
-    transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, X>;
-type Norm<X = Dram> = transformer::RefinerNorm<Width, X>;
-type Hidden = HbmTensor<bf16, Chips, m![{ PromptRows }, Width]>;
-type EncodedRow = HbmTensor<bf16, Chips, m![Condition]>;
-type Offsets = HbmTensor<i32, Chips, m![{ PromptRows }]>;
-type Visible = transformer::Visible<Chips>;
-
-/// Primes the projection, refiner-layer and final-norm entries on `device`.
-pub(super) fn prime(device: &Device) -> Result<(), Error> {
-    Loadable::<(
-        &mut Device,
-        &Projection<&Dram>,
-        (&RowStorage<Condition, bf16, Chips>, &Offsets),
-    )>::load(forward, device)?;
-    Loadable::<(&mut Device, &Layer<&Dram>, (Hidden, &Visible))>::load(forward, device)?;
-    Loadable::<(&mut Device, &Norm<&Dram>, &Hidden)>::load(forward, device)?;
-    Ok(())
-}
-
-/// Bytes a chip gives up for the longest prompt, counting the encoder rows it reads.
-pub(super) fn workspace_bytes(device: &Device, parameters: &Denoiser<Dram>) -> usize {
-    let rows = [EncodedRow::size(); DEFAULT_MAX_TEXT + 1];
-    let metadata = [Offsets::size(), Visible::size()];
-    // The projection and every refiner layer write a tensor each, as does the final norm.
-    let hidden = vec![Hidden::size(); parameters.token_refiner.blocks.len() + 2];
-    occupied(device, rows.into_iter().chain(metadata).chain(hidden))
-}
-
 /// Launches the projection, the refiner layers and the final normalization in order. Reads the
 /// first output replica, zeroes non-token rows and distributes text to the four parts.
 pub(super) async fn refine(
@@ -119,3 +89,33 @@ pub(super) async fn refine(
     let parts = HostTensor::<bf16, m![{ Chips }, TextRows, Width]>::from_vec(parts);
     Ok(parts.to_hbm(&mut device.pdma).await?)
 }
+
+/// Primes the projection, refiner-layer and final-norm entries on `device`.
+pub(super) fn prime(device: &Device) -> Result<(), Error> {
+    Loadable::<(
+        &mut Device,
+        &Projection<&Dram>,
+        (&RowStorage<Condition, bf16, Chips>, &Offsets),
+    )>::load(forward, device)?;
+    Loadable::<(&mut Device, &Layer<&Dram>, (Hidden, &Visible))>::load(forward, device)?;
+    Loadable::<(&mut Device, &Norm<&Dram>, &Hidden)>::load(forward, device)?;
+    Ok(())
+}
+
+/// Bytes a chip gives up for the longest prompt, counting the encoder rows it reads.
+pub(super) fn workspace_bytes(device: &Device, parameters: &Denoiser<Dram>) -> usize {
+    let rows = [EncodedRow::size(); DEFAULT_MAX_TEXT + 1];
+    let metadata = [Offsets::size(), Visible::size()];
+    // The projection and every refiner layer write a tensor each, as does the final norm.
+    let hidden = vec![Hidden::size(); parameters.token_refiner.blocks.len() + 2];
+    occupied(device, rows.into_iter().chain(metadata).chain(hidden))
+}
+
+type Projection<X = Dram> = transformer::Text<Condition, Width, Chips, X>;
+type Layer<X = Dram> =
+    transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, X>;
+type Norm<X = Dram> = transformer::RefinerNorm<Width, X>;
+type Hidden = HbmTensor<bf16, Chips, m![{ PromptRows }, Width]>;
+type EncodedRow = HbmTensor<bf16, Chips, m![Condition]>;
+type Offsets = HbmTensor<i32, Chips, m![{ PromptRows }]>;
+type Visible = transformer::Visible<Chips>;

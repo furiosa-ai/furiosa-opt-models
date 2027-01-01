@@ -23,87 +23,12 @@ use tracing::instrument::Instrumented;
 
 pub(super) use block::Hidden;
 pub(super) use transformer::Times;
-pub(super) type Video = transformer::Video<VideoRows>;
-pub(super) type Audio = transformer::Audio<AudioRows>;
-/// Joint rows a row at a time, as the embeddings write them and the heads read them.
-type Packed = transformer::Hidden<JointRows>;
-
-type Work = Submitted<Instrumented<Launched<()>>>;
-
-/// FP32 words of a step's timesteps on a chip.
-#[derive(Clone, Debug)]
-pub(super) struct TimeWords;
-
-impl AxisName for TimeWords {
-    const NAME: Ident = Ident::new("TimeWords");
-    const SIZE: usize = (EMBEDDED_BYTES + ACTIVE_BYTES) / size_of::<f32>();
-}
-
-/// Bytes of a chip's embedded timesteps, which its activated ones follow.
-const EMBEDDED_BYTES: usize = EmbeddedTime::size() / Chips::SIZE;
-const ACTIVE_BYTES: usize = TimeTable::size() / Chips::SIZE;
-
-/// A step's timesteps as one tensor: embedded for the heads, then activated for the blocks.
-pub(super) type Time = HbmTensor<f32, Chips, m![TimeWords]>;
-
-fn embedded<E: M>(time: &HbmBuffer) -> Result<HbmTensor<f32, Chips, E>, Error> {
-    Ok(alias(time, ..EMBEDDED_BYTES)?)
-}
-
-fn active(time: &HbmBuffer) -> Result<TimeTable, Error> {
-    Ok(alias(time, EMBEDDED_BYTES..)?)
-}
-
-/// The blocks' rows in the front of a slot, which holds the packed rows' larger capacity.
-fn grouped(slot: &HbmBuffer) -> Result<Hidden, Error> {
-    Ok(alias(slot, ..HIDDEN_BYTES)?)
-}
 
 /// Uploaded timesteps and noisy media rows of one denoising step.
 pub(super) struct Sample {
     pub(super) times: Times,
     pub(super) video: Video,
     pub(super) audio: Audio,
-}
-
-/// Primes the entries of every stage on `device`.
-pub(super) fn prime(device: &Device) -> Result<(), Error> {
-    Loadable::<(
-        &mut Device,
-        &transformer::Embeddings<&Dram>,
-        ((&Times, (&Video, &Audio), &Text), &Rows),
-    )>::load(forward, device)?;
-    Loadable::<(
-        &mut Device,
-        &Enter,
-        (&block::Request, &PackedHbm, &EmbeddedTimeHbm),
-    )>::load(forward, device)?;
-    Loadable::<(
-        &mut Device,
-        &BlockWeights,
-        (&block::Request, &Hidden, &TimeTable),
-    )>::load(forward, device)?;
-    Loadable::<(&mut Device, &Leave, (&block::Request, &Hidden))>::load(forward, device)?;
-    Loadable::<(
-        &mut Device,
-        &transformer::VelocityHeads<&Dram>,
-        ((&Packed, &EmbeddedTime), &Rows),
-    )>::load(forward, device)?;
-    Ok(())
-}
-
-/// Bytes a chip gives up for one step beside its request.
-pub(super) fn workspace_bytes(device: &Device) -> usize {
-    let media = [Video::size(), Audio::size()];
-    // The noisy media and the velocities are alike.
-    let slots = [Packed::size(); 2];
-    occupied(
-        device,
-        [media, media, slots]
-            .into_iter()
-            .flatten()
-            .chain([Time::size()]),
-    )
 }
 
 /// Queues every stage in order through two slots of joint rows, so the device never waits for the
@@ -235,6 +160,46 @@ pub(super) async fn head(
     Ok(output)
 }
 
+/// Primes the entries of every stage on `device`.
+pub(super) fn prime(device: &Device) -> Result<(), Error> {
+    Loadable::<(
+        &mut Device,
+        &transformer::Embeddings<&Dram>,
+        ((&Times, (&Video, &Audio), &Text), &Rows),
+    )>::load(forward, device)?;
+    Loadable::<(
+        &mut Device,
+        &Enter,
+        (&block::Request, &PackedHbm, &EmbeddedTimeHbm),
+    )>::load(forward, device)?;
+    Loadable::<(
+        &mut Device,
+        &BlockWeights,
+        (&block::Request, &Hidden, &TimeTable),
+    )>::load(forward, device)?;
+    Loadable::<(&mut Device, &Leave, (&block::Request, &Hidden))>::load(forward, device)?;
+    Loadable::<(
+        &mut Device,
+        &transformer::VelocityHeads<&Dram>,
+        ((&Packed, &EmbeddedTime), &Rows),
+    )>::load(forward, device)?;
+    Ok(())
+}
+
+/// Bytes a chip gives up for one step beside its request.
+pub(super) fn workspace_bytes(device: &Device) -> usize {
+    let media = [Video::size(), Audio::size()];
+    // The noisy media and the velocities are alike.
+    let slots = [Packed::size(); 2];
+    occupied(
+        device,
+        [media, media, slots]
+            .into_iter()
+            .flatten()
+            .chain([Time::size()]),
+    )
+}
+
 fn launch_embeddings(
     parameters: &transformer::Denoiser<Dram>,
     device: &mut Device,
@@ -312,3 +277,39 @@ fn launch_heads(
         .submit()
         .accepted()?)
 }
+
+fn embedded<E: M>(time: &HbmBuffer) -> Result<HbmTensor<f32, Chips, E>, Error> {
+    Ok(alias(time, ..EMBEDDED_BYTES)?)
+}
+
+fn active(time: &HbmBuffer) -> Result<TimeTable, Error> {
+    Ok(alias(time, EMBEDDED_BYTES..)?)
+}
+
+/// The blocks' rows in the front of a slot, which holds the packed rows' larger capacity.
+fn grouped(slot: &HbmBuffer) -> Result<Hidden, Error> {
+    Ok(alias(slot, ..HIDDEN_BYTES)?)
+}
+
+pub(super) type Video = transformer::Video<VideoRows>;
+pub(super) type Audio = transformer::Audio<AudioRows>;
+/// Joint rows a row at a time, as the embeddings write them and the heads read them.
+type Packed = transformer::Hidden<JointRows>;
+
+type Work = Submitted<Instrumented<Launched<()>>>;
+
+/// FP32 words of a step's timesteps on a chip.
+#[derive(Clone, Debug)]
+pub(super) struct TimeWords;
+
+impl AxisName for TimeWords {
+    const NAME: Ident = Ident::new("TimeWords");
+    const SIZE: usize = (EMBEDDED_BYTES + ACTIVE_BYTES) / size_of::<f32>();
+}
+
+/// Bytes of a chip's embedded timesteps, which its activated ones follow.
+const EMBEDDED_BYTES: usize = EmbeddedTime::size() / Chips::SIZE;
+const ACTIVE_BYTES: usize = TimeTable::size() / Chips::SIZE;
+
+/// A step's timesteps as one tensor: embedded for the heads, then activated for the blocks.
+pub(super) type Time = HbmTensor<f32, Chips, m![TimeWords]>;

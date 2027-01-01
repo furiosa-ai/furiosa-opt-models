@@ -18,9 +18,9 @@ use crate::Error;
 use crate::checkpoint::{Checkpoint, Quantization};
 use crate::models::Options;
 
-/// One implementation of an architecture at one size, which runs as `Program` says.
+/// One implementation of an architecture at one size, which runs as `Ops` say.
 #[derive(Debug)]
-pub(crate) struct Entry<Program> {
+pub(crate) struct Entry<Ops> {
     pub(crate) architecture: &'static str,
     /// The size, as the hub spells it.
     pub(crate) size: &'static str,
@@ -32,10 +32,10 @@ pub(crate) struct Entry<Program> {
     /// Whether its load quantizes the BF16 projections of a checkpoint it serves.
     pub(crate) quantizes: bool,
     /// How its parameters move and its calls run.
-    pub(crate) program: Program,
+    pub(crate) program: Ops,
 }
 
-impl<Program> Entry<Program> {
+impl<Ops> Entry<Ops> {
     /// This entry, for checkpoints that store its tensors under `scope` and not at their root.
     pub(crate) const fn scoped(mut self, scope: &'static str) -> Self {
         self.scope = scope;
@@ -71,12 +71,12 @@ impl<Program> Entry<Program> {
 /// The one of `entries` that serves `checkpoint` as `asked`, its projections quantized by the load as
 /// `quantization` says. Its architecture is the one the options name, else the first of those the
 /// checkpoint names that the table lists.
-pub(crate) fn select<Program>(
-    entries: &'static [Entry<Program>],
+pub(crate) fn select<Ops>(
+    entries: &'static [Entry<Ops>],
     checkpoint: &Checkpoint,
     asked: &impl AsRef<Options>,
     quantization: Option<Quantization>,
-) -> Result<&'static Entry<Program>, Error> {
+) -> Result<&'static Entry<Ops>, Error> {
     let options = asked.as_ref();
     if options.chips == Some(0) {
         return Err(Error::InvalidInput(
