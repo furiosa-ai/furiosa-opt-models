@@ -5,7 +5,7 @@ use crate::functional::normalization::{Blocked, Offset, Spread};
 use crate::primitives::{Entry, Keyed, Lengths, Transport, contramap, flat_map};
 use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::{
-    Chip, dm, hbm, layout::RowGroups as Layout, live, live::Live, prelude::*, scalar::Index, view,
+    Chip, dm, hbm, layout::RowGroups as Layout, live, live::Live, prelude::*, view,
 };
 use std::marker::PhantomData;
 
@@ -17,46 +17,6 @@ type Selected<Chips, W, R, D> =
 type Indices<Chips, R> = HbmTensor<i32, Chips, m![{ Layout<R>::Lanes }]>;
 type Groups<R> = Layout<R>::Groups;
 type Write<W, R> = Layout<R>::GroupMut<m![W]>;
-
-/// The rows of a slice, the live rows `0..len` of an `R`-row envelope.
-#[derive(DeviceSend)]
-pub struct Rows<'a, D: Scalar, W: AxisName, R: AxisName, Chips: M + 'static = Chip> {
-    pub source: &'a RowStorage<W, D, Chips>,
-    /// The source's row count, at most `R`, which the device reads at the launch's start.
-    pub count: Index<Chips>,
-    pub shape: PhantomData<R>,
-}
-
-impl<D: Scalar, W: AxisName, R: AxisName, Chips: M + 'static> Rows<'_, D, W, R, Chips> {
-    /// The rows the source holds, read by the device from the uploaded count.
-    pub(crate) fn live(&self) -> Live<(), R> {
-        Live::<(), R>::read(&self.count)
-    }
-}
-
-impl<D: MaterializableScalar, W: AxisName, R: AxisName, Chips: M + 'static>
-    Rows<'_, D, W, R, Chips>
-{
-    /// The live rows staged as the first rows of an envelope tensor, whose later rows are
-    /// unspecified.
-    pub(crate) fn stage(
-        &self,
-        device: &mut Device,
-    ) -> (HbmTensor<D, Chips, m![R, W]>, Live<(), R>) {
-        let live = self.live();
-        let mut output: HbmTensor<D, Chips, m![R, W]> = hbm();
-        for row in 0..live.rows() {
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    self.source[row].view(),
-                    view::tile::<m![R], 1, m![R = 1 #{!} R, W], _>(output.view_mut(), row),
-                ),
-            );
-        }
-        (output, live)
-    }
-}
 
 pub struct Read<
     'a,

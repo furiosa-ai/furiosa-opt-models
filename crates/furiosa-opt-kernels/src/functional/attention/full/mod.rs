@@ -1,11 +1,9 @@
 //! Dense attention over caller-supplied visible keys.
 
 use super::flash;
-use crate::functional::linear::{Linear, linear};
 use crate::functional::shape::packed;
 use crate::primitives::{Transport, contramap};
-use crate::tensor::{Weight, hbm, memory::Transfer, prelude::*, view};
-use core::borrow::Borrow;
+use crate::tensor::{memory::Transfer, prelude::*, view};
 use core::marker::PhantomData;
 
 pub mod head;
@@ -35,32 +33,6 @@ impl<P, Head, Rotated> JointWeight<P, Head, Rotated> {
             parts,
             order: PhantomData,
         }
-    }
-}
-
-/// Rows projected once into query, key and value columns, each returned as rows.
-impl<In: AxisName, W: AxisName, R: AxisName, Chips: M, T, Head, Rotated> Linear
-    for (
-        &HbmTensor<bf16, Chips, m![R, In]>,
-        &JointWeight<Weight<In, Joint<W>, Chips, T>, Head, Rotated>,
-        &(),
-    )
-where
-    T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<Joint<W>> }, In]>>,
-{
-    type Output = (
-        HbmTensor<bf16, Chips, m![R, W]>,
-        HbmTensor<bf16, Chips, m![R, W]>,
-        HbmTensor<bf16, Chips, m![R, W]>,
-    );
-
-    #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
-        let (input, weight, bias) = self;
-        let mut parts = [hbm(), hbm(), hbm()];
-        linear(device, (input, weight.parts.tensor(), bias, &mut parts));
-        let [query, key, value] = parts;
-        (query, key, value)
     }
 }
 
@@ -156,9 +128,8 @@ mod tests {
     use crate::functional::attention::{Flash, Rows, Strategy};
     use crate::functional::normalization::tests::random;
     use crate::modules::attention::dot_product::DotProduct;
-    use crate::modules::linear::Linear;
     use crate::modules::normalization::head::HeadNorm;
-    use crate::tensor::{Parameter, scalar::F32};
+    use crate::tensor::scalar::F32;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -182,53 +153,6 @@ mod tests {
         Query = 7168,
         Local = 1792
     ];
-
-    impl Fixture {
-        async fn fused_parts<R: AxisName, W: AxisName>() {
-            let _lease = DEVICE.lock().await;
-            let mut device = crate::tests::open(project_joint.topology());
-            let weight = HostTensor::<bf16, m![{ Symbol<Joint<W>> }, Input]>::from_vec(random(
-                Joint::<W>::SIZE * Input::SIZE,
-                7,
-            ))
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-            let rows: Rows<bf16, R, Input> =
-                HostTensor::<bf16, m![R, Input]>::from_vec(random(R::SIZE * Input::SIZE, 11))
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-            let projection = Linear::new(JointWeight::new(Parameter::new(weight)), ());
-            let whole: Vec<bf16> = launch(project_joint, (&mut device, &projection, &rows))
-                .await
-                .unwrap()
-                .to_host::<m![R, { Symbol<Joint<W>> }]>(&mut device.pdma)
-                .await
-                .unwrap()
-                .into_vec();
-            let (query, key, value): (Rows<bf16, R, W>, Rows<bf16, R, W>, Rows<bf16, R, W>) =
-                launch(project_parts, (&mut device, &projection, &rows))
-                    .await
-                    .unwrap();
-            for (part, rows) in [query, key, value].into_iter().enumerate() {
-                let got = rows
-                    .to_host::<m![R, W]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                for (at, value) in got.iter().enumerate() {
-                    let (row, column) = (at / W::SIZE, at % W::SIZE);
-                    let want = whole[row * Joint::<W>::SIZE + part * W::SIZE + column];
-                    assert_eq!(
-                        value.to_bits(),
-                        want.to_bits(),
-                        "part {part} row {row} column {column}"
-                    );
-                }
-            }
-        }
-    }
 
     impl Fixture {
         async fn heads_normalize_alone<Width: AxisName, Count: AxisName, Head: AxisName>() {
@@ -312,29 +236,6 @@ mod tests {
     const INVERSE_ROOT: usize = (FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
 
     type Envelope = Text<128, 128>;
-
-    #[device(chip = 1)]
-    fn project_joint<R: AxisName, W: AxisName>(
-        device: &mut Device,
-        projection: &Linear<JointWeight<Weight<Input, Joint<W>>, Head>>,
-        rows: &Rows<bf16, R, Input>,
-    ) -> Rows<bf16, R, Joint<W>> {
-        linear(device, (rows, &projection.weight.parts, &()))
-    }
-
-    #[device(chip = 1)]
-    fn project_parts<R: AxisName, W: AxisName>(
-        device: &mut Device,
-        projection: &Linear<JointWeight<Weight<Input, Joint<W>>, Head>>,
-        rows: &Rows<bf16, R, Input>,
-    ) -> (Rows<bf16, R, W>, Rows<bf16, R, W>, Rows<bf16, R, W>) {
-        Module::forward(projection, device, rows)
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn fused_parts_are_the_joint_columns() {
-        Fixture::fused_parts::<Bundle, Query>().await;
-    }
 
     #[device(chip = 1)]
     fn normalized<W: AxisName, C: AxisName, H: AxisName>(

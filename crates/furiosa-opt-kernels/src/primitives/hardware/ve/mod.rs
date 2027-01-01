@@ -13,7 +13,7 @@ pub(crate) use layout::{Lays, Narrowed, Sink};
 pub(in crate::primitives) use stages::{
     EightPair, Function, OwnQuarter, Quarter, QuarterPair, Stages,
 };
-pub(crate) use stream::{Argument, Eight, Lanes, Stream, cos_first};
+pub(crate) use stream::{Argument, Eight, Lanes, cos_first};
 pub(in crate::primitives) use stream::{Four, OwnEight};
 
 mod fetch;

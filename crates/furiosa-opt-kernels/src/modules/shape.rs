@@ -1,9 +1,6 @@
 //! Layers that rename, join or split axes.
 
 use crate::Module;
-use crate::functional::linear::panels::FeaturePanels;
-use crate::functional::normalization::Chunk;
-use crate::functional::normalization::panels::ProjectedHeads;
 use crate::functional::shape;
 use crate::tensor::{live::Live, memory::Transfer, prelude::*, view};
 use core::marker::PhantomData;
@@ -130,31 +127,5 @@ impl<
     fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, m![Rows, Width]>) -> Self::Output {
         const { assert!(Width::SIZE == Left::SIZE + Right::SIZE) };
         todo!("NPU split of each row into its first L and remaining R feature columns")
-    }
-}
-
-impl<O, Heads, Head, R, T, C> Module<Live<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>>
-    for Reshape<m![Heads, Head]>
-where
-    O: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M,
-{
-    type Output = Live<ProjectedHeads<R, Heads, Head, T, C>, R, T>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        input: Live<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>,
-    ) -> Self::Output {
-        const {
-            assert!(O::SIZE == Heads::SIZE * Head::SIZE);
-            assert!(Head::SIZE.is_multiple_of(Chunk::<Head>::SIZE));
-        }
-        let work = input.with(());
-        work.with(view::relabel(input.into_value().into_tensor()))
     }
 }

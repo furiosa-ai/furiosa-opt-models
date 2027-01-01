@@ -30,20 +30,7 @@ src/functional/attention/gqa/tile.rs
 src/functional/attention/latent/mod.rs
 src/functional/attention/mod.rs: fn scale
 src/functional/attention/single.rs
-src/functional/linear/fp8/rows.rs
-src/functional/linear/nvfp4/rows.rs
-src/functional/linear/owners.rs
-src/functional/linear/panels.rs
-src/functional/linear/projection.rs
 src/functional/linear/restore.rs
-src/functional/linear/rows.rs
-src/functional/linear/rows/grouped.rs
-src/functional/linear/rows/live.rs
-src/functional/linear/rows/panels.rs
-src/functional/linear/rows/swiglu.rs
-src/functional/linear/sharded.rs
-src/functional/linear/stream.rs
-src/functional/linear/tiling.rs
 src/functional/rotary/ahead.rs
 src/functional/rotary/group.rs
 src/functional/rotary/mod.rs

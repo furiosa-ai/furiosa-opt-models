@@ -7,6 +7,5 @@ mod diffusion;
 pub(super) mod embedding;
 mod feedforward;
 mod heads;
-mod linear;
 mod lora;
 mod normalization;

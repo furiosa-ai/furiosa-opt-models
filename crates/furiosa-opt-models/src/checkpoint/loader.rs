@@ -920,14 +920,6 @@ impl TensorView<'_> {
         HostTensor::try_from(HostBuffer::from_vec(bytes)).map_err(|error| error.to_string())
     }
 
-    /// Whether chip mapping `C` names an axis stored by element mapping `S`.
-    pub(crate) fn splits<C: M, S: M>() -> bool {
-        let chips = C::to_value().idents();
-        Self::stored_axes(&S::to_value())
-            .iter()
-            .any(|axis| chips.contains(&axis.symbol))
-    }
-
     /// The axes a checkpoint stores for `element`, outermost first, each whole.
     pub(crate) fn stored_axes(element: &Mapping) -> Vec<AxisTerm> {
         let mut axes: Vec<AxisTerm> = Vec::new();

@@ -31,11 +31,6 @@ impl<N: AxisName> AxisName for HeadsPerSlice<N> {
     };
 }
 
-pub(crate) type Table<R, Head, Chips> = (
-    HbmTensor<bf16, Chips, m![R, Head]>,
-    HbmTensor<bf16, Chips, m![R, Head]>,
-);
-
 /// Rotate one panel of already normalized heads without round-tripping through HBM.
 impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>
     Rotate<HbmTensor<bf16, Chips, m![R, N, Head]>>
@@ -136,32 +131,29 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName>
 mod tests {
     use super::super::Rotation;
     use super::*;
-    use crate::Module;
-
-    use crate::functional::normalization::EPSILON;
-    use crate::modules::normalization::RmsNorm;
-    use crate::tensor::{Ones, Parameter, scalar::F32};
     use furiosa_opt_std::runtime::launch;
 
     axes![Panel = 128, Heads = 4, Head = 128, Width = 512];
     type Chip = m![1];
     type Input = HbmTensor<bf16, Chip, m![Panel, Heads, Head]>;
-    type Norm = RmsNorm<Head, F32<EPSILON>, Chip, Ones<Parameter<m![Head]>>>;
 
     #[device(chip = 1)]
     fn rotate(
         device: &mut Device,
         input: &Input,
-        norm: &Norm,
         rotation: &Rotation<Head, Chip, Panel>,
     ) -> HbmTensor<bf16, Chip, m![Panel, Heads, Head]> {
-        let normalized =
-            NormalizedHeads::normalize(device, |device, rows| norm.forward(device, rows), input, 0);
-        super::super::rotate(device, (&normalized, [&rotation.low, &rotation.high]))
+        let heads = NormalizedHeads(contramap::<
+            DmTensor<_, _, _, _, _>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, input));
+        super::super::rotate(device, (&heads, [&rotation.low, &rotation.high]))
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn rotates_normalized_heads_with_bf16_product_rounding() {
+    async fn rounds_each_product_to_bf16() {
         let sign = |at: usize| {
             if (at * 5 + (at / 13)) % 17 < 7 {
                 -1.0
@@ -173,10 +165,9 @@ mod tests {
         let low = |at: usize| bf16::from_f32(((at * 11 + at / 9) % 101) as f32 / 99.0);
         let high = |at: usize| bf16::from_f32(((at * 17 + at / 7) % 103) as f32 / -97.0);
         let mut device = crate::tests::open(rotate.topology());
+        let value = |at: usize| sign(at) * magnitude(at) * (at / Head::SIZE % 3 + 1) as f32;
         let input = HostTensor::<bf16, m![Panel, Heads, Head]>::from_vec(
-            (0..Panel::SIZE * Width::SIZE).map(|at| {
-                bf16::from_f32(sign(at) * magnitude(at) * (at / Head::SIZE % 3 + 1) as f32)
-            }),
+            (0..Panel::SIZE * Width::SIZE).map(|at| bf16::from_f32(value(at))),
         )
         .to_hbm(&mut device.pdma)
         .await
@@ -188,31 +179,19 @@ mod tests {
             low: coefficients(&low).to_hbm(&mut device.pdma).await.unwrap(),
             high: coefficients(&high).to_hbm(&mut device.pdma).await.unwrap(),
         };
-        let gain = HostTensor::<bf16, m![Head]>::from_vec(vec![bf16::from_f32(1.0); Head::SIZE])
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let norm = Norm::new(Ones(Parameter::new(gain)));
-        let actual = launch(rotate, (&mut device, &input, &norm, &rotation))
+        let actual = launch(rotate, (&mut device, &input, &rotation))
             .await
             .unwrap()
             .to_host::<m![Panel, Heads, Head]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
-        // Each head has equal numbers of magnitudes 1 and 2, scaled by an integer in 1..=3.
-        let normalized = |at| {
-            let gain = (at / Head::SIZE % 3 + 1) as f32;
-            let epsilon = f32::from_bits(normalization::EPSILON as u32);
-            bf16::from_f32(sign(at) * magnitude(at) * gain / (2.5 * gain * gain + epsilon).sqrt())
-                .to_f32()
-        };
         for (at, got) in actual.iter().enumerate() {
             let pair = at % (Head::SIZE / 2);
             let head = at / Head::SIZE * Head::SIZE;
             let coefficient = at / Width::SIZE * Head::SIZE + at % Head::SIZE;
-            let a = low(coefficient).to_f32() * normalized(head + pair);
-            let b = high(coefficient).to_f32() * normalized(head + pair + Head::SIZE / 2);
+            let a = low(coefficient).to_f32() * value(head + pair);
+            let b = high(coefficient).to_f32() * value(head + pair + Head::SIZE / 2);
             let want = bf16::from_f32(bf16::from_f32(a).to_f32() + bf16::from_f32(b).to_f32());
             assert_eq!(got.to_bits(), want.to_bits(), "cell {at}");
         }

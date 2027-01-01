@@ -71,17 +71,6 @@ pub trait Bf16In: MaterializableScalar + FetchCast<bf16> {}
 
 impl<D: MaterializableScalar + FetchCast<bf16>> Bf16In for D {}
 
-/// A weight that a contraction multiplies with others of its kind, into an FP32 sum.
-pub(crate) trait Multiplied:
-    MaterializableScalar + ContractionCast<Output = f32> + ContractionWeight<Self> + Cast<f32>
-{
-}
-
-impl<D> Multiplied for D where
-    D: MaterializableScalar + ContractionCast<Output = f32> + ContractionWeight<D> + Cast<f32>
-{
-}
-
 /// A scalar that the cast engine rounds FP32 to.
 pub trait Code: MaterializableScalar {
     /// `stream` rounded, each packet padded to one of the engine.

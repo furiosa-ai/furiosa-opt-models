@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::functional::embedding::{embedding, gather::Span};
-use crate::functional::linear::stream::{Columns, Held};
+use crate::functional::linear::argmax::projected::{Columns, Held};
 use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::indexing::Store;
 use crate::modules::language::{Argmax, Greedy};

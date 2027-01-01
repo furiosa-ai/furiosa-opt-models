@@ -2,15 +2,13 @@
 
 use crate::Module;
 use crate::functional::attention::full::heads::tiles::Major;
-use crate::functional::linear::panels::FeaturePanels;
 use crate::functional::normalization;
-use crate::functional::normalization::panels::Rows;
 use crate::functional::normalization::rms_norm::EPSILON;
 use crate::functional::normalization::rms_norm::kernel::{Parts, Wholes};
-use crate::functional::normalization::{Chunk, Epsilon, Spread, rms_norm};
+use crate::functional::normalization::{Epsilon, Spread, rms_norm};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::scalar::{F32, Readable};
-use crate::tensor::{Parameter, layout::Single, live::Live, memory::Transfer, prelude::*};
+use crate::tensor::{Parameter, layout::Single, memory::Transfer, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
@@ -115,35 +113,6 @@ where
         input: &HbmTensor<bf16, Chips, m![Rows, Width]>,
     ) -> Self::Output {
         rms_norm(device, (input, &self.weight, &self.epsilon))
-    }
-}
-
-impl<W: AxisName, const EPSILON: usize, C: M, P, R: AxisName, T: AxisName>
-    Module<&Live<Rows<R, W, C>, R, T>> for RmsNorm<W, F32<EPSILON>, C, P>
-where
-    for<'r> (&'r Spread<W, T, C>, &'r P, F32<EPSILON>):
-        normalization::RmsNorm<Output = Spread<W, T, C>>,
-{
-    type Output = Live<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
-
-    fn forward(&self, device: &mut Device, input: &Live<Rows<R, W, C>, R, T>) -> Self::Output {
-        input.with(FeaturePanels::normalize(
-            device,
-            |device, rows| self.forward(device, rows),
-            input.value(),
-            &input.with(()),
-        ))
-    }
-}
-
-/// Rows not on chip yet keep this norm beside them: their next stage applies it panel by panel.
-impl<X, R: AxisName, T: AxisName, Width: AxisName, const EPSILON: usize, Chips: M, P: Clone>
-    Module<Live<X, R, T>> for RmsNorm<Width, F32<EPSILON>, Chips, P>
-{
-    type Output = (Live<X, R, T>, Self);
-
-    fn forward(&self, _: &mut Device, input: Live<X, R, T>) -> Self::Output {
-        (input, self.clone())
     }
 }
 

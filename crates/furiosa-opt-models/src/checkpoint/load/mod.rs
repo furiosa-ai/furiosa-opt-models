@@ -273,7 +273,6 @@ mod tests {
     use furiosa_opt_kernels::modules::activation::SwiGlu;
     use furiosa_opt_kernels::modules::feedforward::Mlp;
     use furiosa_opt_kernels::modules::language::{Classifier, Embedding, Greedy};
-    use furiosa_opt_kernels::modules::linear::grouped::Grouped;
     use furiosa_opt_kernels::modules::linear::{Joint, JointWeight, Linear};
     use furiosa_opt_kernels::modules::lora::{GateUp, RANK, Term};
     use furiosa_opt_kernels::modules::normalization::head::{HeadNorm, Replicated};
@@ -737,14 +736,6 @@ mod tests {
                     >,
                 >(plain(), &[("", &[1, 4, 128], FP32, Values)]),
                 0xc7ed_c72a_2aab_1d2d,
-            ),
-            (
-                "grouped",
-                digest::<Grouped<Blocks, Inner, m![2]>>(
-                    plain(),
-                    &[("", &[256, 512], BF16, Values)],
-                ),
-                0xd663_db4d_2b36_5005,
             ),
             (
                 "sharded by output",

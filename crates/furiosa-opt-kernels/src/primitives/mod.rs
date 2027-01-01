@@ -56,10 +56,7 @@ pub mod order {
 
 /// What the signature of a stage function names: the stages a stream has passed, and what it stashes.
 pub(crate) mod stage {
-    pub(crate) use furiosa_opt_std::prelude::stage::{
-        CanTransitionTo, Fp, Stage, Standalone, VeOrder, Widen,
-    };
-    pub(crate) use furiosa_opt_std::prelude::{Stash, StashState, VeTensorShape, VectorInitTensor};
+    pub(crate) use furiosa_opt_std::prelude::{Stash, VeTensorShape};
 }
 
 mod command {

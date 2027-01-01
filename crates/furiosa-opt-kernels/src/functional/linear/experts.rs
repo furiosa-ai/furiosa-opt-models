@@ -17,7 +17,7 @@ use crate::primitives::reduce::Down;
 use crate::primitives::tag::{self, Guard};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
-use crate::tensor::{Chip, alloc, dm, hbm, live, prelude::*, view};
+use crate::tensor::{Chip, alloc, dm, hbm, prelude::*, view};
 use std::marker::PhantomData;
 
 /// Each row's selected experts, best first, each in the first word of an eight-byte pair.
@@ -28,9 +28,6 @@ pub(crate) type Rows<R, K, Width, C = Chip> = HbmTensor<bf16, C, m![R, K, Width]
 
 /// One value a row and selection, in the first word of an eight-byte pair.
 type Slots<D, R, K, C> = HbmTensor<D, C, m![R, K, 1 # 2]>;
-
-/// The rows a projection writes at once beside its resident weight; a selected row takes the first.
-type Band = live::Rows<64>;
 
 /// Every row's selections, row after row.
 #[derive(Clone, Debug)]
@@ -123,16 +120,8 @@ impl<
         const { assert!(N > 0 && K::SIZE > 0) };
         let (index, mask) = Selections::locate::<N, _>(device, indices, first);
         let mut output = alloc::<Rows<R, K, Out, C>>();
-        let mut band: HbmTensor<bf16, C, m![Band, I]> = hbm();
         for r in 0..R::SIZE {
             for k in 0..K::SIZE {
-                contramap::<_, { Transport::Tdma }, (), _>(
-                    device,
-                    (
-                        row(r, k),
-                        view::tile::<m![Band], 1, m![Band = 1 #{!} Band, I], _>(band.view_mut(), 0),
-                    ),
-                );
                 let mut at: HbmTensor<i32, C, m![1]> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
@@ -146,16 +135,7 @@ impl<
                 );
                 let expert =
                     contramap::<i32, { Transport::Tdma }, (), _>(device, at.view()) as usize;
-                let mut sums: HbmTensor<f32, C, m![Band, Out]> = hbm();
-                linear(&mut *device, (&band, &weights[expert], bias, &mut sums));
-                let mut first: HbmTensor<f32, C, m![Out]> = hbm();
-                contramap::<_, { Transport::Tdma }, (), _>(
-                    device,
-                    (
-                        view::tile::<m![Band], 1, m![Band = 1 # Band, Out], _>(sums.view(), 0),
-                        first.view_mut(),
-                    ),
-                );
+                let first = linear(&mut *device, (row(r, k), &weights[expert], bias));
                 let mut keep: HbmTensor<i32, C, m![1 # 2]> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,

@@ -11,7 +11,6 @@ pub use rms_norm::EPSILON;
 pub(crate) mod adaptive;
 pub(crate) mod gain;
 pub(crate) mod layer_norm;
-pub mod panels;
 pub(crate) mod rms_norm;
 
 /// Rows, their gain and an epsilon, by where the rows lie: [`rms_norm`].

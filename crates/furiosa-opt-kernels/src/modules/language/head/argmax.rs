@@ -2,14 +2,13 @@
 
 use crate::Module;
 use crate::functional::linear::argmax;
-use crate::functional::linear::argmax::{Candidates, Selected};
-use crate::functional::linear::stream::{Columns, Pass};
+use crate::functional::linear::argmax::projected::{Columns, Pass};
 use crate::tensor::{Chip, memory::Transfer, prelude::*};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
-/// First maximum of a finite vocabulary vector, or of each row's candidates over a projection's
-/// passes; ties choose the lowest index. The index tensor is bound once.
+/// First maximum of a finite vocabulary vector, or of each row's scores under a vocabulary
+/// projection; ties choose the lowest index. The index tensor is bound once.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Argmax<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, m![V]>> {
@@ -44,29 +43,5 @@ impl<V: AxisName, Chip: M> Module<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, C
 
     fn forward(&self, device: &mut Device, logits: &HbmTensor<bf16, Chip, m![V]>) -> Self::Output {
         argmax(device, (logits, &self.indices))
-    }
-}
-
-impl<V: AxisName, Hidden: AxisName, Chips: M + 'static>
-    Argmax<V, Chips, Columns<Hidden, V, i32, Chips>>
-{
-    /// Empty candidates of `Rows` rows, for a projection's passes to push.
-    pub fn candidates<Rows: AxisName>(&self) -> Candidates<'_, Hidden, V, Rows, Chips> {
-        Candidates::new(&self.indices)
-    }
-}
-
-impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
-    Module<Candidates<'_, Hidden, V, Rows, Chips>>
-    for Argmax<V, Chips, Columns<Hidden, V, i32, Chips>>
-{
-    type Output = Selected<Rows, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        candidates: Candidates<'_, Hidden, V, Rows, Chips>,
-    ) -> Self::Output {
-        argmax(device, candidates)
     }
 }

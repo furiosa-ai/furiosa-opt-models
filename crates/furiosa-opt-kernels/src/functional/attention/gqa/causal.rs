@@ -2,7 +2,7 @@
 
 pub(crate) use crate::functional::attention::full::paged::chunks::Cache as Panel;
 use crate::functional::attention::gqa::shard::{Local, Partial, Partition};
-use crate::functional::linear::panels::Count;
+use crate::functional::shape::Tiles;
 use crate::primitives::contramap::Fill;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::{Live, Rows};
@@ -57,7 +57,7 @@ type DmBias<Placement, Query, LocalKv, Groups> =
 type Half<Head> = m![1, KeyValue = 1 # 2, { ShardKeys }, Head];
 type HalfMut<Head> = m![1, KeyValue = 1 #{!} 2, { ShardKeys }, Head];
 type Window<P> = (Partial<P>, Local<P>);
-type Panels<Query> = Symbol<Count<Query, Panel>>;
+type Panels<Query> = Symbol<Tiles<Query, Panel>>;
 
 impl<
     Placement: M,

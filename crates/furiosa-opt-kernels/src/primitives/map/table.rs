@@ -6,8 +6,7 @@ use furiosa_opt_std::prelude::stage::Tag;
 use furiosa_opt_std::prelude::*;
 
 use super::Map;
-use crate::primitives::Command;
-use crate::primitives::hardware::ve::{Eight, Function, Looked, Order, Packets, Sink};
+use crate::primitives::hardware::ve::{Eight, Function, Looked, Packets};
 
 impl<Dst, Code, Time: M, Packet: M, Kept, FetchTime, Fetch>
     Map<Dst, Looked<Code, Packets<Time, Packet, Kept, FetchTime, Fetch>>>
@@ -30,46 +29,5 @@ impl<Dst, Code, Time: M, Packet: M, Kept, FetchTime, Fetch>
         Stashed: StashState,
     {
         Map(Function::new(TagMode::Zero, f), PhantomData)
-    }
-
-    /// The codes' values as the table holds them.
-    pub(crate) const fn codes() -> Map<
-        Dst,
-        Looked<Code, Packets<Time, Packet, Kept, FetchTime, Fetch>>,
-        { Tu::Main },
-        PhantomData<Code>,
-    > {
-        Map(PhantomData, PhantomData)
-    }
-}
-
-impl<'a, K, R, In, Code, X, C, S, Source, Elem, O>
-    Command<(DmTensorView<'a, In, X, C, S, Source>, K)>
-    for Map<DmTensor<Code, X, C, S, Elem>, Looked<Code, O>, { Tu::Main }, PhantomData<Code>>
-where
-    K: Sink<Code, X, C, S, Elem, Output = R>,
-    In: MaterializableScalar + TableLookupCast<Code>,
-    Code: MaterializableScalar,
-    X: M,
-    C: M,
-    S: M,
-    Source: M,
-    Elem: M,
-    O: Order<In, Kept: M>,
-{
-    type Output = R;
-
-    fn execute(
-        self,
-        device: &mut Device,
-        (source, sink): (DmTensorView<'a, In, X, C, S, Source>, K),
-    ) -> R {
-        let codes = device
-            .main
-            .begin(source)
-            .fetch::<O::FetchTime, O::Fetch>()
-            .fetch_table_lookup::<Code>()
-            .collect::<O::Time, O::Packet>();
-        sink.commit(codes.commit_trim::<O::Kept>())
     }
 }

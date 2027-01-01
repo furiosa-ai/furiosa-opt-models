@@ -2,7 +2,7 @@
 
 use crate::functional::collective::{AllReduce, ChipMap, Shard};
 use crate::functional::elementwise::{Add, cast};
-use crate::functional::linear::panels::Count;
+use crate::functional::shape::Tiles;
 use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
@@ -14,7 +14,7 @@ use crate::tensor::{hbm, prelude::*, view};
 pub(crate) type Partial<R, W, B, const N: usize> = (Live<Hidden<R, W, N>, R, B>, Shard<N>);
 
 type Tile = Rows<32>;
-type Passes<R> = Symbol<Count<R, Tile>>;
+type Passes<R> = Symbol<Tiles<R, Tile>>;
 
 type Clusters = m![Tile / 16];
 type Slices<W> = m![Tile % 16 / 4, W / 128 # 64];

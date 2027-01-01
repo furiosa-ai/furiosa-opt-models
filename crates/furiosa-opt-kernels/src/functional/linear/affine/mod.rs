@@ -1,7 +1,6 @@
 //! Rows times transposed projection weights, with an optional per-output bias.
 
-use crate::functional::embedding::gather;
-use crate::functional::linear::{Linear, linear};
+use crate::functional::linear::Linear;
 use crate::functional::normalization;
 use crate::functional::normalization::{Cluster, FeatureSlices};
 use crate::primitives::order::{Lanes as _, Packets};
@@ -51,29 +50,6 @@ type Column<Rows> = m![Rows, Columns = 1 #{!} Columns];
 
 /// Each row's FP32 sum, held by every slice of both clusters.
 type Sums<Rows> = DmTensor<f32, m![1], Cluster, m![256], m![Rows, 1 # 8]>;
-
-/// Borrowed input rows and writable output rows for a runtime-sized affine projection.
-#[derive(DeviceSend)]
-pub struct Context<'a, D: Scalar, In: AxisName, Rows: AxisName> {
-    /// The live input rows of the compiled row envelope.
-    pub input: gather::Rows<'a, D, In, Rows>,
-    /// One writable FP32 row of output columns per input row.
-    pub output: HbmTensor<f32, m![1], m![Rows, Columns]>,
-}
-
-/// The live input rows of a context, into its output rows.
-impl<X: Readable, In: AxisName, Rows: AxisName> Linear
-    for (&mut Context<'_, X, In, Rows>, &Weights<In>, &Bias)
-{
-    type Output = ();
-
-    #[inline(always)]
-    fn execute(self, device: &mut Device) {
-        let (context, weight, bias) = self;
-        let (input, _) = context.input.stage(device);
-        linear(device, (&input, weight, bias, &mut context.output))
-    }
-}
 
 /// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
 /// is not empty, in FP32; columns past the weight rows are left as they were.
@@ -175,7 +151,6 @@ impl<X: Readable, In: AxisName, Rows: AxisName> Linear
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::functional::embedding::gather::{RowStorage, Rows};
     use crate::modules::linear::Linear;
     use crate::tensor::live;
     use crate::tests::{DEVICE, forward};
@@ -252,8 +227,8 @@ mod tests {
         features: &[f32],
         (weights, bias): (&[f32], &[f32]),
     ) {
-        let (live, labels) = (features.len() / Width::SIZE, weights.len() / Width::SIZE);
-        let source: RowStorage<Width, X> = upload(device, features).await;
+        let labels = weights.len() / Width::SIZE;
+        let input = upload::<m![{ Symbol<Envelope> }, Width], X>(device, features).await;
         let padded: Vec<f32> = bias
             .iter()
             .flat_map(|&offset| [offset, 0.0, 0.0, 0.0])
@@ -267,27 +242,18 @@ mod tests {
             },
         );
         let output = HbmBuffer::alloc(device, Envelope::SIZE * COLUMNS * size_of::<f32>()).unwrap();
-        let count = HostTensor::<i32, m![1]>::from_vec([live as i32]);
-        let mut context = Context::<X, Width, Envelope> {
-            input: Rows {
-                source: &source,
-                count: count.to_hbm(&mut device.pdma).await.unwrap(),
-                shape: PhantomData,
-            },
-            output: output.alias(..).unwrap().try_into().unwrap(),
-        };
-        launch(forward, (&mut *device, &head, &mut context))
+        let mut scores: HbmTensor<f32, m![1], m![{ Symbol<Envelope> }, Columns]> =
+            output.try_into().unwrap();
+        launch(forward, (&mut *device, &head, (&input[0], &mut scores)))
             .await
             .unwrap();
-        let scores: HbmTensor<f32, m![1], m![{ Symbol<Envelope> }, Columns]> =
-            output.try_into().unwrap();
         let scores = scores
             .to_host::<m![{ Symbol<Envelope> }, Columns]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
         let form = any::type_name::<X>();
-        for row in 0..live {
+        for row in 0..Envelope::SIZE {
             for label in 0..labels {
                 let expected = features[row * Width::SIZE..][..Width::SIZE]
                     .iter()
@@ -298,7 +264,7 @@ mod tests {
                 assert_eq!(
                     scores[row * COLUMNS + label],
                     expected,
-                    "{form} features, {labels} labels, row {row} of {live}, label {label}"
+                    "{form} features, {labels} labels, row {row}, label {label}"
                 );
             }
         }
@@ -306,10 +272,10 @@ mod tests {
 
     /// Fixtures for `X` features: FP32 values carry bits BF16 drops in every bias and in exactly
     /// one factor of each product, the features when they are FP32, else the coefficients.
-    fn fixtures<X: Exact>(rows: usize, labels: usize) -> [Vec<f32>; 3] {
+    fn fixtures<X: Exact>(labels: usize) -> [Vec<f32>; 3] {
         let fine = X::BITS == 32;
         [
-            values(rows * Width::SIZE, 0x2545_f491_4f6c_dd1d, fine),
+            values(Envelope::SIZE * Width::SIZE, 0x2545_f491_4f6c_dd1d, fine),
             values(
                 labels * Width::SIZE,
                 0x9e37_79b9_7f4a_7c15 ^ labels as u64,
@@ -319,23 +285,19 @@ mod tests {
         ]
     }
 
-    /// Every label count from one to the compiled columns, with and without a bias, for one live
-    /// row up to a whole envelope.
+    /// Every label count from one to the compiled columns, with and without a bias.
     async fn forms<X: Exact>(device: &mut Device) {
         for labels in [1, 2, 3, 255, 256] {
-            let [features, weights, bias] = fixtures::<X>(Envelope::SIZE, labels);
-            for live in [1, 5, 64] {
-                for bias in [&bias[..], &[]] {
-                    let rows = &features[..live * Width::SIZE];
-                    check::<X>(device, rows, (&weights, bias)).await;
-                }
+            let [features, weights, bias] = fixtures::<X>(labels);
+            for bias in [&bias[..], &[]] {
+                check::<X>(device, &features, (&weights, bias)).await;
             }
         }
     }
 
-    /// Live scores equal each label's FP32 dot product plus bias exactly.
+    /// Scores equal each label's FP32 dot product plus bias exactly.
     #[tokio::test(flavor = "current_thread")]
-    async fn scores_live_rows() {
+    async fn scores_every_row() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         forms::<bf16>(&mut device).await;
@@ -348,7 +310,7 @@ mod tests {
     async fn keeps_head_parameters() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let [features, weights, bias] = fixtures::<f32>(5, 3);
+        let [features, weights, bias] = fixtures::<f32>(3);
         let mut weight = weights.clone();
         weight[Width::SIZE + 7] += 0.25;
         let mut offset = bias.clone();

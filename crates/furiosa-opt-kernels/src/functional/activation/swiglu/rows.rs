@@ -12,8 +12,6 @@
 
 use super::{GateUp, Term};
 use crate::functional::activation::Swiglu;
-use crate::functional::linear::rows::RowBlock;
-use crate::functional::linear::tiling::BAND;
 use crate::functional::shape::Tiles;
 use crate::primitives::order::Packets;
 use crate::primitives::stage::Stash;
@@ -22,6 +20,23 @@ use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::live::{Live, Rows};
 use crate::tensor::{Chip, dm, prelude::*, view};
 use core::marker::PhantomData;
+
+/// Rows of a band, which a projection writes at a time.
+const BAND: usize = 64;
+
+/// The rows of a tile of whole envelopes: 256, or 128 when the rows come in no blocks of 256.
+#[derive(Clone, Debug)]
+pub(crate) struct RowBlock<R>(PhantomData<R>);
+
+impl<R: AxisName> AxisName for RowBlock<R> {
+    const NAME: Ident = Ident::new("RowBlock");
+    const SIZE: usize = if R::SIZE.is_multiple_of(256) {
+        256
+    } else {
+        assert!(R::SIZE.is_multiple_of(128), "rows come in blocks of 128");
+        128
+    };
+}
 
 /// The rows of one tile, both clusters': the rows of `U`.
 #[derive(Clone, Debug)]

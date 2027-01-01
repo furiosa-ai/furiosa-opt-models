@@ -3,7 +3,7 @@
 //! for another chip's rows.
 
 use crate::functional::elementwise::add;
-use crate::functional::linear::panels::Count;
+use crate::functional::shape::Tiles;
 use crate::primitives::order::Packets;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::{dm, hbm, prelude::*, scalar::Readable, view};
@@ -81,7 +81,7 @@ pub trait AllGather<Out> {
 }
 
 /// The passes of a sum of rows.
-type Passes<R, W> = Symbol<Count<R, Tile<R, W>>>;
+type Passes<R, W> = Symbol<Tiles<R, Tile<R, W>>>;
 
 impl<const N: usize> Shard<N> {
     /// The chips' `input` summed in FP32, a pair of chips a round.

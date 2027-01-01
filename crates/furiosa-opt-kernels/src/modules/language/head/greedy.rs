@@ -1,8 +1,9 @@
 //! The head that chooses each kept row's token: its vocabulary scores and their first maximum.
 
 use crate::Module;
-use crate::functional::linear;
-use crate::functional::linear::stream::{Columns, Pass};
+use crate::functional::linear::argmax;
+use crate::functional::linear::argmax::Selected;
+use crate::functional::linear::argmax::projected::{Columns, Pass};
 use crate::functional::normalization::Spread;
 use crate::modules::language::Argmax;
 use crate::modules::linear::Linear;
@@ -77,12 +78,18 @@ impl<H: AxisName, V: AxisName, R: AxisName, Chips: M + 'static> Module<&Spread<H
         Argmax<V, Chips, Columns<H, V, i32, Chips>>,
     >
 {
-    type Output = linear::argmax::Selected<R, Chips>;
+    type Output = Selected<R, Chips>;
 
     fn forward(&self, device: &mut Device, input: &Spread<H, R, Chips>) -> Self::Output {
-        let mut candidates = self.argmax.candidates::<R>();
-        self.head.forward(&mut *device, (input, &mut candidates));
-        self.argmax.forward(device, candidates)
+        argmax(
+            device,
+            (
+                input,
+                self.head.weight,
+                &self.head.bias,
+                &self.argmax.indices,
+            ),
+        )
     }
 }
 

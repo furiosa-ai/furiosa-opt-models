@@ -8,7 +8,6 @@ use core::marker::PhantomData;
 pub use phases::{Adjacent, Frequencies};
 pub use table::SplitHalf;
 
-mod normalized;
 mod phases;
 mod resident;
 mod rows;

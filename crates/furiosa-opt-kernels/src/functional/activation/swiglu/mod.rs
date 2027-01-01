@@ -225,21 +225,16 @@ impl<D: Float, Chips: M, Cluster: M, Slice: Cells, Elem: Cells> Swiglu
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::Module;
-    use crate::functional::attention::geometry::Hidden;
     use crate::functional::normalization;
     use crate::modules::activation::SwiGlu;
-    use crate::modules::feedforward::Mlp;
-    use crate::modules::linear::Linear;
-    use crate::tensor::{Chip, Parameter, Weight, live::Rows};
+    use crate::tensor::{Chip, live::Rows};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
     struct Fixture;
-
-    type RowsMlp<H, I> = Mlp<Linear<Weight<H, GateUp<I>>>, SwiGlu, Linear<Weight<I, H>>>;
 
     impl Fixture {
         fn silu(x: f64) -> f64 {
@@ -291,221 +286,6 @@ pub(crate) mod tests {
             }
         }
     }
-    /// The MLP over `R` rows in HBM: `checked` rows match the reference with BF16 gate, up, SiLU
-    /// and product, within 2 % of each row's RMS.
-    impl Fixture {
-        async fn rows_mlp_matches<R: AxisName>(checked: &[usize]) {
-            let _lease = DEVICE.lock().await;
-            type H = Hidden<5376>;
-            type I = Intermediate<14336>;
-            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-            let random = normalization::tests::random;
-            let (hidden, width) = (H::SIZE, I::SIZE);
-            let inputs = random(R::SIZE * hidden, 0x2545_f491_4f6c_dd1d);
-            let up_weight = random(2 * width * hidden, 0x9e37_79b9_7f4a_7c15);
-            let down_weight = random(hidden * width, 0x0123_4567_89ab_cdef);
-            let widened = |values: &[bf16]| values.iter().map(|v| v.to_f32()).collect::<Vec<f32>>();
-            let (x, w1, w2) = (widened(&inputs), widened(&up_weight), widened(&down_weight));
-            let up: Linear<Weight<H, GateUp<I>>> = Linear::new(
-                Parameter::new(
-                    HostTensor::<bf16, m![{ Symbol<GateUp<I>> }, H]>::from_vec(up_weight)
-                        .to_hbm(&mut device.pdma)
-                        .await
-                        .unwrap(),
-                ),
-                (),
-            );
-            let down: Linear<Weight<I, H>> = Linear::new(
-                Parameter::new(
-                    HostTensor::<bf16, m![H, I]>::from_vec(down_weight)
-                        .to_hbm(&mut device.pdma)
-                        .await
-                        .unwrap(),
-                ),
-                (),
-            );
-            let mlp: RowsMlp<H, I> = Mlp {
-                fc1: up,
-                activation: SwiGlu,
-                fc2: down,
-            };
-            let input = HostTensor::<bf16, m![R, H]>::from_vec(inputs)
-                .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
-                .await
-                .unwrap();
-            let output = launch(mlp_rows, (&mut device, &mlp, &input))
-                .await
-                .unwrap()
-                .to_host::<m![R, H]>(&mut device.pdma)
-                .await
-                .unwrap()
-                .into_vec();
-            let dot = |a: &[f32], b: &[f32]| -> f64 {
-                a.iter()
-                    .zip(b)
-                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                    .sum()
-            };
-            for &row in checked {
-                let x = &x[row * hidden..][..hidden];
-                let product: Vec<f32> = (0..width)
-                    .map(|j| {
-                        let gate = Self::rounded(dot(x, &w1[j * hidden..][..hidden]));
-                        let up = Self::rounded(dot(x, &w1[(width + j) * hidden..][..hidden]));
-                        Self::rounded(Self::rounded(Self::silu(gate)) * up) as f32
-                    })
-                    .collect();
-                let expected: Vec<f64> = (0..hidden)
-                    .map(|o| dot(&product, &w2[o * width..][..width]))
-                    .collect();
-                let rms = (expected.iter().map(|e| e * e).sum::<f64>() / hidden as f64).sqrt();
-                for (column, expected) in expected.iter().enumerate() {
-                    let got = f64::from(output[row * hidden + column].to_f32());
-                    assert!(
-                        (got - expected).abs() <= 0.02 * rms,
-                        "row {row} column {column}: {got} vs {expected} (row rms {rms})"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The MLP over `R` rows in HBM with the gated MLP oracle's sparse weights: every row matches
-    /// the oracle within 3 % and one BF16 ulp of every summed term.
-    impl Fixture {
-        async fn oracle_matches<H: AxisName, I: AxisName, R: AxisName>() {
-            let _lease = DEVICE.lock().await;
-            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-            let [gate, up, down] = weights(H::SIZE, I::SIZE);
-            let up =
-                HostTensor::<bf16, m![{ Symbol<GateUp<I>> }, H]>::from_vec([gate, up].concat())
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-            let down = HostTensor::<bf16, m![H, I]>::from_vec(down)
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            let mlp: RowsMlp<H, I> = Mlp {
-                fc1: Linear::new(Parameter::new(up), ()),
-                activation: SwiGlu,
-                fc2: Linear::new(Parameter::new(down), ()),
-            };
-            let inputs = inputs(R::SIZE, H::SIZE);
-            let expected = oracle(&inputs, H::SIZE, I::SIZE);
-            let input = HostTensor::<bf16, m![R, H]>::from_vec(inputs)
-                .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
-                .await
-                .unwrap();
-            let output = launch(mlp_rows, (&mut device, &mlp, &input))
-                .await
-                .unwrap()
-                .to_host::<m![R, H]>(&mut device.pdma)
-                .await
-                .unwrap()
-                .into_vec();
-            for (index, (got, &(expected, ulps))) in output.iter().zip(&expected).enumerate() {
-                let got = got.to_f32();
-                assert!(
-                    (got - expected).abs() <= 0.03 * expected.abs().max(1.0) + ulps,
-                    "row {} column {}: {got} vs {expected}",
-                    index / H::SIZE,
-                    index % H::SIZE
-                );
-            }
-        }
-    }
-
-    /// Each down row reads one channel in each of this many equal ranges of the intermediate width.
-    const PARTS: usize = 8;
-
-    fn coefficient(term: usize, row: usize, column: usize) -> bf16 {
-        bf16::from_f32(((row * 31 + column * 13 + term * 47) % 37) as f32 / 16.0 - 1.125)
-    }
-
-    /// The hidden columns every gate and up row reads.
-    fn columns(hidden: usize) -> [usize; 6] {
-        [
-            0,
-            129,
-            hidden / 4 - 1,
-            hidden / 2,
-            3 * hidden / 4 + 1,
-            hidden - 1,
-        ]
-    }
-
-    fn channel(intermediate: usize, row: usize, part: usize) -> usize {
-        let range = intermediate / PARTS;
-        part * range + (row * 17 + part * 131) % range
-    }
-
-    pub(crate) fn inputs(rows: usize, hidden: usize) -> Vec<bf16> {
-        (0..rows)
-            .flat_map(|row| {
-                (0..hidden).map(move |column| {
-                    bf16::from_f32(
-                        ((row * 19 + column * 29 + row * column % 17) % 113) as f32 / 64.0 - 0.875,
-                    )
-                })
-            })
-            .collect()
-    }
-
-    /// `down(silu(gate x) * up x)` of every row: the gate, up, SiLU and product each round to
-    /// BF16 and the down projection sums in FP32, within one BF16 ulp of every summed term.
-    pub(crate) fn oracle(inputs: &[bf16], hidden: usize, intermediate: usize) -> Vec<(f32, f32)> {
-        let rounded = |value: f32| bf16::from_f32(value).to_f32();
-        inputs
-            .chunks_exact(hidden)
-            .flat_map(|row| {
-                let activated = move |channel: usize| {
-                    let term = |term: usize| {
-                        columns(hidden)
-                            .iter()
-                            .enumerate()
-                            .map(|(index, &column)| {
-                                row[column].to_f32() * coefficient(term, channel, index).to_f32()
-                            })
-                            .sum::<f32>()
-                    };
-                    let gate = rounded(term(0));
-                    rounded(rounded(gate / (1.0 + (-gate).exp())) * rounded(term(1)))
-                };
-                (0..hidden).map(move |output| {
-                    (0..PARTS)
-                        .map(|part| {
-                            let term = activated(channel(intermediate, output, part))
-                                * coefficient(2, output, part).to_f32();
-                            (term, term.abs() / 128.0)
-                        })
-                        .fold((0.0, 0.0), |(sum, ulps), (term, ulp)| {
-                            (sum + term, ulps + ulp)
-                        })
-                })
-            })
-            .collect()
-    }
-
-    /// The gate, up and down coefficients `oracle` reads, every other coefficient zero.
-    pub(crate) fn weights(hidden: usize, intermediate: usize) -> [Vec<bf16>; 3] {
-        let [mut gate, mut up] = [0, 1].map(|_| vec![bf16::from_f32(0.0); intermediate * hidden]);
-        for channel in 0..intermediate {
-            for (index, column) in columns(hidden).into_iter().enumerate() {
-                gate[channel * hidden + column] = coefficient(0, channel, index);
-                up[channel * hidden + column] = coefficient(1, channel, index);
-            }
-        }
-        let mut down = vec![bf16::from_f32(0.0); hidden * intermediate];
-        for row in 0..hidden {
-            for part in 0..PARTS {
-                down[row * intermediate + channel(intermediate, row, part)] =
-                    coefficient(2, row, part);
-            }
-        }
-        [gate, up, down]
-    }
-
     #[device(chip = 1)]
     fn gated_rows<I: AxisName, R: AxisName>(
         device: &mut Device,
@@ -513,33 +293,9 @@ pub(crate) mod tests {
     ) -> HbmTensor<bf16, Chip, m![R, I]> {
         Module::forward(&SwiGlu, device, input)
     }
-    #[device(chip = 1)]
-    fn mlp_rows<H: AxisName, I: AxisName, R: AxisName>(
-        device: &mut Device,
-        mlp: &RowsMlp<H, I>,
-        input: &HbmTensor<bf16, Chip, m![R, H]>,
-    ) -> HbmTensor<bf16, Chip, m![R, H]> {
-        mlp.forward(device, input)
-    }
     /// Rows in HBM take `bf16(bf16(silu(gate)) * up)` of their two halves, the SiLU rounded first.
     #[tokio::test(flavor = "current_thread")]
     async fn rows_in_hbm_round_the_silu_first() {
         Fixture::gated_rows_match::<Rows<128>>(1).await;
-    }
-    /// Four rows at the ends of the first two tiles through the whole MLP.
-    #[tokio::test(flavor = "current_thread")]
-    async fn rows_mlp_matches_the_reference() {
-        Fixture::rows_mlp_matches::<Rows<128>>(&[0, 63, 64, 127]).await;
-    }
-
-    /// Each decoder width's MLP over rows matches the gated MLP's oracle.
-    #[tokio::test(flavor = "current_thread")]
-    async fn rows_mlp_matches_the_oracle_at_every_width() {
-        Fixture::oracle_matches::<Hidden<1024>, Intermediate<3072>, Rows<128>>().await;
-        Fixture::oracle_matches::<Hidden<2048>, Intermediate<6144>, Rows<128>>().await;
-        Fixture::oracle_matches::<Hidden<2560>, Intermediate<9728>, Rows<128>>().await;
-        Fixture::oracle_matches::<Hidden<4096>, Intermediate<12288>, Rows<128>>().await;
-        Fixture::oracle_matches::<Hidden<4096>, Intermediate<14336>, Rows<128>>().await;
-        Fixture::oracle_matches::<Hidden<5120>, Intermediate<25600>, Rows<128>>().await;
     }
 }
