@@ -4,14 +4,15 @@
 use super::packing::{AudioRows, JointRows, Packing, TextRows, VideoRows, positions::Positions};
 use super::{condition, occupied};
 use crate::{Error, Tensor};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::RowInputs;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::block::{
     self, Chip, ChipAxis, Head, JoinedCap, KeySpan, KeySpans, LocalCap, ModRows, Ones, Row,
     RowTile, Time, TimeFeatures,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Chips, Denoiser, Width};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{RowInputs, RowLayout};
 use furiosa_opt_kernels::tensor::{memory::Dram, scalar::Index};
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 use tokio::sync::OnceCell;
 
@@ -19,7 +20,6 @@ use tokio::sync::OnceCell;
 /// `packing`, and its encoded rows.
 pub(crate) struct Prompt {
     packing: Packing,
-    rows: RowLayout<JointRows, TextRows, AudioRows, VideoRows>,
     positions: Positions,
     condition: Tensor,
 }
@@ -34,7 +34,6 @@ impl Prompt {
     ) -> Result<Self, Error> {
         Ok(Self {
             packing,
-            rows: packing.row_layout()?,
             positions: Positions::new(packing, positions, theta)?,
             condition,
         })
@@ -45,9 +44,17 @@ impl Prompt {
     pub(crate) async fn to_device(&self, device: &mut Device) -> Result<Request, Error> {
         let rotation = self.positions.low().iter();
         let rotation: Vec<_> = rotation.map(|v| bf16::from_bits(v.to_bits())).collect();
+        let mut counts = Vec::new();
+        for count in self.packing.counts() {
+            let count = HostTensor::<i32, m![1]>::from_vec([count]);
+            counts.push(count.to_hbm(&mut device.pdma).await?);
+        }
         Ok(Request {
             packing: self.packing,
-            rows: Rows::upload(device, &self.rows).await?,
+            rows: Rows {
+                counts: (counts.try_into()).unwrap_or_else(|_| unreachable!("one tensor a count")),
+                shape: PhantomData,
+            },
             joint: Self::upload(device, &self.packing, &rotation).await?,
             condition: Mutex::new(Some(self.condition.clone())),
             text: OnceCell::new(),

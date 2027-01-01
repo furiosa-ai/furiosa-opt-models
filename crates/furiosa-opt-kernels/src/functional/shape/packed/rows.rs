@@ -1,25 +1,19 @@
-//! Checked transfers from three source allocations into one row prefix.
+//! Transfers between three source allocations and one row prefix.
 
-use crate::Error;
 use crate::functional::shape::packed::Rows;
 use crate::functional::shape::{Cat, Run, cat};
-use crate::primitives::contramap::{Fill, upload};
+use crate::primitives::contramap::Fill;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::{hbm, live::Live, prelude::*, scalar::Index, view};
 use core::fmt;
 use core::marker::PhantomData;
-use std::ops::Range;
 
 /// Transfers from three input allocations into nonoverlapping, ordered destinations
 /// within `R`'s work prefix. Source capacities are types; copy lengths and offsets are rows.
 ///
-/// The constructor checks the caller's declared initialized source intervals. Like [`Live`],
-/// this describes initialized storage, rather than inspecting its values. Intentional source
-/// padding inside a copied interval is preserved, including its exact BF16 bits. [`cat`] initializes
-/// every gap inside the work prefix to positive zero; rows past work remain untouched.
-///
-/// This is transfer geometry only. A model derives it from its request packing; it carries no
-/// modulation rows, valid-token counts, attention layout, or model-specific rounding rules.
+/// [`RowInputs::read`] bounds every copy by its allocations. Source padding inside a copied
+/// interval is preserved, including its exact BF16 bits. [`cat`] initializes every gap inside the
+/// work prefix to positive zero; rows past work remain untouched.
 pub struct RowLayout<R, First, Second, Third> {
     source: [usize; 3],
     rows: [usize; 3],
@@ -28,89 +22,7 @@ pub struct RowLayout<R, First, Second, Third> {
     shape: PhantomData<(R, First, Second, Third)>,
 }
 
-impl<R, T, A, V> Copy for RowLayout<R, T, A, V> {}
-
-impl<R, T, A, V> Clone for RowLayout<R, T, A, V> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> fmt::Debug for RowLayout<R, T, A, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RowLayout")
-            .field("copies", &self.copies())
-            .field("work_rows", &self.work)
-            .field("capacity", &R::SIZE)
-            .finish()
-    }
-}
-
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowLayout<R, T, A, V> {
-    /// Check initialized intervals and `(source range, destination start)` pairs in source order.
-    /// Empty copies, gaps, nonzero source starts and exact endpoints are supported. Device execution
-    /// additionally requires transfer layouts supported by the compiler.
-    ///
-    /// Rejects reversed/out-of-capacity ranges, reads outside initialized sources, overlapping
-    /// or out-of-order destinations, overflow, and writes outside the bounded work prefix.
-    pub fn try_new(
-        initialized: [Range<usize>; 3],
-        copies: [(Range<usize>, usize); 3],
-        work_rows: usize,
-    ) -> Result<Self, Error> {
-        if work_rows > R::SIZE {
-            return Err(Error::invalid(format!(
-                "work_rows: {work_rows} exceeds capacity {}",
-                R::SIZE
-            )));
-        }
-        let capacities = [T::SIZE, A::SIZE, V::SIZE];
-        let mut previous = 0;
-        for index in 0..3 {
-            let ready = &initialized[index];
-            let (from, at) = &copies[index];
-            if ready.start > ready.end || ready.end > capacities[index] {
-                return Err(Error::invalid(format!(
-                    "initialized[{index}]: {ready:?} exceeds source capacity {}",
-                    capacities[index]
-                )));
-            }
-            if from.start > from.end || from.start < ready.start || from.end > ready.end {
-                return Err(Error::invalid(format!(
-                    "copies[{index}]: {from:?} is outside initialized source {ready:?}"
-                )));
-            }
-            let end = at.checked_add(from.end - from.start).ok_or_else(|| {
-                Error::invalid(format!(
-                    "copies[{index}]: destination endpoint overflows usize"
-                ))
-            })?;
-            if *at < previous || end > work_rows {
-                return Err(Error::invalid(format!(
-                    "copies[{index}]: destination {at}..{end} overlaps preceding rows or exceeds work {work_rows}"
-                )));
-            }
-            previous = end;
-        }
-        Ok(Self {
-            source: std::array::from_fn(|i| copies[i].0.start),
-            rows: std::array::from_fn(|i| copies[i].0.end - copies[i].0.start),
-            destination: copies.map(|(_, at)| at),
-            work: work_rows,
-            shape: PhantomData,
-        })
-    }
-
-    /// The checked source ranges and their destination starts, in source order.
-    pub fn copies(&self) -> [(Range<usize>, usize); 3] {
-        std::array::from_fn(|i| {
-            (
-                self.source[i]..self.source[i] + self.rows[i],
-                self.destination[i],
-            )
-        })
-    }
-
     /// All initialized destination rows, including gaps cleared by [`cat`].
     pub fn work(&self) -> Live<(), R> {
         Live::all().subrange(0, self.work)
@@ -129,25 +41,8 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowLayout<R, T, A, V> {
         ]
     }
 
-    fn counts(&self) -> Result<[i32; 10], Error> {
-        let mut result = [0; 10];
-        for (index, count) in self
-            .source
-            .into_iter()
-            .chain(self.rows)
-            .chain(self.destination)
-            .chain([self.work])
-            .enumerate()
-        {
-            result[index] = i32::try_from(count).map_err(|_| {
-                Error::invalid(format!("row_counts[{index}]: {count} does not fit I32"))
-            })?;
-        }
-        Ok(result)
-    }
-
-    // Transport is immutable and only created from checked layouts. Bound even malformed counts
-    // to physical source/destination allocations; a valid encoding is preserved exactly.
+    /// Bounds the counts to the source and destination allocations; copies that lie within them, in
+    /// order, are preserved exactly.
     fn bounded(source: [usize; 3], rows: [usize; 3], destination: [usize; 3], work: usize) -> Self {
         let work = work.min(R::SIZE);
         let first = Self::clip(source[0], rows[0], destination[0], T::SIZE, work, 0);
@@ -177,12 +72,14 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowLayout<R, T, A, V> {
     }
 }
 
-/// Request-owned transport for one checked transfer layout. Decode once at a device entry and
-/// pass that local layout to the join or extraction. Counts are rows.
+/// One layout's counts of rows as a request holds them. Decode once at a device entry and pass that
+/// local layout to the join or extraction.
 #[derive(DeviceSend)]
 pub struct RowInputs<R, First, Second, Third, Chips: M = m![1]> {
-    counts: [Index<Chips>; 10],
-    shape: PhantomData<(R, First, Second, Third)>,
+    /// The first row each source's copy reads, the rows it copies and where they land, three each in
+    /// source order; then the rows of the work prefix.
+    pub counts: [Index<Chips>; 10],
+    pub shape: PhantomData<(R, First, Second, Third)>,
 }
 
 impl<R, T, A, V, C: M> fmt::Debug for RowInputs<R, T, A, V, C> {
@@ -194,25 +91,6 @@ impl<R, T, A, V, C: M> fmt::Debug for RowInputs<R, T, A, V, C> {
 }
 
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A, V, C> {
-    /// Validate transport sizes before any transfer. Retain the result until its launches finish.
-    pub async fn upload(
-        device: &mut Device,
-        layout: &RowLayout<R, T, A, V>,
-    ) -> Result<Self, Error> {
-        let counts = layout.counts()?;
-        let mut values = Vec::with_capacity(10);
-        for count in counts {
-            values.push(upload(device, &HostTensor::<i32, m![1]>::from_vec([count])).await?);
-        }
-        let counts = values
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("ten row counts were uploaded"));
-        Ok(Self {
-            counts,
-            shape: PhantomData,
-        })
-    }
-
     /// Read each count once, with bounds supplied by the typed allocations. No source tensor is
     /// read here and no work is re-rounded. A local layout can be shared by all transfer consumers.
     pub fn read(&self) -> RowLayout<R, T, A, V> {
@@ -441,68 +319,5 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
                 contramap::<_, { Transport::Tdma }, (), _>(device, (zero.view(), target));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tensor::live;
-
-    type Layout = RowLayout<live::Rows<1024>, live::Rows<1024>, live::Rows<64>, live::Rows<128>>;
-
-    /// Copies that read uninitialized rows, overlap or pass the work are each refused by name.
-    #[test]
-    fn refuses_uninitialized_sources_and_invalid_destination_geometry() {
-        let base = [(0..16, 0), (0..16, 16), (0..16, 32)];
-        for (ready, copies, work, reason) in [
-            ([0..16, 0..16, 0..16], base.clone(), 1025, "work_rows"),
-            ([0..1025, 0..16, 0..16], base.clone(), 64, "initialized[0]"),
-            ([0..16, 0..65, 0..16], base.clone(), 64, "initialized[1]"),
-            ([0..16, 0..16, 0..129], base.clone(), 64, "initialized[2]"),
-            (
-                [1..16, 0..16, 0..16],
-                base.clone(),
-                64,
-                "outside initialized",
-            ),
-            (
-                [0..15, 0..16, 0..16],
-                base.clone(),
-                64,
-                "outside initialized",
-            ),
-            (
-                [0..16, 0..16, 0..16],
-                [(Range { start: 1, end: 0 }, 0), (0..16, 16), (0..16, 32)],
-                64,
-                "outside initialized",
-            ),
-            (
-                [0..16, 0..16, 0..16],
-                [(0..16, 0), (0..16, 15), (0..16, 32)],
-                64,
-                "overlaps",
-            ),
-            (
-                [0..16, 0..16, 0..16],
-                [(0..16, 0), (0..16, 32), (0..16, 16)],
-                64,
-                "overlaps",
-            ),
-            ([0..16, 0..16, 0..16], base.clone(), 47, "exceeds work"),
-            (
-                [0..16, 0..16, 0..16],
-                [(0..16, usize::MAX), (0..16, 16), (0..16, 32)],
-                64,
-                "overflows",
-            ),
-        ] {
-            let error = Layout::try_new(ready, copies, work).unwrap_err();
-            assert!(matches!(error, Error::Invalid(_)), "{error}");
-            assert!(error.to_string().contains(reason), "{error}");
-        }
-        let reversed = Range { start: 16, end: 0 };
-        assert!(Layout::try_new([reversed, 0..16, 0..16], base, 64).is_err());
     }
 }

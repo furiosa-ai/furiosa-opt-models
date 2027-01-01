@@ -106,10 +106,11 @@ mod row_tests {
 
     use crate::functional::collective::Shard;
     use crate::functional::shape::cat;
-    use crate::functional::shape::packed::{RowInputs, RowLayout, Rows};
+    use crate::functional::shape::packed::{RowInputs, Rows};
     use crate::tensor::live;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
+    use std::marker::PhantomData;
     use std::ops::Range;
 
     type Chips = m![{ Symbol<Shard<4>> }];
@@ -122,6 +123,26 @@ mod row_tests {
         initialized: [Range<usize>; 3],
         copies: [(Range<usize>, usize); 3],
         work: usize,
+    }
+
+    impl Case {
+        /// The case's copies and work as a launch reads them.
+        async fn upload<R, T, A, V>(&self, device: &mut Device) -> Header<R, T, A, V> {
+            let copies = self.copies.iter();
+            let words = (copies.clone().map(|(from, _)| from.start))
+                .chain(copies.clone().map(|(from, _)| from.len()))
+                .chain(copies.map(|(_, at)| *at))
+                .chain([self.work]);
+            let mut counts = Vec::new();
+            for word in words {
+                let count = HostTensor::<i32, m![1]>::from_vec([word as i32]);
+                counts.push(count.to_hbm(&mut device.pdma).await.unwrap());
+            }
+            RowInputs {
+                counts: counts.try_into().unwrap(),
+                shape: PhantomData,
+            }
+        }
     }
 
     #[device(chip = 4)]
@@ -217,7 +238,7 @@ mod row_tests {
 
     async fn cases<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
         device: &mut Device,
-        cases: &[(Case, RowLayout<R, T, A, V>)],
+        cases: &[Case],
     ) {
         let mut expected: Vec<_> = (0..4)
             .flat_map(|chip| {
@@ -228,8 +249,8 @@ mod row_tests {
             .collect();
         // Reuse the same allocation while work grows and shrinks, without resetting its tail.
         let mut output = upload::<R, Width>(device, expected.clone()).await;
-        for (case_index, (case, layout)) in cases.iter().enumerate() {
-            let header = Header::upload(device, layout).await.unwrap();
+        for (case_index, case) in cases.iter().enumerate() {
+            let header = case.upload::<R, T, A, V>(device).await;
             let values = |modality: usize, capacity: usize| {
                 (0..4).flat_map(move |chip| {
                     (0..capacity).flat_map(move |row| {
@@ -346,8 +367,6 @@ mod row_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn checked_join_split_preserve_addresses_and_work_guards() {
         let _lease = crate::tests::DEVICE.lock().await;
-        type Transfers =
-            RowLayout<live::Rows<10496>, live::Rows<512>, live::Rows<112>, live::Rows<9328>>;
         let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let requests =
             [(32, 9472), (48, 9728), (512, 9984), (16, 9472), (32, 9472)].map(|(text, work)| {
@@ -362,13 +381,11 @@ mod row_tests {
             copies: [(0..0, 0), (0..0, 0), (0..0, 0)],
             work: 0,
         };
-        let requests: Vec<_> = (requests.into_iter().chain([empty]))
-            .map(|case| {
-                let rows =
-                    Transfers::try_new(case.initialized.clone(), case.copies.clone(), case.work);
-                (case, rows.unwrap())
-            })
-            .collect();
-        cases(&mut device, &requests).await;
+        let requests: Vec<_> = requests.into_iter().chain([empty]).collect();
+        cases::<live::Rows<10496>, live::Rows<512>, live::Rows<112>, live::Rows<9328>>(
+            &mut device,
+            &requests,
+        )
+        .await;
     }
 }

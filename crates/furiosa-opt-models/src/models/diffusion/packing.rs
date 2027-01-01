@@ -7,7 +7,6 @@
 pub(super) mod positions;
 
 use crate::Error;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::RowLayout;
 pub(super) use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
     AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS, VIDEO_ROWS,
 };
@@ -77,18 +76,24 @@ impl Packing {
         self.text_tokens + AUDIO_TOKENS + VIDEO_TOKENS
     }
 
-    /// Pack prepared per-chip text and media rows into the same allocation used by the blocks.
-    /// Sources must initialize each padded modality span, including text padding after its valid
-    /// tokens. Join clears the final work guard; the heads extract the same media spans.
-    pub(super) fn row_layout(
-        &self,
-    ) -> Result<RowLayout<JointRows, TextRows, AudioRows, VideoRows>, Error> {
-        let spans = self.spans().map(|(rows, _)| rows);
-        Ok(RowLayout::try_new(
-            spans.clone().map(|rows| 0..rows.len()),
-            spans.map(|rows| (0..rows.len(), rows.start)),
+    /// The words of a `RowInputs`: the text, audio and video rows of a part copied whole to where
+    /// they lie in it. A source holds its padding too, and the join clears the guard after them.
+    pub(super) fn counts(&self) -> [i32; 10] {
+        let [text, audio, video] = self.spans().map(|(rows, _)| rows);
+        // The compiled rows bound every count, so each fits I32.
+        [
+            0,
+            0,
+            0,
+            text.len(),
+            audio.len(),
+            video.len(),
+            text.start,
+            audio.start,
+            video.start,
             self.work_rows(),
-        )?)
+        ]
+        .map(|count| count as i32)
     }
 
     /// The token at `row` of `part`, counted in text, audio and video order as their positions are;
@@ -183,7 +188,18 @@ mod tests {
                 ),
                 (text, packed, work, keys)
             );
-            packing.row_layout().unwrap();
+        }
+    }
+
+    /// The kernels read three first rows, three counts and three destinations, then the work.
+    #[test]
+    fn lists_the_copies_in_the_order_a_launch_reads_them() {
+        for (tokens, counts) in [
+            (1, [0, 0, 0, 16, 112, 9328, 0, 16, 128, 9472]),
+            (129, [0, 0, 0, 48, 112, 9328, 0, 48, 160, 9728]),
+            (2048, [0, 0, 0, 512, 112, 9328, 0, 512, 624, 9984]),
+        ] {
+            assert_eq!(Packing::new(tokens).unwrap().counts(), counts);
         }
     }
 
