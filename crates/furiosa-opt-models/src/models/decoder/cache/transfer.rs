@@ -256,9 +256,9 @@ impl Layout {
 /// Page geometry used by a native host allocation.
 #[derive(Clone, Copy, Debug)]
 pub struct Pages {
-    pub bytes: usize,
-    pub count: usize,
-    pub total: usize,
+    bytes: usize,
+    count: usize,
+    total: usize,
 }
 
 impl Pages {
@@ -282,7 +282,26 @@ impl Pages {
         if page >= self.count {
             return Err(invalid("host page is outside the pool"));
         }
-        Ok(page * self.bytes..(page + 1) * self.bytes)
+        let start = page
+            .checked_mul(self.bytes)
+            .ok_or_else(|| invalid("host page start overflows usize"))?;
+        let end = page
+            .checked_add(1)
+            .and_then(|page| page.checked_mul(self.bytes))
+            .ok_or_else(|| invalid("host page end overflows usize"))?;
+        if end > self.total {
+            return Err(invalid("host page exceeds the pool allocation"));
+        }
+        Ok(start..end)
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn count(&self) -> usize {
+        self.count
+    }
+    pub fn total(&self) -> usize {
+        self.total
     }
     pub fn for_budget(bytes: usize, budget: usize) -> Result<usize, Error> {
         if bytes == 0 || budget == 0 {
@@ -296,6 +315,11 @@ pub enum ClaimError<E> {
     Closed,
     Busy,
     Transfer(E),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    Closed,
 }
 
 /// Submitted entry claims; callers supply the native completion operation.
@@ -335,10 +359,14 @@ impl<T: Clone> Pending<T> {
         }
         Ok(())
     }
-    pub fn record(&mut self, copies: &[Copy], transfer: T) {
+    pub fn record(&mut self, copies: &[Copy], transfer: T) -> Result<(), RecordError> {
+        if self.closed {
+            return Err(RecordError::Closed);
+        }
         for copy in copies {
             self.running.insert(copy.key, transfer.clone());
         }
+        Ok(())
     }
     pub fn close(&mut self, identity: impl Fn(&T) -> usize) -> Vec<T> {
         self.closed = true;
@@ -491,7 +519,7 @@ mod tests {
             )
             .unwrap();
         let mut pending = Pending::default();
-        pending.record(&copies, 7usize);
+        pending.record(&copies, 7usize).unwrap();
         let polls = Cell::new(0);
         assert!(
             pending
@@ -515,15 +543,25 @@ mod tests {
             pending.check(&copies, |id| *id, |_| Ok::<_, ()>(true)),
             Err(ClaimError::Closed)
         ));
+        assert_eq!(pending.record(&copies, 8usize), Err(RecordError::Closed));
+        assert_eq!(pending.close(|id| *id), Vec::<usize>::new());
     }
 
     #[test]
     fn geometry_checks_bounds_and_arithmetic() {
         let pages = Pages::new(16, 3).unwrap();
+        assert_eq!((pages.bytes(), pages.count(), pages.total()), (16, 3, 48));
         assert_eq!(pages.range(2).unwrap(), 32..48);
         assert!(pages.range(3).is_err());
         assert!(Pages::new(0, 1).is_err());
         assert!(Pages::new(16, usize::MAX).is_err());
         assert_eq!(Pages::for_budget(16, 47).unwrap(), 2);
+
+        let inconsistent = Pages {
+            bytes: usize::MAX,
+            count: 2,
+            total: usize::MAX,
+        };
+        assert!(inconsistent.range(1).is_err());
     }
 }

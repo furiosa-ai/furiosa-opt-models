@@ -4,7 +4,7 @@ use super::{Device, HostView, Submitted, Tensor, TensorMemory};
 use crate::Error;
 use crate::models::decoder::cache::{Cache, Spec};
 use furiosa_opt_models::{self as models, Dtype};
-use models::decoder::cache::transfer::{ClaimError, Layout, Pages, Pending, Route};
+use models::decoder::cache::transfer::{ClaimError, Layout, Pages, Pending, RecordError, Route};
 use pyo3::exceptions::{PyBlockingIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyModule, PyTuple};
@@ -129,7 +129,7 @@ impl PagePool {
     #[new]
     fn new(py: Python<'_>, buffer_bytes: usize, buffer_count: usize) -> Result<Self, Error> {
         let geometry = Pages::new(buffer_bytes, buffer_count)?;
-        let buffer = py.detach(|| furiosa_opt_std::prelude::HostBuffer::zero(geometry.total))?;
+        let buffer = py.detach(|| furiosa_opt_std::prelude::HostBuffer::zero(geometry.total()))?;
         let view = HostView::from(buffer);
         if !view.is_pinned(py) {
             return Err(PyRuntimeError::new_err(
@@ -153,11 +153,11 @@ impl PagePool {
         Pages::for_budget(buffer_bytes, budget_bytes).map_err(Into::into)
     }
     fn __len__(&self) -> usize {
-        self.geometry.count
+        self.geometry.count()
     }
     #[getter]
     fn buffer_bytes(&self) -> usize {
-        self.geometry.bytes
+        self.geometry.bytes()
     }
     #[getter]
     #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]", imports = ("furiosa_opt_models",)))]
@@ -180,11 +180,11 @@ impl PagePool {
             .collect())
     }
     fn regions(&self) -> Vec<(usize, usize)> {
-        (0..self.geometry.count)
+        (0..self.geometry.count())
             .map(|page| {
                 (
-                    self.address + page * self.geometry.bytes,
-                    self.geometry.bytes,
+                    self.address + page * self.geometry.bytes(),
+                    self.geometry.bytes(),
                 )
             })
             .collect()
@@ -447,7 +447,15 @@ impl PageCopies {
             device.download_views(py, tensors, hosts)?
         };
         let transfer = PageTransfer::owned(copy, owner);
-        self.pending.record(&plan, transfer.clone());
+        match self.pending.record(&plan, transfer.clone()) {
+            Ok(()) => {}
+            Err(RecordError::Closed) => {
+                transfer.wait(py)?;
+                return Err(PyRuntimeError::new_err(
+                    "cache page transfers are shut down",
+                ));
+            }
+        }
         Ok(transfer)
     }
 }
