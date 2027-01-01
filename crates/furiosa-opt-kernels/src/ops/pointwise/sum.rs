@@ -15,6 +15,26 @@ use furiosa_opt_std::prelude::*;
 #[derive(Clone, Default, DeviceSend, Transfer)]
 pub struct Sum<F>(pub F);
 
+/// Elementwise absolute difference, materializing the difference in the source element type
+/// before taking its magnitude.
+#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
+pub struct AbsoluteDifference;
+
+impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, Chips>)>
+    for AbsoluteDifference
+{
+    type Output = Rows<D, S, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        operands: &(Rows<D, S, Chips>, Rows<D, S, Chips>),
+    ) -> Self::Output {
+        let difference = super::subtract::Subtract.forward(&mut *device, operands);
+        super::abs::Abs.forward(device, &difference)
+    }
+}
+
 /// Each chip's sum in the first element of its eight-element vector.
 pub type Total<Chips> = HbmTensor<f32, Chips, m![1 # 8]>;
 
@@ -225,35 +245,16 @@ impl<S: M + 'static, G: M + 'static, A: Windowed<S, G>, B: Windowed<S, G>> Windo
 
 #[cfg(test)]
 mod tests {
-    use super::{Sum, Total};
+    use super::{AbsoluteDifference, Sum, Total};
     use crate::Module;
     use crate::ops::lanes::{Eight, Single};
     use crate::ops::pointwise::abs::Abs;
-    use crate::ops::pointwise::subtract::Subtract;
     use crate::ops::pointwise::subtract::tests::{
         Chips, Host, Part, ReferenceFeatures, ReferenceRows, rounding_terms, terms,
     };
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
-    #[derive(DeviceSend)]
-    struct AbsDiff(Subtract, Abs);
-
-    impl<D: super::Float, S: M + 'static, Chips: M>
-        Module<&(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>)> for AbsDiff
-    {
-        type Output = super::Rows<D, S, Chips>;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            input: &(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>),
-        ) -> Self::Output {
-            let difference = Module::forward(&self.0, &mut *device, input);
-            Module::forward(&self.1, device, &difference)
-        }
-    }
-
-    type Distance = (Sum<AbsDiff>, Sum<Abs>);
+    type Distance = (Sum<AbsoluteDifference>, Sum<Abs>);
     axes![Tail = 520];
 
     #[device(chip = 4)]
@@ -291,7 +292,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let distance = (Sum(AbsDiff(Subtract, Abs)), Sum(Abs));
+        let distance = (Sum(AbsoluteDifference), Sum(Abs));
         let (distances, norms) = launch(magnitudes, (&mut device, &distance, (&left, &right)))
             .await
             .unwrap();

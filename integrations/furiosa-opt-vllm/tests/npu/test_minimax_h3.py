@@ -1,4 +1,4 @@
-"""Opt-in full FL2VA text-to-video-and-audio generation through vLLM-Omni."""
+"""Full FL2VA text-to-video-and-audio generation through vLLM-Omni."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from integrations.h3 import (
     t2va_request,
 )
 
-from furiosa_opt_vllm.diffusion.inputs import CHIPS
+from furiosa_opt_vllm.diffusion.minimax_h3 import CHIPS
 
 
 @pytest.mark.filterwarnings(JIT_SCRIPT_DEPRECATION)

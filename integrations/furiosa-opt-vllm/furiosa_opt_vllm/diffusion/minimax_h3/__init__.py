@@ -17,6 +17,15 @@ FRAMES: Final = 124
 GRID: Final = (37, 24, 42)
 VIDEO: Final = 0
 AUDIO: Final = 2
+TEXT_VOCAB_SIZE: Final = 151936
+
+
+def text_ids(input_ids: torch.Tensor) -> torch.Tensor:
+    """Validate and format CPU tokenizer IDs before the one-way HBM upload."""
+    tokens = input_ids.to(dtype=torch.int32).reshape(-1).contiguous()
+    if not tokens.numel() or bool(((tokens < 0) | (tokens >= TEXT_VOCAB_SIZE)).any()):
+        raise ValueError("H3 text IDs must be nonempty and within the vocabulary")
+    return tokens
 
 
 class Rows(TypedDict):

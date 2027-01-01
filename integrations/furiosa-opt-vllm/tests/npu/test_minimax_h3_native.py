@@ -1,4 +1,4 @@
-"""Opt-in H3 external-reference and native callback contracts.
+"""H3 external-reference and native callback contracts.
 
 Run this module with --checkpoint PATH (local FL2VA directory or repository root),
 --references (the parent of the private reference tag directory, defaulting to the XDG cache), and
@@ -27,7 +27,7 @@ from integrations.h3 import JIT_SCRIPT_DEPRECATION
 from integrations.h3 import checkpoint as resolve_checkpoint
 from torch import nn
 
-from furiosa_opt_vllm.diffusion.inputs import CHIPS, Step
+from furiosa_opt_vllm.diffusion.minimax_h3 import CHIPS, Step
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -229,8 +229,8 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
 
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.diffusion.config import directory
-    from furiosa_opt_vllm.diffusion.runner import Adapter, Runner, compose, construct
+    from furiosa_opt_vllm.diffusion.minimax_h3.config import directory
+    from furiosa_opt_vllm.diffusion.minimax_h3.runner import Adapter, Runner, compose, construct
 
     del h3_distributed
     checkpoint = resolve_checkpoint(local_checkpoint)
@@ -338,9 +338,13 @@ def compare(
 def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
+    from furiosa_opt_vllm.diffusion.minimax_h3.session import _H3_SESSION
+
     request = recorded(h3_reference.inputs)
     with torch.inference_mode():
         _ = h3_pipeline.model.prepare_encode(request)
+        if _H3_SESSION not in request.extra:
+            pytest.fail("H3 request has no device session", pytrace=False)
         for _ in range(50):
             noise = h3_pipeline.model.denoise_step(
                 InputBatch.make_batch([request]), states=[request]
@@ -397,7 +401,7 @@ def h3_forward(h3_pipeline: Loaded) -> Forward:
 def test_submodules_match_full_denoiser(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     """Running `embed -> blocks[0..N] -> head` over device tensors matches `Denoiser.forward`."""
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.diffusion.runner import to_device, to_step
+    from furiosa_opt_vllm.diffusion.minimax_h3.runner import to_device, to_step
 
     native, device = h3_pipeline.transformer, h3_pipeline.device
     step = Step.parse(**h3_forward.kwargs)
@@ -430,3 +434,82 @@ def test_submodules_match_full_denoiser(h3_pipeline: Loaded, h3_forward: Forward
         torch.bfloat16,
         "text encoder",
     )
+
+
+@pytest.mark.local_checkpoint
+@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
+def test_h3_euler_matches_the_framework_fp32_step(
+    h3_pipeline: Loaded, h3_reference: H3Reference
+) -> None:
+    """The H3 device session follows the pinned FP32 operation order bit for bit."""
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as upstream
+    from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import (
+        minimax_h3_euler_eta0_step,
+        minimax_h3_rf_v_to_x0,
+    )
+
+    from furiosa_opt_vllm.diffusion.minimax_h3.runner import to_step
+    from furiosa_opt_vllm.diffusion.minimax_h3.session import _H3_SESSION
+
+    request = recorded(h3_reference.inputs)
+    with torch.inference_mode():
+        _ = h3_pipeline.model.prepare_encode(request)
+        branch = request.extra[upstream._STEP_BRANCH]
+        schedule = upstream._minimax_h3_step_schedule(request)
+        kwargs = branch.forward_kwargs(
+            video_rows=request.latents,
+            audio_rows=request.extra[upstream._STEP_AUDIO_ROWS],
+            t_video=schedule["t_video"],
+            t_audio=schedule["t_audio"],
+            imgvid_cond_timestep=schedule["imgvid_cond_timestep"],
+            audio_ref_cond_timestep=schedule["audio_ref_cond_timestep"],
+        )
+        step = Step.parse(**kwargs)
+        adapter = request.extra[upstream._STEP_TRANSFORMER]
+        metadata = adapter.conditioning(step)
+        output = adapter.denoiser.forward(adapter.npu, to_step(step, adapter.npu), metadata)
+        if output.audio is None:
+            pytest.fail("H3 denoiser returned no audio velocity tensor", pytrace=False)
+        video_velocity = torch.from_dlpack(output.video.to_host(adapter.npu))[step.selected]
+        audio_velocity = torch.from_dlpack(output.audio.to_host(adapter.npu))
+        video_x0 = minimax_h3_rf_v_to_x0(
+            step.video,
+            video_velocity,
+            torch.tensor(schedule["t_video"], dtype=torch.float32),
+        )
+        audio_x0 = minimax_h3_rf_v_to_x0(
+            step.audio,
+            audio_velocity,
+            torch.tensor(schedule["t_audio"], dtype=torch.float32),
+        )
+        expected_video = minimax_h3_euler_eta0_step(
+            step.video,
+            video_x0,
+            sigma_curr=schedule["sigma_video"],
+            sigma_next=schedule["sigma_video_next"],
+        )
+        expected_audio = minimax_h3_euler_eta0_step(
+            step.audio,
+            audio_x0,
+            sigma_curr=schedule["sigma_audio"],
+            sigma_next=schedule["sigma_audio_next"],
+        )
+
+        session = request.extra[_H3_SESSION]
+        _ = session.step(adapter, step)
+        assert session._session is not None
+        actual_video, actual_audio = session._session.to_host(adapter.npu)
+        try:
+            for actual, expected, name in (
+                (torch.from_dlpack(actual_video), expected_video, "video"),
+                (torch.from_dlpack(actual_audio), expected_audio, "audio"),
+            ):
+                if not torch.equal(actual, expected):
+                    max_error = float((actual - expected).abs().max())
+                    pytest.fail(
+                        f"device {name} Euler differs from the H3 CPU oracle; "
+                        f"max absolute error={max_error}",
+                        pytrace=False,
+                    )
+        finally:
+            session.close()

@@ -23,6 +23,7 @@ pub(super) fn check_positions(packing: Packing, source: &[[f64; 3]]) -> Result<(
 
 /// Split unpacked FP32 `[count, width]` media rows into `[4, R, width]` chip parts, clearing all
 /// padding and tail rows.
+#[cfg(test)]
 pub(super) fn split_into<R: AxisName>(
     packing: Packing,
     source: &[f32],
@@ -46,11 +47,8 @@ pub(super) fn split_into<R: AxisName>(
     }
     parts.fill(0.0);
     for index in 0..count {
-        let token = packing
-            .locate(modality, index)
-            .expect("canonical modality index is valid");
         let from = index * width;
-        let to = (token.part() * R::SIZE + token.local_row() - start) * width;
+        let to = part_row::<R>(packing, modality, index, start) * width;
         parts[to..to + width].copy_from_slice(&source[from..from + width]);
     }
     Ok(())
@@ -73,17 +71,14 @@ pub(super) fn gather<R: AxisName>(
     }
     let mut gathered = vec![0.0; elements(count, width)?];
     for index in 0..count {
-        let token = packing
-            .locate(modality, index)
-            .expect("canonical modality index is valid");
-        let from = (token.part() * R::SIZE + token.local_row() - start) * width;
+        let from = part_row::<R>(packing, modality, index, start) * width;
         let to = index * width;
         gathered[to..to + width].copy_from_slice(&parts[from..from + width]);
     }
     Ok(gathered)
 }
 
-fn media_geometry<R: AxisName>(
+pub(super) fn media_geometry<R: AxisName>(
     packing: Packing,
     modality: Modality,
 ) -> Result<(usize, usize), Error> {
@@ -105,6 +100,19 @@ fn media_geometry<R: AxisName>(
         )));
     }
     Ok((count, rows.start))
+}
+
+/// Chip-major row for a canonical media token; packing and decoding must use this same map.
+pub(super) fn part_row<R: AxisName>(
+    packing: Packing,
+    modality: Modality,
+    index: usize,
+    span_start: usize,
+) -> usize {
+    let token = packing
+        .locate(modality, index)
+        .expect("canonical modality index is valid");
+    token.part() * R::SIZE + token.local_row() - span_start
 }
 
 fn media_elements<R: AxisName>(width: usize) -> Result<usize, Error> {

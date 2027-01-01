@@ -31,6 +31,7 @@ pub mod input;
 pub mod parameters;
 pub mod qkv;
 pub mod rotation;
+pub mod stitch;
 
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
 #[derive(Debug, DeviceSend, Transfer)]

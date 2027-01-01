@@ -50,8 +50,8 @@ impl Components {
         drop(host_audio);
         condition::prime(device)?;
         denoiser::prime(device)?;
-        let video = video::Decoder::new(video, device)?;
-        let audio = audio::Decoder::new(audio, device)?;
+        let video = video::Decoder::new(video, &inputs.video, device)?;
+        let audio = audio::Decoder::new(audio, &inputs.audio, device)?;
         // One component runs at a time, beside the metadata of one request.
         let stage = condition::workspace_bytes(device, &denoiser)
             .max(denoiser::workspace_bytes(device))
@@ -71,15 +71,15 @@ impl Components {
     pub(super) async fn encode(
         &self,
         device: &mut Device,
-        tokens: &[i32],
+        tokens: &Tensor<device::Dram>,
     ) -> Result<Tensor<device::Dram>, Error> {
+        let count = tokens
+            .shape()
+            .first()
+            .copied()
+            .ok_or_else(|| Error::InvalidInput("H3 text IDs must be I32 [tokens]".into()))?;
         let buffer = self.encoder.encode(device, tokens).await?;
-        Tensor::<device::Dram>::new(
-            device,
-            buffer,
-            vec![tokens.len(), Condition::SIZE],
-            Dtype::Bf16,
-        )
+        Tensor::<device::Dram>::new(device, buffer, vec![count, Condition::SIZE], Dtype::Bf16)
     }
 
     /// Packs `condition`, the encoded rows of one checked packing, for the denoiser's steps.

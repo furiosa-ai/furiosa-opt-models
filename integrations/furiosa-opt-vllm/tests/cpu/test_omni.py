@@ -7,8 +7,8 @@ import pytest
 from integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-from furiosa_opt_vllm.diffusion.config import directory, fetch
-from furiosa_opt_vllm.diffusion.runner import build
+from furiosa_opt_vllm.diffusion.minimax_h3.config import directory, fetch
+from furiosa_opt_vllm.diffusion.minimax_h3.runner import build
 
 REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
@@ -122,10 +122,9 @@ def test_refuses_remote_options_before_weights(
     assert not transferred  # Startup refusals must precede even metadata downloads.
 
 
-@pytest.mark.parametrize("model_class", ["FluxPipeline", "MiniMaxH3Pipeline"])
 @pytest.mark.parametrize("cached_index", [False, True], ids=["empty-cache", "partial-cache"])
 def test_preserves_remote_architecture_refusal(
-    remote_checkpoint: tuple[Path, Path, list[str]], model_class: str, cached_index: bool
+    remote_checkpoint: tuple[Path, Path, list[str]], cached_index: bool
 ) -> None:
     repository, snapshot, transferred = remote_checkpoint
     if cached_index:
@@ -138,7 +137,7 @@ def test_preserves_remote_architecture_refusal(
         _ = (repository / name).write_text(json.dumps({"_class_name": "FluxPipeline"}))
     config = OmniDiffusionConfig(
         model="test-org/checkpoint",
-        model_class_name=model_class,
+        model_class_name="MiniMaxH3Pipeline",
         revision=REVISION,
         enforce_eager=True,
     )
@@ -146,6 +145,22 @@ def test_preserves_remote_architecture_refusal(
         build(od_config=config)
     assert str(refused.value) == "FluxPipeline: unsupported, no model of this kind is implemented"
     assert transferred
+
+
+def test_refuses_unsupported_remote_pipeline_class_before_download(
+    remote_checkpoint: tuple[Path, Path, list[str]],
+) -> None:
+    _, _, transferred = remote_checkpoint
+    config = OmniDiffusionConfig(
+        model="test-org/checkpoint",
+        model_class_name="FluxPipeline",
+        revision=REVISION,
+        enforce_eager=True,
+    )
+    with pytest.raises(NotImplementedError) as refused:
+        build(od_config=config)
+    assert str(refused.value) == "FluxPipeline: unsupported, no model of this kind is implemented"
+    assert not transferred
 
 
 def test_refuses_pipelines(tmp_path: Path) -> None:
@@ -230,7 +245,7 @@ def test_text_encoder_refuses_media() -> None:
     import torch
     from torch import nn
 
-    from furiosa_opt_vllm.diffusion.runner import TextEncoder
+    from furiosa_opt_vllm.diffusion.minimax_h3.runner import TextEncoder
 
     # The refusal precedes any use of the component or its device.
     encoder = TextEncoder(nn.Identity(), nn.Identity(), None)

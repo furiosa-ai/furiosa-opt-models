@@ -77,7 +77,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
 
 /// `input` times the FP32 scalar in the first cell of `factor`, rounded to `D` once.
 impl<F: M, Chips: M + 'static> Scale<HbmTensor<f32, Chips, F>> {
-    pub(in crate::ops) fn rows<D: Float, S: M + 'static>(
+    pub(crate) fn rows<D: Float, S: M + 'static>(
         device: &mut Device,
         input: &HbmTensor<D, Chips, S>,
         factor: &HbmTensor<f32, Chips, F>,
