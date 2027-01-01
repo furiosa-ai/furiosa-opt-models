@@ -653,7 +653,7 @@ pub(crate) mod tp2 {
             .filter_map(|(launch_row, (at, seq, _, row))| {
                 let kr = kept_range(&seq.keep, seq.len.get());
                 kr.contains(&row)
-                    .then_some((launch_row, seq_kept[at] + row - kr.start))
+                    .then(|| (launch_row, seq_kept[at] + row - kr.start))
             })
             .collect();
         // A batch reads one valid work item even when its rows are a chunk.

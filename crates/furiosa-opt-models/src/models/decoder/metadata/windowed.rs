@@ -316,8 +316,7 @@ fn stage<R: AxisName>(
             let kept = (chunk.iter().enumerate())
                 .filter_map(|(slot, &(at, r))| {
                     let kr = kept_range(&part[at].keep, part[at].len.get());
-                    kr.contains(&r)
-                        .then_some((slot, seq_kept[at] + r - kr.start))
+                    kr.contains(&r).then(|| (slot, seq_kept[at] + r - kr.start))
                 })
                 .collect();
             let batch = Batch {
@@ -378,11 +377,32 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::cache::Table;
+    use super::super::super::{Keep, Mask, Position};
     use super::*;
     use furiosa_opt_kernels::models::decoder::muse_glimmer::{
         Batch as Rows, Head, KvHeads, Pass, SlidingWindows, WINDOW,
     };
     use furiosa_opt_kernels::tensor::layout::{Eight, Single};
+    use std::num::NonZeroUsize;
+
+    /// A prompt that keeps its last row returns that row alone, as the first of the call.
+    #[test]
+    fn keeps_the_last_row_of_a_prompt() -> Result<(), Error> {
+        let prompt = Sequence {
+            len: NonZeroUsize::new(5).unwrap(),
+            past: 0,
+            cache: vec![Table::Paged(vec![0]), Table::Paged(vec![0])],
+            position: Position::Sequential,
+            mask: Mask::Causal,
+            keep: Keep::Last,
+            adapter: None,
+        };
+        let batches = super::muse_glimmer::pack(&[prompt], 0, 0, false)?;
+        let kept: Vec<_> = batches.iter().flat_map(|(_, batch)| &batch.kept).collect();
+        assert_eq!(kept, [&(4, 0)]);
+        Ok(())
+    }
 
     /// A row reads exactly the positions of its window, through the blocks that hold them.
     #[test]

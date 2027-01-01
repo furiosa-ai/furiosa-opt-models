@@ -10,7 +10,7 @@ pub(crate) mod paged;
 pub(crate) mod windowed;
 
 use super::adapters::{Adapter, SLOTS};
-use super::cache::{Spec, Table};
+use super::cache::{Spec, Table, Window};
 use super::{Cache, Input, Keep, Limits, Mask, Position, Sequence};
 use crate::Error;
 use crate::models::arrays::{Array, Arrays, Place, ToDevice};
@@ -261,9 +261,11 @@ pub(crate) fn split(
     Cache::check_all(&limits.cache, caches)?;
     // A windowed cache's table is indexed by position as a whole one is; the read drops the
     // blocks below a row's window, so the host checks every cache alike.
-    let blocks: Vec<usize> = (limits.cache.iter())
+    let blocks: Vec<(usize, Window)> = (limits.cache.iter())
         .map(|spec| match spec {
-            Spec::Paged { block_size, .. } => Ok(*block_size),
+            Spec::Paged {
+                block_size, window, ..
+            } => Ok((*block_size, *window)),
             Spec::Recurrent { .. } => Err(unsupported("a call takes paged caches")),
         })
         .collect::<Result<_, Error>>()?;
@@ -307,7 +309,7 @@ pub(crate) fn split(
         if end > POSITIONS {
             return Err(Error::invalid("position is not below 2^24"));
         }
-        for ((&ids, &block), cache) in own.iter().zip(&blocks).zip(caches) {
+        for ((&ids, &(block, window)), cache) in own.iter().zip(&blocks).zip(caches) {
             let used = end.div_ceil(block);
             if used > ids.len() {
                 return Err(Error::invalid(
@@ -322,6 +324,29 @@ pub(crate) fn split(
                 .all(|p| written.insert(ids[p / block] as usize * block + p % block))
             {
                 return Err(Error::invalid("two appended positions share a cache slot"));
+            }
+            // The cached positions that the first appended row attends to; later rows see no older.
+            let past = sequence.past;
+            let first = match window {
+                Window::Full => 0,
+                Window::Sliding(width) => (past + 1).saturating_sub(width),
+                Window::Chunked(width) => past - past % width,
+            };
+            // The slots of the block at `at` that hold positions from `start` to `end`.
+            let slots = |at: usize, start: usize, end: usize| {
+                start.saturating_sub(at * block)..(end - at * block).min(block)
+            };
+            let overwritten = (past / block..used).any(|own| {
+                let write = slots(own, past, end);
+                (first / block..past.div_ceil(block))
+                    .filter(|&held| ids[held] == ids[own])
+                    .map(|held| slots(held, first, past))
+                    .any(|read| read.start < write.end && write.start < read.end)
+            });
+            if overwritten {
+                return Err(Error::invalid(
+                    "an appended position overwrites a cached one of its sequence",
+                ));
             }
         }
         tables.push(own);
@@ -392,7 +417,7 @@ pub(crate) fn split(
                 }
             }
             let conflicts =
-                (tables[at].iter().zip(&blocks).enumerate()).any(|(cache, (&ids, &block))| {
+                (tables[at].iter().zip(&blocks).enumerate()).any(|(cache, (&ids, &(block, _)))| {
                     let reads = ids[..past.div_ceil(block)].iter();
                     let writes = ids[past / block..(past + len).div_ceil(block)].iter();
                     reads.clone().any(|&id| written.contains(&(cache, id)))
@@ -404,7 +429,7 @@ pub(crate) fn split(
             if count > 0 && (conflicts || (adapter.is_some() && adapters.len() == slots)) {
                 break;
             }
-            for (cache, (&ids, &block)) in tables[at].iter().zip(&blocks).enumerate() {
+            for (cache, (&ids, &(block, _))) in tables[at].iter().zip(&blocks).enumerate() {
                 read.extend(ids[..past.div_ceil(block)].iter().map(|&id| (cache, id)));
                 written.extend(
                     ids[past / block..(past + len).div_ceil(block)]
@@ -424,7 +449,9 @@ pub(crate) fn split(
                 false => Keep::None,
             };
             let cache = (tables[at].iter().zip(&blocks))
-                .map(|(&ids, &block)| Table::Paged(ids[..(past + len).div_ceil(block)].to_vec()))
+                .map(|(&ids, &(block, _))| {
+                    Table::Paged(ids[..(past + len).div_ceil(block)].to_vec())
+                })
                 .collect();
             part.push(Sequence {
                 len: NonZeroUsize::new(len).expect("split piece has positive length"),
@@ -624,7 +651,6 @@ impl Input {
 mod tests {
     use super::super::AdapterLimits;
     use super::super::adapters::tests::MockTree;
-    use super::super::cache::Window;
     use super::*;
     use furiosa_opt_kernels::models::decoder::llama;
     use furiosa_opt_kernels::models::decoder::qwen3::{QWEN3_0_6B, QWEN3_4B, QWEN3_8B};
@@ -854,6 +880,55 @@ mod tests {
             ..sequence(&[7], 0, 1)
         };
         assert!(part_kept_rows(&split(&[empty], &limits, &[&cache])?[0]).is_empty());
+        Ok(())
+    }
+
+    /// An appended row may take a free slot of a cached block, but none that the sequence still
+    /// reads; a block below the window of every appended row is free.
+    #[test]
+    fn refuses_overwriting_its_own_prefix() -> Result<(), Error> {
+        let device = device()?;
+        let windowed = |window| Limits {
+            cache: vec![Spec::Paged {
+                layers: vec![0],
+                block_size: 4,
+                block_bytes: 64,
+                window,
+            }],
+            ..plain_limits(4)
+        };
+        let (full, sliding) = (windowed(Window::Full), windowed(Window::Sliding(4)));
+        let straddling = windowed(Window::Sliding(6));
+        let chunked = windowed(Window::Chunked(8));
+        for (limits, blocks, past, count, accepted) in [
+            (&full, &[5, 6][..], 5, 1, true),
+            (&full, &[5, 6], 5, 3, true),
+            (&full, &[5, 5], 4, 1, false),
+            (&full, &[5, 6, 5], 7, 2, false),
+            (&full, &[5, 6, 6], 5, 4, false),
+            (&sliding, &[5, 6, 5], 8, 1, true),
+            (&sliding, &[5, 6, 6], 8, 1, true),
+            (&sliding, &[5, 6, 6], 8, 2, false),
+            (&straddling, &[5, 6, 5], 8, 3, true),
+            (&straddling, &[5, 6, 5], 8, 4, false),
+            (&chunked, &[5, 6, 5], 8, 1, true),
+            (&chunked, &[5, 5], 4, 1, false),
+        ] {
+            let cache = Cache::new(&device, &limits.cache[0], 8)?;
+            let split = split(&[sequence(blocks, past, count)], limits, &[&cache]);
+            match split {
+                Ok(_) => assert!(accepted, "{blocks:?} past {past}"),
+                Err(error) => {
+                    assert!(!accepted, "{blocks:?} past {past}: {error}");
+                    let reason = "an appended position overwrites a cached one of its sequence";
+                    assert!(matches!(&error, Error::InvalidInput(found) if found == reason));
+                }
+            }
+        }
+        let limits = plain_limits(4);
+        let cache = Cache::new(&device, &limits.cache[0], 8)?;
+        let shared = [sequence(&[0, 1], 4, 1), sequence(&[0, 2], 4, 1)];
+        assert_eq!(split(&shared, &limits, &[&cache])?.len(), 1);
         Ok(())
     }
 
@@ -1111,8 +1186,7 @@ mod tests {
                     let kept = (chunk.iter().enumerate())
                         .filter_map(|(slot, &(at, r))| {
                             let kr = kept_range(&part[at].keep, part[at].len.get());
-                            kr.contains(&r)
-                                .then_some((slot, seq_kept[at] + r - kr.start))
+                            kr.contains(&r).then(|| (slot, seq_kept[at] + r - kr.start))
                         })
                         .collect();
                     (
@@ -1483,6 +1557,23 @@ mod tests {
         Ok(())
     }
 
+    /// A prompt that keeps its last row returns that row alone, as the first of the call.
+    #[test]
+    fn keeps_the_last_row_of_a_prompt() -> Result<(), Error> {
+        let device = device()?;
+        let prompt = [sequence(&[0], 0, 5)];
+        for batch_invariant in [false, true] {
+            let limits = paged::limits::<QWEN3_4B, 36, 0>(batch_invariant);
+            let cache = Cache::new(&device, &limits.cache[0], 4)?;
+            let packed = Metadata::pack(&prompt, &limits, &[&cache], |part, input, returned| {
+                paged::pack::<QWEN3_4B>(part, input, returned, batch_invariant)
+            })?;
+            let kept = packed.batches.iter().flat_map(|batch| &batch.kept);
+            assert!(kept.map(|&(_, to)| to).eq([0]), "{batch_invariant}");
+        }
+        Ok(())
+    }
+
     /// A batch packs calls up to the last position of the context it is compiled for.
     #[test]
     fn packs_the_compiled_context() -> Result<(), Error> {
@@ -1503,9 +1594,11 @@ mod tests {
                 .rows
                 .min(decoder::rows::<decoder::Windows<QWEN3_4B>>());
             let cache = Cache::new(&device, &limits.cache[0], 2 + rows)?;
-            let mut sequences = vec![ending(rows / 2, context, 0)];
+            // Every prefix lies in block 0, which no row writes.
+            let mut sequences = vec![ending(rows / 2, context, 1)];
+            let first = 1 + (rows / 2).div_ceil(Block::SIZE);
             for row in 0..rows / 2 {
-                sequences.push(ending(1, context, 2 + row));
+                sequences.push(ending(1, context, first + row));
             }
             Metadata::pack(&sequences, &limits, &[&cache], |part, input, returned| {
                 paged::pack::<QWEN3_4B>(part, input, returned, batch_invariant)
