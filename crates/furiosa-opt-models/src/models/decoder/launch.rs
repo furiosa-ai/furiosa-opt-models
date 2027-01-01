@@ -308,7 +308,7 @@ mod tests {
         let available = device.memory().usage().available;
         const LARGE_BYTES: usize = 8 * 1024 * 1024;
         const LARGE_ROWS: usize = LARGE_BYTES / size_of::<i32>();
-        type LargeOutput = m![{ LARGE_ROWS }];
+        type LargeOutput = Broadcast<{ LARGE_ROWS }>;
         let bytes = LARGE_BYTES;
         let backing = HbmBuffer::alloc(&device, bytes)?;
         let place = HbmTensor::<i32, m![1], LargeOutput>::try_from(backing.alias(..)?)?;
