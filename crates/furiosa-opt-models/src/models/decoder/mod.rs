@@ -164,22 +164,28 @@ impl Spec {
                 i32::try_from(id)
                     .ok()
                     .filter(|_| usize::try_from(id).is_ok_and(|id| id < self.vocabulary))
-                    .ok_or_else(|| {
-                        let tokens = self.vocabulary;
-                        Error::invalid(format!(
-                            "token ID {id} is outside the vocabulary of {tokens} tokens"
-                        ))
-                    })
+                    .ok_or_else(|| self.refuse_token(id))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
         Tensor::<host::Dram>::from_bytes(&bytes, vec![ids.len()], Dtype::I32)
     }
+
+    /// Why a call takes no token `id`, which is outside the vocabulary.
+    fn refuse_token(&self, id: i64) -> Error {
+        let tokens = self.vocabulary;
+        Error::invalid(format!(
+            "token ID {id} is outside the vocabulary of {tokens} tokens"
+        ))
+    }
 }
 
 /// The input of a call's rows, those of each sequence in turn: I32 token IDs `[tokens]`, token IDs
-/// of which some rows take embeddings instead, or BF16 embeddings `[tokens, hidden]`. No call
-/// checks the range of an ID on the device; [`Spec::tokens`] does before the upload.
+/// of which some rows take embeddings instead, or BF16 embeddings `[tokens, hidden]`.
+///
+/// A call refuses an ID outside the vocabulary. It knows the range of IDs copied from the host and
+/// of those a causal decoder selected, also once joined on the device; it waits for any others and
+/// reads them back.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Input {

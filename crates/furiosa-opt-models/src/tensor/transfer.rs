@@ -7,9 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 
-use furiosa_opt_std::prelude::{
-    self, Device, HbmBuffer, HostBuffer, HostBufferSlice, HostBufferSliceMut,
-};
+use furiosa_opt_std::prelude::{self, Device, HostBuffer, HostBufferSlice, HostBufferSliceMut};
 use furiosa_opt_std::runtime::{IntoOutput, Prepared, Returned, Submitted, Work};
 
 use super::{DeviceBuffer, Dtype, Tensor, device, host};
@@ -82,6 +80,7 @@ impl<'a> ToDevice<'a> {
                 HostBufferSlice::from(&owned)
             }
         };
+        let end = target.end_of(&source);
         if target.buffer().size() == 0 {
             return match source.bytes()?.is_empty() {
                 true => Ok(Box::pin(future::ready(Ok(())))),
@@ -95,13 +94,17 @@ impl<'a> ToDevice<'a> {
                 "sharded tensor chip count does not match device",
             ));
         }
-        let target = &mut target.buffer.buffer;
-        if chips == 1 || shards == chips {
-            return Ok(Box::pin(device.pdma.to_hbm([(source, target)]).submit()));
-        }
-        let copies = HostBuffer::from(source.bytes()?.repeat(chips).as_slice());
-        let pairs = [(HostBufferSlice::from(&copies), target)];
-        Ok(Box::pin(device.pdma.to_hbm(pairs).submit()))
+        let buffer = &mut target.buffer.buffer;
+        let copy: Running<()> = if chips == 1 || shards == chips {
+            Box::pin(device.pdma.to_hbm([(source, buffer)]).submit())
+        } else {
+            let copies = HostBuffer::from(source.bytes()?.repeat(chips).as_slice());
+            let pairs = [(HostBufferSlice::from(&copies), buffer)];
+            Box::pin(device.pdma.to_hbm(pairs).submit())
+        };
+        let copy = accepted(copy)?;
+        target.set_end(end);
+        Ok(copy)
     }
 }
 
@@ -305,12 +308,11 @@ pub fn copy<'a>(
     device: &mut Device,
     pairs: impl IntoIterator<Item = (&'a Tensor, &'a mut Tensor)>,
 ) -> Result<Submitted<Running<()>>, Error> {
-    let pairs: Vec<(&HbmBuffer, &mut HbmBuffer)> = (pairs.into_iter())
-        .map(|(source, target)| (source.buffer(), &mut target.buffer.buffer))
-        .collect();
+    let pairs: Vec<(&Tensor, &mut Tensor)> = pairs.into_iter().collect();
     // Each buffer's start, its end and whether the batch writes it.
     let mut spans = Vec::with_capacity(2 * pairs.len());
     for (source, target) in &pairs {
+        let (source, target) = (source.buffer(), target.buffer());
         let (from, to, size) = (source.addr(), target.addr(), source.size());
         if size != target.size() {
             return Err(Error::InvalidInput(format!(
@@ -340,7 +342,15 @@ pub fn copy<'a>(
         vec![pairs]
     };
     let copies = (batches.into_iter())
-        .map(|pairs| accepted(Box::pin(device.pdma.copy(pairs).submit())))
+        .map(|mut pairs: Vec<(&Tensor, &mut Tensor)>| {
+            let moved = (pairs.iter_mut())
+                .map(|(source, target)| (source.buffer(), &mut target.buffer.buffer));
+            let copy = accepted(Box::pin(device.pdma.copy(moved).submit()))?;
+            for (source, target) in pairs {
+                target.set_end(source.known_end());
+            }
+            Ok::<_, prelude::Error>(copy)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Submitted::new(Box::pin(async move {
         for copy in copies {
@@ -395,9 +405,25 @@ where
     Error: From<H::Error>,
 {
     let pairs = (pairs.into_iter())
-        .map(|(host, target)| Ok((host.try_into()?, &mut target.buffer.buffer)))
-        .collect::<Result<Vec<(HostBufferSlice<'a>, _)>, Error>>()?;
-    Ok(Submitted::new(Box::pin(device.pdma.to_hbm(pairs).submit())))
+        .map(|(host, target)| Ok((host.try_into()?, target)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let (sources, mut targets): (Vec<HostBufferSlice<'a>>, Vec<&mut Tensor>) =
+        pairs.into_iter().unzip();
+    let ends: Vec<_> = (sources.iter().zip(&targets))
+        .map(|(source, target)| target.end_of(source))
+        .collect();
+    let buffers = targets.iter_mut().map(|target| &mut target.buffer.buffer);
+    let copy = device
+        .pdma
+        .to_hbm(sources.into_iter().zip(buffers))
+        .submit();
+    let copy = accepted(Box::pin(copy));
+    if copy.is_ok() {
+        for (target, end) in targets.iter().zip(ends) {
+            target.set_end(end);
+        }
+    }
+    Ok(Submitted::new(Box::pin(async move { copy?.await })))
 }
 
 /// The tensor's bytes, to copy to a device.

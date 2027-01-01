@@ -12,6 +12,7 @@
 //! - [`to_host`], [`to_device`] and [`copy`] move the bytes of many tensors on every chip in one
 //!   batch.
 
+mod bounds;
 mod dtype;
 mod placement;
 mod rows;
@@ -30,11 +31,12 @@ use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
 
 use furiosa_opt_std::prelude::{
-    self, Device, HbmBuffer, HbmTensor, HostBuffer, Ident, M, Mapping, Scalar,
+    self, Device, HbmBuffer, HbmTensor, HostBuffer, HostBufferSlice, Ident, M, Mapping, Scalar,
 };
 use furiosa_opt_std::runtime::Prepared;
 
 use crate::{Checkpoint, Error};
+use bounds::Bounds;
 use sealed::Backing;
 
 /// Memories the host reads.
@@ -109,6 +111,7 @@ pub struct DeviceBuffer {
     /// The mappings of the chips and of the elements each holds, shared so that enums of tensors
     /// stay small.
     mapping: Arc<(Mapping, Mapping)>,
+    bounds: Bounds,
 }
 
 impl DeviceBuffer {
@@ -120,6 +123,7 @@ impl DeviceBuffer {
         Self {
             buffer,
             mapping: Arc::new((chip, Self::axes(shape, 0))),
+            bounds: Bounds::default(),
         }
     }
 
@@ -173,6 +177,7 @@ impl Backing for device::Dram {
         DeviceBuffer {
             buffer: share(&buffer.buffer),
             mapping: Arc::clone(&buffer.mapping),
+            bounds: buffer.bounds.clone(),
         }
     }
 }
@@ -374,6 +379,7 @@ impl Tensor<device::Dram> {
         let buffer = DeviceBuffer {
             buffer: DeviceBuffer::alloc(device, dtype.nbytes(&shape)? / chips)?,
             mapping: Arc::new((split.stride(held), element)),
+            bounds: Bounds::default(),
         };
         Self::mapped(buffer, shape, dtype)
     }
@@ -416,9 +422,51 @@ impl Tensor<device::Dram> {
         let buffer = DeviceBuffer {
             buffer: buffer?,
             mapping: Arc::new((chip.clone(), DeviceBuffer::lead(element, rows.len()))),
+            bounds: self.buffer.bounds.clone(),
         };
         let shape = [&[rows.len()], inner].concat();
         Self::mapped(buffer, shape, self.dtype)
+    }
+
+    /// An I32 value of this tensor outside `0..end`, if one is. It waits for the values and reads
+    /// them only when the copies and launches that wrote them did not tell their range.
+    pub(crate) fn outside(&self, device: &mut Device, end: usize) -> Result<Option<i32>, Error> {
+        if self.known_end().is_some_and(|known| known <= end) {
+            return Ok(None);
+        }
+        let chips = usize::from(device.topology().chips);
+        let mut host = HostBuffer::zero(self.buffer().size() * chips);
+        block_on(to_host(device, [(self, host.slice_mut(..)?)])?)?;
+        let mut values = (host.as_chunks::<4>().0.iter()).map(|&word| i32::from_le_bytes(word));
+        let found = values.find(|&value| value < 0 || value as usize >= end);
+        if found.is_none() {
+            self.set_end(Some(end));
+        }
+        Ok(found)
+    }
+
+    /// Notes that the last write left I32 values of `0..end` here, or unknown ones.
+    pub(crate) fn set_end(&self, end: Option<usize>) {
+        self.buffer.bounds.write(self.span(), end);
+    }
+
+    /// An `end` that the values, if they are I32, are known to lie below, from 0.
+    fn known_end(&self) -> Option<usize> {
+        (self.buffer.bounds.end(self.span())).filter(|_| self.dtype == Dtype::I32)
+    }
+
+    /// What `set_end` notes once a copy of `source` fills this tensor.
+    fn end_of(&self, source: &HostBufferSlice<'_>) -> Option<usize> {
+        match self.dtype {
+            Dtype::I32 => source.bytes().ok().map(|bytes| Bounds::of(&bytes)),
+            _ => None,
+        }
+    }
+
+    /// The device addresses of the values, the same on each chip.
+    fn span(&self) -> Range<usize> {
+        let start = self.buffer().addr();
+        start..start + self.buffer().size()
     }
 
     /// Whether every chip holds the same elements (not sharded across chips).
@@ -434,6 +482,7 @@ impl Tensor<device::Dram> {
         let buffer = DeviceBuffer {
             buffer: tensor.into_buffer(),
             mapping: Arc::new((C::to_value(), E::to_value())),
+            bounds: Bounds::default(),
         };
         Self::mapped(buffer, shape, Dtype::of::<D>()?)
     }
@@ -508,7 +557,7 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dtype, Tensor, device, host, to_host};
+    use super::{Dtype, Tensor, copy, device, host, to_device, to_host};
     use crate::Error;
     use furiosa_opt_std::prelude::{self, HbmBuffer, Ident, Mapping, Topology};
     use std::sync::Arc;
@@ -593,6 +642,42 @@ mod tests {
 
         let scalar = Tensor::<device::Dram>::empty(&device, vec![], Dtype::I32)?;
         assert_eq!(scalar.mapping(), (&chips, &Mapping::identity()));
+        Ok(())
+    }
+
+    /// Copies from the host, slices and joins on the device keep the range of I32 values known;
+    /// values of unknown range are read back.
+    #[tokio::test]
+    async fn finds_values_outside_a_range() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let bytes = |values: &[i32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let stored = Tensor::<host::Storage>::from_bytes(bytes(&[3, 9]), vec![2], Dtype::I32)?;
+        let placed = stored.to_device(&mut device).await?;
+        assert_eq!(placed.slice(1..2)?.clone().known_end(), Some(10));
+        assert_eq!(placed.outside(&mut device, 10)?, None);
+        assert_eq!(placed.outside(&mut device, 9)?, Some(9));
+
+        let joined = Tensor::<device::Dram>::empty(&device, vec![3], Dtype::I32)?;
+        let mut rows = [joined.slice(0..2)?, joined.slice(2..3)?];
+        copy(&mut device, [(&placed, &mut rows[0])])?.await?;
+        assert_eq!(joined.known_end(), None);
+        copy(&mut device, [(&placed.slice(0..1)?, &mut rows[1])])?.await?;
+        assert_eq!(joined.known_end(), Some(10));
+
+        let raw = Tensor::<host::Dram>::from_bytes(&bytes(&[1, -5]), vec![8], Dtype::U8)?;
+        let mut untyped = Tensor::<device::Dram>::empty(&device, vec![8], Dtype::U8)?;
+        to_device(&mut device, [(&raw, &mut untyped)])?.await?;
+        copy(&mut device, [(&untyped, &mut rows[0])])?.await?;
+        assert_eq!(joined.known_end(), None);
+        assert_eq!(rows[1].known_end(), Some(10));
+        assert_eq!(joined.outside(&mut device, 10)?, Some(-5));
+        stored.to_device(&mut device).output(&mut rows[0]).await?;
+        assert_eq!(joined.outside(&mut device, 10)?, None);
         Ok(())
     }
 

@@ -57,8 +57,10 @@ token = model.forward(device, furiosa_opt_models.decoder.Input.ids(prompt), meta
 3. Three tokens appended, no position cached yet, in block `0` of the one cache. `Keep.Last()`, the default, returns the last row's greedy token.
 4. What the call reads beside its token IDs: `metadata` packs it on the host alone, and `to_device` starts its copy ([Metadata](../design/architecture.md#metadata)).
 
-!!! warning "Keep token IDs within the vocabulary"
-    furiosa-opt-models never reads an ID on the host, and an ID outside the model's vocabulary reads other device memory.
+!!! note "Token IDs stay within the vocabulary"
+    `forward` raises `ValueError` for an ID outside the model's vocabulary.
+    It knows the range of IDs copied from the host and of those a `CausalLM` returned, also after `device.copy` joined them.
+    It waits for IDs of any other origin and reads them back.
 
 ## Append the next token
 

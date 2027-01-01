@@ -103,8 +103,9 @@ root! {
         ///
         /// Raises:
         ///     TypeError: This model is not in `device.Dram`, or `metadata` is not.
-        ///     ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
-        ///         tensor lies on another device.
+        ///     ValueError: The input or the caches do not fit the metadata, no copy filled the
+        ///         metadata, a token ID is outside the vocabulary, or the model, a cache or a tensor
+        ///         lies on another device.
         ///     NotImplementedError: The input is one the model does not serve.
         ///     RuntimeError: The device refuses the call.
         #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
@@ -222,8 +223,9 @@ root! {
         ///
         /// Raises:
         ///     TypeError: This model is not in `device.Dram`, or `metadata` is not.
-        ///     ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
-        ///         tensor lies on another device.
+        ///     ValueError: The input or the caches do not fit the metadata, no copy filled the
+        ///         metadata, a token ID is outside the vocabulary, or the model, a cache or a tensor
+        ///         lies on another device.
         ///     NotImplementedError: The input is one the model does not serve.
         ///     RuntimeError: The device refuses the call.
         #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
@@ -341,8 +343,9 @@ root! {
         ///
         /// Raises:
         ///     TypeError: This model is not in `device.Dram`, or `metadata` is not.
-        ///     ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
-        ///         tensor lies on another device.
+        ///     ValueError: The input or the caches do not fit the metadata, no copy filled the
+        ///         metadata, a token ID is outside the vocabulary, or the model, a cache or a tensor
+        ///         lies on another device.
         ///     NotImplementedError: The input is one the model does not serve.
         ///     RuntimeError: The device refuses the call.
         #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]

@@ -36,8 +36,9 @@ impl Input {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Input {
-    /// One-dimensional I32 token IDs across all appended tokens of a call. No call checks an ID's
-    /// range, so the framework keeps every ID within the model's vocabulary.
+    /// One-dimensional I32 token IDs across all appended tokens of a call, which refuses an ID
+    /// outside the model's vocabulary. It knows the range of IDs copied from the host and of those a
+    /// `CausalLM` returned, also after `Device.copy` joined them; it waits for any others.
     ///
     /// Raises:
     ///     ValueError: `ids` are not one-dimensional I32 IDs.

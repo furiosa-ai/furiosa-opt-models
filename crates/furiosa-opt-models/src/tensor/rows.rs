@@ -1,5 +1,6 @@
 //! Typed views of the rows a device tensor stores.
 
+use super::bounds::Bounds;
 use super::{DeviceBuffer, Dtype, Tensor, share};
 use crate::Error;
 use furiosa_opt_std::prelude::*;
@@ -67,6 +68,7 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
         let buffer = DeviceBuffer {
             buffer: self.buffer,
             mapping: Arc::new((Chip::to_value(), element)),
+            bounds: Bounds::default(),
         };
         Tensor::mapped(buffer, shape, Dtype::of::<D>()?)
     }

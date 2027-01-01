@@ -137,7 +137,8 @@ impl<const K: Kind> Model<K, device::Dram> {
     /// Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
     /// on the caches it was packed on. It returns what the root's [`Kind`] names of the kept rows
     /// once the device accepted the launches. It waits for no transfer, but for the last launch when
-    /// that returns no row, as nothing else tells the caller when its cache writes end.
+    /// that returns no row, as nothing else tells the caller when its cache writes end, and for
+    /// token IDs whose range only their values tell (see [`Input`]).
     pub fn forward(
         &self,
         device: &mut Device,
@@ -163,12 +164,15 @@ impl<const K: Kind> Model<K, device::Dram> {
                 reason: "adapters are not served".into(),
             });
         }
-        let ids = input.ids(&metadata.sequences)?.buffer();
+        let ids = input.ids(&metadata.sequences)?;
         let parameters = self.parameters.loaded()?;
+        if let Some(id) = ids.outside(device, spec.vocabulary)? {
+            return Err(spec.refuse_token(id.into()));
+        }
         let mut run = |caches: &mut [&mut Cache]| {
-            (listed.ops.forward)(parameters, device, ids, metadata, caches)
+            (listed.ops.forward)(parameters, device, ids.buffer(), metadata, caches)
         };
-        match caches {
+        let output = match caches {
             [only] => run(&mut [only.borrow_mut()]),
             [first, second] => run(&mut [first.borrow_mut(), second.borrow_mut()]),
             more => {
@@ -176,7 +180,11 @@ impl<const K: Kind> Model<K, device::Dram> {
                     more.iter_mut().map(BorrowMut::borrow_mut).collect();
                 run(&mut more)
             }
+        }?;
+        if K == Kind::Tokens {
+            output.set_end(Some(spec.vocabulary));
         }
+        Ok(output)
     }
 }
 
@@ -275,11 +283,13 @@ mod tests {
     use super::*;
     use crate::checkpoint::Quantization;
     use crate::models::decoder::adapters::SLOTS;
-    use crate::models::decoder::{AdapterLimits, cache};
+    use crate::models::decoder::{AdapterLimits, Keep, Mask, Position, cache};
+    use crate::tensor::copy;
     use furiosa_opt_kernels::models::decoder::RANK;
     use furiosa_opt_std::prelude::Topology;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
 
     /// The adapters a call of a dense BF16 decoder may run.
     const ADAPTED: Option<AdapterLimits> = Some(AdapterLimits {
@@ -511,6 +521,53 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    /// A call refuses a token ID outside the vocabulary before a launch reads it, also one that the
+    /// host never saw.
+    #[tokio::test]
+    async fn refuses_token_ids_outside_the_vocabulary() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let checkpoint = Checkpoint {
+            configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
+            ..Default::default()
+        };
+        let kind = CausalLM::<host::Storage>::new(&checkpoint, Options::new())?.kind;
+        let (spec, parameters) = (kind.spec.clone(), kind.listed.ops.parameters);
+        // Parameters of no decoder's type, which a launch would fail to read.
+        let decoder =
+            CausalLM::<device::Dram>::from_kind(kind, Parameters::hold((), parameters), None);
+        let mut cache = Cache::new(&device, &spec.cache[0], 1)?;
+        let sequence = Sequence {
+            len: NonZeroUsize::new(2).unwrap(),
+            past: 0,
+            cache: vec![cache::Table::Paged(vec![0])],
+            position: Position::Sequential,
+            mask: Mask::Causal,
+            keep: Keep::Last,
+            adapter: None,
+        };
+        let metadata = decoder.metadata(&[sequence], &[&cache])?;
+        let metadata = metadata.to_device(&mut device).await?;
+        for id in [spec.vocabulary as i32, -1] {
+            let bytes = [0, id].map(i32::to_le_bytes).concat();
+            let stored = Tensor::<host::Storage>::from_bytes(bytes.clone(), vec![2], Dtype::I32)?;
+            let known = stored.to_device(&mut device).await?;
+            let untyped = Tensor::<host::Storage>::from_bytes(bytes, vec![8], Dtype::U8)?;
+            let untyped = untyped.to_device(&mut device).await?;
+            let mut unknown = Tensor::<device::Dram>::empty(&device, vec![2], Dtype::I32)?;
+            copy(&mut device, [(&untyped, &mut unknown)])?.await?;
+            for ids in [known, unknown] {
+                let input = Input::Ids(ids);
+                let refused = decoder.forward(&mut device, &input, &metadata, &mut [&mut cache]);
+                assert!(
+                    matches!(&refused, Err(Error::InvalidInput(reason))
+                        if reason.contains(&format!("token ID {id} "))),
+                    "{refused:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A delta whose label count no head compiles is refused before a parameter changes.
