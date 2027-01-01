@@ -184,7 +184,11 @@ def _metadata_cache_views(caches, config, layer_owner):
 
 
 def _identity_mapping(mapping: CanonicalPageMapping, page_bytes: int) -> bool:
-    """Whether vLLM's canonical page is exactly the engine page byte-for-byte."""
+    """Whether vLLM's canonical page is exactly the engine page byte-for-byte.
+
+    ``derive_canonical_mappings`` verifies its runs tile each page without gaps or overlap, so
+    identical run offsets and strides cover the complete page.
+    """
     return (
         mapping.local_page_size_bytes == page_bytes
         and mapping.canonical_page_size_bytes == page_bytes
