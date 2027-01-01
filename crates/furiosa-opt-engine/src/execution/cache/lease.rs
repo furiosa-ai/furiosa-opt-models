@@ -2,6 +2,21 @@ use std::sync::{Arc, Mutex, Weak};
 
 use super::{CacheNamespace, EngineError, PagedCache, PagedCacheInner, pool::PageRef};
 
+#[derive(Debug)]
+pub(super) enum PromptTokens {
+    Slice(Arc<[u32]>),
+    SharedHistory(Arc<Vec<u32>>),
+}
+
+impl PromptTokens {
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Slice(tokens) => tokens.as_ref(),
+            Self::SharedHistory(tokens) => tokens.as_slice(),
+        }
+    }
+}
+
 /// Request-owned page references managed by one [`PagedCache`].
 #[derive(Debug)]
 pub struct RequestPages {
@@ -52,7 +67,7 @@ pub struct SequenceCacheLease {
     pub(super) id: u64,
     pub(super) cache: PagedCache,
     pub(super) namespace: Option<CacheNamespace>,
-    pub(super) prompt_tokens: Option<Arc<[u32]>>,
+    pub(super) prompt_tokens: Option<PromptTokens>,
     pub(super) pages: RequestPages,
     pub(super) committed_tokens: usize,
     pub(super) cached_prefix_tokens: usize,
@@ -94,8 +109,8 @@ impl SequenceCacheLease {
             .checked_add(token_ids.len())
             .ok_or_else(|| EngineError::InvalidRequest("decoder append extent overflows".into()))?;
         if let Some(prompt) = &self.prompt_tokens
-            && start < prompt.len()
-            && (end > prompt.len() || prompt[start..end] != *token_ids)
+            && start < prompt.as_slice().len()
+            && (end > prompt.as_slice().len() || prompt.as_slice()[start..end] != *token_ids)
         {
             return Err(EngineError::InvalidRequest(
                 "prefill append must match the lease's prompt slice".into(),
@@ -137,11 +152,11 @@ impl SequenceCacheLease {
             && let Some(prompt) = self
                 .prompt_tokens
                 .as_ref()
-                .filter(|prompt| committed >= prompt.len())
+                .filter(|prompt| committed >= prompt.as_slice().len())
         {
             if let Some(namespace) = &self.namespace {
                 self.cache
-                    .insert_prompt_prefix(namespace, prompt, &self.pages)?;
+                    .insert_prompt_prefix(namespace, prompt.as_slice(), &self.pages)?;
             }
             self.prompt_indexed = true;
         }
@@ -153,7 +168,7 @@ impl SequenceCacheLease {
             || self
                 .prompt_tokens
                 .as_ref()
-                .is_none_or(|prompt| tokens >= prompt.len())
+                .is_none_or(|prompt| tokens >= prompt.as_slice().len())
         {
             return Err(EngineError::Internal(
                 "restored prefix must leave a prompt token".into(),

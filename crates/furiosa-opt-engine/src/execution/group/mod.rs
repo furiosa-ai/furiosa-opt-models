@@ -47,6 +47,8 @@ struct RuntimeSequence {
     choice_index: usize,
     prompt_tokens: Arc<[u32]>,
     initial_prompt_tokens: Arc<[u32]>,
+    /// Target-accepted token history shared with draft KV leases.
+    draft_history: Option<Arc<Vec<u32>>>,
     lease: Option<SequenceCacheLease>,
     started_at: Instant,
     last_token_at: Option<Instant>,

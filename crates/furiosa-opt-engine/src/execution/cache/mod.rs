@@ -8,6 +8,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use lease::PromptTokens;
 pub use lease::{PrefixReuse, RequestPages, SequenceCacheLease};
 use pool::{BlockPool, PageRef, PoolId};
 use prefix::{PrefixHit, PrefixIndex};
@@ -371,15 +372,44 @@ impl PagedCache {
         prompt_tokens: impl Into<Arc<[u32]>>,
         max_cached_prefix_tokens: usize,
     ) -> Result<SequenceCacheLease, EngineError> {
-        let prompt_tokens = prompt_tokens.into();
-        if prompt_tokens.is_empty() {
+        self.reserve_sequence_with_prompt_tokens(
+            namespace,
+            PromptTokens::Slice(prompt_tokens.into()),
+            max_cached_prefix_tokens,
+        )
+    }
+
+    /// Reserve a draft lease over the sequence's shared, appendable target history.
+    pub(crate) fn reserve_sequence_with_shared_history(
+        &self,
+        namespace: CacheNamespace,
+        prompt_tokens: Arc<Vec<u32>>,
+        max_cached_prefix_tokens: usize,
+    ) -> Result<SequenceCacheLease, EngineError> {
+        self.reserve_sequence_with_prompt_tokens(
+            namespace,
+            PromptTokens::SharedHistory(prompt_tokens),
+            max_cached_prefix_tokens,
+        )
+    }
+
+    fn reserve_sequence_with_prompt_tokens(
+        &self,
+        namespace: CacheNamespace,
+        prompt_tokens: PromptTokens,
+        max_cached_prefix_tokens: usize,
+    ) -> Result<SequenceCacheLease, EngineError> {
+        if prompt_tokens.as_slice().is_empty() {
             return Err(EngineError::InvalidRequest(
                 "a sequence-cache lease requires a non-empty prompt".into(),
             ));
         }
         // PrefixIndex leaves the final prompt position uncached so its next token is computed here.
-        let prefix =
-            self.acquire_prefix_up_to(&namespace, &prompt_tokens, max_cached_prefix_tokens)?;
+        let prefix = self.acquire_prefix_up_to(
+            &namespace,
+            prompt_tokens.as_slice(),
+            max_cached_prefix_tokens,
+        )?;
         let cached_prefix_tokens = prefix.tokens();
         let pages = prefix.into_pages();
         Ok(SequenceCacheLease {
@@ -804,6 +834,36 @@ mod tests {
             cache.probe_prefix(&namespace, &speculative_history),
             history.len()
         );
+    }
+
+    #[test]
+    fn shared_draft_history_lease_indexes_accepted_tokens_before_history_grows() {
+        let cache = PagedCache::new(vec![
+            PagedPoolConfig::new(2, 8).expect("valid test page geometry"),
+        ])
+        .expect("valid test cache");
+        let namespace = CacheNamespace::new("shared-draft-history");
+        let mut history = Arc::new(vec![10, 11, 12, 13]);
+        let mut lease = cache
+            .reserve_sequence_with_shared_history(
+                namespace.clone(),
+                Arc::clone(&history),
+                history.len(),
+            )
+            .expect("reserve shared target history");
+        assert_eq!(Arc::strong_count(&history), 2);
+        lease
+            .reserve_append(0, &history)
+            .expect("reserve history pages");
+        lease
+            .commit_append(0, history.len())
+            .expect("index accepted history");
+        drop(lease);
+
+        Arc::make_mut(&mut history).push(20);
+
+        assert_eq!(cache.probe_prefix(&namespace, &history), 4);
+        assert_eq!(cache.probe_prefix(&namespace, &[10, 11, 12, 13, 90, 91]), 4);
     }
 
     #[test]

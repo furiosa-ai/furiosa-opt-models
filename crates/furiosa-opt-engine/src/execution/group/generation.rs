@@ -90,6 +90,19 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         context.adapter(),
     );
     let prompt_tokens: Arc<[u32]> = token_ids;
+    let draft_history = if state.speculation.is_model() {
+        let mut history = Vec::new();
+        if let Err(error) = history.try_reserve_exact(prompt_tokens.len()) {
+            let _ = accepted.send(Err(EngineError::Capacity(format!(
+                "draft history allocation failed: {error}"
+            ))));
+            return;
+        }
+        history.extend_from_slice(&prompt_tokens);
+        Some(Arc::new(history))
+    } else {
+        None
+    };
     let lease = match state
         .group
         .reserve_restored(
@@ -130,6 +143,7 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         choice_index,
         initial_prompt_tokens: prompt_tokens.clone(),
         prompt_tokens,
+        draft_history,
         lease: Some(lease),
         started_at: enqueued_at,
         last_token_at: None,
@@ -314,12 +328,15 @@ pub(super) async fn execute_step(
                         .saturating_sub(input_start + 1),
                 );
             let proposed = if state.speculation.is_model() {
+                let draft_history = sequence
+                    .draft_history
+                    .as_ref()
+                    .expect("model drafting retains the sequence token history");
                 match state
                     .group
                     .propose_draft(
                         &sequence.namespace,
-                        &sequence.initial_prompt_tokens,
-                        &sequence.generated_tokens,
+                        Arc::clone(draft_history),
                         count,
                         &sequence.cancel,
                         sequence.deadline,
@@ -701,6 +718,9 @@ fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Result<(),
         let stopped_by_token = decision.stop_reason == Some(StopReason::StopTokenId);
         if !stopped_by_token {
             sequence.generated_tokens.push(token);
+            if let Some(history) = &mut sequence.draft_history {
+                Arc::make_mut(history).push(token);
+            }
             let token_at = Instant::now();
             if let Some(previous) = sequence.last_token_at.replace(token_at) {
                 metrics::histogram!("opt_serve_generation_time_per_output_token_seconds")
@@ -873,7 +893,7 @@ mod cancellation_tests {
     };
     use super::*;
     use crate::{
-        execution::cache::CacheNamespace,
+        execution::cache::{CacheNamespace, PagedCache, PagedPoolConfig},
         scheduling::{Scheduler, SchedulerConfig},
     };
     use tokio_util::sync::CancellationToken;
@@ -887,6 +907,7 @@ mod cancellation_tests {
             choice_index: 0,
             initial_prompt_tokens: Arc::clone(&prompt_tokens),
             prompt_tokens,
+            draft_history: None,
             lease: None,
             started_at: Instant::now(),
             last_token_at: None,
@@ -947,6 +968,12 @@ mod cancellation_tests {
 
     #[test]
     fn expired_prefill_without_output_releases_only_its_sequence() {
+        let cache = PagedCache::new(vec![PagedPoolConfig::new(1, 2).unwrap()]).unwrap();
+        let namespace = CacheNamespace::new("expired-prefill");
+        let mut expired_lease = cache.reserve_sequence(namespace.clone(), vec![7]).unwrap();
+        expired_lease.reserve_append(0, &[7]).unwrap();
+        let mut sibling_lease = cache.reserve_sequence(namespace, vec![7]).unwrap();
+        sibling_lease.reserve_append(0, &[7]).unwrap();
         let mut scheduler = Scheduler::new(SchedulerConfig::default()).unwrap();
         let expired_id = scheduler.enqueue(1).unwrap();
         let sibling_id = scheduler.enqueue(1).unwrap();
@@ -955,14 +982,15 @@ mod cancellation_tests {
         let (sibling_events, mut sibling_receiver) = mpsc::channel(2);
         let mut expired = runtime_sequence(CancellationToken::new(), expired_events);
         expired.deadline = Some(Instant::now() - std::time::Duration::from_millis(1));
+        expired.lease = Some(expired_lease);
         sequences.insert(expired_id, expired);
-        sequences.insert(
-            sibling_id,
-            runtime_sequence(CancellationToken::new(), sibling_events),
-        );
+        let mut sibling = runtime_sequence(CancellationToken::new(), sibling_events);
+        sibling.lease = Some(sibling_lease);
+        sequences.insert(sibling_id, sibling);
         let mut pressure_sequence = None;
         let mut speculation = super::super::super::speculative::Speculation::new(None);
 
+        assert_eq!(cache.available(0).unwrap(), 0);
         assert!(finish_expired_sequence(
             &mut scheduler,
             &mut sequences,
@@ -974,6 +1002,8 @@ mod cancellation_tests {
         assert_eq!(scheduler.queued_len(), 1);
         assert!(!sequences.contains_key(&expired_id));
         assert!(sequences.contains_key(&sibling_id));
+        assert!(sequences[&sibling_id].lease.is_some());
+        assert_eq!(cache.available(0).unwrap(), 1);
         assert!(matches!(
             expired_receiver.try_recv(),
             Ok(Err(EngineError::Timeout))

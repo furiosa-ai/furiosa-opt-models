@@ -27,6 +27,19 @@ impl DecoderGroupInstance {
         )
     }
 
+    pub(crate) fn reserve_sequence_with_shared_history(
+        &self,
+        namespace: CacheNamespace,
+        prompt_tokens: std::sync::Arc<Vec<u32>>,
+        max_cached_prefix_tokens: usize,
+    ) -> Result<SequenceCacheLease, EngineError> {
+        self.cache.reserve_sequence_with_shared_history(
+            namespace,
+            prompt_tokens,
+            max_cached_prefix_tokens,
+        )
+    }
+
     /// Retire every logical cache page and poison this group after device work becomes uncertain.
     ///
     /// Poisoning rejects every later step; load a new group before serving more work.

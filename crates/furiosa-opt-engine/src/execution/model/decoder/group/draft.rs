@@ -248,8 +248,7 @@ impl DecoderGroupInstance {
     pub(crate) async fn propose_draft(
         &mut self,
         namespace: &CacheNamespace,
-        initial: &[u32],
-        generated: &[u32],
+        history: Arc<Vec<u32>>,
         count: usize,
         cancel: &tokio_util::sync::CancellationToken,
         deadline: Option<std::time::Instant>,
@@ -261,25 +260,18 @@ impl DecoderGroupInstance {
             return Ok(Vec::new());
         }
         let device = draft.device.as_mut().unwrap_or(&mut self.device);
-        let known = initial
-            .len()
-            .checked_add(generated.len())
-            .ok_or_else(|| EngineError::Capacity("draft history length overflows".into()))?;
-        let mut input = Vec::new();
-        input
-            .try_reserve_exact(known.saturating_add(count))
-            .map_err(|error| {
-                EngineError::Capacity(format!("draft input allocation failed: {error}"))
-            })?;
-        input.extend_from_slice(initial);
-        input.extend_from_slice(generated);
+        let known = history.len();
+        let mut draft_inputs = Vec::new();
+        draft_inputs.try_reserve_exact(count).map_err(|error| {
+            EngineError::Capacity(format!("draft input allocation failed: {error}"))
+        })?;
         let mut lease = if known == 0 {
             draft.cache.allocate_sequence()?
         } else {
             // Cache only target-accepted history; later proposal/mask rows stay outside this key.
-            draft.cache.reserve_sequence_with_prefix_limit(
+            draft.cache.reserve_sequence_with_shared_history(
                 namespace.clone(),
-                Arc::<[u32]>::from(input.clone()),
+                Arc::clone(&history),
                 known,
             )?
         };
@@ -292,18 +284,27 @@ impl DecoderGroupInstance {
                 .saturating_add(1),
         );
         if let Some(mask) = draft.mask {
-            input.extend(std::iter::repeat_n(mask, count.saturating_sub(1)));
+            draft_inputs.extend(std::iter::repeat_n(mask, count.saturating_sub(1)));
         }
         let mut proposal = Vec::new();
+        proposal.try_reserve_exact(count).map_err(|error| {
+            EngineError::Capacity(format!("draft proposal allocation failed: {error}"))
+        })?;
         let mut input_offset = lease.committed_tokens();
-        while input_offset < input.len() {
+        loop {
+            let input_len = known
+                .checked_add(draft_inputs.len())
+                .ok_or_else(|| EngineError::Capacity("draft input length overflows".into()))?;
+            if input_offset >= input_len {
+                break;
+            }
             crate::lifecycle::check_lifecycle(cancel, deadline)?;
             let start = lease.committed_tokens();
             let mut width = draft
                 .decoder
                 .profile()
                 .row_limit()
-                .min(input.len() - input_offset);
+                .min(input_len - input_offset);
             if input_offset < known {
                 width = width.min(known - input_offset);
             }
@@ -313,7 +314,11 @@ impl DecoderGroupInstance {
                 width
             };
             let end = input_offset + width;
-            let tokens = input[input_offset..end].to_vec();
+            let tokens = if input_offset < known {
+                history[input_offset..end].to_vec()
+            } else {
+                draft_inputs[input_offset - known..end - known].to_vec()
+            };
             input_offset = end;
             let first = known.saturating_sub(1).saturating_sub(start).min(width);
             let keep = if start + width < known {
@@ -356,8 +361,8 @@ impl DecoderGroupInstance {
                         .collect::<Result<Vec<_>, _>>()?,
                 );
             }
-            if input_offset == input.len() && draft.mask.is_none() && proposal.len() < count {
-                input.push(
+            if input_offset == input_len && draft.mask.is_none() && proposal.len() < count {
+                draft_inputs.push(
                     *proposal
                         .last()
                         .ok_or_else(|| EngineError::Device("draft returned no token".into()))?,
