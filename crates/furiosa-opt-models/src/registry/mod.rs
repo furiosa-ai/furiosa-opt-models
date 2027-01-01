@@ -15,7 +15,7 @@ pub(crate) use diffusion::DIFFUSIONS;
 pub(crate) use encoder::{AUDIO_ENCODERS, VISION_ENCODERS};
 
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::{Checkpoint, Quantization};
 use crate::models::Options;
 
 /// One implementation of an architecture at one size, which runs as `Program` says.
@@ -28,7 +28,9 @@ pub(crate) struct Entry<Program> {
     /// The prefix a checkpoint it serves stores its tensors under.
     pub(crate) scope: &'static str,
     /// Refuses a checkpoint that it does not serve.
-    pub(crate) check: fn(View<'_>) -> Result<(), Error>,
+    pub(crate) check: fn(&Checkpoint) -> Result<(), Error>,
+    /// Whether its load quantizes the BF16 projections of a checkpoint it serves.
+    pub(crate) quantizes: bool,
     /// How its parameters move and its calls run.
     pub(crate) program: Program,
 }
@@ -39,14 +41,41 @@ impl<Program> Entry<Program> {
         self.scope = scope;
         self
     }
+
+    /// This entry, whose load quantizes the BF16 projections of a checkpoint it serves.
+    pub(crate) const fn quantizing(mut self) -> Self {
+        self.quantizes = true;
+        self
+    }
+
+    /// Refuses `checkpoint` unless this entry serves it, loaded as `quantization` asks.
+    fn serves(
+        &self,
+        checkpoint: &Checkpoint,
+        quantization: Option<Quantization>,
+    ) -> Result<(), Error> {
+        let reason = match (quantization, self.quantizes) {
+            (Some(_), false) => "the load quantizes the checkpoint, the implementation does not",
+            (None, true) => {
+                "the load reads the checkpoint as stored, the implementation quantizes it"
+            }
+            (Some(_), true) | (None, false) => return (self.check)(checkpoint),
+        };
+        Err(Error::Unsupported {
+            name: "quantization".into(),
+            reason: reason.into(),
+        })
+    }
 }
 
-/// The one of `entries` that serves `source` as `asked`. Its architecture is the one the options
-/// name, else the first of those the checkpoint names that the table lists.
+/// The one of `entries` that serves `checkpoint` as `asked`, its projections quantized by the load as
+/// `quantization` says. Its architecture is the one the options name, else the first of those the
+/// checkpoint names that the table lists.
 pub(crate) fn select<Program>(
     entries: &'static [Entry<Program>],
-    source: View<'_>,
+    checkpoint: &Checkpoint,
     asked: &impl AsRef<Options>,
+    quantization: Option<Quantization>,
 ) -> Result<&'static Entry<Program>, Error> {
     let options = asked.as_ref();
     if options.chips == Some(0) {
@@ -56,7 +85,7 @@ pub(crate) fn select<Program>(
     }
     let names = match &options.architecture {
         Some(name) => vec![name.as_str()],
-        None => source.architectures()?,
+        None => checkpoint.architectures()?,
     };
     let mut listed =
         (names.iter()).filter(|&&name| entries.iter().any(|entry| entry.architecture == name));
@@ -68,7 +97,7 @@ pub(crate) fn select<Program>(
     };
     let (mut served, mut refused) = (Vec::new(), Vec::new());
     for entry in (entries.iter()).filter(|entry| entry.architecture == name) {
-        match (entry.check)(source) {
+        match entry.serves(checkpoint, quantization) {
             Ok(()) => served.push(entry),
             Err(refusal) => refused.push(refusal),
         }
@@ -110,11 +139,10 @@ pub(crate) fn select<Program>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::Checkpoint;
     use serde_json::{Value, json};
 
     /// Serves the checkpoints whose config's `size` is `size` or `every`.
-    fn sized(source: View<'_>, size: &str) -> Result<(), Error> {
+    fn sized(source: &Checkpoint, size: &str) -> Result<(), Error> {
         match source.config()["size"].as_str() {
             Some(found) if found == size || found == "every" => Ok(()),
             _ => Err(Error::InvalidData {
@@ -131,6 +159,7 @@ mod tests {
             chips: 2,
             scope: "",
             check: |source| sized(source, "small"),
+            quantizes: false,
             program: (),
         },
         Entry {
@@ -139,6 +168,7 @@ mod tests {
             chips: 2,
             scope: "",
             check: |source| sized(source, "large"),
+            quantizes: false,
             program: (),
         },
         Entry {
@@ -147,6 +177,7 @@ mod tests {
             chips: 1,
             scope: "",
             check: |source| sized(source, "small"),
+            quantizes: false,
             program: (),
         },
     ];
@@ -156,7 +187,7 @@ mod tests {
             configs: [("config.json".into(), config)].into(),
             ..Default::default()
         };
-        select(&SIZES, checkpoint.view(), options).map(|chosen| (chosen.architecture, chosen.size))
+        select(&SIZES, &checkpoint, options, None).map(|chosen| (chosen.architecture, chosen.size))
     }
 
     /// The one entry that matches the config is chosen; a config none serves is refused with
@@ -211,6 +242,40 @@ mod tests {
             small(json!({})),
             Err(Error::InvalidData { name, .. }) if name == "config.json:architectures"
         ));
+    }
+
+    /// An entry serves a load that quantizes exactly when its own does, whatever else it checks.
+    #[test]
+    fn selects_by_whether_the_load_quantizes() {
+        const fn entry(size: &'static str) -> Entry<()> {
+            Entry {
+                architecture: "Causal",
+                size,
+                chips: 1,
+                scope: "",
+                check: |_| Ok(()),
+                quantizes: false,
+                program: (),
+            }
+        }
+        static BOTH: [Entry<()>; 2] = [entry("stored"), entry("quantized").quantizing()];
+        let config = json!({"architectures": ["Causal"]});
+        let checkpoint = Checkpoint {
+            configs: [("config.json".into(), config)].into(),
+            ..Default::default()
+        };
+        let choose = |entries, quantization| {
+            select(entries, &checkpoint, &Options::new(), quantization).map(|entry| entry.size)
+        };
+        let asked = Some(Quantization::Fp8Tensor);
+        assert_eq!(choose(&BOTH, None).unwrap(), "stored");
+        assert_eq!(choose(&BOTH, asked).unwrap(), "quantized");
+        for (entries, quantization) in [(&BOTH[..1], asked), (&BOTH[1..], None)] {
+            assert!(matches!(
+                choose(entries, quantization),
+                Err(Error::Unsupported { name, .. }) if name == "quantization"
+            ));
+        }
     }
 
     /// Options name the architecture over the config and must ask for the entry's own chips.

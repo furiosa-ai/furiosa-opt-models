@@ -42,13 +42,13 @@ impl Placed {
     /// device.
     pub(crate) const OPS: Program = &parameters::Ops {
         stage: |checkpoint, inputs| {
-            let staged = Trees::read(checkpoint.view(), typed(inputs))?.stage()?;
+            let staged = Trees::read(checkpoint, typed(inputs))?.stage()?;
             Ok(Box::new(staged))
         },
         load: |checkpoint, inputs, device| {
             Self::check(device)?;
             let inputs: &Inputs = typed(inputs);
-            let host = Trees::read(checkpoint.view(), inputs)?.stage()?;
+            let host = Trees::read(checkpoint, inputs)?.stage()?;
             Self::place(host, inputs, device)
         },
         upload: |host, inputs, device| {
@@ -220,8 +220,8 @@ impl Placed {
         let sample = state.upload(device, step).await?;
         let (hidden, time) = denoiser::embed(parameters, device, request, text, &sample).await?;
         Ok((
-            Tensor::from_hbm(hidden, HIDDEN_SHAPE.to_vec())?,
-            Tensor::from_hbm(time, TIME.to_vec())?,
+            Tensor::from_dram(hidden, HIDDEN_SHAPE.to_vec())?,
+            Tensor::from_dram(time, TIME.to_vec())?,
         ))
     }
 
@@ -238,7 +238,7 @@ impl Placed {
         let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN_SHAPE)?;
         let time: denoiser::Time = placed(time, "time", &TIME)?;
         let output = denoiser::block(parameters, device, index, request, time, &input).await?;
-        Tensor::from_hbm(output, HIDDEN_SHAPE.to_vec())
+        Tensor::from_dram(output, HIDDEN_SHAPE.to_vec())
     }
 
     /// Runs the final velocity heads over sharded hidden rows and the step's embedded timesteps.

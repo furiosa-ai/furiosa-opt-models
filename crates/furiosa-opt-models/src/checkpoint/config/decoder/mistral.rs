@@ -2,11 +2,11 @@
 
 use super::dense::{Config, Spectrum, Window};
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::common::projections::Projections;
 use furiosa_opt_kernels::models::decoder::mistral::paged::{CONFIG, EPSILON};
 
-pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
+pub(crate) fn check(source: &Checkpoint) -> Result<(), Error> {
     let config = Config {
         epsilon: EPSILON,
         tied: false,

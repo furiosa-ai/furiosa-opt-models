@@ -250,6 +250,7 @@ impl Entry {
             chips: Chip::SIZE,
             scope: "",
             check,
+            quantizes: false,
             program: Program {
                 kind: Kind::Tokens,
                 kv_cache: Dtype::Bf16,
@@ -326,6 +327,7 @@ impl Entry {
             chips: Chip::SIZE,
             scope: "",
             check,
+            quantizes: false,
             program: Program {
                 kind: Kind::Tokens,
                 kv_cache: Dtype::Bf16,

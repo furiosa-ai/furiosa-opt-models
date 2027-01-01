@@ -3,7 +3,7 @@
 //! audio frame.
 
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::{fixed, parse};
 use furiosa_opt_kernels::models::vision_language::gemma4::{Embed, Positions, Samples, Text};
 use furiosa_opt_std::prelude::AxisName;
@@ -38,7 +38,7 @@ struct Audio {
 }
 
 /// Checks the widths of a Gemma 4 checkpoint's media paths.
-pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
+pub(crate) fn check(source: &Checkpoint) -> Result<(), Error> {
     let fields = || {
         let Config {
             model_type,
@@ -80,7 +80,7 @@ pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
         )?;
         fixed("audio_config.rms_norm_eps", audio.rms_norm_eps as f32, 1e-6)
     };
-    fields().map_err(|refusal| refusal.at(source.config_name()))
+    fields().map_err(|refusal| refusal.at(Checkpoint::CONFIG))
 }
 
 #[cfg(test)]
@@ -111,8 +111,8 @@ mod tests {
                 ..Default::default()
             }
         };
-        check(config(3840).view()).unwrap();
-        let other = check(config(2560).view());
+        check(&config(3840)).unwrap();
+        let other = check(&config(2560));
         assert!(
             matches!(&other, Err(Error::Unsupported { name, .. }) if name == "config.json"),
             "{other:?}"

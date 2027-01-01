@@ -3,7 +3,7 @@
 //! The index names each component's class, and may give it another folder; the config of a wrapper may
 //! place its weights one folder below.
 
-use super::View;
+use super::Checkpoint;
 use crate::Error;
 use serde_json::Value;
 use std::path::{self, Path};
@@ -35,7 +35,7 @@ impl Component {
     }
 
     /// Where the index of `source` places the component `name`, refused unless it is of `class`.
-    pub(crate) fn read(source: View<'_>, name: &str, class: &str) -> Result<Self, Error> {
+    pub(crate) fn read(source: &Checkpoint, name: &str, class: &str) -> Result<Self, Error> {
         let invalid = |name: &str, reason: &str| Error::InvalidData {
             name: name.into(),
             reason: reason.into(),

@@ -3,7 +3,7 @@
 //! Only the schemes a served model stores are read; every other one is unsupported.
 
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::{Refusal, fixed, parse};
 use crate::tensor::Dtype;
 use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
@@ -106,23 +106,20 @@ impl QuantConfig {
         }
     }
 
-    /// The dtype of `source`'s projection weights: that of the quantization its config declares, or E4M3 where
-    /// the load quantizes them, else BF16.
-    pub(crate) fn precision(source: View<'_>) -> Result<Dtype, Error> {
+    /// The dtype in which `source` stores the parameters of its projections: that of the quantization
+    /// its config declares, else BF16.
+    pub(crate) fn precision(source: &Checkpoint) -> Result<Dtype, Error> {
         let declared = source
             .declaration()?
             .map(Self::parse)
             .transpose()
             .map_err(|refusal| refusal.at("config.json:quantization_config"))?;
-        Ok(match (declared, source.quantization()) {
-            (Some(declared), _) => match declared.quantization {
-                Quantization::Nvfp4 { .. } => Dtype::U8,
-                Quantization::Fp8Tensor
-                | Quantization::Fp8Channel
-                | Quantization::Fp8Block { .. } => Dtype::F8E4M3,
-            },
-            (None, Some(_)) => Dtype::F8E4M3,
-            (None, None) => Dtype::Bf16,
+        Ok(match declared.map(|declared| declared.quantization) {
+            None => Dtype::Bf16,
+            Some(Quantization::Nvfp4 { .. }) => Dtype::U8,
+            Some(
+                Quantization::Fp8Tensor | Quantization::Fp8Channel | Quantization::Fp8Block { .. },
+            ) => Dtype::F8E4M3,
         })
     }
 }

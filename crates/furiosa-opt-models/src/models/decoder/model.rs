@@ -3,11 +3,12 @@
 use super::metadata::{Metadata, Packed};
 use super::{Adapter, Cache, Entry, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
+use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::common::{classifier::Tokens, quantization::QuantConfig};
-use crate::checkpoint::{Checkpoint, View};
+use crate::checkpoint::load::quantization::online::Online;
 use crate::models::{self, HostTensors, Parameters};
 use crate::registry;
-use crate::tensor::{Memory, Tensor, device, host};
+use crate::tensor::{Dtype, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::decoder::COLUMNS;
 use furiosa_opt_std::prelude::Device;
 use std::borrow::{Borrow, BorrowMut};
@@ -47,8 +48,9 @@ impl<const K: Kind> Model<K, host::Storage> {
     /// Select and validate an implementation from `checkpoint`'s config and `options`, reading no
     /// parameters and opening no device; refuses a checkpoint of another root.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let source = checkpoint.view().quantized(options.quantization)?;
-        let listed = registry::select(registry::DECODERS, source, &options)?;
+        let quantization = options.quantization;
+        let quantized = Online::of(checkpoint, quantization)?;
+        let listed = registry::select(registry::DECODERS, checkpoint, &options, quantization)?;
         if listed.program.kind != K {
             let served = match K {
                 Kind::Hidden => "hidden states",
@@ -70,7 +72,10 @@ impl<const K: Kind> Model<K, host::Storage> {
         let spec = Spec {
             architecture: listed.architecture,
             size: listed.size,
-            precision: QuantConfig::precision(source)?,
+            precision: match quantized {
+                Some(_) => Dtype::F8E4M3,
+                None => QuantConfig::precision(checkpoint)?,
+            },
             kv_cache: listed.program.kv_cache,
             chips: listed.chips,
             window,
@@ -80,7 +85,7 @@ impl<const K: Kind> Model<K, host::Storage> {
             adapters,
             num_labels: match K {
                 Kind::Hidden | Kind::Tokens => None,
-                Kind::Scores => Some(Decoding::<K>::labels(source, listed.scope)?),
+                Kind::Scores => Some(Decoding::<K>::labels(checkpoint, listed.scope)?),
             },
         };
         if let Some(refusal) = options.refusal(&spec) {
@@ -93,7 +98,7 @@ impl<const K: Kind> Model<K, host::Storage> {
         };
         let parameters = Parameters::new(
             checkpoint.clone().unnest_language()?,
-            (listed.scope, options.quantization),
+            (listed.scope, quantization),
             listed.program.ops,
         );
         let updated = (K == Kind::Scores).then_some(Decoding::updated as _);
@@ -182,7 +187,7 @@ impl<const K: Kind> Decoding<K> {
     /// head.
     fn updated(&self, updates: HostTensors<'_>) -> Result<Self, Error> {
         let mut updated = self.clone();
-        let found = updates.read(|source| Self::score_labels(source, self.listed.scope))?;
+        let found = Self::score_labels(&updates.checkpoint()?, self.listed.scope)?;
         if let Some((name, count)) = found {
             updated.spec.num_labels = Some(Self::checked_labels(&name, count)?);
         }
@@ -191,7 +196,7 @@ impl<const K: Kind> Decoding<K> {
 
     /// The label count of a score head: the rows its tokens or parameters select, else the one
     /// `source`'s config declares.
-    fn labels(source: View<'_>, scope: &str) -> Result<usize, Error> {
+    fn labels(source: &Checkpoint, scope: &str) -> Result<usize, Error> {
         let config = source.config();
         let explicit = match Tokens::read(config)? {
             Some(tokens) => Some((Tokens::KEY.into(), tokens.labels())),
@@ -229,12 +234,13 @@ impl<const K: Kind> Decoding<K> {
     }
 
     /// The labels the score head under `scope` holds a row for, if `source` holds one.
-    fn score_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>, Error> {
+    fn score_labels(source: &Checkpoint, scope: &str) -> Result<Option<(String, usize)>, Error> {
         let weight_name = match scope {
             "" => "score.weight".to_owned(),
             prefix => format!("{prefix}.score.weight"),
         };
-        if let Some((_, shape)) = source.header(&weight_name) {
+        if let Some(stored) = source.tensors.get(&weight_name) {
+            let shape = stored.shape();
             let &[rows, _] = shape else {
                 return Err(Error::InvalidData {
                     name: weight_name,
@@ -264,7 +270,6 @@ mod tests {
     use crate::checkpoint::Quantization;
     use crate::models::decoder::adapters::SLOTS;
     use crate::models::decoder::{AdapterLimits, cache};
-    use crate::tensor::Dtype;
     use furiosa_opt_kernels::models::decoder::RANK;
     use furiosa_opt_std::prelude::Topology;
     use serde_json::{Value, json};

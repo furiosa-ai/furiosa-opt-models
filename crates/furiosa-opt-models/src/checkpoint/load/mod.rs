@@ -9,8 +9,9 @@
 
 use super::{Load, Loader, Reader};
 use crate::Error;
+use crate::checkpoint::codec::TensorView;
 use crate::checkpoint::tree::Source;
-use crate::tensor::{Dtype, TensorView};
+use crate::tensor::Dtype;
 use furiosa_opt_kernels::tensor::memory::Build;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{HostBuffer, HostTensor, M, Mapping, MaterializableScalar};
@@ -390,7 +391,7 @@ mod tests {
         T::In<host::Storage>: Load,
     {
         let source = checkpoint(config, stored);
-        let staged = stage::<T>(&Loader::new(source.view()).load_at::<T::In<host::Storage>>("")?)?;
+        let staged = stage::<T>(&Loader::new(&source).load_at::<T::In<host::Storage>>("")?)?;
         let mut digest = Digest(0xcbf2_9ce4_8422_2325);
         let Ok(_) = T::map::<host::Dram, host::Dram, _>(&staged, &mut digest);
         Ok(digest.0)

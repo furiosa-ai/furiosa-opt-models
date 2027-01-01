@@ -67,8 +67,9 @@ impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let nested = l
-                .source()
-                .names()
+                .checkpoint()
+                .tensors
+                .keys()
                 .any(|name| name.starts_with("model.language_model."));
             let prefix = if nested {
                 for vision in ["vision_tower", "vision_adapter", "vision_projection"] {
@@ -177,7 +178,7 @@ mod tests {
             configs: [("config.json".into(), config)].into(),
             tensors: stored(),
         };
-        let model: Tree = Loader::new(checkpoint.view()).load_at("").unwrap();
+        let model: Tree = Loader::new(&checkpoint).load_at("").unwrap();
         let Layers { sliding, full } = &model.0.0.body.layers;
         // A padded scalar holds its value in the first cell.
         let value = |scalar: &Source<f32, Chip, m![1 # 8]>| values(scalar)[0];
@@ -197,7 +198,7 @@ mod tests {
         assert_eq!(value(&query.1.0), 3.87);
         let name = "model.language_model.layers.3.self_attn.gate_proj.weight";
         checkpoint.tensors.remove(name).unwrap();
-        match Loader::new(checkpoint.view()).load_at::<Tree>("").map(drop) {
+        match Loader::new(&checkpoint).load_at::<Tree>("").map(drop) {
             Err(Error::Missing(names)) => assert_eq!(names, [name]),
             other => panic!("{other:?}"),
         }

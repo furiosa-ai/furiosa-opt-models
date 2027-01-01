@@ -387,9 +387,10 @@ where
     let (inputs, outputs) = (In::SIZE, Out::SIZE);
     let direction = l.field("weight_v", "weight_v", |l| l.name());
     let stored = l
-        .source()
-        .header(&direction)
-        .map(|(_, shape)| shape.to_vec());
+        .checkpoint()
+        .tensors
+        .get(&direction)
+        .map(|stored| stored.shape().to_vec());
     let kernel = match stored.as_deref() {
         Some(&[i, o, kernel]) if i == inputs && o == outputs && kernel >= STRIDE => kernel,
         Some(shape) => {
@@ -496,7 +497,7 @@ impl<C: AxisName, Chips: M + 'static, T: Target<Reader<Vec<bf16>>>> Load for Wav
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::{Loader, Transfer, View, tree};
+    use crate::checkpoint::{Checkpoint, Loader, Transfer, tree};
     use crate::models::forward;
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::{
@@ -541,7 +542,7 @@ mod tests {
                 stored(direction, [1, Channels::SIZE, TAPS]),
             ),
         ]);
-        let source = Loader::new(View::from_tensors(&tensors))
+        let source = Loader::new(&Checkpoint::from_tensors(tensors))
             .load_at::<<Waveform<Channels> as Transfer>::In<host::Storage>>("conv_post");
         tree::load::<Waveform<Channels>>(&source.unwrap(), device).unwrap()
     }

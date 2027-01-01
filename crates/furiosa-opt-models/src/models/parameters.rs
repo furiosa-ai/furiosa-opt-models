@@ -1,8 +1,7 @@
 //! The parameters of a root in the memory they lie in, their type erased, and when they take an
 //! update.
 
-use crate::checkpoint::{Checkpoint, Load, Loader, Quantization, Transfer, View, tree};
-use crate::tensor::DeviceParameters;
+use crate::checkpoint::{Checkpoint, Load, Loader, Quantization, Transfer, tree};
 use crate::{Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::Device;
@@ -47,7 +46,7 @@ pub(crate) struct Ops {
     /// update.
     pub(crate) update: Option<(
         // The leaves of an update, refused before any parameter changes unless each is the model's.
-        fn(View<'_>, &dyn Any) -> Result<Box<dyn Any>, Error>,
+        fn(&Checkpoint, &dyn Any) -> Result<Box<dyn Any>, Error>,
         // Host parameters that share every leaf the update lacks.
         fn(&dyn Any, &dyn Any) -> Result<Erased, Error>,
         // Device parameters that alias every leaf the update lacks.
@@ -70,7 +69,7 @@ impl Ops {
     {
         fn stored<T: Load>(checkpoint: &Checkpoint, opening: &dyn Any) -> Result<T, Error> {
             let &(prefix, quantization) = typed::<Opening>(opening);
-            Loader::new(checkpoint.view().quantized(quantization)?).load_at(prefix)
+            (Loader::new(checkpoint).quantizing(quantization)?).load_at(prefix)
         }
         Self {
             stage: |checkpoint, opening| {
@@ -95,7 +94,7 @@ impl Ops {
                 |updates, opening| {
                     let &(prefix, quantization) = typed::<Opening>(opening);
                     let delta: M::In<host::Storage> =
-                        Loader::delta(updates.quantized(quantization)?).load_at(prefix)?;
+                        (Loader::delta(updates).quantizing(quantization)?).load_at(prefix)?;
                     Ok(Box::new(delta))
                 },
                 |staged, delta| {
@@ -124,6 +123,10 @@ pub(crate) struct Parameters<X: Memory = device::Dram> {
     /// What the checkpoint is read by, the same for all of it and for an update.
     opening: Arc<dyn Any + Send + Sync>,
     ops: &'static Ops,
+    /// Held by every root whose device parameters alias these.
+    ownership: Arc<()>,
+    /// Whether a failed write to a device may have torn them.
+    poisoned: bool,
 }
 
 impl<X: Memory> fmt::Debug for Parameters<X> {
@@ -136,22 +139,15 @@ impl<X: Memory> fmt::Debug for Parameters<X> {
 }
 
 impl<X: Memory> Parameters<X> {
-    /// These parameters where memory `Y` holds them as `held`.
+    /// These parameters where memory `Y` holds them as `held`, which no other root aliases.
     fn with<Y: Memory>(&self, held: Y::Parameters) -> Parameters<Y> {
         Parameters {
             held,
             opening: Arc::clone(&self.opening),
             ops: self.ops,
-        }
-    }
-
-    /// New device parameters, which no other root aliases.
-    fn placed(&self, erased: Erased) -> Parameters {
-        self.with(DeviceParameters {
-            erased,
             ownership: Arc::default(),
             poisoned: false,
-        })
+        }
     }
 
     /// The refusal of an update by parameters that take none.
@@ -174,6 +170,8 @@ impl Parameters<host::Storage> {
             held: checkpoint,
             opening: Arc::new(opening),
             ops,
+            ownership: Arc::default(),
+            poisoned: false,
         }
     }
 
@@ -182,18 +180,18 @@ impl Parameters<host::Storage> {
     }
 
     pub(crate) fn to_device(&self, device: &mut Device) -> Result<Parameters, Error> {
-        Ok(self.placed((self.ops.load)(&self.held, &*self.opening, device)?))
+        Ok(self.with((self.ops.load)(&self.held, &*self.opening, device)?))
     }
 }
 
 impl Parameters<host::Dram> {
     pub(crate) fn to_device(&self, device: &mut Device) -> Result<Parameters, Error> {
-        Ok(self.placed((self.ops.upload)(&*self.held, &*self.opening, device)?))
+        Ok(self.with((self.ops.upload)(&*self.held, &*self.opening, device)?))
     }
 
     pub(crate) fn replace(&self, updates: HostTensors<'_>) -> Result<Self, Error> {
         let (read, restage, ..) = self.ops.update.ok_or_else(Self::fixed)?;
-        let delta = updates.read(|source| read(source, &*self.opening))?;
+        let delta = read(&updates.checkpoint()?, &*self.opening)?;
         Ok(self.with(restage(&*self.held, &*delta)?))
     }
 }
@@ -201,9 +199,9 @@ impl Parameters<host::Dram> {
 impl Parameters {
     /// The device parameters, refused once a failed write may have torn them.
     pub(crate) fn loaded(&self) -> Result<&dyn Any, Error> {
-        match self.held.poisoned {
+        match self.poisoned {
             true => Err(Error::Device(furiosa_opt_std::Error::Poisoned)),
-            false => Ok(&*self.held.erased),
+            false => Ok(&*self.held),
         }
     }
 
@@ -218,10 +216,11 @@ impl Parameters {
     ) -> Result<Self, Error> {
         let loaded = self.loaded()?;
         let (read, _, replace, _) = self.ops.update.ok_or_else(Self::fixed)?;
-        let delta = updates.read(|source| read(source, &*self.opening))?;
-        let mut replaced = self.placed(replace(loaded, &*delta, device)?);
-        replaced.held.ownership = Arc::clone(&self.held.ownership);
-        Ok(replaced)
+        let delta = read(&updates.checkpoint()?, &*self.opening)?;
+        Ok(Self {
+            ownership: Arc::clone(&self.ownership),
+            ..self.with(replace(loaded, &*delta, device)?)
+        })
     }
 
     pub(crate) fn overwrite(
@@ -231,22 +230,22 @@ impl Parameters {
     ) -> Result<(), Error> {
         self.loaded()?;
         let (read, .., overwrite) = self.ops.update.ok_or_else(Self::fixed)?;
-        let held = &mut self.held;
-        if Arc::strong_count(&held.ownership) > 1 {
+        if Arc::strong_count(&self.ownership) > 1 {
             return Err(Error::invalid(SHARED));
         }
-        let delta = updates.read(|source| read(source, &*self.opening))?;
+        let delta = read(&updates.checkpoint()?, &*self.opening)?;
         // A rejected delta leaves parameters intact, but a failed write or unwind can tear them.
-        held.poisoned = true;
-        overwrite(&mut *held.erased, &*delta, device)?;
-        held.poisoned = false;
+        self.poisoned = true;
+        overwrite(&mut *self.held, &*delta, device)?;
+        self.poisoned = false;
         Ok(())
     }
 
     /// Loaded `parameters` that `ops` move, for tests that load no checkpoint.
     #[cfg(test)]
     pub(crate) fn hold(parameters: impl Any + Send + Sync, ops: &'static Ops) -> Self {
-        Parameters::new(Checkpoint::default(), (), ops).placed(Box::new(parameters))
+        let held: Erased = Box::new(parameters);
+        Parameters::new(Checkpoint::default(), (), ops).with(held)
     }
 }
 
@@ -258,20 +257,15 @@ pub enum HostTensors<'a> {
 }
 
 impl HostTensors<'_> {
-    /// Reads the tensors as a checkpoint's, sharing their memory.
-    pub(crate) fn read<T>(
-        self,
-        read: impl FnOnce(View<'_>) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        match self {
-            Self::Storage(tensors) => read(View::from_tensors(tensors)),
-            Self::Dram(tensors) => {
-                let stored = (tensors.iter())
-                    .map(|(name, tensor)| Ok((name.clone(), tensor.to_storage()?)))
-                    .collect::<Result<BTreeMap<_, _>, Error>>()?;
-                read(View::from_tensors(&stored))
-            }
-        }
+    /// A checkpoint of these tensors alone, sharing their memory.
+    pub(crate) fn checkpoint(self) -> Result<Checkpoint, Error> {
+        let tensors = match self {
+            Self::Storage(tensors) => tensors.clone(),
+            Self::Dram(tensors) => (tensors.iter())
+                .map(|(name, tensor)| Ok((name.clone(), tensor.to_storage()?)))
+                .collect::<Result<_, Error>>()?,
+        };
+        Ok(Checkpoint::from_tensors(tensors))
     }
 }
 

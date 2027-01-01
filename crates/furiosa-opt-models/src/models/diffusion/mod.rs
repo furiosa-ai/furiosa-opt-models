@@ -48,9 +48,8 @@ impl Diffusion<host::Storage> {
     /// Validate `checkpoint`'s diffusion pipeline architecture and component documents and
     /// `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let source = checkpoint.view();
-        let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
-        let inputs = config::check(source)?;
+        let listed = registry::select(registry::DIFFUSIONS, checkpoint, &options, None)?;
+        let inputs = config::check(checkpoint)?;
         let pipeline = Pipeline {
             spec: Spec {
                 architecture: listed.architecture,

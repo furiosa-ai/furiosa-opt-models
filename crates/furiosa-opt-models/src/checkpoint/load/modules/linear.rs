@@ -11,9 +11,9 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use crate::Error;
+use crate::checkpoint::codec::TensorView;
 use crate::checkpoint::load::{Layers, Target};
 use crate::checkpoint::{Load, Loader, Reader};
-use crate::tensor::TensorView;
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
 

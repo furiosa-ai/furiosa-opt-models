@@ -40,7 +40,7 @@ pub use model::{CausalLM, Classifier, Decoder, Model};
 pub(crate) use dense::Adapting;
 
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Quantization, View};
+use crate::checkpoint::{Checkpoint, Quantization};
 use crate::models::packed::Array;
 use crate::models::{self, parameters};
 use crate::registry;
@@ -69,7 +69,7 @@ pub enum Keep {
 pub(crate) type Entry = registry::Entry<Program>;
 
 /// Refuses a checkpoint that a decoder does not serve.
-type Check = fn(View<'_>) -> Result<(), Error>;
+type Check = fn(&Checkpoint) -> Result<(), Error>;
 
 /// What the calls of one decoder return and may hold, and the functions of its type that run them.
 #[derive(Debug)]

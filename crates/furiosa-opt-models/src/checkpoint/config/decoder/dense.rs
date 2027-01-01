@@ -1,7 +1,7 @@
 //! What the config of a decoder whose layers all attend alike must declare.
 
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::common::{projections::Projections, rotary::Rotary};
 use crate::checkpoint::config::{Refusal, fixed, parse};
 use furiosa_opt_kernels::models::decoder::{self, Head};
@@ -56,12 +56,12 @@ impl Config {
     /// `projections`, but for the modules `excluded` names.
     pub(super) fn check<const C: decoder::Config>(
         &self,
-        source: View<'_>,
+        source: &Checkpoint,
         projections: Projections,
         excluded: &[&str],
     ) -> Result<(), Error> {
         self.fields::<C>(source.config())
-            .map_err(|refusal| refusal.at(source.config_name()))?;
+            .map_err(|refusal| refusal.at(Checkpoint::CONFIG))?;
         projections.admits(source, excluded)
     }
 

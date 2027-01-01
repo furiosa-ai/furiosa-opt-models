@@ -196,17 +196,14 @@ impl LoraConfig {
                 .collect();
             *stored = Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::F32)?;
         }
-        Ok(Checkpoint {
-            tensors,
-            ..Default::default()
-        })
+        Ok(Checkpoint::from_tensors(tensors))
     }
 
     /// The scaled layers `checkpoint` stores; every key PEFT saves outside them is refused.
     fn load<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
         const LAYERS: &str = "base_model.model.model.layers";
         let source = Self::scale(checkpoint)?;
-        Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, Load::load))
+        Loader::new(&source).strict(|l| l.field("layers", LAYERS, Load::load))
     }
 }
 

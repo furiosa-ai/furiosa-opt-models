@@ -105,6 +105,7 @@ impl Entry {
             chips: <D as Module<Args<C, [decoder::Layer<()>; N], O>>>::TOPOLOGY.chips as usize,
             scope: "",
             check,
+            quantizes: false,
             program: Program {
                 kind: O::KIND,
                 kv_cache: Dtype::Bf16,

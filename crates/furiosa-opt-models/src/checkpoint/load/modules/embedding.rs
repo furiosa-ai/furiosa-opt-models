@@ -1,9 +1,9 @@
 //! [`Load`] of a vocabulary's table, for its embedding and the head that shares its form.
 
 use crate::Error;
+use crate::checkpoint::codec::TensorView;
 use crate::checkpoint::load::Target;
 use crate::checkpoint::{Load, Loader, Reader};
-use crate::tensor::TensorView;
 use furiosa_opt_kernels::modules::language::Embedding;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;

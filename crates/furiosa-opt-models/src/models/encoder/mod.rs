@@ -34,7 +34,7 @@ pub type Vision<X = device::Dram> = Model<Visual, X>;
 impl Vision<host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let listed = registry::select(registry::VISION_ENCODERS, checkpoint.view(), &options)?;
+        let listed = registry::select(registry::VISION_ENCODERS, checkpoint, &options, None)?;
         let kind = Visual {
             spec: Spec::new(listed, listed.program.input, listed.program.output),
             listed,
@@ -79,7 +79,7 @@ pub type Audio<X = device::Dram> = Model<Auditory, X>;
 impl Audio<host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let listed = registry::select(registry::AUDIO_ENCODERS, checkpoint.view(), &options)?;
+        let listed = registry::select(registry::AUDIO_ENCODERS, checkpoint, &options, None)?;
         let kind = Auditory {
             spec: Spec::new(listed, listed.program.input, listed.program.output),
             listed,

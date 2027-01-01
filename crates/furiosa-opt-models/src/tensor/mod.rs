@@ -6,7 +6,6 @@
 //!   slices share; one on a device also names the [`Mapping`]s of its chips and elements.
 //! - [`Rows`] types the rows a device tensor stores.
 //! - [`VisibleChips`] are the chips a process opens devices on.
-//! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
 //! - A copy of one tensor between a host and a device is [`Prepared`] work: `.await` runs it,
 //!   `.submit()` only starts it, and [`Prepared::output`] writes it into an existing tensor. It moves
 //!   the tensor's values once, whichever chips hold them.
@@ -37,34 +36,6 @@ use furiosa_opt_std::runtime::Prepared;
 
 use crate::{Checkpoint, Error};
 use sealed::Backing;
-
-/// A stored tensor's values, borrowed with their dtype and shape.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct TensorView<'a> {
-    dtype: Dtype,
-    shape: Vec<usize>,
-    data: &'a [u8],
-}
-
-impl<'a> TensorView<'a> {
-    /// Views little-endian `data`, refused unless it is exactly `shape` elements of `dtype`.
-    pub(crate) fn new(dtype: Dtype, shape: Vec<usize>, data: &'a [u8]) -> Result<Self, Error> {
-        dtype.check_bytes(&shape, data.len())?;
-        Ok(Self { dtype, shape, data })
-    }
-
-    pub(crate) fn dtype(&self) -> Dtype {
-        self.dtype
-    }
-
-    pub(crate) fn shape(&self) -> &[usize] {
-        &self.shape
-    }
-
-    pub(crate) fn data(&self) -> &'a [u8] {
-        self.data
-    }
-}
 
 /// Memories the host reads.
 pub mod host {
@@ -102,7 +73,7 @@ impl fmt::Debug for StorageBuffer {
 mod sealed {
     use std::fmt;
 
-    /// What holds a tensor's bytes, and a root's parameters, in a memory.
+    /// What holds a tensor's bytes, and a root's parameters with their type erased, in a memory.
     pub trait Backing {
         type Buffer: fmt::Debug + Send + Sync;
         type Parameters: Send + Sync;
@@ -138,15 +109,6 @@ pub struct DeviceBuffer {
     /// The mappings of the chips and of the elements each holds, shared so that enums of tensors
     /// stay small.
     mapping: Arc<(Mapping, Mapping)>,
-}
-
-/// The parameters of a root on a device, their type erased.
-pub struct DeviceParameters {
-    pub(crate) erased: Box<dyn Any + Send + Sync>,
-    /// Held by every root whose parameters alias these.
-    pub(crate) ownership: Arc<()>,
-    /// Whether a failed write may have torn them.
-    pub(crate) poisoned: bool,
 }
 
 impl DeviceBuffer {
@@ -205,7 +167,7 @@ impl DeviceBuffer {
 
 impl Backing for device::Dram {
     type Buffer = DeviceBuffer;
-    type Parameters = DeviceParameters;
+    type Parameters = Box<dyn Any + Send + Sync>;
 
     fn share(buffer: &DeviceBuffer) -> DeviceBuffer {
         DeviceBuffer {
@@ -290,14 +252,6 @@ impl Tensor<host::Storage> {
         &(*self.buffer.bytes).as_ref()[self.buffer.range.clone()]
     }
 
-    pub(crate) fn view(&self) -> TensorView<'_> {
-        TensorView {
-            dtype: self.dtype,
-            shape: self.shape.clone(),
-            data: self.bytes(),
-        }
-    }
-
     /// This tensor with its bytes copied into host memory, which no later change to its checkpoint
     /// file reaches.
     pub fn detach(&self) -> Self {
@@ -311,9 +265,10 @@ impl Tensor<host::Storage> {
         Tensor::<host::Dram>::from_bytes(self.bytes(), self.shape.clone(), self.dtype)
     }
 
-    /// Stages the bytes in page-locked memory and prepares their copy to every chip of `device`.
+    /// Prepares a copy of the bytes, through page-locked memory of its own, to every chip of
+    /// `device`.
     pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a>> {
-        ToDevice::staged(self.bytes(), &self.shape, self.dtype, device)
+        ToDevice::from_bytes(self.bytes(), &self.shape, self.dtype, device)
     }
 
     pub(crate) fn from_mapped(
@@ -472,7 +427,7 @@ impl Tensor<device::Dram> {
     }
 
     /// Wraps a typed `HbmTensor`, preserving its exact chip and element mappings.
-    pub(crate) fn from_hbm<D: Scalar, C: M, E: M>(
+    pub(crate) fn from_dram<D: Scalar, C: M, E: M>(
         tensor: HbmTensor<D, C, E>,
         shape: Vec<usize>,
     ) -> Result<Self, Error> {

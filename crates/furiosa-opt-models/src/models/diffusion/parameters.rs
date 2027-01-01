@@ -3,7 +3,7 @@
 use crate::checkpoint::config::diffusion::minimax_h3::{Inputs, Layout};
 use crate::checkpoint::pipeline::Component;
 use crate::checkpoint::tree::{replace_host, share_host, stage};
-use crate::checkpoint::{Children, Load, Loader, View};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::{Error, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
     Chips, DEFAULT_MAX_TEXT, Denoiser,
@@ -22,7 +22,7 @@ pub(crate) struct Trees<X: Memory> {
 impl Trees<host::Storage> {
     /// The parameters that `updates` holds under the pipeline's component prefixes; it needs no
     /// document.
-    pub(super) fn update(updates: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
+    pub(super) fn update(updates: &Checkpoint, inputs: &Inputs) -> Result<Self, Error> {
         Loader::delta(updates).strict(|loader| {
             let text = Self::text(loader, inputs)?;
             Self::beside(text, loader, &inputs.layout)
@@ -30,7 +30,7 @@ impl Trees<host::Storage> {
     }
 
     /// The parameters of `source`, whose documents say `inputs`, in one strict traversal.
-    pub(super) fn read(source: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
+    pub(super) fn read(source: &Checkpoint, inputs: &Inputs) -> Result<Self, Error> {
         let positions = inputs.text_encoder.positions;
         if positions.is_some_and(|positions| positions.get() < DEFAULT_MAX_TEXT) {
             return Err(Error::Unsupported {
@@ -38,14 +38,14 @@ impl Trees<host::Storage> {
                 reason: format!("the checkpoint's position limit is below {DEFAULT_MAX_TEXT}"),
             });
         }
-        Loader::new(source).strict(|loader| {
-            let config = inputs.layout.text_encoder.config_name();
-            let text = loader.configured(&config, |l| {
-                // The checked text schema accepts the nested and the flat form.
-                let nested = l.source().config().get("text_config").is_some();
-                let config = if nested { "text_config" } else { "" };
-                l.config(config, |l| Self::text(l, inputs))
-            })?;
+        // The text encoder alone reads a config.
+        let mut loader =
+            Loader::new(source).configured(&inputs.layout.text_encoder.config_name())?;
+        // The checked text schema accepts the nested and the flat form.
+        let nested = loader.document().1.get("text_config").is_some();
+        let config = if nested { "text_config" } else { "" };
+        loader.strict(|loader| {
+            let text = loader.config(config, |l| Self::text(l, inputs))?;
             Self::beside(text, loader, &inputs.layout)
         })
     }
@@ -156,7 +156,6 @@ mod tests {
     use super::*;
     use crate::checkpoint::config::diffusion::minimax_h3::{check, tests::documents};
     use crate::{Dtype, Tensor, host};
-    use std::collections::BTreeMap;
 
     /// An update reads the parameters of any component without a document, passes over those no
     /// component reads, and refuses a name or a shape the pipeline does not hold.
@@ -169,13 +168,13 @@ mod tests {
     }
 
     fn check_update() -> Result<(), Error> {
-        let inputs = check(documents().view())?;
+        let inputs = check(&documents())?;
         let parse = |name: &str, shape: &[usize]| {
             let bytes = vec![0; Dtype::Bf16.size() * shape.iter().product::<usize>()];
             let stored =
                 Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::Bf16).unwrap();
-            let updates = BTreeMap::from([(name.to_owned(), stored)]);
-            Trees::update(View::from_tensors(&updates), &inputs)
+            let updates = Checkpoint::from_tensors([(name.to_owned(), stored)].into());
+            Trees::update(&updates, &inputs)
         };
         let gate = "video_vae.source.decoder.transformer_blocks.0.norm1.weight";
         let delta = parse(gate, &[2048])?;

@@ -2,7 +2,7 @@
 
 use super::{Compiled, Fields, Rope};
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::common::{language::language, projections::Projections};
 use crate::checkpoint::config::{fixed, parse};
 use furiosa_opt_kernels::models::decoder::muse_glimmer::{
@@ -23,7 +23,7 @@ struct Own {
     rope_parameters: Rope,
 }
 
-pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
+pub(crate) fn check(source: &Checkpoint) -> Result<(), Error> {
     const {
         assert!(QueryWidth::SIZE == Queries::SIZE * Head::SIZE);
     }
@@ -58,6 +58,6 @@ pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
     };
     language(source.config())
         .and_then(|text| fields(&text))
-        .map_err(|refusal| refusal.at(source.config_name()))?;
+        .map_err(|refusal| refusal.at(Checkpoint::CONFIG))?;
     Projections::Stored(Quantization::FP8_BLOCK).admits(source, &EXCLUDED)
 }

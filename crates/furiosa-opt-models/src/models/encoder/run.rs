@@ -3,7 +3,7 @@
 use super::metadata::{Batch, ItemRows, Metadata};
 use super::{Clip, Image};
 use crate::Error;
-use crate::checkpoint::{Load, Transfer, View, tree};
+use crate::checkpoint::{Checkpoint, Load, Transfer, tree};
 use crate::models::packed::ArrayPack;
 use crate::models::{parameters, submit, typed};
 use crate::registry::Entry;
@@ -68,7 +68,7 @@ impl Entry<VisionProgram> {
     pub(crate) const fn vision<E>(
         architecture: &'static str,
         size: &'static str,
-        check: fn(View<'_>) -> Result<(), Error>,
+        check: fn(&Checkpoint) -> Result<(), Error>,
     ) -> Self
     where
         E: multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
@@ -89,6 +89,7 @@ impl Entry<VisionProgram> {
             chips: Chip::SIZE,
             scope: "",
             check,
+            quantizes: false,
             program: VisionProgram {
                 input: E::Patch::SIZE,
                 output: E::Text::SIZE,
@@ -105,7 +106,7 @@ impl Entry<AudioProgram> {
     pub(crate) const fn audio<E>(
         architecture: &'static str,
         size: &'static str,
-        check: fn(View<'_>) -> Result<(), Error>,
+        check: fn(&Checkpoint) -> Result<(), Error>,
     ) -> Self
     where
         E: multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,
@@ -126,6 +127,7 @@ impl Entry<AudioProgram> {
             chips: Chip::SIZE,
             scope: "",
             check,
+            quantizes: false,
             program: AudioProgram {
                 input: E::Samples::SIZE,
                 output: E::Text::SIZE,

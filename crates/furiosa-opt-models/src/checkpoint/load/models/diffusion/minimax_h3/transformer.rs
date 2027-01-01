@@ -470,7 +470,7 @@ mod tests {
 
     use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::block::BlockWeights;
 
-    use crate::checkpoint::{Loader, View};
+    use crate::checkpoint::{Checkpoint, Loader};
     use crate::tensor::Tensor;
     use crate::{Dtype, Error, host};
 
@@ -500,7 +500,7 @@ mod tests {
             .map(|(name, shape)| (format!("blocks.0.{name}"), zeros(shape)))
             .collect();
         let load = |tensors: &BTreeMap<String, Tensor<host::Storage>>| {
-            Loader::new(View::from_tensors(tensors))
+            Loader::new(&Checkpoint::from_tensors(tensors.clone()))
                 .load_at::<BlockWeights<host::Storage>>("blocks.0")
                 .map(drop)
         };

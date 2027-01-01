@@ -408,15 +408,13 @@ mod tests {
     use super::{download, load, overwrite, replace, replace_host, stage, upload};
     use crate::Error;
     use crate::checkpoint::tree::{HostLeaf, Source};
-    use crate::checkpoint::{Children, Load, Loader, View};
+    use crate::checkpoint::{Checkpoint, Children, Load, Loader};
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::tensor::memory::{Depth, Transfer};
     use furiosa_opt_std::prelude::*;
-    use std::collections::BTreeMap;
 
     axes![Out = 8, In = 6];
 
-    type Stored = BTreeMap<String, Tensor<host::Storage>>;
     type One = m![1];
     type Table = m![Out, In];
     /// Rows padded to whole packets, as a kernel lays them out.
@@ -464,15 +462,14 @@ mod tests {
         Tensor::<host::Storage>::from_bytes(bytes, vec![Out::SIZE, In::SIZE], Dtype::Bf16).unwrap()
     }
 
-    fn stored() -> Stored {
+    fn stored() -> Checkpoint {
         let entries = [
             ("table", 0),
             ("layers.0.weight", 100),
             ("layers.1.weight", 200),
         ];
-        entries
-            .map(|(name, first)| (name.to_owned(), values(first)))
-            .into()
+        let tensors = entries.map(|(name, first)| (name.to_owned(), values(first)));
+        Checkpoint::from_tensors(tensors.into())
     }
 
     fn address<D: MaterializableScalar, Chip: M, Element: M>(
@@ -518,8 +515,9 @@ mod tests {
     fn moves_stacked_and_tied_weights_between_memories() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let stored = stored();
-        let expected = ["layers.0.weight", "layers.1.weight"].map(|name| padded(&stored[name]));
-        let sources = Loader::new(View::from_tensors(&stored)).load_at::<Sources>("")?;
+        let expected =
+            ["layers.0.weight", "layers.1.weight"].map(|name| padded(&stored.tensors[name]));
+        let sources = Loader::new(&stored).load_at::<Sources>("")?;
         let staged = stage::<Resident>(&sources)?;
         let uploaded = upload::<Resident>(&staged, &mut device)?;
         let streamed = load::<Resident>(&sources, &mut device)?;
@@ -528,7 +526,7 @@ mod tests {
             assert_eq!(layers(resident, &mut device)?, expected);
         }
         for host in [&staged, &download::<Resident>(&uploaded, &mut device)?] {
-            assert_eq!(bytes(&host.table), stored["table"].bytes());
+            assert_eq!(bytes(&host.table), stored.tensors["table"].bytes());
             assert!(host.table.tie().is_some());
             assert_eq!(host.table.tie(), host.head.tie());
             assert_eq!(bytes(&host.layers), expected.concat());
@@ -554,12 +552,13 @@ mod tests {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let stored = stored();
         let [first, second] =
-            ["layers.0.weight", "layers.1.weight"].map(|name| padded(&stored[name]));
-        let sources = Loader::new(View::from_tensors(&stored)).load_at::<Sources>("")?;
+            ["layers.0.weight", "layers.1.weight"].map(|name| padded(&stored.tensors[name]));
+        let sources = Loader::new(&stored).load_at::<Sources>("")?;
         let mut base = load::<Resident>(&sources, &mut device)?;
 
-        let changed = BTreeMap::from([("layers.1.weight".to_owned(), values(100))]);
-        let update = Loader::delta(View::from_tensors(&changed)).load_at::<Sources>("")?;
+        let changed = [("layers.1.weight".to_owned(), values(100))];
+        let changed = Checkpoint::from_tensors(changed.into());
+        let update = Loader::delta(&changed).load_at::<Sources>("")?;
         assert!(update.table.is_absent() && update.head.is_absent());
         assert!(matches!(update.layers.layers(), [None, Some(_)]));
 
@@ -581,22 +580,20 @@ mod tests {
     #[test]
     fn refuses_missing_layers_and_conflicting_ties() {
         let mut missing = stored();
-        missing.retain(|name, _| !name.starts_with("layers."));
+        missing
+            .tensors
+            .retain(|name, _| !name.starts_with("layers."));
         assert!(matches!(
-            Loader::new(View::from_tensors(&missing)).load_at::<Sources>(""),
+            Loader::new(&missing).load_at::<Sources>(""),
             Err(Error::Missing(names)) if names == ["layers.0.weight", "layers.1.weight"]
         ));
 
         let mut copied = stored();
-        copied.insert("head".into(), values(0));
-        assert!(
-            Loader::new(View::from_tensors(&copied))
-                .load_at::<Sources>("")
-                .is_ok()
-        );
-        copied.insert("head".into(), values(1));
+        copied.tensors.insert("head".into(), values(0));
+        assert!(Loader::new(&copied).load_at::<Sources>("").is_ok());
+        copied.tensors.insert("head".into(), values(1));
         assert!(matches!(
-            Loader::new(View::from_tensors(&copied)).load_at::<Sources>(""),
+            Loader::new(&copied).load_at::<Sources>(""),
             Err(Error::InvalidData { name, .. }) if name == "head"
         ));
     }
@@ -606,11 +603,11 @@ mod tests {
     #[test]
     fn keeps_one_host_image_of_a_replicated_weight() -> Result<(), Error> {
         fn moved<C: M + 'static, S: M + 'static>(
-            stored: &Stored,
+            stored: &Checkpoint,
             device: &mut Device,
         ) -> Result<[HostLeaf<bf16, C, S>; 2], Error> {
             type Leaf<C, S> = HbmTensor<bf16, C, S>;
-            let source = Loader::new(View::from_tensors(stored))
+            let source = Loader::new(stored)
                 .strict(|l| l.field("table", "table", Source::<bf16, C, S>::load))?;
             let staged = stage::<Leaf<C, S>>(&source)?;
             let resident = upload::<Leaf<C, S>>(&staged, device)?;
@@ -620,8 +617,8 @@ mod tests {
 
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 4, pes: 8 });
         let mut stored = stored();
-        stored.retain(|name, _| name == "table");
-        let expected = stored["table"].bytes();
+        stored.tensors.retain(|name, _| name == "table");
+        let expected = stored.tensors["table"].bytes();
         for replicated in moved::<m![4], Table>(&stored, &mut device)? {
             assert!(matches!(
                 replicated.layers(),

@@ -11,9 +11,9 @@
 //!
 //! Inside the crate, this module also loads weight trees from a checkpoint:
 //!
-//! - [`Load`] parses a [`View`] of a checkpoint into a tree in [`host::Storage`], or one of tensors
-//!   alone into an update, whose tree lacks the leaves they leave out, without a device. It checks names, dtypes and shapes and copies no
-//!   weight bytes: a leaf holds a [`Reader`] of them.
+//! - [`Load`] parses a [`Checkpoint`] into a tree in [`host::Storage`], or one of tensors alone into
+//!   an update, whose tree lacks the leaves they leave out, without a device. It checks names, dtypes
+//!   and shapes and copies no parameter bytes: a leaf holds a [`Reader`] of them.
 //! - Of the values, a parse reads the scales of one element and compares a stored copy of a tied
 //!   weight. Every other refusal of a value, such as a scale that is not finite, is the transfer's.
 //! - [`tree`] moves trees between `host::Storage`, [`host::Dram`], `Dram` and `&Dram`. It converts,
@@ -45,8 +45,7 @@ use safetensors::SafeTensors;
 use serde_json::Value;
 
 use crate::Error;
-use crate::tensor::{Dtype, Tensor, TensorView, host};
-use load::quantization::online::Online;
+use crate::tensor::{Dtype, Tensor, host};
 
 /// The configs and stored tensors of one model or pipeline, as plain data.
 #[derive(Clone, Default)]
@@ -310,152 +309,24 @@ pub fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice(&normalized)
 }
 
-static NO_CONFIG: Value = Value::Null;
-
-static NO_CONFIGS: BTreeMap<String, Value> = BTreeMap::new();
-
-/// The documents and tensors one load borrows, with the quantization that load applies.
-#[derive(Clone, Copy)]
-pub(crate) struct View<'a> {
-    configs: &'a BTreeMap<String, Value>,
-    /// The document the load reads as its config.
-    document: &'a str,
-    tensors: &'a BTreeMap<String, Tensor<host::Storage>>,
-    quantization: Option<Online>,
-}
-
+/// What a load and a check of a checkpoint read.
 impl Checkpoint {
-    /// This checkpoint as a load reads it, its weights as stored.
-    pub(crate) fn view(&self) -> View<'_> {
-        View {
-            configs: &self.configs,
-            ..View::from_tensors(&self.tensors)
-        }
-    }
-}
+    /// The document that configures a model.
+    pub(crate) const CONFIG: &str = "config.json";
 
-impl<'a> View<'a> {
-    /// `tensors` alone, with a null config.
-    pub(crate) fn from_tensors(tensors: &'a BTreeMap<String, Tensor<host::Storage>>) -> Self {
+    /// `tensors` alone, without a document.
+    pub(crate) fn from_tensors(tensors: BTreeMap<String, Tensor<host::Storage>>) -> Self {
         Self {
-            configs: &NO_CONFIGS,
-            document: "config.json",
+            configs: BTreeMap::new(),
             tensors,
-            quantization: None,
         }
     }
 
-    /// The same checkpoint, whose config is its document `name`, `Missing` when it holds none.
-    pub(crate) fn configured(self, name: &str) -> Result<Self, Error> {
-        let (document, _) = self
-            .configs
-            .get_key_value(name)
-            .ok_or_else(|| Error::Missing(vec![name.into()]))?;
-        Ok(Self { document, ..self })
-    }
-
-    /// The same checkpoint, whose BF16 projections the load quantizes as `quantization` says, if at
-    /// all. A config that declares a quantization is refused then: such a checkpoint loads its own
-    /// weights.
-    pub(crate) fn quantized(self, quantization: Option<Quantization>) -> Result<Self, Error> {
-        let Some(quantization) = quantization else {
-            return Ok(self);
-        };
-        if self.declaration()?.is_some() {
-            return Err(Error::InvalidData {
-                name: "config.json:quantization_config".into(),
-                reason: "the checkpoint is quantized already, so it loads its own weights".into(),
-            });
-        }
-        Ok(Self {
-            quantization: Some(quantization.try_into()?),
-            ..self
-        })
-    }
-
-    /// How the load quantizes the projections the checkpoint stores in BF16, if it does.
-    pub(crate) fn quantization(self) -> Option<Online> {
-        self.quantization
-    }
-
-    /// The quantization the config declares for the stored weights: none when its
-    /// `quantization_config` is absent or null, as Transformers reads it. A declaration only where
-    /// frameworks also look, which a load would take for BF16, is refused.
-    pub(crate) fn declaration(self) -> Result<Option<&'a Value>, Error> {
+    /// The architectures the checkpoint names: those of its config's `architectures` and
+    /// `_class_name`, then the pipeline of its `model_index.json`.
+    pub(crate) fn architectures(&self) -> Result<Vec<&str>, Error> {
         let config = self.config();
-        let declared = |key: &str| config.pointer(key).filter(|found| !found.is_null());
-        if let Some(declaration) = declared("/quantization_config") {
-            return Ok(Some(declaration));
-        }
-        let misplaced = ["/text_config/quantization_config", "/compression_config"];
-        match misplaced.into_iter().find(|key| declared(key).is_some()) {
-            Some(key) => Err(Error::Unsupported {
-                name: format!("config.json:{}", key[1..].replace('/', ".")),
-                reason: "a quantization is read only from the top-level quantization_config".into(),
-            }),
-            None => Ok(None),
-        }
-    }
-
-    /// The document the load reads as its config, null when the checkpoint holds none.
-    pub(crate) fn config(self) -> &'a Value {
-        self.document(self.document).unwrap_or(&NO_CONFIG)
-    }
-
-    /// The name of the document [`View::config`] reads.
-    pub(crate) fn config_name(self) -> &'a str {
-        self.document
-    }
-
-    /// The document `name`, if the checkpoint holds it.
-    pub(crate) fn document(self, name: &str) -> Option<&'a Value> {
-        self.configs.get(name)
-    }
-
-    /// The document `name`, refused unless it is an object.
-    pub(crate) fn object(self, name: &str) -> Result<&'a Value, Error> {
-        let document = self
-            .document(name)
-            .ok_or_else(|| Error::Missing(vec![name.to_owned()]))?;
-        if !document.is_object() {
-            return Err(Error::InvalidData {
-                name: name.into(),
-                reason: "expected a configuration object".into(),
-            });
-        }
-        Ok(document)
-    }
-
-    /// The names of every tensor, in order.
-    pub(crate) fn names(self) -> impl Iterator<Item = &'a str> {
-        self.tensors.keys().map(String::as_str)
-    }
-
-    pub(crate) fn contains(self, name: &str) -> bool {
-        self.header(name).is_some()
-    }
-
-    /// Another handle to tensor `name`.
-    pub(crate) fn stored(self, name: &str) -> Option<Tensor<host::Storage>> {
-        self.tensors.get(name).cloned()
-    }
-
-    /// Tensor `name`'s values, borrowed with their dtype and shape.
-    pub(crate) fn tensor(self, name: &str) -> Option<TensorView<'a>> {
-        self.tensors.get(name).map(Tensor::view)
-    }
-
-    /// Tensor `name`'s dtype and shape, read without its values.
-    pub(crate) fn header(self, name: &str) -> Option<(Dtype, &'a [usize])> {
-        let stored = self.tensors.get(name)?;
-        Some((stored.dtype(), stored.shape()))
-    }
-
-    /// The architectures the checkpoint names: those of its config's `architectures` and `_class_name`, then
-    /// the pipeline of its `model_index.json`.
-    pub(crate) fn architectures(self) -> Result<Vec<&'a str>, Error> {
-        let config = self.config();
-        let index = self.document(pipeline::INDEX);
+        let index = self.configs.get(pipeline::INDEX);
         let names: Vec<&str> = config["architectures"]
             .as_array()
             .into_iter()
@@ -475,6 +346,42 @@ impl<'a> View<'a> {
             });
         }
         Ok(names)
+    }
+
+    /// The document [`Self::CONFIG`], null when the checkpoint holds none.
+    pub(crate) fn config(&self) -> &Value {
+        self.configs.get(Self::CONFIG).unwrap_or(&Value::Null)
+    }
+
+    /// The document `name`, refused unless it is an object.
+    pub(crate) fn object(&self, name: &str) -> Result<&Value, Error> {
+        let document = (self.configs.get(name)).ok_or_else(|| Error::Missing(vec![name.into()]))?;
+        match document.is_object() {
+            true => Ok(document),
+            false => Err(Error::InvalidData {
+                name: name.into(),
+                reason: "expected a configuration object".into(),
+            }),
+        }
+    }
+
+    /// The quantization the config declares for the stored parameters: none when its
+    /// `quantization_config` is absent or null, as Transformers reads it. A declaration only where
+    /// frameworks also look, which a load would take for BF16, is refused.
+    pub(crate) fn declaration(&self) -> Result<Option<&Value>, Error> {
+        let config = self.config();
+        let declared = |key: &str| config.pointer(key).filter(|found| !found.is_null());
+        if let Some(declaration) = declared("/quantization_config") {
+            return Ok(Some(declaration));
+        }
+        let misplaced = ["/text_config/quantization_config", "/compression_config"];
+        match misplaced.into_iter().find(|key| declared(key).is_some()) {
+            Some(key) => Err(Error::Unsupported {
+                name: format!("{}:{}", Self::CONFIG, key[1..].replace('/', ".")),
+                reason: "a quantization is read only from the top-level quantization_config".into(),
+            }),
+            None => Ok(None),
+        }
     }
 }
 

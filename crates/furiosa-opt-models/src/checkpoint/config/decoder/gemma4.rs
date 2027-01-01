@@ -2,7 +2,7 @@
 
 use super::{Compiled, Fields, Rope};
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::common::{language::language, projections::Projections};
 use crate::checkpoint::config::{fixed, parse};
 use furiosa_opt_kernels::models::decoder::gemma4::{
@@ -37,7 +37,7 @@ struct Ropes {
 
 /// Refuses a checkpoint other than of Gemma 4's language model; its vision tower, which the load
 /// leaves unread, may lie beside it.
-pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
+pub(crate) fn check(source: &Checkpoint) -> Result<(), Error> {
     let fields = |text: &Value| {
         parse::<Fields>(text)?.check(&Compiled {
             sizes: [
@@ -75,7 +75,7 @@ pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
     };
     language(source.config())
         .and_then(|text| fields(&text))
-        .map_err(|refusal| refusal.at(source.config_name()))?;
+        .map_err(|refusal| refusal.at(Checkpoint::CONFIG))?;
     let attentions: Vec<_> = (0..SLIDING + FULL)
         .map(|layer| format!("model.language_model.layers.{layer}.self_attn*"))
         .collect();

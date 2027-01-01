@@ -38,7 +38,7 @@ impl<const C: Config, Inner: Load, Logits: Load, const TIED: bool> Load
                         false => l.field("lm_head", "lm_head", Logits::load),
                     })
                 })?;
-                let scheme = &l.source().config()["quantization_config"]["kv_cache_scheme"];
+                let scheme = &l.document().1["quantization_config"]["kv_cache_scheme"];
                 let scales = children.ask(match (l.is_optional(), scheme.is_null()) {
                     (true, _) => l.optional(|l| cache_scales(l, C.layers)).map(drop),
                     (false, true) => Ok(()),
@@ -109,9 +109,9 @@ impl<const C: Config> Load
             if l.is_optional() {
                 return Ok(table(None));
             }
-            let source = l.source();
-            let refused = |refusal: Refusal| refusal.at(source.config_name());
-            let spectrum = Rotary::read(source.config()).map_err(refused)?;
+            let (name, config) = l.document();
+            let refused = |refusal: Refusal| refusal.at(name);
+            let spectrum = Rotary::read(config).map_err(refused)?;
             let frequencies = spectrum.bind::<Head>().map_err(refused)?;
             let temperature = spectrum.temperature();
             let tempered = temperature.is_some();
@@ -173,8 +173,7 @@ mod tests {
     /// A query's rotation is its key's times `1 + 0.1 * ln(1 + floor(position / 16384))`.
     #[test]
     fn tempers_the_rotation_of_queries_alone() {
-        let table: Loaded<{ mistral3::CONFIG }> =
-            Loader::new(checkpoint().view()).load_at("").unwrap();
+        let table: Loaded<{ mistral3::CONFIG }> = Loader::new(&checkpoint()).load_at("").unwrap();
         let table = values(&table.frequency);
         let (row, positions) = (2 * Head::SIZE, Positions::<{ mistral3::CONFIG }>::SIZE);
         assert_eq!(table.len(), 2 * positions * row);
@@ -200,7 +199,7 @@ mod tests {
     /// A size of unscaled queries refuses a config that scales them.
     #[test]
     fn refuses_a_temperature_its_size_does_not_compile() {
-        let table = Loader::new(checkpoint().view()).load_at::<Loaded<QWEN3_8B>>("");
+        let table = Loader::new(&checkpoint()).load_at::<Loaded<QWEN3_8B>>("");
         assert!(matches!(table, Err(Error::Unsupported { .. })));
     }
 }

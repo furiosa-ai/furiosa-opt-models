@@ -1,11 +1,12 @@
 //! [`Load`] implementations for the video decoder.
 
 use crate::Error;
+use crate::checkpoint::codec::TensorView;
 use crate::checkpoint::codec::split;
 use crate::checkpoint::config::diffusion::minimax_h3::LATENT_CHANNELS as CHANNELS;
 use crate::checkpoint::load::{Layers, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use crate::tensor::{Dtype, TensorView};
+use crate::tensor::Dtype;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
     AttentionWidth, Bf16Rounded, Dense, EPSILON, Folded, Fused, Gate, HeadWidth, Heads, Hidden,
     InputBiasLayout, InputLayout, OutputNorm, Parts, QkvBiasLayout, QkvWeightLayout, Readout,

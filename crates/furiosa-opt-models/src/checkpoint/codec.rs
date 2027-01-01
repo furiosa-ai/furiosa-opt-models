@@ -13,9 +13,48 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::tensor::{Dtype, TensorView};
+use crate::tensor::{Dtype, Tensor, host};
 
 const CHUNK_BYTES: usize = 1 << 20;
+
+/// A stored tensor's values, borrowed with their dtype and shape.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TensorView<'a> {
+    dtype: Dtype,
+    shape: Vec<usize>,
+    data: &'a [u8],
+}
+
+impl<'a> TensorView<'a> {
+    /// Views little-endian `data`, refused unless it is exactly `shape` elements of `dtype`.
+    pub(crate) fn new(dtype: Dtype, shape: Vec<usize>, data: &'a [u8]) -> Result<Self, Error> {
+        dtype.check_bytes(&shape, data.len())?;
+        Ok(Self { dtype, shape, data })
+    }
+
+    pub(crate) fn dtype(&self) -> Dtype {
+        self.dtype
+    }
+
+    pub(crate) fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+}
+
+impl Tensor<host::Storage> {
+    /// The values, borrowed with their dtype and shape.
+    pub(crate) fn view(&self) -> TensorView<'_> {
+        TensorView {
+            dtype: self.dtype(),
+            shape: self.shape().to_vec(),
+            data: self.bytes(),
+        }
+    }
+}
 
 impl TensorView<'_> {
     /// The bytes of `host` in the order of `layout`, which names the same axes.
@@ -404,7 +443,7 @@ impl Dtype {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::TensorView;
     use furiosa_opt_std::prelude::*;
 
     axes![Rows = 8, Columns = 32];

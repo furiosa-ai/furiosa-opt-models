@@ -89,16 +89,16 @@ where
         loader.strict(|l| {
             // Readers of the head's rows, one a label.
             let read = |l: &mut Loader<'_>| {
-                let source = l.source();
-                let tokens = Tokens::read(source.config())?;
-                let name = match (&tokens, source.config()["tie_word_embeddings"].as_bool()) {
+                let (checkpoint, (_, config)) = (l.checkpoint(), l.document());
+                let tokens = Tokens::read(config)?;
+                let name = match (&tokens, config["tie_word_embeddings"].as_bool()) {
                     (None, _) => l.field("weight", "weight", |l| l.name()),
                     (Some(_), Some(true)) => l.sibling("model.embed_tokens.weight"),
                     (Some(_), _) => l.sibling("lm_head.weight"),
                 };
                 l.read(&name);
-                let (dtype, shape) = source
-                    .header(&name)
+                let (dtype, shape) = (checkpoint.tensors.get(&name))
+                    .map(|stored| (stored.dtype(), stored.shape()))
                     .ok_or_else(|| Error::Missing(vec![name.clone()]))?;
                 let invalid = |name: &str, reason: String| Error::InvalidData {
                     name: name.into(),
@@ -118,8 +118,7 @@ where
                 };
                 let row = |index: usize| l.row(&name, index, H::SIZE);
                 let of = |token: &str| {
-                    let tokenizer = source
-                        .document(TOKENIZER)
+                    let tokenizer = (checkpoint.configs.get(TOKENIZER))
                         .ok_or_else(|| Error::Missing(vec![TOKENIZER.into()]))?;
                     // An added token's ID comes before one of the tokenizer's model.
                     let added = tokenizer["added_tokens"].as_array().into_iter().flatten();
@@ -165,7 +164,7 @@ where
             let count = rows.as_ref().map(Vec::len);
             let weights = labels(l, rows.unwrap_or_default())?;
             // Vocabulary-head conversion adds no bias, whatever `score.bias` holds.
-            let biases = match Tokens::read(l.source().config())? {
+            let biases = match Tokens::read(l.document().1)? {
                 Some(_) => {
                     l.ignore("bias");
                     labels(l, Vec::new())?
@@ -173,9 +172,10 @@ where
                 // Each bias in lane 0 of 4; none when the checkpoint holds none.
                 None => l.field("bias", "bias", |l| {
                     let name = l.name();
-                    let Some((dtype, shape)) = l.source().header(&name) else {
+                    let Some(stored) = l.checkpoint().tensors.get(&name) else {
                         return labels(l, Vec::new());
                     };
+                    let (dtype, shape) = (stored.dtype(), stored.shape());
                     l.read(&name);
                     let invalid = |reason: String| Error::InvalidData {
                         name: name.clone(),
@@ -234,8 +234,7 @@ mod tests {
                     .collect(),
                 tensors: [("model.embed_tokens.weight".to_owned(), table)].into(),
             };
-            let head =
-                Loader::new(checkpoint.view()).load_at::<Classifier<Width, host::Storage>>("")?;
+            let head = Loader::new(&checkpoint).load_at::<Classifier<Width, host::Storage>>("")?;
             Ok::<_, Error>(head.0.weight.iter().map(values).collect::<Vec<_>>())
         };
         let tokenizer = json!({

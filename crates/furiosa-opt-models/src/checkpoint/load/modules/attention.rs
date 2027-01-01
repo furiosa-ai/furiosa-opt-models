@@ -7,9 +7,9 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 
 use crate::Error;
+use crate::checkpoint::codec::TensorView;
 use crate::checkpoint::load::Target;
 use crate::checkpoint::{Load, Loader, Reader};
-use crate::tensor::TensorView;
 
 /// Projects every row on each chip, so each takes all heads.
 impl<In: AxisName, W: AxisName, Chips: M + 'static, T, Head: AxisName, Rotated: AxisName> Load

@@ -11,11 +11,12 @@ use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
 use crate::Error;
+use crate::checkpoint::codec::TensorView;
 use crate::checkpoint::codec::positive;
 use crate::checkpoint::load::{Target, padded};
 use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use crate::tensor::{Dtype, TensorView};
+use crate::tensor::Dtype;
 
 /// Reads `N` finite positive FP32 scalar scales at `leaves`, reporting all absent ones together.
 pub(in crate::checkpoint::load) fn scales<const N: usize>(
@@ -253,7 +254,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::View;
+    use crate::checkpoint::Checkpoint;
     use crate::checkpoint::tree::stage;
     use crate::tensor::{Tensor, host};
     use furiosa_opt_kernels::tensor::memory::Memory;
@@ -295,7 +296,7 @@ mod tests {
                     Ok((format!("proj.{name}"), tensor))
                 })
                 .collect::<Result<BTreeMap<_, _>, Error>>()?;
-            let staged = Loader::new(View::from_tensors(&stored))
+            let staged = Loader::new(&Checkpoint::from_tensors(stored))
                 .load_at::<Calibrated<host::Storage>>("proj")
                 .and_then(|tree| stage::<Calibrated>(&tree));
             let expected = match &staged {

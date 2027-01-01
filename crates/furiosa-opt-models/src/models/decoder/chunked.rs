@@ -177,6 +177,7 @@ impl Entry {
                 .chips as usize,
             scope: "",
             check,
+            quantizes: false,
             program: Program {
                 kind: Kind::Tokens,
                 kv_cache: Dtype::F8E4M3,

@@ -147,24 +147,27 @@ pub(crate) static DECODERS: &[Entry] = &[
         QWEN3_0_6B,
         28,
     >("Qwen3ForCausalLM", "0.6B", |source| {
-        config::qwen3::check::<QWEN3_0_6B>(source, Projections::AtLoad)
-    }),
+        config::qwen3::check::<QWEN3_0_6B>(source, Projections::Dense)
+    })
+    .quantizing(),
     Entry::dense::<
         Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_1_7B, ChannelScaled<QWEN3_1_7B>, 28, true>>,
         decoder::Tokens,
         QWEN3_1_7B,
         28,
     >("Qwen3ForCausalLM", "1.7B", |source| {
-        config::qwen3::check::<QWEN3_1_7B>(source, Projections::AtLoad)
-    }),
+        config::qwen3::check::<QWEN3_1_7B>(source, Projections::Dense)
+    })
+    .quantizing(),
     Entry::dense::<
         Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_4B, ChannelScaled<QWEN3_4B>, 36, true>>,
         decoder::Tokens,
         QWEN3_4B,
         36,
     >("Qwen3ForCausalLM", "4B", |source| {
-        config::qwen3::check::<QWEN3_4B>(source, Projections::AtLoad)
-    }),
+        config::qwen3::check::<QWEN3_4B>(source, Projections::Dense)
+    })
+    .quantizing(),
     Entry::adapted::<
         Scheduled<qwen3::Qwen3Model<QWEN3_0_6B, Bf16<QWEN3_0_6B>, 28>>,
         decoder::Values<QWEN3_0_6B>,
@@ -340,11 +343,10 @@ mod tests {
         let options = Options::new().architecture("Qwen3Model");
         let scope = |names: &[&str]| {
             let source = holding(published(), names);
-            select(DECODERS, source.view(), &options).map(|listed| listed.scope)
+            select(DECODERS, &source, &options, None).map(|listed| listed.scope)
         };
-        let check = |config, names: &[&str]| {
-            config::qwen3::base::<QWEN3_0_6B>(holding(config, names).view(), "")
-        };
+        let check =
+            |config, names: &[&str]| config::qwen3::base::<QWEN3_0_6B>(&holding(config, names), "");
         let root = "embed_tokens.weight";
         let nested = "model.embed_tokens.weight";
         assert_eq!(scope(&[]).unwrap(), "");
@@ -413,7 +415,7 @@ mod tests {
             ..Default::default()
         };
         for options in [Options::new(), Options::new().batch_invariant()] {
-            let listed = select(DECODERS, source.view(), &options).unwrap();
+            let listed = select(DECODERS, &source, &options, None).unwrap();
             assert!(std::ptr::eq(listed, &DECODERS[0]));
         }
     }
@@ -505,8 +507,7 @@ mod tests {
                     ..Default::default()
                 };
                 let options = Options::new().architecture(architecture);
-                let source = source.view().quantized(asked)?;
-                select(DECODERS, source, &options).map(|listed| listed.size)
+                select(DECODERS, &source, &options, asked).map(|listed| listed.size)
             };
             let with = |declared: &Value| {
                 let mut config = config.clone();

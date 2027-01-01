@@ -86,9 +86,12 @@ pub(super) fn grid<In: M + 'static, Out: M + 'static>(
     loader: &mut Loader<'_>,
     names: [String; 2],
 ) -> Result<Reader<Vec<f32>>, Error> {
-    let source = loader.source();
+    let tensors = &loader.checkpoint().tensors;
     let [canonical, alias] = names;
-    let name = match (source.contains(&canonical), source.contains(&alias)) {
+    let name = match (
+        tensors.contains_key(&canonical),
+        tensors.contains_key(&alias),
+    ) {
         (true, true) => {
             loader.read(&canonical);
             return Err(Error::InvalidData {

@@ -7,9 +7,9 @@ use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
+use crate::checkpoint::codec::TensorView;
 use crate::checkpoint::load::Target;
 use crate::checkpoint::{Load, Loader, Reader};
-use crate::tensor::TensorView;
 
 impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, X: Memory> Load
     for Sharded<In, Out, WI, WO, C, X>

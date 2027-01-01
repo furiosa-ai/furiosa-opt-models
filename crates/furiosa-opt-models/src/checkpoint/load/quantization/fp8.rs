@@ -249,8 +249,8 @@ where
         let (codes, scales) = loader.field("weight", "weight", |l| {
             l.leaf(|l| {
                 let grid = stored::SPELLINGS.iter().any(|spelling| {
-                    let scales = l.source().header(&l.sibling(spelling));
-                    scales.is_some_and(|(_, shape)| shape != [Out::SIZE, 1])
+                    let scales = l.checkpoint().tensors.get(&l.sibling(spelling));
+                    scales.is_some_and(|scales| scales.shape() != [Out::SIZE, 1])
                 });
                 let (codes, scales) = match grid {
                     true => stored::folded::<In, Out>(l)?,
@@ -301,9 +301,8 @@ where
 mod tests {
     use super::*;
     use crate::checkpoint::tree::stage;
-    use crate::checkpoint::{Transfer, View};
+    use crate::checkpoint::{Checkpoint, Transfer};
     use crate::tensor::{Dtype, Tensor, host};
-    use std::collections::BTreeMap;
 
     axes![In = 256, Out = 128];
 
@@ -319,14 +318,12 @@ mod tests {
         WeightShape<m![In], m![Out]>,
     >;
 
-    type Stored = BTreeMap<String, Tensor<host::Storage>>;
-
     /// The name staging `T` from the tensors under `scope` refuses as invalid data.
-    fn refused<T: Transfer>(stored: &Stored, scope: &str) -> Option<String>
+    fn refused<T: Transfer>(stored: &Checkpoint, scope: &str) -> Option<String>
     where
         T::In<host::Storage>: Load,
     {
-        let parsed = Loader::new(View::from_tensors(stored)).load_at::<T::In<host::Storage>>(scope);
+        let parsed = Loader::new(stored).load_at::<T::In<host::Storage>>(scope);
         match parsed.and_then(|tree| stage::<T>(&tree)) {
             Ok(_) => None,
             Err(Error::InvalidData { name, .. }) => Some(name),
@@ -340,7 +337,7 @@ mod tests {
     fn refuses_invalid_codes_and_scales_in_every_form() -> Result<(), Error> {
         type Form = (
             &'static str,
-            fn(&Stored, &str) -> Option<String>,
+            fn(&Checkpoint, &str) -> Option<String>,
             &'static str,
             &'static [usize],
         );
@@ -373,7 +370,7 @@ mod tests {
                     .flat_map(f32::to_le_bytes)
                     .collect::<Vec<_>>();
                 let tensor = Tensor::<host::Storage>::from_bytes;
-                let stored = BTreeMap::from([
+                let stored = [
                     (
                         "weight".into(),
                         tensor(codes, vec![Out::SIZE, In::SIZE], dtype)?,
@@ -382,7 +379,8 @@ mod tests {
                         "weight_scale".into(),
                         tensor(scales, grid.to_vec(), Dtype::F32)?,
                     ),
-                ]);
+                ];
+                let stored = Checkpoint::from_tensors(stored.into());
                 let found = refused(&stored, scope);
                 if found.as_deref() != expected {
                     missed.push(format!(

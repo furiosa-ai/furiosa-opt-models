@@ -1,7 +1,7 @@
 //! What the documents of a MiniMax H3 pipeline must declare.
 
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::Checkpoint;
 use crate::checkpoint::config::{Refusal, fixed, parse, positive};
 use crate::checkpoint::pipeline::{Component, INDEX};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
@@ -452,10 +452,10 @@ pub(crate) struct Inputs {
 
 /// Checks the pipeline index, each component's `config.json`, and the documents beside the video and
 /// audio weights.
-pub(crate) fn check(source: View<'_>) -> Result<Inputs, Error> {
+pub(crate) fn check(source: &Checkpoint) -> Result<Inputs, Error> {
     /// What `parse` takes from the document `name`.
     fn read<T>(
-        source: View<'_>,
+        source: &Checkpoint,
         name: &str,
         parse: fn(&Value) -> Result<T, Refusal>,
     ) -> Result<T, Error> {
@@ -565,7 +565,7 @@ pub(crate) mod tests {
     fn edited(name: &str, edit: impl FnOnce(&mut Value)) -> Result<Inputs, Error> {
         let mut checkpoint = documents();
         edit(checkpoint.configs.get_mut(name).unwrap());
-        check(checkpoint.view())
+        check(&checkpoint)
     }
 
     /// Moves the document `from` of `checkpoint` to `to`.
@@ -788,7 +788,7 @@ pub(crate) mod tests {
     /// The published pipeline gives each component's weights under the folder that stores them.
     #[test]
     fn reads_the_weights_at_their_stored_prefixes() {
-        let inputs = check(documents().view()).unwrap();
+        let inputs = check(&documents()).unwrap();
         let layout = &inputs.layout;
         assert_eq!(layout.transformer.prefix, "transformer");
         assert_eq!(layout.text_encoder.prefix, "text_encoder");
@@ -815,7 +815,7 @@ pub(crate) mod tests {
         for name in documents().configs.keys() {
             let mut checkpoint = documents();
             checkpoint.configs.remove(name);
-            let error = check(checkpoint.view()).unwrap_err();
+            let error = check(&checkpoint).unwrap_err();
             assert!(matches!(error, Error::Missing(_)));
             assert_eq!(&error_name(error), name);
         }
@@ -885,7 +885,7 @@ pub(crate) mod tests {
         ] {
             checkpoint.configs.get_mut(name).unwrap()[key] = value;
         }
-        let inputs = check(checkpoint.view()).unwrap();
+        let inputs = check(&checkpoint).unwrap();
         assert_eq!(inputs.layout.video_vae.prefix, "video.weights");
         assert_eq!(inputs.layout.audio_vae.prefix, "audio_vae.weights");
         // Metadata beside the wrapper does not stand in for the one beside the weights.
@@ -894,7 +894,7 @@ pub(crate) mod tests {
             "audio_vae/weights/metadata.json",
             "audio_vae/metadata.json",
         );
-        let error = check(checkpoint.view()).unwrap_err();
+        let error = check(&checkpoint).unwrap_err();
         assert!(matches!(error, Error::Missing(_)));
         assert_eq!(error_name(error), "audio_vae/weights/metadata.json");
     }

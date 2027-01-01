@@ -7,9 +7,12 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::memory::Child;
 
-use super::{Children, Load, View};
+use super::load::quantization::online::Online;
+use super::{Checkpoint, Children, Load, Quantization};
 use crate::Error;
-use crate::tensor::{Dtype, Tensor, TensorView, host};
+use crate::checkpoint::codec::TensorView;
+use crate::tensor::{Dtype, Tensor, host};
+use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What a parse returns in place of a tensor's values once it checked the header: a read of them
@@ -46,10 +49,14 @@ impl<T> Reader<T> {
     }
 }
 
-/// One host-only traversal of a checkpoint's [`View`]: where it is, what it read, which keys are
+/// One host-only traversal of a [`Checkpoint`]: where it is, what it read, which keys are
 /// tied, and whether absent leaves resolve to `None` (delta mode).
 pub(crate) struct Loader<'a> {
-    source: View<'a>,
+    checkpoint: &'a Checkpoint,
+    /// The name of the document it reads as the config.
+    document: &'a str,
+    /// How it quantizes the projections the checkpoint stores in BF16, if it does.
+    quantization: Option<Online>,
     tree: Vec<String>,
     path: Vec<String>,
     config: Option<String>,
@@ -78,25 +85,26 @@ struct Strict {
 }
 
 impl Strict {
-    fn unexpected(self, source: View<'_>, read: &[String]) -> Vec<String> {
+    fn unexpected(self, checkpoint: &Checkpoint, read: &[String]) -> Vec<String> {
         let read: BTreeSet<&str> = read[self.start..].iter().map(String::as_str).collect();
-        source
-            .names()
+        (checkpoint.tensors.keys())
             .filter(|name| {
                 Loader::under(name, &self.root)
-                    && !read.contains(name)
+                    && !read.contains(name.as_str())
                     && !self.ignore.iter().any(|prefix| Loader::under(name, prefix))
             })
-            .map(str::to_owned)
+            .cloned()
             .collect()
     }
 }
 
 impl<'a> Loader<'a> {
-    /// A full strict loader at the root of `source`.
-    pub(crate) fn new(source: View<'a>) -> Self {
+    /// A full strict loader at the root of `checkpoint`.
+    pub(crate) fn new(checkpoint: &'a Checkpoint) -> Self {
         Self {
-            source,
+            checkpoint,
+            document: Checkpoint::CONFIG,
+            quantization: None,
             tree: Vec::new(),
             path: Vec::new(),
             config: None,
@@ -114,13 +122,28 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// A partial-delta loader at the root of `source`, where absent leaves hold no layer while
+    /// A partial-delta loader at the root of `checkpoint`, where absent leaves hold no layer while
     /// unread keys remain strictly rejected.
-    pub(crate) fn delta(source: View<'a>) -> Self {
+    pub(crate) fn delta(checkpoint: &'a Checkpoint) -> Self {
         Self {
             optional: true,
-            ..Self::new(source)
+            ..Self::new(checkpoint)
         }
+    }
+
+    /// This loader, which quantizes BF16 projections as `quantization` says, if at all.
+    pub(crate) fn quantizing(self, quantization: Option<Quantization>) -> Result<Self, Error> {
+        Ok(Self {
+            quantization: Online::of(self.checkpoint, quantization)?,
+            ..self
+        })
+    }
+
+    /// This loader, which reads the document `name` as its config, `Missing` without one.
+    pub(crate) fn configured(self, name: &str) -> Result<Self, Error> {
+        let (document, _) = (self.checkpoint.configs.get_key_value(name))
+            .ok_or_else(|| Error::Missing(vec![name.into()]))?;
+        Ok(Self { document, ..self })
     }
 
     /// Parses all of the source under the prefix `scope` into `T`, copying no weight bytes and using
@@ -129,8 +152,18 @@ impl<'a> Loader<'a> {
         self.field("", scope, |l| l.strict(T::load))
     }
 
-    pub(crate) fn source(&self) -> View<'a> {
-        self.source
+    pub(crate) fn checkpoint(&self) -> &'a Checkpoint {
+        self.checkpoint
+    }
+
+    /// The name of the document this loader reads as the config, and its value, null without one.
+    pub(crate) fn document(&self) -> (&'a str, &'a Value) {
+        let document = self.checkpoint.configs.get(self.document);
+        (self.document, document.unwrap_or(&Value::Null))
+    }
+
+    pub(crate) fn quantization(&self) -> Option<Online> {
+        self.quantization
     }
 
     pub(crate) fn is_optional(&self) -> bool {
@@ -249,19 +282,6 @@ impl<'a> Loader<'a> {
         result
     }
 
-    /// Runs `visit` reading the checkpoint's document `name` as its config, `Missing` without one.
-    pub(crate) fn configured<R>(
-        &mut self,
-        name: &str,
-        visit: impl FnOnce(&mut Self) -> Result<R, Error>,
-    ) -> Result<R, Error> {
-        let configured = self.source.configured(name)?;
-        let previous = mem::replace(&mut self.source, configured);
-        let result = visit(self);
-        self.source = previous;
-        result
-    }
-
     /// Runs `visit` for field `tree` (checkpoint segment `own`) reading the checkpoint at `target`,
     /// a path relative to the declaring struct.
     pub(crate) fn tied<R>(
@@ -373,7 +393,7 @@ impl<'a> Loader<'a> {
         let result = visit(self);
         let strict = self.strict.take().expect("set above");
         let value = result?;
-        let unexpected = strict.unexpected(self.source, &self.read);
+        let unexpected = strict.unexpected(self.checkpoint, &self.read);
         match unexpected.is_empty() {
             true => Ok(value),
             false => Err(Error::Unexpected(unexpected)),
@@ -410,20 +430,23 @@ impl<'a> Loader<'a> {
     /// The tensor at the current name and that name; recorded as read, `Missing` under it. Only a
     /// scalar's value is read this early: a weight's are left to a [`Reader`].
     pub(crate) fn tensor(&mut self) -> Result<(String, TensorView<'a>), Error> {
-        let source = self.source;
-        self.find(|name| source.tensor(name))
+        let tensors = &self.checkpoint.tensors;
+        self.find(|name| tensors.get(name).map(Tensor::view))
     }
 
     /// A handle to `name`, whose header this loader found, for a leaf that reads its values later.
     pub(crate) fn stored(&self, name: &str) -> Tensor<host::Storage> {
-        let stored = self.source.stored(name);
-        stored.expect("header found this tensor")
+        let stored = self.checkpoint.tensors.get(name);
+        stored.expect("header found this tensor").clone()
     }
 
     /// The dtype and shape of the tensor at the current name, read without its values.
     pub(crate) fn header(&mut self) -> Result<(String, (Dtype, &'a [usize])), Error> {
-        let source = self.source;
-        self.find(|name| source.header(name))
+        let tensors = &self.checkpoint.tensors;
+        self.find(|name| {
+            let stored = tensors.get(name)?;
+            Some((stored.dtype(), stored.shape()))
+        })
     }
 
     /// The name and dtype of the tensor at the current name, refused unless it is of `shape`.
@@ -470,13 +493,12 @@ impl<'a> Loader<'a> {
         read: impl Fn(&TensorView<'_>) -> Result<T, String> + Send + Sync + 'static,
     ) -> Result<Reader<T>, Error> {
         self.read(&name);
-        let Some((dtype, shape)) = self.source.header(&name) else {
+        let Some(stored) = self.checkpoint.tensors.get(&name).cloned() else {
             return Err(Error::Missing(vec![name]));
         };
-        if let Err(reason) = admit(dtype, shape) {
+        if let Err(reason) = admit(stored.dtype(), stored.shape()) {
             return Err(Error::InvalidData { name, reason });
         }
-        let stored = self.stored(&name);
         Ok(Reader::new(move || {
             read(&stored.view()).map_err(|reason| Error::InvalidData {
                 name: name.clone(),
@@ -497,16 +519,12 @@ impl<'a> Loader<'a> {
     }
 
     /// The config value at `key` in the current scope and its config name.
-    pub(crate) fn config_value(
-        &mut self,
-        key: &str,
-    ) -> Result<(String, &'a serde_json::Value), Error> {
+    pub(crate) fn config_value(&mut self, key: &str) -> Result<(String, &'a Value), Error> {
         let path = Self::join(&[Self::join(&self.scope), key.into()]);
-        let name = format!("{}:{path}", self.source.config_name());
+        let (document, config) = self.document();
+        let name = format!("{document}:{path}");
         self.read(&name);
-        let value = path
-            .split('.')
-            .try_fold(self.source.config(), |value, segment| value.get(segment));
+        let value = (path.split('.')).try_fold(config, |value, segment| value.get(segment));
         match value {
             Some(value) => Ok((name, value)),
             None => Err(Error::Missing(vec![name])),
@@ -529,7 +547,7 @@ impl<'a> Loader<'a> {
     /// The rows a vocabulary table of `shape` holds, at most `capacity`: the config's `vocab_size`,
     /// or those stored in an update, which has no config.
     pub(crate) fn vocab_rows(&mut self, shape: &[usize], capacity: usize) -> Result<usize, Error> {
-        if !self.optional || !self.source.config().is_null() {
+        if !self.optional || !self.document().1.is_null() {
             return self.vocab_size(capacity);
         }
         let rows = shape.first().copied();
@@ -564,8 +582,7 @@ impl<'a> Loader<'a> {
             .expect("a tied field reads below its target");
         let copy = Self::join(&[own.clone(), rest.trim_start_matches('.').into()]);
         self.read(&name);
-        let source = self.source;
-        let Some(stored) = source.tensor(&copy) else {
+        let Some(stored) = self.checkpoint.tensors.get(&copy).map(Tensor::view) else {
             return Ok(());
         };
         self.read(&copy);
@@ -656,10 +673,9 @@ mod tests {
     use super::Loader;
     use crate::Error;
     use crate::checkpoint::tree::Source;
-    use crate::checkpoint::{Load, View};
+    use crate::checkpoint::{Checkpoint, Load};
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_std::prelude::*;
-    use std::collections::BTreeMap;
 
     axes![Head = 4];
     type Leaf = Source<bf16, m![1], m![Head]>;
@@ -670,9 +686,8 @@ mod tests {
         for (dtype, shape) in [(Dtype::U8, vec![4]), (Dtype::Bf16, vec![2, 2])] {
             let bytes = vec![0; 4 * dtype.size()];
             let weight = Tensor::<host::Storage>::from_bytes(bytes, shape, dtype)?;
-            let tensors = BTreeMap::from([("weight".to_owned(), weight)]);
-            let loaded = Loader::new(View::from_tensors(&tensors))
-                .strict(|l| l.field("weight", "weight", Leaf::load));
+            let stored = Checkpoint::from_tensors([("weight".to_owned(), weight)].into());
+            let loaded = Loader::new(&stored).strict(|l| l.field("weight", "weight", Leaf::load));
             assert!(matches!(
                 loaded,
                 Err(Error::InvalidData { name, .. }) if name == "weight"
@@ -685,16 +700,15 @@ mod tests {
     /// leaf's; one of a whole checkpoint needs the config's count.
     #[test]
     fn counts_the_vocabulary_rows_of_an_update() {
-        let tensors = BTreeMap::new();
-        let source = View::from_tensors(&tensors);
+        let empty = Checkpoint::default();
         let rows = |mut loader: Loader<'_>, rows| loader.vocab_rows(&[rows, Head::SIZE], 8);
-        assert_eq!(rows(Loader::delta(source), 6).unwrap(), 6);
+        assert_eq!(rows(Loader::delta(&empty), 6).unwrap(), 6);
         assert!(matches!(
-            rows(Loader::delta(source), 9),
+            rows(Loader::delta(&empty), 9),
             Err(Error::InvalidData { .. })
         ));
         assert!(matches!(
-            rows(Loader::new(source), 6),
+            rows(Loader::new(&empty), 6),
             Err(Error::Missing(names)) if names == ["config.json:vocab_size"]
         ));
     }

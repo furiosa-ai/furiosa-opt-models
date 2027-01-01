@@ -11,5 +11,6 @@ pub(crate) static DIFFUSIONS: &[Entry<Program>] = &[Entry {
     chips: Placed::CHIPS,
     scope: "",
     check: |source| minimax_h3::check(source).map(drop),
+    quantizes: false,
     program: Placed::OPS,
 }];

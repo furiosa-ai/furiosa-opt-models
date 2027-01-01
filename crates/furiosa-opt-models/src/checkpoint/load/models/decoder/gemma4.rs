@@ -81,8 +81,9 @@ impl<Body: Load, Head: Load> Load for Gemma4ForCausalLM<Readout<Body, Head>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let nested = l
-                .source()
-                .names()
+                .checkpoint()
+                .tensors
+                .keys()
                 .any(|name| name.starts_with("model.language_model."));
             let (prefix, table) = if nested {
                 ("model.language_model", "model.language_model.embed_tokens")
@@ -216,7 +217,7 @@ mod tests {
             configs: [("config.json".into(), config)].into(),
             tensors: stored(),
         };
-        let model: Tree = Loader::new(checkpoint.view()).load_at("").unwrap();
+        let model: Tree = Loader::new(&checkpoint).load_at("").unwrap();
         let factor: &Source<f32, Chip, m![1 # 8]> = &model.0.0.body.embed_tokens.scale.0;
         let factor = values(factor)[0];
         // The square root of 5376 is 73.32, whose nearest BF16 is 73.5.
@@ -234,7 +235,7 @@ mod tests {
             .unwrap();
         let name = name.clone();
         checkpoint.tensors.insert(name, two);
-        let refused = Loader::new(checkpoint.view()).load_at::<Tree>("");
+        let refused = Loader::new(&checkpoint).load_at::<Tree>("");
         assert!(matches!(refused, Err(Error::Unsupported { .. })));
     }
 }

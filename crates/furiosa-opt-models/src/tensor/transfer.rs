@@ -18,10 +18,10 @@ use crate::Error;
 /// A started copy, which borrows nothing.
 pub(crate) type Running<T> = Pin<Box<dyn Future<Output = Result<T, prelude::Error>> + Send>>;
 
-/// The host bytes a copy to a device reads: a caller's, or a stored tensor's own staged copy.
+/// The host bytes a copy to a device reads: a caller's, or a page-locked copy it owns.
 enum Bytes<'a> {
     Slice(HostBufferSlice<'a>),
-    Staged(HostBuffer),
+    Owned(HostBuffer),
 }
 
 /// A copy of host values to every chip of a device, as a [`Prepared`] holds it: into a new tensor,
@@ -36,14 +36,14 @@ pub struct ToDevice<'a, Output = Returned> {
 
 impl<'a> ToDevice<'a> {
     /// Prepares a copy of `bytes`, exactly `shape` of `dtype`, from page-locked memory of its own.
-    pub(super) fn staged(
+    pub(super) fn from_bytes(
         bytes: &[u8],
         shape: &'a [usize],
         dtype: Dtype,
         device: &'a mut Device,
     ) -> Prepared<Self> {
         Prepared::new(Self {
-            source: Bytes::Staged(HostBuffer::from(bytes)),
+            source: Bytes::Owned(HostBuffer::from(bytes)),
             shape,
             dtype,
             device,
@@ -69,17 +69,17 @@ impl<'a> ToDevice<'a> {
     }
 
     /// Starts a copy of the values `source` holds to every chip of `target`, or to each chip its run.
-    fn start(
+    fn submit_to(
         device: &mut Device,
         source: Bytes<'_>,
         target: &mut Tensor,
     ) -> Result<Running<()>, prelude::Error> {
-        let staged;
+        let owned;
         let source = match source {
             Bytes::Slice(source) => source,
-            Bytes::Staged(buffer) => {
-                staged = buffer;
-                HostBufferSlice::from(&staged)
+            Bytes::Owned(buffer) => {
+                owned = buffer;
+                HostBufferSlice::from(&owned)
             }
         };
         if target.buffer().size() == 0 {
@@ -126,7 +126,7 @@ impl Work for ToDevice<'_> {
                 shape: shape.to_vec(),
                 dtype,
             };
-            let copy = ToDevice::start(device, source, &mut target)?;
+            let copy = ToDevice::submit_to(device, source, &mut target)?;
             Ok::<_, prelude::Error>((copy, target))
         })();
         Submitted::new(Box::pin(async move {
@@ -151,7 +151,7 @@ impl Work for ToDevice<'_, &mut Tensor<device::Dram>> {
         } = self;
         let copy = output
             .check_alike(shape, dtype)
-            .and_then(|()| ToDevice::start(device, source, output));
+            .and_then(|()| ToDevice::submit_to(device, source, output));
         Submitted::new(Box::pin(async move { copy?.await }))
     }
 }
@@ -175,7 +175,7 @@ impl<'a> ToHost<'a> {
 
     /// Starts a copy of the values of `source` to `host`: the first chip's when every chip holds them,
     /// or each chip's run in turn.
-    fn start(
+    fn submit_to(
         device: &mut Device,
         source: &Tensor,
         host: HostBufferSliceMut<'_>,
@@ -204,7 +204,7 @@ impl Work for ToHost<'_> {
         let copy = (|| {
             let shards = source.buffer.shards();
             let mut host = HostBuffer::zero(source.buffer().size() * shards);
-            let copy = ToHost::start(device, source, host.slice_mut(..)?)?;
+            let copy = ToHost::submit_to(device, source, host.slice_mut(..)?)?;
             Ok::<_, prelude::Error>((copy, host))
         })();
         let (shape, dtype) = (source.shape.clone(), source.dtype);
@@ -233,7 +233,7 @@ impl Work for ToHost<'_, &mut Tensor<host::Dram>> {
         let copy = source
             .check_alike(&output.shape, output.dtype)
             .and_then(|()| HostBufferSliceMut::try_from(output))
-            .and_then(|host| ToHost::start(device, source, host));
+            .and_then(|host| ToHost::submit_to(device, source, host));
         Submitted::new(Box::pin(async move { copy?.await }))
     }
 }
@@ -243,7 +243,7 @@ impl Work for ToHost<'_, HostBufferSliceMut<'_>> {
     type Future = Running<()>;
 
     fn submit(self) -> Submitted<Self::Future> {
-        let copy = ToHost::start(self.device, self.source, self.output);
+        let copy = ToHost::submit_to(self.device, self.source, self.output);
         Submitted::new(Box::pin(async move { copy?.await }))
     }
 }

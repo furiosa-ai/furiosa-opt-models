@@ -2,11 +2,11 @@
 //! features of the embedding and layer norms, and half of the heads and output rows, or of the down
 //! projection's inputs.
 
+use crate::checkpoint::codec::TensorView;
 use crate::checkpoint::codec::positive;
 use crate::checkpoint::load::modules::embedding::embedding_table;
 use crate::checkpoint::load::{Target, padded};
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use crate::tensor::TensorView;
 use crate::{Dtype, Error};
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
     Chips, DownSlabs, EPSILON, ForCausalLM, HalfHidden, Layers, LocalHidden, MlpSlabs, OSlabs,
@@ -432,7 +432,7 @@ mod tests {
             tensors: stored(),
         };
         let load = |checkpoint: &Checkpoint| {
-            Loader::new(checkpoint.view())
+            Loader::new(checkpoint)
                 .load_at::<ForCausalLM<host::Storage>>("")
                 .map(drop)
         };

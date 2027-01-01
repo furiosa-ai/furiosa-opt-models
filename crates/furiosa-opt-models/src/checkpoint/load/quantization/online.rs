@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::fp8::stored;
 use crate::Error;
-use crate::checkpoint::{Children, Loader, Reader};
+use crate::checkpoint::{Checkpoint, Children, Loader, Reader};
 
 /// How a load quantizes the projections a checkpoint stores in BF16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,13 +19,25 @@ pub(crate) enum Online {
     Channel,
 }
 
-impl TryFrom<Quantization> for Online {
-    type Error = Error;
-
-    fn try_from(quantization: Quantization) -> Result<Self, Error> {
+impl Online {
+    /// How a load of `checkpoint` that is asked for `quantization` quantizes, if at all. One whose
+    /// config declares a quantization is refused then: it loads its own parameters.
+    pub(crate) fn of(
+        checkpoint: &Checkpoint,
+        quantization: Option<Quantization>,
+    ) -> Result<Option<Self>, Error> {
+        let Some(quantization) = quantization else {
+            return Ok(None);
+        };
+        if checkpoint.declaration()?.is_some() {
+            return Err(Error::InvalidData {
+                name: "config.json:quantization_config".into(),
+                reason: "the checkpoint is quantized already, so it loads its own weights".into(),
+            });
+        }
         match quantization {
-            Quantization::Fp8Tensor => Ok(Self::Tensor),
-            Quantization::Fp8Channel => Ok(Self::Channel),
+            Quantization::Fp8Tensor => Ok(Some(Self::Tensor)),
+            Quantization::Fp8Channel => Ok(Some(Self::Channel)),
             Quantization::Fp8Block { .. } | Quantization::Nvfp4 { .. } => Err(Error::Unsupported {
                 name: "quantization".into(),
                 reason: format!("a load quantizes to FP8 by tensor or channel, not {quantization}"),
@@ -92,7 +104,7 @@ impl Loader<'_> {
     pub(super) fn quantized<In: AxisName, Out: AxisName>(
         &mut self,
     ) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
-        let Some(quantization) = self.source().quantization() else {
+        let Some(quantization) = self.quantization() else {
             let mut children = Children::default();
             let codes = self.field("weight", "weight", stored::codes::<m![In], m![Out]>);
             let codes = children.ask(codes)?;
@@ -174,7 +186,7 @@ mod tests {
     use super::*;
     use crate::checkpoint::load::quantization::fp8::load_joined;
     use crate::checkpoint::tree::{HostLeaf, Source, download, load, stage};
-    use crate::checkpoint::{Checkpoint, Loader, View};
+    use crate::checkpoint::{Checkpoint, Loader};
     use crate::tensor::{Dtype, host};
     use furiosa_opt_kernels::tensor::Chip;
     use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
@@ -345,13 +357,15 @@ mod tests {
 
     /// The projection `name` of layer 0, loaded alone from `source` and read back from HBM.
     fn layer<In: AxisName, Out: AxisName>(
-        source: View<'_>,
+        source: &Checkpoint,
+        quantization: Quantization,
         name: &str,
         device: &mut Device,
     ) -> Held {
         let name = format!("model.layers.0.{name}");
         held(
-            &Loader::new(source)
+            &(Loader::new(source).quantizing(Some(quantization)))
+                .unwrap()
                 .load_at::<Projection<In, Out, host::Storage>>(&name)
                 .unwrap(),
             device,
@@ -379,8 +393,8 @@ mod tests {
                     Ok((format!("{name}.weight"), stored))
                 })
                 .collect::<Result<BTreeMap<_, _>, Error>>()?;
-            let source = View::from_tensors(&stored).quantized(Some(Quantization::Fp8Tensor))?;
-            let projection = Loader::new(source)
+            let source = Checkpoint::from_tensors(stored);
+            let projection = (Loader::new(&source).quantizing(Some(Quantization::Fp8Tensor))?)
                 .load_at::<Projection<Hidden, Pairs, host::Storage>>("k_proj")
                 .expect("a load reads no value");
             stage::<Projection<Hidden, Pairs>>(&projection)
@@ -424,23 +438,29 @@ mod tests {
             .into_iter()
             .zip(LAYER)
         {
-            let source = checkpoint.view().quantized(Some(quantization)).unwrap();
-            let query = layer::<Hidden, Queries>(source, "self_attn.q_proj", device);
-            let key = layer::<Hidden, Pairs>(source, "self_attn.k_proj", device);
-            let value = layer::<Hidden, Pairs>(source, "self_attn.v_proj", device);
+            let query =
+                layer::<Hidden, Queries>(&checkpoint, quantization, "self_attn.q_proj", device);
+            let key = layer::<Hidden, Pairs>(&checkpoint, quantization, "self_attn.k_proj", device);
+            let value =
+                layer::<Hidden, Pairs>(&checkpoint, quantization, "self_attn.v_proj", device);
             let joint = (
                 joined([&query.0, &key.0, &value.0]),
                 joined([&query.1, &key.1, &value.1]),
             );
-            let output = layer::<Queries, Hidden>(source, "self_attn.o_proj", device);
-            let gate = layer::<Hidden, Intermediate>(source, "mlp.gate_proj", device);
-            let up = layer::<Hidden, Intermediate>(source, "mlp.up_proj", device);
-            let down = layer::<Intermediate, Hidden>(source, "mlp.down_proj", device);
+            let output =
+                layer::<Queries, Hidden>(&checkpoint, quantization, "self_attn.o_proj", device);
+            let gate =
+                layer::<Hidden, Intermediate>(&checkpoint, quantization, "mlp.gate_proj", device);
+            let up =
+                layer::<Hidden, Intermediate>(&checkpoint, quantization, "mlp.up_proj", device);
+            let down =
+                layer::<Intermediate, Hidden>(&checkpoint, quantization, "mlp.down_proj", device);
             let digests = [&joint, &output, &gate, &up, &down]
                 .map(|(codes, scales)| (digest(codes), digest(scales)));
             assert_eq!(digests, expected, "{quantization}");
 
-            let fused = Loader::new(source).field("", "model.layers.0.mlp", |l| {
+            let fused = Loader::new(&checkpoint).quantizing(Some(quantization));
+            let fused = fused.unwrap().field("", "model.layers.0.mlp", |l| {
                 l.strict(|l| {
                     l.ignore("down_proj");
                     let names = ["gate_proj", "up_proj"];
