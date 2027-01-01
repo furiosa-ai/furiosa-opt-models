@@ -12,7 +12,7 @@ use crate::models::forward;
 use crate::tensor::block_on;
 use crate::{Error, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
-    HeadWidth, Patch as PixelChannels, Rotation, Rows as TileRows, Span,
+    HeadWidth, Key, Patch as PixelChannels, Rotation, Rows as TileRows,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{transformer::Chips, video_vae};
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -160,7 +160,7 @@ impl Decoder {
     /// The rotation of every token of a tile and which rows hold one, a copy a chip.
     fn context(device: &mut Device) -> Result<video_vae::Context, Error> {
         const {
-            assert!(TileRows::SIZE == Span::SIZE && TileRows::SIZE == 2048);
+            assert!(TileRows::SIZE == Key::SIZE && TileRows::SIZE == 2048);
         }
         let axis = |size: usize| -> Vec<f16> {
             (0..size)
@@ -208,8 +208,8 @@ impl Decoder {
         }
         let table =
             |values: Vec<bf16>| HostTensor::<bf16, m![TileRows, HeadWidth]>::from_vec(values);
-        let visible = (0..Span::SIZE).map(|row| bf16::from_f32(f32::from(row < video_vae::LIVE)));
-        let visible = replicate(HostTensor::<bf16, m![Span]>::from_vec(visible));
+        let visible = (0..Key::SIZE).map(|row| bf16::from_f32(f32::from(row < video_vae::LIVE)));
+        let visible = replicate(HostTensor::<bf16, m![Key]>::from_vec(visible));
         let low = replicate(table(low));
         let low = block_on(low.to_hbm(&mut device.pdma).into_future())?;
         let high = replicate(table(high));

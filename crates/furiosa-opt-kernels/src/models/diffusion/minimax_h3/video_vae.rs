@@ -13,17 +13,16 @@
 //! BF16 parts `[w_hi | w_hi | w_lo | 0]` against the caller's `[z_hi | z_lo | z_hi | 0]` rows. The
 //! bias remains FP32, and no latent statistics transform is applied.
 
-use super::transformer::Chips;
+use super::transformer::tile::{self, Tile};
+use super::transformer::{Chips, span};
+pub use super::transformer::{Key, Visible, span::Rows};
+use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
-pub use crate::functional::attention::flash::Span;
-use crate::functional::attention::single;
-pub use crate::functional::attention::single::{Rotation, Visible};
 use crate::functional::embedding::scatter;
 use crate::functional::embedding::scatter::At;
 pub use crate::functional::embedding::scatter::{RegisterShape, Run};
-use crate::functional::linear::linear;
+use crate::functional::rotary::{self, rotate};
 use crate::modules::activation::SwiGlu;
-use crate::modules::attention::dot_product::DotProduct as Attend;
 use crate::modules::identity::{First, Identity};
 use crate::modules::normalization::{LayerNorm, RmsNorm};
 use crate::modules::{attention, elementwise, feedforward, linear};
@@ -31,8 +30,7 @@ use crate::tensor::layout::Single;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::prelude::*;
 use crate::tensor::scalar::F32;
-use crate::tensor::{Chip, Parameter, hbm};
-use crate::{Module, functional};
+use crate::tensor::{Chip, Parameter};
 use std::borrow::Borrow;
 use std::fmt;
 use std::marker::PhantomData;
@@ -179,7 +177,7 @@ pub type Attention<C = Chips, X = Dram> = attention::Attention<
         First,
     >,
     Identity,
-    Attend<PhantomData<Heads>, F32<SCALE>>,
+    Attend,
     Linear<AttentionWidth, Hidden, C, X>,
     "out_proj",
 >;
@@ -219,16 +217,16 @@ pub type Residual<C = Chips> = HbmTensor<f32, C, m![Rows, Hidden]>;
 /// Normalized or projected branch rows.
 pub type Normalized<C = Chips> = HbmTensor<bf16, C, m![Rows, Hidden]>;
 /// Per-head Q/K/V and attended rows, 32 heads of 64 features.
-pub type Major<C = Chips> = single::Major<AttentionWidth, C>;
+pub type Major<C = Chips> = tile::Major<bf16, AttentionWidth, Rows, HeadWidth, C>;
+/// Each row's rotation of a head.
+pub type Rotation<C = Chips> = rotary::Rotation<HeadWidth, C, Rows>;
 /// Each token's channel-major 4 × 16 × 16 RGB patch, with trailing rows retained.
 pub type Pixels<C = Chips> = HbmTensor<f32, C, m![Rows, Patch]>;
-/// Use the single-tile numerical leaf's nominal row and head axes.
-pub type Rows = single::Rows;
-pub type HeadWidth = single::Head;
 
 axes![
     AttentionWidth = 2048,
     Heads = 32,
+    HeadWidth = 64,
     Intermediate = 8192,
     Patch = 3072,
     Rotated = 48
@@ -240,7 +238,8 @@ const LEARNED_REGISTERS: usize = 4;
 const REGISTER_ROWS: usize = LEARNED_REGISTERS + 1;
 pub const LIVE: usize = TOKENS + REGISTER_ROWS;
 pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-pub const SCALE: usize = 0.125_f32.to_bits() as usize;
+/// Score multiplier of the heads, the inverse root of their width.
+const SCALE: f32 = 0.125;
 
 // # Input projection
 
@@ -276,7 +275,7 @@ impl<C: M, T, B> fmt::Debug for Folded<C, T, B> {
     }
 }
 
-/// Delegate the split-BF16 contraction and FP32 output to the public projection operation.
+/// One contraction over the split-BF16 parts, whose sums stay FP32.
 impl<'x, R: AxisName, C: M, T, B> Module<&'x HbmTensor<bf16, C, m![R, Parts]>> for Folded<C, T, B>
 where
     T: Borrow<HbmTensor<bf16, C, InputLayout>>,
@@ -291,9 +290,7 @@ where
     ) -> Self::Output {
         let weight: &HbmTensor<bf16, C, InputLayout> = self.weight.borrow();
         let bias: &HbmTensor<f32, C, InputBiasLayout> = self.bias.borrow();
-        let mut output = hbm();
-        linear(device, (input, weight, bias, &mut output));
-        output
+        Tile::<Parts, Hidden, R>::affine(device, input, weight, bias)
     }
 }
 
@@ -314,7 +311,7 @@ where
     }
 }
 
-/// Folded coefficients in the public projection's output, input-part order.
+/// Folded coefficients by output, then input part.
 pub type InputLayout = m![Hidden, Parts];
 
 /// One FP32 bias for each decoder hidden feature.
@@ -355,9 +352,8 @@ where
 
     fn forward(&self, device: &mut Device, input: &Normalized<C>) -> Self::Output {
         let project = |device: &mut Device, part: &linear::Linear<T, B>| -> Major<C> {
-            let mut heads = hbm();
-            part.forward(device, (input, &mut heads));
-            heads
+            let (weight, bias) = (part.weight.borrow(), part.bias.borrow());
+            Tile::<Hidden, AttentionWidth, Rows>::heads(device, input, weight, bias)
         };
         let attention::Projection {
             q_proj,
@@ -367,6 +363,30 @@ where
         let query = project(&mut *device, q_proj);
         let key = project(&mut *device, k_proj);
         (query, key, project(device, v_proj))
+    }
+}
+
+/// Softmax attention over the visible tokens, each row's query and key turned by its rotation.
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
+pub struct Attend;
+
+impl<C: M> Module<(&Major<C>, &Major<C>, &Major<C>, (&Rotation<C>, &Visible<C>))> for Attend {
+    type Output = Major<C>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, key, value, (rotation, visible)): (
+            &Major<C>,
+            &Major<C>,
+            &Major<C>,
+            (&Rotation<C>, &Visible<C>),
+        ),
+    ) -> Self::Output {
+        let query = rotate(device, (query, rotation));
+        let key = rotate(device, (key, rotation));
+        let attend = span::Attend::<HeadWidth, { HeadWidth::SIZE }>::new(SCALE);
+        attend.major(device, [&query, &key, value], visible)
     }
 }
 
@@ -390,21 +410,32 @@ impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> fmt::Debug for Dens
     }
 }
 
-impl<I, O, In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Module<I>
-    for Dense<In, Out, C, X>
+impl<In: AxisName, Out: AxisName, R: AxisName, C: M + 'static, X: Memory>
+    Module<&HbmTensor<bf16, C, m![R, In]>> for Dense<In, Out, C, X>
 where
     X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
     X::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
-    for<'a> (
-        I,
-        &'a HbmTensor<bf16, C, m![Out, In]>,
-        &'a HbmTensor<f32, C, m![Out]>,
-    ): functional::linear::Linear<Output = O>,
 {
-    type Output = O;
+    type Output = HbmTensor<bf16, C, m![R, Out]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        linear(device, (input, self.weight.borrow(), self.bias.borrow()))
+    fn forward(&self, device: &mut Device, input: &HbmTensor<bf16, C, m![R, In]>) -> Self::Output {
+        let bias: &HbmTensor<f32, C, m![Out]> = self.bias.borrow();
+        Tile::<In, Out, R>::affine(device, input, self.weight.borrow(), bias)
+    }
+}
+
+/// Head-major rows.
+impl<C: M + 'static, X: Memory> Module<&Major<C>> for Dense<AttentionWidth, Hidden, C, X>
+where
+    X::Tensor<bf16, C, m![Hidden, AttentionWidth]>:
+        Borrow<HbmTensor<bf16, C, m![Hidden, AttentionWidth]>>,
+    X::Tensor<f32, C, m![Hidden]>: Borrow<HbmTensor<f32, C, m![Hidden]>>,
+{
+    type Output = Normalized<C>;
+
+    fn forward(&self, device: &mut Device, input: &Major<C>) -> Self::Output {
+        let bias: &HbmTensor<f32, C, m![Hidden]> = self.bias.borrow();
+        Tile::<AttentionWidth, Hidden, Rows>::join(device, input, self.weight.borrow(), bias)
     }
 }
 
@@ -430,9 +461,8 @@ where
     type Output = HbmTensor<f32, C, m![R, Out]>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<bf16, C, m![R, In]>) -> Self::Output {
-        let mut output = hbm();
-        self.0.forward(device, (input, &mut output));
-        output
+        let bias: &HbmTensor<f32, C, m![Out]> = self.0.bias.borrow();
+        Tile::<In, Out, R>::affine(device, input, self.0.weight.borrow(), bias)
     }
 }
 

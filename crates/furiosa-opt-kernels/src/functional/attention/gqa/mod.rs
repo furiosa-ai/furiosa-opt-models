@@ -11,6 +11,7 @@ use crate::tensor::{alloc, hbm, live::Live, prelude::*, view};
 pub use paged::{Pages, Read};
 use std::marker::PhantomData;
 
+#[expect(dead_code, reason = "the one encoder that attends so holds its own")]
 pub mod causal;
 pub(crate) mod paged;
 mod partition;

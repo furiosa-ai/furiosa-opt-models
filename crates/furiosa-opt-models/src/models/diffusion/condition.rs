@@ -8,10 +8,9 @@ use crate::models::forward;
 use crate::tensor::alias;
 use crate::{Error, Tensor};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
-    self, Chips, Condition, Denoiser, PromptRows, RowStorage, Width,
+    self, Chips, Condition, Denoiser, Key, PromptRows, RowStorage, Width,
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
-use furiosa_opt_kernels::tensor::{live::Rows, scalar::Index};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -19,12 +18,10 @@ type Projection<X = Dram> = transformer::Text<Condition, Width, Chips, X>;
 type Layer<X = Dram> =
     transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, X>;
 type Norm<X = Dram> = transformer::RefinerNorm<Width, X>;
-type RefinerKeys = Rows<3>;
 type Hidden = HbmTensor<bf16, Chips, m![{ PromptRows }, Width]>;
 type EncodedRow = HbmTensor<bf16, Chips, m![Condition]>;
 type Offsets = HbmTensor<i32, Chips, m![{ PromptRows }]>;
-type Visible = transformer::Visible<RefinerKeys, Chips>;
-type KeyCount = transformer::KeyCount<RefinerKeys, Chips>;
+type Visible = transformer::Visible<Chips>;
 
 /// Primes the projection, refiner-layer and final-norm entries on `device`.
 pub(super) fn prime(device: &Device) -> Result<(), Error> {
@@ -33,7 +30,7 @@ pub(super) fn prime(device: &Device) -> Result<(), Error> {
         &Projection<&Dram>,
         (&RowStorage<Condition, bf16, Chips>, &Offsets),
     )>::load(forward, device)?;
-    Loadable::<(&mut Device, &Layer<&Dram>, (Hidden, &Visible, &KeyCount))>::load(forward, device)?;
+    Loadable::<(&mut Device, &Layer<&Dram>, (Hidden, &Visible))>::load(forward, device)?;
     Loadable::<(&mut Device, &Norm<&Dram>, &Hidden)>::load(forward, device)?;
     Ok(())
 }
@@ -41,7 +38,7 @@ pub(super) fn prime(device: &Device) -> Result<(), Error> {
 /// Bytes a chip gives up for the longest prompt, counting the encoder rows it reads.
 pub(super) fn workspace_bytes(device: &Device, parameters: &Denoiser<Dram>) -> usize {
     let rows = [EncodedRow::size(); DEFAULT_MAX_TEXT + 1];
-    let metadata = [Offsets::size(), Visible::size(), Index::<Chips>::size()];
+    let metadata = [Offsets::size(), Visible::size()];
     // The projection and every refiner layer write a tensor each, as does the final norm.
     let hidden = vec![Hidden::size(); parameters.token_refiner.blocks.len() + 2];
     occupied(device, rows.into_iter().chain(metadata).chain(hidden))
@@ -69,16 +66,9 @@ pub(super) async fn refine(
     let offsets = (0..DEFAULT_MAX_TEXT).map(|row| (row.min(tokens) * BYTES) as i32);
     let offsets = HostTensor::<i32, m![{ PromptRows }]>::from_vec(offsets);
     let offsets = offsets.to_hbm(&mut device.pdma).await?;
-    let keys = RefinerKeys::SIZE * transformer::Span::SIZE;
-    let visible = (0..keys).map(|row| bf16::from_f32(if row < tokens { 1. } else { 0. }));
-    let visible =
-        HostTensor::<bf16, m![{ Symbol<RefinerKeys> }, { Symbol<transformer::Span> }]>::from_vec(
-            visible,
-        );
+    let visible = (0..Key::SIZE).map(|row| bf16::from_f32(if row < tokens { 1. } else { 0. }));
+    let visible = HostTensor::<bf16, m![Key]>::from_vec(visible);
     let visible = visible.to_hbm(&mut device.pdma).await?;
-    // The refiner repeats its initialized text envelope across three spans. A short prompt
-    // changes visibility inside that envelope while the key work extent stays full.
-    let bound = KeyCount::upload(device, keys).await?;
     let mut hidden = Hidden::alloc(device)?;
     let model = borrow::<Projection>(&parameters.embeddings.condition_proj);
     let mut works = vec![
@@ -90,7 +80,7 @@ pub(super) async fn refine(
     for layer in &parameters.token_refiner.blocks {
         let model = borrow::<Layer>(layer);
         let mut output = Hidden::alloc(device)?;
-        let args = (hidden, &visible, &bound);
+        let args = (hidden, &visible);
         works.push(
             launch(forward, (&mut *device, &model, args))
                 .output(&mut output)

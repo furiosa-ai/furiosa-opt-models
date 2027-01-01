@@ -12,17 +12,10 @@
 //!   FP32 results.
 
 use crate::Module;
-use crate::functional::activation::silu;
 use crate::functional::activation::swiglu::GateUp;
-pub use crate::functional::attention::flash::{Head, KeyCount, Span, Visible};
-use crate::functional::attention::{Flash, Strategy, flash, full, geometry};
+use crate::functional::attention::{full, geometry};
 use crate::functional::collective::ChipMap;
 pub use crate::functional::embedding::gather::RowStorage;
-use crate::functional::linear::kernel::Result as Projected;
-use crate::functional::linear::linear;
-use crate::functional::normalization::{Shift, rms_norm};
-use crate::functional::shape::packed::{Modality, RowInputs, Timestep};
-use crate::functional::shape::{cat, packed, reshape};
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Add;
@@ -32,15 +25,16 @@ use crate::modules::linear::Linear;
 use crate::modules::normalization::{RmsNorm, head};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::prelude::*;
-use crate::tensor::scalar::F32;
-use crate::tensor::{Parameter, Weight, hbm, live};
+use crate::tensor::scalar::{F32, Index};
+use crate::tensor::{Parameter, Weight, hbm, live, view};
 use block::BlockWeights;
+pub use schedule::span::{Key, Visible};
 pub use schedule::split;
 use schedule::split::{Sides, Stacked};
-use std::borrow::Borrow;
+pub(super) use schedule::{span, tile};
+use std::fmt;
 use std::marker::PhantomData;
 
 mod schedule;
@@ -145,35 +139,6 @@ impl<'i, R: AxisName> Module<EncoderRows<'i, R>> for Text<Condition, Width, Chip
     }
 }
 
-impl<'e, const N: usize, K: AxisName>
-    Module<(
-        Hidden<packed::Span<N, N>>,
-        &'e flash::Visible<K, Chips>,
-        &'e flash::KeyCount<K, Chips>,
-    )> for RefinerLayer<Width, Attended, Expanded, &Dram>
-{
-    type Output = Hidden<packed::Span<N, N>>;
-
-    const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, mask, bound): (
-            Hidden<packed::Span<N, N>>,
-            &'e flash::Visible<K, Chips>,
-            &'e flash::KeyCount<K, Chips>,
-        ),
-    ) -> Self::Output {
-        let context = attention::Context {
-            positions: (),
-            write: (),
-            read: (mask, bound),
-        };
-        self.forward(device, (input, &context))
-    }
-}
-
 /// The two embedded timesteps retained beside the block loop.
 pub type EmbeddedTime = HbmTensor<f32, Chips, m![Timestep, { Symbol<Time> }]>;
 /// Timesteps, input media and the request's conditioned text rows.
@@ -194,14 +159,20 @@ impl<'i, 'e, R: AxisName, T: AxisName, A: AxisName, V: AxisName>
             &'e RowInputs<R, T, A, V, Chips>,
         ),
     ) -> Self::Output {
-        let embedded = self.time_embedder.forward(device, times);
-        let time = reshape(
-            device,
-            Live::all().subrange(0, Timestep::SIZE).with(&embedded),
-        );
+        let steps = self.time_embedder.forward(device, times);
+        type Steps = live::Rows<64>;
+        let steps =
+            view::tile::<m![Steps], { Timestep::SIZE }, m![Steps = (Timestep) # Steps, Time], _>(
+                steps.view(),
+                0,
+            );
+        // The tile's rows are the two timesteps in order; only their axis is renamed.
+        let steps = view::relabel::<HbmTensorView<_, Chips, m![Timestep # Steps, Time]>, _>(steps);
+        let mut time: EmbeddedTime = hbm();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (steps, time.view_mut()));
         let video = self.video_patch_proj.forward(device, video);
         let audio = self.audio_patch_proj.forward(device, audio);
-        let hidden = cat(device, ((text, &audio, &video), &rows.read())).into_value();
+        let hidden = rows.read().join(device, (text, &audio, &video));
         (hidden, time)
     }
 }
@@ -225,9 +196,8 @@ impl<'i, 'e, R: AxisName, T: AxisName, A: AxisName, V: AxisName>
         ),
     ) -> Self::Output {
         let layout = rows.read();
-        let (mut video, mut audio) = (hbm(), hbm());
-        layout.extract_into::<2, V, _, _>(device, hidden, &mut video);
-        layout.extract_into::<1, A, _, _>(device, hidden, &mut audio);
+        let video = layout.extract::<2, V, _, _>(device, hidden);
+        let audio = layout.extract::<1, A, _, _>(device, hidden);
         let heads = &self.0;
         let video = heads.video.forward(device, (&video, time));
         let audio = heads.audio.forward(device, (&audio, time));
@@ -255,27 +225,6 @@ pub struct RefinerBlock<Attention, FeedForward, Norm, Add> {
     pub mlp: FeedForward,
     #[transfer(flatten)]
     pub mlp_add: Add,
-}
-
-impl<X, N1, A, H, N2, F, O, Attention, FeedForward, Norm, Add, Ctx> Module<(X, Ctx)>
-    for RefinerBlock<Attention, FeedForward, Norm, Add>
-where
-    Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
-    Attention: for<'y> Module<(&'y N1, Ctx), Output = A>,
-    FeedForward: for<'y> Module<&'y N2, Output = F>,
-    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
-        + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
-        let normalized = self.norm1.forward(&mut *device, &input);
-        let branch = self.attn.forward(&mut *device, (&normalized, ctx));
-        let hidden = self.attention_add.forward(&mut *device, (&input, &branch));
-        let normalized = self.norm2.forward(&mut *device, &hidden);
-        let branch = self.mlp.forward(&mut *device, &normalized);
-        self.mlp_add.forward(device, (&hidden, &branch))
-    }
 }
 
 /// Two checkpoint-named pre-norm text layers, followed by the final RMS norm.
@@ -314,7 +263,7 @@ pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Attent
         First,
     >,
     Identity,
-    DotProduct<PhantomData<Heads<A>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
+    DotProduct<PhantomData<Heads<A>>, F32<SCALE>>,
     Dense<A, W, X>,
     "out_proj",
 >;
@@ -350,6 +299,7 @@ pub const SCALE: usize = geometry::scale(Head::SIZE);
 const REFINER_DEPTH: usize = 2;
 
 axes![
+    Head = 128,
     Attended = 7168,
     Expanded = 14336,
     Rotated = 96,
@@ -505,21 +455,8 @@ pub struct FinalNorm<
     pub weight: Parameter<m![Width], X, T>,
 }
 
-impl<'x, 's, R: AxisName, Width: AxisName, const EPSILON: usize, X: M, T>
-    Module<(&'x packed::Rows<R, Width, X>, &'s Shift<Width, X>)> for FinalNorm<Width, EPSILON, X, T>
-where
-    T: Borrow<HbmTensor<bf16, X, m![Width]>>,
-{
-    type Output = packed::Rows<R, Width, X>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, shift): (&'x packed::Rows<R, Width, X>, &'s Shift<Width, X>),
-    ) -> Self::Output {
-        rms_norm(device, (input, shift, self.weight.tensor(), F32::<EPSILON>))
-    }
-}
+/// One timestep's shift, then its scale, of every feature.
+pub type Shift<W, C> = (HbmTensor<bf16, C, m![W]>, HbmTensor<bf16, C, m![W]>);
 
 // # Modulation
 
@@ -534,46 +471,6 @@ pub struct Modulation<const TIMESTEP: usize, In: AxisName, W: AxisName, C: M + '
         X::Tensor<bf16, C, m![{ Symbol<ShiftScale<W>> }, In]>,
         X::Tensor<f32, C, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>,
     >,
-}
-
-impl<'x, const TIMESTEP: usize, In: AxisName, W: AxisName, C: M + 'static, X: Memory>
-    Module<&'x HbmTensor<f32, C, m![Timestep, In]>> for Modulation<TIMESTEP, In, W, C, X>
-where
-    X::Tensor<bf16, C, m![{ Symbol<ShiftScale<W>> }, In]>:
-        Borrow<HbmTensor<bf16, C, m![{ Symbol<ShiftScale<W>> }, In]>>,
-    X::Tensor<f32, C, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>:
-        Borrow<HbmTensor<f32, C, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>>,
-{
-    type Output = Shift<W, C>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        time: &'x HbmTensor<f32, C, m![Timestep, In]>,
-    ) -> Self::Output {
-        let activated = silu(&mut *device, time.view());
-        let activated = Live::<(), Timestep>::all().with(activated.view());
-        let Linear { weight, bias } = &self.linear;
-        let projected: Projected<In, ShiftScale<W>, Timestep, C> =
-            linear(&mut *device, (activated, weight.borrow(), bias.borrow()));
-        let mut packed: HbmTensor<bf16, C, m![Timestep, { Symbol<ShiftScale<W>> }]> = hbm();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), packed.view_mut()));
-        let packed = packed.view().relabel::<C, m![Timestep, Part, W]>();
-        let part = |device: &mut Device, part: usize| -> HbmTensor<bf16, C, m![W]> {
-            let mut vector = hbm();
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    packed
-                        .tile::<m![Timestep], 1, m![Timestep = 1 # 2, Part, W]>(TIMESTEP)
-                        .tile::<m![Part], 1, m![Timestep = 1 # 2, Part = 1 # 2, W]>(part),
-                    vector.view_mut(),
-                ),
-            );
-            vector
-        };
-        (part(device, 0), part(device, 1))
-    }
 }
 
 /// A shift, then a scale, of each feature.
@@ -594,16 +491,35 @@ impl<W: AxisName> AxisName for Modulations<W> {
     const SIZE: usize = Modality::SIZE * Chunks::SIZE * W::SIZE;
 }
 
-axes![Chunks = 6, Part = 2];
+axes![Chunks = 6, Modality = 3, Timestep = 2];
 
 // # Rows of a request
 
 pub const DEFAULT_MAX_TEXT: usize = 2048;
-/// The rows of the longest prompt, all of them work.
-pub type PromptRows = Symbol<packed::Span<DEFAULT_MAX_TEXT, DEFAULT_MAX_TEXT>>;
+axes![PromptRow = 2048];
+const _: () = assert!(PromptRow::SIZE == DEFAULT_MAX_TEXT);
+/// The rows of the longest prompt.
+pub type PromptRows = m![PromptRow];
 pub const PARTS: usize = Chips::SIZE;
 pub const AUDIO_ROWS: usize = 112;
 pub const VIDEO_ROWS: usize = 9_328;
+
+/// Where a request's text, audio and video rows lie among its joined rows.
+#[derive(DeviceSend)]
+pub struct RowInputs<R, Text, Audio, Video, C: M = m![1]> {
+    /// The first row each modality's copy reads, the rows it copies and where they land, three each
+    /// in that order; then the joined rows that are work.
+    pub counts: [Index<C>; 10],
+    pub shape: PhantomData<(R, Text, Audio, Video)>,
+}
+
+impl<R, T, A, V, C: M> fmt::Debug for RowInputs<R, T, A, V, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RowInputs")
+            .field("counts", &self.counts)
+            .finish_non_exhaustive()
+    }
+}
 
 pub mod block {
     //! The four-chip joint block: its weights, what a request fixes for every block, and the stages

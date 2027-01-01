@@ -118,6 +118,10 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A
 impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
     /// Invert one checked copy, producing a fully initialized destination.
     /// The slot and its output axis are chosen by the caller.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no model splits its rows through it")
+    )]
     pub(crate) fn extract_into<const SLOT: usize, O: AxisName, W: AxisName, C: M>(
         &self,
         device: &mut Device,

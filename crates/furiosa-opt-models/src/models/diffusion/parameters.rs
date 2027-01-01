@@ -181,6 +181,18 @@ mod tests {
         let delta = parse(gate, &[2048])?;
         assert!(!delta.video.layers[0].norm1.weight.tensor.is_absent());
         assert!(delta.video.layers[1].norm1.weight.tensor.is_absent());
+        for (name, shape) in [
+            ("self_attn.k_proj", &[1024, 5120][..]),
+            ("self_attn.v_proj", &[1024, 5120]),
+            ("self_attn.q_norm", &[128]),
+            ("self_attn.k_norm", &[128]),
+            ("mlp.gate_proj", &[25600, 5120]),
+            ("mlp.down_proj", &[5120, 25600]),
+            ("post_attention_layernorm", &[5120]),
+        ] {
+            let layer = "text_encoder.model.language_model.layers.3";
+            parse(&format!("{layer}.{name}.weight"), shape)?;
+        }
         for ignored in [
             "transformer.rope.inv_freq",
             "video_vae.source.encoder.weight",

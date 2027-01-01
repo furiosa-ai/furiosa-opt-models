@@ -67,6 +67,7 @@ impl<R: AxisName, T: AxisName> Count<R, T> {
 
     /// `rows` as panel `panel` of `output`.
     #[inline(always)]
+    #[expect(dead_code, reason = "no model writes its panels through it")]
     pub(crate) fn write<C: M, W: AxisName>(
         device: &mut Device,
         output: &mut HbmTensor<bf16, C, m![R, W]>,

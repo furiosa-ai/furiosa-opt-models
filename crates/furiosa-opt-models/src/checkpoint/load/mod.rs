@@ -276,6 +276,7 @@ mod tests {
     use crate::checkpoint::tree::{HostLeaf, stage};
     use crate::checkpoint::{Checkpoint, Load, Loader, Transfer};
     use crate::{Dtype, Error, Tensor, host};
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::text_encoder::Sharded;
     use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Modulation, split};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
         RegisterShape, Registers, Run,
@@ -285,7 +286,7 @@ mod tests {
     use furiosa_opt_kernels::modules::feedforward::Mlp;
     use furiosa_opt_kernels::modules::language::{Classifier, Embedding, Greedy};
     use furiosa_opt_kernels::modules::linear::grouped::Grouped;
-    use furiosa_opt_kernels::modules::linear::{Joint, JointWeight, Linear, Sharded};
+    use furiosa_opt_kernels::modules::linear::{Joint, JointWeight, Linear};
     use furiosa_opt_kernels::modules::lora::{GateUp, RANK, Term};
     use furiosa_opt_kernels::modules::normalization::head::{HeadNorm, Replicated};
     use furiosa_opt_kernels::tensor::Weight;

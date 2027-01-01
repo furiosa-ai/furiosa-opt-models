@@ -41,6 +41,7 @@ const ONE_MODEL: &[&str] = &["src/modules/diffusion/block.rs"];
 /// The parts of a model, beside its schedule, that still compose passes themselves.
 const MODEL_PASSES: &[&str] = &[
     "src/models/diffusion/minimax_h3/audio_vae.rs",
+    "src/models/diffusion/minimax_h3/text_encoder.rs",
     "src/models/diffusion/minimax_h3/transformer/mod.rs",
 ];
 

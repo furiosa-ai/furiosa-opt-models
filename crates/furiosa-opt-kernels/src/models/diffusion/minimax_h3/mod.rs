@@ -9,7 +9,7 @@
 #[doc(inline)]
 pub use crate::functional::rotary::Rotation;
 #[doc(inline)]
-pub use crate::functional::shape::packed::{RowInputs, Span};
+pub use transformer::RowInputs;
 
 pub mod audio_vae;
 pub mod text_encoder;

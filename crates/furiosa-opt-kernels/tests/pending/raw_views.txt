@@ -36,15 +36,12 @@ src/models/diffusion/minimax_h3/audio_vae.rs: .reshape x6
 src/models/diffusion/minimax_h3/audio_vae.rs: .tile x3
 src/models/diffusion/minimax_h3/audio_vae.rs: unsafe x6
 src/models/diffusion/minimax_h3/text_encoder.rs: .alias
-src/models/diffusion/minimax_h3/text_encoder.rs: .relabel x2
 src/models/diffusion/minimax_h3/text_encoder.rs: .reshape
 src/models/diffusion/minimax_h3/text_encoder.rs: .tile
 src/models/diffusion/minimax_h3/text_encoder.rs: unsafe
-src/models/diffusion/minimax_h3/transformer/mod.rs: .relabel
-src/models/diffusion/minimax_h3/transformer/mod.rs: .tile x2
-src/models/diffusion/minimax_h3/transformer/schedule.rs: .relabel x53
+src/models/diffusion/minimax_h3/transformer/schedule.rs: .relabel x51
 src/models/diffusion/minimax_h3/transformer/schedule.rs: .reshape x16
-src/models/diffusion/minimax_h3/transformer/schedule.rs: .tile x102
+src/models/diffusion/minimax_h3/transformer/schedule.rs: .tile x99
 src/models/diffusion/minimax_h3/transformer/schedule.rs: unsafe x16
 src/models/vision_language/gemma4/schedule.rs: .pad
 src/models/vision_language/gemma4/schedule.rs: .relabel x2
