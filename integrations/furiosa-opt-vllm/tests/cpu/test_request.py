@@ -329,9 +329,7 @@ def test_serializes_conflicting_page_accesses_in_framework_order(
 
 def test_passes_a_step_to_one_primitive_batch_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
     """Partitioning uses only cache pages through each request's scheduled end."""
-    spec = SimpleNamespace(
-        cache=[SimpleNamespace(block_size=4), SimpleNamespace(block_size=2)]
-    )
+    spec = SimpleNamespace(cache=[SimpleNamespace(block_size=4), SimpleNamespace(block_size=2)])
     calls = []
 
     def partition(given, sequences):

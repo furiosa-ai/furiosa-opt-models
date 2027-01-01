@@ -318,9 +318,7 @@ def _pages_through(
     Non-paged tables remain intact for Rust validation.
     """
     return [
-        table
-        if not hasattr(cache, "block_size")
-        else table[: -(-end // cache.block_size)]
+        table if not hasattr(cache, "block_size") else table[: -(-end // cache.block_size)]
         for table, cache in zip(tables, caches, strict=True)
     ]
 
