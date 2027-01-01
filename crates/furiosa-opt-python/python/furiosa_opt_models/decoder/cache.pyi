@@ -162,6 +162,7 @@ class PageLayout:
     ]:
         r"""
         Inspect a validated plan without slicing tensors or opening a device.
+        Each row is `(group, layer_index, layer_id, entry, host_offset, byte_length)`.
         """
 
 @typing.final

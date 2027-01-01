@@ -201,7 +201,8 @@ class Strategy(StackStrategy):
             params.page_size,
         )
         layer_ids = kvcache.pages.spec.layers
-        transfer_layers = max(layer_ids) + 1
+        # SGLang's layer ID maximum is exclusive; sparse IDs still need max(layer_ids) + 1.
+        transfer_layer_id_max = max(layer_ids) + 1
         group = HostPoolGroup(
             [
                 build_pool_entry(
@@ -209,7 +210,7 @@ class Strategy(StackStrategy):
                     host_pool=host,
                     device_pool=kvcache,
                     layer_mapping={layer: index for index, layer in enumerate(layer_ids)},
-                    transfer_layer_id_max=transfer_layers,
+                    transfer_layer_id_max=transfer_layer_id_max,
                     is_anchor=True,
                 )
             ]
@@ -229,7 +230,7 @@ class Strategy(StackStrategy):
             prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
-            transfer_layer_id_max=transfer_layers,
+            transfer_layer_id_max=transfer_layer_id_max,
             enable_storage_metrics=enable_storage_metrics,
             host_memory_mode=options.hicache_host_memory_mode,
         )

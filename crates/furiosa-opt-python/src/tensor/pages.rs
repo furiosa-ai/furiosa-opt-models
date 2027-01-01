@@ -87,6 +87,7 @@ impl PageLayout {
     }
 
     /// Inspect a validated plan without slicing tensors or opening a device.
+    /// Each row is `(group, layer_index, layer_id, entry, host_offset, byte_length)`.
     #[pyo3(signature = (pages, count, *, loading=true, layer_id=None))]
     fn plan(
         &self,
