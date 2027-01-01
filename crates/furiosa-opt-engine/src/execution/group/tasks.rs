@@ -66,11 +66,11 @@ pub(super) async fn execute_scores(
         .as_deref()
         .map(|name| state.group.adapter(name))
         .transpose()?;
-    let keep_all_rows = return_token_rows || pooling != EmbeddingPooling::Last;
+    let must_recompute_prompt = return_token_rows || pooling != EmbeddingPooling::Last;
     let mut leases = Vec::with_capacity(inputs.len());
     for tokens in &inputs {
         check_lifecycle(&cancel, deadline)?;
-        let limit = if keep_all_rows {
+        let limit = if must_recompute_prompt {
             0
         } else {
             tokens.len().saturating_sub(1)
@@ -128,7 +128,7 @@ pub(super) async fn execute_scores(
                     lease,
                     start,
                     tokens[start..start + count].to_vec(),
-                    if keep_all_rows { Keep::All } else { Keep::Last },
+                    decoder_output_keep(pooling, return_token_rows),
                 )
                 .with_adapter(adapter.clone())
                 .with_lifecycle(cancel.clone(), deadline),
@@ -232,6 +232,17 @@ pub(super) async fn execute_scores(
     })
 }
 
+fn decoder_output_keep(pooling: EmbeddingPooling, return_token_rows: bool) -> Keep {
+    if return_token_rows {
+        return Keep::All;
+    }
+    match pooling {
+        EmbeddingPooling::First => Keep::Range(0..1),
+        EmbeddingPooling::Last => Keep::Last,
+        EmbeddingPooling::Mean | EmbeddingPooling::All => Keep::All,
+    }
+}
+
 struct PoolAccumulator {
     pooling: EmbeddingPooling,
     values: Option<Vec<f32>>,
@@ -298,8 +309,21 @@ impl PoolAccumulator {
 
 #[cfg(test)]
 mod tests {
-    use super::PoolAccumulator;
+    use super::{PoolAccumulator, decoder_output_keep};
     use crate::{EngineError, profiles::EmbeddingPooling};
+    use furiosa_opt_models::decoder::Keep;
+
+    #[test]
+    fn first_pooling_keeps_only_the_first_row_of_each_chunk() {
+        assert_eq!(
+            decoder_output_keep(EmbeddingPooling::First, false),
+            Keep::Range(0..1)
+        );
+        assert_eq!(
+            decoder_output_keep(EmbeddingPooling::First, true),
+            Keep::All
+        );
+    }
 
     #[test]
     fn sequence_pooling_keeps_one_row_for_first_last_mean_and_all() {

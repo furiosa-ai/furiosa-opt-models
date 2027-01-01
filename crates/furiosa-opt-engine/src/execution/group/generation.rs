@@ -505,7 +505,7 @@ pub(super) async fn execute_step(
     for wait in admitted_queue_waits {
         metrics::histogram!("opt_serve_scheduler_queue_wait_seconds").record(wait.as_secs_f64());
     }
-    let (prefill_tokens, detokenize_tokens) =
+    let (prefill_tokens, decode_tokens) =
         executed_work
             .iter()
             .fold((0u64, 0u64), |(prefill, decode), item| match item.kind() {
@@ -514,11 +514,11 @@ pub(super) async fn execute_step(
             });
     metrics::histogram!("opt_serve_scheduler_step_work_calls").record(executed_work.len() as f64);
     metrics::histogram!("opt_serve_scheduler_step_token_rows")
-        .record((prefill_tokens + detokenize_tokens) as f64);
+        .record((prefill_tokens + decode_tokens) as f64);
     metrics::counter!("opt_serve_scheduler_step_tokens_total", "phase" => "prefill")
         .increment(prefill_tokens);
     metrics::counter!("opt_serve_scheduler_step_tokens_total", "phase" => "decode")
-        .increment(detokenize_tokens);
+        .increment(decode_tokens);
 
     publish_step_outputs(state, &executed_work, &rows)
 }

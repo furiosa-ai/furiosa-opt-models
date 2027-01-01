@@ -160,10 +160,17 @@ mod tests {
             .unwrap()
             .pack()
             .into_vec();
-        assert_eq!(
-            [0, 1, 32, 6624, 6656, 6657].map(|index| rows[index]),
-            [0., 207., 1., 0., 6624., 6831.]
-        );
+        let mut expected = Vec::with_capacity(rows.len());
+        for batch in 0..Stereo::SIZE {
+            for time in 0..audio::Latent::SAMPLES {
+                for channel in 0..Channels::SIZE {
+                    expected.push(values[
+                        (batch * Channels::SIZE + channel) * audio::Latent::SAMPLES + time
+                    ]);
+                }
+            }
+        }
+        assert_eq!(rows, expected);
         for (shape, dtype) in [
             ([2, 32, 208], Dtype::F32),
             ([2, 207, 32], Dtype::F32),

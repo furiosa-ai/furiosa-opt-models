@@ -2,7 +2,7 @@
 
 use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{
-    AUDIO_TOKENS, Modality, PARTS, Packing, VIDEO_TOKENS,
+    AUDIO_TOKENS, Modality, PARTS, Packing, VIDEO_ROWS, VIDEO_TOKENS,
 };
 use furiosa_opt_std::prelude::AxisName;
 
@@ -142,6 +142,42 @@ mod tests {
         split_into::<Rows<128>>(packing, &audio, Modality::Audio, width, &mut parts).unwrap();
         let gathered = gather::<Rows<128>>(packing, &parts, Modality::Audio, width).unwrap();
         assert_eq!(gathered, audio);
+    }
+
+    /// Video rows pack sequentially across parts and leave the allocation tail zeroed.
+    #[test]
+    fn splits_and_gathers_video_rows_across_the_full_hbm_span() {
+        const ROWS_PER_PART: usize = 9_344;
+        let packing = Capacity::default().pack(5).unwrap();
+        let width = 2;
+        let video = (0..VIDEO_TOKENS * width)
+            .map(|value| value as f32 + 1.0)
+            .collect::<Vec<_>>();
+        let mut parts = vec![99.0_f32; PARTS * ROWS_PER_PART * width];
+
+        split_into::<Rows<ROWS_PER_PART>>(
+            packing,
+            &video,
+            Modality::Video,
+            width,
+            &mut parts,
+        )
+        .unwrap();
+
+        let mut expected = vec![0.0_f32; parts.len()];
+        for part in 0..PARTS {
+            let source_start = part * VIDEO_ROWS * width;
+            let target_start = part * ROWS_PER_PART * width;
+            let remaining = video.len().saturating_sub(source_start);
+            let copied = remaining.min(VIDEO_ROWS * width);
+            expected[target_start..target_start + copied]
+                .copy_from_slice(&video[source_start..source_start + copied]);
+        }
+        assert_eq!(parts, expected);
+        assert_eq!(
+            gather::<Rows<ROWS_PER_PART>>(packing, &parts, Modality::Video, width).unwrap(),
+            video
+        );
     }
 
     /// Positions of another count or not finite are refused.

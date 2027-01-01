@@ -532,6 +532,58 @@ mod tests {
     }
 
     #[test]
+    fn downscaled_aspect_ratio_matches_pillow_11_1_reference_pixels() {
+        let mut image = image::RgbImage::new(7, 5);
+        for y in 0..5 {
+            for x in 0..7 {
+                image.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([
+                        ((x * 31 + y * 7) % 256) as u8,
+                        ((x * 17 + y * 49) % 256) as u8,
+                        ((x * 11 + y * 23) % 256) as u8,
+                    ]),
+                );
+            }
+        }
+        let profile = Gemma4MediaProfile {
+            patch_size: 1,
+            pooling_kernel: 1,
+            image_tokens: 7,
+            video_tokens: 7,
+            audio_samples_per_token: 1,
+            audio_sampling_rate: 16_000,
+        };
+
+        let ProcessedMedia::Image {
+            values,
+            shape,
+            positions,
+        } = process_image_rgb(image, profile, 7, 35, None).unwrap()
+        else {
+            panic!("image input did not produce image features");
+        };
+
+        let expected_pixels: [[u8; 3]; 6] = [
+            [28, 54, 28],
+            [99, 95, 53],
+            [170, 140, 78],
+            [44, 169, 80],
+            [115, 179, 105],
+            [186, 152, 130],
+        ];
+        let expected = expected_pixels
+            .into_iter()
+            .flatten()
+            .map(|channel| f32::from(channel) / 255.0)
+            .collect::<Vec<_>>();
+        assert_eq!(shape, [6, 3]);
+        assert_eq!(positions, [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [2, 1]]);
+        assert_eq!(values, expected);
+    }
+
+    #[test]
     fn resize_stops_when_cancellation_is_observed_during_a_pass() {
         let image = image::RgbImage::from_pixel(100, 100, image::Rgb([32, 64, 128]));
         let mut checks = 0;
