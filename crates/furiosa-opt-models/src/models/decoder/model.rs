@@ -24,6 +24,15 @@ pub type CausalLM<X = device::Dram> = Model<{ Kind::Tokens }, X>;
 /// Sequence classifier root in memory `X`, whose calls return scores.
 pub type Classifier<X = device::Dram> = Model<{ Kind::Scores }, X>;
 
+/// The compiled image of the kernel that serves `checkpoint` as `options` ask, without an adapter. Its
+/// config alone selects it, and no device opens.
+pub fn kernel(checkpoint: &Checkpoint, options: &Options) -> Result<&'static [u8], Error> {
+    checkpoint::read_quantized(checkpoint.view(), options.quantization, |source| {
+        let listed = registry::select(registry::DECODERS, source, options)?;
+        (listed.calls.kernel)()
+    })
+}
+
 impl<const K: Kind, X> Model<K, X> {
     /// Capabilities, topology and compiled limits of this model.
     pub fn spec(&self) -> &Spec {

@@ -567,6 +567,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "furiosa-opt-kernels",
+ "furiosa-opt-rt",
  "furiosa-opt-std",
  "half",
  "memmap2",

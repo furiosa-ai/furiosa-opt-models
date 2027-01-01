@@ -121,6 +121,25 @@ How CI records the three levels defined in [Models](../models/index.md#what-is-m
 | Serving | Client-observed request | `vllm bench serve` |
 
 - Kernel time is `begin_cycle` to `end_cycle`, aggregated per kernel. Forward time is recorded in microseconds and published in milliseconds.
-- The [`metrics/collect` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/collect/action.yml) downloads traces and serving summaries and turns them into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
+- The [`metrics/collect` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/collect/action.yml) downloads traces and serving summaries and turns them into records, taking the median across steps, and the median and tail percentiles across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
 - The [`metrics/publish` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/publish/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in the [model inventory](../models/inventory.json).
-- Serving records median time to first token, time per output token and whole-request latency per concurrency width and workload, using vLLM's sweep tool in the [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml).
+- A scheduled run's `metrics/collect` also updates the nightly summary behind [Models](../models/index.md): new results replace a checkpoint's rows, and the others are carried over with the run and commit that measured them. Only new results are published.
+- Serving records the median, p90 and p99 of time to first token, time per output token, inter-token latency and whole-request latency per concurrency width and workload, against one server per checkpoint in the [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml).
+
+### Skipped checkpoints
+
+CI measures a checkpoint again only when its fingerprint changed, a hash of the three things a measurement depends on:
+
+- **Kernel**: the compiled image that the checkpoint's model call launches. The build hashes it without a device, so an edit that compiles to the same image changes nothing.
+- **Runtime**: the host code around the kernel. Code that only serving runs, such as the vLLM plugin, counts for serving but not for the forward test.
+- **Specification**: the checkpoint's row in the [model inventory](../models/inventory.json), with its task's workloads and the sweep.
+
+A scheduled run compares with the fingerprint recorded at the checkpoint's last measurement, and carries the results of a skipped checkpoint over.
+A pull request compares runtime and specification with its base commit, and a kernel it may have changed with the last nightly run's.
+A checkpoint without a fingerprint to compare is measured.
+
+A new model needs only its inventory row: name its forward test in `forward`, and add `"cadence": "nightly"` to consider it every night rather than every week.
+
+A fingerprint leaves out how CI measures, such as the forward test itself.
+After changing that, run the [CI workflow](https://github.com/furiosa-ai/furiosa-opt-models/actions/workflows/ci.yml) by hand with the `schedule` pipeline, the `weekly` cadence and `force_all`, which measures every checkpoint.
+Later scheduled runs do not read a manual run's summary.

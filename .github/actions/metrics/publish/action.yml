@@ -3,7 +3,7 @@ description: Publish measurements to Datadog, optionally sourcing landed PR data
 
 inputs:
   path:
-    description: JSONL records with metric, tags, and value; omit when `landed` is true.
+    description: JSONL records with metric, tags, and value; omit when `landed` is true. A file without records publishes nothing.
     default: ''
   landed:
     description: Query and re-record the latest trusted PR measurements for the current tree.
@@ -50,10 +50,10 @@ runs:
         QUERIES=(
           "forward.step_ms model,test,case"
           "kernel.cycles model,test,case,kernel"
-          "serving.ttft_ms model,batch,scenario"
-          "serving.tpot_ms model,batch,scenario"
-          "serving.request_ms model,batch,scenario"
         )
+        for metric in {ttft,tpot,itl,request}{,_p90,_p99}_ms; do
+          QUERIES+=("serving.$metric model,batch,scenario")
+        done
 
         query_datadog() {
           local filter=$1 group=$2 from to metric dims
@@ -93,6 +93,10 @@ runs:
           fi
         fi
         [[ -n $METRICS ]] || { echo "::error::Either path or landed=true is required." >&2; exit 1; }
+        if [[ -z $BASE && -f $METRICS && ! -s $METRICS ]]; then
+          echo "::notice::This run measured no checkpoint and records nothing."
+          exit 0
+        fi
 
         jq -s --arg tree "$tree" '
           def valid: type == "number" and . > 0 and (isinfinite | not) and (isnan | not);
@@ -146,8 +150,9 @@ runs:
         ' "$points" > "$RUNNER_TEMP/comparison.json"
 
         jq -r --slurpfile inv docs/models/inventory.json '
-          # `furiosa_opt.<level>.<name>`: each level has its own percentage budget.
-          def budget: $inv[0].budgets[.metric | split(".")[1]];
+          # `furiosa_opt.<level>.<name>`: each level has its own percentage budget, and a tail
+          # percentile only the one of its own key, such as `serving_p99`.
+          def budget: .metric | $inv[0].budgets[split(".")[1] + (match("_p[0-9]+(?=_ms$)").string // "")];
           def rounded: . * 100 | round / 100;
           def valid: type == "number" and . > 0 and (isinfinite | not) and (isnan | not);
 

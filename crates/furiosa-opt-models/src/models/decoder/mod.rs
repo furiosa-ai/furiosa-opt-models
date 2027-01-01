@@ -28,7 +28,7 @@ mod model;
 pub use adapters::Adapter;
 pub use cache::Cache;
 pub use metadata::Metadata;
-pub use model::{CausalLM, Classifier, Decoder, Model};
+pub use model::{CausalLM, Classifier, Decoder, Model, kernel};
 
 pub(crate) use launch::{Args, Calls, Held};
 

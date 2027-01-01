@@ -19,6 +19,7 @@ use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{Input as LanguageInput, Selected};
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks as CacheBlocks};
 use furiosa_opt_kernels::tensor::memory::Dram;
+use furiosa_opt_rt::registry::{self, Key};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::any::Any;
@@ -43,6 +44,8 @@ pub(crate) struct Calls {
     pub(super) constants: fn(&mut Device) -> Result<Constants, Error>,
     /// The decoder of a checkpoint's parameters under a prefix, none of them read yet.
     pub(super) open: fn(Checkpoint, &'static str, Option<Quantization>) -> Root,
+    /// The compiled image of a launch of no adapter.
+    pub(super) kernel: fn() -> Result<&'static [u8], Error>,
 }
 
 /// Packs the sequences of a call on its caches, batch-invariant or not, on the host alone.
@@ -122,6 +125,7 @@ impl Calls {
                     forward: plain::<D, C, T, Row, Selected, N>,
                 })
             },
+            kernel: kernel::<D, C, T, Selected, N>,
         }
     }
 
@@ -177,6 +181,7 @@ impl Calls {
                     forward: adapted::<D, C, T, Row, Selected, N>,
                 })
             },
+            kernel: kernel::<D, C, T, Selected, N>,
         }
     }
 }
@@ -259,6 +264,32 @@ where
         }
     };
     kept::<T, Row, Selected>(place, call.metadata)
+}
+
+/// The image the compiler built for the launch [`plain`] submits.
+fn kernel<D, const C: Config, T, Selected, const N: usize>() -> Result<&'static [u8], Error>
+where
+    D: DeviceSend,
+    T: Scalar,
+    Selected: M,
+    [decoder::Layer; N]: DeviceSend,
+    for<'i, 'a, 's, 'b> D:
+        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], Place<T, Selected>>, Output = ()>,
+{
+    fn find<A: DeviceSend, F: Loadable<A>>(_: F) -> Result<&'static [u8], Error> {
+        let (path, instance) = (F::PATH, F::instance());
+        let entry = registry::find(path, Key::Type(instance))
+            .ok_or(furiosa_opt_std::Error::UncompiledInstance { path, instance })?;
+        Ok(registry::entries()[entry].image())
+    }
+    find::<
+        (
+            &mut Device,
+            &D,
+            Args<'_, '_, '_, '_, C, [decoder::Layer; N], Place<T, Selected>>,
+        ),
+        _,
+    >(forward)
 }
 
 /// The outputs of the rows a call of `metadata` returns, which lead `place`.

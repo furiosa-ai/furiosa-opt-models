@@ -1,6 +1,10 @@
 name: schedule
 
-on: workflow_call
+on:
+  workflow_call:
+    inputs:
+      cadence: {description: 'Checkpoints to measure (`auto`, `nightly` or `weekly`).', type: string, default: auto}
+      force-all: {description: Measure checkpoints no change reaches too., type: boolean, default: false}
 
 jobs:
   build:
@@ -28,17 +32,24 @@ jobs:
   bench:
     needs: build
     uses: ./.github/workflows/bench.yml
-    permissions: {contents: read, packages: read}
+    permissions: {actions: read, contents: read, packages: read}
     with:
       ref: ${{ github.sha }}
       scope: nightly
+      cadence: ${{ inputs.cadence }}
+      force-all: ${{ inputs.force-all }}
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
     secrets: inherit
 
+  # A run that no checkpoint needs skips the jobs inside `bench`, and an implicit condition
+  # would skip this one with them.
   record:
     needs: [test, bench]
+    if: >-
+      ${{ !cancelled() && needs.test.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.bench.result) }}
     uses: ./.github/workflows/record.yml
     permissions: {actions: read, contents: read}
     with:
@@ -47,6 +58,7 @@ jobs:
 
   release:
     needs: record
+    if: ${{ !cancelled() && needs.record.result == 'success' }}
     uses: ./.github/workflows/release.yml
     permissions: {actions: read, contents: write, pages: write, id-token: write}
     with:

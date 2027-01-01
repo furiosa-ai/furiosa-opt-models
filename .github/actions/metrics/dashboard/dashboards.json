@@ -10,7 +10,16 @@
         "panels": [
           {"title": "Throughput vs interactivity", "metric": "serving.tpot_ms", "chart": "capacity"},
           {"title": "TTFT", "metric": "serving.ttft_ms", "tags": ["scenario", "batch"]},
-          {"title": "TPOT", "metric": "serving.tpot_ms", "tags": ["scenario", "batch"]}
+          {"title": "TPOT", "metric": "serving.tpot_ms", "tags": ["scenario", "batch"]},
+          {"title": "ITL", "metric": "serving.itl_ms", "tags": ["scenario", "batch"]}
+        ]
+      },
+      {
+        "title": "Tail latency",
+        "panels": [
+          {"title": "TTFT p99", "metric": "serving.ttft_p99_ms", "tags": ["scenario", "batch"]},
+          {"title": "TPOT p99", "metric": "serving.tpot_p99_ms", "tags": ["scenario", "batch"]},
+          {"title": "ITL p99", "metric": "serving.itl_p99_ms", "tags": ["scenario", "batch"]}
         ]
       },
       {
@@ -35,7 +44,8 @@
         "title": "Serving",
         "panels": [
           {"title": "Throughput vs latency", "metric": "serving.request_ms", "chart": "capacity"},
-          {"title": "Request latency", "metric": "serving.request_ms", "tags": ["scenario", "batch"]}
+          {"title": "Request latency", "metric": "serving.request_ms", "tags": ["scenario", "batch"]},
+          {"title": "Request latency p99", "metric": "serving.request_p99_ms", "tags": ["scenario", "batch"]}
         ]
       }
     ]
