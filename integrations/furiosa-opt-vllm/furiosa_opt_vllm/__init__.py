@@ -5,11 +5,13 @@ from contextlib import contextmanager
 from typing import final
 
 from typing_extensions import override
+from vllm.exceptions import VLLMClientError
 
 
 @final
-class Refused(ValueError):
-    """An option the plugin cannot honor, and the requirement it violates."""
+class Refused(VLLMClientError, ValueError):
+    """An option the plugin cannot honor, and the requirement it violates: a client's error, which
+    vLLM answers with 400 and the requirement."""
 
     # A plain exception: context managers and pickling set and read exception attributes.
     def __init__(self, option: str, requirement: str) -> None:
