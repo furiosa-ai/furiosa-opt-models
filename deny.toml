@@ -1,0 +1,59 @@
+# Shared license allowlist; Cargo Deny and the Python license audits fail closed on unlisted terms.
+[graph]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+include-dev = true
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "Artistic-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    # OSI-approved BSD variant with notice and non-endorsement conditions.
+    "BSD-3-Clause-Open-MPI",
+    "BSL-1.0",
+    "BlueOak-1.0.0",
+    "CC-BY-3.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "CNRI-Python",
+    "ISC",
+    # Conditional distribution duties are described in docs/reference/licensing.md.
+    "LGPL-2.0-only",
+    "LGPL-2.0-or-later",
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "GPL-3.0-or-later WITH GCC-exception-3.1",
+    # Exact non-SPDX terms are accepted only through a version-bound source review.
+    "LicenseRef-Supervisor-4.3.0",
+    "MIT",
+    "MIT-0",
+    "MIT-CMU",
+    "MPL-2.0",
+    "PSF-2.0",
+    "Python-2.0.1",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "Zlib",
+]
+[[licenses.clarify]]
+crate = "dma-heap@0.4.1"
+expression = "MIT"
+# Manually reviewed the packaged MIT text; Cargo.lock pins the crates.io archive checksum.
+license-files = [{ path = "LICENSE", hash = 0x24ad15e1 }]
+
+[licenses.private]
+ignore = false
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/furiosa-ai/furiosa-opt-preview"]

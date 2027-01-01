@@ -1,120 +1,50 @@
 name: python-suite
-description: Install an engine or framework wheel in an isolated venv, run its pytest suite, and emit completion.
+description: Install an engine or framework profile, run tests or license audits, and report completion.
 
 inputs:
   framework:
     description: Target package name (`engine`, `vllm`, `sglang`, or space-separated frameworks to run concurrently).
     required: true
   suite:
-    description: Suite tier (`cpu` or `npu`).
+    description: Suite tier (`cpu`, `npu`, or `license`).
     required: true
+  python-version:
+    description: CPython version for the isolated framework environment.
+    default: '3.11'
+  license-profile:
+    description: License dependency profile (`base`, one runtime extra, `test`, or combined `deployment`).
+    default: base
   scope:
     description: '`pr` or `nightly`.'
     default: pr
 
 outputs:
   completed:
-    description: Set to `true` only after every pytest suite exits cleanly.
+    description: Set to `true` only after the requested checks finish successfully.
     value: ${{ steps.run.outputs.completed }}
 
 runs:
   using: composite
   steps:
-    - name: Install wheels and run pytest suite
+    # SGLang 0.5.22's srt_empty source profile requires Rust.
+    # vLLM 0.31's empty-device profile has optional Rust extensions and does not require the toolchain.
+    - name: Install Rust for the SGLang source build
+      if: >-
+        ${{ contains(inputs.framework, 'sglang') &&
+        (inputs.suite != 'license' || inputs.license-profile == 'test' ||
+        inputs.license-profile == 'deployment') }}
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.92.0
+
+    - name: Install packages and run suite checks
       id: run
       shell: bash
       env:
         FRAMEWORKS: ${{ inputs.framework }}
         SUITE: ${{ inputs.suite }}
+        PYTHON_VERSION: ${{ inputs.python-version }}
+        LICENSE_PROFILE: ${{ inputs.license-profile }}
         SCOPE: ${{ inputs.scope }}
         UV_TORCH_BACKEND: cpu
-      run: |
-        [[ $SUITE =~ ^(cpu|npu)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu or npu)." >&2; exit 1; }
-        read -ra frameworks <<< "$FRAMEWORKS"
-        (( ${#frameworks[@]} > 0 )) || { echo "::error::Expected at least one framework." >&2; exit 1; }
-
-        run_framework() {
-          local fw=$1 workers=$2
-          if [[ $fw == sglang ]]; then
-            export UV_PRERELEASE=allow
-          else
-            export UV_PRERELEASE=if-necessary-or-explicit
-          fi
-
-          local venv=".venv-$fw" target packages=()
-          uv venv --python 3.11 "$venv"
-
-          if [[ $fw == engine ]]; then
-            uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints-$fw.txt"
-            uv pip install --python "$venv/bin/python" -c "$RUNNER_TEMP/dev-constraints-$fw.txt" \
-              products/furiosa_opt_models-*.whl numpy pytest
-            target="crates/furiosa-opt-python/python/tests"
-            packages=(furiosa_opt_models)
-          else
-            local wheel
-            wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
-            [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${fw}-*.whl." >&2; exit 1; }
-            uv pip install --python "$venv/bin/python" products/furiosa_opt_models-*.whl "${wheel}[test]"
-            target="integrations/furiosa-opt-${fw}/tests/$SUITE"
-            packages=(furiosa_opt_models "furiosa_opt_${fw}")
-          fi
-
-          export PATH="$PWD/$venv/bin:$PATH"
-          python - "$PWD/$venv" "${packages[@]}" <<'PY'
-        import importlib, pathlib, sys
-        venv = pathlib.Path(sys.argv[1]).resolve()
-        for name in sys.argv[2:]:
-            mod = importlib.import_module(name)
-            path = pathlib.Path(mod.__file__ or "").resolve()
-            if not path.is_relative_to(venv):
-                raise SystemExit(f"::error::{name} imported from {path}, outside venv {venv}")
-        PY
-
-          if [[ $fw == vllm ]]; then
-            python -c 'import cv2'
-          fi
-
-          local flags=(-v)
-          if [[ $SUITE == npu ]]; then
-            export HF_HUB_OFFLINE=1
-            flags+=(-n "$workers" --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
-            if [[ $SCOPE == nightly ]]; then
-              flags+=(--all-models)
-            fi
-          fi
-
-          pytest "${flags[@]}" "$target"
-        }
-
-        if (( ${#frameworks[@]} == 1 )); then
-          run_framework "${frameworks[0]}" 10
-        else
-          # Share the 8-chip host flock pool across concurrent framework suites.
-          while sleep 30 >/dev/null 2>&1; do echo "running ${frameworks[*]} $SUITE suites"; done &
-          heartbeat=$!
-          trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
-
-          declare -A pids=() logs=()
-          for fw in "${frameworks[@]}"; do
-            logs[$fw]="$RUNNER_TEMP/$SUITE-$fw.log"
-            ( run_framework "$fw" 6 ) >"${logs[$fw]}" 2>&1 &
-            pids[$fw]=$!
-          done
-
-          failed=0
-          for fw in "${frameworks[@]}"; do
-            rc=0
-            wait "${pids[$fw]}" || rc=$?
-            if (( rc == 0 )); then
-              echo "::group::$fw $SUITE tests (passed)"
-              cat "${logs[$fw]}"
-              echo "::endgroup::"
-            else
-              echo "::error::$fw $SUITE tests failed (exit $rc)"
-              cat "${logs[$fw]}"
-              failed=1
-            fi
-          done
-          (( failed == 0 )) || exit 1
-        fi
-        echo "completed=true" >> "$GITHUB_OUTPUT"
+      run: bash "$GITHUB_ACTION_PATH/run-python-suite.sh"

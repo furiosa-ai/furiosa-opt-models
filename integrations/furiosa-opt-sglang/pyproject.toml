@@ -8,13 +8,17 @@ version = "0.1.0"
 description = "SGLang platform plugin for FuriosaAI NPUs"
 readme = "README.md"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "furiosa-opt-models",
-    "sglang==0.5.22",
+    "compressed-tensors==0.18.0",
     "huggingface-hub>=0.34",
     "typing-extensions>=4.12",
     "numpy>=1.26",
+    "torch==2.14.1",
+    "torchvision==0.29.2",
+    "xgrammar==0.2.7",
 ]
 
 [project.optional-dependencies]
@@ -23,6 +27,7 @@ test = ["furiosa-opt-sglang[diffusion]", "pytest>=8,<9.2", "pytest-timeout>=2", 
 diffusion = [
     "addict==2.4.0",
     "cache-dit==1.5.1",
+    "cloudpickle",
     "diffusers==0.37.0",
     "imageio==2.36.0",
     "imageio-ffmpeg==0.5.1",
@@ -39,6 +44,11 @@ furiosa = "furiosa_opt_sglang:register"
 
 [tool.uv.build-backend]
 module-root = ""
+
+[tool.furiosa-opt.framework]
+name = "sglang"
+version = "0.5.22"
+profile = "srt_empty"
 
 [tool.uv.sources]
 furiosa-opt-models = { path = "../../crates/furiosa-opt-python" }
