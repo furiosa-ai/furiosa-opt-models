@@ -4,13 +4,15 @@
 //! - [`split`] validates `sequences` against [`Limits`] and `caches` and partitions them into
 //!   conflict-free sub-calls within row, prompt-slot, wave, and adapter budgets.
 //! - [`paged`] and [`windowed`] pack each sub-call into [`Batch`]es and launch them through
-//!   [`Metadata::run`], returning kept rows in sequence order.
+//!   [`Metadata::run`], returning kept rows in sequence order. A decoder of a partitioned cache lays
+//!   each sub-call out as a [`Plan`] and launches it itself.
 
 pub(crate) mod paged;
 pub(crate) mod windowed;
 
 use super::adapters::{Adapter, SLOTS};
-use super::cache::{Spec, Table, Window};
+use super::cache::{Role, Spec, Table, Window};
+use super::deepseek_v4::Plan;
 use super::{Cache, Input, Keep, Limits, Mask, Position, Sequence};
 use crate::Error;
 use crate::models::arrays::{Array, Arrays, Place, ToDevice};
@@ -18,7 +20,10 @@ use crate::tensor::{Dtype, Memory, Rows, Running, Tensor, accepted, block_on, de
 use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_std::prelude::{self, *};
 use furiosa_opt_std::runtime::Prepared;
+use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
@@ -53,6 +58,8 @@ pub(crate) struct Batch {
     pub(super) kept: Vec<(usize, usize)>,
     /// The adapter of each slot it uses.
     pub(super) adapters: Vec<Adapter>,
+    /// What a decoder of a partitioned cache runs in place of the above.
+    pub(super) plan: Option<Arc<Plan>>,
 }
 
 impl Metadata<host::Dram> {
@@ -250,17 +257,35 @@ impl Batch {
 
 /// Validates `sequences` against `limits` and `caches`, then splits them into conflict-free parts
 /// that each fit within row, prompt-slot, wave, and adapter limits.
-pub(crate) fn split(
-    sequences: &[Sequence],
+pub(crate) fn split<'s>(
+    sequences: &'s [Sequence],
     limits: &Limits,
     caches: &[&Cache],
-) -> Result<Vec<Vec<Sequence>>, Error> {
+) -> Result<Vec<Cow<'s, [Sequence]>>, Error> {
     check(sequences)?;
     let unsupported = |reason: &str| Error::Unsupported {
         name: "sequences".into(),
         reason: reason.into(),
     };
     Cache::check_all(&limits.cache, caches)?;
+    let slots = limits.adapters.map_or(0, |held| held.slots.min(SLOTS));
+    for sequence in sequences {
+        sequence.admit(limits, slots)?;
+    }
+    if limits.rows == 0 {
+        return Err(Error::invalid("decoder row limit must be positive"));
+    }
+    if let [
+        Spec::Partitioned {
+            blocks,
+            chips,
+            roles,
+            ..
+        },
+    ] = limits.cache.as_slice()
+    {
+        return partition(sequences, limits.rows / chips, (*blocks, *chips), roles);
+    }
     // A windowed cache's table is indexed by position as a whole one is; the read drops the
     // blocks below a row's window, so the host checks every cache alike.
     let blocks: Vec<(usize, Window)> = (limits.cache.iter())
@@ -276,27 +301,8 @@ pub(crate) fn split(
     if blocks.is_empty() {
         return Err(unsupported("a call takes paged caches"));
     }
-    let slots = limits.adapters.map_or(0, |held| held.slots.min(SLOTS));
-    if slots == 0 && sequences.iter().any(|s| s.adapter.is_some()) {
-        return Err(unsupported("adapters are not served"));
-    }
-    if limits.rows == 0 {
-        return Err(Error::invalid("decoder row limit must be positive"));
-    }
     let mut tables: Vec<Vec<&[u32]>> = Vec::with_capacity(sequences.len());
     for sequence in sequences {
-        if sequence.sampling.is_some() {
-            return Err(unsupported("sampled tokens are not served"));
-        }
-        match &sequence.mask {
-            Mask::Causal => {}
-            Mask::Full => return Err(unsupported("full visibility masks are not served")),
-            Mask::Spans(_) => return Err(unsupported("span visibility masks are not served")),
-            Mask::Custom(_) => return Err(unsupported("visibility masks are not served")),
-        }
-        if let Position::Explicit(_) = sequence.position {
-            return Err(unsupported("explicit positions are not served"));
-        }
         if sequence.cache.len() != blocks.len() {
             return Err(Error::invalid("request holds a table for each cache"));
         }
@@ -308,16 +314,7 @@ pub(crate) fn split(
                 }
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let end = sequence
-            .past
-            .checked_add(sequence.len.get())
-            .ok_or_else(|| Error::invalid("request extends past the context window"))?;
-        if end > limits.window {
-            return Err(Error::invalid("request extends past the context window"));
-        }
-        if end > POSITIONS {
-            return Err(Error::invalid("position is not below 2^24"));
-        }
+        let end = sequence.past + sequence.len.get();
         for ((&ids, &(block, window)), cache) in own.iter().zip(&blocks).zip(caches) {
             let used = end.div_ceil(block);
             if used > ids.len() {
@@ -451,27 +448,12 @@ pub(crate) fn split(
                 item_keys.extend(past + 1..=past + len);
                 item_cols += (past + 1..=past + len).map(wide_columns).sum::<usize>();
             }
-            let keep = kept_range(&sequence.keep, sequence.len.get());
-            let (from, to) = (keep.start.max(start), keep.end.min(start + len));
-            let keep = match from < to {
-                true => Keep::Range(from - start..to - start),
-                false => Keep::None,
-            };
             let cache = (tables[at].iter().zip(&blocks))
                 .map(|(&ids, &(block, _))| {
                     Table::Paged(ids[..(past + len).div_ceil(block)].to_vec())
                 })
                 .collect();
-            part.push(Sequence {
-                len: NonZeroUsize::new(len).expect("split piece has positive length"),
-                past,
-                cache,
-                position: Position::Sequential,
-                mask: Mask::Causal,
-                keep,
-                adapter: sequence.adapter.clone(),
-                sampling: sequence.sampling,
-            });
+            part.push(sequence.piece(start..start + len, cache));
             count += len;
             prompts += usize::from(len > 1);
             start += len;
@@ -481,9 +463,146 @@ pub(crate) fn split(
                 break;
             }
         }
-        parts.push(part);
+        parts.push(part.into());
     }
     Ok(parts)
+}
+
+/// The parts of a call on a cache whose `chips` hold `blocks` block IDs each. A chip runs at most
+/// `share` rows of a part, those of the sequences whose blocks it holds, and no sequence of a part
+/// writes a block that another reads or writes.
+pub(super) fn partition<'s>(
+    sequences: &'s [Sequence],
+    share: usize,
+    (blocks, chips): (usize, usize),
+    roles: &[Role],
+) -> Result<Vec<Cow<'s, [Sequence]>>, Error> {
+    if share == 0 {
+        return Err(Error::invalid("decoder row limit must hold a row a chip"));
+    }
+    let (tables, homes): (Vec<&[Vec<u32>]>, Vec<usize>) = (sequences.iter())
+        .map(|sequence| {
+            let [Table::Partitioned(tables)] = sequence.cache.as_slice() else {
+                return Err(Error::invalid(
+                    "request holds one table of a partitioned cache",
+                ));
+            };
+            let rows = sequence.past..sequence.past + sequence.len.get();
+            let block = (reached(roles, tables, rows).flatten().flatten())
+                .rfind(|&&block| block != 0)
+                .ok_or_else(|| Error::invalid("request reaches no block"))?;
+            match *block as usize / blocks {
+                chip if chip < chips => Ok((&**tables, chip)),
+                _ => Err(Error::invalid("block ID is outside the cache")),
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    let writers = shared_writers(sequences, &tables, blocks * chips, roles);
+    let mut rows = vec![0; chips];
+    for (sequence, &chip) in sequences.iter().zip(&homes) {
+        rows[chip] += sequence.len.get();
+    }
+    if writers.is_none() && rows.iter().all(|&rows| rows <= share) {
+        return Ok(vec![sequences.into()]);
+    }
+
+    let (mut parts, mut read, mut written) = (Vec::new(), HashSet::new(), HashSet::new());
+    let (mut at, mut start) = (0, 0);
+    while at < sequences.len() {
+        read.clear();
+        written.clear();
+        let (mut part, mut taken) = (Vec::new(), vec![0; chips]);
+        while let Some(sequence) = sequences.get(at) {
+            let (tables, chip) = (tables[at], homes[at]);
+            let len = (sequence.len.get() - start).min(share - taken[chip]);
+            let past = sequence.past + start;
+            // The blocks it reaches that any sequence writes, each with whether this one does.
+            let own = (writers.iter()).flat_map(|writers| {
+                (reached(roles, tables, past..past + len))
+                    .flat_map(|reached| reached.into_iter().zip([false, true]))
+                    .flat_map(|(blocks, writes)| blocks.iter().map(move |block| (block, writes)))
+                    .filter(|&(&block, _)| {
+                        (writers.get(block as usize)).is_some_and(|&writer| writer != UNWRITTEN)
+                    })
+            });
+            let conflicts = (own.clone())
+                .any(|(block, writes)| written.contains(block) || writes && read.contains(block));
+            if len == 0 || conflicts {
+                break;
+            }
+            for (block, writes) in own {
+                if writes { &mut written } else { &mut read }.insert(block);
+            }
+            part.push(sequence.piece(start..start + len, sequence.cache.clone()));
+            taken[chip] += len;
+            start += len;
+            if start < sequence.len.get() {
+                break;
+            }
+            (at, start) = (at + 1, 0);
+        }
+        parts.push(part.into());
+    }
+    Ok(parts)
+}
+
+/// The blocks of each role that `rows` of a sequence only read, and those that they write.
+fn reached<'t>(
+    roles: &'t [Role],
+    tables: &'t [Vec<u32>],
+    rows: Range<usize>,
+) -> impl DoubleEndedIterator<Item = [&'t [u32]; 2]> + Clone {
+    (roles.iter().zip(tables)).map(move |(role, table)| {
+        let first = match role.window {
+            Window::Full => 0,
+            Window::Sliding(width) => rows.start.saturating_sub(width - 1),
+            Window::Chunked(width) => rows.start / width * width,
+        };
+        let end = rows.end.div_ceil(role.block_size).min(table.len());
+        let [first, written] = [first, rows.start].map(|row| (row / role.block_size).min(end));
+        [&table[first..written], &table[written..end]]
+    })
+}
+
+/// No sequence writes the block.
+const UNWRITTEN: u32 = u32::MAX;
+
+/// A sequence that writes each of `blocks`, if one writes a block that another reads or writes; one
+/// sequence may name a block under several roles. The plan of a part refuses IDs past `blocks`.
+///
+/// Few calls hold two such sequences, and only those need a set of what each part reads. Where
+/// histories are long, filling it takes longer than the plan.
+fn shared_writers(
+    sequences: &[Sequence],
+    tables: &[&[Vec<u32>]],
+    blocks: usize,
+    roles: &[Role],
+) -> Option<Vec<u32>> {
+    /// Sequences that one task reads: with fewer, it ends before another thread wakes.
+    const SHARE: usize = 256;
+    let reached = |at: u32| {
+        let sequence = &sequences[at as usize];
+        let rows = sequence.past..sequence.past + sequence.len.get();
+        reached(roles, tables[at as usize], rows)
+    };
+    let others = |writer: u32, at: u32| writer != UNWRITTEN && writer != at;
+    let calls = 0..sequences.len() as u32;
+    let mut writers = vec![UNWRITTEN; blocks];
+    let mut shared = false;
+    for at in calls.clone() {
+        for &block in reached(at).flat_map(|[_, written]| written) {
+            if let Some(writer) = writers.get_mut(block as usize).filter(|_| block != 0) {
+                shared |= others(mem::replace(writer, at), at);
+            }
+        }
+    }
+    let shared = shared
+        || (calls.into_par_iter().with_min_len(SHARE)).any(|at| {
+            (reached(at).flat_map(|[read, _]| read))
+                .filter_map(|&block| writers.get(block as usize))
+                .any(|&writer| others(writer, at))
+        });
+    shared.then_some(writers)
 }
 
 /// Wide-wave columns (16 per wave) reserved by one itemized row of `keys` keys.
@@ -559,6 +678,52 @@ fn check(sequences: &[Sequence]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+impl Sequence {
+    /// Refuses what a decoder of `limits`, whose calls run `slots` adapters, does not serve.
+    fn admit(&self, limits: &Limits, slots: usize) -> Result<(), Error> {
+        let reason = match (&self.mask, &self.position) {
+            _ if slots == 0 && self.adapter.is_some() => "adapters are not served",
+            _ if !limits.samples && self.sampling.is_some() => "sampled tokens are not served",
+            (Mask::Full, _) => "full visibility masks are not served",
+            (Mask::Spans(_), _) => "span visibility masks are not served",
+            (Mask::Custom(_), _) => "visibility masks are not served",
+            (Mask::Causal, Position::Explicit(_)) => "explicit positions are not served",
+            (Mask::Causal, Position::Sequential) => {
+                let end = (self.past.checked_add(self.len.get()))
+                    .filter(|end| *end <= limits.window)
+                    .ok_or_else(|| Error::invalid("request extends past the context window"))?;
+                return match end > POSITIONS {
+                    true => Err(Error::invalid("position is not below 2^24")),
+                    false => Ok(()),
+                };
+            }
+        };
+        Err(Error::Unsupported {
+            name: "sequences".into(),
+            reason: reason.into(),
+        })
+    }
+
+    /// The appended `rows` of this sequence as one of their own, which reads and writes `cache`.
+    fn piece(&self, rows: Range<usize>, cache: Vec<Table>) -> Self {
+        let keep = kept_range(&self.keep, self.len.get());
+        let (from, to) = (keep.start.max(rows.start), keep.end.min(rows.end));
+        Self {
+            len: NonZeroUsize::new(rows.len()).expect("split piece has positive length"),
+            past: self.past + rows.start,
+            cache,
+            position: Position::Sequential,
+            mask: Mask::Causal,
+            keep: match from < to {
+                true => Keep::Range(from - rows.start..to - rows.start),
+                false => Keep::None,
+            },
+            adapter: self.adapter.clone(),
+            sampling: self.sampling,
+        }
+    }
 }
 
 /// The appended row range of a sequence that `keep` returns.
@@ -685,6 +850,7 @@ mod tests {
             waves: None,
             cache: vec![paged_spec(block)],
             adapters: None,
+            samples: false,
         }
     }
 
@@ -708,7 +874,7 @@ mod tests {
         }
     }
 
-    fn part_ranges(parts: &[Vec<Sequence>]) -> Vec<Range<usize>> {
+    fn part_ranges(parts: &[Cow<[Sequence]>]) -> Vec<Range<usize>> {
         let mut cursor = 0;
         parts
             .iter()
@@ -740,10 +906,11 @@ mod tests {
     /// A block ID past those a request uses is not checked, as a framework pads its table.
     #[test]
     fn accepts_any_block_past_the_used_ones() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let limits = plain_limits(4);
-        let cache = Cache::new(&device, &limits.cache[0], 8)?;
-        let parts = split(&[sequence(&[7, 5, 99], 3, 2)], &limits, &[&cache])?;
+        let cache = Cache::new(&mut device, &limits.cache[0], 8)?;
+        let call = [sequence(&[7, 5, 99], 3, 2)];
+        let parts = split(&call, &limits, &[&cache])?;
         assert_eq!(paged_table(&parts[0][0], 0), &[7, 5]);
         Ok(())
     }
@@ -751,7 +918,7 @@ mod tests {
     /// A call takes every cache of the model in order, and each keeps its trimmed table.
     #[test]
     fn packs_every_cache() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let mut limits = plain_limits(4);
         limits.cache.push(Spec::Paged {
             layers: vec![1],
@@ -760,7 +927,7 @@ mod tests {
             window: Window::Sliding(8),
         });
         let caches = (limits.cache.iter())
-            .map(|spec| Cache::new(&device, spec, 8))
+            .map(|spec| Cache::new(&mut device, spec, 8))
             .collect::<Result<Vec<_>, _>>()?;
         let caches = [&caches[0], &caches[1]];
         let mut seq = sequence(&[7, 5], 3, 2);
@@ -788,9 +955,9 @@ mod tests {
     /// A call returns the rows each `Keep` names, those of earlier requests first.
     #[test]
     fn keeps_selected_rows_in_request_order() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let limits = plain_limits(16);
-        let cache = Cache::new(&device, &limits.cache[0], 8)?;
+        let cache = Cache::new(&mut device, &limits.cache[0], 8)?;
         let keeping = |blocks: &[u32], cached, count, keep| Sequence {
             keep,
             ..sequence(blocks, cached, count)
@@ -811,10 +978,10 @@ mod tests {
     /// Each rule refuses a call that breaks only it, with its own message.
     #[test]
     fn refuses_invalid_requests() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let limits = plain_limits(16);
-        let cache = Cache::new(&device, &limits.cache[0], 64)?;
-        let other = Cache::new(&device, &paged_spec(4), 64)?;
+        let cache = Cache::new(&mut device, &limits.cache[0], 64)?;
+        let other = Cache::new(&mut device, &paged_spec(4), 64)?;
         let short = Limits {
             window: 4,
             ..limits.clone()
@@ -828,7 +995,7 @@ mod tests {
             cache: vec![paged_spec(1 << 20)],
             ..limits.clone()
         };
-        let wide_cache = Cache::new(&device, &wide.cache[0], 64)?;
+        let wide_cache = Cache::new(&mut device, &wide.cache[0], 64)?;
         let mut two = sequence(&[7], 0, 1);
         two.cache.push(Table::Paged(vec![8]));
         let cases = [
@@ -896,11 +1063,103 @@ mod tests {
         Ok(())
     }
 
+    /// Blocks of 4 rows under two roles that read whole histories, and one that reads none.
+    const ROLES: [Role; 3] = {
+        const fn role(window: Window) -> Role {
+            Role {
+                block_size: 4,
+                window,
+                halves: false,
+            }
+        }
+        [
+            role(Window::Full),
+            role(Window::Full),
+            role(Window::Sliding(1)),
+        ]
+    };
+
+    /// A sequence of `len` rows after `past` that keeps the records of both histories in `blocks`.
+    fn partitioned(blocks: &[u32], own: u32, past: usize, len: usize) -> Sequence {
+        let mut last = vec![0; blocks.len()];
+        last[past / 4..].fill(own);
+        let tables = vec![blocks.to_vec(), blocks.to_vec(), last];
+        Sequence {
+            cache: vec![Table::Partitioned(tables.into())],
+            ..sequence(&[], past, len)
+        }
+    }
+
+    /// The parts of a call on two chips of 32 blocks and 4 rows, as the past and the length of each
+    /// sequence, and whether the call was searched for blocks that its sequences share.
+    fn partitions(call: &[Sequence]) -> (Vec<Vec<(usize, usize)>>, bool) {
+        let tables: Vec<&[Vec<u32>]> = (call.iter())
+            .map(|sequence| match &sequence.cache[..] {
+                [Table::Partitioned(tables)] => &**tables,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let parts = partition(call, 4, (32, 2), &ROLES).unwrap();
+        let rows =
+            |part: &Cow<[Sequence]>| part.iter().map(|own| (own.past, own.len.get())).collect();
+        (
+            parts.iter().map(rows).collect(),
+            shared_writers(call, &tables, 64, &ROLES).is_some(),
+        )
+    }
+
+    /// A sequence that names one block under several roles shares it with no other, nor do
+    /// sequences that only read a block, so the call stays whole and no history is kept.
+    #[test]
+    fn keeps_a_block_of_several_roles_whole() {
+        let call = [
+            partitioned(&[1, 2], 11, 4, 1),
+            partitioned(&[1, 3], 12, 5, 1),
+            partitioned(&[33, 34], 43, 7, 1),
+        ];
+        assert_eq!(
+            partitions(&call),
+            (vec![vec![(4, 1), (5, 1), (7, 1)]], false)
+        );
+    }
+
+    /// Two sequences run in different parts where one writes a block that the other reads, in
+    /// either order, or both write; a sequence that meets neither joins the part that is open.
+    #[test]
+    fn parts_sequences_at_a_block_one_writes() {
+        let writer = || partitioned(&[1, 2], 11, 4, 1);
+        let other = || partitioned(&[33, 34], 43, 6, 1);
+        for (meeting, past) in [
+            (partitioned(&[1, 2, 3], 12, 8, 1), 8),
+            (partitioned(&[1, 2], 12, 5, 1), 5),
+            (partitioned(&[1, 4], 11, 7, 1), 7),
+        ] {
+            let call = [writer(), other(), meeting.clone()];
+            let parts = vec![vec![(4, 1), (6, 1)], vec![(past, 1)]];
+            assert_eq!(partitions(&call), (parts, true), "{meeting:?}");
+            let call = [meeting, writer(), other()];
+            let parts = vec![vec![(past, 1)], vec![(4, 1), (6, 1)]];
+            assert_eq!(partitions(&call), (parts, true));
+        }
+    }
+
+    /// A chip runs its share of the rows in a part, and the rest of a prompt in the next.
+    #[test]
+    fn parts_a_call_at_the_rows_of_a_chip() {
+        let call = [
+            partitioned(&[1, 2], 11, 0, 6),
+            partitioned(&[33], 43, 0, 3),
+            partitioned(&[3], 12, 0, 2),
+        ];
+        let parts = vec![vec![(0, 4)], vec![(4, 2), (0, 3), (0, 2)]];
+        assert_eq!(partitions(&call), (parts, false));
+    }
+
     /// An appended row may take a free slot of a cached block, but none that the sequence still
     /// reads; a block below the window of every appended row is free.
     #[test]
     fn refuses_overwriting_its_own_prefix() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let windowed = |window| Limits {
             cache: vec![Spec::Paged {
                 layers: vec![0],
@@ -927,9 +1186,9 @@ mod tests {
             (&chunked, &[5, 6, 5], 8, 1, true),
             (&chunked, &[5, 5], 4, 1, false),
         ] {
-            let cache = Cache::new(&device, &limits.cache[0], 8)?;
-            let split = split(&[sequence(blocks, past, count)], limits, &[&cache]);
-            match split {
+            let cache = Cache::new(&mut device, &limits.cache[0], 8)?;
+            let call = [sequence(blocks, past, count)];
+            match split(&call, limits, &[&cache]) {
                 Ok(_) => assert!(accepted, "{blocks:?} past {past}"),
                 Err(error) => {
                     assert!(!accepted, "{blocks:?} past {past}: {error}");
@@ -939,7 +1198,7 @@ mod tests {
             }
         }
         let limits = plain_limits(4);
-        let cache = Cache::new(&device, &limits.cache[0], 8)?;
+        let cache = Cache::new(&mut device, &limits.cache[0], 8)?;
         let shared = [sequence(&[0, 1], 4, 1), sequence(&[0, 2], 4, 1)];
         assert_eq!(split(&shared, &limits, &[&cache])?.len(), 1);
         Ok(())
@@ -948,9 +1207,9 @@ mod tests {
     /// A feature the decoder does not serve is refused as unsupported, with its own message.
     #[test]
     fn refuses_unserved_requests() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let limits = plain_limits(16);
-        let cache = Cache::new(&device, &limits.cache[0], 8)?;
+        let cache = Cache::new(&mut device, &limits.cache[0], 8)?;
         let plain = || sequence(&[7], 0, 1);
         let make = |shape, dtype| Tensor::<device::Dram>::empty(&device, shape, dtype);
         let masked = |mask| Sequence { mask, ..plain() };
@@ -1018,7 +1277,7 @@ mod tests {
                 ..limits.clone()
             };
             let caches = (layered.cache.iter())
-                .map(|spec| Cache::new(&device, spec, 8))
+                .map(|spec| Cache::new(&mut device, spec, 8))
                 .collect::<Result<Vec<_>, _>>()?;
             let caches: Vec<&Cache> = caches.iter().collect();
             let error = split(&[plain()], &layered, &caches).expect_err("a spec");
@@ -1034,12 +1293,12 @@ mod tests {
     /// distinct adapters exceed the compiled slot limit.
     #[test]
     fn deduplicates_and_partitions_adapters() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let limits = Limits {
             adapters: Some(AdapterLimits { slots: 2, rank: 8 }),
             ..plain_limits(16)
         };
-        let cache = Cache::new(&device, &limits.cache[0], 8)?;
+        let cache = Cache::new(&mut device, &limits.cache[0], 8)?;
         let [one, two, three] = [1, 2, 3].map(|id| Adapter::new(MockTree(id)));
         let with = |block: u32, adapter: &Adapter| Sequence {
             adapter: Some(adapter.clone()),
@@ -1079,14 +1338,14 @@ mod tests {
     /// keeps committed read-only shared prefixes batched, and slices `Keep` across split batches.
     #[test]
     fn partitions_steps_across_budgets_conflicts_and_keep_variants() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
 
         let row_limits = Limits {
             rows: 4,
             prompt_slots: None,
             ..plain_limits(4)
         };
-        let cache4 = Cache::new(&device, &row_limits.cache[0], 32)?;
+        let cache4 = Cache::new(&mut device, &row_limits.cache[0], 32)?;
         let seqs = [sequence(&[0, 1], 2, 5), sequence(&[2], 0, 2)];
         assert_eq!(
             part_ranges(&split(&seqs, &row_limits, &[&cache4])?),
@@ -1108,7 +1367,7 @@ mod tests {
             prompt_slots: Some(8),
             ..plain_limits(16)
         };
-        let cache16 = Cache::new(&device, &mixed_limits.cache[0], 64)?;
+        let cache16 = Cache::new(&mut device, &mixed_limits.cache[0], 64)?;
         let mut mixed = vec![sequence(&[0], 7, 1)];
         mixed.extend((1..=15u32).map(|b| sequence(&[b], 0, 16)));
         assert_eq!(
@@ -1145,8 +1404,8 @@ mod tests {
 
         let mut two_group_limits = wide4.clone();
         two_group_limits.cache.push(paged_spec(4));
-        let group_a = Cache::new(&device, &two_group_limits.cache[0], 8)?;
-        let group_b = Cache::new(&device, &two_group_limits.cache[1], 8)?;
+        let group_a = Cache::new(&mut device, &two_group_limits.cache[0], 8)?;
+        let group_b = Cache::new(&mut device, &two_group_limits.cache[1], 8)?;
         let groups = [
             Sequence {
                 cache: vec![Table::Paged(vec![0]), Table::Paged(vec![2])],
@@ -1221,6 +1480,7 @@ mod tests {
                             rows,
                             kept,
                             adapters: Vec::new(),
+                            plan: None,
                         },
                     )
                 })
@@ -1241,7 +1501,7 @@ mod tests {
     /// models across batches without panicking, while keeping a 1024-row prefill in one batch.
     #[test]
     fn splits_wide_wave_decode_batches_and_keeps_full_prefill_single_batch() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let decode_at = |past: usize, count: usize| -> Vec<Sequence> {
             let used = (past + 1).div_ceil(Block::SIZE);
             (0..count)
@@ -1258,7 +1518,7 @@ mod tests {
             paged::limits::<QWEN3_0_6B, 28, 0>(false),
             paged::limits::<QWEN3_4B, 36, 0>(false),
         ] {
-            let cache = Cache::new(&device, &limits.cache[0], 32)?;
+            let cache = Cache::new(&mut device, &limits.cache[0], 32)?;
             let seqs = decode_at(131_071, 17);
             let parts = split(&seqs, &limits, &[&cache])?;
             assert_eq!(part_ranges(&parts), [0..16, 16..17]);
@@ -1268,7 +1528,7 @@ mod tests {
             assert_eq!(packed.batches.len(), 2);
 
             let prefill = [sequence(&(0..64u32).collect::<Vec<_>>(), 0, 1024)];
-            let prefill_cache = Cache::new(&device, &limits.cache[0], 64)?;
+            let prefill_cache = Cache::new(&mut device, &limits.cache[0], 64)?;
             assert_eq!(
                 part_ranges(&split(&prefill, &limits, &[&prefill_cache])?),
                 std::slice::from_ref(&(0..1024))
@@ -1280,7 +1540,7 @@ mod tests {
             paged::limits::<QWEN3_8B, 36, 0>(false),
             paged::limits::<{ llama::CONFIG }, { llama::DEPTH }, 0>(false),
         ] {
-            let cache = Cache::new(&device, &limits.cache[0], 256)?;
+            let cache = Cache::new(&mut device, &limits.cache[0], 256)?;
             let seqs = decode_at(40_959, 65);
             let parts = split(&seqs, &limits, &[&cache])?;
             assert_eq!(part_ranges(&parts), [0..64, 64..65]);
@@ -1304,7 +1564,7 @@ mod tests {
 
         // Mixed long + short wide rows that would overflow launch-wide depth also split cleanly.
         let limits = paged::limits::<QWEN3_4B, 36, 0>(false);
-        let cache = Cache::new(&device, &limits.cache[0], 200)?;
+        let cache = Cache::new(&mut device, &limits.cache[0], 200)?;
         let mut adversarial = decode_at(131_071, 15);
         for i in 0..100 {
             let mut blocks = vec![0u32; 64];
@@ -1483,6 +1743,7 @@ mod tests {
                 rows: Vec::new(),
                 kept: rows.to_vec(),
                 adapters: Vec::new(),
+                plan: None,
             })
             .collect()
     }
@@ -1556,7 +1817,7 @@ mod tests {
     async fn refuses_to_run_unfilled_metadata() -> Result<(), Error> {
         let mut device = device()?;
         let limits = paged::limits::<QWEN3_4B, 36, 0>(false);
-        let cache = Cache::new(&device, &limits.cache[0], 4)?;
+        let cache = Cache::new(&mut device, &limits.cache[0], 4)?;
         let call = [sequence(&[0], 0, 1)];
         let packed = Metadata::pack(&call, &limits, &[&cache], |part, input, returned| {
             paged::pack::<QWEN3_4B>(part, input, returned, false)
@@ -1582,7 +1843,7 @@ mod tests {
     async fn fills_the_batch_rows_with_token_ids() -> Result<(), Error> {
         let mut device = device()?;
         let limits = paged::limits::<QWEN3_4B, 36, 0>(false);
-        let cache = Cache::new(&device, &limits.cache[0], 4)?;
+        let cache = Cache::new(&mut device, &limits.cache[0], 4)?;
         let sequences = [sequence(&[0], 0, 3), sequence(&[1], 0, 1)];
         let packed = Metadata::pack(&sequences, &limits, &[&cache], |part, input, returned| {
             paged::pack::<QWEN3_4B>(part, input, returned, false)
@@ -1611,11 +1872,11 @@ mod tests {
     /// A prompt that keeps its last row returns that row alone, as the first of the call.
     #[test]
     fn keeps_the_last_row_of_a_prompt() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let prompt = [sequence(&[0], 0, 5)];
         for batch_invariant in [false, true] {
             let limits = paged::limits::<QWEN3_4B, 36, 0>(batch_invariant);
-            let cache = Cache::new(&device, &limits.cache[0], 4)?;
+            let cache = Cache::new(&mut device, &limits.cache[0], 4)?;
             let packed = Metadata::pack(&prompt, &limits, &[&cache], |part, input, returned| {
                 paged::pack::<QWEN3_4B>(part, input, returned, batch_invariant)
             })?;
@@ -1628,7 +1889,7 @@ mod tests {
     /// A batch packs calls up to the last position of the context it is compiled for.
     #[test]
     fn packs_the_compiled_context() -> Result<(), Error> {
-        let device = device()?;
+        let mut device = device()?;
         let ending = |rows: usize, end: usize, first: usize| -> Sequence {
             let cached = end - rows;
             let blocks: Vec<_> = (0..end.div_ceil(Block::SIZE))
@@ -1644,7 +1905,7 @@ mod tests {
             let rows = limits
                 .rows
                 .min(decoder::rows::<decoder::Windows<QWEN3_4B>>());
-            let cache = Cache::new(&device, &limits.cache[0], 2 + rows)?;
+            let cache = Cache::new(&mut device, &limits.cache[0], 2 + rows)?;
             // Every prefix lies in block 0, which no row writes.
             let mut sequences = vec![ending(rows / 2, context, 1)];
             let first = 1 + (rows / 2).div_ceil(Block::SIZE);

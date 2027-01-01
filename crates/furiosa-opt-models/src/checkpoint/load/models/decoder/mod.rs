@@ -1,5 +1,6 @@
 //! The decoders' trees.
 
+mod deepseek_v4;
 mod dense;
 mod gemma4;
 mod mistral_nemo;

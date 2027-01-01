@@ -6,12 +6,13 @@
 use furiosa_opt_kernels::primitives::Prefix;
 use furiosa_opt_kernels::primitives::contract::Nest;
 use furiosa_opt_kernels::primitives::contramap::{Fill, upload};
-use furiosa_opt_kernels::primitives::order::{Dense, Packets, Turned};
-use furiosa_opt_kernels::primitives::reduce::{Along, Down, Slices};
+use furiosa_opt_kernels::primitives::order::{Dense, Interleaved, Packets, Routed, Turned};
+use furiosa_opt_kernels::primitives::reduce::{Along, Down, DownFirst, Slices};
+use furiosa_opt_kernels::primitives::tag::Guard;
 use furiosa_opt_kernels::primitives::zip_with::{Interleave, Unzip};
 use furiosa_opt_kernels::primitives::{
-    Contract, Keyed, Map, Reduce, Transport, ZipWith, contract, contramap, flat_map, map, reduce,
-    scan, zip_with,
+    Contract, Keyed, Lengths, Map, Pass, Passing, Reduce, Transport, ZipWith, contract, contramap,
+    flat_map, map, reduce, scan, zip_with,
 };
 use furiosa_opt_kernels::tests::open;
 use furiosa_opt_std::prelude::*;
@@ -1038,5 +1039,365 @@ mod eights {
             [bf16::from_f32(12.0); Owner::SIZE * Output::SIZE],
             "eight halves, three times"
         );
+    }
+}
+
+/// Rows that a runtime count, or a part of a tensor of offsets, names in HBM.
+mod named {
+    use super::*;
+
+    axes![Round = 2];
+
+    type Offsets = Dram<i32, m![Round, Chosen]>;
+    type Tile = DmTensor<bf16, Chip, Clusters, m![Chosen # 256], m![Value]>;
+    type Picked = (Table<bf16>, Table<bf16>, Rows, Rows, Rows);
+
+    #[device(chip = 1)]
+    fn picks(
+        device: &mut Device,
+        table: &Table<bf16>,
+        into: &mut Table<bf16>,
+        offsets: &Offsets,
+        lengths: &Dram<i32, m![1]>,
+    ) -> Picked {
+        let live = lengths.extent::<m![Chosen]>();
+        let mut tensor = contramap::<Table<bf16>, { Transport::Tdma }, (), _>(device, &*into);
+        contramap::<Table<bf16>, { Transport::Tdma }, (), _>(
+            device,
+            (
+                table.view(),
+                Prefix::<m![Row]>::new(live),
+                tensor.view_mut(),
+            ),
+        );
+        let mut pcie = contramap::<Table<bf16>, { Transport::Tdma }, (), _>(device, &*into);
+        contramap::<Table<bf16>, { Transport::Pdma }, (), _>(
+            device,
+            (table.view(), Prefix::<m![Row]>::new(live), pcie.view_mut()),
+        );
+
+        let last = (offsets.view()).tile::<m![Round], 1, m![Round = 1 # 2, Chosen]>(1);
+        let owned =
+            flat_map::<Tile, Keyed<m![Row], m![Value]>, _>(device, (table.view(), last.clone()));
+        let mut placed = Tile::new();
+        flat_map::<Tile, Keyed<m![Row], m![Value]>, _>(
+            device,
+            (table.view(), last.clone(), placed.view_mut()),
+        );
+        let mut few = Tile::new();
+        let lengths = Lengths::<m![Chosen], _>::new(lengths, 0);
+        flat_map::<Tile, Keyed<m![Row], m![Value]>, _>(
+            device,
+            (table.view(), last.clone(), lengths, few.view_mut()),
+        );
+        flat_map::<Table<bf16>, Keyed<m![Row], m![Value]>, _>(
+            device,
+            (into.view_mut(), last, owned.view()),
+        );
+        (
+            tensor,
+            pcie,
+            owned.to_hbm(&mut device.tdma),
+            placed.to_hbm(&mut device.tdma),
+            few.to_hbm(&mut device.tdma),
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn copies_gathers_and_scatters_the_named_rows() {
+        let mut device = open(picks.topology());
+        let (table, before) = (values(64 * 128, 7), values(64 * 128, 13));
+        let from = store(&mut device, table.clone()).await;
+        let mut into = store(&mut device, before.clone()).await;
+        let offsets = [[1, 2, 3, 4], CHOSEN].concat();
+        let offsets = (offsets.iter())
+            .map(|row| (row * 128 * size_of::<bf16>()) as i32)
+            .collect();
+        let offsets = store(&mut device, offsets).await;
+        let lengths = store(&mut device, vec![LIVE as i32]).await;
+        let results = launch(picks, (&mut device, &from, &mut into, &offsets, &lengths))
+            .await
+            .unwrap();
+        let copies = [
+            load(&mut device, results.0).await,
+            load(&mut device, results.1).await,
+        ];
+        let gathered = [
+            load(&mut device, results.2).await,
+            load(&mut device, results.3).await,
+        ];
+        let few = load(&mut device, results.4).await;
+        let scattered = load(&mut device, into).await;
+        let row = |table: &[bf16], row: usize| table[row * 128..(row + 1) * 128].to_vec();
+        for at in 0..64 {
+            let expected = if at < LIVE { &table } else { &before };
+            for copy in &copies {
+                assert_eq!(row(copy, at), row(expected, at), "copied row {at}");
+            }
+            let expected = if CHOSEN.contains(&at) {
+                &table
+            } else {
+                &before
+            };
+            assert_eq!(row(&scattered, at), row(expected, at), "scattered row {at}");
+        }
+        for (place, &from) in CHOSEN.iter().enumerate() {
+            for rows in &gathered {
+                assert_eq!(row(rows, place), row(&table, from), "gathered {place}");
+            }
+            if place < LIVE {
+                assert_eq!(row(&few, place), row(&table, from), "live {place}");
+            }
+        }
+    }
+}
+
+/// Passes whose values change slices along a route that the caller gives.
+mod routes {
+    use super::*;
+
+    axes![Side = 2];
+
+    type Ring = m![1 # 4, Row];
+    type First = m![1 # 4, 1 # 64];
+    type On<D, S, E> = DmTensor<D, Chip, Clusters, S, E>;
+    type Turned = (
+        Dram<i32, m![Row, Value]>,
+        Dram<bf16, m![Row, Side, Value]>,
+        Dram<f32, m![Row]>,
+    );
+
+    const RING: SwitchConfig = SwitchConfig::CustomBroadcast { ring_size: 64 };
+    /// Blocks of 32 values that the registers take.
+    const BLOCKS: usize = 3;
+
+    #[device(chip = 1)]
+    fn turns(
+        device: &mut Device,
+        integral: &Table<i32>,
+        table: &Table<bf16>,
+        live: &Dram<i32, m![1]>,
+    ) -> Turned {
+        type Part = m![Row = 1 # 64, Value];
+        let row = integral.view().tile::<m![Row], 1, Part>(5);
+        let mut word = On::<i32, First, m![Value]>::new();
+        row.to_dm_view(&mut device.tdma, word.view_mut());
+        let mapped = map(
+            device,
+            Map::<
+                On<i32, Ring, m![Value]>,
+                Routed<m![Value / 8], Packets<m![Value / 8], m![Value % 8]>>,
+            >::routed(|x| x.add(7)),
+            (word.view(), RING, ()),
+        );
+
+        let mut left = On::<bf16, First, m![Value]>::new();
+        let row = table.view().tile::<m![Row], 1, Part>(0);
+        row.to_dm_view(&mut device.tdma, left.view_mut());
+        let mut right = On::<bf16, First, m![Value]>::new();
+        let row = table.view().tile::<m![Row], 1, Part>(1);
+        row.to_dm_view(&mut device.tdma, right.view_mut());
+        type Pairs = Packets<m![Side, Value / 16], m![Value % 16]>;
+        let mut both = On::<bf16, Ring, m![Side, Value]>::new();
+        contramap::<
+            On<bf16, Ring, m![Side, Value]>,
+            { Transport::Switch(Tu::Sub) },
+            Routed<m![Side, Value / 16], Interleaved<Side, Pairs>>,
+            _,
+        >(device, (left.view(), right.view(), RING, both.view_mut()));
+
+        let blocks = Prefix::<m![Value / 32]>::new(live.extent::<m![Value / 32]>());
+        let register = contramap::<
+            TrfTensor<bf16, Chip, Clusters, Ring, m![1], m![Value]>,
+            { Transport::Switch(Tu::Sub) },
+            (),
+            _,
+        >(device, (left.view(), RING, blocks));
+        let rows =
+            contramap::<On<bf16, Ring, m![Value]>, { Transport::Tdma }, (), _>(device, table);
+        type Products = Nest<
+            Packets<m![Value / 16], m![Value % 16]>,
+            Packets<m![Value / 32], m![Value % 32]>,
+            Packets<m![1], m![1]>,
+            Packets<m![1], m![1 # 8]>,
+        >;
+        let products = contract(
+            device,
+            Contract::<On<f32, Ring, m![1 # 8]>, { Transport::Direct(Tu::Main) }, Products>::new(
+                LaneMode::Sequential,
+            ),
+            (rows.view(), &register, ()),
+        );
+        (
+            mapped.to_hbm(&mut device.tdma),
+            both.to_hbm(&mut device.tdma),
+            products.to_hbm(&mut device.tdma),
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn maps_joins_and_registers_across_slices() {
+        let mut device = open(turns.topology());
+        let integral = integers(64 * 128, 3);
+        // The values past the live blocks are zero, so what a register holds there does not count.
+        let table: Vec<bf16> = (values(64 * 128, 7).into_iter().enumerate())
+            .map(|(at, value)| {
+                if at % 128 < BLOCKS * 32 {
+                    value
+                } else {
+                    bf16::ZERO
+                }
+            })
+            .collect();
+        let a = store(&mut device, integral.clone()).await;
+        let b = store(&mut device, table.clone()).await;
+        let live = store(&mut device, vec![BLOCKS as i32]).await;
+        let results = launch(turns, (&mut device, &a, &b, &live)).await.unwrap();
+        let mapped = load(&mut device, results.0).await;
+        let both = load(&mut device, results.1).await;
+        let products = load(&mut device, results.2).await;
+        for row in 0..64 {
+            for value in 0..128 {
+                let place = row * 128 + value;
+                assert_eq!(mapped[place], integral[5 * 128 + value] + 7, "map, {place}");
+                for side in 0..2 {
+                    assert_eq!(
+                        both[(row * 2 + side) * 128 + value],
+                        table[side * 128 + value],
+                        "side {side}, {place}"
+                    );
+                }
+            }
+            let product: f32 = (0..128)
+                .map(|value| table[row * 128 + value].to_f32() * table[value].to_f32())
+                .sum();
+            assert_eq!(products[row], product, "product of row {row}");
+        }
+    }
+}
+
+/// Values that a guard lets pass, and a reduction of the first four lanes.
+mod lanes {
+    use super::*;
+
+    axes![Few = 4, Slot = 64];
+
+    type Words = Dm<i32, m![Step, Lane]>;
+    type List = Dm<i32, m![Slot]>;
+    type Listed = Dram<i32, m![Slot]>;
+    type Front = Passing<Packets<m![Step], m![Lane]>, m![Slot / 8], m![Slot % 8]>;
+
+    const UNUSED: i32 = -77;
+
+    #[device(chip = 1)]
+    fn passes(
+        device: &mut Device,
+        integral: &Dram<i32, m![Step, Lane]>,
+        reals: &Dram<f32, m![Step, Chosen, Few]>,
+    ) -> (Listed, Listed, Dram<f32, m![Step, Few]>) {
+        let below = [Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False];
+        let integral = contramap::<Words, { Transport::Tdma }, (), _>(device, integral);
+        let mut list = List::new();
+        list.view_mut().memset(UNUSED, &mut device.sub);
+        flat_map::<List, Front, _>(
+            device,
+            (integral.view(), (below, Guard::set(0)), list.view_mut()),
+        );
+        let mut mapped = List::new();
+        mapped.view_mut().memset(UNUSED, &mut device.sub);
+        flat_map::<List, Front, _>(
+            device,
+            (
+                integral.view(),
+                (below, Guard::set(0), Pass::mapped(|x| x.add(2_000))),
+                mapped.view_mut(),
+            ),
+        );
+        let reals =
+            contramap::<Dm<f32, m![Step, Chosen, Few]>, { Transport::Tdma }, (), _>(device, reals);
+        let sums = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                Dm<f32, m![Step, Few # 8]>,
+                DownFirst<Chosen, Packets<m![Step, Chosen], m![Few # 8]>, m![Step], m![Few # 8]>,
+            >::on(|x| x.first(), |sum| sum.div(2.0).pad()),
+            reals.view(),
+        );
+        (
+            list.to_hbm(&mut device.tdma),
+            mapped.to_hbm(&mut device.tdma),
+            sums.to_hbm(&mut device.tdma),
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn keeps_what_passes_and_sums_the_first_lanes() {
+        let mut device = open(passes.topology());
+        let integral: Vec<i32> = (integers(16 * 8, 9).into_iter().enumerate())
+            .map(|(at, word)| if at % 3 == 0 { word } else { word.abs() })
+            .collect();
+        let reals: Vec<f32> = (0..256).map(|at| (at * 37 % 129) as f32).collect();
+        let a = store(&mut device, integral.clone()).await;
+        let b = store(&mut device, reals.clone()).await;
+        let results = launch(passes, (&mut device, &a, &b)).await.unwrap();
+        let list = load(&mut device, results.0).await;
+        let mapped = load(&mut device, results.1).await;
+        let sums = load(&mut device, results.2).await;
+        let kept: Vec<i32> = integral.into_iter().filter(|&word| word < 0).collect();
+        assert!(!kept.is_empty() && kept.len() <= 56, "{}", kept.len());
+        for (at, &word) in kept.iter().enumerate() {
+            assert_eq!(list[at], word, "passed {at}");
+            assert_eq!(mapped[at], word + 2_000, "mapped {at}");
+        }
+        for at in kept.len().next_multiple_of(8)..64 {
+            assert_eq!([list[at], mapped[at]], [UNUSED; 2], "past the last, {at}");
+        }
+        for step in 0..16 {
+            for lane in 0..4 {
+                let sum: f32 = (0..4).map(|term| reals[(step * 4 + term) * 4 + lane]).sum();
+                assert_eq!(sums[step * 4 + lane], sum * 0.5, "step {step}, lane {lane}");
+            }
+        }
+    }
+}
+
+/// Tensors that chips exchange.
+mod chips {
+    use super::*;
+    use furiosa_opt_kernels::primitives::contramap::Permute;
+
+    axes![Rank = 8];
+
+    type Held = HbmTensor<i32, m![Rank], m![Value]>;
+    type Tile = DmTensor<i32, m![Rank], Clusters, Slices256, m![Value]>;
+
+    const ORDER: &[usize] = &[4, 5, 6, 7, 1, 0, 3, 2];
+
+    #[device(chip = 8)]
+    fn permute(device: &mut Device, input: &Held) -> (Held, Held) {
+        let memory = contramap::<Held, { Transport::Pdma }, Permute<ORDER>, _>(device, input);
+        let tile = contramap::<Tile, { Transport::Tdma }, (), _>(device, input);
+        let data = contramap::<Tile, { Transport::Tdma }, Permute<ORDER>, _>(device, &tile);
+        (memory, data.to_hbm(&mut device.tdma))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn takes_the_values_of_the_chip_that_the_order_names() {
+        let mut device = open(permute.topology());
+        let values: Vec<i32> = (0..8 * 128).collect();
+        let input = HostTensor::<i32, m![Rank, Value]>::from_vec(values.clone())
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let (memory, data) = launch(permute, (&mut device, &input)).await.unwrap();
+        for output in [memory, data] {
+            let output = output.to_host::<m![Rank, Value]>(&mut device.pdma);
+            let output = output.await.unwrap().into_vec();
+            for (to, &from) in ORDER.iter().enumerate() {
+                let taken = &values[from * 128..(from + 1) * 128];
+                assert_eq!(output[to * 128..(to + 1) * 128], *taken, "chip {to}");
+            }
+        }
     }
 }

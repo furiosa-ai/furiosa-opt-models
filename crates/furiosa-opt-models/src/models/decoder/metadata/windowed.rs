@@ -257,6 +257,7 @@ fn group_limits<FullWindows: AxisName, const S: usize, const F: usize>(
             cache::Spec::paged(full.to_vec(), global, cache::Window::Full),
         ],
         adapters: None,
+        samples: false,
     }
 }
 
@@ -324,6 +325,7 @@ fn stage<R: AxisName>(
                 rows,
                 kept,
                 adapters: Vec::new(),
+                plan: None,
             };
             (arrays, batch)
         })

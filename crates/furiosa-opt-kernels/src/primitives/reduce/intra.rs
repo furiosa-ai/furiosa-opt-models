@@ -1,4 +1,4 @@
-//! Reductions within a slice: [`Along`] and [`Down`].
+//! Reductions within a slice: [`Along`], [`Down`] and [`DownFirst`].
 
 use core::marker::PhantomData;
 
@@ -24,6 +24,10 @@ pub type Along<Axis, Order, Rows, Kept = m![1 # 8], const ALL_SLICES: bool = fal
 /// Axis `Axis` reduced in every lane by itself, into `Rows` packets of `Packet`.
 pub type Down<Axis, Order, Rows, Packet, const ALL_SLICES: bool = false> =
     Within<Axis, Order, m![{ Rows }, { Packet } / 4], Rows, Packet, Packet, ALL_SLICES>;
+
+/// [`Down`] over packets whose last four lanes are padding, which its stage functions drop and add.
+pub type DownFirst<Axis, Order, Rows, Packet, const ALL_SLICES: bool = false> =
+    Within<Axis, Order, Rows, Rows, Packet, Packet, ALL_SLICES>;
 
 /// `Axis`, read in `Order`, reduced to `Left` packets of four lanes, which the last stages make
 /// `Rows` packets of `Packet`, laid as `Kept`.

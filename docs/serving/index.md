@@ -14,7 +14,7 @@ Diffusion serving uses separate framework APIs; see [Diffusion serving](diffusio
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
 | Text generation | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Greedy decoding. [Quickstart](../getting-started/quickstart.md#serve-over-http) |
-| Sampling, logprobs and logit controls | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Sampling, logprobs and logit controls | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | vLLM samples with [DeepSeek-V4-Flash](../models/deepseek-v4-flash.md#sampling) alone. [Not supported yet](#features-not-supported-yet) |
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-yes">Supported</span> (Qwen3 sequence score-head checkpoint only) | <span class="support support-yes">Supported</span> (Qwen3 sequence score-head checkpoint only) | [Qwen3 sequence score head](../models/qwen3-reranker.md) |
 | Classification and rewards from a score head | <span class="support support-yes">Supported</span> (Qwen3 sequence score-head checkpoint only) | <span class="support support-yes">Supported</span> (raw scores from `/encode` for this checkpoint) | [Qwen3 sequence score head](../models/qwen3-reranker.md) |
@@ -414,12 +414,12 @@ Asking for a feature that is not supported yet has one of three outcomes:
 
 Why each feature is not served yet:
 
-- **Sampling, logprobs and logit changes**: structured outputs (and so a `required` or named tool choice), custom logits processors, watermarking, penalties and logit bias. A decoder call returns each row's greedy token, not the scores of the vocabulary.
+- **Sampling, logprobs and logit changes**: structured outputs (and so a `required` or named tool choice), custom logits processors, watermarking, penalties and logit bias. A decoder call returns each row's token, not the scores of the vocabulary. The token is the greedy one, but for [DeepSeek-V4-Flash](../models/deepseek-v4-flash.md#sampling) with vLLM.
 - **Other score heads**: only a Qwen3 sequence-classification head is served; [Qwen3 Reranker](../models/qwen3-reranker.md#supported-sequence-score-head) explains why `classifier_from_token` and the original Qwen3 reranker are not.
 - **Prompt embeddings**: a decoder call takes token IDs.
 - **Multimodal generation requests**: neither plugin's generation endpoint accepts images, video or audio. Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but neither plugin serves its language-only consumer.
 - **Speculative methods other than ngram, suffix, draft model and parallel drafting** (vLLM) or NGRAM and STANDALONE (SGLang).
-- **FP8 KV cache**: every served model caches keys and values in BF16.
+- **FP8 KV cache**: no option selects it. DeepSeek-V4-Flash always caches in FP8, and every other served model in BF16.
 - **Other native quantized checkpoints**: each checkpoint format and geometry needs a decoder; the currently supported configurations are [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md) and [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) as W4A16. NVFP4 activations (W4A4) are refused.
 - **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and SGLang's `fp8` quantizes the activations or keeps channel scales, neither of which furiosa-opt-models' per-tensor weight-only load computes.
 - **Pipeline, expert and context parallelism**, and serving across nodes.

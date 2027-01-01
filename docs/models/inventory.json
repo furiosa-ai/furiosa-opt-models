@@ -135,6 +135,16 @@
       "revision": "caa1feb0e54d415e2df31207e5f4e273e33509b1",
       "forward": "mistral_7b_v0_3_forward",
       "download": ["*.json", "*.safetensors", "*.model"]
+    },
+    {
+      "id": "deepseek-ai/DeepSeek-V4-Flash-0731", "architecture": "DeepseekV4ForCausalLM", "task": "text",
+      "doc": "deepseek-v4-flash",
+      "revision": "7872f01b1d1fe23eabc4c98b48bffcef5a386062",
+      "forward": "deepseek_v4_flash_forward",
+      "chips": 8,
+      "quantization": {"weights": ["FP8", "FP4"], "activations": ["FP8"]},
+      "serve": ["--tensor-parallel-size", "8"],
+      "chat": true, "thinking": true
     }
   ],
   "fixtures": [

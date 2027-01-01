@@ -8,12 +8,13 @@
 //! - A case's measured calls are `forward` spans of its `case` and `step`, in
 //!   `trace/<org>--<name>/forward.json`; kernel spans join them under `FURIOSA_OPT_PROFILE`.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{self, Cache, Input, Keep, Mask, Position, Sequence, cache};
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, host};
-use furiosa_opt_std::prelude::Topology;
+use furiosa_opt_std::prelude::{Device, Topology};
 use tracing::Instrument;
 
 /// Unmeasured calls before a case's samples, while the device and the host's caches settle.
@@ -43,10 +44,13 @@ forward! {
     llama3_8b_forward: ("NousResearch/Meta-Llama-3-8B", "315b20096dc791d381d514deb5f8bd9c8d6d3061");
     mistral_7b_v0_3_forward:
         ("mistralai/Mistral-7B-v0.3", "caa1feb0e54d415e2df31207e5f4e273e33509b1");
+    deepseek_v4_flash_forward:
+        ("deepseek-ai/DeepSeek-V4-Flash-0731", "7872f01b1d1fe23eabc4c98b48bffcef5a386062");
 }
 
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
-/// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
+/// `revision` selects, repeated. A partitioned cache's prompts also fill the calls of the decoder
+/// that holds more rows. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
     let mut checkpoint = Checkpoint::open(snapshot((repo, revision))).unwrap();
     if repo.ends_with("NVFP4") {
@@ -56,19 +60,34 @@ fn measure((repo, revision): (&str, &str)) {
         quantization["quant_algo"] = "W4A16_NVFP4".into();
         quantization["config_groups"]["group_0"]["input_activations"] = serde_json::Value::Null;
     }
-    let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new())
-        .unwrap()
-        .to_device(&mut device)
-        .unwrap();
+    let stored = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).unwrap();
+    let mut device = furiosa_opt_kernels::tests::open(Topology {
+        chips: stored.spec().chips.try_into().unwrap(),
+        pes: 8,
+    });
+    let limits = stored.spec();
+    let wider = matches!(limits.cache[0], cache::Spec::Partitioned { .. }).then(|| {
+        let options = decoder::Options::new().rows(limits.rows + 1);
+        CausalLM::<host::Storage>::new(&checkpoint, options).unwrap()
+    });
+    // Profiling attaches to functions as they load, at their first call.
+    let _trace = trace(repo);
+    time(&mut device, &stored, false);
+    if let Some(wider) = wider {
+        time(&mut device, &wider, true);
+    }
+}
+
+/// Times the cases of `stored` on `device`: those of single requests' prompts and of decode steps,
+/// or, where it `fills` its calls, those of a prompt on every chip.
+fn time(device: &mut Device, stored: &CausalLM<host::Storage>, fills: bool) {
+    let model = stored.to_device(device).unwrap();
     let limits = model.spec();
-    let chunk = limits.rows;
     let spec = &limits.cache[0];
-    let &cache::Spec::Paged {
-        block_size: block, ..
-    } = spec
-    else {
-        panic!("{spec:?} is not paged");
+    // A sequence of a partitioned cache runs on one chip, which holds its share of a call's rows.
+    let chunk = match spec {
+        cache::Spec::Partitioned { chips, .. } => limits.rows / chips,
+        _ => limits.rows,
     };
     let (lengths, widths) = workloads();
     // Each case: its name, the positions cached before the call, a request's tokens, the requests.
@@ -83,29 +102,39 @@ fn measure((repo, revision): (&str, &str)) {
                 });
             let chunk = input.min(chunk);
             let prefill = format!("in-{input}-prefill-chunk-{chunk}");
-            std::iter::once((prefill, input - chunk, chunk, 1)).chain(decode)
+            let requests = if fills { limits.chips } else { 1 };
+            let prefill = match requests {
+                1 => prefill,
+                _ => format!("{prefill}-requests-{requests}"),
+            };
+            std::iter::once((prefill, input - chunk, chunk, requests))
+                .chain(decode.filter(move |_| !fills))
         })
-        .filter(|&(_, cached, tokens, rows)| cached + tokens <= limits.window && rows <= chunk)
+        .filter(|&(_, cached, tokens, rows)| {
+            cached + tokens <= limits.window && rows * tokens <= limits.rows
+        })
         .collect();
     // Workloads of one input length share their prompt.
     cases.sort();
     cases.dedup();
-    let used = |cached: usize, tokens: usize| (cached + tokens).div_ceil(block);
-    let blocks = (cases.iter())
-        .map(|&(_, cached, tokens, _)| used(cached, tokens))
+    let longest = (cases.iter())
+        .map(|&(_, cached, tokens, _)| cached + tokens)
         .max()
         .unwrap();
     let rows = cases.iter().map(|&(.., rows)| rows).max().unwrap();
+    let count = match spec {
+        cache::Spec::Paged { block_size, .. } => longest.div_ceil(*block_size) * rows,
+        cache::Spec::Partitioned { pages, .. } => *pages,
+        _ => panic!("{spec:?} holds no blocks"),
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    // Profiling attaches to functions as they load, at their first call.
-    let _trace = trace(repo);
     runtime.block_on(async {
-        let mut cache = Cache::new(&device, spec, blocks * rows).unwrap();
-        let zeros = Tensor::<host::Dram>::empty(vec![chunk], Dtype::I32).unwrap();
-        let ids = zeros.to_device(&mut device).await.unwrap();
+        let mut cache = Cache::new(device, spec, count).unwrap();
+        let zeros = Tensor::<host::Dram>::empty(vec![limits.rows], Dtype::I32).unwrap();
+        let ids = zeros.to_device(device).await.unwrap();
         for (case, cached, tokens, count) in cases {
             let total = count * tokens;
             let input = Input::Ids(ids.slice(0..total).unwrap());
@@ -113,11 +142,7 @@ fn measure((repo, revision): (&str, &str)) {
                 .map(|row| Sequence {
                     len: tokens.try_into().unwrap(),
                     past: cached,
-                    cache: vec![cache::Table::Paged(
-                        (0..used(cached, tokens))
-                            .map(|block| (block + row * blocks) as u32)
-                            .collect(),
-                    )],
+                    cache: vec![table(spec, row, cached..cached + tokens, longest)],
                     position: Position::Sequential,
                     mask: Mask::Causal,
                     keep: Keep::Last,
@@ -128,7 +153,7 @@ fn measure((repo, revision): (&str, &str)) {
             let metadata = model
                 .metadata(&sequences, &[&cache])
                 .unwrap()
-                .to_device(&mut device)
+                .to_device(device)
                 .await
                 .unwrap();
             for sample in 0..WARMUPS + REPETITIONS {
@@ -137,7 +162,7 @@ fn measure((repo, revision): (&str, &str)) {
                     None => tracing::Span::none(),
                 };
                 async {
-                    let _rows = model.forward(&mut device, &input, &metadata, &mut [&mut cache])?;
+                    let _rows = model.forward(device, &input, &metadata, &mut [&mut cache])?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
                     device.synchronize().await.map_err(Error::from)
@@ -148,6 +173,45 @@ fn measure((repo, revision): (&str, &str)) {
             }
         }
     });
+}
+
+/// The blocks of `spec` that request `row` of a call reaches by appending `positions`, apart from
+/// those of the other requests, none of which passes `longest` positions.
+fn table(spec: &cache::Spec, row: usize, positions: Range<usize>, longest: usize) -> cache::Table {
+    match spec {
+        cache::Spec::Paged { block_size, .. } => {
+            let first = row * longest.div_ceil(*block_size);
+            let blocks = first..first + positions.end.div_ceil(*block_size);
+            cache::Table::Paged(blocks.map(|block| block as u32).collect())
+        }
+        cache::Spec::Partitioned {
+            blocks,
+            chips,
+            roles,
+            ..
+        } => {
+            let reached = |role: &cache::Role| {
+                let start = match role.window {
+                    cache::Window::Sliding(width) => positions.start.saturating_sub(width - 1),
+                    cache::Window::Chunked(width) => positions.start / width * width,
+                    _ => 0,
+                };
+                start / role.block_size..positions.end.div_ceil(role.block_size)
+            };
+            let held: usize = roles.iter().map(|role| reached(role).len()).sum();
+            // The first ID of a chip names no block.
+            let mut next = row % chips * blocks + 1 + row / chips * held;
+            let tables = roles.iter().map(|role| {
+                let reached = reached(role);
+                let mut table = vec![0; reached.start];
+                table.extend((next..next + reached.len()).map(|block| block as u32));
+                next += reached.len();
+                table
+            });
+            cache::Table::Partitioned(tables.collect())
+        }
+        _ => panic!("{spec:?} holds no blocks"),
+    }
 }
 
 /// The nightly serving workloads of the inventory as input and output tokens, and the

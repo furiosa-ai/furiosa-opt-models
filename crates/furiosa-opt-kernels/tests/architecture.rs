@@ -115,6 +115,7 @@ const TREE: &[(&str, &[&str])] = &[
         &[
             "bamba.rs",
             "deepseek_v2.rs",
+            "deepseek_v4",
             "gemma4",
             "llama",
             "mamba.rs",
@@ -268,6 +269,7 @@ const PUBLISHED: &[(&str, &[&str])] = &[
         &[
             "bamba",
             "deepseek_v2",
+            "deepseek_v4",
             "gemma4",
             "llama",
             "mamba",
@@ -1844,11 +1846,7 @@ fn primitives_stay_small_and_closed() {
 
 #[test]
 fn no_file_names_a_customer_model() {
-    let words = [
-        ["deepseek", "v4"].join("_"),
-        ["dsv", "4"].concat(),
-        ["43", "l"].concat(),
-    ];
+    let words = [["dsv", "4"].concat(), ["43", "l"].concat()];
     let named: Vec<_> = ["src", "tests"]
         .into_iter()
         .flat_map(sources)

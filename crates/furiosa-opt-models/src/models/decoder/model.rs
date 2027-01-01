@@ -51,7 +51,7 @@ impl<const K: Kind> Model<K, host::Storage> {
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let quantization = options.quantization;
         let quantized = Online::of(checkpoint, quantization)?;
-        let listed = registry::select(registry::DECODERS, checkpoint, &options, quantization)?;
+        let mut listed = registry::select(registry::DECODERS, checkpoint, &options, quantization)?;
         if listed.ops.kind != K {
             let served = match K {
                 Kind::Hidden => "hidden states",
@@ -63,6 +63,12 @@ impl<const K: Kind> Model<K, host::Storage> {
                 reason: format!("checkpoint does not serve {served}"),
             });
         }
+        let rows = |listed: &Entry| (listed.ops.limits)(options.batch_invariant).rows;
+        while let (Some(asked), Some(wider)) = (options.rows, listed.ops.wider)
+            && asked > rows(listed)
+        {
+            listed = wider;
+        }
         let Limits {
             window,
             rows,
@@ -70,6 +76,7 @@ impl<const K: Kind> Model<K, host::Storage> {
             waves: _,
             cache,
             adapters,
+            samples: _,
         } = (listed.ops.limits)(options.batch_invariant);
         let source = checkpoint.clone().unnest_language()?;
         let declared = source.config().get("vocab_size");
@@ -597,7 +604,7 @@ mod tests {
         // Parameters of no decoder's type, which a launch would fail to read.
         let decoder =
             CausalLM::<device::Dram>::from_kind(kind, Parameters::hold((), parameters), None);
-        let mut cache = Cache::new(&device, &spec.cache[0], 1)?;
+        let mut cache = Cache::new(&mut device, &spec.cache[0], 1)?;
         let sequence = Sequence {
             len: NonZeroUsize::new(2).unwrap(),
             past: 0,
@@ -678,7 +685,7 @@ mod tests {
         };
         let parameters = Parameters::hold(Steps::default(), decoding.listed.ops.parameters);
         let model = CausalLM::<device::Dram>::from_kind(decoding, parameters, None);
-        let cache = |count| Cache::new(&device, &model.spec().cache[0], count);
+        let mut cache = |count| Cache::new(&mut device, &model.spec().cache[0], count);
         let (cache, other) = (cache(1)?, cache(2)?);
         let sequence = Sequence {
             len: NonZeroUsize::MIN,

@@ -97,7 +97,7 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
         ] {
             let count = (prompt.len() + expected.len()).div_ceil(16);
             let blocks: Vec<u32> = (0..count as u32).rev().collect();
-            let mut cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
+            let mut cache = Cache::new(&mut device, &model.spec().cache[0], count).unwrap();
             let (mut ids, mut cached, mut generated) = (prompt, 0, Vec::new());
             for _ in expected {
                 let output = step(
@@ -131,7 +131,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
         for chunk in [1, PROMPT.len()] {
             let count = (PROMPT.len() + NVFP4_CONTINUATION.len()).div_ceil(16);
             let blocks: Vec<u32> = (0..count as u32).rev().collect();
-            let mut cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
+            let mut cache = Cache::new(&mut device, &model.spec().cache[0], count).unwrap();
             let (mut cached, mut selected) = (0, 0);
             for ids in PROMPT.chunks(chunk) {
                 let output = step(
@@ -178,7 +178,7 @@ fn batch_invariant_tokens_keep_their_bits() {
     runtime().block_on(async {
         let count = (PROMPT.len() + NVFP4_CONTINUATION.len()).div_ceil(16);
         let blocks: Vec<u32> = (0..count as u32).collect();
-        let mut cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], count).unwrap();
         let output = step(
             &model,
             &mut device,
@@ -209,7 +209,7 @@ fn batch_invariant_tokens_keep_their_bits() {
 
         let others = 15;
         let followed: Vec<u32> = (others as u32..(others + count) as u32).collect();
-        let mut cache = Cache::new(&device, &model.spec().cache[0], others + count).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], others + count).unwrap();
         let (mut ids, mut sequences) = (Vec::new(), Vec::with_capacity(others + 1));
         for index in 0..others {
             ids.extend_from_slice(&[128000, 300 + index as i32, 9]);
@@ -375,7 +375,7 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
         .to_device(&mut device)
         .unwrap();
     runtime().block_on(async {
-        let mut cache = Cache::new(&device, &model.spec().cache[0], 4).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
         let (mut selected, mut continued, mut steps) = (0, Vec::new(), Vec::new());
         for position in 0..prompt.len() + count - 1 {
             let input = prompt.get(position).copied().unwrap_or(selected);

@@ -71,6 +71,11 @@ pub trait Bf16In: MaterializableScalar + FetchCast<bf16> {}
 
 impl<D: MaterializableScalar + FetchCast<bf16>> Bf16In for D {}
 
+/// A scalar that vector registers hold as it is stored.
+pub trait Registered: VeScalar + MaterializableScalar + FetchCast<Self> {}
+
+impl<D: VeScalar + MaterializableScalar + FetchCast<D>> Registered for D {}
+
 /// A scalar that the cast engine rounds FP32 to.
 pub trait Code: MaterializableScalar {
     /// `stream` rounded, each packet padded to one of the engine.

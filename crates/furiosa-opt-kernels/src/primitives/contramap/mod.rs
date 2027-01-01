@@ -5,7 +5,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub(crate) use collective::AllGather;
-pub(crate) use exchange::{ClusterSwap, Permute};
+pub(crate) use exchange::ClusterSwap;
+pub use exchange::Permute;
 pub use fill::Fill;
 pub use furiosa_opt_std::prelude::SwitchConfig;
 pub use transpose::Columns;

@@ -77,6 +77,7 @@ pub(crate) fn limits<const C: Config, const LAYERS: usize, const ADAPTERS: usize
             slots: ADAPTERS,
             rank: RANK,
         }),
+        samples: false,
     }
 }
 
@@ -150,6 +151,7 @@ pub(crate) fn pack<const C: Config>(
         rows: merge_runs(raw_runs),
         kept,
         adapters,
+        plan: None,
     };
     Ok(vec![(arrays, batch)])
 }
@@ -494,6 +496,7 @@ pub(crate) mod tp2 {
                 cache::Window::Full,
             )],
             adapters: None,
+            samples: false,
         }
     }
 
@@ -713,6 +716,7 @@ pub(crate) mod tp2 {
             rows,
             kept,
             adapters: Vec::new(),
+            plan: None,
         };
         (arrays, batch)
     }

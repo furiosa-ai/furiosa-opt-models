@@ -22,7 +22,8 @@ pub(crate) fn typed<T: 'static>(value: &dyn Any) -> &T {
     (value.downcast_ref()).unwrap_or_else(|| unreachable!("a model's parameters keep their type"))
 }
 
-/// What every launch of a model reads alike, placed on a device beside its parameters.
+/// What the launches of a model share, placed on a device beside its parameters: values that each
+/// reads alike, or the memory that they take in turn.
 pub(crate) trait Constants: Sized + Send + Sync + 'static {
     fn place(device: &mut Device) -> Result<Self, Error>;
 }

@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::Command;
 use super::hardware::ve::{
-    Eight, Function, Lays, Order, Own, OwnEight, OwnQuarter, Packets, Quarter, Sink, Stages,
+    Eight, Function, Lays, Order, Own, OwnEight, OwnQuarter, Packets, Quarter, Routed, Sink, Stages,
 };
 
 mod convert;
@@ -214,6 +214,30 @@ impl<const T: Tu, Dst, Time: M, Packet: M, Kept, FetchTime, Fetch>
     }
 }
 
+impl<Out: CommitScalar, X: M, C: M, To: M, Elem: M, Turn, Time: M, Packet: M, Kept, Wide, Fetch>
+    Map<DmTensor<Out, X, C, To, Elem>, Routed<Turn, Packets<Time, Packet, Kept, Wide, Fetch>>>
+{
+    /// `f` of a stream that has passed the switch, whose packets leave it as `Turn`.
+    pub const fn routed<F, Stage, Stashed>(
+        f: F,
+    ) -> Map<
+        DmTensor<Out, X, C, To, Elem>,
+        Routed<Turn, Packets<Time, Packet, Kept, Wide, Fetch>>,
+        { Tu::Main },
+        Function<F, (), TagMode<Out::Lane>>,
+    >
+    where
+        F: for<'l> Fn(
+            Eight<'l, { Tu::Main }, Tag, X, C, To, Time, Packet, Out::Lane>,
+        )
+            -> Eight<'l, { Tu::Main }, Stage, X, C, To, Time, Packet, Out::Lane, Stashed>,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Map(Function::new(TagMode::Zero, f), PhantomData)
+    }
+}
+
 /// A source alone makes a tensor of its own.
 impl<'a, const T: Tu, In, Out, X, C, S, Source, Elem, O, F>
     Command<DmTensorView<'a, In, X, C, S, Source>> for Map<DmTensor<Out, X, C, S, Elem>, O, T, F>
@@ -276,12 +300,65 @@ where
     }
 }
 
+/// Values change slices first, at the switch of the same pass.
+impl<'a, K, R, As, In, Out, X, C, S, To, Source, Elem, O, F, Opening>
+    Command<(DmTensorView<'a, In, X, C, S, Source>, SwitchConfig, K)>
+    for Map<DmTensor<Out, X, C, To, Elem>, O, { Tu::Main }, Function<F, (), Opening>>
+where
+    K: Sink<Out, X, C, To, Elem, Output = R>,
+    As: VeScalar,
+    In: MaterializableScalar,
+    Out: CommitScalar,
+    X: M,
+    C: M,
+    S: M,
+    To: M,
+    Source: M,
+    Elem: M,
+    O: Order<
+            In,
+            Kept: Lays<Out, <O as Order<In>>::Packet>,
+            Element: FetchCast<As>,
+            Position: CanApplyFetchCast,
+        >,
+    Function<F, (), Opening>: Stages<
+            { Tu::Main },
+            X,
+            C,
+            To,
+            O::Time,
+            O::Packet,
+            To,
+            O::Time,
+            O::Packet,
+            Out::Lane,
+            (),
+            As = As,
+        >,
+{
+    type Output = R;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, route, sink): (DmTensorView<'a, In, X, C, S, Source>, SwitchConfig, K),
+    ) -> R {
+        let stream = O::fetch(device.main.begin(source))
+            .fetch_cast::<As>()
+            .switch::<To, O::Switched>(route)
+            .collect::<O::Time, O::Packet>()
+            .vector_init();
+        O::Kept::lay::<_, _, _, _, _, _, Elem, _>(self.0.apply(stream, ()), sink)
+    }
+}
+
 /// A function of every value of a tensor, in the pass that `pass` names.
 ///
 /// `map(device, Map::<Dst>::on(|x| x.rsqrt()), source.view())`
 ///
 /// `args` is the source, alone for a tensor of its own, or with the part of a tensor that takes the
-/// result: `(source, place)`, or `(source, (place, prefix))` for its first rows.
+/// result: `(source, place)`, or `(source, (place, prefix))` for its first rows. A pass that is
+/// [`Routed`](super::order::Routed) takes the route of its switch after the source.
 pub fn map<Dst, Order, const UNIT: Tu, F, Args>(
     device: &mut Device,
     pass: Map<Dst, Order, UNIT, F>,

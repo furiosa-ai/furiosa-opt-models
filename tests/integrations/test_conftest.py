@@ -193,7 +193,7 @@ def test_every_plugin_test_mirrors_the_plugin_source(framework: str) -> None:
 
 # A model family by name. Bare "mamba" is absent: frameworks name a layer kind so.
 FAMILY = re.compile(
-    r"llama|qwen|mistral|gemma|minimax|bamba|fl2va|ref2va"
+    r"llama|qwen|mistral|gemma|deepseek|minimax|bamba|fl2va|ref2va"
     r"|mamba2?forcausallm|(?<![0-9a-z])h3(?![0-9a-z])",
     re.IGNORECASE,
 )

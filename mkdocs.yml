@@ -151,6 +151,8 @@ nav:
               - models/llama3.1-8b-fp8.md
           - Mistral:
               - models/mistral-7b.md
+          - DeepSeek:
+              - models/deepseek-v4-flash.md
       - Embedding:
           - Qwen3:
               - models/qwen3-embedding.md
