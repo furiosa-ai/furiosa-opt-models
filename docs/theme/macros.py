@@ -13,7 +13,11 @@ SGLANG_TASK_ARGS = {
     "embedding": ["--is-embedding", "--json-model-override-args", '{"is_matryoshka": true}'],
     "reranking": [],
 }
-SGLANG_FLAG = {"--max-model-len": "--context-length", "--kv-cache-dtype": "--kv-cache-dtype"}
+SGLANG_FLAG = {
+    "--max-model-len": "--context-length",
+    "--kv-cache-dtype": "--kv-cache-dtype",
+    "--tensor-parallel-size": "--tp-size",
+}
 
 
 def sglang_args(row: dict[str, Any]) -> list[str] | None:

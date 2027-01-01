@@ -135,6 +135,39 @@
       "revision": "caa1feb0e54d415e2df31207e5f4e273e33509b1",
       "forward": "mistral_7b_v0_3_forward",
       "download": ["*.json", "*.safetensors", "*.model"]
+    },
+    {
+      "id": "Qwen/Qwen3.8-27B-FP8", "architecture": "Qwen3_5ForConditionalGeneration", "task": "text",
+      "doc": "qwen3_5", "revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
+      "forward": "qwen3_5_forward",
+      "quantization": {"weights": ["FP8"], "activations": ["FP8"]},
+      "disable_radix_cache": true,
+      "serve": [
+        "--tensor-parallel-size", "2", "--max-model-len", "32768", "--no-enable-prefix-caching"
+      ],
+      "download": ["*.json", "*.safetensors"]
+    },
+    {
+      "id": "Qwen/Qwen3.6-35B-A3B-FP8", "architecture": "Qwen3_5MoeForConditionalGeneration", "task": "text",
+      "doc": "qwen3_5_moe", "revision": "c653bba46dfa06e9658dcc0b0dc87fe4685f14a2",
+      "forward": "qwen3_5_moe_forward",
+      "quantization": {"weights": ["FP8"], "activations": ["FP8"]},
+      "disable_radix_cache": true,
+      "serve": [
+        "--tensor-parallel-size", "2", "--max-model-len", "32768", "--no-enable-prefix-caching"
+      ],
+      "download": ["*.json", "*.safetensors"]
+    },
+    {
+      "id": "Qwen/Qwen3.8-Flash-Next-FP8", "architecture": "Qwen4ExpForConditionalGeneration", "task": "text",
+      "doc": "qwen4_exp", "revision": "236dfdf285828023ca3bcd3f37366c58a3469b13",
+      "forward": "qwen4_exp_forward",
+      "quantization": {"weights": ["FP8"], "activations": ["FP8"]},
+      "disable_radix_cache": true,
+      "serve": [
+        "--tensor-parallel-size", "4", "--max-model-len", "4096", "--no-enable-prefix-caching"
+      ],
+      "download": ["*.json", "*.safetensors"]
     }
   ],
   "fixtures": [

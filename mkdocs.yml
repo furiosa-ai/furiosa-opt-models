@@ -145,6 +145,11 @@ nav:
               - models/qwen3-1.7b.md
               - models/qwen3-4b.md
               - models/qwen3-8b.md
+          - Qwen3.5:
+              - models/qwen3_5.md
+              - models/qwen3_5_moe.md
+          - Qwen4-Exp:
+              - models/qwen4_exp.md
           - Llama:
               - models/llama3-8b.md
               - models/llama3.1-8b-nvfp4.md

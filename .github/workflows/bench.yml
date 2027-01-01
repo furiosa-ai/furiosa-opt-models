@@ -228,6 +228,7 @@ jobs:
               --output-dir "$dir" \
               --experiment-name "$lengths" \
               --num-runs 1 \
+              --server-ready-timeout 900 \
               --bench-params widths.json \
               --serve-cmd "vllm serve $CHECKPOINT $serve" \
               --bench-cmd "vllm bench serve --model $CHECKPOINT $bench"
