@@ -25,15 +25,15 @@ impl<D: Scalar, P: M, C: M, S: M, E: M> Cast<DmTensor<D, P, C, S, E>> for DmTens
 macro_rules! rounds {
     ($($In:ty => $Out:ty),*) => {$(
         /// Every element of a tile converted.
-        impl<X: M, C: M, S: M, E: M + 'static> Cast<DmTensor<$Out, X, C, S, E>>
-            for DmTensor<$In, X, C, S, E>
+        impl<P: M, C: M, S: M, E: Cells> Cast<DmTensor<$Out, P, C, S, E>>
+            for DmTensor<$In, P, C, S, E>
         {
             #[inline(always)]
-            fn forward(self, device: &mut Device) -> DmTensor<$Out, X, C, S, E> {
+            fn forward(self, device: &mut Device) -> DmTensor<$Out, P, C, S, E> {
                 let input = view::flatten(self.view());
                 let output = map(
                     device,
-                    Map::<DmTensor<$Out, X, C, S, m![{ Symbol<Flat<E>> }]>, Order<$In, E>>::cast(),
+                    Map::<DmTensor<$Out, P, C, S, m![{ Symbol<Flat<E>> }]>, Order<$In, E>>::cast(),
                     input,
                 );
                 view::unflatten(output)
@@ -45,7 +45,7 @@ macro_rules! rounds {
 rounds!(f8e4m3 => bf16, bf16 => f8e4m3, f32 => bf16);
 
 /// Every element converted to `Out`, in the slices and order of the input.
-impl<In: Float, Out: Float, P: M, C: M, S: M, E: M + 'static> Cast<DmTensor<Out, P, C, S, E>>
+impl<In: Float, Out: Float, P: M, C: M, S: M, E: Cells> Cast<DmTensor<Out, P, C, S, E>>
     for &DmTensor<In, P, C, S, E>
 {
     #[inline(always)]

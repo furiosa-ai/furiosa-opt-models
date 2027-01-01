@@ -207,21 +207,39 @@ pub fn relabel<Dst, Src: Rename<Dst>>(tensor: Src) -> Dst {
     unsafe { tensor.rename() }
 }
 
-/// The elements of each slice as one axis, for a pass that treats them alike.
+/// Whether [`flatten`] numbers the cells of `E`: each is one that a pass may read.
+pub const fn flattens<E: Cells>() -> bool {
+    !E::PLACED.has_bottom()
+}
+
+/// Whether [`unflatten`] gives the cells of `E`: of values that may all differ, none are copies of
+/// one another or zeros.
+pub const fn unflattens<E: Cells>() -> bool {
+    Placed::of::<m![{ Symbol<Flat<E>> }]>().renames::<false>(E::PLACED)
+}
+
+/// The cells of each slice as one axis, for a pass that treats them alike. Padding of any value
+/// becomes elements of any value.
 #[inline(always)]
-pub fn flatten<D: Scalar, X: M, C: M, S: M, E: M + 'static>(
-    view: DmTensorView<'_, D, X, C, S, E>,
-) -> DmTensorView<'_, D, X, C, S, m![{ Symbol<Flat<E>> }]> {
-    // SAFETY: the axis numbers the cells of `E` in their order.
+pub fn flatten<D: Scalar, P: M, C: M, S: M, E: Cells>(
+    view: DmTensorView<'_, D, P, C, S, E>,
+) -> DmTensorView<'_, D, P, C, S, m![{ Symbol<Flat<E>> }]> {
+    if const { !flattens::<E>() } {
+        refuse("padding that may not be read becomes an element");
+    }
+    // SAFETY: the axis numbers the cells of `E` in their order, and each may be read.
     unsafe { view.reshape() }
 }
 
 /// Undoes [`flatten`].
 #[inline(always)]
-pub fn unflatten<D: Scalar, X: M, C: M, S: M, E: M + 'static>(
-    tensor: DmTensor<D, X, C, S, m![{ Symbol<Flat<E>> }]>,
-) -> DmTensor<D, X, C, S, E> {
-    // SAFETY: the axis numbers the cells of `E` in their order.
+pub fn unflatten<D: Scalar, P: M, C: M, S: M, E: Cells>(
+    tensor: DmTensor<D, P, C, S, m![{ Symbol<Flat<E>> }]>,
+) -> DmTensor<D, P, C, S, E> {
+    if const { !unflattens::<E>() } {
+        refuse("elements become copies or zeros, which nothing proves");
+    }
+    // SAFETY: the axis numbers the cells of `E` in their order, and `E` says no more of them.
     unsafe { tensor.reshape() }
 }
 

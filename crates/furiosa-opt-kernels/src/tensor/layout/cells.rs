@@ -167,6 +167,16 @@ impl Placed {
         renames::<WRITES>(from, named) && self.keeps_names(to, from, named, under)
     }
 
+    /// Whether some of its cells may be padding that may not be read.
+    pub(crate) const fn has_bottom(self) -> bool {
+        let (mut found, mut i) = (has_bottom(self.map), 0);
+        while i < self.len {
+            found |= self.parts[i].has_bottom();
+            i += 1;
+        }
+        found
+    }
+
     /// The factors outside the outermost opaque one of `map`, its extent, and those inside.
     const fn split_opaque(map: ConstMapping) -> (ConstMapping, usize, ConstMapping) {
         let (mut outer, mut inner) = (ConstMapping::unit(), ConstMapping::unit());

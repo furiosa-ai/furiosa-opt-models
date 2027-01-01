@@ -8,7 +8,7 @@ use furiosa_opt_kernels::tensor::layout::Cells;
 use furiosa_opt_kernels::tensor::memory::Depth;
 use furiosa_opt_kernels::tensor::parameter::Parameter;
 use furiosa_opt_kernels::tensor::quantization::{Quantization, Scaled};
-use furiosa_opt_kernels::tensor::view::{Alias, Rename, has_head, has_tile};
+use furiosa_opt_kernels::tensor::view::{Alias, Rename, flattens, has_head, has_tile, unflattens};
 use furiosa_opt_std::prelude::*;
 
 axes![
@@ -231,6 +231,39 @@ fn renames_agree_with_the_cells() {
     assert!(unsound.is_empty(), "{unsound:#?}");
     let taken = |(_, (read, _), _): &&(_, (bool, bool), _)| *read;
     assert!(pairs.iter().filter(taken).count() > pairs.len() / 10);
+}
+
+/// One axis over the cells of a slice reads every one of them, and padding that none may read gives
+/// it no element.
+#[test]
+fn flat_cells_are_all_read() {
+    assert!(flattens::<m![A, F]>());
+    assert!(flattens::<m![A, 8]>());
+    assert!(flattens::<m![A, 1 # 8]>());
+    assert!(flattens::<m![A, 1 #{0} 8]>());
+    assert!(flattens::<m![Odd # 4, F]>());
+
+    assert!(!flattens::<m![Half #{!} 64]>());
+    assert!(!flattens::<m![A, 1 #{!} 8]>());
+    assert!(!flattens::<m![Odd #{!} 4, F]>());
+    assert!(!flattens::<m![1 #{!} 2 # 8]>());
+}
+
+/// The values of one axis may all differ: they are elements or padding of any value, and neither
+/// copies nor zeros.
+#[test]
+fn flat_values_are_no_copies_or_zeros() {
+    assert!(unflattens::<m![A, F]>());
+    assert!(unflattens::<m![F, A]>());
+    assert!(unflattens::<m![A, 1 # 8]>());
+    assert!(unflattens::<m![A, 1 #{!} 8]>());
+    assert!(unflattens::<m![Odd # 4, F]>());
+
+    assert!(!unflattens::<m![8]>());
+    assert!(!unflattens::<m![A, 2]>());
+    assert!(!unflattens::<m![2, A]>());
+    assert!(!unflattens::<m![Half #{0} 64]>());
+    assert!(!unflattens::<m![Odd #{0} 4, F]>());
 }
 
 /// The first rows of a tensor are what its rows hold, in their order, under names of their own.

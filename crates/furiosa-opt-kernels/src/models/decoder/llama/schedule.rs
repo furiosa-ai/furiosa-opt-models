@@ -16287,7 +16287,7 @@ fn half_of<Cluster: M, Slice: M, Half: M + 'static, Rest: M>(
 }
 
 /// The scale of each largest magnitude, which takes it to the largest finite code, floored.
-fn scale<const UNIT: Tu, C: M, S: M, Rows: M + 'static>(
+fn scale<const UNIT: Tu, C: M, S: M, Rows: Cells>(
     device: &mut Device,
     maxima: &DmTensor<f32, Chip, C, S, Rows>,
 ) -> DmTensor<f32, Chip, C, S, Rows>

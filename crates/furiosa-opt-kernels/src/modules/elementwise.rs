@@ -12,7 +12,7 @@ use crate::tensor::{layout::Single, live::Live, memory::Transfer, prelude::*};
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Add;
 
-impl<'a, 'b, P: M, C: M, S: M, E: M + 'static>
+impl<'a, 'b, P: M, C: M, S: M, E: Cells>
     Module<(
         DmTensorView<'a, f32, P, C, S, E>,
         DmTensorView<'b, f32, P, C, S, E>,

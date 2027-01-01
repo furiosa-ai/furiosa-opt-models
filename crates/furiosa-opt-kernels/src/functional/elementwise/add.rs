@@ -204,7 +204,7 @@ impl<W: AxisName, R: AxisName, P: M> AddCmul
 
 /// `left + right` on `UNIT` in any common layout: FP32 inside, rounded once, both terms streamed
 /// from data memory.
-impl<const UNIT: Tu, D: Float, P: M, C: M, S: M, E: M + 'static> Add
+impl<const UNIT: Tu, D: Float, P: M, C: M, S: M, E: Cells> Add
     for (
         Unit<UNIT>,
         (
@@ -241,7 +241,7 @@ where
     }
 }
 
-impl<D: Float, P: M, C: M, S: M, E: M + 'static> Add
+impl<D: Float, P: M, C: M, S: M, E: Cells> Add
     for (
         DmTensorView<'_, D, P, C, S, E>,
         DmTensorView<'_, D, P, C, S, E>,

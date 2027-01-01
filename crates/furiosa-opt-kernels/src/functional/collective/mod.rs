@@ -287,7 +287,7 @@ impl<const N: usize> Shard<N> {
 
     /// One butterfly exchange and canonical `low + high` FP32 sum in any vector-aligned layout.
     #[inline(always)]
-    fn round<C: M, S: M, E: M + 'static>(
+    fn round<C: M, S: M, E: Cells>(
         device: &mut Device,
         input: DmTensor<f32, ChipMap<N>, C, S, E>,
         round: usize,
