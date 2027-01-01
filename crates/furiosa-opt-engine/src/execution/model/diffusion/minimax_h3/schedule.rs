@@ -603,6 +603,58 @@ mod tests {
         );
     }
 
+    /// Hand-calculated two-step trajectory fixture for the paired H3 eta=0 update.
+    #[test]
+    fn paired_modalities_follow_independent_shifted_euler_reference() {
+        let video_sigmas = sigma_steps(3.0, 2).unwrap();
+        let audio_sigmas = sigma_steps(1.0, 2).unwrap();
+        assert_eq!(video_sigmas, [1.0, 0.75, 0.0]);
+        assert_eq!(audio_sigmas, [1.0, 0.5, 0.0]);
+
+        // Reference update: x_next = r*x + (1-r)*(x + sigma*v), r=sigma_next/sigma.
+        let video = euler_eta0(
+            &[1.0, -2.0],
+            &[2.0, 4.0],
+            video_sigmas[0],
+            video_sigmas[1],
+            "video",
+        )
+        .unwrap()
+        .0;
+        assert_eq!(video, [1.5, -1.0]);
+        let video = euler_eta0(
+            &video,
+            &[-1.0, 0.5],
+            video_sigmas[1],
+            video_sigmas[2],
+            "video",
+        )
+        .unwrap()
+        .0;
+        assert_eq!(video, [0.75, -0.625]);
+
+        let audio = euler_eta0(
+            &[0.5, 2.0],
+            &[-2.0, 4.0],
+            audio_sigmas[0],
+            audio_sigmas[1],
+            "audio",
+        )
+        .unwrap()
+        .0;
+        assert_eq!(audio, [-0.5, 4.0]);
+        let audio = euler_eta0(
+            &audio,
+            &[1.0, -1.0],
+            audio_sigmas[1],
+            audio_sigmas[2],
+            "audio",
+        )
+        .unwrap()
+        .0;
+        assert_eq!(audio, [0.0, 3.5]);
+    }
+
     #[test]
     fn step_count_overflow_is_a_capacity_error_before_allocating() {
         assert!(matches!(
